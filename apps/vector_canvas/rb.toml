@@ -1,0 +1,4 @@
+[package]
+name = "vector_canvas"
+version = "0.1.0"
+description = "ASCII/Box diagram editor and SVG flowchart exporter"
