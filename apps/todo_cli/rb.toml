@@ -1,0 +1,5 @@
+[app]
+name = "todo_cli"
+version = "0.1.0"
+entry = "src/todo_cli.rb"
+description = "Ergonomic CLI task manager with JSON persistence, tagging and deadlines"
