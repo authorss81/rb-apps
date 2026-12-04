@@ -1,0 +1,1873 @@
+// app-git: a content-addressable object store with blob, tree and commit
+// objects, refs, history and checkout.
+//
+// The store keeps one immutable object per SHA-256 content id in a single
+// append-only object database.  A repository root may be an existing directory
+// (metadata files are written inside it as .app-git-*) or a path prefix when
+// the directory does not exist yet.  Redblue does not expose a directory
+// creation call, so init and checkout require their target directories to
+// already exist.
+module AppGit
+
+    constant DEFAULT_HEAD to "refs/heads/main"
+    constant DEFAULT_AUTHOR to "Redblue <redblue@example.invalid>"
+
+    constant OBJECT_BLOB to "blob"
+    constant OBJECT_TREE to "tree"
+    constant OBJECT_COMMIT to "commit"
+
+    constant MODE_FILE to "100644"
+    constant MODE_EXEC to "100755"
+    constant MODE_LINK to "120000"
+    constant MODE_TREE to "40000"
+    constant MODE_TREE_ALT to "040000"
+    constant MODE_SUBMODULE to "160000"
+
+    // ---- path helpers -------------------------------------------------------
+
+    to join_path(jp_left, jp_right)
+        if jp_left is "" then
+            give back jp_right
+        end
+        if ends_with(jp_left, "/") then
+            give back jp_left + jp_right
+        end
+        give back jp_left + "/" + jp_right
+    end
+
+    to is_directory(isd_path)
+        if not is_text(isd_path) then
+            give back no
+        end
+        if not files.exists(isd_path) then
+            give back no
+        end
+        try
+            path.list(isd_path)
+            give back yes
+        catch error
+            give back no
+        end
+    end
+
+    to store_paths(sps_root)
+        set sps_base to sps_root
+        if is_directory(sps_root) then
+            set sps_base to join_path(sps_root, ".app-git")
+        end
+        give back {root: sps_root, work_tree: sps_root, base: sps_base, objects_path: sps_base + "-objects", refs_path: sps_base + "-refs", head_path: sps_base + "-head", index_path: sps_base + "-index"}
+    end
+
+    to remove_if_exists(rie_path)
+        if files.exists(rie_path) then
+            try
+                files.delete(rie_path)
+            catch error
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to remove_repo(rrp_root)
+        set rrp_paths to store_paths(rrp_root)
+        remove_if_exists(rrp_paths.objects_path)
+        remove_if_exists(rrp_paths.refs_path)
+        remove_if_exists(rrp_paths.head_path)
+        remove_if_exists(rrp_paths.index_path)
+        give back {ok: yes, root: rrp_root, message: ""}
+    end
+
+    // ---- repository lifecycle ----------------------------------------------
+
+    to init(in_root)
+        if not is_text(in_root) then
+            give back {ok: no, repo: nothing, created: no, message: "Repository root must be text."}
+        end
+        if trim(in_root) is "" then
+            give back {ok: no, repo: nothing, created: no, message: "Repository root must not be empty."}
+        end
+        set in_paths to store_paths(in_root)
+        set in_created to no
+        if not files.exists(in_paths.objects_path) then
+            try
+                files.write(in_paths.objects_path, "")
+                set in_created to yes
+            catch error of Error in_problem
+                give back {ok: no, repo: nothing, created: no, message: "Cannot create object database: " + in_problem.message}
+            end
+        end
+        if not files.exists(in_paths.refs_path) then
+            try
+                files.write(in_paths.refs_path, "[]")
+                set in_created to yes
+            catch error of Error in_refs_problem
+                give back {ok: no, repo: nothing, created: no, message: "Cannot create refs file: " + in_refs_problem.message}
+            end
+        end
+        if not files.exists(in_paths.head_path) then
+            try
+                files.write(in_paths.head_path, DEFAULT_HEAD)
+                set in_created to yes
+            catch error of Error in_head_problem
+                give back {ok: no, repo: nothing, created: no, message: "Cannot create HEAD: " + in_head_problem.message}
+            end
+        end
+        if not files.exists(in_paths.index_path) then
+            try
+                files.write(in_paths.index_path, "[]")
+                set in_created to yes
+            catch error of Error in_index_problem
+                give back {ok: no, repo: nothing, created: no, message: "Cannot create index: " + in_index_problem.message}
+            end
+        end
+        give back {ok: yes, repo: in_paths, created: in_created, message: ""}
+    end
+
+    to open_repo(opr_root)
+        if not is_text(opr_root) then
+            give back {ok: no, repo: nothing, message: "Repository root must be text."}
+        end
+        set opr_paths to store_paths(opr_root)
+        if not files.exists(opr_paths.objects_path) then
+            give back {ok: no, repo: nothing, message: "Not an app-git repository: " + opr_root}
+        end
+        give back {ok: yes, repo: opr_paths, message: ""}
+    end
+
+    to repo_exists(rpe_root)
+        if not is_text(rpe_root) then
+            give back no
+        end
+        give back files.exists(store_paths(rpe_root).objects_path)
+    end
+
+    // ---- object serialization ----------------------------------------------
+
+    to tree_kind(tkd_mode)
+        if tkd_mode is MODE_TREE or tkd_mode is MODE_TREE_ALT then
+            give back OBJECT_TREE
+        end
+        if tkd_mode is MODE_SUBMODULE then
+            give back OBJECT_COMMIT
+        end
+        give back OBJECT_BLOB
+    end
+
+    to valid_mode(vmd_mode)
+        if not is_text(vmd_mode) then
+            give back no
+        end
+        if vmd_mode is MODE_FILE then
+            give back yes
+        end
+        if vmd_mode is MODE_EXEC then
+            give back yes
+        end
+        if vmd_mode is MODE_LINK then
+            give back yes
+        end
+        if vmd_mode is MODE_TREE or vmd_mode is MODE_TREE_ALT then
+            give back yes
+        end
+        if vmd_mode is MODE_SUBMODULE then
+            give back yes
+        end
+        give back no
+    end
+
+    to format_identity(fid_identity)
+        if not is_record(fid_identity) then
+            give back "Redblue <redblue@example.invalid> 0 +0000"
+        end
+        set fid_name to "Redblue"
+        set fid_email to "redblue@example.invalid"
+        set fid_time to 0
+        if is_text(fid_identity.name) then
+            set fid_name to fid_identity.name
+        end
+        if is_text(fid_identity.email) then
+            set fid_email to fid_identity.email
+        end
+        if is_number(fid_identity.time) then
+            set fid_time to floor(fid_identity.time)
+        end
+        give back fid_name + " <" + fid_email + "> " + to_text(fid_time) + " +0000"
+    end
+
+    to tree_body(tbd_entries)
+        set tbd_text to ""
+        for each tbd_entry in tbd_entries
+            set tbd_text to tbd_text + tbd_entry.mode + " " + tree_kind(tbd_entry.mode) + " " + tbd_entry.id + "\t" + tbd_entry.name + "\n"
+        end
+        give back tbd_text
+    end
+
+    to commit_body(cbd_commit)
+        set cbd_text to "tree " + cbd_commit.tree + "\n"
+        for each cbd_parent in cbd_commit.parents
+            set cbd_text to cbd_text + "parent " + cbd_parent + "\n"
+        end
+        set cbd_text to cbd_text + "author " + format_identity(cbd_commit.author) + "\n"
+        set cbd_text to cbd_text + "committer " + format_identity(cbd_commit.committer) + "\n\n"
+        set cbd_text to cbd_text + cbd_commit.message
+        give back cbd_text
+    end
+
+    to object_body(obd_object)
+        if not is_record(obd_object) then
+            give back ""
+        end
+        if obd_object.type is OBJECT_BLOB then
+            give back obd_object.content
+        end
+        if obd_object.type is OBJECT_TREE then
+            give back tree_body(obd_object.entries)
+        end
+        if obd_object.type is OBJECT_COMMIT then
+            give back commit_body(obd_object)
+        end
+        give back ""
+    end
+
+    to object_payload(opd_object)
+        set opd_body to object_body(opd_object)
+        give back opd_object.type + " " + to_text(length(bytes_from_text(opd_body))) + "\n" + opd_body
+    end
+
+    to object_id(oid_object)
+        give back hash_sha256(object_payload(oid_object))
+    end
+
+    to object_size(osz_object)
+        give back length(bytes_from_text(object_body(osz_object)))
+    end
+
+    to object_type(otp_object)
+        if not is_record(otp_object) then
+            give back ""
+        end
+        if not is_text(otp_object.type) then
+            give back ""
+        end
+        give back otp_object.type
+    end
+
+    to content_hash(chs_text)
+        if not is_text(chs_text) then
+            give back ""
+        end
+        give back hash_sha256(chs_text)
+    end
+
+    to object_valid(ovd_object)
+        if not is_record(ovd_object) then
+            give back {ok: no, message: "Object must be an object."}
+        end
+        if not is_text(ovd_object.type) then
+            give back {ok: no, message: "Object has no type."}
+        end
+        if ovd_object.type is OBJECT_BLOB then
+            if not is_text(ovd_object.content) then
+                give back {ok: no, message: "Blob content must be text."}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if ovd_object.type is OBJECT_TREE then
+            if not is_list(ovd_object.entries) then
+                give back {ok: no, message: "Tree entries must be a list."}
+            end
+            set ovd_names to []
+            for each ovd_entry in ovd_object.entries
+                set ovd_checked to tree_entry_valid(ovd_entry)
+                if ovd_checked.ok is no then
+                    give back ovd_checked
+                end
+                if ovd_entry.name is in ovd_names then
+                    give back {ok: no, message: "Tree has a duplicate name: " + ovd_entry.name}
+                end
+                set ovd_names to push(ovd_names, ovd_entry.name)
+            end
+            give back {ok: yes, message: ""}
+        end
+        if ovd_object.type is OBJECT_COMMIT then
+            if not is_text(ovd_object.tree) or trim(ovd_object.tree) is "" then
+                give back {ok: no, message: "Commit has no tree."}
+            end
+            if not is_list(ovd_object.parents) then
+                give back {ok: no, message: "Commit parents must be a list."}
+            end
+            for each ovd_parent in ovd_object.parents
+                if not is_text(ovd_parent) or trim(ovd_parent) is "" then
+                    give back {ok: no, message: "Commit parent must be a non-empty id."}
+                end
+            end
+            if not is_record(ovd_object.author) then
+                give back {ok: no, message: "Commit has no author."}
+            end
+            if not is_record(ovd_object.committer) then
+                give back {ok: no, message: "Commit has no committer."}
+            end
+            if not is_text(ovd_object.message) then
+                give back {ok: no, message: "Commit message must be text."}
+            end
+            give back {ok: yes, message: ""}
+        end
+        give back {ok: no, message: "Unknown object type: " + to_text(ovd_object.type)}
+    end
+
+    to tree_entry_valid(tev_entry)
+        if not is_record(tev_entry) then
+            give back {ok: no, message: "Tree entry must be an object."}
+        end
+        if not is_text(tev_entry.name) then
+            give back {ok: no, message: "Tree entry has no name."}
+        end
+        if trim(tev_entry.name) is "" then
+            give back {ok: no, message: "Tree entry name must not be empty."}
+        end
+        if tev_entry.name is "." or tev_entry.name is ".." then
+            give back {ok: no, message: "Tree entry name must not be a dot segment."}
+        end
+        if contains(tev_entry.name, "/") then
+            give back {ok: no, message: "Tree entry name must not contain a slash."}
+        end
+        if not is_text(tev_entry.id) or trim(tev_entry.id) is "" then
+            give back {ok: no, message: "Tree entry has no object id."}
+        end
+        if not valid_mode(tev_entry.mode) then
+            give back {ok: no, message: "Tree entry has an invalid mode: " + to_text(tev_entry.mode)}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to normalize_tree_entry(nte_entry)
+        if not is_record(nte_entry) then
+            give back {ok: no, entry: nothing, message: "Tree entry must be an object."}
+        end
+        set nte_mode to MODE_FILE
+        if is_text(nte_entry.mode) then
+            set nte_mode to nte_entry.mode
+        end
+        set nte_normalized to {mode: nte_mode, name: nte_entry.name, id: nte_entry.id}
+        set nte_checked to tree_entry_valid(nte_normalized)
+        if nte_checked.ok is no then
+            give back {ok: no, entry: nothing, message: nte_checked.message}
+        end
+        give back {ok: yes, entry: nte_normalized, message: ""}
+    end
+
+    to parse_object_line(pol_line)
+        if trim(pol_line) is "" then
+            give back {ok: no, id: "", obj: nothing, message: "blank object line"}
+        end
+        set pol_separator to text.index_of(pol_line, " ")
+        if pol_separator is nothing then
+            give back {ok: no, id: "", obj: nothing, message: "object line has no separator"}
+        end
+        if pol_separator is 0 then
+            give back {ok: no, id: "", obj: nothing, message: "object line has an empty id"}
+        end
+        set pol_id to text.slice(pol_line, 0, pol_separator)
+        set pol_json to text.slice(pol_line, pol_separator + 1, length(pol_line) - pol_separator - 1)
+        set pol_object to nothing
+        try
+            set pol_object to json.parse(pol_json)
+        catch error
+            give back {ok: no, id: "", obj: nothing, message: "object line is not valid JSON"}
+        end
+        set pol_checked to object_valid(pol_object)
+        if pol_checked.ok is no then
+            give back {ok: no, id: "", obj: nothing, message: pol_checked.message}
+        end
+        if object_id(pol_object) is not pol_id then
+            give back {ok: no, id: "", obj: nothing, message: "object id does not match its content"}
+        end
+        give back {ok: yes, id: pol_id, obj: pol_object, message: ""}
+    end
+
+    to object_exists(oex_repo, oex_id)
+        if not is_text(oex_id) or trim(oex_id) is "" then
+            give back no
+        end
+        if not files.exists(oex_repo.objects_path) then
+            give back no
+        end
+        set oex_lines to []
+        try
+            set oex_lines to files.lines(oex_repo.objects_path)
+        catch error
+            give back no
+        end
+        for each oex_line in oex_lines
+            if trim(oex_line) is not "" then
+                if starts_with(oex_line, oex_id + " ") then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
+    to write_object(wob_repo, wob_object)
+        set wob_checked to object_valid(wob_object)
+        if wob_checked.ok is no then
+            give back {ok: no, id: "", obj: wob_object, created: no, message: wob_checked.message}
+        end
+        set wob_id to object_id(wob_object)
+        if object_exists(wob_repo, wob_id) then
+            give back {ok: yes, id: wob_id, obj: wob_object, created: no, message: ""}
+        end
+        set wob_line to wob_id + " " + json.stringify(wob_object) + "\n"
+        try
+            files.append(wob_repo.objects_path, wob_line)
+        catch error of Error wob_problem
+            give back {ok: no, id: wob_id, obj: wob_object, created: no, message: "Cannot write obj: " + wob_problem.message}
+        end
+        give back {ok: yes, id: wob_id, obj: wob_object, created: yes, message: ""}
+    end
+
+    to read_object(rob_repo, rob_id)
+        if not is_text(rob_id) or trim(rob_id) is "" then
+            give back {ok: no, id: "", obj: nothing, message: "Object id must be non-empty text."}
+        end
+        if not files.exists(rob_repo.objects_path) then
+            give back {ok: no, id: rob_id, obj: nothing, message: "Object database does not exist."}
+        end
+        set rob_lines to []
+        try
+            set rob_lines to files.lines(rob_repo.objects_path)
+        catch error of Error rob_problem
+            give back {ok: no, id: rob_id, obj: nothing, message: "Cannot read object database: " + rob_problem.message}
+        end
+        for each rob_line in rob_lines
+            if trim(rob_line) is not "" then
+                set rob_parsed to parse_object_line(rob_line)
+                if rob_parsed.ok is no then
+                    give back {ok: no, id: rob_id, obj: nothing, message: "Corrupt object database: " + rob_parsed.message}
+                end
+                if rob_parsed.id is rob_id then
+                    give back {ok: yes, id: rob_parsed.id, obj: rob_parsed.obj, message: ""}
+                end
+            end
+        end
+        give back {ok: no, id: rob_id, obj: nothing, message: "Object not found: " + rob_id}
+    end
+
+    to list_objects(lob_repo)
+        if not files.exists(lob_repo.objects_path) then
+            give back {ok: yes, ids: [], message: ""}
+        end
+        set lob_lines to []
+        try
+            set lob_lines to files.lines(lob_repo.objects_path)
+        catch error of Error lob_problem
+            give back {ok: no, ids: [], message: "Cannot read object database: " + lob_problem.message}
+        end
+        set lob_ids to []
+        for each lob_line in lob_lines
+            if trim(lob_line) is not "" then
+                set lob_parsed to parse_object_line(lob_line)
+                if lob_parsed.ok is no then
+                    give back {ok: no, ids: [], message: "Corrupt object database: " + lob_parsed.message}
+                end
+                set lob_ids to push(lob_ids, lob_parsed.id)
+            end
+        end
+        give back {ok: yes, ids: sort(lob_ids), message: ""}
+    end
+
+    to object_stats(ost_repo)
+        set ost_list to list_objects(ost_repo)
+        if ost_list.ok is no then
+            give back {ok: no, total: 0, blobs: 0, trees: 0, commits: 0, path: ost_repo.objects_path, message: ost_list.message}
+        end
+        set ost_blobs to 0
+        set ost_trees to 0
+        set ost_commits to 0
+        for each ost_id in ost_list.ids
+            set ost_read to read_object(ost_repo, ost_id)
+            if ost_read.ok is yes then
+                if ost_read.obj.type is OBJECT_BLOB then
+                    set ost_blobs to ost_blobs + 1
+                else if ost_read.obj.type is OBJECT_TREE then
+                    set ost_trees to ost_trees + 1
+                else if ost_read.obj.type is OBJECT_COMMIT then
+                    set ost_commits to ost_commits + 1
+                end
+            end
+        end
+        give back {ok: yes, total: length(ost_list.ids), blobs: ost_blobs, trees: ost_trees, commits: ost_commits, path: ost_repo.objects_path, message: ""}
+    end
+
+    // ---- blobs, trees and commits ------------------------------------------
+
+    to write_blob(wbl_repo, wbl_content)
+        if not is_text(wbl_content) then
+            give back {ok: no, id: "", size: 0, message: "Blob content must be text."}
+        end
+        set wbl_result to write_object(wbl_repo, {type: OBJECT_BLOB, content: wbl_content})
+        give back {ok: wbl_result.ok, id: wbl_result.id, size: length(bytes_from_text(wbl_content)), created: wbl_result.created, message: wbl_result.message}
+    end
+
+    to read_blob(rbl_repo, rbl_id)
+        set rbl_read to read_object(rbl_repo, rbl_id)
+        if rbl_read.ok is no then
+            give back {ok: no, id: rbl_id, content: "", message: rbl_read.message}
+        end
+        if rbl_read.obj.type is not OBJECT_BLOB then
+            give back {ok: no, id: rbl_id, content: "", message: "Object is not a blob: " + rbl_id}
+        end
+        give back {ok: yes, id: rbl_id, content: rbl_read.obj.content, message: ""}
+    end
+
+    to write_tree(wtr_repo, wtr_entries)
+        if not is_list(wtr_entries) then
+            give back {ok: no, id: "", entries: [], message: "Tree entries must be a list."}
+        end
+        set wtr_normalized to []
+        set wtr_names to []
+        for each wtr_entry in wtr_entries
+            set wtr_result to normalize_tree_entry(wtr_entry)
+            if wtr_result.ok is no then
+                give back {ok: no, id: "", entries: [], message: wtr_result.message}
+            end
+            if wtr_result.entry.name is in wtr_names then
+                give back {ok: no, id: "", entries: [], message: "Tree has a duplicate name: " + wtr_result.entry.name}
+            end
+            set wtr_names to push(wtr_names, wtr_result.entry.name)
+            set wtr_normalized to push(wtr_normalized, wtr_result.entry)
+        end
+        set wtr_sorted to sort(wtr_normalized, "name")
+        set wtr_written to write_object(wtr_repo, {type: OBJECT_TREE, entries: wtr_sorted})
+        give back {ok: wtr_written.ok, id: wtr_written.id, entries: wtr_sorted, created: wtr_written.created, message: wtr_written.message}
+    end
+
+    to read_tree(rtd_repo, rtd_id)
+        set rtd_read to read_object(rtd_repo, rtd_id)
+        if rtd_read.ok is no then
+            give back {ok: no, id: rtd_id, entries: [], message: rtd_read.message}
+        end
+        if rtd_read.obj.type is not OBJECT_TREE then
+            give back {ok: no, id: rtd_id, entries: [], message: "Object is not a tree: " + rtd_id}
+        end
+        give back {ok: yes, id: rtd_id, entries: rtd_read.obj.entries, message: ""}
+    end
+
+    to path_parts(pps_path)
+        if not is_text(pps_path) or pps_path is "" then
+            give back {ok: no, parts: [], message: "Path must be non-empty text."}
+        end
+        if starts_with(pps_path, "/") or ends_with(pps_path, "/") then
+            give back {ok: no, parts: [], message: "Path must not start or end with a slash: " + pps_path}
+        end
+        set pps_parts to text.split(pps_path, "/")
+        for each pps_part in pps_parts
+            if pps_part is "" then
+                give back {ok: no, parts: [], message: "Path has an empty segment: " + pps_path}
+            end
+            if pps_part is "." or pps_part is ".." then
+                give back {ok: no, parts: [], message: "Path has a dot segment: " + pps_path}
+            end
+        end
+        give back {ok: yes, parts: pps_parts, message: ""}
+    end
+
+    to write_tree_from_paths(wtp_repo, wtp_entries)
+        if not is_list(wtp_entries) then
+            give back {ok: no, id: "", entries: [], message: "Path entries must be a list."}
+        end
+        for each wtp_entry in wtp_entries
+            if not is_record(wtp_entry) then
+                give back {ok: no, id: "", entries: [], message: "Path entry must be an object."}
+            end
+            set wtp_parts to path_parts(wtp_entry.path)
+            if wtp_parts.ok is no then
+                give back {ok: no, id: "", entries: [], message: wtp_parts.message}
+            end
+            if tree_kind(wtp_entry.mode) is OBJECT_TREE then
+                give back {ok: no, id: "", entries: [], message: "File path cannot use a tree mode: " + wtp_entry.path}
+            end
+        end
+        give back build_tree(wtp_repo, wtp_entries)
+    end
+
+    to lookup_built(lkb_built, lkb_prefix)
+        for each lkb_item in lkb_built
+            if lkb_item.prefix is lkb_prefix then
+                give back lkb_item.id
+            end
+        end
+        give back nothing
+    end
+
+    to build_tree(btr_repo, btr_entries)
+        set btr_stack to [{prefix: "", entries: btr_entries, state: "enter"}]
+        set btr_built to []
+        set btr_final to ""
+        set btr_final_entries to []
+        while length(btr_stack) > 0
+            set btr_task to btr_stack[length(btr_stack) - 1]
+            set btr_stack to take(btr_stack, length(btr_stack) - 1)
+            set btr_names to []
+            for each btr_entry in btr_task.entries
+                set btr_parts to text.split(btr_entry.path, "/")
+                set btr_first to btr_parts[0]
+                if not (btr_first is in btr_names) then
+                    set btr_names to push(btr_names, btr_first)
+                end
+            end
+            set btr_names to sort(btr_names)
+            if btr_task.state is "enter" then
+                set btr_stack to push(btr_stack, {prefix: btr_task.prefix, entries: btr_task.entries, state: "exit"})
+                for each btr_name in btr_names
+                    set btr_file_entry to nothing
+                    set btr_child_entries to []
+                    for each btr_entry in btr_task.entries
+                        set btr_parts to text.split(btr_entry.path, "/")
+                        if btr_parts[0] is btr_name then
+                            if length(btr_parts) is 1 then
+                                if btr_file_entry is not nothing then
+                                    give back {ok: no, id: "", entries: [], message: "Duplicate path: " + btr_entry.path}
+                                end
+                                set btr_file_entry to btr_entry
+                            else
+                                set btr_child_path to join(skip(btr_parts, 1), "/")
+                                set btr_child_entries to push(btr_child_entries, {path: btr_child_path, id: btr_entry.id, mode: btr_entry.mode})
+                            end
+                        end
+                    end
+                    if btr_file_entry is not nothing and length(btr_child_entries) > 0 then
+                        give back {ok: no, id: "", entries: [], message: "Path is both a file and a directory: " + btr_name}
+                    end
+                    if length(btr_child_entries) > 0 then
+                        set btr_stack to push(btr_stack, {prefix: btr_task.prefix + btr_name + "/", entries: btr_child_entries, state: "enter"})
+                    end
+                end
+            else
+                set btr_tree_entries to []
+                for each btr_name in btr_names
+                    set btr_file_entry to nothing
+                    set btr_child_entries to []
+                    for each btr_entry in btr_task.entries
+                        set btr_parts to text.split(btr_entry.path, "/")
+                        if btr_parts[0] is btr_name then
+                            if length(btr_parts) is 1 then
+                                set btr_file_entry to btr_entry
+                            else
+                                set btr_child_path to join(skip(btr_parts, 1), "/")
+                                set btr_child_entries to push(btr_child_entries, {path: btr_child_path, id: btr_entry.id, mode: btr_entry.mode})
+                            end
+                        end
+                    end
+                    if btr_file_entry is not nothing then
+                        set btr_tree_entries to push(btr_tree_entries, {mode: btr_file_entry.mode, name: btr_name, id: btr_file_entry.id})
+                    else
+                        set btr_child_prefix to btr_task.prefix + btr_name + "/"
+                        set btr_child_id to lookup_built(btr_built, btr_child_prefix)
+                        if btr_child_id is nothing then
+                            give back {ok: no, id: "", entries: [], message: "Missing built subtree: " + btr_child_prefix}
+                        end
+                        set btr_tree_entries to push(btr_tree_entries, {mode: MODE_TREE, name: btr_name, id: btr_child_id})
+                    end
+                end
+                set btr_written to write_tree(btr_repo, btr_tree_entries)
+                if btr_written.ok is no then
+                    give back btr_written
+                end
+                set btr_built to push(btr_built, {prefix: btr_task.prefix, id: btr_written.id})
+                if btr_task.prefix is "" then
+                    set btr_final to btr_written.id
+                    set btr_final_entries to btr_tree_entries
+                end
+            end
+        end
+        give back {ok: yes, id: btr_final, entries: btr_final_entries, message: ""}
+    end
+
+    to write_tree_from_files(wtf_repo, wtf_files)
+        if not is_list(wtf_files) then
+            give back {ok: no, id: "", entries: [], blobs: [], message: "Files must be a list."}
+        end
+        set wtf_entries to []
+        set wtf_blobs to []
+        for each wtf_file in wtf_files
+            if not is_record(wtf_file) then
+                give back {ok: no, id: "", entries: [], blobs: [], message: "File entry must be an object."}
+            end
+            if not is_text(wtf_file.path) or not is_text(wtf_file.content) then
+                give back {ok: no, id: "", entries: [], blobs: [], message: "File entry needs a text path and text content."}
+            end
+            set wtf_mode to MODE_FILE
+            if is_text(wtf_file.mode) then
+                set wtf_mode to wtf_file.mode
+            end
+            set wtf_written to write_blob(wtf_repo, wtf_file.content)
+            if wtf_written.ok is no then
+                give back {ok: no, id: "", entries: [], blobs: [], message: wtf_written.message}
+            end
+            set wtf_entries to push(wtf_entries, {path: wtf_file.path, id: wtf_written.id, mode: wtf_mode})
+            set wtf_blobs to push(wtf_blobs, {path: wtf_file.path, id: wtf_written.id})
+        end
+        set wtf_tree to write_tree_from_paths(wtf_repo, wtf_entries)
+        give back {ok: wtf_tree.ok, id: wtf_tree.id, entries: wtf_tree.entries, blobs: wtf_blobs, message: wtf_tree.message}
+    end
+
+    to flatten_tree(flt_repo, flt_id)
+        set flt_stack to [{id: flt_id, prefix: ""}]
+        set flt_result to []
+        while length(flt_stack) > 0
+            set flt_item to flt_stack[length(flt_stack) - 1]
+            set flt_stack to take(flt_stack, length(flt_stack) - 1)
+            set flt_read to read_tree(flt_repo, flt_item.id)
+            if flt_read.ok is no then
+                give back {ok: no, id: flt_id, entries: [], message: flt_read.message}
+            end
+            for each flt_entry in flt_read.entries
+                set flt_kind to tree_kind(flt_entry.mode)
+                if flt_kind is OBJECT_TREE then
+                    set flt_stack to push(flt_stack, {id: flt_entry.id, prefix: flt_item.prefix + flt_entry.name + "/"})
+                else
+                    set flt_result to push(flt_result, {path: flt_item.prefix + flt_entry.name, id: flt_entry.id, mode: flt_entry.mode, type: flt_kind})
+                end
+            end
+        end
+        give back {ok: yes, id: flt_id, entries: sort(flt_result, "path"), message: ""}
+    end
+
+    to number_or_nothing(non_text)
+        if not is_text(non_text) then
+            give back nothing
+        end
+        set non_value to nothing
+        try
+            set non_value to to_number(non_text)
+        catch error
+            set non_value to nothing
+        end
+        give back non_value
+    end
+
+    to normalize_author(naa_author, naa_timestamp)
+        set naa_name to "Redblue"
+        set naa_email to "redblue@example.invalid"
+        set naa_time to 0
+        if is_number(naa_timestamp) then
+            set naa_time to floor(naa_timestamp)
+        else
+            set naa_time to floor(time_now().seconds)
+        end
+        if is_text(naa_author) then
+            set naa_clean to trim(naa_author)
+            if naa_clean is not "" then
+                set naa_open to text.index_of(naa_clean, "<")
+                set naa_close to text.index_of(naa_clean, ">")
+                if naa_open is nothing then
+                    set naa_name to naa_clean
+                else if naa_close is nothing then
+                    set naa_name to naa_clean
+                else if naa_close <= naa_open then
+                    set naa_name to naa_clean
+                else
+                    set naa_name to trim(text.slice(naa_clean, 0, naa_open))
+                    set naa_email to trim(text.slice(naa_clean, naa_open + 1, naa_close - naa_open - 1))
+                end
+            end
+        else if is_record(naa_author) then
+            if is_text(naa_author.name) then
+                set naa_name to naa_author.name
+            end
+            if is_text(naa_author.email) then
+                set naa_email to naa_author.email
+            end
+            if is_number(naa_author.time) then
+                set naa_time to floor(naa_author.time)
+            end
+        end
+        give back {name: naa_name, email: naa_email, time: naa_time}
+    end
+
+    to write_commit(wcm_repo, wcm_tree, wcm_parents, wcm_author, wcm_message, wcm_timestamp)
+        if not is_text(wcm_tree) or trim(wcm_tree) is "" then
+            give back {ok: no, id: "", commit: nothing, message: "Commit tree id must be non-empty text."}
+        end
+        set wcm_tree_read to read_tree(wcm_repo, wcm_tree)
+        if wcm_tree_read.ok is no then
+            give back {ok: no, id: "", commit: nothing, message: "Cannot read commit tree: " + wcm_tree_read.message}
+        end
+        if not is_list(wcm_parents) then
+            give back {ok: no, id: "", commit: nothing, message: "Commit parents must be a list."}
+        end
+        for each wcm_parent in wcm_parents
+            set wcm_parent_read to read_object(wcm_repo, wcm_parent)
+            if wcm_parent_read.ok is no then
+                give back {ok: no, id: "", commit: nothing, message: "Cannot read commit parent: " + wcm_parent_read.message}
+            end
+            if wcm_parent_read.obj.type is not OBJECT_COMMIT then
+                give back {ok: no, id: "", commit: nothing, message: "Parent is not a commit: " + wcm_parent}
+            end
+        end
+        if not is_text(wcm_message) then
+            give back {ok: no, id: "", commit: nothing, message: "Commit message must be text."}
+        end
+        set wcm_identity to normalize_author(wcm_author, wcm_timestamp)
+        set wcm_object to {type: OBJECT_COMMIT, tree: wcm_tree, parents: wcm_parents, author: wcm_identity, committer: wcm_identity, message: wcm_message}
+        set wcm_written to write_object(wcm_repo, wcm_object)
+        give back {ok: wcm_written.ok, id: wcm_written.id, commit: wcm_object, created: wcm_written.created, message: wcm_written.message}
+    end
+
+    to commit_tree(ctr_repo, ctr_tree, ctr_parents, ctr_author, ctr_message, ctr_timestamp)
+        give back write_commit(ctr_repo, ctr_tree, ctr_parents, ctr_author, ctr_message, ctr_timestamp)
+    end
+
+    to read_commit(rcm_repo, rcm_id)
+        set rcm_read to read_object(rcm_repo, rcm_id)
+        if rcm_read.ok is no then
+            give back {ok: no, id: rcm_id, commit: nothing, message: rcm_read.message}
+        end
+        if rcm_read.obj.type is not OBJECT_COMMIT then
+            give back {ok: no, id: rcm_id, commit: nothing, message: "Object is not a commit: " + rcm_id}
+        end
+        give back {ok: yes, id: rcm_id, commit: rcm_read.obj, message: ""}
+    end
+
+    // ---- refs and HEAD ------------------------------------------------------
+
+    to load_refs(lrf_repo)
+        if not files.exists(lrf_repo.refs_path) then
+            give back {ok: yes, refs: [], message: ""}
+        end
+        set lrf_text to ""
+        try
+            set lrf_text to files.read(lrf_repo.refs_path)
+        catch error of Error lrf_problem
+            give back {ok: no, refs: [], message: "Cannot read refs: " + lrf_problem.message}
+        end
+        if trim(lrf_text) is "" then
+            give back {ok: yes, refs: [], message: ""}
+        end
+        set lrf_parsed to nothing
+        try
+            set lrf_parsed to json.parse(lrf_text)
+        catch error
+            give back {ok: no, refs: [], message: "Refs file is not valid JSON."}
+        end
+        if not is_list(lrf_parsed) then
+            give back {ok: no, refs: [], message: "Refs file must hold a list."}
+        end
+        for each lrf_ref in lrf_parsed
+            if not is_record(lrf_ref) or not is_text(lrf_ref.name) or not is_text(lrf_ref.id) then
+                give back {ok: no, refs: [], message: "Refs file has an invalid entry."}
+            end
+        end
+        give back {ok: yes, refs: lrf_parsed, message: ""}
+    end
+
+    to save_refs(srf_repo, srf_refs)
+        try
+            files.write(srf_repo.refs_path, json.stringify(srf_refs))
+            give back {ok: yes, refs: srf_refs, message: ""}
+        catch error of Error srf_problem
+            give back {ok: no, refs: srf_refs, message: "Cannot write refs: " + srf_problem.message}
+        end
+    end
+
+    to ref_get(rfg_repo, rfg_name)
+        set rfg_loaded to load_refs(rfg_repo)
+        if rfg_loaded.ok is no then
+            give back {ok: no, name: rfg_name, id: nothing, message: rfg_loaded.message}
+        end
+        for each rfg_ref in rfg_loaded.refs
+            if rfg_ref.name is rfg_name then
+                give back {ok: yes, name: rfg_name, id: rfg_ref.id, message: ""}
+            end
+        end
+        give back {ok: yes, name: rfg_name, id: nothing, message: ""}
+    end
+
+    to ref_set(rst_repo, rst_name, rst_id)
+        if not is_text(rst_name) or trim(rst_name) is "" then
+            give back {ok: no, refs: [], message: "Ref name must be non-empty text."}
+        end
+        if not is_text(rst_id) or trim(rst_id) is "" then
+            give back {ok: no, refs: [], message: "Ref id must be non-empty text."}
+        end
+        set rst_loaded to load_refs(rst_repo)
+        if rst_loaded.ok is no then
+            give back {ok: no, refs: [], message: rst_loaded.message}
+        end
+        set rst_refs to []
+        set rst_found to no
+        for each rst_ref in rst_loaded.refs
+            if rst_ref.name is rst_name then
+                set rst_refs to push(rst_refs, {name: rst_name, id: rst_id})
+                set rst_found to yes
+            else
+                set rst_refs to push(rst_refs, rst_ref)
+            end
+        end
+        if rst_found is no then
+            set rst_refs to push(rst_refs, {name: rst_name, id: rst_id})
+        end
+        give back save_refs(rst_repo, sort(rst_refs, "name"))
+    end
+
+    to ref_delete(rdl_repo, rdl_name)
+        set rdl_loaded to load_refs(rdl_repo)
+        if rdl_loaded.ok is no then
+            give back {ok: no, refs: [], message: rdl_loaded.message}
+        end
+        set rdl_refs to []
+        set rdl_found to no
+        for each rdl_ref in rdl_loaded.refs
+            if rdl_ref.name is rdl_name then
+                set rdl_found to yes
+            else
+                set rdl_refs to push(rdl_refs, rdl_ref)
+            end
+        end
+        set rdl_saved to save_refs(rdl_repo, rdl_refs)
+        give back {ok: rdl_saved.ok, refs: rdl_refs, found: rdl_found, message: rdl_saved.message}
+    end
+
+    to head_ref(hrf_repo)
+        if not files.exists(hrf_repo.head_path) then
+            give back DEFAULT_HEAD
+        end
+        set hrf_text to ""
+        try
+            set hrf_text to trim(files.read(hrf_repo.head_path))
+        catch error
+            set hrf_text to DEFAULT_HEAD
+        end
+        if hrf_text is "" then
+            give back DEFAULT_HEAD
+        end
+        give back hrf_text
+    end
+
+    to set_head(sth_repo, sth_target)
+        if not is_text(sth_target) or trim(sth_target) is "" then
+            give back {ok: no, head: "", message: "HEAD target must be non-empty text."}
+        end
+        try
+            files.write(sth_repo.head_path, trim(sth_target))
+            give back {ok: yes, head: trim(sth_target), message: ""}
+        catch error of Error sth_problem
+            give back {ok: no, head: "", message: "Cannot write HEAD: " + sth_problem.message}
+        end
+    end
+
+    to resolve_ref(rrf_repo, rrf_name)
+        if not is_text(rrf_name) or trim(rrf_name) is "" then
+            give back {ok: no, name: rrf_name, id: nothing, message: "Ref name must be non-empty text."}
+        end
+        set rrf_clean to trim(rrf_name)
+        if rrf_clean is "HEAD" then
+            give back head_commit(rrf_repo)
+        end
+        set rrf_found to ref_get(rrf_repo, rrf_clean)
+        if rrf_found.ok is yes and rrf_found.id is not nothing then
+            give back {ok: yes, name: rrf_clean, id: rrf_found.id, message: ""}
+        end
+        if not starts_with(rrf_clean, "refs/") then
+            set rrf_branch to ref_get(rrf_repo, "refs/heads/" + rrf_clean)
+            if rrf_branch.ok is yes and rrf_branch.id is not nothing then
+                give back {ok: yes, name: "refs/heads/" + rrf_clean, id: rrf_branch.id, message: ""}
+            end
+        end
+        if object_exists(rrf_repo, rrf_clean) then
+            give back {ok: yes, name: rrf_clean, id: rrf_clean, message: ""}
+        end
+        give back {ok: no, name: rrf_clean, id: nothing, message: "Ref not found: " + rrf_clean}
+    end
+
+    to head_commit(hcm_repo)
+        set hcm_target to head_ref(hcm_repo)
+        if starts_with(hcm_target, "refs/") then
+            set hcm_found to ref_get(hcm_repo, hcm_target)
+            if hcm_found.ok is no then
+                give back {ok: no, name: hcm_target, id: nothing, message: hcm_found.message}
+            end
+            give back {ok: yes, name: hcm_target, id: hcm_found.id, message: ""}
+        end
+        if object_exists(hcm_repo, hcm_target) then
+            give back {ok: yes, name: "HEAD", id: hcm_target, message: ""}
+        end
+        give back {ok: yes, name: "HEAD", id: nothing, message: ""}
+    end
+
+    to update_head(uph_repo, uph_id)
+        if not is_text(uph_id) or trim(uph_id) is "" then
+            give back {ok: no, id: uph_id, message: "Commit id must be non-empty text."}
+        end
+        set uph_target to head_ref(uph_repo)
+        if starts_with(uph_target, "refs/") then
+            set uph_saved to ref_set(uph_repo, uph_target, uph_id)
+            give back {ok: uph_saved.ok, id: uph_id, ref: uph_target, message: uph_saved.message}
+        end
+        set uph_head to set_head(uph_repo, uph_id)
+        give back {ok: uph_head.ok, id: uph_id, ref: "HEAD", message: uph_head.message}
+    end
+
+    to list_refs(lrs_repo)
+        set lrs_loaded to load_refs(lrs_repo)
+        if lrs_loaded.ok is no then
+            give back lrs_loaded
+        end
+        give back {ok: yes, refs: sort(lrs_loaded.refs, "name"), head: head_ref(lrs_repo), message: ""}
+    end
+
+    // ---- index --------------------------------------------------------------
+
+    to read_index(rid_repo)
+        if not files.exists(rid_repo.index_path) then
+            give back {ok: yes, entries: [], message: ""}
+        end
+        set rid_text to ""
+        try
+            set rid_text to files.read(rid_repo.index_path)
+        catch error of Error rid_problem
+            give back {ok: no, entries: [], message: "Cannot read index: " + rid_problem.message}
+        end
+        if trim(rid_text) is "" then
+            give back {ok: yes, entries: [], message: ""}
+        end
+        set rid_parsed to nothing
+        try
+            set rid_parsed to json.parse(rid_text)
+        catch error
+            give back {ok: no, entries: [], message: "Index is not valid JSON."}
+        end
+        if not is_list(rid_parsed) then
+            give back {ok: no, entries: [], message: "Index must hold a list."}
+        end
+        give back {ok: yes, entries: rid_parsed, message: ""}
+    end
+
+    to write_index(wid_repo, wid_entries)
+        try
+            files.write(wid_repo.index_path, json.stringify(wid_entries))
+            give back {ok: yes, entries: wid_entries, message: ""}
+        catch error of Error wid_problem
+            give back {ok: no, entries: wid_entries, message: "Cannot write index: " + wid_problem.message}
+        end
+    end
+
+    // ---- work tree scanning and checkout ------------------------------------
+
+    to should_ignore(sig_name)
+        if not is_text(sig_name) then
+            give back yes
+        end
+        if starts_with(sig_name, ".") then
+            give back yes
+        end
+        give back no
+    end
+
+    to scan_directory(scd_directory, scd_prefix, scd_files)
+        set scd_stack to [{dir: scd_directory, prefix: scd_prefix}]
+        set scd_result to scd_files
+        while length(scd_stack) > 0
+            set scd_item to scd_stack[length(scd_stack) - 1]
+            set scd_stack to take(scd_stack, length(scd_stack) - 1)
+            set scd_names to []
+            try
+                set scd_names to path.list(scd_item.dir)
+            catch error of Error scd_problem
+                give back {ok: no, files: scd_result, message: "Cannot list directory " + scd_item.dir + ": " + scd_problem.message}
+            end
+            for each scd_name in scd_names
+                if should_ignore(scd_name) is no then
+                    set scd_full to join_path(scd_item.dir, scd_name)
+                    if is_directory(scd_full) then
+                        set scd_stack to push(scd_stack, {dir: scd_full, prefix: scd_item.prefix + scd_name + "/"})
+                    else
+                        set scd_content to ""
+                        try
+                            set scd_content to files.read(scd_full)
+                        catch error of Error scd_read_problem
+                            give back {ok: no, files: scd_result, message: "Cannot read file " + scd_full + ": " + scd_read_problem.message}
+                        end
+                        set scd_result to push(scd_result, {path: scd_item.prefix + scd_name, content: scd_content, mode: MODE_FILE})
+                    end
+                end
+            end
+        end
+        give back {ok: yes, files: scd_result, message: ""}
+    end
+
+    to scan_work_tree(scw_directory)
+        if not is_directory(scw_directory) then
+            give back {ok: no, files: [], message: "Work tree directory does not exist: " + scw_directory}
+        end
+        give back scan_directory(scw_directory, "", [])
+    end
+
+    to commit_work_tree(cwt_repo, cwt_message, cwt_author, cwt_timestamp)
+        set cwt_scan to scan_work_tree(cwt_repo.work_tree)
+        if cwt_scan.ok is no then
+            give back {ok: no, id: "", tree: "", commit: nothing, files: [], message: cwt_scan.message}
+        end
+        set cwt_tree to write_tree_from_files(cwt_repo, cwt_scan.files)
+        if cwt_tree.ok is no then
+            give back {ok: no, id: "", tree: "", commit: nothing, files: cwt_scan.files, message: cwt_tree.message}
+        end
+        set cwt_parents to []
+        set cwt_head to head_commit(cwt_repo)
+        if cwt_head.ok is yes and cwt_head.id is not nothing then
+            set cwt_parents to [cwt_head.id]
+        end
+        set cwt_commit to write_commit(cwt_repo, cwt_tree.id, cwt_parents, cwt_author, cwt_message, cwt_timestamp)
+        if cwt_commit.ok is no then
+            give back {ok: no, id: "", tree: cwt_tree.id, commit: nothing, files: cwt_scan.files, message: cwt_commit.message}
+        end
+        set cwt_updated to update_head(cwt_repo, cwt_commit.id)
+        if cwt_updated.ok is no then
+            give back {ok: no, id: cwt_commit.id, tree: cwt_tree.id, commit: cwt_commit.commit, files: cwt_scan.files, message: cwt_updated.message}
+        end
+        set cwt_flat to flatten_tree(cwt_repo, cwt_tree.id)
+        if cwt_flat.ok is yes then
+            write_index(cwt_repo, cwt_flat.entries)
+        end
+        give back {ok: yes, id: cwt_commit.id, tree: cwt_tree.id, commit: cwt_commit.commit, files: cwt_scan.files, message: ""}
+    end
+
+    to commit(cmt_repo, cmt_message, cmt_author, cmt_timestamp)
+        give back commit_work_tree(cmt_repo, cmt_message, cmt_author, cmt_timestamp)
+    end
+
+    to checkout(cko_repo, cko_id, cko_target)
+        set cko_read to read_object(cko_repo, cko_id)
+        if cko_read.ok is no then
+            give back {ok: no, id: cko_id, target: "", files: 0, paths: [], entries: [], message: cko_read.message}
+        end
+        set cko_tree_id to cko_id
+        set cko_is_commit to no
+        if cko_read.obj.type is OBJECT_COMMIT then
+            set cko_tree_id to cko_read.obj.tree
+            set cko_is_commit to yes
+        else if cko_read.obj.type is not OBJECT_TREE then
+            give back {ok: no, id: cko_id, target: "", files: 0, paths: [], entries: [], message: "Checkout needs a commit or tree obj: " + cko_id}
+        end
+        set cko_flat to flatten_tree(cko_repo, cko_tree_id)
+        if cko_flat.ok is no then
+            give back {ok: no, id: cko_id, target: "", files: 0, paths: [], entries: [], message: cko_flat.message}
+        end
+        set cko_destination to cko_repo.work_tree
+        if is_text(cko_target) then
+            if trim(cko_target) is not "" then
+                set cko_destination to trim(cko_target)
+            end
+        end
+        if not is_directory(cko_destination) then
+            give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout target directory does not exist: " + cko_destination}
+        end
+        set cko_paths to []
+        for each cko_entry in cko_flat.entries
+            if cko_entry.type is not OBJECT_TREE and cko_entry.type is not OBJECT_COMMIT then
+                set cko_full to join_path(cko_destination, cko_entry.path)
+                set cko_parent to to_text(path.parent(cko_full))
+                if not is_directory(cko_parent) then
+                    give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": directory does not exist: " + cko_parent}
+                end
+                set cko_blob to read_blob(cko_repo, cko_entry.id)
+                if cko_blob.ok is no then
+                    give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: cko_blob.message}
+                end
+                try
+                    files.write(cko_full, cko_blob.content)
+                catch error of Error cko_problem
+                    give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: "Cannot write " + cko_full + ": " + cko_problem.message}
+                end
+                set cko_paths to push(cko_paths, cko_entry.path)
+            end
+        end
+        write_index(cko_repo, cko_flat.entries)
+        if cko_is_commit is yes then
+            set cko_updated to update_head(cko_repo, cko_id)
+            if cko_updated.ok is no then
+                give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: cko_updated.message}
+            end
+        end
+        give back {ok: yes, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: ""}
+    end
+
+    to restore_tree(rst_repo, rst_tree_id, rst_target)
+        give back checkout(rst_repo, rst_tree_id, rst_target)
+    end
+
+    // ---- history and status ------------------------------------------------
+
+    to history(lg_repo, lg_start)
+        set lg_current to lg_start
+        if lg_current is nothing then
+            set lg_head to head_commit(lg_repo)
+            if lg_head.ok is no then
+                give back {ok: no, commits: [], message: lg_head.message}
+            end
+            set lg_current to lg_head.id
+        end
+        set lg_commits to []
+        set lg_seen to []
+        while lg_current is not nothing
+            if lg_current is in lg_seen then
+                set lg_current to nothing
+            else
+                set lg_seen to push(lg_seen, lg_current)
+                set lg_read to read_commit(lg_repo, lg_current)
+                if lg_read.ok is no then
+                    give back {ok: no, commits: lg_commits, message: lg_read.message}
+                end
+                set lg_commits to push(lg_commits, {id: lg_current, tree: lg_read.commit.tree, parents: lg_read.commit.parents, author: lg_read.commit.author, committer: lg_read.commit.committer, message: lg_read.commit.message})
+                if length(lg_read.commit.parents) > 0 then
+                    set lg_current to lg_read.commit.parents[0]
+                else
+                    set lg_current to nothing
+                end
+            end
+        end
+        give back {ok: yes, commits: lg_commits, message: ""}
+    end
+
+    to find_entry_by_path(feb_entries, feb_path)
+        for each feb_entry in feb_entries
+            if feb_entry.path is feb_path then
+                give back feb_entry
+            end
+        end
+        give back nothing
+    end
+
+    to find_file_by_path(ffb_files, ffb_path)
+        for each ffb_file in ffb_files
+            if ffb_file.path is ffb_path then
+                give back ffb_file
+            end
+        end
+        give back nothing
+    end
+
+    to status(sts_repo)
+        set sts_head to head_commit(sts_repo)
+        if sts_head.ok is no then
+            give back {ok: no, head: nothing, changed: [], missing: [], untracked: [], clean: no, message: sts_head.message}
+        end
+        set sts_committed to []
+        if sts_head.id is not nothing then
+            set sts_read to read_commit(sts_repo, sts_head.id)
+            if sts_read.ok is no then
+                give back {ok: no, head: sts_head.id, changed: [], missing: [], untracked: [], clean: no, message: sts_read.message}
+            end
+            set sts_flat to flatten_tree(sts_repo, sts_read.commit.tree)
+            if sts_flat.ok is no then
+                give back {ok: no, head: sts_head.id, changed: [], missing: [], untracked: [], clean: no, message: sts_flat.message}
+            end
+            set sts_committed to sts_flat.entries
+        end
+        set sts_scan to scan_work_tree(sts_repo.work_tree)
+        if sts_scan.ok is no then
+            give back {ok: no, head: sts_head.id, changed: [], missing: [], untracked: [], clean: no, message: sts_scan.message}
+        end
+        set sts_changed to []
+        set sts_untracked to []
+        for each sts_file in sts_scan.files
+            set sts_blob_id to object_id({type: OBJECT_BLOB, content: sts_file.content})
+            set sts_existing to find_entry_by_path(sts_committed, sts_file.path)
+            if sts_existing is nothing then
+                set sts_untracked to push(sts_untracked, sts_file.path)
+            else if sts_existing.id is not sts_blob_id then
+                set sts_changed to push(sts_changed, sts_file.path)
+            end
+        end
+        set sts_missing to []
+        for each sts_entry in sts_committed
+            if sts_entry.type is not OBJECT_TREE then
+                if find_file_by_path(sts_scan.files, sts_entry.path) is nothing then
+                    set sts_missing to push(sts_missing, sts_entry.path)
+                end
+            end
+        end
+        set sts_clean to no
+        if length(sts_changed) is 0 and length(sts_missing) is 0 and length(sts_untracked) is 0 then
+            set sts_clean to yes
+        end
+        give back {ok: yes, head: sts_head.id, changed: sort(sts_changed), missing: sort(sts_missing), untracked: sort(sts_untracked), clean: sts_clean, message: ""}
+    end
+
+    // ---- formatting ---------------------------------------------------------
+
+    to short_id(shd_id)
+        if not is_text(shd_id) then
+            give back ""
+        end
+        if length(shd_id) <= 7 then
+            give back shd_id
+        end
+        give back text.slice(shd_id, 0, 7)
+    end
+
+    to format_object(fob_object)
+        if fob_object.type is OBJECT_BLOB then
+            give back fob_object.content
+        end
+        if fob_object.type is OBJECT_TREE then
+            set fob_lines to []
+            for each fob_entry in fob_object.entries
+                set fob_lines to push(fob_lines, fob_entry.mode + " " + tree_kind(fob_entry.mode) + " " + fob_entry.id + "\t" + fob_entry.name)
+            end
+            give back join(fob_lines, "\n")
+        end
+        if fob_object.type is OBJECT_COMMIT then
+            give back commit_body(fob_object)
+        end
+        give back json.stringify(fob_object)
+    end
+
+    to format_commit(fcm_id, fcm_commit)
+        set fcm_name to "Redblue"
+        set fcm_email to "redblue@example.invalid"
+        set fcm_time to 0
+        if is_record(fcm_commit.author) then
+            if is_text(fcm_commit.author.name) then
+                set fcm_name to fcm_commit.author.name
+            end
+            if is_text(fcm_commit.author.email) then
+                set fcm_email to fcm_commit.author.email
+            end
+            if is_number(fcm_commit.author.time) then
+                set fcm_time to floor(fcm_commit.author.time)
+            end
+        end
+        set fcm_text to "commit " + fcm_id + "\n"
+        if length(fcm_commit.parents) > 0 then
+            set fcm_text to fcm_text + "Parents:"
+            for each fcm_parent in fcm_commit.parents
+                set fcm_text to fcm_text + " " + short_id(fcm_parent)
+            end
+            set fcm_text to fcm_text + "\n"
+        end
+        set fcm_text to fcm_text + "Author: " + fcm_name + " <" + fcm_email + ">\n"
+        set fcm_text to fcm_text + "Date:   " + time_format(fcm_time, "%Y-%m-%d %H:%M:%S") + "\n\n"
+        set fcm_text to fcm_text + fcm_commit.message
+        give back fcm_text
+    end
+
+    to format_status(fst_status)
+        set fst_lines to []
+        for each fst_path in fst_status.changed
+            set fst_lines to push(fst_lines, "modified:   " + fst_path)
+        end
+        for each fst_path in fst_status.missing
+            set fst_lines to push(fst_lines, "deleted:    " + fst_path)
+        end
+        for each fst_path in fst_status.untracked
+            set fst_lines to push(fst_lines, "untracked:  " + fst_path)
+        end
+        if length(fst_lines) is 0 then
+            give back "nothing to commit, working tree clean"
+        end
+        give back join(fst_lines, "\n")
+    end
+
+    // ---- command line helpers ----------------------------------------------
+
+    to command_error(cer_message)
+        give back {ok: no, output: "", message: cer_message, changed: no}
+    end
+
+    to command_success(csu_output, csu_changed)
+        give back {ok: yes, output: csu_output, message: "", changed: csu_changed}
+    end
+
+    to usage(usg_placeholder)
+        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p] ID           Show an object type, size or content\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID]                         Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status                           Compare HEAD with the work tree\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  rev-parse NAME                   Resolve a ref, HEAD or object id\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
+    end
+
+    to cli_hash_object(cho_repo, cho_args)
+        set cho_write to no
+        set cho_text_set to no
+        set cho_text to ""
+        set cho_file to ""
+        set cho_index to 0
+        while cho_index < length(cho_args)
+            set cho_token to cho_args[cho_index]
+            if cho_token is "-w" then
+                set cho_write to yes
+                set cho_index to cho_index + 1
+            else if cho_token is "--text" then
+                if cho_index + 1 >= length(cho_args) then
+                    give back command_error("--text needs a value.")
+                end
+                set cho_text to cho_args[cho_index + 1]
+                set cho_text_set to yes
+                set cho_index to cho_index + 2
+            else if starts_with(cho_token, "-") then
+                give back command_error("Unknown hash-object option: " + cho_token)
+            else
+                if cho_file is not "" then
+                    give back command_error("hash-object accepts one file.")
+                end
+                set cho_file to cho_token
+                set cho_index to cho_index + 1
+            end
+        end
+        if cho_text_set is yes and cho_file is not "" then
+            give back command_error("Use either --text or a file, not both.")
+        end
+        if cho_text_set is no and cho_file is "" then
+            give back command_error("hash-object needs a file or --text.")
+        end
+        if cho_text_set is no then
+            try
+                set cho_text to files.read(cho_file)
+            catch error of Error cho_problem
+                give back command_error("Cannot read " + cho_file + ": " + cho_problem.message)
+            end
+        end
+        if cho_write is yes then
+            set cho_written to write_blob(cho_repo, cho_text)
+            if cho_written.ok is no then
+                give back command_error(cho_written.message)
+            end
+            give back command_success(cho_written.id, yes)
+        end
+        give back command_success(object_id({type: OBJECT_BLOB, content: cho_text}), no)
+    end
+
+    to cli_cat_file(ccf_repo, ccf_args)
+        if length(ccf_args) is 0 then
+            give back command_error("cat-file needs an object id.")
+        end
+        set ccf_mode to "pretty"
+        set ccf_id to ccf_args[0]
+        if ccf_args[0] is "-t" or ccf_args[0] is "-s" or ccf_args[0] is "-p" then
+            if length(ccf_args) < 2 then
+                give back command_error("cat-file " + ccf_args[0] + " needs an object id.")
+            end
+            set ccf_mode to ccf_args[0]
+            set ccf_id to ccf_args[1]
+        end
+        set ccf_read to read_object(ccf_repo, ccf_id)
+        if ccf_read.ok is no then
+            give back command_error(ccf_read.message)
+        end
+        if ccf_mode is "-t" then
+            give back command_success(ccf_read.obj.type, no)
+        end
+        if ccf_mode is "-s" then
+            give back command_success(to_text(object_size(ccf_read.obj)), no)
+        end
+        give back command_success(format_object(ccf_read.obj), no)
+    end
+
+    to cli_write_tree(cwt_repo, cwt_args)
+        set cwt_entries to []
+        set cwt_index to 0
+        while cwt_index < length(cwt_args)
+            set cwt_token to cwt_args[cwt_index]
+            if cwt_token is "--entry" then
+                set cwt_index to cwt_index + 1
+            end
+            if cwt_index + 2 >= length(cwt_args) then
+                give back command_error("write-tree entries need MODE NAME ID.")
+            end
+            set cwt_entries to push(cwt_entries, {mode: cwt_args[cwt_index], name: cwt_args[cwt_index + 1], id: cwt_args[cwt_index + 2]})
+            set cwt_index to cwt_index + 3
+        end
+        set cwt_written to write_tree(cwt_repo, cwt_entries)
+        if cwt_written.ok is no then
+            give back command_error(cwt_written.message)
+        end
+        give back command_success(cwt_written.id, yes)
+    end
+
+    to cli_ls_tree(clt_repo, clt_args)
+        set clt_recursive to no
+        set clt_id to ""
+        set clt_index to 0
+        while clt_index < length(clt_args)
+            set clt_token to clt_args[clt_index]
+            if clt_token is "-r" then
+                set clt_recursive to yes
+            else if starts_with(clt_token, "-") then
+                give back command_error("Unknown ls-tree option: " + clt_token)
+            else if clt_id is "" then
+                set clt_id to clt_token
+            else
+                give back command_error("ls-tree accepts one tree id.")
+            end
+            set clt_index to clt_index + 1
+        end
+        if clt_id is "" then
+            give back command_error("ls-tree needs a tree id.")
+        end
+        if clt_recursive is yes then
+            set clt_flat to flatten_tree(clt_repo, clt_id)
+            if clt_flat.ok is no then
+                give back command_error(clt_flat.message)
+            end
+            set clt_lines to []
+            for each clt_entry in clt_flat.entries
+                set clt_lines to push(clt_lines, clt_entry.mode + " " + clt_entry.type + " " + clt_entry.id + "\t" + clt_entry.path)
+            end
+            give back command_success(join(clt_lines, "\n"), no)
+        end
+        set clt_read to read_tree(clt_repo, clt_id)
+        if clt_read.ok is no then
+            give back command_error(clt_read.message)
+        end
+        set clt_lines to []
+        for each clt_entry in clt_read.entries
+            set clt_lines to push(clt_lines, clt_entry.mode + " " + tree_kind(clt_entry.mode) + " " + clt_entry.id + "\t" + clt_entry.name)
+        end
+        give back command_success(join(clt_lines, "\n"), no)
+    end
+
+    to cli_commit_tree(cct_repo, cct_args)
+        set cct_tree to ""
+        set cct_parents to []
+        set cct_message to ""
+        set cct_message_set to no
+        set cct_author to DEFAULT_AUTHOR
+        set cct_timestamp to nothing
+        set cct_index to 0
+        while cct_index < length(cct_args)
+            set cct_token to cct_args[cct_index]
+            if cct_token is "-p" then
+                if cct_index + 1 >= length(cct_args) then
+                    give back command_error("-p needs a parent id.")
+                end
+                set cct_parents to push(cct_parents, cct_args[cct_index + 1])
+                set cct_index to cct_index + 2
+            else if cct_token is "-m" then
+                if cct_index + 1 >= length(cct_args) then
+                    give back command_error("-m needs a message.")
+                end
+                set cct_message to cct_args[cct_index + 1]
+                set cct_message_set to yes
+                set cct_index to cct_index + 2
+            else if cct_token is "--author" then
+                if cct_index + 1 >= length(cct_args) then
+                    give back command_error("--author needs a value.")
+                end
+                set cct_author to cct_args[cct_index + 1]
+                set cct_index to cct_index + 2
+            else if cct_token is "--time" then
+                if cct_index + 1 >= length(cct_args) then
+                    give back command_error("--time needs a number.")
+                end
+                set cct_timestamp to number_or_nothing(cct_args[cct_index + 1])
+                if cct_timestamp is nothing then
+                    give back command_error("--time must be a number.")
+                end
+                set cct_index to cct_index + 2
+            else if starts_with(cct_token, "-") then
+                give back command_error("Unknown commit-tree option: " + cct_token)
+            else if cct_tree is "" then
+                set cct_tree to cct_token
+                set cct_index to cct_index + 1
+            else
+                give back command_error("commit-tree accepts one tree id.")
+            end
+        end
+        if cct_tree is "" then
+            give back command_error("commit-tree needs a tree id.")
+        end
+        if cct_message_set is no then
+            give back command_error("commit-tree needs -m MESSAGE.")
+        end
+        set cct_written to write_commit(cct_repo, cct_tree, cct_parents, cct_author, cct_message, cct_timestamp)
+        if cct_written.ok is no then
+            give back command_error(cct_written.message)
+        end
+        give back command_success(cct_written.id, yes)
+    end
+
+    to cli_commit(ccm_repo, ccm_args)
+        set ccm_message to ""
+        set ccm_message_set to no
+        set ccm_author to DEFAULT_AUTHOR
+        set ccm_timestamp to nothing
+        set ccm_tree to ""
+        set ccm_index to 0
+        while ccm_index < length(ccm_args)
+            set ccm_token to ccm_args[ccm_index]
+            if ccm_token is "-m" then
+                if ccm_index + 1 >= length(ccm_args) then
+                    give back command_error("-m needs a message.")
+                end
+                set ccm_message to ccm_args[ccm_index + 1]
+                set ccm_message_set to yes
+                set ccm_index to ccm_index + 2
+            else if ccm_token is "--author" then
+                if ccm_index + 1 >= length(ccm_args) then
+                    give back command_error("--author needs a value.")
+                end
+                set ccm_author to ccm_args[ccm_index + 1]
+                set ccm_index to ccm_index + 2
+            else if ccm_token is "--time" then
+                if ccm_index + 1 >= length(ccm_args) then
+                    give back command_error("--time needs a number.")
+                end
+                set ccm_timestamp to number_or_nothing(ccm_args[ccm_index + 1])
+                if ccm_timestamp is nothing then
+                    give back command_error("--time must be a number.")
+                end
+                set ccm_index to ccm_index + 2
+            else if ccm_token is "--tree" then
+                if ccm_index + 1 >= length(ccm_args) then
+                    give back command_error("--tree needs a tree id.")
+                end
+                set ccm_tree to ccm_args[ccm_index + 1]
+                set ccm_index to ccm_index + 2
+            else
+                give back command_error("Unknown commit option: " + ccm_token)
+            end
+        end
+        if ccm_message_set is no then
+            give back command_error("commit needs -m MESSAGE.")
+        end
+        if ccm_tree is "" then
+            set ccm_result to commit(ccm_repo, ccm_message, ccm_author, ccm_timestamp)
+            if ccm_result.ok is no then
+                give back command_error(ccm_result.message)
+            end
+            give back command_success("[" + head_ref(ccm_repo) + " " + short_id(ccm_result.id) + "] " + ccm_message, yes)
+        end
+        set ccm_parents to []
+        set ccm_head to head_commit(ccm_repo)
+        if ccm_head.ok is yes and ccm_head.id is not nothing then
+            set ccm_parents to [ccm_head.id]
+        end
+        set ccm_written to write_commit(ccm_repo, ccm_tree, ccm_parents, ccm_author, ccm_message, ccm_timestamp)
+        if ccm_written.ok is no then
+            give back command_error(ccm_written.message)
+        end
+        set ccm_updated to update_head(ccm_repo, ccm_written.id)
+        if ccm_updated.ok is no then
+            give back command_error(ccm_updated.message)
+        end
+        set ccm_flat to flatten_tree(ccm_repo, ccm_tree)
+        if ccm_flat.ok is yes then
+            write_index(ccm_repo, ccm_flat.entries)
+        end
+        give back command_success("[" + head_ref(ccm_repo) + " " + short_id(ccm_written.id) + "] " + ccm_message, yes)
+    end
+
+    to cli_log(clg_repo, clg_args)
+        set clg_start to nothing
+        if length(clg_args) > 0 then
+            set clg_start to clg_args[0]
+        end
+        set clg_history to history(clg_repo, clg_start)
+        if clg_history.ok is no then
+            give back command_error(clg_history.message)
+        end
+        if length(clg_history.commits) is 0 then
+            give back command_success("No commits.", no)
+        end
+        set clg_texts to []
+        for each clg_commit in clg_history.commits
+            set clg_texts to push(clg_texts, format_commit(clg_commit.id, clg_commit))
+        end
+        give back command_success(join(clg_texts, "\n\n"), no)
+    end
+
+    to cli_checkout(cck_repo, cck_args)
+        set cck_id to ""
+        set cck_target to ""
+        set cck_index to 0
+        while cck_index < length(cck_args)
+            set cck_token to cck_args[cck_index]
+            if cck_token is "--target" or cck_token is "-C" then
+                if cck_index + 1 >= length(cck_args) then
+                    give back command_error(cck_token + " needs a directory.")
+                end
+                set cck_target to cck_args[cck_index + 1]
+                set cck_index to cck_index + 2
+            else if starts_with(cck_token, "-") then
+                give back command_error("Unknown checkout option: " + cck_token)
+            else if cck_id is "" then
+                set cck_id to cck_token
+                set cck_index to cck_index + 1
+            else
+                give back command_error("checkout accepts one commit or tree id.")
+            end
+        end
+        if cck_id is "" then
+            give back command_error("checkout needs a commit or tree id.")
+        end
+        set cck_result to checkout(cck_repo, cck_id, cck_target)
+        if cck_result.ok is no then
+            give back command_error(cck_result.message)
+        end
+        give back command_success("Checked out " + short_id(cck_id) + " (" + to_text(cck_result.files) + " files) into " + cck_result.target + ".", yes)
+    end
+
+    to cli_status(cst_repo, cst_args)
+        set cst_result to status(cst_repo)
+        if cst_result.ok is no then
+            give back command_error(cst_result.message)
+        end
+        give back command_success(format_status(cst_result), no)
+    end
+
+    to cli_refs(crf_repo, crf_args)
+        set crf_list to list_refs(crf_repo)
+        if crf_list.ok is no then
+            give back command_error(crf_list.message)
+        end
+        set crf_lines to []
+        set crf_head to head_commit(crf_repo)
+        if crf_head.ok is yes and crf_head.id is not nothing then
+            set crf_lines to push(crf_lines, crf_head.id + " HEAD (" + head_ref(crf_repo) + ")")
+        end
+        for each crf_ref in crf_list.refs
+            set crf_lines to push(crf_lines, crf_ref.id + " " + crf_ref.name)
+        end
+        give back command_success(join(crf_lines, "\n"), no)
+    end
+
+    to cli_branch(cbr_repo, cbr_args)
+        if length(cbr_args) is 0 then
+            set cbr_list to list_refs(cbr_repo)
+            if cbr_list.ok is no then
+                give back command_error(cbr_list.message)
+            end
+            set cbr_lines to []
+            set cbr_current to head_ref(cbr_repo)
+            for each cbr_ref in cbr_list.refs
+                if starts_with(cbr_ref.name, "refs/heads/") then
+                    set cbr_name to text.slice(cbr_ref.name, length("refs/heads/"), length(cbr_ref.name) - length("refs/heads/"))
+                    set cbr_prefix to "  "
+                    if cbr_ref.name is cbr_current then
+                        set cbr_prefix to "* "
+                    end
+                    set cbr_lines to push(cbr_lines, cbr_prefix + cbr_name)
+                end
+            end
+            give back command_success(join(cbr_lines, "\n"), no)
+        end
+        set cbr_name to cbr_args[0]
+        set cbr_head to head_commit(cbr_repo)
+        if cbr_head.ok is no then
+            give back command_error(cbr_head.message)
+        end
+        if cbr_head.id is nothing then
+            give back command_error("Cannot create a branch before the first commit.")
+        end
+        set cbr_saved to ref_set(cbr_repo, "refs/heads/" + cbr_name, cbr_head.id)
+        if cbr_saved.ok is no then
+            give back command_error(cbr_saved.message)
+        end
+        give back command_success("Created branch " + cbr_name + " at " + short_id(cbr_head.id) + ".", yes)
+    end
+
+    to cli_rev_parse(crp_repo, crp_args)
+        if length(crp_args) is 0 then
+            give back command_error("rev-parse needs a ref, HEAD or object id.")
+        end
+        set crp_resolved to resolve_ref(crp_repo, crp_args[0])
+        if crp_resolved.ok is no then
+            give back command_error(crp_resolved.message)
+        end
+        if crp_resolved.id is nothing then
+            give back command_error("Ref has no commit: " + crp_args[0])
+        end
+        give back command_success(crp_resolved.id, no)
+    end
+
+    // ---- command dispatch ---------------------------------------------------
+
+    to run_command(rcm_root, rcm_arguments)
+        if length(rcm_arguments) is 0 then
+            give back command_error("No command. Try 'help'.")
+        end
+        set rcm_command to lowercase(rcm_arguments[0])
+        set rcm_rest to skip(rcm_arguments, 1)
+        if rcm_command is "help" or rcm_command is "--help" or rcm_command is "-h" then
+            give back command_success(usage(0), no)
+        end
+        if rcm_command is "init" then
+            set rcm_target to rcm_root
+            if length(rcm_rest) > 0 then
+                set rcm_target to rcm_rest[0]
+            end
+            set rcm_initialized to init(rcm_target)
+            if rcm_initialized.ok is no then
+                give back command_error(rcm_initialized.message)
+            end
+            if rcm_initialized.created is yes then
+                give back command_success("Initialized app-git repository at " + rcm_target + ".", yes)
+            end
+            give back command_success("Repository already exists at " + rcm_target + ".", no)
+        end
+        set rcm_opened to open_repo(rcm_root)
+        if rcm_opened.ok is no then
+            give back command_error(rcm_opened.message)
+        end
+        set rcm_repo to rcm_opened.repo
+        if rcm_command is "hash-object" then
+            give back cli_hash_object(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "cat-file" or rcm_command is "show" then
+            give back cli_cat_file(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "write-tree" then
+            give back cli_write_tree(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "ls-tree" then
+            give back cli_ls_tree(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "commit-tree" then
+            give back cli_commit_tree(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "commit" then
+            give back cli_commit(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "log" then
+            give back cli_log(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "checkout" then
+            give back cli_checkout(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "status" then
+            give back cli_status(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "refs" or rcm_command is "show-ref" then
+            give back cli_refs(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "branch" then
+            give back cli_branch(rcm_repo, rcm_rest)
+        end
+        if rcm_command is "rev-parse" then
+            give back cli_rev_parse(rcm_repo, rcm_rest)
+        end
+        give back command_error("Unknown command '" + rcm_command + "'. Try 'help'.")
+    end
+
+    to main(mna_arguments)
+        set mna_root to "."
+        set mna_args to mna_arguments
+        if length(mna_args) >= 2 then
+            if mna_args[0] is "--repo" or mna_args[0] is "-C" then
+                set mna_root to mna_args[1]
+                set mna_args to skip(mna_args, 2)
+            end
+        end
+        set mna_result to run_command(mna_root, mna_args)
+        if mna_result.ok is yes then
+            if mna_result.output is not "" then
+                say mna_result.output
+            end
+        else
+            console.error("Error: " + mna_result.message)
+        end
+    end
+
+    export all
+end
+
+AppGit.main(sys.argv())
