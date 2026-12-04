@@ -1,0 +1,4 @@
+[package]
+name = "api_tester"
+version = "0.1.0"
+description = "HTTP request runner, response formatter and assertion suite"
