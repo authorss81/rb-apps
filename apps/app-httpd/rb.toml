@@ -1,0 +1,4 @@
+[package]
+name = "app_httpd"
+version = "0.1.0"
+description = "HTTP/1.1 micro web router, static asset server and JSON request handler"
