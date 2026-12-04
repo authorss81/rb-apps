@@ -1,0 +1,117 @@
+# app-ssg
+
+A small, deterministic static site generator written in pure Redblue. It reads
+Markdown files with optional YAML-style frontmatter, renders them to clean HTML,
+and wraps each page in a template.
+
+## Features
+
+- Markdown blocks: headings, paragraphs, block quotes, nested lists, fenced and
+  indented code, thematic breaks, setext headings and hard line breaks.
+- Inline Markdown: emphasis, strong emphasis, code spans, escapes, links,
+  images, autolinks and HTML escaping.
+- Frontmatter values: text, quoted text, numbers, booleans, null/nothing, inline
+  lists and block lists. Comments and CRLF input are supported.
+- Templates: escaped `{{ value }}` and raw `{{{ value }}}` interpolation,
+  nested lookups, `{% if %}`, `{% else %}`, `{% for %}`, `{% include %}` and
+  `{# comments #}`.
+- Template expressions: comparisons, `and`, `or`, `not`, `in`, parentheses and
+  filters such as `upper`, `lower`, `trim`, `escape`, `length`, `default`,
+  `join`, `first`, `last` and `reverse`.
+- Page defaults derived from filenames: title, slug, date, output path and URL.
+- Draft filtering, per-page layouts, site values and deterministic slug-sorted
+  output.
+
+## Layout
+
+- `src/app-ssg.rb` - frontmatter parser, Markdown renderer, template engine,
+  site builder and CLI.
+- `modules/AppSsg.rb` and `src/modules/AppSsg.rb` - import links so
+  `import AppSsg` resolves from the project root and from `src/`.
+- `tests/app-ssg_test.rb` - deterministic unit and integration tests.
+- `tests/fixtures/` - content, layout and output fixtures used by the tests.
+- `redblue.manifest` / `rb.toml` - project metadata.
+
+## Run
+
+From `apps/app-ssg`:
+
+```sh
+rb run src/app-ssg.rb build --content content --output public --layout layout.html
+rb run src/app-ssg.rb render content/index.md --layout layout.html
+rb run src/app-ssg.rb --help
+rb test
+```
+
+`build` accepts `--content DIR`, `--output DIR`, `--layout FILE`, `--drafts`,
+`--dry-run` and repeated `--site KEY=VALUE` options. `render` accepts a Markdown
+file and an optional `--layout FILE`.
+
+The output directory must already exist because Redblue has no directory
+creation API; the builder reports a clear error instead of creating it.
+
+## Content
+
+A content file may start with a frontmatter block:
+
+```markdown
+---
+title: Hello World
+date: 2024-01-02
+tags: [intro, redblue]
+draft: no
+---
+# Hello
+
+This is **Markdown**.
+```
+
+The builder derives `title`, `slug`, `date`, `output` and `url` when they are
+missing. Files named like `2024-01-02-first-post.md` take their date from the
+filename.
+
+## Template API
+
+The builder exposes these values while rendering a layout:
+
+- `page` - the page frontmatter plus `content`, `slug`, `output`, `url`,
+  `source` and `filename`.
+- `content` - the rendered Markdown body.
+- `site` - values passed through `--site` or the `site` build option.
+- `pages` - the list of page records, sorted by slug.
+
+```html
+<!doctype html>
+<html>
+<body>
+  <h1>{{ page.title }}</h1>
+  {{{ content }}}
+  <ul>
+    {% for item in pages %}
+      <li><a href="{{ item.url }}">{{ item.title }}</a></li>
+    {% endfor %}
+  </ul>
+</body>
+</html>
+```
+
+## Module API
+
+```redblue
+import AppSsg
+
+set parsed to AppSsg.parse_frontmatter("---\ntitle: Hi\n---\n# Body\n")
+set html to AppSsg.render_markdown(parsed.body)
+
+set context to AppSsg.map_new(nothing)
+set context to AppSsg.map_put(context, "content", html)
+set rendered to AppSsg.render_template("{{{ content }}}", context, nothing)
+
+set built to AppSsg.build_site({
+    content_dir: "content",
+    output_dir: "public",
+    layout: "layout.html",
+    drafts: no,
+    write: yes
+})
+```

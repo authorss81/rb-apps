@@ -1,0 +1,4 @@
+[package]
+name = "app-ssg"
+version = "0.1.0"
+description = "Pure-Redblue static site generator with frontmatter, templates and clean HTML"
