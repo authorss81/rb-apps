@@ -1,0 +1,4 @@
+[package]
+name = "app_lsp"
+version = "0.1.0"
+description = "Stdio JSON-RPC language server prototype with diagnostics and document outlines"
