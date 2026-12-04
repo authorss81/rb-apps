@@ -1,0 +1,115 @@
+
+module MarkdownHtml
+
+    to render_block(f0_block)
+        import MarkdownInline
+        import MarkdownParser
+        if f0_block.type is "heading" then
+            set f0_tag to "h" + to_text(f0_block.level)
+            give back "<" + f0_tag + " id=\"" + MarkdownInline.escape_html(f0_block.slug) + "\">" + MarkdownInline.render(f0_block.inlines) + "</" + f0_tag + ">"
+        end
+        if f0_block.type is "paragraph" then
+            give back "<p>" + MarkdownInline.render(f0_block.inlines) + "</p>"
+        end
+        if f0_block.type is "code" then
+            set f0_class_attr to ""
+            if f0_block.language is not "" then
+                set f0_class_attr to " class=\"language-" + MarkdownInline.escape_html(f0_block.language) + "\""
+            end
+            give back "<pre><code" + f0_class_attr + ">" + MarkdownInline.escape_html(f0_block.text) + "</code></pre>"
+        end
+        if f0_block.type is "blockquote" then
+            give back "<blockquote><p>" + MarkdownInline.render(f0_block.inlines) + "</p></blockquote>"
+        end
+        if f0_block.type is "list" then
+            set f0_tag to "ul"
+            set f0_start_attr to ""
+            if f0_block.ordered is yes then
+                set f0_tag to "ol"
+                if f0_block.start is not 1 then
+                    set f0_start_attr to " start=\"" + to_text(f0_block.start) + "\""
+                end
+            end
+            set f0_items_html to ""
+            for each f0_item in f0_block.items
+                set f0_items_html to f0_items_html + "<li>" + MarkdownInline.render(f0_item.inlines) + "</li>"
+            end
+            give back "<" + f0_tag + f0_start_attr + ">" + f0_items_html + "</" + f0_tag + ">"
+        end
+        if f0_block.type is "hr" then
+            give back "<hr>"
+        end
+        give back ""
+    end
+
+    to render_fragment(f1_value)
+        import MarkdownInline
+        import MarkdownParser
+        set f1_document to f1_value
+        if is_text(f1_value) then
+            set f1_document to MarkdownParser.parse(f1_value)
+        end
+        set f1_parts to []
+        for each f1_block in f1_document.blocks
+            set f1_rendered to MarkdownHtml.render_block(f1_block)
+            if f1_rendered is not "" then
+                set f1_parts to push(f1_parts, f1_rendered)
+            end
+        end
+        give back join(f1_parts, "\n")
+    end
+
+    to document_title(f2_document)
+        import MarkdownInline
+        import MarkdownParser
+        for each f2_heading in f2_document.outline
+            if f2_heading.level is 1 then
+                give back f2_heading.text
+            end
+        end
+        for each f2_heading in f2_document.outline
+            give back f2_heading.text
+        end
+        give back "Markdown"
+    end
+
+    to render_document(f3_value, f3_title)
+        import MarkdownInline
+        import MarkdownParser
+        set f3_document to f3_value
+        if is_text(f3_value) then
+            set f3_document to MarkdownParser.parse(f3_value)
+        end
+        set f3_page_title to f3_title
+        if f3_page_title is nothing or trim(to_text(f3_page_title)) is "" then
+            set f3_page_title to MarkdownHtml.document_title(f3_document)
+        end
+        set f3_lines to []
+        set f3_lines to push(f3_lines, "<!DOCTYPE html>")
+        set f3_lines to push(f3_lines, "<html lang=\"en\">")
+        set f3_lines to push(f3_lines, "<head>")
+        set f3_lines to push(f3_lines, "<meta charset=\"utf-8\">")
+        set f3_lines to push(f3_lines, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+        set f3_lines to push(f3_lines, "<title>" + MarkdownInline.escape_html(f3_page_title) + "</title>")
+        set f3_lines to push(f3_lines, "<style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;line-height:1.55;color:#1f2328}pre{background:#f6f8fa;padding:1rem;overflow:auto;border-radius:6px}code{font-family:ui-monospace,monospace}blockquote{border-left:4px solid #d0d7de;margin:0;padding-left:1rem;color:#57606a}table{border-collapse:collapse}td,th{border:1px solid #d0d7de;padding:.35rem .6rem}</style>")
+        set f3_lines to push(f3_lines, "</head>")
+        set f3_lines to push(f3_lines, "<body>")
+        set f3_lines to push(f3_lines, "<main>")
+        set f3_fragment to MarkdownHtml.render_fragment(f3_document)
+        if f3_fragment is not "" then
+            set f3_lines to push(f3_lines, f3_fragment)
+        end
+        set f3_lines to push(f3_lines, "</main>")
+        set f3_lines to push(f3_lines, "</body>")
+        set f3_lines to push(f3_lines, "</html>")
+        give back join(f3_lines, "\n")
+    end
+
+    to to_html(f4_value, f4_title)
+        import MarkdownInline
+        import MarkdownParser
+        give back MarkdownHtml.render_document(f4_value, f4_title)
+    end
+
+    export all
+end

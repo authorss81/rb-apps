@@ -1,0 +1,4 @@
+[package]
+name = "markdown_ide"
+version = "0.1.0"
+description = "Live terminal markdown editor with AST outline and HTML preview"

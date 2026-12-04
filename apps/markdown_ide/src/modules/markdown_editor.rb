@@ -1,0 +1,505 @@
+
+module MarkdownEditor
+
+    to safe_slice(f0_value, f0_start, f0_count)
+        import MarkdownParser
+        import MarkdownHtml
+        set f0_total to length(f0_value)
+        set f0_safe_start to f0_start
+        if f0_safe_start < 0 then
+            set f0_safe_start to 0
+        end
+        if f0_safe_start > f0_total then
+            set f0_safe_start to f0_total
+        end
+        set f0_safe_count to f0_count
+        if f0_safe_count < 0 then
+            set f0_safe_count to 0
+        end
+        if f0_safe_start + f0_safe_count > f0_total then
+            set f0_safe_count to f0_total - f0_safe_start
+        end
+        give back text.slice(f0_value, f0_safe_start, f0_safe_count)
+    end
+
+    to smaller(f1_left, f1_right)
+        import MarkdownParser
+        import MarkdownHtml
+        if f1_left < f1_right then
+            give back f1_left
+        end
+        give back f1_right
+    end
+
+    to lines_from_text(f2a_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set f2a_normalized to MarkdownParser.normalize(f2a_value)
+        if f2a_normalized is "" then
+            give back [""]
+        end
+        set f2a_lines to text.split(f2a_normalized, "\n")
+        if length(f2a_lines) > 1 and f2a_lines[length(f2a_lines) - 1] is "" then
+            set f2a_trimmed to []
+            set f2a_i to 0
+            while f2a_i < length(f2a_lines) - 1
+                set f2a_trimmed to push(f2a_trimmed, f2a_lines[f2a_i])
+                set f2a_i to f2a_i + 1
+            end
+            give back f2a_trimmed
+        end
+        give back f2a_lines
+    end
+
+    to new_editor(f2_value, f2_path)
+        import MarkdownParser
+        import MarkdownHtml
+        set f2_lines to MarkdownEditor.lines_from_text(f2_value)
+        give back {lines: f2_lines, cursor_line: 0, cursor_col: 0, path: f2_path, dirty: no, message: ""}
+    end
+
+    to text_of(f3_state)
+        import MarkdownParser
+        import MarkdownHtml
+        give back join(f3_state.lines, "\n")
+    end
+
+    to line_count(f4_state)
+        import MarkdownParser
+        import MarkdownHtml
+        give back length(f4_state.lines)
+    end
+
+    to current_line(f5_state)
+        import MarkdownParser
+        import MarkdownHtml
+        give back f5_state.lines[f5_state.cursor_line]
+    end
+
+    to character_count(f6_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set f6_total to 0
+        for each f6_line in f6_state.lines
+            set f6_total to f6_total + length(f6_line)
+        end
+        give back f6_total
+    end
+
+    to is_not_empty(f7_value)
+        import MarkdownParser
+        import MarkdownHtml
+        give back f7_value is not ""
+    end
+
+    to words_in(f8_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set f8_normalized to text.replace(f8_value, "\t", " ")
+        give back filter(text.split(f8_normalized, " "), is_not_empty)
+    end
+
+    to word_count(f9_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set f9_total to 0
+        for each f9_line in f9_state.lines
+            set f9_total to f9_total + length(MarkdownEditor.words_in(f9_line))
+        end
+        give back f9_total
+    end
+
+    to replace_line(f10_lines, f10_index, f10_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set f10_output to []
+        set f10_i to 0
+        while f10_i < length(f10_lines)
+            if f10_i is f10_index then
+                set f10_output to push(f10_output, f10_value)
+            else
+                set f10_output to push(f10_output, f10_lines[f10_i])
+            end
+            set f10_i to f10_i + 1
+        end
+        give back f10_output
+    end
+
+    to remove_line(f11_lines, f11_index)
+        import MarkdownParser
+        import MarkdownHtml
+        set f11_output to []
+        set f11_i to 0
+        while f11_i < length(f11_lines)
+            if f11_i is not f11_index then
+                set f11_output to push(f11_output, f11_lines[f11_i])
+            end
+            set f11_i to f11_i + 1
+        end
+        give back f11_output
+    end
+
+    to clamp_column(f12_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set f12_length_of_line to length(f12_state.lines[f12_state.cursor_line])
+        if f12_state.cursor_col > f12_length_of_line then
+            set f12_state.cursor_col to f12_length_of_line
+        end
+        if f12_state.cursor_col < 0 then
+            set f12_state.cursor_col to 0
+        end
+        give back f12_state
+    end
+
+    to goto_position(f13_state, f13_line_number, f13_column_number)
+        import MarkdownParser
+        import MarkdownHtml
+        set f13_target_line to f13_line_number - 1
+        if f13_target_line < 0 then
+            set f13_target_line to 0
+        end
+        if f13_target_line >= length(f13_state.lines) then
+            set f13_target_line to length(f13_state.lines) - 1
+        end
+        set f13_target_col to f13_column_number - 1
+        if f13_target_col < 0 then
+            set f13_target_col to 0
+        end
+        if f13_target_col > length(f13_state.lines[f13_target_line]) then
+            set f13_target_col to length(f13_state.lines[f13_target_line])
+        end
+        set f13_state.cursor_line to f13_target_line
+        set f13_state.cursor_col to f13_target_col
+        give back f13_state
+    end
+
+    to goto_line(f14_state, f14_line_number)
+        import MarkdownParser
+        import MarkdownHtml
+        give back MarkdownEditor.goto_position(f14_state, f14_line_number, f14_state.cursor_col + 1)
+    end
+
+    to move_left(f15_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if f15_state.cursor_col > 0 then
+            set f15_state.cursor_col to f15_state.cursor_col - 1
+        else if f15_state.cursor_line > 0 then
+            set f15_state.cursor_line to f15_state.cursor_line - 1
+            set f15_state.cursor_col to length(f15_state.lines[f15_state.cursor_line])
+        end
+        give back f15_state
+    end
+
+    to move_right(f16_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if f16_state.cursor_col < length(f16_state.lines[f16_state.cursor_line]) then
+            set f16_state.cursor_col to f16_state.cursor_col + 1
+        else if f16_state.cursor_line < length(f16_state.lines) - 1 then
+            set f16_state.cursor_line to f16_state.cursor_line + 1
+            set f16_state.cursor_col to 0
+        end
+        give back f16_state
+    end
+
+    to move_up(f17_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if f17_state.cursor_line > 0 then
+            set f17_state.cursor_line to f17_state.cursor_line - 1
+            give back MarkdownEditor.clamp_column(f17_state)
+        end
+        give back f17_state
+    end
+
+    to move_down(f18_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if f18_state.cursor_line < length(f18_state.lines) - 1 then
+            set f18_state.cursor_line to f18_state.cursor_line + 1
+            give back MarkdownEditor.clamp_column(f18_state)
+        end
+        give back f18_state
+    end
+
+    to move_line_start(f19_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set f19_state.cursor_col to 0
+        give back f19_state
+    end
+
+    to move_line_end(f20_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set f20_state.cursor_col to length(f20_state.lines[f20_state.cursor_line])
+        give back f20_state
+    end
+
+    to insert_text(f21_state, f21_value)
+        import MarkdownParser
+        import MarkdownHtml
+        if f21_value is "" then
+            give back f21_state
+        end
+        set f21_current to f21_state.lines[f21_state.cursor_line]
+        set f21_before to MarkdownEditor.safe_slice(f21_current, 0, f21_state.cursor_col)
+        set f21_after to MarkdownEditor.safe_slice(f21_current, f21_state.cursor_col, length(f21_current) - f21_state.cursor_col)
+        set f21_parts to text.split(f21_value, "\n")
+        set f21_output to []
+        set f21_i to 0
+        while f21_i < f21_state.cursor_line
+            set f21_output to push(f21_output, f21_state.lines[f21_i])
+            set f21_i to f21_i + 1
+        end
+        if length(f21_parts) is 1 then
+            set f21_output to push(f21_output, f21_before + f21_parts[0] + f21_after)
+        else
+            set f21_output to push(f21_output, f21_before + f21_parts[0])
+            set f21_part_index to 1
+            while f21_part_index < length(f21_parts) - 1
+                set f21_output to push(f21_output, f21_parts[f21_part_index])
+                set f21_part_index to f21_part_index + 1
+            end
+            set f21_last_part to f21_parts[length(f21_parts) - 1]
+            set f21_output to push(f21_output, f21_last_part + f21_after)
+        end
+        set f21_i to f21_state.cursor_line + 1
+        while f21_i < length(f21_state.lines)
+            set f21_output to push(f21_output, f21_state.lines[f21_i])
+            set f21_i to f21_i + 1
+        end
+        set f21_state.lines to f21_output
+        set f21_state.cursor_line to f21_state.cursor_line + length(f21_parts) - 1
+        if length(f21_parts) is 1 then
+            set f21_state.cursor_col to length(f21_before) + length(f21_parts[0])
+        else
+            set f21_last_part to f21_parts[length(f21_parts) - 1]
+            set f21_state.cursor_col to length(f21_last_part)
+        end
+        set f21_state.dirty to yes
+        set f21_state.message to "Inserted text"
+        give back f21_state
+    end
+
+    to insert_newline(f22_state)
+        import MarkdownParser
+        import MarkdownHtml
+        give back MarkdownEditor.insert_text(f22_state, "\n")
+    end
+
+    to backspace(f23_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if f23_state.cursor_col > 0 then
+            set f23_current to f23_state.lines[f23_state.cursor_line]
+            set f23_before to MarkdownEditor.safe_slice(f23_current, 0, f23_state.cursor_col - 1)
+            set f23_after to MarkdownEditor.safe_slice(f23_current, f23_state.cursor_col, length(f23_current) - f23_state.cursor_col)
+            set f23_state.lines to MarkdownEditor.replace_line(f23_state.lines, f23_state.cursor_line, f23_before + f23_after)
+            set f23_state.cursor_col to f23_state.cursor_col - 1
+            set f23_state.dirty to yes
+            set f23_state.message to "Deleted character"
+        else if f23_state.cursor_line > 0 then
+            set f23_previous_line to f23_state.lines[f23_state.cursor_line - 1]
+            set f23_current to f23_state.lines[f23_state.cursor_line]
+            set f23_merged to f23_previous_line + f23_current
+            set f23_output to []
+            set f23_i to 0
+            while f23_i < f23_state.cursor_line - 1
+                set f23_output to push(f23_output, f23_state.lines[f23_i])
+                set f23_i to f23_i + 1
+            end
+            set f23_output to push(f23_output, f23_merged)
+            set f23_i to f23_state.cursor_line + 1
+            while f23_i < length(f23_state.lines)
+                set f23_output to push(f23_output, f23_state.lines[f23_i])
+                set f23_i to f23_i + 1
+            end
+            set f23_state.lines to f23_output
+            set f23_state.cursor_line to f23_state.cursor_line - 1
+            set f23_state.cursor_col to length(f23_previous_line)
+            set f23_state.dirty to yes
+            set f23_state.message to "Joined lines"
+        end
+        give back f23_state
+    end
+
+    to delete_forward(f24_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set f24_current to f24_state.lines[f24_state.cursor_line]
+        if f24_state.cursor_col < length(f24_current) then
+            set f24_before to MarkdownEditor.safe_slice(f24_current, 0, f24_state.cursor_col)
+            set f24_after to MarkdownEditor.safe_slice(f24_current, f24_state.cursor_col + 1, length(f24_current) - f24_state.cursor_col - 1)
+            set f24_state.lines to MarkdownEditor.replace_line(f24_state.lines, f24_state.cursor_line, f24_before + f24_after)
+            set f24_state.dirty to yes
+            set f24_state.message to "Deleted character"
+        else if f24_state.cursor_line < length(f24_state.lines) - 1 then
+            set f24_merged to f24_current + f24_state.lines[f24_state.cursor_line + 1]
+            set f24_output to []
+            set f24_i to 0
+            while f24_i <= f24_state.cursor_line
+                set f24_output to push(f24_output, f24_state.lines[f24_i])
+                set f24_i to f24_i + 1
+            end
+            set f24_output to MarkdownEditor.replace_line(f24_output, f24_state.cursor_line, f24_merged)
+            set f24_i to f24_state.cursor_line + 2
+            while f24_i < length(f24_state.lines)
+                set f24_output to push(f24_output, f24_state.lines[f24_i])
+                set f24_i to f24_i + 1
+            end
+            set f24_state.lines to f24_output
+            set f24_state.dirty to yes
+            set f24_state.message to "Joined lines"
+        end
+        give back f24_state
+    end
+
+    to delete_line(f25_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if length(f25_state.lines) is 1 then
+            set f25_state.lines to [""]
+            set f25_state.cursor_line to 0
+            set f25_state.cursor_col to 0
+        else
+            set f25_state.lines to MarkdownEditor.remove_line(f25_state.lines, f25_state.cursor_line)
+            if f25_state.cursor_line >= length(f25_state.lines) then
+                set f25_state.cursor_line to length(f25_state.lines) - 1
+            end
+            give back MarkdownEditor.clamp_column(f25_state)
+        end
+        set f25_state.dirty to yes
+        set f25_state.message to "Deleted line"
+        give back f25_state
+    end
+
+    to open_line_below(f26_state, f26_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set f26_output to []
+        set f26_i to 0
+        while f26_i <= f26_state.cursor_line
+            set f26_output to push(f26_output, f26_state.lines[f26_i])
+            set f26_i to f26_i + 1
+        end
+        set f26_output to push(f26_output, f26_value)
+        set f26_i to f26_state.cursor_line + 1
+        while f26_i < length(f26_state.lines)
+            set f26_output to push(f26_output, f26_state.lines[f26_i])
+            set f26_i to f26_i + 1
+        end
+        set f26_state.lines to f26_output
+        set f26_state.cursor_line to f26_state.cursor_line + 1
+        set f26_state.cursor_col to length(f26_value)
+        set f26_state.dirty to yes
+        set f26_state.message to "Opened line below"
+        give back f26_state
+    end
+
+    to open_line_above(f27_state, f27_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set f27_output to []
+        set f27_i to 0
+        while f27_i < f27_state.cursor_line
+            set f27_output to push(f27_output, f27_state.lines[f27_i])
+            set f27_i to f27_i + 1
+        end
+        set f27_output to push(f27_output, f27_value)
+        set f27_i to f27_state.cursor_line
+        while f27_i < length(f27_state.lines)
+            set f27_output to push(f27_output, f27_state.lines[f27_i])
+            set f27_i to f27_i + 1
+        end
+        set f27_state.lines to f27_output
+        set f27_state.cursor_col to length(f27_value)
+        set f27_state.dirty to yes
+        set f27_state.message to "Opened line above"
+        give back f27_state
+    end
+
+    to set_current_line(f28_state, f28_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set f28_state.lines to MarkdownEditor.replace_line(f28_state.lines, f28_state.cursor_line, f28_value)
+        if f28_state.cursor_col > length(f28_value) then
+            set f28_state.cursor_col to length(f28_value)
+        end
+        set f28_state.dirty to yes
+        set f28_state.message to "Replaced line"
+        give back f28_state
+    end
+
+    to replace_text(f29_state, f29_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set f29_state.lines to MarkdownEditor.lines_from_text(f29_value)
+        set f29_state.cursor_line to 0
+        set f29_state.cursor_col to 0
+        set f29_state.dirty to yes
+        set f29_state.message to "Replaced document"
+        give back f29_state
+    end
+
+    to open_file(f30_path)
+        import MarkdownParser
+        import MarkdownHtml
+        try
+            set f30_content to ""
+            if files.exists(f30_path) then
+                set f30_content to files.read(f30_path)
+            end
+            give back {ok: yes, state: MarkdownEditor.new_editor(f30_content, f30_path), message: ""}
+        catch error of Error f30_problem
+            give back {ok: no, state: MarkdownEditor.new_editor("", f30_path), message: f30_problem.message}
+        end
+    end
+
+    to save_file(f31_state, f31_path)
+        import MarkdownParser
+        import MarkdownHtml
+        set f31_target to f31_path
+        if f31_target is nothing then
+            set f31_target to f31_state.path
+        end
+        if f31_target is nothing or trim(to_text(f31_target)) is "" then
+            give back {ok: no, state: f31_state, message: "No file path to save."}
+        end
+        try
+            files.write(f31_target, MarkdownEditor.text_of(f31_state))
+            set f31_state.path to f31_target
+            set f31_state.dirty to no
+            set f31_state.message to "Saved " + f31_target
+            give back {ok: yes, state: f31_state, message: ""}
+        catch error of Error f31_problem
+            give back {ok: no, state: f31_state, message: f31_problem.message}
+        end
+    end
+
+    to editor_document(f32_state)
+        import MarkdownParser
+        import MarkdownHtml
+        give back MarkdownParser.parse(MarkdownEditor.text_of(f32_state))
+    end
+
+    to editor_outline(f33_state)
+        import MarkdownParser
+        import MarkdownHtml
+        give back MarkdownEditor.editor_document(f33_state).outline
+    end
+
+    to editor_html(f34_state, f34_title)
+        import MarkdownParser
+        import MarkdownHtml
+        set f34_page_title to f34_title
+        if f34_page_title is nothing then
+            set f34_page_title to f34_state.path
+        end
+        give back MarkdownHtml.render_document(MarkdownEditor.editor_document(f34_state), f34_page_title)
+    end
+
+    export all
+end
