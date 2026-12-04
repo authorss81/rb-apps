@@ -1,0 +1,4 @@
+[package]
+name = "app-markdown"
+version = "0.1.0"
+description = "Pure-Redblue CommonMark parser and HTML emitter"
