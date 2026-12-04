@@ -1,0 +1,4 @@
+[package]
+name = "spreadsheet"
+version = "0.1.0"
+description = "Grid model, topological formula evaluator, terminal UI, and CSV import/export"
