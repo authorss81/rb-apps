@@ -12,10 +12,14 @@ refresh-token revocation store with reuse detection.
 - Rotating HS256 key ring: add/rotate/activate/retire/revoke/prune keys with
   bounded overlap windows for safe rotation, plus random-secret helpers and
   serialisation validation that rejects inconsistent timestamps and key ids.
+  Audit helpers expose stable SHA-256 key fingerprints and a redacted ring view
+  that is safe to log without leaking secret material.
 - Refresh-token store that persists only SHA-256 hashes of tokens, supports
   rotation, revocation (single/family/user), expiry, pruning, and reuse
   detection (reusing a rotated token revokes the whole family). Lookups compare
-  hashes in constant time and accept hex digests in either case.
+  hashes in constant time and accept hex digests in either case. Per-family
+  summaries report lifecycle counts and the latest generation without exposing
+  token digests.
 - Integrated service API: register, authenticate, login, refresh_session,
   revoke_session, verify_access, change_password, disable_user, enable_user,
   and find_user. Access tokens carry the login/refresh access TTL, and
@@ -66,6 +70,10 @@ expect RbAuth.signature_valid(ring, signed.token, "user:alice", 130, 60) to be y
 set added to RbAuth.add_random_key(RbAuth.new_key_ring(), "k1", 100)
 set rotated to RbAuth.rotate_random_key(added.ring, "k2", 120, 30)
 
+// Auditing without exposing secrets
+set fingerprint to RbAuth.key_fingerprint(added.key.secret)
+set safe_ring to RbAuth.redacted_key_ring(rotated.ring)
+
 // Refresh tokens
 set store to RbAuth.new_revocation_store()
 set issued to RbAuth.issue_refresh_token(store, "fam1", "alice", 100, 3600)
@@ -73,6 +81,8 @@ set rotated to RbAuth.rotate_refresh_token(issued.store, issued.token, 200, 3600
 // reuse of the old token revokes the whole family
 set reuse to RbAuth.rotate_refresh_token(rotated.store, issued.token, 210, 3600)
 // reuse.ok is no, reuse.reuse is yes
+set summary to RbAuth.refresh_family_summary(reuse.store, issued.family)
+// summary.active / summary.used / summary.revoked / summary.latest_generation
 ```
 
 ## Notes

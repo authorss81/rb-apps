@@ -879,3 +879,67 @@ test "retiring keys without a bounded expiry are rejected"
     set t_retiring to {version: 1, active: "", keys: [{id: "k1", secret: t_secret, status: "retiring", created_at: 100, activated_at: 100, expires_at: 0, rotated_from: ""}]}
     expect RbAuthKeys.rk_from_json(json.stringify(t_retiring)).ok to be no
 end
+
+// ---- production hardening: key audit and family summaries -----------------
+
+test "key fingerprints are stable non-reversible audit identifiers"
+    import RbAuth
+    import RbAuthKeys
+    set t_secret to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_other to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    expect RbAuth.key_fingerprint(t_secret) to be "4773d12e2371bb93"
+    expect RbAuth.key_fingerprint(uppercase(t_secret)) to be "4773d12e2371bb93"
+    expect RbAuth.key_fingerprint(t_secret) is not RbAuth.key_fingerprint(t_other) to be yes
+    expect length(RbAuth.key_fingerprint(t_secret)) to be 16
+    expect RbAuth.key_fingerprint("zz") to be ""
+    expect RbAuth.key_fingerprint("00112233") to be ""
+    expect RbAuthKeys.rk_fingerprint(t_secret) to be "4773d12e2371bb93"
+end
+test "redacted key rings expose fingerprints but never raw secrets"
+    import RbAuth
+    import RbAuthKeys
+    set t_secret to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_ring to RbAuth.add_key(RbAuth.new_key_ring(), "k1", t_secret, 100).ring
+    set t_ring to RbAuth.rotate_random_key(t_ring, "k2", 120, 30).ring
+    set t_view to RbAuth.redacted_key_ring(t_ring)
+    expect t_view.version to be 1
+    expect t_view.active to be "k2"
+    expect length(t_view.keys) to be 2
+    expect t_view.keys[0].fingerprint to be RbAuth.key_fingerprint(t_secret)
+    expect length(t_view.keys[0].fingerprint) to be 16
+    expect length(t_view.keys[1].fingerprint) to be 16
+    set t_text to json.stringify(t_view)
+    expect contains(t_text, t_secret) to be no
+    expect contains(t_text, t_ring.keys[1].secret) to be no
+    expect RbAuth.key_ring_has_fingerprint(t_ring, t_view.keys[0].fingerprint) to be yes
+    expect RbAuth.key_ring_has_fingerprint(t_ring, "0000000000000000") to be no
+    expect RbAuth.key_ring_has_fingerprint(t_ring, "") to be no
+    expect RbAuth.validate_key_ring(t_ring).ok to be yes
+end
+test "refresh family summaries count lifecycle states without token material"
+    import RbAuth
+    import RbAuthTokens
+    set t_store to RbAuth.new_revocation_store()
+    expect RbAuth.refresh_token_count(t_store) to be 0
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 60, "sum-1").store
+    set t_rotated to RbAuth.rotate_refresh_token_with_value(t_store, "sum-1", 110, 60, "sum-2")
+    set t_store to t_rotated.store
+    expect RbAuth.refresh_token_count(t_store) to be 2
+    set t_summary to RbAuth.refresh_family_summary(t_store, "fam1")
+    expect t_summary.ok to be yes
+    expect t_summary.family to be "fam1"
+    expect t_summary.total to be 2
+    expect t_summary.active to be 1
+    expect t_summary.used to be 1
+    expect t_summary.revoked to be 0
+    expect t_summary.latest_generation to be 2
+    expect contains(json.stringify(t_summary), RbAuthTokens.rt_hash("sum-1")) to be no
+    set t_revoked to RbAuth.revoke_token_family(t_store, "fam1", 120)
+    set t_after to RbAuth.refresh_family_summary(t_revoked.store, "fam1")
+    expect t_after.revoked to be 2
+    expect t_after.active to be 0
+    expect t_after.used to be 0
+    expect RbAuth.refresh_family_summary(t_store, "missing").ok to be no
+    expect RbAuth.refresh_family_summary(t_store, "").ok to be no
+    expect RbAuthTokens.rt_family_summary(t_store, 123).ok to be no
+end

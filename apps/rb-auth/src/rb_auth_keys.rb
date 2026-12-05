@@ -676,6 +676,53 @@ module RbAuthKeys
         give back rk_rotate(ring, new_id, rk_random_secret(), now, overlap_seconds)
     end
 
+    // ---- audit helpers --------------------------------------------------------
+
+    // A stable, non-reversible fingerprint lets operators correlate a key with
+    // its material in an external secret manager without persisting the secret
+    // itself.  Invalid material yields an empty fingerprint.
+    to rk_fingerprint(secret_hex)
+        import RbAuthCrypto
+        if not rk_valid_secret(secret_hex) then
+            give back ""
+        end
+        give back text.slice(hash.sha256(hex.decode(lowercase(secret_hex))), 0, 16)
+    end
+
+    // Produce a copy of the ring that is safe to log or return to an operator:
+    // every secret is replaced with its fingerprint and no raw key material is
+    // present.
+    to rk_redacted(ring)
+        import RbAuthCrypto
+        set rr_keys to []
+        for each rr_key in ring.keys
+            append("rr_keys", {
+                id: rr_key.id,
+                fingerprint: rk_fingerprint(rr_key.secret),
+                status: rr_key.status,
+                created_at: rr_key.created_at,
+                activated_at: rr_key.activated_at,
+                expires_at: rr_key.expires_at,
+                rotated_from: rr_key.rotated_from
+            })
+        end
+        give back {version: RK_VERSION, active: ring.active, keys: rr_keys}
+    end
+
+    to rk_has_fingerprint(ring, fingerprint)
+        import RbAuthCrypto
+        if not is_text(fingerprint) or fingerprint is "" then
+            give back no
+        end
+        set rh_wanted to lowercase(fingerprint)
+        for each rh_key in ring.keys
+            if rk_fingerprint(rh_key.secret) is rh_wanted then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to rk_to_json(ring)
         import RbAuthCrypto
         give back json.stringify(ring)

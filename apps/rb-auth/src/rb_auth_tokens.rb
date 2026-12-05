@@ -649,6 +649,55 @@ module RbAuthTokens
         }
     end
 
+    to rt_token_count(store)
+        import RbAuthCrypto
+        give back length(store.tokens)
+    end
+
+    // Summarise one rotation family without exposing any token material.  Useful
+    // for incident response: an operator can see how large a family is and which
+    // generation was most recently issued before revoking it.
+    to rt_family_summary(store, family)
+        import RbAuthCrypto
+        if not is_text(family) or family is "" then
+            give back {ok: no, error: "family must be text", total: 0}
+        end
+        set fs_total to 0
+        set fs_active to 0
+        set fs_used to 0
+        set fs_revoked to 0
+        set fs_latest to 0
+        for each fs_record in store.tokens
+            if fs_record.family is family then
+                set fs_total to fs_total + 1
+                if fs_record.status is "active" then
+                    set fs_active to fs_active + 1
+                else if fs_record.status is "used" then
+                    set fs_used to fs_used + 1
+                else if fs_record.status is "revoked" then
+                    set fs_revoked to fs_revoked + 1
+                end
+                if is_number(fs_record.generation) then
+                    if fs_record.generation > fs_latest then
+                        set fs_latest to fs_record.generation
+                    end
+                end
+            end
+        end
+        if fs_total is 0 then
+            give back {ok: no, error: "unknown refresh token family", family: family, total: 0}
+        end
+        give back {
+            ok: yes,
+            family: family,
+            total: fs_total,
+            active: fs_active,
+            used: fs_used,
+            revoked: fs_revoked,
+            latest_generation: fs_latest
+        }
+    end
+
     to rt_to_json(store)
         import RbAuthCrypto
         give back json.stringify(store)

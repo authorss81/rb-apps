@@ -189,6 +189,27 @@ module RbAuth
         give back RbAuthKeys.rk_active_id(ring)
     end
 
+    to key_fingerprint(secret_hex)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_fingerprint(secret_hex)
+    end
+
+    to redacted_key_ring(ring)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_redacted(ring)
+    end
+
+    to key_ring_has_fingerprint(ring, fingerprint)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_has_fingerprint(ring, fingerprint)
+    end
+
     to random_key_secret()
         import RbAuthCrypto
         import RbAuthKeys
@@ -399,6 +420,20 @@ module RbAuth
         import RbAuthKeys
         import RbAuthTokens
         give back RbAuthTokens.rt_stats(store, now)
+    end
+
+    to refresh_token_count(store)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthTokens.rt_token_count(store)
+    end
+
+    to refresh_family_summary(store, family)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthTokens.rt_family_summary(store, family)
     end
 
     // ---- integrated authentication service -------------------------------------
