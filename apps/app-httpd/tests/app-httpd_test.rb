@@ -89,12 +89,48 @@ test "parse handles absolute-form targets and percent decoding"
     expect absolute.ok to be yes
     expect absolute.request.path to be "/a b"
     expect AppHttpd.query_value(absolute.request.query_params, "q") to be "one two"
-    set plus to AppHttpd.parse_request("GET /search?q=a+b&x=%2F HTTP/1.1\r\n\r\n")
+    set plus to AppHttpd.parse_request("GET /search?q=a+b&x=%2F HTTP/1.1\r\nHost: example.test\r\n\r\n")
     expect AppHttpd.query_value(plus.request.query_params, "q") to be "a b"
     expect AppHttpd.query_value(plus.request.query_params, "x") to be "/"
     expect AppHttpd.percent_decode("%FF", no) to be "%FF"
     expect AppHttpd.percent_decode("%41%42", no) to be "AB"
     expect AppHttpd.percent_decode("a%2Gb", no) to be "a%2Gb"
+end
+
+test "request line validation handles host targets asterisk forms and token methods"
+    import AppHttpd
+    set missing_host to AppHttpd.parse_request("GET / HTTP/1.1\r\n\r\n")
+    expect missing_host.ok to be no
+    expect missing_host.fatal to be yes
+    expect missing_host.message to be "invalid host"
+    set duplicate_host to AppHttpd.parse_request("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+    expect duplicate_host.ok to be no
+    expect duplicate_host.message to be "invalid host"
+    set empty_host to AppHttpd.parse_request("GET / HTTP/1.1\r\nHost:   \r\n\r\n")
+    expect empty_host.ok to be no
+    expect empty_host.message to be "invalid host"
+    expect AppHttpd.parse_request("GET / HTTP/1.0\r\n\r\n").ok to be yes
+    set nul_target to AppHttpd.parse_request("GET /a" + bytes_text([0]) + "b HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect nul_target.ok to be no
+    expect nul_target.message to be "invalid control character in request target"
+    set del_target to AppHttpd.parse_request("GET /a" + bytes_text([127]) + "b HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect del_target.ok to be no
+    set asterisk to AppHttpd.parse_request("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect asterisk.ok to be yes
+    expect asterisk.request.method to be "OPTIONS"
+    expect asterisk.request.target to be "*"
+    expect asterisk.request.path to be "*"
+    set absolute_query to AppHttpd.parse_request("GET http://example.test?x=1 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect absolute_query.request.path to be "/"
+    expect absolute_query.request.query to be "x=1"
+    expect AppHttpd.query_value(absolute_query.request.query_params, "x") to be "1"
+    set search to AppHttpd.parse_request("M-SEARCH * HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect search.ok to be yes
+    expect search.request.method to be "M-SEARCH"
+    expect search.request.path to be "*"
+    set custom to AppHttpd.parse_request("X-CUSTOM / HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect custom.ok to be yes
+    expect custom.request.method to be "X-CUSTOM"
 end
 
 test "normalize path collapses dot segments and detects parent traversal"
@@ -146,9 +182,13 @@ test "serialize omits bodies for HEAD 204 and 304 responses"
     expect ends_with(head_wire, "\r\n\r\n") to be yes
     expect contains(head_wire, "hello") to be no
     set no_content to AppHttpd.empty_response(204)
-    expect ends_with(AppHttpd.serialize_response(no_content, "GET"), "\r\n\r\n") to be yes
+    set no_content_wire to AppHttpd.serialize_response(no_content, "GET")
+    expect ends_with(no_content_wire, "\r\n\r\n") to be yes
+    expect contains(no_content_wire, "Content-Length") to be no
     set not_modified to AppHttpd.make_response(304, [], "ignored")
-    expect ends_with(AppHttpd.serialize_response(not_modified, "GET"), "\r\n\r\n") to be yes
+    set not_modified_wire to AppHttpd.serialize_response(not_modified, "GET")
+    expect ends_with(not_modified_wire, "\r\n\r\n") to be yes
+    expect contains(not_modified_wire, "Content-Length") to be no
 end
 
 test "json and html responses set content types and encode values"
@@ -257,6 +297,35 @@ test "static server rejects traversal and reports missing assets"
     expect AppHttpd.resolve_static(nothing, "/").status to be 404
 end
 
+test "static traversal is rejected through the request pipeline"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set root to "tests/fixtures/public"
+    set plain to AppHttpd.process_request("GET /../secret.txt HTTP/1.1\r\nHost: x\r\n\r\n", router, root)
+    expect plain.response.status to be 403
+    set encoded to AppHttpd.process_request("GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: x\r\n\r\n", router, root)
+    expect encoded.response.status to be 403
+    set encoded_slash to AppHttpd.process_request("GET /..%2fsecret.txt HTTP/1.1\r\nHost: x\r\n\r\n", router, root)
+    expect encoded_slash.response.status to be 403
+    set backslash to AppHttpd.process_request("GET /%2e%2e%5csecret.txt HTTP/1.1\r\nHost: x\r\n\r\n", router, root)
+    expect backslash.response.status to be 403
+    set no_host to AppHttpd.process_request("GET /../secret.txt HTTP/1.1\r\n\r\n", router, root)
+    expect no_host.response.status to be 403
+    set piped to AppHttpd.serve_connection("GET /%2e%2e/secret.txt HTTP/1.1\r\n\r\n", router, root, {max_requests: 10})
+    expect piped.count to be 1
+    expect starts_with(piped.output, "HTTP/1.1 403 Forbidden\r\n") to be yes
+    expect piped.closed to be yes
+    set handled to AppHttpd.handle_request(router, {method: "GET", path: "/etc/passwd", raw_path: "/../etc/passwd", headers: [], body: "", params: []}, root)
+    expect handled.status to be 403
+    set handled_encoded to AppHttpd.handle_request(router, {method: "GET", path: "/%2e%2e/etc/passwd", headers: [], body: "", params: []}, root)
+    expect handled_encoded.status to be 403
+    set served_encoded to AppHttpd.serve_static({method: "GET", path: "/%2e%2e/etc/passwd", headers: [], body: "", params: []}, root)
+    expect served_encoded.status to be 403
+    set parsed to AppHttpd.parse_request("GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect parsed.request.raw_path to be "/../etc/passwd"
+    expect parsed.request.path to be "/etc/passwd"
+end
+
 test "static server supports HEAD and conditional ETag requests"
     import AppHttpd
     set root to "tests/fixtures/public"
@@ -298,19 +367,19 @@ test "process_request runs the demo router end to end"
     expect health.response.status to be 200
     expect starts_with(health.output, "HTTP/1.1 200 OK\r\n") to be yes
     expect json.parse(health.response.body).service to be "app-httpd"
-    set hello to AppHttpd.process_request("GET /hello/Ada HTTP/1.1\r\n\r\n", router, nothing)
+    set hello to AppHttpd.process_request("GET /hello/Ada HTTP/1.1\r\nHost: x\r\n\r\n", router, nothing)
     expect json.parse(hello.response.body).message to be "Hello, Ada!"
-    set query to AppHttpd.process_request("GET /hello/Ada?name=Grace HTTP/1.1\r\n\r\n", router, nothing)
+    set query to AppHttpd.process_request("GET /hello/Ada?name=Grace HTTP/1.1\r\nHost: x\r\n\r\n", router, nothing)
     expect json.parse(query.response.body).message to be "Hello, Grace!"
     set echo_body to "{\"name\":\"Ada\"}"
-    set echo to AppHttpd.process_request("POST /echo HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: " + to_text(AppHttpd.byte_length(echo_body)) + "\r\n\r\n" + echo_body, router, nothing)
+    set echo to AppHttpd.process_request("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " + to_text(AppHttpd.byte_length(echo_body)) + "\r\n\r\n" + echo_body, router, nothing)
     expect echo.response.status to be 200
     expect json.parse(echo.response.body).received.name to be "Ada"
-    set bad_json to AppHttpd.process_request("POST /echo HTTP/1.1\r\nContent-Length: 3\r\n\r\nbad", router, nothing)
+    set bad_json to AppHttpd.process_request("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nbad", router, nothing)
     expect bad_json.response.status to be 400
-    set missing to AppHttpd.process_request("GET /nope HTTP/1.1\r\n\r\n", router, nothing)
+    set missing to AppHttpd.process_request("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n", router, nothing)
     expect missing.response.status to be 404
-    set wrong to AppHttpd.process_request("POST /health HTTP/1.1\r\n\r\n", router, nothing)
+    set wrong to AppHttpd.process_request("POST /health HTTP/1.1\r\nHost: x\r\n\r\n", router, nothing)
     expect wrong.response.status to be 405
 end
 
@@ -340,12 +409,12 @@ end
 
 test "parse_requests reads multiple concatenated requests"
     import AppHttpd
-    set raw to "GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n"
+    set raw to "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n"
     set parsed to AppHttpd.parse_requests(raw)
     expect length(parsed) to be 2
     expect parsed[0].request.path to be "/a"
     expect parsed[1].request.path to be "/b"
-    set with_tail to AppHttpd.parse_requests("GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n")
+    set with_tail to AppHttpd.parse_requests("GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n")
     expect length(with_tail) to be 2
     expect with_tail[1].ok to be no
     expect with_tail[1].need_more to be yes
@@ -405,4 +474,363 @@ test "small text helpers clamp slices and count bytes"
     expect AppHttpd.strip_cr("line\r") to be "line"
     expect AppHttpd.is_blank_text("  \t") to be yes
     expect AppHttpd.is_blank_text("x") to be no
+end
+
+test "request smuggling defenses reject ambiguous framing"
+    import AppHttpd
+    set both to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    expect both.ok to be no
+    expect both.fatal to be yes
+    expect both.message to be "conflicting content-length and transfer-encoding"
+    set conflicting to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
+    expect conflicting.ok to be no
+    expect conflicting.fatal to be yes
+    expect conflicting.message to be "conflicting content-length"
+    set duplicate to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\nhello")
+    expect duplicate.ok to be yes
+    expect duplicate.request.body to be "hello"
+    set unsupported to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+    expect unsupported.ok to be no
+    expect unsupported.message to be "unsupported transfer-encoding"
+    set multiple to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n")
+    expect multiple.ok to be no
+    expect multiple.message to be "unsupported transfer-encoding"
+    set folded to AppHttpd.parse_request("GET / HTTP/1.1\r\nHost: x\r\n X-Folded: y\r\n\r\n")
+    expect folded.ok to be no
+    expect folded.fatal to be yes
+    expect folded.message to be "obsolete line folding"
+    set spaced to AppHttpd.parse_request("GET / HTTP/1.1\r\nHost : x\r\n\r\n")
+    expect spaced.ok to be no
+    expect spaced.message to be "whitespace before header colon"
+    set fractional to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nContent-Length: 1.5\r\n\r\nx")
+    expect fractional.ok to be no
+    expect fractional.message to be "invalid content-length"
+    set exponent to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nContent-Length: 1e2\r\n\r\nx")
+    expect exponent.ok to be no
+    expect exponent.message to be "invalid content-length"
+    set empty_transfer to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nTransfer-Encoding: \r\n\r\n")
+    expect empty_transfer.ok to be no
+    expect empty_transfer.message to be "unsupported transfer-encoding"
+    set bare_cr to AppHttpd.parse_request("GET / HTTP/1.1\rHost: x\r\n\r\n")
+    expect bare_cr.ok to be no
+    expect bare_cr.fatal to be yes
+    expect bare_cr.message to be "bare carriage return"
+end
+
+test "header value and token helpers expose duplicate headers"
+    import AppHttpd
+    set headers to [{name: "Connection", value: "keep-alive, Upgrade"}, {name: "Connection", value: "close"}, {name: "X-Trace", value: "a"}]
+    expect AppHttpd.header_values(headers, "connection") to be ["keep-alive, Upgrade", "close"]
+    expect AppHttpd.header_tokens(headers, "connection") to be ["keep-alive", "upgrade", "close"]
+    expect AppHttpd.header_has_token(headers, "Connection", "close") to be yes
+    expect AppHttpd.header_has_token(headers, "Connection", "te") to be no
+    expect AppHttpd.header_values(headers, "missing") to be []
+    expect AppHttpd.is_header_token("X-Trace_1") to be yes
+    expect AppHttpd.is_header_token("X Trace") to be no
+    expect AppHttpd.is_header_token("") to be no
+    expect AppHttpd.has_control_char("ok") to be no
+    expect AppHttpd.has_control_char("a\tb") to be no
+    expect AppHttpd.has_control_char(bytes_text([0])) to be yes
+    expect AppHttpd.has_control_char(bytes_text([127])) to be yes
+    expect AppHttpd.parse_int(" 42 ") to be 42
+    expect AppHttpd.parse_int("4.5") to be nothing
+    expect AppHttpd.parse_int("x") to be nothing
+end
+
+test "range parser handles single suffix open multiple and invalid ranges"
+    import AppHttpd
+    set single to AppHttpd.parse_ranges("bytes=0-9", 100)
+    expect single.ok to be yes
+    expect single.unsatisfiable to be no
+    expect length(single.ranges) to be 1
+    expect single.ranges[0].start to be 0
+    expect single.ranges[0].finish to be 9
+    set suffix to AppHttpd.parse_ranges("bytes=-10", 100)
+    expect suffix.ranges[0].start to be 90
+    expect suffix.ranges[0].finish to be 99
+    set open_ended to AppHttpd.parse_ranges("bytes=90-", 100)
+    expect open_ended.ranges[0].start to be 90
+    expect open_ended.ranges[0].finish to be 99
+    set multi to AppHttpd.parse_ranges("bytes=0-4, 10-14", 100)
+    expect length(multi.ranges) to be 2
+    expect multi.ranges[0].finish to be 4
+    expect multi.ranges[1].start to be 10
+    expect multi.ranges[1].finish to be 14
+    set clamped to AppHttpd.parse_ranges("bytes=90-1000", 100)
+    expect clamped.ranges[0].finish to be 99
+    set unsat to AppHttpd.parse_ranges("bytes=200-300", 100)
+    expect unsat.ok to be yes
+    expect unsat.unsatisfiable to be yes
+    expect length(unsat.ranges) to be 0
+    set reversed to AppHttpd.parse_ranges("bytes=9-1", 100)
+    expect reversed.ok to be yes
+    expect reversed.unsatisfiable to be yes
+    expect AppHttpd.parse_ranges("items=0-1", 100).ok to be no
+    expect AppHttpd.parse_ranges("bytes=x-y", 100).ok to be no
+    expect AppHttpd.parse_ranges("bytes=", 100).ok to be no
+    expect AppHttpd.content_range_header(1, 3, 10) to be "bytes 1-3/10"
+    expect AppHttpd.byte_slice_text("hello", 1, 3) to be "ell"
+    expect AppHttpd.byte_slice_text("hello", 4, 1) to be ""
+end
+
+test "range responses produce single multipart and unsatisfiable bodies"
+    import AppHttpd
+    set body to "0123456789"
+    set single_request to {method: "GET", headers: [{name: "Range", value: "bytes=1-3"}], body: "", params: []}
+    set single to AppHttpd.range_response(single_request, body, "text/plain", "\"tag\"")
+    expect single.status to be 206
+    expect single.body to be "123"
+    expect AppHttpd.header_get(single.headers, "Content-Range") to be "bytes 1-3/10"
+    expect AppHttpd.header_get(single.headers, "Accept-Ranges") to be "bytes"
+    expect AppHttpd.header_get(single.headers, "ETag") to be "\"tag\""
+    set suffix_request to {method: "GET", headers: [{name: "Range", value: "bytes=-2"}], body: "", params: []}
+    expect AppHttpd.range_response(suffix_request, body, "text/plain", "\"tag\"").body to be "89"
+    set multi_request to {method: "GET", headers: [{name: "Range", value: "bytes=0-1,8-9"}], body: "", params: []}
+    set multi to AppHttpd.range_response(multi_request, body, "text/plain", "\"tag\"")
+    expect multi.status to be 206
+    expect contains(AppHttpd.header_get(multi.headers, "Content-Type"), "multipart/byteranges") to be yes
+    expect contains(multi.body, "Content-Range: bytes 0-1/10") to be yes
+    expect contains(multi.body, "Content-Range: bytes 8-9/10") to be yes
+    expect contains(multi.body, "89") to be yes
+    set unsat_request to {method: "GET", headers: [{name: "Range", value: "bytes=50-60"}], body: "", params: []}
+    set unsat to AppHttpd.range_response(unsat_request, body, "text/plain", "\"tag\"")
+    expect unsat.status to be 416
+    expect AppHttpd.header_get(unsat.headers, "Content-Range") to be "bytes */10"
+    expect AppHttpd.header_get(unsat.headers, "Accept-Ranges") to be "bytes"
+    set stale_request to {method: "GET", headers: [{name: "Range", value: "bytes=0-1"}, {name: "If-Range", value: "\"other\""}], body: "", params: []}
+    expect AppHttpd.range_response(stale_request, body, "text/plain", "\"tag\"") to be nothing
+    set weak_range_request to {method: "GET", headers: [{name: "Range", value: "bytes=0-1"}, {name: "If-Range", value: "W/\"tag\""}], body: "", params: []}
+    expect AppHttpd.range_response(weak_range_request, body, "text/plain", "\"tag\"") to be nothing
+    set fresh_request to {method: "GET", headers: [{name: "Range", value: "bytes=0-1"}, {name: "If-Range", value: "\"tag\""}], body: "", params: []}
+    expect AppHttpd.range_response(fresh_request, body, "text/plain", "\"tag\"").status to be 206
+    expect AppHttpd.range_response({method: "GET", headers: [], body: "", params: []}, body, "text/plain", "\"tag\"") to be nothing
+end
+
+test "conditional requests honor etag lists wildcards weak tags and if-match"
+    import AppHttpd
+    set root to "tests/fixtures/public"
+    set base to {method: "GET", path: "/assets/app.css", headers: [], body: "", params: []}
+    set etag to AppHttpd.header_get(AppHttpd.serve_static(base, root).headers, "ETag")
+    expect etag is not nothing to be yes
+    expect AppHttpd.etag_matches("\"other\", " + etag, etag) to be yes
+    expect AppHttpd.etag_matches("*", etag) to be yes
+    expect AppHttpd.etag_matches("W/" + etag, etag) to be yes
+    expect AppHttpd.etag_matches("\"other\"", etag) to be no
+    expect AppHttpd.etag_matches(nothing, etag) to be no
+    set list_request to {method: "GET", path: "/assets/app.css", headers: [{name: "If-None-Match", value: "\"other\", " + etag}], body: "", params: []}
+    set list_response to AppHttpd.serve_static(list_request, root)
+    expect list_response.status to be 304
+    expect AppHttpd.header_get(list_response.headers, "Accept-Ranges") to be "bytes"
+    expect AppHttpd.header_get(list_response.headers, "Cache-Control") to be "no-cache"
+    set wildcard_request to {method: "GET", path: "/assets/app.css", headers: [{name: "If-None-Match", value: "*"}], body: "", params: []}
+    expect AppHttpd.serve_static(wildcard_request, root).status to be 304
+    set weak_request to {method: "GET", path: "/assets/app.css", headers: [{name: "If-None-Match", value: "W/" + etag}], body: "", params: []}
+    expect AppHttpd.serve_static(weak_request, root).status to be 304
+    set weak_match_request to {method: "GET", path: "/assets/app.css", headers: [{name: "If-Match", value: "W/" + etag}], body: "", params: []}
+    expect AppHttpd.serve_static(weak_match_request, root).status to be 412
+    set failed_match to {method: "GET", path: "/assets/app.css", headers: [{name: "If-Match", value: "\"other\""}], body: "", params: []}
+    set failed_response to AppHttpd.serve_static(failed_match, root)
+    expect failed_response.status to be 412
+    set passed_match to {method: "GET", path: "/assets/app.css", headers: [{name: "If-Match", value: etag}], body: "", params: []}
+    expect AppHttpd.serve_static(passed_match, root).status to be 200
+    set post_condition to AppHttpd.evaluate_conditionals({method: "POST", headers: [{name: "If-None-Match", value: etag}], body: "", params: []}, etag, "POST")
+    expect post_condition.handled to be yes
+    expect post_condition.response.status to be 412
+    set no_condition to AppHttpd.evaluate_conditionals({method: "GET", headers: [], body: "", params: []}, etag, "GET")
+    expect no_condition.handled to be no
+end
+
+test "static server serves byte ranges and honors if-range"
+    import AppHttpd
+    set root to "tests/fixtures/public"
+    set base to {method: "GET", path: "/assets/app.css", headers: [], body: "", params: []}
+    set full to AppHttpd.serve_static(base, root)
+    set total to AppHttpd.byte_length(full.body)
+    expect total > 10 to be yes
+    set etag to AppHttpd.header_get(full.headers, "ETag")
+    expect AppHttpd.header_get(full.headers, "Accept-Ranges") to be "bytes"
+    set range_request to {method: "GET", path: "/assets/app.css", headers: [{name: "Range", value: "bytes=0-4"}], body: "", params: []}
+    set part to AppHttpd.serve_static(range_request, root)
+    expect part.status to be 206
+    expect AppHttpd.byte_length(part.body) to be 5
+    expect part.body to be AppHttpd.take_bytes(full.body, 5)
+    expect AppHttpd.header_get(part.headers, "Content-Range") to be "bytes 0-4/" + to_text(total)
+    expect AppHttpd.header_get(part.headers, "Accept-Ranges") to be "bytes"
+    expect AppHttpd.header_get(part.headers, "ETag") to be etag
+    set unsat_request to {method: "GET", path: "/assets/app.css", headers: [{name: "Range", value: "bytes=9999-10000"}], body: "", params: []}
+    set unsat to AppHttpd.serve_static(unsat_request, root)
+    expect unsat.status to be 416
+    expect AppHttpd.header_get(unsat.headers, "Content-Range") to be "bytes */" + to_text(total)
+    set mismatch_request to {method: "GET", path: "/assets/app.css", headers: [{name: "Range", value: "bytes=0-4"}, {name: "If-Range", value: "\"stale\""}], body: "", params: []}
+    set mismatch to AppHttpd.serve_static(mismatch_request, root)
+    expect mismatch.status to be 200
+    expect AppHttpd.byte_length(mismatch.body) to be total
+    set match_request to {method: "GET", path: "/assets/app.css", headers: [{name: "Range", value: "bytes=0-4"}, {name: "If-Range", value: etag}], body: "", params: []}
+    expect AppHttpd.serve_static(match_request, root).status to be 206
+    set multi_request to {method: "GET", path: "/assets/app.css", headers: [{name: "Range", value: "bytes=0-1,2-3"}], body: "", params: []}
+    set multi to AppHttpd.serve_static(multi_request, root)
+    expect multi.status to be 206
+    expect contains(AppHttpd.header_get(multi.headers, "Content-Type"), "multipart/byteranges") to be yes
+    expect contains(multi.body, "Content-Range: bytes 0-1/" + to_text(total)) to be yes
+    set head_request to {method: "HEAD", path: "/assets/app.css", headers: [{name: "Range", value: "bytes=0-4"}], body: "", params: []}
+    set head_part to AppHttpd.serve_static(head_request, root)
+    expect head_part.status to be 206
+    set head_wire to AppHttpd.serialize_response(head_part, "HEAD")
+    expect contains(head_wire, "Content-Length: 5\r\n") to be yes
+    expect contains(head_wire, part.body) to be no
+end
+
+test "connection pipeline keeps alive and honors connection tokens"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set first to "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    set second to "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    set served to AppHttpd.serve_connection(first + second, router, nothing, {max_requests: 10})
+    expect served.count to be 2
+    expect served.closed to be no
+    expect served.keep_alive to be yes
+    expect served.requests to be 2
+    expect length(served.errors) to be 0
+    expect text.count(served.output, "Connection: keep-alive") to be 2
+    expect served.buffered to be ""
+    set closing to AppHttpd.serve_connection(first + "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", router, nothing, {max_requests: 10})
+    expect closing.count to be 2
+    expect closing.closed to be yes
+    expect closing.keep_alive to be no
+    expect text.count(closing.output, "Connection: close") to be 1
+    set http10 to AppHttpd.serve_connection("GET /health HTTP/1.0\r\n\r\nGET /health HTTP/1.0\r\n\r\n", router, nothing, {max_requests: 10})
+    expect http10.count to be 1
+    expect http10.closed to be yes
+    expect http10.buffered to be "GET /health HTTP/1.0\r\n\r\n"
+    set http10_keep to AppHttpd.serve_connection("GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", router, nothing, {max_requests: 10})
+    expect http10_keep.count to be 2
+    expect http10_keep.closed to be no
+    expect AppHttpd.request_keep_alive({version: "HTTP/1.1", headers: []}) to be yes
+    expect AppHttpd.request_keep_alive({version: "HTTP/1.1", headers: [{name: "Connection", value: "close"}]}) to be no
+    expect AppHttpd.request_keep_alive({version: "HTTP/1.0", headers: []}) to be no
+    expect AppHttpd.request_keep_alive({version: "HTTP/1.0", headers: [{name: "Connection", value: "keep-alive"}]}) to be yes
+end
+
+test "connection max requests closes cleanly and keeps the unread tail"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set first to "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    set second to "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    set limited to AppHttpd.serve_connection(first + second, router, nothing, {max_requests: 1})
+    expect limited.count to be 1
+    expect limited.requests to be 1
+    expect limited.closed to be yes
+    expect limited.keep_alive to be no
+    expect contains(limited.output, "Connection: close") to be yes
+    expect limited.buffered to be second
+end
+
+test "connection idle and request timeouts are driven by the injected clock"
+    import AppHttpd
+    set idle_conn to AppHttpd.new_connection({idle_timeout: 5, request_timeout: 10, clock: 100})
+    expect idle_conn.clock to be 100
+    set idle_wait to AppHttpd.connection_advance(idle_conn, 4)
+    expect idle_wait.closed to be no
+    expect idle_wait.timed_out to be no
+    set idle_trip to AppHttpd.connection_advance(idle_wait.connection, 1)
+    expect idle_trip.timed_out to be yes
+    expect idle_trip.closed to be yes
+    expect idle_trip.reason to be "idle timeout"
+    expect idle_trip.output to be ""
+    set partial_conn to AppHttpd.new_connection({idle_timeout: 5, request_timeout: 10, clock: 0})
+    set fed to AppHttpd.connection_feed(partial_conn, "GET /health HTTP/1.1\r\nHost: x\r\n", AppHttpd.demo_router(0), nothing)
+    expect fed.connection.buffer is not "" to be yes
+    expect fed.connection.last_activity to be 0
+    set slow to AppHttpd.connection_advance(fed.connection, 9)
+    expect slow.closed to be no
+    set timed to AppHttpd.connection_advance(slow.connection, 1)
+    expect timed.timed_out to be yes
+    expect timed.closed to be yes
+    expect timed.reason to be "request timeout"
+    expect starts_with(timed.output, "HTTP/1.1 408 Request Timeout\r\n") to be yes
+    expect contains(timed.output, "Connection: close") to be yes
+    set disabled to AppHttpd.new_connection({idle_timeout: 0, request_timeout: 0, clock: 0})
+    set disabled_wait to AppHttpd.connection_advance(disabled, 1000)
+    expect disabled_wait.closed to be no
+    set slow_start to AppHttpd.new_connection({idle_timeout: 100, request_timeout: 10, clock: 0})
+    set slow_first to AppHttpd.connection_feed(slow_start, "GET /health HTTP/1.1\r\n", AppHttpd.demo_router(0), nothing)
+    set slow_wait to AppHttpd.connection_advance(slow_first.connection, 5)
+    expect slow_wait.closed to be no
+    set slow_more to AppHttpd.connection_feed(slow_wait.connection, "Host: x\r\n", AppHttpd.demo_router(0), nothing)
+    set slow_expire to AppHttpd.connection_advance(slow_more.connection, 5)
+    expect slow_expire.timed_out to be yes
+    expect slow_expire.reason to be "request timeout"
+    expect starts_with(slow_expire.output, "HTTP/1.1 408 Request Timeout\r\n") to be yes
+end
+
+test "connection enforces header and body limits and closes on smuggling"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set header_conn to AppHttpd.new_connection({max_header_bytes: 16})
+    set header_feed to AppHttpd.connection_feed(header_conn, "GET / HTTP/1.1\r\nX-Long: 0123456789", router, nothing)
+    expect header_feed.connection.closed to be yes
+    expect starts_with(header_feed.output, "HTTP/1.1 431 Request Header Fields Too Large\r\n") to be yes
+    expect length(header_feed.errors) to be 1
+    set complete_header_conn to AppHttpd.new_connection({max_header_bytes: 16})
+    set complete_header_feed to AppHttpd.connection_feed(complete_header_conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", router, nothing)
+    expect complete_header_feed.connection.closed to be yes
+    expect starts_with(complete_header_feed.output, "HTTP/1.1 431 Request Header Fields Too Large\r\n") to be yes
+    set multibyte_conn to AppHttpd.new_connection({max_header_bytes: 24})
+    set multibyte_feed to AppHttpd.connection_feed(multibyte_conn, "GET / HTTP/1.1\r\nX: é\r\n\r\n", router, nothing)
+    expect multibyte_feed.connection.closed to be yes
+    expect starts_with(multibyte_feed.output, "HTTP/1.1 431 Request Header Fields Too Large\r\n") to be yes
+    set body_conn to AppHttpd.new_connection({max_body_bytes: 3})
+    set body_feed to AppHttpd.connection_feed(body_conn, "POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloGET /health HTTP/1.1\r\n\r\n", router, nothing)
+    expect body_feed.connection.closed to be yes
+    expect starts_with(body_feed.output, "HTTP/1.1 413 Payload Too Large\r\n") to be yes
+    expect length(body_feed.responses) to be 1
+    set early_body_conn to AppHttpd.new_connection({max_body_bytes: 3})
+    set early_body_feed to AppHttpd.connection_feed(early_body_conn, "POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\n", router, nothing)
+    expect early_body_feed.connection.closed to be yes
+    expect starts_with(early_body_feed.output, "HTTP/1.1 413 Payload Too Large\r\n") to be yes
+    set chunk_conn to AppHttpd.new_connection({max_body_bytes: 3})
+    set chunk_feed to AppHttpd.connection_feed(chunk_conn, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab", router, nothing)
+    expect chunk_feed.connection.closed to be yes
+    expect starts_with(chunk_feed.output, "HTTP/1.1 413 Payload Too Large\r\n") to be yes
+    expect length(chunk_feed.responses) to be 1
+    set chunk_ok_conn to AppHttpd.new_connection({max_body_bytes: 4})
+    set chunk_ok_feed to AppHttpd.connection_feed(chunk_ok_conn, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnull\r\n0\r\n\r\n", router, nothing)
+    expect chunk_ok_feed.connection.closed to be no
+    expect starts_with(chunk_ok_feed.output, "HTTP/1.1 200 OK\r\n") to be yes
+    set raw to "POST /echo HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /health HTTP/1.1\r\n\r\n"
+    set smuggled to AppHttpd.serve_connection(raw, router, nothing, {max_requests: 10})
+    expect smuggled.count to be 1
+    expect smuggled.closed to be yes
+    expect contains(smuggled.output, "HTTP/1.1 400 Bad Request") to be yes
+    expect contains(smuggled.output, "Connection: close") to be yes
+    expect smuggled.errors[0] to be "conflicting content-length and transfer-encoding"
+end
+
+test "reason phrases cover slice two statuses"
+    import AppHttpd
+    expect AppHttpd.reason_phrase(206) to be "Partial Content"
+    expect AppHttpd.reason_phrase(304) to be "Not Modified"
+    expect AppHttpd.reason_phrase(408) to be "Request Timeout"
+    expect AppHttpd.reason_phrase(412) to be "Precondition Failed"
+    expect AppHttpd.reason_phrase(416) to be "Range Not Satisfiable"
+    expect AppHttpd.reason_phrase(431) to be "Request Header Fields Too Large"
+    expect AppHttpd.reason_phrase(505) to be "HTTP Version Not Supported"
+end
+
+test "CLI advertises and validates keep-alive options"
+    import AppHttpd
+    set help to AppHttpd.run_command(["--help"])
+    expect contains(help.output, "--keep-alive") to be yes
+    expect contains(help.output, "--max-requests") to be yes
+    expect contains(help.output, "--idle-timeout") to be yes
+    set missing to AppHttpd.run_command(["--serve", "--max-requests"])
+    expect missing.ok to be no
+    set bad to AppHttpd.run_command(["--serve", "--max-requests", "nope"])
+    expect bad.ok to be no
+    set negative to AppHttpd.run_command(["--serve", "--max-requests", "-1"])
+    expect negative.ok to be no
+    set idle_bad to AppHttpd.run_command(["--serve", "--idle-timeout", "nope"])
+    expect idle_bad.ok to be no
+    set idle_negative to AppHttpd.run_command(["--serve", "--idle-timeout", "-5"])
+    expect idle_negative.ok to be no
 end
