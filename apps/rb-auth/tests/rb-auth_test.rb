@@ -500,3 +500,382 @@ test "refresh session rejects tokens for missing or disabled users"
     expect t_blocked.error to be "user is disabled"
     expect RbAuth.refresh_family_revoked(t_blocked.service.refresh, "fam2") to be yes
 end
+
+// ---- additional key-ring lifecycle coverage -------------------------------
+
+test "keys support explicit activate retire prune and remove"
+    import RbAuth
+    set t_ring to RbAuth.new_key_ring()
+    set t_ring to RbAuth.add_key(t_ring, "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    set t_ring to RbAuth.rotate_key(t_ring, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 120, 30).ring
+    set t_activated to RbAuth.activate_key(t_ring, "k1")
+    expect t_activated.ok to be yes
+    expect t_activated.ring.active to be "k1"
+    expect RbAuth.find_key(t_activated.ring, "k1").key.status to be "active"
+    expect RbAuth.find_key(t_activated.ring, "k1").key.expires_at to be 0
+    expect RbAuth.find_key(t_activated.ring, "k2").key.status to be "retiring"
+    expect RbAuth.retire_key(t_activated.ring, "k1", 130, 10).ok to be no
+    set t_retired to RbAuth.retire_key(t_activated.ring, "k2", 130, 10)
+    expect t_retired.ok to be yes
+    expect RbAuth.find_key(t_retired.ring, "k2").key.expires_at to be 140
+    set t_pruned to RbAuth.prune_keys(t_retired.ring, 141)
+    expect t_pruned.removed to be 1
+    expect RbAuth.key_ids(t_pruned.ring) to be ["k1"]
+    set t_removed to RbAuth.remove_key(t_pruned.ring, "k1")
+    expect t_removed.ok to be yes
+    expect t_removed.ring.active to be ""
+    expect RbAuth.key_ids(t_removed.ring) to be []
+end
+test "signing rejects non-text messages and inactive keys"
+    import RbAuth
+    set t_ring to RbAuth.new_key_ring()
+    set t_ring to RbAuth.add_key(t_ring, "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    expect RbAuth.sign(t_ring, 123, 110).ok to be no
+    set t_signed to RbAuth.sign(t_ring, "payload", 110)
+    expect RbAuth.verify_signature(t_ring, t_signed.token, 123, 111, 60).reason to be "message must be text"
+    set t_ring to RbAuth.rotate_key(t_ring, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 120, 30).ring
+    expect RbAuth.sign_with_key(t_ring, "k1", "payload", 125).ok to be no
+end
+
+// ---- additional refresh-store hardening coverage --------------------------
+
+test "refresh store rejects malformed token and timestamp inputs"
+    import RbAuth
+    set t_store to RbAuth.new_revocation_store()
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 60, "raw-hard").store
+    expect RbAuth.validate_refresh_token(t_store, 123, 110).valid to be no
+    expect RbAuth.validate_refresh_token(t_store, 123, 110).reason to be "refresh token must be text"
+    expect RbAuth.validate_refresh_token(t_store, "raw-hard", "110").ok to be no
+    expect RbAuth.rotate_refresh_token(t_store, "raw-hard", "110", 60).ok to be no
+    expect RbAuth.rotate_refresh_token(t_store, "raw-hard", 110, "60").ok to be no
+    expect RbAuth.revoke_refresh_token(t_store, "raw-hard", "110").ok to be no
+    expect RbAuth.revoke_all_refresh_tokens(t_store, "110").ok to be no
+    expect RbAuth.revoke_token_family(t_store, "fam1", "110").ok to be no
+    expect RbAuth.revoke_user_tokens(t_store, "alice", "110").ok to be no
+    expect RbAuth.prune_refresh_tokens(t_store, "200", 0).ok to be no
+    expect RbAuth.prune_refresh_tokens(t_store, 200, "0").ok to be no
+    expect RbAuth.refresh_token_stats(t_store, "110").ok to be no
+end
+test "refresh rotation rejects expired tokens and duplicate replacements"
+    import RbAuth
+    set t_store to RbAuth.new_revocation_store()
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 10, "short").store
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam2", "bob", 100, 100, "other").store
+    expect RbAuth.rotate_refresh_token_with_value(t_store, "short", 111, 60, "next").ok to be no
+    expect RbAuth.rotate_refresh_token_with_value(t_store, "short", 111, 60, "next").error to be "refresh token expired"
+    expect RbAuth.rotate_refresh_token_with_value(t_store, "other", 111, 60, "other").ok to be no
+    expect RbAuth.issue_refresh_token_with_value(t_store, "fam3", "carol", 100, 60, "other").ok to be no
+end
+
+test "key ring json validation requires a consistent active key id"
+    import RbAuth
+    import RbAuthKeys
+    set t_ring to RbAuth.new_key_ring()
+    set t_ring to RbAuth.add_key(t_ring, "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    expect RbAuthKeys.rk_from_json(json.stringify({version: 1, active: "", keys: t_ring.keys})).ok to be no
+    set t_empty to RbAuthKeys.rk_from_json(json.stringify({version: 1, active: "", keys: []}))
+    expect t_empty.ok to be yes
+end
+
+// ---- production hardening: random keys and lifecycle integrity ------------
+
+test "random key helpers generate usable active keys"
+    import RbAuth
+    set t_ring to RbAuth.new_key_ring()
+    set t_added to RbAuth.add_random_key(t_ring, "r1", 100)
+    expect t_added.ok to be yes
+    expect length(t_added.key.secret) to be 64
+    expect RbAuth.has_key(t_added.ring, "r1") to be yes
+    expect RbAuth.key_count(t_added.ring) to be 1
+    expect RbAuth.active_key_id(t_added.ring) to be "r1"
+    set t_signed to RbAuth.sign(t_added.ring, "payload", 110)
+    expect t_signed.ok to be yes
+    set t_rotated to RbAuth.rotate_random_key(t_added.ring, "r2", 120, 30)
+    expect t_rotated.ok to be yes
+    expect t_rotated.key.secret is not t_added.key.secret to be yes
+    expect RbAuth.key_count(t_rotated.ring) to be 2
+    expect RbAuth.signature_valid(t_rotated.ring, t_signed.token, "payload", 125, 60) to be yes
+end
+test "key ring validation rejects negative and inconsistent timestamps"
+    import RbAuth
+    import RbAuthKeys
+    set t_secret to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_negative to {version: 1, active: "k1", keys: [{id: "k1", secret: t_secret, status: "active", created_at: -1, activated_at: -1, expires_at: 0, rotated_from: ""}]}
+    expect RbAuthKeys.rk_from_json(json.stringify(t_negative)).ok to be no
+    set t_before to {version: 1, active: "k1", keys: [{id: "k1", secret: t_secret, status: "active", created_at: 100, activated_at: 50, expires_at: 0, rotated_from: ""}]}
+    expect RbAuthKeys.rk_from_json(json.stringify(t_before)).ok to be no
+    set t_fractional to {version: 1, active: "k1", keys: [{id: "k1", secret: t_secret, status: "active", created_at: 100.5, activated_at: 100.5, expires_at: 0, rotated_from: ""}]}
+    expect RbAuthKeys.rk_from_json(json.stringify(t_fractional)).ok to be no
+    set t_bad_source to {version: 1, active: "k1", keys: [{id: "k1", secret: t_secret, status: "active", created_at: 100, activated_at: 100, expires_at: 0, rotated_from: "bad|id"}]}
+    expect RbAuthKeys.rk_from_json(json.stringify(t_bad_source)).ok to be no
+    set t_self_source to {version: 1, active: "k1", keys: [{id: "k1", secret: t_secret, status: "active", created_at: 100, activated_at: 100, expires_at: 0, rotated_from: "k1"}]}
+    expect RbAuthKeys.rk_from_json(json.stringify(t_self_source)).ok to be no
+end
+test "pruned key rings with an absent rotated_from key remain valid"
+    import RbAuth
+    import RbAuthKeys
+    set t_ring to RbAuth.new_key_ring()
+    set t_ring to RbAuth.add_key(t_ring, "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    set t_ring to RbAuth.rotate_key(t_ring, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 120, 10).ring
+    set t_pruned to RbAuth.prune_keys(t_ring, 131)
+    expect t_pruned.removed to be 1
+    expect RbAuth.find_key(t_pruned.ring, "k2").key.rotated_from to be "k1"
+    expect RbAuth.validate_key_ring(t_pruned.ring).ok to be yes
+    expect RbAuthKeys.rk_from_json(RbAuthKeys.rk_to_json(t_pruned.ring)).ok to be yes
+end
+
+// ---- production hardening: refresh-store integrity ------------------------
+
+test "refresh store validation enforces lifecycle consistency"
+    import RbAuth
+    import RbAuthTokens
+    set t_store to RbAuth.new_revocation_store()
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 60, "life").store
+    set t_hash to t_store.tokens[0].hash
+    set t_active_used to {version: 1, tokens: [{hash: t_hash, family: "fam1", user: "alice", issued_at: 100, expires_at: 160, used_at: 110, revoked_at: 0, replaced_by: "", generation: 1, status: "active"}]}
+    expect RbAuthTokens.rt_validate_store(t_active_used).ok to be no
+    set t_used_revoked to {version: 1, tokens: [{hash: t_hash, family: "fam1", user: "alice", issued_at: 100, expires_at: 160, used_at: 110, revoked_at: 120, replaced_by: t_hash, generation: 1, status: "used"}]}
+    expect RbAuthTokens.rt_validate_store(t_used_revoked).ok to be no
+    set t_bad_replacement to {version: 1, tokens: [{hash: t_hash, family: "fam1", user: "alice", issued_at: 100, expires_at: 160, used_at: 110, revoked_at: 0, replaced_by: "nothex", generation: 1, status: "used"}]}
+    expect RbAuthTokens.rt_validate_store(t_bad_replacement).ok to be no
+    set t_bad_lifetime to {version: 1, tokens: [{hash: t_hash, family: "fam1", user: "alice", issued_at: 100, expires_at: 90, used_at: 0, revoked_at: 0, replaced_by: "", generation: 1, status: "active"}]}
+    expect RbAuthTokens.rt_validate_store(t_bad_lifetime).ok to be no
+    set t_bad_time to {version: 1, tokens: [{hash: t_hash, family: "fam1", user: "alice", issued_at: -1, expires_at: 60, used_at: 0, revoked_at: 0, replaced_by: "", generation: 1, status: "active"}]}
+    expect RbAuthTokens.rt_validate_store(t_bad_time).ok to be no
+    set t_used_ok to {version: 1, tokens: [{hash: t_hash, family: "fam1", user: "alice", issued_at: 100, expires_at: 160, used_at: 110, revoked_at: 0, replaced_by: t_hash, generation: 1, status: "used"}]}
+    expect RbAuthTokens.rt_validate_store(t_used_ok).ok to be yes
+end
+test "refresh token hash lookup and revocation are case-insensitive"
+    import RbAuth
+    import RbAuthTokens
+    set t_store to RbAuth.new_revocation_store()
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 60, "case-token").store
+    set t_hash to RbAuthTokens.rt_hash("case-token")
+    expect RbAuth.find_refresh_token_hash(t_store, uppercase(t_hash)).ok to be yes
+    expect RbAuth.find_refresh_token_hash(t_store, "zz").ok to be no
+    set t_revoked to RbAuth.revoke_refresh_token_hash(t_store, uppercase(t_hash), 110)
+    expect t_revoked.ok to be yes
+    expect t_revoked.revoked to be yes
+    expect RbAuth.refresh_token_revoked(t_revoked.store, "case-token") to be yes
+end
+test "refresh store rejects negative clock values"
+    import RbAuth
+    import RbAuthTokens
+    set t_store to RbAuth.new_revocation_store()
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 60, "neg").store
+    set t_hash to RbAuthTokens.rt_hash("neg")
+    expect RbAuth.issue_refresh_token_with_value(t_store, "fam2", "bob", -1, 60, "neg-2").ok to be no
+    expect RbAuth.validate_refresh_token(t_store, "neg", -1).ok to be no
+    expect RbAuth.rotate_refresh_token(t_store, "neg", -1, 60).ok to be no
+    expect RbAuth.revoke_refresh_token(t_store, "neg", -1).ok to be no
+    expect RbAuth.revoke_refresh_token_hash(t_store, t_hash, -1).ok to be no
+    expect RbAuth.revoke_all_refresh_tokens(t_store, -1).ok to be no
+    expect RbAuth.revoke_token_family(t_store, "fam1", -1).ok to be no
+    expect RbAuth.revoke_user_tokens(t_store, "alice", -1).ok to be no
+    expect RbAuth.prune_refresh_tokens(t_store, -1, 0).ok to be no
+    expect RbAuth.refresh_token_stats(t_store, -1).ok to be no
+end
+test "pruning an old used token leaves a valid active successor"
+    import RbAuth
+    import RbAuthTokens
+    set t_store to RbAuth.new_revocation_store()
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 10, "old").store
+    set t_rotated to RbAuth.rotate_refresh_token_with_value(t_store, "old", 105, 100, "new")
+    set t_store to t_rotated.store
+    set t_pruned to RbAuth.prune_refresh_tokens(t_store, 120, 0)
+    expect t_pruned.removed to be 1
+    expect t_pruned.ok to be yes
+    expect RbAuthTokens.rt_validate_store(t_pruned.store).ok to be yes
+    expect RbAuth.refresh_token_valid(t_pruned.store, "new", 120) to be yes
+    expect RbAuth.refresh_token_valid(t_pruned.store, "old", 120) to be no
+end
+
+// ---- production hardening: user lifecycle ---------------------------------
+
+test "users can be found and re-enabled without losing credentials"
+    import RbAuth
+    set t_service to RbAuth.new_service()
+    set t_password_hash to "$argon2id$v=19$m=8,t=1,p=1$c2FsdHktc2FsdA$NI0BYl6ZWKJQqptaql32QCiAJKuVVrB5gwUYYKxI73g"
+    set t_service.users to [{
+        username: "alice",
+        salt: "73616c74792d73616c74",
+        password_hash: t_password_hash,
+        created_at: 100,
+        updated_at: 100,
+        disabled: yes
+    }]
+    expect RbAuth.find_user(t_service, "alice").user.disabled to be yes
+    set t_enabled to RbAuth.enable_user(t_service, "alice", 150)
+    expect t_enabled.ok to be yes
+    expect t_enabled.user.disabled to be no
+    expect t_enabled.user.updated_at to be 150
+    expect t_enabled.user.password_hash to be t_password_hash
+    expect t_enabled.user.salt to be "73616c74792d73616c74"
+    expect RbAuth.find_user(t_enabled.service, "alice").user.disabled to be no
+    expect RbAuth.enable_user(t_service, "ghost", 150).ok to be no
+    expect RbAuth.enable_user(t_service, "alice", "150").ok to be no
+end
+
+// ---- review hardening: malformed inputs and intrinsic access expiry --------
+
+test "signature verification returns errors for malformed clocks and ages"
+    import RbAuth
+    set t_secret to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_ring to RbAuth.add_key(RbAuth.new_key_ring(), "k1", t_secret, 100).ring
+    set t_signed to RbAuth.sign(t_ring, "payload", 100)
+    set t_bad_now to RbAuth.verify_signature(t_ring, t_signed.token, "payload", "999", 1)
+    expect t_bad_now.ok to be no
+    expect t_bad_now.valid to be no
+    set t_bad_age to RbAuth.verify_signature(t_ring, t_signed.token, "payload", 999, "1")
+    expect t_bad_age.ok to be no
+    expect t_bad_age.valid to be no
+    expect RbAuth.verify_signature(t_ring, t_signed.token, "payload", 999, 0).valid to be yes
+    expect RbAuth.hmac_sha256_verify(bytes.from_text("key"), bytes.from_text("msg"), 123) to be no
+    expect RbAuth.hmac_sha256_verify(bytes.from_text("key"), bytes.from_text("msg"), "abcd") to be no
+end
+test "access tokens expire from the ttl embedded by login"
+    import RbAuth
+    set t_service to RbAuth.new_service()
+    set t_service.keys to RbAuth.add_key(RbAuth.new_key_ring(), "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    set t_service.users to [{username: "alice", salt: "73616c74792d73616c74", password_hash: "$argon2id$v=19$m=8,t=1,p=1$c2FsdHktc2FsdA$NI0BYl6ZWKJQqptaql32QCiAJKuVVrB5gwUYYKxI73g", created_at: 100, updated_at: 100, disabled: no}]
+    expect RbAuth.login(t_service, "alice", "correct horse", 100, 0, 600).ok to be no
+    set t_login to RbAuth.login(t_service, "alice", "correct horse", 100, 1, 600)
+    expect t_login.ok to be yes
+    expect t_login.access_ttl to be 1
+    expect t_login.access_expires_at to be 101
+    expect RbAuth.verify_access(t_login.service, t_login.access_token, "alice", 100, 0).valid to be yes
+    expect RbAuth.verify_access(t_login.service, t_login.access_token, "alice", 102, 0).valid to be no
+end
+test "disabled accounts reveal status only after a correct password"
+    import RbAuth
+    set t_service to RbAuth.new_service()
+    set t_service.users to [{username: "alice", salt: "73616c74792d73616c74", password_hash: "$argon2id$v=19$m=8,t=1,p=1$c2FsdHktc2FsdA$NI0BYl6ZWKJQqptaql32QCiAJKuVVrB5gwUYYKxI73g", created_at: 100, updated_at: 100, disabled: yes}]
+    set t_wrong to RbAuth.authenticate(t_service, "alice", "wrong password")
+    expect t_wrong.ok to be no
+    expect t_wrong.error to be "invalid username or password"
+    set t_right to RbAuth.authenticate(t_service, "alice", "correct horse")
+    expect t_right.ok to be no
+    expect t_right.error to be "user is disabled"
+    expect RbAuth.find_user(t_service, 123).ok to be no
+end
+
+// ---- review hardening: key demotion and revocation -----------------------
+
+test "add_key gives the demoted active key a bounded lifetime"
+    import RbAuth
+    set t_ring to RbAuth.add_key(RbAuth.new_key_ring(), "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    set t_old to RbAuth.sign(t_ring, "payload", 110)
+    set t_added to RbAuth.add_key(t_ring, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 120)
+    expect t_added.ok to be yes
+    expect RbAuth.find_key(t_added.ring, "k1").key.status to be "retiring"
+    expect RbAuth.find_key(t_added.ring, "k1").key.expires_at to be 420
+    expect RbAuth.signature_valid(t_added.ring, t_old.token, "payload", 419, 0) to be yes
+    expect RbAuth.signature_valid(t_added.ring, t_old.token, "payload", 420, 0) to be no
+    expect RbAuth.signature_valid(t_added.ring, t_old.token, "payload", 999999, 0) to be no
+end
+test "activate_key gives the demoted active key a bounded lifetime"
+    import RbAuth
+    set t_ring to RbAuth.add_key(RbAuth.new_key_ring(), "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    set t_ring to RbAuth.rotate_key(t_ring, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 120, 30).ring
+    set t_old to RbAuth.sign(t_ring, "payload", 130)
+    set t_activated to RbAuth.activate_key(t_ring, "k1")
+    expect t_activated.ok to be yes
+    expect RbAuth.find_key(t_activated.ring, "k2").key.status to be "retiring"
+    expect RbAuth.find_key(t_activated.ring, "k2").key.expires_at to be 150
+    expect RbAuth.signature_valid(t_activated.ring, t_old.token, "payload", 149, 0) to be yes
+    expect RbAuth.signature_valid(t_activated.ring, t_old.token, "payload", 150, 0) to be no
+end
+test "retire_key refuses to resurrect a revoked key"
+    import RbAuth
+    set t_ring to RbAuth.add_key(RbAuth.new_key_ring(), "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    set t_signed to RbAuth.sign(t_ring, "payload", 110)
+    set t_revoked to RbAuth.revoke_key(t_ring, "k1", 120)
+    set t_retired to RbAuth.retire_key(t_revoked.ring, "k1", 130, 100)
+    expect t_retired.ok to be no
+    expect t_retired.error to be "cannot retire a revoked key"
+    expect RbAuth.signature_valid(t_revoked.ring, t_signed.token, "payload", 999999, 0) to be no
+end
+test "zero-valued key overlap is rejected and now zero still expires"
+    import RbAuth
+    set t_ring to RbAuth.add_key(RbAuth.new_key_ring(), "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 0).ring
+    set t_signed to RbAuth.sign(t_ring, "payload", 0)
+    expect RbAuth.rotate_key(t_ring, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 0, 0).ok to be no
+    set t_rotated to RbAuth.rotate_key(t_ring, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 0, 1)
+    expect t_rotated.ok to be yes
+    expect RbAuth.find_key(t_rotated.ring, "k1").key.expires_at to be 1
+    expect RbAuth.signature_valid(t_rotated.ring, t_signed.token, "payload", 1, 0) to be no
+end
+
+// ---- review hardening: random bytes and refresh-store uniqueness ----------
+
+test "random helpers produce raw bytes and honor requested lengths"
+    import RbAuth
+    import RbAuthCrypto
+    expect length(RbAuthCrypto.rc_random_bytes(0)) to be 0
+    expect length(RbAuthCrypto.rc_random_bytes(1)) to be 1
+    expect length(RbAuthCrypto.rc_random_bytes(16)) to be 16
+    expect length(RbAuthCrypto.rc_random_bytes(32)) to be 32
+    set t_bytes to RbAuthCrypto.rc_random_bytes(64)
+    expect length(t_bytes) to be 64
+    set t_printable to 0
+    for each t_byte in t_bytes
+        if t_byte >= 32 then
+            if t_byte <= 126 then
+                set t_printable to t_printable + 1
+            end
+        end
+    end
+    expect t_printable < 64 to be yes
+    set t_secret to RbAuth.random_key_secret()
+    expect length(hex.decode(t_secret)) to be 32
+    set t_secret_printable to 0
+    for each t_byte in hex.decode(t_secret)
+        if t_byte >= 32 then
+            if t_byte <= 126 then
+                set t_secret_printable to t_secret_printable + 1
+            end
+        end
+    end
+    expect t_secret_printable < 32 to be yes
+end
+test "refresh store rejects duplicate hashes that differ only by case"
+    import RbAuth
+    import RbAuthTokens
+    set t_store to RbAuth.new_revocation_store()
+    set t_store to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 100, 60, "case-dup").store
+    set t_hash to RbAuthTokens.rt_hash("case-dup")
+    set t_record to t_store.tokens[0]
+    set t_duplicate to {
+        hash: uppercase(t_hash),
+        family: t_record.family,
+        user: t_record.user,
+        issued_at: t_record.issued_at,
+        expires_at: t_record.expires_at,
+        used_at: 0,
+        revoked_at: 0,
+        replaced_by: "",
+        generation: t_record.generation,
+        status: "active"
+    }
+    set t_dup_store to {version: 1, tokens: [t_record, t_duplicate]}
+    expect RbAuth.validate_refresh_store(t_dup_store).ok to be no
+    expect RbAuthTokens.rt_from_json(json.stringify(t_dup_store)).ok to be no
+end
+test "zero-valued refresh ttl is rejected and now zero still expires"
+    import RbAuth
+    set t_store to RbAuth.new_revocation_store()
+    expect RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 0, 0, "zero-ttl").ok to be no
+    set t_issued to RbAuth.issue_refresh_token_with_value(t_store, "fam1", "alice", 0, 1, "one-ttl")
+    expect t_issued.ok to be yes
+    expect t_issued.record.expires_at to be 1
+    expect RbAuth.refresh_token_valid(t_issued.store, "one-ttl", 0) to be yes
+    expect RbAuth.refresh_token_valid(t_issued.store, "one-ttl", 1) to be no
+    expect RbAuth.rotate_refresh_token_with_value(t_issued.store, "one-ttl", 0, 0, "next").ok to be no
+end
+test "retiring keys without a bounded expiry are rejected"
+    import RbAuth
+    import RbAuthKeys
+    set t_secret to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_retiring to {version: 1, active: "", keys: [{id: "k1", secret: t_secret, status: "retiring", created_at: 100, activated_at: 100, expires_at: 0, rotated_from: ""}]}
+    expect RbAuthKeys.rk_from_json(json.stringify(t_retiring)).ok to be no
+end

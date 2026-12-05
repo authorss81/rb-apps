@@ -168,6 +168,48 @@ module RbAuth
         give back RbAuthKeys.rk_validate_ring(ring)
     end
 
+    to has_key(ring, key_id)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_has_key(ring, key_id)
+    end
+
+    to key_count(ring)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_key_count(ring)
+    end
+
+    to active_key_id(ring)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_active_id(ring)
+    end
+
+    to random_key_secret()
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_random_secret()
+    end
+
+    to add_random_key(ring, key_id, now)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_add_random_key(ring, key_id, now)
+    end
+
+    to rotate_random_key(ring, new_id, now, overlap_seconds)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthKeys.rk_rotate_random_key(ring, new_id, now, overlap_seconds)
+    end
+
     to sign(ring, message, now)
         import RbAuthCrypto
         import RbAuthKeys
@@ -282,6 +324,13 @@ module RbAuth
         give back RbAuthTokens.rt_family_revoked(store, family)
     end
 
+    to find_refresh_token_hash(store, token_hash)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back RbAuthTokens.rt_find_hash(store, token_hash)
+    end
+
     to validate_refresh_store(store)
         import RbAuthCrypto
         import RbAuthKeys
@@ -354,6 +403,18 @@ module RbAuth
 
     // ---- integrated authentication service -------------------------------------
 
+    to service_access_ttl(service)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        if is_record(service) then
+            if is_number(service.access_ttl) then
+                give back service.access_ttl
+            end
+        end
+        give back 0
+    end
+
     to new_service()
         import RbAuthCrypto
         import RbAuthKeys
@@ -362,7 +423,8 @@ module RbAuth
             version: AUTH_VERSION,
             users: [],
             keys: RbAuthKeys.rk_new_ring(),
-            refresh: RbAuthTokens.rt_new_store()
+            refresh: RbAuthTokens.rt_new_store(),
+            access_ttl: 0
         }
     end
 
@@ -370,6 +432,9 @@ module RbAuth
         import RbAuthCrypto
         import RbAuthKeys
         import RbAuthTokens
+        if not is_text(username) then
+            give back {ok: no, error: "username must be text"}
+        end
         set sf_i to 0
         while sf_i < length(service.users)
             if service.users[sf_i].username is username then
@@ -401,8 +466,16 @@ module RbAuth
             version: AUTH_VERSION,
             users: sw_users,
             keys: service.keys,
-            refresh: service.refresh
+            refresh: service.refresh,
+            access_ttl: service_access_ttl(service)
         }
+    end
+
+    to find_user(service, username)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        give back service_find_user(service, username)
     end
 
     to register_user(service, username, password, now, time_cost, memory_cost, parallelism, hash_length)
@@ -441,6 +514,22 @@ module RbAuth
         give back {ok: yes, service: service_with_user(service, ru_user), user: ru_user}
     end
 
+    to service_dummy_hash(service)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        if is_record(service) then
+            if is_list(service.users) then
+                if length(service.users) > 0 then
+                    if is_text(service.users[0].password_hash) then
+                        give back service.users[0].password_hash
+                    end
+                end
+            end
+        end
+        give back AUTH_DUMMY_HASH
+    end
+
     to authenticate(service, username, password)
         import RbAuthCrypto
         import RbAuthKeys
@@ -450,15 +539,15 @@ module RbAuth
         end
         set au_found to service_find_user(service, username)
         if au_found.ok is no then
-            RbAuthCrypto.rc_argon2id_check(password, AUTH_DUMMY_HASH)
+            RbAuthCrypto.rc_argon2id_check(password, service_dummy_hash(service))
+            give back {ok: no, error: "invalid username or password"}
+        end
+        set au_valid to RbAuthCrypto.rc_argon2id_check(password, au_found.user.password_hash)
+        if not au_valid then
             give back {ok: no, error: "invalid username or password"}
         end
         if au_found.user.disabled is yes then
-            RbAuthCrypto.rc_argon2id_check(password, AUTH_DUMMY_HASH)
             give back {ok: no, error: "user is disabled"}
-        end
-        if not RbAuthCrypto.rc_argon2id_check(password, au_found.user.password_hash) then
-            give back {ok: no, error: "invalid username or password"}
         end
         give back {ok: yes, user: au_found.user}
     end
@@ -467,10 +556,21 @@ module RbAuth
         import RbAuthCrypto
         import RbAuthKeys
         import RbAuthTokens
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", service: service}
+        end
+        if not is_number(access_ttl_seconds) then
+            give back {ok: no, error: "access ttl must be a number", service: service}
+        end
+        if floor(access_ttl_seconds) < 1 then
+            give back {ok: no, error: "access ttl must be positive", service: service}
+        end
         set lo_auth to authenticate(service, username, password)
         if lo_auth.ok is no then
             give back {ok: no, error: lo_auth.error, service: service}
         end
+        set lo_ttl to floor(access_ttl_seconds)
+        set lo_expires to floor(now) + lo_ttl
         set lo_subject to "user:" + username
         set lo_access to sign(service.keys, lo_subject, now)
         if lo_access.ok is no then
@@ -484,13 +584,16 @@ module RbAuth
             version: AUTH_VERSION,
             users: service.users,
             keys: service.keys,
-            refresh: lo_refresh.store
+            refresh: lo_refresh.store,
+            access_ttl: lo_ttl
         }
         give back {
             ok: yes,
             service: lo_updated,
             username: username,
             access_token: lo_access.token,
+            access_ttl: lo_ttl,
+            access_expires_at: lo_expires,
             refresh_token: lo_refresh.token,
             family: lo_refresh.family
         }
@@ -500,6 +603,17 @@ module RbAuth
         import RbAuthCrypto
         import RbAuthKeys
         import RbAuthTokens
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", service: service, reuse: no}
+        end
+        if not is_number(access_ttl_seconds) then
+            give back {ok: no, error: "access ttl must be a number", service: service, reuse: no}
+        end
+        if floor(access_ttl_seconds) < 1 then
+            give back {ok: no, error: "access ttl must be positive", service: service, reuse: no}
+        end
+        set rs_ttl to floor(access_ttl_seconds)
+        set rs_expires to floor(now) + rs_ttl
         set rs_found to RbAuthTokens.rt_find(service.refresh, raw_refresh)
         if rs_found.ok is no then
             give back {ok: no, error: rs_found.error, service: service, reuse: no}
@@ -511,7 +625,8 @@ module RbAuth
                 version: AUTH_VERSION,
                 users: service.users,
                 keys: service.keys,
-                refresh: rs_reused.store
+                refresh: rs_reused.store,
+                access_ttl: rs_ttl
             }
             give back {ok: no, error: "refresh token reuse detected", service: rs_updated, reuse: yes}
         end
@@ -522,7 +637,8 @@ module RbAuth
                 version: AUTH_VERSION,
                 users: service.users,
                 keys: service.keys,
-                refresh: rs_revoked.store
+                refresh: rs_revoked.store,
+                access_ttl: rs_ttl
             }
             give back {ok: no, error: "unknown user: " + rs_user, service: rs_updated, reuse: no}
         end
@@ -532,7 +648,8 @@ module RbAuth
                 version: AUTH_VERSION,
                 users: service.users,
                 keys: service.keys,
-                refresh: rs_revoked.store
+                refresh: rs_revoked.store,
+                access_ttl: rs_ttl
             }
             give back {ok: no, error: "user is disabled", service: rs_updated, reuse: no}
         end
@@ -550,7 +667,8 @@ module RbAuth
                 version: AUTH_VERSION,
                 users: service.users,
                 keys: service.keys,
-                refresh: rs_rotated.store
+                refresh: rs_rotated.store,
+                access_ttl: rs_ttl
             }
             give back {ok: no, error: rs_rotated.error, service: rs_updated, reuse: rs_rotated.reuse}
         end
@@ -558,13 +676,16 @@ module RbAuth
             version: AUTH_VERSION,
             users: service.users,
             keys: service.keys,
-            refresh: rs_rotated.store
+            refresh: rs_rotated.store,
+            access_ttl: rs_ttl
         }
         give back {
             ok: yes,
             service: rs_updated,
             username: rs_user,
             access_token: rs_access.token,
+            access_ttl: rs_ttl,
+            access_expires_at: rs_expires,
             refresh_token: rs_rotated.token,
             family: rs_rotated.family
         }
@@ -584,7 +705,8 @@ module RbAuth
                 version: AUTH_VERSION,
                 users: service.users,
                 keys: service.keys,
-                refresh: rv_result.store
+                refresh: rv_result.store,
+                access_ttl: service_access_ttl(service)
             },
             revoked: rv_result.revoked
         }
@@ -594,7 +716,25 @@ module RbAuth
         import RbAuthCrypto
         import RbAuthKeys
         import RbAuthTokens
-        give back verify_signature(service.keys, token, "user:" + username, now, max_age_seconds)
+        if not is_text(username) then
+            give back {ok: no, valid: no, reason: "username must be text"}
+        end
+        if not is_number(now) then
+            give back {ok: no, valid: no, reason: "timestamp must be a number"}
+        end
+        if not is_number(max_age_seconds) then
+            give back {ok: no, valid: no, reason: "max age must be a number"}
+        end
+        set va_ttl to max_age_seconds
+        set va_service_ttl to service_access_ttl(service)
+        if va_service_ttl > 0 then
+            if va_ttl <= 0 then
+                set va_ttl to va_service_ttl
+            else if va_service_ttl < va_ttl then
+                set va_ttl to va_service_ttl
+            end
+        end
+        give back verify_signature(service.keys, token, "user:" + username, now, va_ttl)
     end
 
     to change_password(service, username, old_password, new_password, now, time_cost, memory_cost, parallelism, hash_length)
@@ -630,9 +770,32 @@ module RbAuth
             version: AUTH_VERSION,
             users: cp_base.users,
             keys: cp_base.keys,
-            refresh: cp_revoked.store
+            refresh: cp_revoked.store,
+            access_ttl: service_access_ttl(service)
         }
         give back {ok: yes, service: cp_service, user: cp_user, revoked: cp_revoked.revoked}
+    end
+
+    to enable_user(service, username, now)
+        import RbAuthCrypto
+        import RbAuthKeys
+        import RbAuthTokens
+        set eu_found to service_find_user(service, username)
+        if eu_found.ok is no then
+            give back {ok: no, error: eu_found.error, service: service}
+        end
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", service: service}
+        end
+        set eu_user to {
+            username: eu_found.user.username,
+            salt: eu_found.user.salt,
+            password_hash: eu_found.user.password_hash,
+            created_at: eu_found.user.created_at,
+            updated_at: floor(now),
+            disabled: no
+        }
+        give back {ok: yes, service: service_with_user(service, eu_user), user: eu_user}
     end
 
     to disable_user(service, username, now)
@@ -660,7 +823,8 @@ module RbAuth
             version: AUTH_VERSION,
             users: du_base.users,
             keys: du_base.keys,
-            refresh: du_revoked.store
+            refresh: du_revoked.store,
+            access_ttl: service_access_ttl(service)
         }
         give back {ok: yes, service: du_service, user: du_user, revoked: du_revoked.revoked}
     end

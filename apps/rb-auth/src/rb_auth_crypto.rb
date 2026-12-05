@@ -852,7 +852,16 @@ module RbAuthCrypto
     end
 
     to rc_hmac_sha256_verify_hex(key, message, expected_hex)
-        if not is_text(expected_hex) or length(expected_hex) is not 64 then
+        if not is_list(key) then
+            give back no
+        end
+        if not is_list(message) then
+            give back no
+        end
+        if not is_text(expected_hex) then
+            give back no
+        end
+        if length(expected_hex) is not 64 then
             give back no
         end
         if not rc_is_hex(expected_hex) then
@@ -863,11 +872,19 @@ module RbAuthCrypto
     end
 
     to rc_random_bytes(count)
+        if not is_number(count) then
+            give back []
+        end
+        if count < 0 then
+            give back []
+        end
+        set rr_count to floor(count)
         set rr_out to []
-        while length(rr_out) < count
-            set rr_raw to bytes.from_text(uuid.generate())
+        while length(rr_out) < rr_count
+            set rr_hex to text.replace(uuid.generate(), "-", "")
+            set rr_raw to hex.decode(rr_hex)
             set rr_i to 0
-            while rr_i < length(rr_raw) and length(rr_out) < count
+            while rr_i < length(rr_raw) and length(rr_out) < rr_count
                 append("rr_out", rr_raw[rr_i])
                 set rr_i to rr_i + 1
             end
@@ -967,7 +984,13 @@ module RbAuthCrypto
             catch pp_error
                 give back {ok: no, error: "invalid parameters"}
             end
-            if not is_number(pp_number) or floor(pp_number) is not pp_number or pp_number < 0 then
+            if not is_number(pp_number) then
+                give back {ok: no, error: "invalid parameters"}
+            end
+            if floor(pp_number) is not pp_number then
+                give back {ok: no, error: "invalid parameters"}
+            end
+            if pp_number < 0 then
                 give back {ok: no, error: "invalid parameters"}
             end
             if pp_key is "m" then

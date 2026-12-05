@@ -36,6 +36,20 @@ module RbAuthTokens
         give back RbAuthCrypto.rc_is_hex(token_hash)
     end
 
+    // Refresh-token hashes are public digests, but comparing them without an
+    // early exit keeps lookup time independent of where (or whether) a match
+    // occurs.  Hashing is case-insensitive because hex digests are equivalent.
+    to rt_hash_equal(left, right)
+        import RbAuthCrypto
+        if not is_text(left) or not is_text(right) then
+            give back no
+        end
+        if length(left) is not length(right) then
+            give back no
+        end
+        give back RbAuthCrypto.rc_constant_time_equal(bytes.from_text(lowercase(left)), bytes.from_text(lowercase(right)))
+    end
+
     to rt_validate_store(store)
         import RbAuthCrypto
         if not is_record(store) then
@@ -69,6 +83,21 @@ module RbAuthTokens
             if not is_number(vs_record.used_at) or not is_number(vs_record.revoked_at) then
                 give back {ok: no, error: "invalid refresh token lifecycle timestamps"}
             end
+            if floor(vs_record.issued_at) is not vs_record.issued_at or floor(vs_record.expires_at) is not vs_record.expires_at then
+                give back {ok: no, error: "invalid refresh token timestamps"}
+            end
+            if floor(vs_record.used_at) is not vs_record.used_at or floor(vs_record.revoked_at) is not vs_record.revoked_at then
+                give back {ok: no, error: "invalid refresh token lifecycle timestamps"}
+            end
+            if vs_record.issued_at < 0 or vs_record.expires_at < 0 then
+                give back {ok: no, error: "invalid refresh token timestamps"}
+            end
+            if vs_record.used_at < 0 or vs_record.revoked_at < 0 then
+                give back {ok: no, error: "invalid refresh token lifecycle timestamps"}
+            end
+            if vs_record.expires_at < vs_record.issued_at then
+                give back {ok: no, error: "invalid refresh token lifetime"}
+            end
             if not is_number(vs_record.generation) then
                 give back {ok: no, error: "invalid refresh token generation"}
             end
@@ -81,9 +110,21 @@ module RbAuthTokens
             if not is_text(vs_record.replaced_by) then
                 give back {ok: no, error: "invalid replaced_by value"}
             end
+            if vs_record.replaced_by is not "" and not rt_valid_hash(vs_record.replaced_by) then
+                give back {ok: no, error: "invalid replaced_by value"}
+            end
+            if vs_record.status is "active" then
+                if vs_record.used_at is not 0 or vs_record.revoked_at is not 0 then
+                    give back {ok: no, error: "active refresh token has lifecycle timestamps"}
+                end
+            else if vs_record.status is "used" then
+                if vs_record.used_at < vs_record.issued_at or vs_record.revoked_at is not 0 then
+                    give back {ok: no, error: "used refresh token has invalid lifecycle timestamps"}
+                end
+            end
             set vs_seen to no
             for each vs_hash in vs_hashes
-                if vs_hash is vs_record.hash then
+                if rt_hash_equal(vs_hash, vs_record.hash) then
                     set vs_seen to yes
                 end
             end
@@ -98,32 +139,39 @@ module RbAuthTokens
 
     to rt_hash(raw_token)
         import RbAuthCrypto
-        give back hash.sha256(bytes.from_text(raw_token))
-    end
-
-    to rt_find(store, raw_token)
-        import RbAuthCrypto
-        set rf_hash to rt_hash(raw_token)
-        set rf_i to 0
-        while rf_i < length(store.tokens)
-            if store.tokens[rf_i].hash is rf_hash then
-                give back {ok: yes, record: store.tokens[rf_i], index: rf_i}
-            end
-            set rf_i to rf_i + 1
+        if not is_text(raw_token) then
+            give back ""
         end
-        give back {ok: no, error: "unknown refresh token"}
+        give back hash.sha256(bytes.from_text(raw_token))
     end
 
     to rt_find_hash(store, token_hash)
         import RbAuthCrypto
+        if not rt_valid_hash(token_hash) then
+            give back {ok: no, error: "invalid refresh token hash"}
+        end
+        set rf_wanted to lowercase(token_hash)
+        set rf_found to -1
         set rf_i to 0
         while rf_i < length(store.tokens)
-            if store.tokens[rf_i].hash is token_hash then
-                give back {ok: yes, record: store.tokens[rf_i], index: rf_i}
+            if rt_hash_equal(store.tokens[rf_i].hash, rf_wanted) then
+                set rf_found to rf_i
             end
             set rf_i to rf_i + 1
         end
-        give back {ok: no, error: "unknown refresh token"}
+        if rf_found < 0 then
+            give back {ok: no, error: "unknown refresh token"}
+        end
+        give back {ok: yes, record: store.tokens[rf_found], index: rf_found}
+    end
+
+    to rt_find(store, raw_token)
+        import RbAuthCrypto
+        if not is_text(raw_token) then
+            give back {ok: no, error: "refresh token must be text"}
+        end
+        set rf_hash to rt_hash(raw_token)
+        give back rt_find_hash(store, rf_hash)
     end
 
     to rt_update_token(store, token_hash, updated)
@@ -162,6 +210,12 @@ module RbAuthTokens
         if not is_number(now) or not is_number(ttl_seconds) then
             give back {ok: no, error: "refresh token timestamps must be numbers", store: store}
         end
+        if now < 0 then
+            give back {ok: no, error: "refresh token timestamp must not be negative", store: store}
+        end
+        if floor(ttl_seconds) < 1 then
+            give back {ok: no, error: "refresh token ttl must be positive", store: store}
+        end
         set ri_family to family
         if not is_text(ri_family) or ri_family is "" then
             set ri_family to rt_new_family()
@@ -179,9 +233,6 @@ module RbAuthTokens
         end
         set ri_now to floor(now)
         set ri_ttl to floor(ttl_seconds)
-        if ri_ttl < 0 then
-            set ri_ttl to 0
-        end
         set ri_record to {
             hash: ri_hash,
             family: ri_family,
@@ -209,6 +260,12 @@ module RbAuthTokens
 
     to rt_validate(store, raw_token, now)
         import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, valid: no, reason: "timestamp must be a number"}
+        end
+        if now < 0 then
+            give back {ok: no, valid: no, reason: "timestamp must not be negative"}
+        end
         set rv_found to rt_find(store, raw_token)
         if rv_found.ok is no then
             give back {ok: no, valid: no, reason: rv_found.error}
@@ -248,6 +305,12 @@ module RbAuthTokens
 
     to rt_revoke(store, raw_token, now)
         import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", store: store, revoked: no}
+        end
+        if now < 0 then
+            give back {ok: no, error: "timestamp must not be negative", store: store, revoked: no}
+        end
         set rv_found to rt_find(store, raw_token)
         if rv_found.ok is no then
             give back {ok: no, error: rv_found.error, store: store, revoked: no}
@@ -274,6 +337,12 @@ module RbAuthTokens
 
     to rt_revoke_hash(store, token_hash, now)
         import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", store: store, revoked: no}
+        end
+        if now < 0 then
+            give back {ok: no, error: "timestamp must not be negative", store: store, revoked: no}
+        end
         if not rt_valid_hash(token_hash) then
             give back {ok: no, error: "invalid refresh token hash", store: store, revoked: no}
         end
@@ -303,6 +372,12 @@ module RbAuthTokens
 
     to rt_revoke_all(store, now)
         import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", store: store, revoked: 0}
+        end
+        if now < 0 then
+            give back {ok: no, error: "timestamp must not be negative", store: store, revoked: 0}
+        end
         set ra_count to 0
         set ra_tokens to []
         for each ra_record in store.tokens
@@ -329,6 +404,12 @@ module RbAuthTokens
 
     to rt_revoke_family(store, family, now)
         import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", store: store, revoked: 0}
+        end
+        if now < 0 then
+            give back {ok: no, error: "timestamp must not be negative", store: store, revoked: 0}
+        end
         set rf_count to 0
         set rf_tokens to []
         for each rf_record in store.tokens
@@ -355,6 +436,12 @@ module RbAuthTokens
 
     to rt_revoke_user(store, user, now)
         import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", store: store, revoked: 0}
+        end
+        if now < 0 then
+            give back {ok: no, error: "timestamp must not be negative", store: store, revoked: 0}
+        end
         set ru_count to 0
         set ru_tokens to []
         for each ru_record in store.tokens
@@ -381,6 +468,15 @@ module RbAuthTokens
 
     to rt_rotate(store, raw_token, now, ttl_seconds, replacement_token)
         import RbAuthCrypto
+        if not is_number(now) or not is_number(ttl_seconds) then
+            give back {ok: no, error: "refresh token timestamps must be numbers", store: store, reuse: no}
+        end
+        if now < 0 then
+            give back {ok: no, error: "refresh token timestamp must not be negative", store: store, reuse: no}
+        end
+        if floor(ttl_seconds) < 1 then
+            give back {ok: no, error: "refresh token ttl must be positive", store: store, reuse: no}
+        end
         set rr_found to rt_find(store, raw_token)
         if rr_found.ok is no then
             give back {ok: no, error: rr_found.error, store: store}
@@ -392,9 +488,6 @@ module RbAuthTokens
         if rr_record.status is "used" then
             set rr_revoked to rt_revoke_family(store, rr_record.family, now)
             give back {ok: no, error: "refresh token reuse detected", store: rr_revoked.store, reuse: yes, family: rr_record.family}
-        end
-        if not is_number(now) or not is_number(ttl_seconds) then
-            give back {ok: no, error: "refresh token timestamps must be numbers", store: store, reuse: no}
         end
         if rr_record.issued_at > floor(now) then
             give back {ok: no, error: "refresh token issued in the future", store: store, reuse: no}
@@ -411,9 +504,6 @@ module RbAuthTokens
             give back {ok: no, error: "replacement token already exists", store: store, reuse: no}
         end
         set rr_ttl to floor(ttl_seconds)
-        if rr_ttl < 0 then
-            set rr_ttl to 0
-        end
         set rr_new_record to {
             hash: rr_new_hash,
             family: rr_record.family,
@@ -482,6 +572,12 @@ module RbAuthTokens
 
     to rt_prune(store, now, revoked_grace_seconds)
         import RbAuthCrypto
+        if not is_number(now) or not is_number(revoked_grace_seconds) then
+            give back {ok: no, error: "refresh token pruning timestamps must be numbers", store: store, removed: 0}
+        end
+        if now < 0 then
+            give back {ok: no, error: "refresh token pruning timestamp must not be negative", store: store, removed: 0}
+        end
         set rp_now to floor(now)
         set rp_grace to floor(revoked_grace_seconds)
         if rp_grace < 0 then
@@ -509,6 +605,12 @@ module RbAuthTokens
 
     to rt_stats(store, now)
         import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number", total: length(store.tokens), active: 0, used: 0, revoked: 0, expired: 0, families: 0}
+        end
+        if now < 0 then
+            give back {ok: no, error: "timestamp must not be negative", total: length(store.tokens), active: 0, used: 0, revoked: 0, expired: 0, families: 0}
+        end
         set rs_active to 0
         set rs_used to 0
         set rs_revoked to 0
