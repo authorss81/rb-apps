@@ -159,6 +159,20 @@ module ExpressBody
             if type_matches(dm_mime, dm_options.type) is no then
                 give back "skip"
             end
+        else if dm_kind is "json" then
+            if dm_mime is not "application/json" then
+                if ends_with(dm_mime, "+json") is no then
+                    give back "skip"
+                end
+            end
+        else if dm_kind is "urlencoded" then
+            if dm_mime is not "application/x-www-form-urlencoded" then
+                give back "skip"
+            end
+        else if dm_kind is "text" then
+            if starts_with(dm_mime, "text/") is no then
+                give back "skip"
+            end
         end
         if dm_kind is "json" or dm_kind is "urlencoded" or dm_kind is "text" or dm_kind is "raw" then
             give back dm_kind
@@ -239,11 +253,9 @@ module ExpressBody
         end
         set bb_transfer to ExpressHttp.header_get(bb_request_value.headers, "transfer-encoding")
         set bb_length_header to ExpressHttp.header_get(bb_request_value.headers, "content-length")
-        set bb_has_transfer to no
         if bb_transfer is not nothing then
             if contains(lowercase(bb_transfer), "chunked") then
                 set bb_state.framing to "chunked"
-                set bb_has_transfer to yes
             else if trim(bb_transfer) is not "" then
                 give back state_error(bb_state, 400, "unsupported_transfer_encoding", "Unsupported transfer encoding", {encoding: bb_transfer})
             end
@@ -861,7 +873,14 @@ module ExpressBody
             if bm_result.error is not nothing then
                 give back {ok: no, error: bm_result.error, response: nothing, message: bm_result.error.message}
             end
-            give back bm_next(nothing)
+            give back bm_next({
+                ok: yes,
+                request: bm_result.request,
+                value: bm_result.value,
+                consumed: bm_result.consumed,
+                trailers: bm_result.trailers,
+                error: nothing
+            })
         end
     end
 

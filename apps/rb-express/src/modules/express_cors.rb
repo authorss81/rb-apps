@@ -333,9 +333,18 @@ module ExpressCors
             if mw_result.error is not nothing then
                 give back {ok: no, error: mw_result.error, response: nothing, message: mw_result.error.message}
             end
-            set mw_req.cors_headers to mw_result.headers
-            set mw_req.cors_allowed to mw_result.allowed
-            give back mw_next(nothing)
+            set mw_request to mw_req
+            if is_record(mw_request) then
+                set mw_request.cors_headers to mw_result.headers
+                set mw_request.cors_allowed to mw_result.allowed
+            end
+            give back mw_next({
+                ok: yes,
+                request: mw_request,
+                cors_headers: mw_result.headers,
+                cors_allowed: mw_result.allowed,
+                error: nothing
+            })
         end
     end
 

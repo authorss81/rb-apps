@@ -1,61 +1,3 @@
-to test_throwing_handler(th_request, th_params)
-    set th_missing to nothing
-    give back th_missing.value
-end
-
-to test_error_middleware(te_error, te_request, te_response, te_next)
-    import ExpressHttp
-    set te_headers to ExpressHttp.header_add([], "X-Error-Handled", "yes")
-    give back ExpressHttp.json_response(te_error.status, {
-        error: {code: te_error.code, message: te_error.message}
-    }, te_headers)
-end
-
-to test_trace_middleware_a(tt_request, tt_response, tt_next)
-    if not is_list(tt_request.trace) then
-        set tt_request.trace to []
-    end
-    set tt_request.trace to push(tt_request.trace, "a")
-    give back tt_next(nothing)
-end
-
-to test_trace_middleware_b(tt_request, tt_response, tt_next)
-    if not is_list(tt_request.trace) then
-        set tt_request.trace to []
-    end
-    set tt_request.trace to push(tt_request.trace, "b")
-    give back tt_next(nothing)
-end
-
-to test_trace_handler(tt_request, tt_params)
-    import ExpressHttp
-    give back ExpressHttp.json_response(200, {trace: tt_request.trace}, [])
-end
-
-to test_short_circuit_handler(ts_request, ts_response, ts_next)
-    import ExpressHttp
-    give back ExpressHttp.json_response(202, {short: yes}, [])
-end
-
-to test_index_handler(ti_request, ti_params)
-    import ExpressHttp
-    give back ExpressHttp.text_response(200, "home")
-end
-
-to test_hello_handler(ti_request, ti_params)
-    import ExpressHttp
-    give back ExpressHttp.json_response(200, {hello: ExpressHttp.query_value(ti_params, "name")}, [])
-end
-
-to test_echo_handler(te_request, te_params)
-    import ExpressHttp
-    give back ExpressHttp.json_response(200, {
-        body: te_request.body,
-        raw: te_request.raw_body,
-        mode: te_request.body_mode
-    }, [])
-end
-
 test "streaming content-length body assembles text across chunks"
     import ExpressBody
     set request to {
@@ -191,7 +133,7 @@ test "json body validation handles strict mode empty bodies and type filters"
     set empty to ExpressBody.parse_body({method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: ""}, [], ExpressBody.new_body_parser("auto", {}))
     expect empty.ok to be yes
     expect is_record(empty.value) to be yes
-    expect length(empty.value) to be 0
+    expect json.stringify(empty.value) to be "{}"
 
     set filtered to ExpressBody.parse_body({method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: ""}, ["{}"], ExpressBody.new_body_parser("urlencoded", {}))
     expect filtered.ok to be yes
@@ -220,22 +162,61 @@ test "body middleware parses the request then calls next"
     import ExpressBody
     set called to no
     set seen to nothing
-    set next to to(bm_error)
+    set next to to(bm_signal)
         set called to yes
+        if is_record(bm_signal) then
+            set seen to bm_signal.request
+        end
         give back nothing
     end
     set middleware to ExpressBody.middleware("json", {limit: 128})
     set request to {method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: "", body_chunks: ["{\"ok\":true}"]}
     set result to middleware(request, nothing, next)
     expect called to be yes
-    expect request.body.ok to be yes
-    expect request.body_mode to be "json"
+    expect is_record(seen) to be yes
+    expect seen.body.ok to be yes
+    expect seen.body_mode to be "json"
     expect result is nothing to be yes
     set failing to ExpressBody.middleware("json", {})
     set bad_request to {method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: "", body_chunks: ["{bad"]}
     set failed to failing(bad_request, nothing, next)
     expect failed.ok to be no
     expect failed.error.code to be "invalid_json"
+end
+
+test "body and cors middleware enrich the request for downstream routes"
+    import RbExpress
+    import ExpressBody
+    import ExpressCors
+    import ExpressHttp
+    set inspect_handler to to(ir_request, ir_params)
+        give back ExpressHttp.json_response(200, {
+            body: ir_request.body,
+            mode: ir_request.body_mode,
+            cors: ir_request.cors_allowed
+        }, [])
+    end
+    set app to RbExpress.new_app({})
+    set app to RbExpress.use(app, ExpressBody.middleware("auto", {limit: 1024}))
+    set app to RbExpress.use(app, ExpressCors.middleware({origin: "*"}))
+    set app to RbExpress.post(app, "/inspect", inspect_handler)
+    set response to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/inspect",
+        headers: [
+            {name: "Content-Type", value: "application/json"},
+            {name: "Origin", value: "https://app.example"}
+        ],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: ["{\"n\":", "1}"]
+    })
+    expect response.status to be 200
+    set parsed to json.parse(response.body)
+    expect parsed.body.n to be 1
+    expect parsed.mode to be "json"
+    expect parsed.cors to be yes
 end
 
 test "cors defaults and ordinary request headers"
@@ -374,16 +355,21 @@ test "cors apply and middleware integrate with responses"
     expect rejected.error.code to be "cors_origin_not_allowed"
 
     set called to no
-    set next to to(cm_error)
+    set seen to nothing
+    set next to to(cm_signal)
         set called to yes
+        if is_record(cm_signal) then
+            set seen to cm_signal.request
+        end
         give back nothing
     end
     set middleware to ExpressCors.middleware({origin: "*"})
     set request to {method: "GET", path: "/", headers: [{name: "Origin", value: "https://app.example"}]}
     set result to middleware(request, nothing, next)
     expect called to be yes
-    expect request.cors_allowed to be yes
-    expect is_list(request.cors_headers) to be yes
+    expect is_record(seen) to be yes
+    expect seen.cors_allowed to be yes
+    expect is_list(seen.cors_headers) to be yes
     expect result is nothing to be yes
 end
 
@@ -418,6 +404,11 @@ test "structured errors normalize statuses codes and messages"
     expect partial.status to be 409
     expect partial.message to be "Conflict"
     expect partial.code to be "conflict"
+
+    set bare to ExpressErrors.normalize({status: 400, message: "bad input"}, 500)
+    expect bare.status_text to be "Bad Request"
+    expect bare.code to be "bad_request"
+    expect bare.expose to be yes
 
     expect ExpressErrors.from_message("Widget not found").status to be 404
     expect ExpressErrors.from_message("Invalid widget").status to be 400
@@ -461,11 +452,15 @@ end
 
 test "express routes match params wildcards and methods"
     import RbExpress
+    import ExpressHttp
+    set handler to to(rt_request, rt_params)
+        give back ExpressHttp.json_response(200, {ok: yes}, [])
+    end
     set app to RbExpress.new_app({})
-    set app to RbExpress.get(app, "/users/:id", test_index_handler)
-    set app to RbExpress.get(app, "/files/*rest", test_index_handler)
-    set app to RbExpress.post(app, "/users", test_index_handler)
-    set app to RbExpress.any(app, "/anything", test_index_handler)
+    set app to RbExpress.get(app, "/users/:id", handler)
+    set app to RbExpress.get(app, "/files/*rest", handler)
+    set app to RbExpress.post(app, "/users", handler)
+    set app to RbExpress.any(app, "/anything", handler)
 
     set user to RbExpress.match_route(app, "GET", "/users/42")
     expect user.ok to be yes
@@ -491,18 +486,24 @@ end
 test "express runs routes and renders structured 404 and 405 errors"
     import RbExpress
     import ExpressHttp
+    set index_handler to to(ih_request, ih_params)
+        give back ExpressHttp.json_response(200, {service: "rb-express"}, [])
+    end
+    set hello_handler to to(hh_request, hh_params)
+        give back ExpressHttp.json_response(200, {message: "Hello, " + ExpressHttp.query_value(hh_params, "name") + "!"}, [])
+    end
     set app to RbExpress.new_app({})
-    set app to RbExpress.get(app, "/", test_index_handler)
-    set app to RbExpress.get(app, "/hello/:name", test_hello_handler)
-    set app to RbExpress.post(app, "/items", test_index_handler)
+    set app to RbExpress.get(app, "/", index_handler)
+    set app to RbExpress.get(app, "/hello/:name", hello_handler)
+    set app to RbExpress.post(app, "/items", index_handler)
 
     set home to RbExpress.run_app(app, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
     expect home.status to be 200
-    expect home.body to be "home"
+    expect json.parse(home.body).service to be "rb-express"
 
     set hello to RbExpress.run_app(app, {method: "GET", path: "/hello/ada", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
     expect hello.status to be 200
-    expect json.parse(hello.body).hello to be "ada"
+    expect json.parse(hello.body).message to be "Hello, ada!"
 
     set missing to RbExpress.run_app(app, {method: "GET", path: "/nope", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
     expect missing.status to be 404
@@ -520,18 +521,37 @@ end
 
 test "express middleware chains in order and can short-circuit"
     import RbExpress
+    import ExpressHttp
+    set trace to []
+    set trace_a to to(ta_request, ta_response, ta_next)
+        set trace to push(trace, "a")
+        give back ta_next(nothing)
+    end
+    set trace_b to to(tb_request, tb_response, tb_next)
+        set trace to push(trace, "b")
+        give back tb_next(nothing)
+    end
+    set trace_handler to to(th_request, th_params)
+        give back ExpressHttp.json_response(200, {trace: trace}, [])
+    end
     set app to RbExpress.new_app({})
-    set app to RbExpress.use(app, test_trace_middleware_a)
-    set app to RbExpress.use(app, test_trace_middleware_b)
-    set app to RbExpress.get(app, "/", test_trace_handler)
+    set app to RbExpress.use(app, trace_a)
+    set app to RbExpress.use(app, trace_b)
+    set app to RbExpress.get(app, "/", trace_handler)
     set response to RbExpress.run_app(app, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
     set parsed to json.parse(response.body)
     expect parsed.trace[0] to be "a"
     expect parsed.trace[1] to be "b"
 
+    set short_circuit to to(sc_request, sc_response, sc_next)
+        give back ExpressHttp.json_response(202, {short: yes}, [])
+    end
+    set fallback_handler to to(fb_request, fb_params)
+        give back ExpressHttp.json_response(200, {fallback: yes}, [])
+    end
     set short_app to RbExpress.new_app({})
-    set short_app to RbExpress.use(short_app, test_short_circuit_handler)
-    set short_app to RbExpress.get(short_app, "/", test_index_handler)
+    set short_app to RbExpress.use(short_app, short_circuit)
+    set short_app to RbExpress.get(short_app, "/", fallback_handler)
     set short_response to RbExpress.run_app(short_app, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
     expect short_response.status to be 202
     expect json.parse(short_response.body).short to be yes
@@ -540,15 +560,25 @@ end
 test "express error middleware transforms structured failures"
     import RbExpress
     import ExpressHttp
+    set error_middleware to to(em_error, em_request, em_response, em_next)
+        set em_headers to ExpressHttp.header_add([], "X-Error-Handled", "yes")
+        give back ExpressHttp.json_response(em_error.status, {
+            error: {code: em_error.code, message: em_error.message}
+        }, em_headers)
+    end
     set app to RbExpress.new_app({})
-    set app to RbExpress.use_error(app, test_error_middleware)
+    set app to RbExpress.use_error(app, error_middleware)
     set response to RbExpress.run_app(app, {method: "GET", path: "/missing", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
     expect response.status to be 404
     expect ExpressHttp.header_get(response.headers, "x-error-handled") to be "yes"
     expect json.parse(response.body).error.code to be "not_found"
 
+    set throwing_handler to to(thr_request, thr_params)
+        set thr_missing to nothing
+        give back thr_missing.value
+    end
     set throwing to RbExpress.new_app({})
-    set throwing to RbExpress.get(throwing, "/boom", test_throwing_handler)
+    set throwing to RbExpress.get(throwing, "/boom", throwing_handler)
     set thrown to RbExpress.run_app(throwing, {method: "GET", path: "/boom", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
     expect thrown.status to be 500
     expect thrown.error.code to be "internal_error"
@@ -557,10 +587,17 @@ end
 test "express integrates streaming body parsing and cors"
     import RbExpress
     import ExpressHttp
+    set echo_handler to to(eh_request, eh_params)
+        give back ExpressHttp.json_response(200, {
+            body: eh_request.body,
+            raw: eh_request.raw_body,
+            mode: eh_request.body_mode
+        }, [])
+    end
     set app to RbExpress.new_app({})
     set app to RbExpress.enable_body_parser(app, "auto", {limit: 64})
     set app to RbExpress.enable_cors(app, {origin: "*"})
-    set app to RbExpress.post(app, "/echo", test_echo_handler)
+    set app to RbExpress.post(app, "/echo", echo_handler)
 
     set request to {
         method: "POST",

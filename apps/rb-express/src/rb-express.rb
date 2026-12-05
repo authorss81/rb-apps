@@ -268,56 +268,72 @@ module RbExpress
     to run_chain(rc_list, rc_index, rc_request, rc_response)
         import ExpressErrors
         if not is_list(rc_list) then
-            give back {handled: no, response: rc_response, error: nothing}
+            give back {handled: no, response: rc_response, request: rc_request, error: nothing}
         end
-        if rc_index >= length(rc_list) then
-            give back {handled: no, response: rc_response, error: nothing}
-        end
-        set rc_entry to rc_list[rc_index]
-        if not is_record(rc_entry) then
-            give back run_chain(rc_list, rc_index + 1, rc_request, rc_response)
-        else if rc_entry.handler is nothing then
-            give back run_chain(rc_list, rc_index + 1, rc_request, rc_response)
-        end
-        if prefix_matches(rc_entry.path, rc_request.path) is no then
-            give back run_chain(rc_list, rc_index + 1, rc_request, rc_response)
-        end
-        set rc_next_called to no
-        set rc_next_result to nothing
-        set rc_next to to(rn_error)
-            set rc_next_called to yes
-            if rn_error is not nothing then
-                give back {handled: yes, response: nothing, error: ExpressErrors.normalize(rn_error, 500)}
+        set rc_current to rc_request
+        set rc_position to rc_index
+        set rc_base_response to rc_response
+        while rc_position < length(rc_list)
+            set rc_entry to rc_list[rc_position]
+            set rc_skip to no
+            if not is_record(rc_entry) then
+                set rc_skip to yes
+            else if rc_entry.handler is nothing then
+                set rc_skip to yes
+            else if prefix_matches(rc_entry.path, rc_current.path) is no then
+                set rc_skip to yes
             end
-            give back run_chain(rc_list, rc_index + 1, rc_request, rc_response)
-        end
-        set rc_result to nothing
-        set rc_handler to rc_entry.handler
-        try
-            set rc_result to rc_handler(rc_request, rc_response, rc_next)
-        catch error of Error rc_problem
-            give back {handled: yes, response: nothing, error: ExpressErrors.from_message(rc_problem.message)}
-        end
-        if rc_next_called is yes then
-            give back rc_next_result
-        end
-        if rc_result is nothing then
-            give back run_chain(rc_list, rc_index + 1, rc_request, rc_response)
-        end
-        if is_record(rc_result) then
-            if is_number(rc_result.status) then
-                give back {handled: yes, response: rc_result, error: nothing}
+            if rc_skip is yes then
+                set rc_position to rc_position + 1
+            else
+                set rc_advanced to no
+                set rc_signal to nothing
+                set rc_next to to(rn_signal)
+                    set rc_advanced to yes
+                    set rc_signal to rn_signal
+                    give back nothing
+                end
+                set rc_result to nothing
+                set rc_handler to rc_entry.handler
+                try
+                    set rc_result to rc_handler(rc_current, rc_base_response, rc_next)
+                catch error of Error rc_problem
+                    give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.from_message(rc_problem.message)}
+                end
+                if rc_advanced is yes then
+                    if is_record(rc_signal) then
+                        if rc_signal.error is nothing then
+                            if is_record(rc_signal.request) then
+                                set rc_current to rc_signal.request
+                            end
+                        else
+                            give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.normalize(rc_signal.error, 500)}
+                        end
+                    else if rc_signal is not nothing then
+                        give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.normalize(rc_signal, 500)}
+                    end
+                    set rc_position to rc_position + 1
+                else if rc_result is nothing then
+                    set rc_position to rc_position + 1
+                else
+                    if is_record(rc_result) then
+                        if is_number(rc_result.status) then
+                            give back {handled: yes, response: rc_result, request: rc_current, error: nothing}
+                        end
+                    end
+                    if error_signal(rc_result) is yes then
+                        give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.normalize(rc_result.error, 500)}
+                    end
+                    if is_record(rc_result) then
+                        if rc_result.ok is no then
+                            give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.normalize(rc_result.message, 500)}
+                        end
+                    end
+                    give back {handled: yes, response: rc_result, request: rc_current, error: nothing}
+                end
             end
         end
-        if error_signal(rc_result) is yes then
-            give back {handled: yes, response: nothing, error: ExpressErrors.normalize(rc_result.error, 500)}
-        end
-        if is_record(rc_result) then
-            if rc_result.ok is no then
-                give back {handled: yes, response: nothing, error: ExpressErrors.normalize(rc_result.message, 500)}
-            end
-        end
-        give back {handled: yes, response: rc_result, error: nothing}
+        give back {handled: no, response: rc_base_response, request: rc_current, error: nothing}
     end
 
     to run_error_chain(rec_list, rec_index, rec_error, rec_request, rec_response)
@@ -325,49 +341,56 @@ module RbExpress
         if not is_list(rec_list) then
             give back {handled: no, response: nothing, error: rec_error}
         end
-        if rec_index >= length(rec_list) then
-            give back {handled: no, response: nothing, error: rec_error}
-        end
-        set rec_entry to rec_list[rec_index]
-        if not is_record(rec_entry) then
-            give back run_error_chain(rec_list, rec_index + 1, rec_error, rec_request, rec_response)
-        else if rec_entry.handler is nothing then
-            give back run_error_chain(rec_list, rec_index + 1, rec_error, rec_request, rec_response)
-        end
-        if prefix_matches(rec_entry.path, rec_request.path) is no then
-            give back run_error_chain(rec_list, rec_index + 1, rec_error, rec_request, rec_response)
-        end
-        set rec_next_called to no
-        set rec_next_result to nothing
-        set rec_next to to(ren_error)
-            set rec_next_called to yes
-            if ren_error is not nothing then
-                give back {handled: yes, response: nothing, error: ExpressErrors.normalize(ren_error, 500)}
+        set rec_current to rec_error
+        set rec_position to rec_index
+        while rec_position < length(rec_list)
+            set rec_entry to rec_list[rec_position]
+            set rec_skip to no
+            if not is_record(rec_entry) then
+                set rec_skip to yes
+            else if rec_entry.handler is nothing then
+                set rec_skip to yes
+            else if prefix_matches(rec_entry.path, rec_request.path) is no then
+                set rec_skip to yes
             end
-            give back run_error_chain(rec_list, rec_index + 1, rec_error, rec_request, rec_response)
-        end
-        set rec_result to nothing
-        set rec_handler to rec_entry.handler
-        try
-            set rec_result to rec_handler(rec_error, rec_request, rec_response, rec_next)
-        catch error of Error rec_problem
-            give back {handled: yes, response: nothing, error: ExpressErrors.from_message(rec_problem.message)}
-        end
-        if rec_next_called is yes then
-            give back rec_next_result
-        end
-        if rec_result is nothing then
-            give back run_error_chain(rec_list, rec_index + 1, rec_error, rec_request, rec_response)
-        end
-        if is_record(rec_result) then
-            if is_number(rec_result.status) then
-                give back {handled: yes, response: rec_result, error: nothing}
+            if rec_skip is yes then
+                set rec_position to rec_position + 1
+            else
+                set rec_advanced to no
+                set rec_signal to nothing
+                set rec_next to to(ren_signal)
+                    set rec_advanced to yes
+                    set rec_signal to ren_signal
+                    give back nothing
+                end
+                set rec_result to nothing
+                set rec_handler to rec_entry.handler
+                try
+                    set rec_result to rec_handler(rec_current, rec_request, rec_response, rec_next)
+                catch error of Error rec_problem
+                    give back {handled: yes, response: nothing, error: ExpressErrors.from_message(rec_problem.message)}
+                end
+                if rec_advanced is yes then
+                    if rec_signal is not nothing then
+                        set rec_current to ExpressErrors.normalize(rec_signal, 500)
+                    end
+                    set rec_position to rec_position + 1
+                else if rec_result is nothing then
+                    set rec_position to rec_position + 1
+                else
+                    if is_record(rec_result) then
+                        if is_number(rec_result.status) then
+                            give back {handled: yes, response: rec_result, error: nothing}
+                        end
+                    end
+                    if error_signal(rec_result) is yes then
+                        give back {handled: yes, response: nothing, error: ExpressErrors.normalize(rec_result.error, 500)}
+                    end
+                    give back {handled: yes, response: rec_result, error: rec_current}
+                end
             end
         end
-        if error_signal(rec_result) is yes then
-            give back {handled: yes, response: nothing, error: ExpressErrors.normalize(rec_result.error, 500)}
-        end
-        give back {handled: yes, response: rec_result, error: rec_error}
+        give back {handled: no, response: nothing, error: rec_current}
     end
 
     to call_route(cr_route, cr_request, cr_params)
@@ -467,6 +490,9 @@ module RbExpress
         end
         set ra_base_response to {status: 200, reason: "OK", headers: [], body: ""}
         set ra_chain to run_chain(ra_app.middlewares, 0, ra_request_value, ra_base_response)
+        if is_record(ra_chain.request) then
+            set ra_request_value to ra_chain.request
+        end
         if ra_chain.error is not nothing then
             set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_chain.error, ra_request_value, nothing)
             if ra_error_result.response is nothing then

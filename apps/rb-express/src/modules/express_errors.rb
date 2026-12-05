@@ -103,11 +103,20 @@ module ExpressErrors
             if not is_list(ee_result.headers) then
                 set ee_result.headers to []
             end
+            if not is_text(ee_result.status_text) or ee_result.status_text is "" then
+                set ee_result.status_text to default_message(ee_result.status)
+            end
+            if not is_text(ee_result.message) or ee_result.message is "" then
+                set ee_result.message to default_message(ee_result.status)
+            end
             if not is_text(ee_result.code) or ee_result.code is "" then
                 set ee_result.code to code_for_status(ee_result.status)
             end
             if not is_text(ee_result.type) or ee_result.type is "" then
                 set ee_result.type to "http_error"
+            end
+            if ee_result.expose is nothing then
+                set ee_result.expose to ee_result.status < 500
             end
             give back ee_result
         end
