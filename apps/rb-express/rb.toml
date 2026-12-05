@@ -1,0 +1,4 @@
+[package]
+name = "rb_express"
+version = "0.2.0"
+description = "Express-style HTTP middleware framework with streaming body parsing, CORS, and structured errors"

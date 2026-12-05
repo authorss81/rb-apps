@@ -1,0 +1,734 @@
+to test_throwing_handler(th_request, th_params)
+    set th_missing to nothing
+    give back th_missing.value
+end
+
+to test_error_middleware(te_error, te_request, te_response, te_next)
+    import ExpressHttp
+    set te_headers to ExpressHttp.header_add([], "X-Error-Handled", "yes")
+    give back ExpressHttp.json_response(te_error.status, {
+        error: {code: te_error.code, message: te_error.message}
+    }, te_headers)
+end
+
+to test_trace_middleware_a(tt_request, tt_response, tt_next)
+    if not is_list(tt_request.trace) then
+        set tt_request.trace to []
+    end
+    set tt_request.trace to push(tt_request.trace, "a")
+    give back tt_next(nothing)
+end
+
+to test_trace_middleware_b(tt_request, tt_response, tt_next)
+    if not is_list(tt_request.trace) then
+        set tt_request.trace to []
+    end
+    set tt_request.trace to push(tt_request.trace, "b")
+    give back tt_next(nothing)
+end
+
+to test_trace_handler(tt_request, tt_params)
+    import ExpressHttp
+    give back ExpressHttp.json_response(200, {trace: tt_request.trace}, [])
+end
+
+to test_short_circuit_handler(ts_request, ts_response, ts_next)
+    import ExpressHttp
+    give back ExpressHttp.json_response(202, {short: yes}, [])
+end
+
+to test_index_handler(ti_request, ti_params)
+    import ExpressHttp
+    give back ExpressHttp.text_response(200, "home")
+end
+
+to test_hello_handler(ti_request, ti_params)
+    import ExpressHttp
+    give back ExpressHttp.json_response(200, {hello: ExpressHttp.query_value(ti_params, "name")}, [])
+end
+
+to test_echo_handler(te_request, te_params)
+    import ExpressHttp
+    give back ExpressHttp.json_response(200, {
+        body: te_request.body,
+        raw: te_request.raw_body,
+        mode: te_request.body_mode
+    }, [])
+end
+
+test "streaming content-length body assembles text across chunks"
+    import ExpressBody
+    set request to {
+        method: "POST",
+        path: "/upload",
+        headers: [
+            {name: "Content-Type", value: "text/plain; charset=utf-8"},
+            {name: "Content-Length", value: "11"}
+        ],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    }
+    set state to ExpressBody.begin_body(ExpressBody.new_body_parser("auto", {}), request)
+    expect state.framing to be "length"
+    expect state.mode to be "text"
+    expect state.remaining to be 11
+    set first to ExpressBody.feed_body(state, "hello ")
+    expect first.complete to be no
+    expect first.need_more to be yes
+    expect first.state.remaining to be 5
+    set second to ExpressBody.feed_body(first.state, "world and more")
+    expect second.complete to be yes
+    expect second.state.body to be "hello world"
+    expect second.state.leftover to be " and more"
+    set finished to ExpressBody.finish_body(second.state)
+    expect finished.done to be yes
+    expect finished.value to be "hello world"
+end
+
+test "parse_body parses json split across chunks and records raw body"
+    import ExpressBody
+    set request to {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "content-type", value: "application/json; charset=UTF-8"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    }
+    set result to ExpressBody.parse_body(request, ["{\"name\":", "\"redblue\",\"tags\":[\"a\",\"b\"]}"], ExpressBody.new_body_parser("auto", {}))
+    expect result.ok to be yes
+    expect result.complete to be yes
+    expect result.value.name to be "redblue"
+    expect result.value.tags[1] to be "b"
+    expect result.request.body_mode to be "json"
+    expect result.request.raw_body to be "{\"name\":\"redblue\",\"tags\":[\"a\",\"b\"]}"
+    expect result.consumed to be length(result.request.raw_body)
+end
+
+test "chunked parser is incremental and exposes trailers plus leftover"
+    import ExpressBody
+    set request to {
+        method: "POST",
+        path: "/chunked",
+        headers: [
+            {name: "Content-Type", value: "text/plain"},
+            {name: "Transfer-Encoding", value: "chunked"}
+        ],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    }
+    set state to ExpressBody.begin_body(ExpressBody.new_body_parser("auto", {}), request)
+    expect state.framing to be "chunked"
+    set chunks to ["4\r\nWi", "ki\r\n5\r\nped", "ia\r\n0\r\nX-Trace: abc\r\n", "\r\nEXTRA"]
+    for each chunk in chunks
+        set fed to ExpressBody.feed_body(state, chunk)
+        set state to fed.state
+    end
+    expect state.done to be yes
+    expect state.body to be "Wikipedia"
+    expect state.leftover to be "EXTRA"
+    expect length(state.trailers) to be 1
+    expect state.trailers[0].name to be "X-Trace"
+    expect state.trailers[0].value to be "abc"
+    set finished to ExpressBody.finish_body(state)
+    expect finished.value to be "Wikipedia"
+end
+
+test "body parser rejects malformed framing limits and charsets"
+    import ExpressBody
+    set parser to ExpressBody.new_body_parser("auto", {limit: 4})
+    set too_long to {method: "POST", headers: [{name: "content-length", value: "9"}], body: nothing, raw_body: ""}
+    set too_long_state to ExpressBody.begin_body(parser, too_long)
+    expect too_long_state.error.status to be 413
+    expect too_long_state.error.code to be "payload_too_large"
+
+    set bad_length to {method: "POST", headers: [{name: "content-length", value: "abc"}], body: nothing, raw_body: ""}
+    expect ExpressBody.begin_body(parser, bad_length).error.code to be "invalid_content_length"
+
+    set negative_length to {method: "POST", headers: [{name: "content-length", value: "-1"}], body: nothing, raw_body: ""}
+    expect ExpressBody.begin_body(parser, negative_length).error.code to be "invalid_content_length"
+
+    set bad_transfer to {method: "POST", headers: [{name: "transfer-encoding", value: "gzip"}], body: nothing, raw_body: ""}
+    expect ExpressBody.begin_body(parser, bad_transfer).error.code to be "unsupported_transfer_encoding"
+
+    set bad_charset to {method: "POST", headers: [{name: "content-type", value: "text/plain; charset=iso-8859-1"}], body: nothing, raw_body: ""}
+    expect ExpressBody.begin_body(parser, bad_charset).error.status to be 415
+
+    set chunked to {method: "POST", headers: [{name: "transfer-encoding", value: "chunked"}], body: nothing, raw_body: ""}
+    set size_state to ExpressBody.begin_body(parser, chunked)
+    set bad_size to ExpressBody.feed_body(size_state, "zz\r\n")
+    expect bad_size.state.error.code to be "invalid_chunk_size"
+
+    set term_state to ExpressBody.begin_body(parser, chunked)
+    set bad_term to ExpressBody.feed_body(term_state, "4\r\nWikiX")
+    expect bad_term.state.error.code to be "invalid_chunk_terminator"
+
+    set growing to ExpressBody.begin_body(ExpressBody.new_body_parser("auto", {limit: 5}), chunked)
+    set grown to ExpressBody.feed_body(growing, "6\r\nabcdef\r\n0\r\n\r\n")
+    expect grown.state.error.code to be "payload_too_large"
+end
+
+test "json body validation handles strict mode empty bodies and type filters"
+    import ExpressBody
+    set bad_json to ExpressBody.parse_body({method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: ""}, ["{bad"], ExpressBody.new_body_parser("auto", {}))
+    expect bad_json.ok to be no
+    expect bad_json.error.status to be 400
+    expect bad_json.error.code to be "invalid_json"
+
+    set primitive to ExpressBody.parse_body({method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: ""}, ["42"], ExpressBody.new_body_parser("auto", {}))
+    expect primitive.ok to be no
+    expect primitive.error.code to be "invalid_json"
+
+    set lenient to ExpressBody.parse_body({method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: ""}, ["42"], ExpressBody.new_body_parser("auto", {strict: no}))
+    expect lenient.ok to be yes
+    expect lenient.value to be 42
+
+    set empty to ExpressBody.parse_body({method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: ""}, [], ExpressBody.new_body_parser("auto", {}))
+    expect empty.ok to be yes
+    expect is_record(empty.value) to be yes
+    expect length(empty.value) to be 0
+
+    set filtered to ExpressBody.parse_body({method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: ""}, ["{}"], ExpressBody.new_body_parser("urlencoded", {}))
+    expect filtered.ok to be yes
+    expect filtered.request.body_mode to be "skip"
+    expect filtered.value to be "{}"
+end
+
+test "urlencoded parser supports nested bracket paths and arrays"
+    import ExpressBody
+    set parser to ExpressBody.new_body_parser("auto", {extended: yes})
+    set request to {method: "POST", headers: [{name: "content-type", value: "application/x-www-form-urlencoded"}], body: nothing, raw_body: ""}
+    set result to ExpressBody.parse_body(request, ["user[name]=ada&user[roles][0]=admin&user[roles][1]=author&active=yes"], parser)
+    expect result.ok to be yes
+    expect result.value.user.name to be "ada"
+    expect result.value.user.roles[0] to be "admin"
+    expect result.value.user.roles[1] to be "author"
+    expect result.value.active to be "yes"
+
+    set flat to ExpressBody.parse_body(request, ["a=1&b=two"], ExpressBody.new_body_parser("auto", {}))
+    expect flat.ok to be yes
+    expect flat.value.a to be "1"
+    expect flat.value.b to be "two"
+end
+
+test "body middleware parses the request then calls next"
+    import ExpressBody
+    set called to no
+    set seen to nothing
+    set next to to(bm_error)
+        set called to yes
+        give back nothing
+    end
+    set middleware to ExpressBody.middleware("json", {limit: 128})
+    set request to {method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: "", body_chunks: ["{\"ok\":true}"]}
+    set result to middleware(request, nothing, next)
+    expect called to be yes
+    expect request.body.ok to be yes
+    expect request.body_mode to be "json"
+    expect result is nothing to be yes
+    set failing to ExpressBody.middleware("json", {})
+    set bad_request to {method: "POST", headers: [{name: "content-type", value: "application/json"}], body: nothing, raw_body: "", body_chunks: ["{bad"]}
+    set failed to failing(bad_request, nothing, next)
+    expect failed.ok to be no
+    expect failed.error.code to be "invalid_json"
+end
+
+test "cors defaults and ordinary request headers"
+    import ExpressCors
+    import ExpressHttp
+    set options to ExpressCors.normalize({})
+    expect options.origin to be "*"
+    expect options.credentials to be no
+    expect options.options_success_status to be 204
+    expect contains(options.methods, "GET") to be yes
+
+    set request to {method: "GET", path: "/", headers: [{name: "Origin", value: "https://app.example"}]}
+    set result to ExpressCors.handle(options, request)
+    expect result.ok to be yes
+    expect result.preflight to be no
+    expect result.allowed to be yes
+    expect ExpressHttp.header_get(result.headers, "access-control-allow-origin") to be "*"
+
+    set with_credentials to ExpressCors.normalize({origin: "*", credentials: yes, exposed_headers: "X-Total, X-Page"})
+    set cred_result to ExpressCors.handle(with_credentials, request)
+    expect ExpressHttp.header_get(cred_result.headers, "access-control-allow-origin") to be "https://app.example"
+    expect ExpressHttp.header_get(cred_result.headers, "access-control-allow-credentials") to be "true"
+    expect ExpressHttp.header_get(cred_result.headers, "access-control-expose-headers") to be "X-Total, X-Page"
+    expect ExpressHttp.header_get(cred_result.headers, "vary") to be "Origin"
+end
+
+test "cors origin lists and enforcement return structured errors"
+    import ExpressCors
+    import ExpressHttp
+    set options to ExpressCors.normalize({origin: ["https://good.example"], credentials: yes, enforce: yes})
+    set good to ExpressCors.handle(options, {method: "GET", path: "/", headers: [{name: "Origin", value: "https://good.example"}]})
+    expect good.allowed to be yes
+    expect ExpressHttp.header_get(good.headers, "access-control-allow-origin") to be "https://good.example"
+
+    set bad to ExpressCors.handle(options, {method: "GET", path: "/", headers: [{name: "Origin", value: "https://bad.example"}]})
+    expect bad.ok to be no
+    expect bad.error.status to be 403
+    expect bad.error.code to be "cors_origin_not_allowed"
+
+    set lenient to ExpressCors.normalize({origin: ["https://good.example"]})
+    set lenient_bad to ExpressCors.handle(lenient, {method: "GET", path: "/", headers: [{name: "Origin", value: "https://bad.example"}]})
+    expect lenient_bad.ok to be yes
+    expect lenient_bad.allowed to be no
+    expect ExpressHttp.header_get(lenient_bad.headers, "access-control-allow-origin") is nothing to be yes
+end
+
+test "cors preflight emits allow methods headers max age and vary"
+    import ExpressCors
+    import ExpressHttp
+    set options to ExpressCors.normalize({
+        origin: "*",
+        methods: "GET,POST",
+        allowed_headers: "content-type,x-token",
+        max_age: 600,
+        options_success_status: 200,
+        enforce: yes
+    })
+    set request to {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://app.example"},
+            {name: "Access-Control-Request-Method", value: "POST"},
+            {name: "Access-Control-Request-Headers", value: "content-type"}
+        ]
+    }
+    set result to ExpressCors.handle(options, request)
+    expect result.preflight to be yes
+    expect result.response.status to be 200
+    expect result.response.body to be ""
+    expect ExpressHttp.header_get(result.response.headers, "content-length") to be "0"
+    expect ExpressHttp.header_get(result.response.headers, "access-control-allow-origin") to be "*"
+    expect ExpressHttp.header_get(result.response.headers, "access-control-allow-methods") to be "GET,POST"
+    expect ExpressHttp.header_get(result.response.headers, "access-control-allow-headers") to be "content-type,x-token"
+    expect ExpressHttp.header_get(result.response.headers, "access-control-max-age") to be "600"
+    expect length(ExpressHttp.header_get_all(result.response.headers, "vary")) to be 2
+
+    set bad_method to ExpressCors.handle(options, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://app.example"},
+            {name: "Access-Control-Request-Method", value: "DELETE"}
+        ]
+    })
+    expect bad_method.error.code to be "cors_method_not_allowed"
+
+    set bad_header to ExpressCors.handle(options, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://app.example"},
+            {name: "Access-Control-Request-Method", value: "POST"},
+            {name: "Access-Control-Request-Headers", value: "x-bad"}
+        ]
+    })
+    expect bad_header.error.code to be "cors_header_not_allowed"
+
+    set echo_headers to ExpressCors.normalize({origin: "*", methods: "POST"})
+    set echoed to ExpressCors.handle(echo_headers, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://app.example"},
+            {name: "Access-Control-Request-Method", value: "POST"},
+            {name: "Access-Control-Request-Headers", value: "x-custom"}
+        ]
+    })
+    expect ExpressHttp.header_get(echoed.response.headers, "access-control-allow-headers") to be "x-custom"
+end
+
+test "cors apply and middleware integrate with responses"
+    import ExpressCors
+    import ExpressHttp
+    set options to ExpressCors.normalize({origin: "*"})
+    set response to ExpressHttp.make_response(201, ExpressHttp.header_add([], "X-Id", "7"), "created")
+    set applied to ExpressCors.apply(options, {method: "GET", path: "/", headers: [{name: "Origin", value: "https://app.example"}]}, response)
+    expect applied.status to be 201
+    expect applied.body to be "created"
+    expect ExpressHttp.header_get(applied.headers, "x-id") to be "7"
+    expect ExpressHttp.header_get(applied.headers, "access-control-allow-origin") to be "*"
+
+    set preflight to ExpressCors.apply(options, {
+        method: "OPTIONS",
+        path: "/",
+        headers: [
+            {name: "Origin", value: "https://app.example"},
+            {name: "Access-Control-Request-Method", value: "GET"}
+        ]
+    }, response)
+    expect preflight.status to be 204
+
+    set enforced to ExpressCors.normalize({origin: ["https://good.example"], enforce: yes})
+    set rejected to ExpressCors.apply(enforced, {method: "GET", path: "/", headers: [{name: "Origin", value: "https://bad.example"}]}, response)
+    expect rejected.status to be 403
+    expect rejected.error.code to be "cors_origin_not_allowed"
+
+    set called to no
+    set next to to(cm_error)
+        set called to yes
+        give back nothing
+    end
+    set middleware to ExpressCors.middleware({origin: "*"})
+    set request to {method: "GET", path: "/", headers: [{name: "Origin", value: "https://app.example"}]}
+    set result to middleware(request, nothing, next)
+    expect called to be yes
+    expect request.cors_allowed to be yes
+    expect is_list(request.cors_headers) to be yes
+    expect result is nothing to be yes
+end
+
+test "structured errors normalize statuses codes and messages"
+    import ExpressErrors
+    set not_found to ExpressErrors.http_error(404, nothing, nothing, nothing)
+    expect not_found.status to be 404
+    expect not_found.status_text to be "Not Found"
+    expect not_found.message to be "Not Found"
+    expect not_found.code to be "not_found"
+    expect not_found.expose to be yes
+
+    set custom to ExpressErrors.http_error(418, "I am a teapot", "teapot", {path: "/x"})
+    expect custom.code to be "teapot"
+    expect custom.details.path to be "/x"
+
+    expect ExpressErrors.code_for_status(400) to be "bad_request"
+    expect ExpressErrors.code_for_status(413) to be "payload_too_large"
+    expect ExpressErrors.code_for_status(415) to be "unsupported_media_type"
+    expect ExpressErrors.code_for_status(503) to be "service_unavailable"
+
+    set text_error to ExpressErrors.normalize("boom", 500)
+    expect text_error.status to be 500
+    expect text_error.message to be "boom"
+    expect text_error.code to be "internal_error"
+
+    set code_error to ExpressErrors.normalize({statusCode: 422, message: "bad input"}, 500)
+    expect code_error.status to be 422
+    expect code_error.code to be "unprocessable_entity"
+
+    set partial to ExpressErrors.normalize({status: 409}, 500)
+    expect partial.status to be 409
+    expect partial.message to be "Conflict"
+    expect partial.code to be "conflict"
+
+    expect ExpressErrors.from_message("Widget not found").status to be 404
+    expect ExpressErrors.from_message("Invalid widget").status to be 400
+    expect ExpressErrors.from_message("kaboom").status to be 500
+    expect ExpressErrors.is_http_error(not_found) to be yes
+    expect ExpressErrors.is_http_error({message: "no status"}) to be no
+end
+
+test "error responses include details request ids and helper headers"
+    import ExpressErrors
+    import ExpressHttp
+    set error to ExpressErrors.http_error(422, "Bad record", "invalid_record", {field: "name"})
+    set body to ExpressErrors.error_body(error, {headers: [{name: "X-Request-Id", value: "req-123"}]})
+    expect body.error.code to be "invalid_record"
+    expect body.error.details.field to be "name"
+    expect body.error.request_id to be "req-123"
+
+    set response to ExpressErrors.error_response(error, {request_id: "direct-id", headers: []})
+    expect response.status to be 422
+    expect response.error.code to be "invalid_record"
+    expect ExpressHttp.header_get(response.headers, "content-type") to be "application/json; charset=utf-8"
+    set parsed to json.parse(response.body)
+    expect parsed.error.request_id to be "direct-id"
+
+    set with_headers to ExpressErrors.with_headers(error, [{name: "X-Extra", value: "1"}])
+    expect ExpressHttp.header_get(with_headers.headers, "x-extra") to be "1"
+
+    set missing to ExpressErrors.not_found({headers: []})
+    expect missing.status to be 404
+    set not_allowed to ExpressErrors.method_not_allowed({headers: []}, ["GET", "POST"])
+    expect not_allowed.status to be 405
+    expect ExpressHttp.header_get(not_allowed.headers, "allow") to be "GET, POST"
+    set bad to ExpressErrors.bad_request("bad thing", nothing)
+    expect bad.status to be 400
+    expect ExpressErrors.payload_too_large(10).status to be 413
+    expect ExpressErrors.unsupported_media_type("x/y").status to be 415
+    expect ExpressErrors.internal_error("kaboom").status to be 500
+    set final to ExpressErrors.final_handler(error, {headers: []}, nothing)
+    expect final.status to be 422
+end
+
+test "express routes match params wildcards and methods"
+    import RbExpress
+    set app to RbExpress.new_app({})
+    set app to RbExpress.get(app, "/users/:id", test_index_handler)
+    set app to RbExpress.get(app, "/files/*rest", test_index_handler)
+    set app to RbExpress.post(app, "/users", test_index_handler)
+    set app to RbExpress.any(app, "/anything", test_index_handler)
+
+    set user to RbExpress.match_route(app, "GET", "/users/42")
+    expect user.ok to be yes
+    expect user.params[0].name to be "id"
+    expect user.params[0].value to be "42"
+
+    set wild to RbExpress.match_route(app, "GET", "/files/a/b/c.txt")
+    expect wild.ok to be yes
+    expect wild.params[0].name to be "rest"
+    expect wild.params[0].value to be "a/b/c.txt"
+
+    set head to RbExpress.match_route(app, "HEAD", "/users/42")
+    expect head.ok to be yes
+
+    set wrong to RbExpress.match_route(app, "DELETE", "/users/42")
+    expect wrong.ok to be no
+    expect contains(wrong.allowed, "GET") to be yes
+
+    set anything to RbExpress.match_route(app, "PATCH", "/anything")
+    expect anything.ok to be yes
+end
+
+test "express runs routes and renders structured 404 and 405 errors"
+    import RbExpress
+    import ExpressHttp
+    set app to RbExpress.new_app({})
+    set app to RbExpress.get(app, "/", test_index_handler)
+    set app to RbExpress.get(app, "/hello/:name", test_hello_handler)
+    set app to RbExpress.post(app, "/items", test_index_handler)
+
+    set home to RbExpress.run_app(app, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect home.status to be 200
+    expect home.body to be "home"
+
+    set hello to RbExpress.run_app(app, {method: "GET", path: "/hello/ada", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect hello.status to be 200
+    expect json.parse(hello.body).hello to be "ada"
+
+    set missing to RbExpress.run_app(app, {method: "GET", path: "/nope", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect missing.status to be 404
+    expect missing.error.code to be "not_found"
+    expect json.parse(missing.body).error.code to be "not_found"
+
+    set wrong_method to RbExpress.run_app(app, {method: "DELETE", path: "/items", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect wrong_method.status to be 405
+    expect wrong_method.error.code to be "method_not_allowed"
+    expect ExpressHttp.header_get(wrong_method.headers, "allow") to be "POST"
+
+    set thrown to RbExpress.run_app(app, {method: "GET", path: "/boom", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect thrown.status to be 404
+end
+
+test "express middleware chains in order and can short-circuit"
+    import RbExpress
+    set app to RbExpress.new_app({})
+    set app to RbExpress.use(app, test_trace_middleware_a)
+    set app to RbExpress.use(app, test_trace_middleware_b)
+    set app to RbExpress.get(app, "/", test_trace_handler)
+    set response to RbExpress.run_app(app, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    set parsed to json.parse(response.body)
+    expect parsed.trace[0] to be "a"
+    expect parsed.trace[1] to be "b"
+
+    set short_app to RbExpress.new_app({})
+    set short_app to RbExpress.use(short_app, test_short_circuit_handler)
+    set short_app to RbExpress.get(short_app, "/", test_index_handler)
+    set short_response to RbExpress.run_app(short_app, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect short_response.status to be 202
+    expect json.parse(short_response.body).short to be yes
+end
+
+test "express error middleware transforms structured failures"
+    import RbExpress
+    import ExpressHttp
+    set app to RbExpress.new_app({})
+    set app to RbExpress.use_error(app, test_error_middleware)
+    set response to RbExpress.run_app(app, {method: "GET", path: "/missing", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect response.status to be 404
+    expect ExpressHttp.header_get(response.headers, "x-error-handled") to be "yes"
+    expect json.parse(response.body).error.code to be "not_found"
+
+    set throwing to RbExpress.new_app({})
+    set throwing to RbExpress.get(throwing, "/boom", test_throwing_handler)
+    set thrown to RbExpress.run_app(throwing, {method: "GET", path: "/boom", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect thrown.status to be 500
+    expect thrown.error.code to be "internal_error"
+end
+
+test "express integrates streaming body parsing and cors"
+    import RbExpress
+    import ExpressHttp
+    set app to RbExpress.new_app({})
+    set app to RbExpress.enable_body_parser(app, "auto", {limit: 64})
+    set app to RbExpress.enable_cors(app, {origin: "*"})
+    set app to RbExpress.post(app, "/echo", test_echo_handler)
+
+    set request to {
+        method: "POST",
+        path: "/echo",
+        headers: [
+            {name: "Origin", value: "https://app.example"},
+            {name: "Content-Type", value: "application/json"}
+        ],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: ["{\"name\":", "\"ada\"}"]
+    }
+    set response to RbExpress.run_app(app, request)
+    expect response.status to be 200
+    expect ExpressHttp.header_get(response.headers, "access-control-allow-origin") to be "*"
+    set parsed to json.parse(response.body)
+    expect parsed.mode to be "json"
+    expect parsed.body.name to be "ada"
+
+    set bad to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "Content-Type", value: "application/json"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: ["{bad"]
+    })
+    expect bad.status to be 400
+    expect bad.error.code to be "invalid_json"
+
+    set large_body to ""
+    set index to 0
+    while index < 70
+        set large_body to large_body + "a"
+        set index to index + 1
+    end
+    set large to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "Content-Type", value: "text/plain"}, {name: "Content-Length", value: "70"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: [large_body]
+    })
+    expect large.status to be 413
+    expect large.error.code to be "payload_too_large"
+
+    set preflight to RbExpress.run_app(app, {
+        method: "OPTIONS",
+        path: "/echo",
+        headers: [
+            {name: "Origin", value: "https://app.example"},
+            {name: "Access-Control-Request-Method", value: "POST"}
+        ],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    })
+    expect preflight.status to be 204
+end
+
+test "raw http handler parses requests pipelines responses and serializes head"
+    import RbExpress
+    import ExpressHttp
+    set app to RbExpress.demo_app(0)
+    set raw to "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    set result to RbExpress.handle_raw(app, raw)
+    expect result.ok to be yes
+    expect result.need_more to be no
+    expect result.response.status to be 200
+    expect starts_with(result.output, "HTTP/1.1 200 OK\r\n") to be yes
+    expect result.consumed to be length(raw)
+
+    set incomplete to RbExpress.handle_raw(app, "GET /health HTTP/1.1\r\nHost: x\r\n")
+    expect incomplete.ok to be no
+    expect incomplete.need_more to be yes
+
+    set malformed to RbExpress.handle_raw(app, "BOGUS\r\n\r\n")
+    expect malformed.ok to be no
+    expect malformed.response.status to be 400
+    expect starts_with(malformed.output, "HTTP/1.1 400 Bad Request\r\n") to be yes
+
+    set two to raw + raw
+    set served to RbExpress.serve_text(two, app)
+    expect served.count to be 2
+    expect length(served.errors) to be 0
+    set first_health to text.index_of(served.output, "HTTP/1.1 200 OK")
+    expect first_health is not nothing to be yes
+
+    set head_raw to "HEAD /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    set head_result to RbExpress.handle_raw(app, head_raw)
+    set head_output to head_result.output
+    set split_at to text.index_of(head_output, "\r\n\r\n")
+    expect split_at is not nothing to be yes
+    set head_body to text.slice(head_output, split_at + 4, length(head_output) - split_at - 4)
+    expect head_body to be ""
+    expect contains(head_output, "Content-Length:") to be yes
+end
+
+test "response serialization handles head no-content and redirects"
+    import ExpressHttp
+    set response to ExpressHttp.make_response(200, ExpressHttp.header_add([], "Content-Type", "text/plain"), "hello")
+    set get_output to ExpressHttp.serialize_response(response, "GET")
+    expect ends_with(get_output, "hello") to be yes
+    set head_output to ExpressHttp.serialize_response(response, "HEAD")
+    expect ends_with(head_output, "\r\n\r\n") to be yes
+    expect contains(head_output, "hello") to be no
+    expect contains(head_output, "Content-Length: 5") to be yes
+
+    set empty to ExpressHttp.make_response(204, [], "ignored")
+    set empty_output to ExpressHttp.serialize_response(empty, "GET")
+    expect ends_with(empty_output, "\r\n\r\n") to be yes
+    expect contains(empty_output, "ignored") to be no
+
+    set redirect to ExpressHttp.redirect_response(302, "/login")
+    expect ExpressHttp.header_get(redirect.headers, "location") to be "/login"
+    expect ExpressHttp.reason_phrase(302) to be "Found"
+end
+
+test "cli help request replay and argument validation"
+    import RbExpress
+    set help to RbExpress.run_command(["--help"])
+    expect help.ok to be yes
+    expect contains(help.output, "--request FILE") to be yes
+    expect contains(help.output, "--serve") to be yes
+    expect contains(help.output, "POST /echo") to be yes
+    expect RbExpress.run_command(["nope"]).ok to be no
+    expect RbExpress.run_command(["--request"]).ok to be no
+    expect RbExpress.run_command(["--request", "tests/.missing_request.txt"]).ok to be no
+
+    set path to "tests/.rb_express_request.txt"
+    files.write(path, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    set replay to RbExpress.run_command(["--request", path])
+    expect replay.ok to be yes
+    expect starts_with(replay.output, "HTTP/1.1 200 OK\r\n") to be yes
+    files.delete(path)
+    expect contains(RbExpress.usage(0), "rb-express") to be yes
+end
+
+test "demo app exposes documented routes and error behavior"
+    import RbExpress
+    set app to RbExpress.demo_app(0)
+    set index to RbExpress.run_app(app, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect index.status to be 200
+    expect json.parse(index.body).service to be "rb-express"
+
+    set health to RbExpress.run_app(app, {method: "GET", path: "/health", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect json.parse(health.body).ok to be yes
+
+    set hello to RbExpress.run_app(app, {method: "GET", path: "/hello/ada", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect json.parse(hello.body).message to be "Hello, ada!"
+
+    set echo to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "Content-Type", value: "application/json"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: ["{\"hello\":\"you\"}"]
+    })
+    expect json.parse(echo.body).body.hello to be "you"
+
+    set boom to RbExpress.run_app(app, {method: "GET", path: "/boom", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect boom.status to be 418
+    expect boom.error.code to be "teapot"
+end
