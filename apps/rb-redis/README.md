@@ -1,0 +1,205 @@
+# rb-redis
+
+`rb-redis` is a pure-Redblue RESP2 key-value server with a deterministic,
+multi-client event loop. It parses the Redis wire protocol, keeps an in-memory
+keyspace, and multiplexes independent connection buffers through `accept`,
+`data`, and `close` events.
+
+Slice 2 focuses on concurrent client handling. The event loop is pure user-space
+state, so tests can interleave commands from many clients without a real network
+and without timing-dependent sleeps.
+
+## Features
+
+- RESP2 command parser for multibulk arrays, bulk strings, simple strings,
+  integers, null bulks, inline commands, quoted arguments, and pipelined input.
+- Incremental parsing: a partial frame stays buffered until the rest arrives.
+- Independent per-client input and output buffers with a configurable input
+  buffer limit.
+- Shared keyspace across all clients, automatic client ids, explicit closes,
+  and clean rejection of data for disconnected clients.
+- Deterministic event loop that records a transcript of replies by event step
+  and client id.
+- String commands: `SET`, `GET`, `APPEND`, `STRLEN`, `MGET`, `MSET`, `DEL`,
+  `EXISTS`, `TYPE`, `KEYS`, `DBSIZE`, and `FLUSHDB`.
+- Counter commands: `INCR`, `DECR`, `INCRBY`, and `DECRBY`, including integer
+  validation errors.
+- Connection commands: `PING`, `ECHO`, `CLIENT ID`, `CLIENT GETNAME`,
+  `CLIENT SETNAME`, `COMMAND`, `INFO`, `SELECT`, and `QUIT`.
+- Globbing `KEYS` patterns with `*`, `?`, and literal matching.
+- CLI event replay from JSON for reproducible multi-client scripts.
+
+## Layout
+
+```text
+apps/rb-redis/
+  README.md
+  rb.toml
+  redblue.manifest
+  src/rb-redis.rb              protocol, store, event loop, listener guard, CLI
+  modules/RbRedis.rb           import link for `rb test`
+  src/modules/RbRedis.rb       import link for running from `src/`
+  tests/rb-redis_test.rb       deterministic unit and integration tests
+```
+
+## Run
+
+From `apps/rb-redis`:
+
+```sh
+rb run src/rb-redis.rb --help
+rb run src/rb-redis.rb --command PING
+rb run src/rb-redis.rb --events events.json
+rb run src/rb-redis.rb --listen 6379
+```
+
+`--command TEXT` accepts either one shell argument or several:
+
+```sh
+rb run src/rb-redis.rb --command SET greeting hello
+rb run src/rb-redis.rb --command GET greeting
+```
+
+Each invocation starts a fresh in-memory server, so the two commands above do
+not share state. Use an event file to script a sequence of commands against one
+server.
+
+## Event files
+
+An event file is a JSON list. `accept` creates a connection, `data` feeds bytes
+to one client, and `close` removes it. `client` is optional for `accept`; when
+omitted the server assigns the next id.
+
+```json
+[
+  {"kind": "accept", "client": 1},
+  {"kind": "accept", "client": 2},
+  {"kind": "data", "client": 1, "data": "SET greeting hello\r\nPING\r\n"},
+  {"kind": "data", "client": 2, "data": "GET greeting\r\n"},
+  {"kind": "close", "client": 1}
+]
+```
+
+Replay prints every queued reply in event order. The output is the raw RESP
+stream, so the two successful commands in the example produce:
+
+```text
++OK\r\n+PONG\r\n$5\r\nhello\r\n
+```
+
+Unknown event kinds, duplicate accepts, and data for missing clients are
+reported as errors without stopping the rest of the script.
+
+## Module API
+
+```redblue
+import RbRedis
+
+set server to RbRedis.new_server(0)
+set accepted to RbRedis.accept_client(server, 1)
+set server to accepted.server
+
+set fed to RbRedis.feed_client(server, 1, "SET greeting hello\r\nGET greeting\r\n")
+set server to fed.server
+
+set taken to RbRedis.take_output(server, 1)
+say taken.data
+```
+
+Important functions:
+
+| Function | Result |
+| --- | --- |
+| `new_server(marker)` | empty server state |
+| `accept_client(server, id)` | `{ok, server, client, message}` |
+| `close_client(server, id)` | `{ok, server, client, message}` |
+| `feed_client(server, id, data)` | `{ok, server, executed, errors, message}` |
+| `drain_client(server, id)` | parses all complete buffered commands |
+| `take_output(server, id)` | `{server, data, message}` and clears one buffer |
+| `collect_output(server)` | `{server, chunks}` for every non-empty buffer |
+| `execute_text(server, id, data)` | feed plus take-output convenience |
+| `dispatch_event(server, event)` | handle one accept/data/close/tick event |
+| `run_events(server, events)` | `{ok, server, processed, transcript, errors}` |
+| `parse_command(raw)` | `{ok, need_more, consumed, command, message}` |
+| `encode_simple(text)` | RESP simple string |
+| `encode_error(text)` | RESP error |
+| `encode_integer(number)` | RESP integer |
+| `encode_bulk(text)` | RESP bulk string, or null bulk for `nothing` |
+| `encode_array(values)` | RESP array of bulk strings |
+| `glob_match(pattern, text)` | `yes` or `no` |
+| `listener_supported(marker)` | reports whether a TCP listener exists |
+| `listen(port)` | blocked-by-core listener result |
+| `run_command(arguments)` | CLI result `{ok, output, message, ...}` |
+
+Server state is a value. Every event returns a new server record; keep the
+returned value for later calls.
+
+## RESP examples
+
+Inline commands are accepted:
+
+```text
+PING
+SET greeting hello
+GET greeting
+```
+
+Equivalent multibulk command:
+
+```text
+*3\r\n$3\r\nSET\r\n$8\r\ngreeting\r\n$5\r\nhello\r\n
+```
+
+Responses use standard RESP2 encoding, including byte-length bulk headers:
+
+```text
++OK\r\n
+$5\r\nhello\r\n
+:1\r\n
+$-1\r\n
+```
+
+Pipelined commands in one `data` event are parsed in order. A command split
+across multiple `data` events is retained in that client's input buffer until
+its frame is complete.
+
+## Multi-client behavior
+
+Each connection has its own input buffer, output buffer, name, counters, and
+closing flag. All connections share one keyspace, so a write from client 1 is
+visible to client 2 on its next command. Replies are queued per client and are
+never mixed into another client's buffer.
+
+The event loop is cooperative and deterministic: it processes events in the
+order supplied, drains every complete command available to a client, then
+collects output. This makes multi-client tests reproducible without threads,
+select loops, or timing races.
+
+## Tests
+
+From `apps/rb-redis`:
+
+```sh
+rb test
+```
+
+The suite covers RESP encoding and parsing, every incomplete-prefix boundary,
+malformed frames, string and counter commands, globbing, multi-client shared
+state, independent output buffers, partial and pipelined commands, automatic
+client ids, duplicate and orphan handling, event transcripts, input buffer
+limits, clean `QUIT`, metadata commands, listener capability, and the CLI event
+replay path.
+
+## Core limitations
+
+Redblue v0.8.0 exposes HTTP client calls such as `network.get` and
+`network.post`, but no TCP bind, listen, accept, socket-readiness, select, or
+poll API. `rb-redis` therefore implements the protocol and a complete
+multi-client event loop, while `listen(port)` reports a `[BLOCKED_BY_CORE]`
+result instead of binding a port. A transport adapter would need core support
+to feed real socket events into `dispatch_event`.
+
+Redblue also exposes no thread, async task, timer, or readiness-wait primitive,
+so the event loop is driven by scripted events rather than a live kernel event
+source. Both gaps are recorded as `REDIS-001` and `REDIS-002` in
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.

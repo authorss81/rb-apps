@@ -1,0 +1,1134 @@
+module RbRedis
+    constant SERVER_NAME to "rb-redis"
+    constant SERVER_VERSION to "0.2.0"
+    constant CRLF to "\r\n"
+    constant MAX_ARGUMENTS to 1024
+    constant DEFAULT_MAX_INPUT to 1048576
+
+    to slice_safe(ssl_value, ssl_start, ssl_count)
+        if not is_text(ssl_value) then
+            give back ""
+        end
+        set ssl_start_ok to ssl_start
+        if ssl_start_ok < 0 then
+            set ssl_start_ok to 0
+        end
+        if ssl_start_ok > length(ssl_value) then
+            set ssl_start_ok to length(ssl_value)
+        end
+        set ssl_count_ok to ssl_count
+        if ssl_count_ok < 0 then
+            set ssl_count_ok to 0
+        end
+        set ssl_stop to ssl_start_ok + ssl_count_ok
+        if ssl_stop > length(ssl_value) then
+            set ssl_stop to length(ssl_value)
+        end
+        if ssl_stop < ssl_start_ok then
+            set ssl_stop to ssl_start_ok
+        end
+        give back text.slice(ssl_value, ssl_start_ok, ssl_stop - ssl_start_ok)
+    end
+
+    to char_at(cat_value, cat_index)
+        if not is_text(cat_value) then
+            give back ""
+        end
+        if cat_index < 0 or cat_index >= length(cat_value) then
+            give back ""
+        end
+        give back text.slice(cat_value, cat_index, 1)
+    end
+
+    to byte_length(byl_value)
+        if not is_text(byl_value) then
+            give back 0
+        end
+        give back length(bytes_from_text(byl_value))
+    end
+
+    to take_bytes(tkb_value, tkb_count)
+        if not is_text(tkb_value) then
+            give back ""
+        end
+        set tkb_bytes to bytes_from_text(tkb_value)
+        set tkb_size to tkb_count
+        if tkb_size < 0 then
+            set tkb_size to 0
+        end
+        if tkb_size > length(tkb_bytes) then
+            set tkb_size to length(tkb_bytes)
+        end
+        give back bytes_text(take(tkb_bytes, tkb_size))
+    end
+
+    to strip_cr(stc_line)
+        if not is_text(stc_line) then
+            give back ""
+        end
+        if ends_with(stc_line, "\r") then
+            give back slice_safe(stc_line, 0, length(stc_line) - 1)
+        end
+        give back stc_line
+    end
+
+    to parse_int(pni_text)
+        if not is_text(pni_text) then
+            give back nothing
+        end
+        set pni_clean to trim(pni_text)
+        if pni_clean is "" then
+            give back nothing
+        end
+        set pni_value to nothing
+        try
+            set pni_value to to_number(pni_clean)
+        catch error
+            give back nothing
+        end
+        if pni_value is nothing then
+            give back nothing
+        end
+        if floor(pni_value) is not pni_value then
+            give back nothing
+        end
+        give back pni_value
+    end
+
+    to find_line_end(fle_raw, fle_start)
+        if not is_text(fle_raw) then
+            give back nothing
+        end
+        set fle_from to fle_start
+        if fle_from < 0 then
+            set fle_from to 0
+        end
+        if fle_from >= length(fle_raw) then
+            give back nothing
+        end
+        set fle_offset to text.index_of(slice_safe(fle_raw, fle_from, length(fle_raw) - fle_from), "\n")
+        if fle_offset is nothing then
+            give back nothing
+        end
+        give back fle_from + fle_offset
+    end
+
+    to read_line(rdl_raw, rdl_start)
+        set rdl_end to find_line_end(rdl_raw, rdl_start)
+        if rdl_end is nothing then
+            give back {found: no, line: "", next: length(rdl_raw)}
+        end
+        set rdl_line to strip_cr(slice_safe(rdl_raw, rdl_start, rdl_end - rdl_start))
+        give back {found: yes, line: rdl_line, next: rdl_end + 1}
+    end
+
+    to tokenize_inline(tki_line)
+        set tki_tokens to []
+        set tki_current to ""
+        set tki_have to no
+        set tki_quote to ""
+        set tki_escape to no
+        set tki_i to 0
+        while tki_i < length(tki_line)
+            set tki_ch to char_at(tki_line, tki_i)
+            if tki_escape is yes then
+                if tki_ch is "n" then
+                    set tki_current to tki_current + "\n"
+                else if tki_ch is "r" then
+                    set tki_current to tki_current + "\r"
+                else if tki_ch is "t" then
+                    set tki_current to tki_current + "\t"
+                else
+                    set tki_current to tki_current + tki_ch
+                end
+                set tki_escape to no
+            else if tki_ch is "\\" and tki_quote is not "" then
+                set tki_escape to yes
+            else if tki_quote is not "" then
+                if tki_ch is tki_quote then
+                    set tki_quote to ""
+                else
+                    set tki_current to tki_current + tki_ch
+                end
+            else if tki_ch is "\"" or tki_ch is "'" then
+                set tki_quote to tki_ch
+                set tki_have to yes
+            else if tki_ch is " " or tki_ch is "\t" then
+                if tki_have is yes then
+                    set tki_tokens to push(tki_tokens, tki_current)
+                    set tki_current to ""
+                    set tki_have to no
+                end
+            else
+                set tki_current to tki_current + tki_ch
+                set tki_have to yes
+            end
+            set tki_i to tki_i + 1
+        end
+        if tki_have is yes then
+            set tki_tokens to push(tki_tokens, tki_current)
+        end
+        give back tki_tokens
+    end
+
+    to encode_simple(ens_value)
+        give back "+" + to_text(ens_value) + CRLF
+    end
+
+    to encode_error(ene_message)
+        give back "-ERR " + to_text(ene_message) + CRLF
+    end
+
+    to encode_integer(eni_value)
+        give back ":" + to_text(eni_value) + CRLF
+    end
+
+    to encode_bulk(enb_value)
+        if enb_value is nothing then
+            give back "$-1" + CRLF
+        end
+        set enb_text to to_text(enb_value)
+        give back "$" + to_text(byte_length(enb_text)) + CRLF + enb_text + CRLF
+    end
+
+    to encode_array(ena_values)
+        if ena_values is nothing then
+            give back "*-1" + CRLF
+        end
+        if not is_list(ena_values) then
+            give back "*-1" + CRLF
+        end
+        set ena_output to "*" + to_text(length(ena_values)) + CRLF
+        for each ena_value in ena_values
+            set ena_output to ena_output + encode_bulk(ena_value)
+        end
+        give back ena_output
+    end
+
+    to parse_resp_element(pre_raw, pre_offset)
+        if not is_text(pre_raw) then
+            give back {ok: no, need_more: no, next: pre_offset, value: nothing, message: "payload is not text"}
+        end
+        if pre_offset < 0 or pre_offset >= length(pre_raw) then
+            give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete element"}
+        end
+        set pre_type to char_at(pre_raw, pre_offset)
+        set pre_line_result to read_line(pre_raw, pre_offset)
+        if pre_line_result.found is no then
+            give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete element header"}
+        end
+        set pre_line to pre_line_result.line
+        set pre_next to pre_line_result.next
+        if pre_type is "$" or pre_type is "=" then
+            set pre_length to parse_int(slice_safe(pre_line, 1, length(pre_line) - 1))
+            if pre_length is nothing then
+                give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid bulk length"}
+            end
+            if pre_length < 0 then
+                give back {ok: yes, need_more: no, next: pre_next, value: nothing, message: ""}
+            end
+            set pre_remainder to slice_safe(pre_raw, pre_next, length(pre_raw) - pre_next)
+            if byte_length(pre_remainder) < pre_length then
+                give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete bulk payload"}
+            end
+            set pre_value to nothing
+            try
+                set pre_value to take_bytes(pre_remainder, pre_length)
+            catch error
+                give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid bulk payload"}
+            end
+            set pre_after to pre_next + length(pre_value)
+            if pre_after + 1 > length(pre_raw) then
+                give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete bulk terminator"}
+            end
+            if pre_after + 2 > length(pre_raw) and char_at(pre_raw, pre_after) is "\r" then
+                give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete bulk terminator"}
+            end
+            set pre_terminator to slice_safe(pre_raw, pre_after, 2)
+            if pre_terminator is CRLF then
+                give back {ok: yes, need_more: no, next: pre_after + 2, value: pre_value, message: ""}
+            end
+            if char_at(pre_raw, pre_after) is "\n" then
+                give back {ok: yes, need_more: no, next: pre_after + 1, value: pre_value, message: ""}
+            end
+            give back {ok: no, need_more: no, next: pre_after, value: nothing, message: "invalid bulk terminator"}
+        end
+        if pre_type is "+" then
+            give back {ok: yes, need_more: no, next: pre_next, value: slice_safe(pre_line, 1, length(pre_line) - 1), message: ""}
+        end
+        if pre_type is ":" then
+            set pre_integer to parse_int(slice_safe(pre_line, 1, length(pre_line) - 1))
+            if pre_integer is nothing then
+                give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid integer"}
+            end
+            give back {ok: yes, need_more: no, next: pre_next, value: to_text(pre_integer), message: ""}
+        end
+        if pre_type is "-" then
+            give back {ok: yes, need_more: no, next: pre_next, value: slice_safe(pre_line, 1, length(pre_line) - 1), message: ""}
+        end
+        if pre_type is "*" then
+            give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "nested arrays are not supported"}
+        end
+        give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "unknown RESP type"}
+    end
+
+    to parse_array_command(pac_raw)
+        set pac_head to read_line(pac_raw, 0)
+        if pac_head.found is no then
+            give back {ok: no, need_more: yes, consumed: 0, command: [], message: "incomplete array header"}
+        end
+        set pac_count to parse_int(slice_safe(pac_head.line, 1, length(pac_head.line) - 1))
+        if pac_count is nothing then
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: "invalid array length"}
+        end
+        if pac_count > MAX_ARGUMENTS then
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: "too many arguments"}
+        end
+        if pac_count < 0 then
+            give back {ok: yes, need_more: no, consumed: pac_head.next, command: [], message: ""}
+        end
+        set pac_offset to pac_head.next
+        set pac_command to []
+        set pac_i to 0
+        while pac_i < pac_count
+            set pac_element to parse_resp_element(pac_raw, pac_offset)
+            if pac_element.need_more is yes then
+                give back {ok: no, need_more: yes, consumed: 0, command: [], message: pac_element.message}
+            end
+            if pac_element.ok is no then
+                give back {ok: no, need_more: no, consumed: pac_element.next, command: [], message: pac_element.message}
+            end
+            set pac_command to push(pac_command, pac_element.value)
+            set pac_offset to pac_element.next
+            set pac_i to pac_i + 1
+        end
+        give back {ok: yes, need_more: no, consumed: pac_offset, command: pac_command, message: ""}
+    end
+
+    to parse_inline_command(pic_raw)
+        set pic_line to read_line(pic_raw, 0)
+        if pic_line.found is no then
+            give back {ok: no, need_more: yes, consumed: 0, command: [], message: "incomplete inline command"}
+        end
+        if trim(pic_line.line) is "" then
+            give back {ok: yes, need_more: no, consumed: pic_line.next, command: [], message: ""}
+        end
+        give back {ok: yes, need_more: no, consumed: pic_line.next, command: tokenize_inline(pic_line.line), message: ""}
+    end
+
+    to parse_command(pcm_raw)
+        if not is_text(pcm_raw) then
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: "command is not text"}
+        end
+        if length(pcm_raw) is 0 then
+            give back {ok: no, need_more: yes, consumed: 0, command: [], message: "empty buffer"}
+        end
+        if char_at(pcm_raw, 0) is "*" then
+            give back parse_array_command(pcm_raw)
+        end
+        give back parse_inline_command(pcm_raw)
+    end
+
+    to arg_text(art_value)
+        if is_text(art_value) then
+            give back art_value
+        end
+        if art_value is nothing then
+            give back ""
+        end
+        give back to_text(art_value)
+    end
+
+    to store_get(stg_entries, stg_key)
+        if not is_list(stg_entries) then
+            give back {found: no, value: nothing}
+        end
+        for each stg_entry in stg_entries
+            if stg_entry.key is stg_key then
+                give back {found: yes, value: stg_entry.value}
+            end
+        end
+        give back {found: no, value: nothing}
+    end
+
+    to store_set(sts_entries, sts_key, sts_value)
+        set sts_result to []
+        set sts_done to no
+        if is_list(sts_entries) then
+            for each sts_entry in sts_entries
+                if sts_entry.key is sts_key then
+                    if sts_done is no then
+                        set sts_result to push(sts_result, {key: sts_key, value: sts_value})
+                        set sts_done to yes
+                    end
+                else
+                    set sts_result to push(sts_result, sts_entry)
+                end
+            end
+        end
+        if sts_done is no then
+            set sts_result to push(sts_result, {key: sts_key, value: sts_value})
+        end
+        give back sts_result
+    end
+
+    to store_delete(std_entries, std_key)
+        set std_result to []
+        set std_existed to no
+        if is_list(std_entries) then
+            for each std_entry in std_entries
+                if std_entry.key is std_key then
+                    set std_existed to yes
+                else
+                    set std_result to push(std_result, std_entry)
+                end
+            end
+        end
+        give back {entries: std_result, existed: std_existed}
+    end
+
+    to store_keys(stk_entries)
+        set stk_keys to []
+        if is_list(stk_entries) then
+            for each stk_entry in stk_entries
+                set stk_keys to push(stk_keys, stk_entry.key)
+            end
+        end
+        give back sort(stk_keys)
+    end
+
+    to glob_match(glm_pattern, glm_text)
+        if not is_text(glm_pattern) or not is_text(glm_text) then
+            give back no
+        end
+        set glm_p to 0
+        set glm_t to 0
+        set glm_star to nothing
+        set glm_mark to 0
+        while glm_t < length(glm_text)
+            if glm_p < length(glm_pattern) then
+                set glm_char to char_at(glm_pattern, glm_p)
+                if glm_char is "?" or glm_char is char_at(glm_text, glm_t) then
+                    set glm_p to glm_p + 1
+                    set glm_t to glm_t + 1
+                else if glm_char is "*" then
+                    set glm_star to glm_p
+                    set glm_mark to glm_t
+                    set glm_p to glm_p + 1
+                else if glm_star is not nothing then
+                    set glm_p to glm_star + 1
+                    set glm_mark to glm_mark + 1
+                    set glm_t to glm_mark
+                else
+                    give back no
+                end
+            else if glm_star is not nothing then
+                set glm_p to glm_star + 1
+                set glm_mark to glm_mark + 1
+                set glm_t to glm_mark
+            else
+                give back no
+            end
+        end
+        while glm_p < length(glm_pattern) and char_at(glm_pattern, glm_p) is "*"
+            set glm_p to glm_p + 1
+        end
+        give back glm_p is length(glm_pattern)
+    end
+
+    to bump_stat(bst_server, bst_name, bst_amount)
+        set bst_stats to bst_server.stats
+        if bst_name is "accepted" then
+            set bst_stats.accepted to bst_stats.accepted + bst_amount
+        else if bst_name is "closed" then
+            set bst_stats.closed to bst_stats.closed + bst_amount
+        else if bst_name is "commands" then
+            set bst_stats.commands to bst_stats.commands + bst_amount
+        else if bst_name is "errors" then
+            set bst_stats.errors to bst_stats.errors + bst_amount
+        else if bst_name is "bytes_in" then
+            set bst_stats.bytes_in to bst_stats.bytes_in + bst_amount
+        else if bst_name is "bytes_out" then
+            set bst_stats.bytes_out to bst_stats.bytes_out + bst_amount
+        end
+        set bst_server.stats to bst_stats
+        give back bst_server
+    end
+
+    to new_server(nsv_marker)
+        give back {
+            store: [],
+            clients: [],
+            next_client: 1,
+            max_input: DEFAULT_MAX_INPUT,
+            version: SERVER_VERSION,
+            stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0}
+        }
+    end
+
+    to client_index(cli_server, cli_id)
+        if not is_record(cli_server) or not is_list(cli_server.clients) then
+            give back nothing
+        end
+        set cli_i to 0
+        while cli_i < length(cli_server.clients)
+            if cli_server.clients[cli_i].id is cli_id then
+                give back cli_i
+            end
+            set cli_i to cli_i + 1
+        end
+        give back nothing
+    end
+
+    to client_find(clf_server, clf_id)
+        set clf_index to client_index(clf_server, clf_id)
+        if clf_index is nothing then
+            give back nothing
+        end
+        give back clf_server.clients[clf_index]
+    end
+
+    to replace_client(rpc_server, rpc_id, rpc_client)
+        set rpc_clients to []
+        if is_list(rpc_server.clients) then
+            for each rpc_entry in rpc_server.clients
+                if rpc_entry.id is rpc_id then
+                    set rpc_clients to push(rpc_clients, rpc_client)
+                else
+                    set rpc_clients to push(rpc_clients, rpc_entry)
+                end
+            end
+        end
+        set rpc_server.clients to rpc_clients
+        give back rpc_server
+    end
+
+    to accept_client(acc_server, acc_id)
+        set acc_client_id to acc_id
+        set acc_auto to no
+        if acc_client_id is nothing then
+            set acc_client_id to acc_server.next_client
+            set acc_auto to yes
+        end
+        if not is_number(acc_client_id) then
+            give back {ok: no, server: acc_server, client: nothing, message: "client id must be a number"}
+        end
+        if client_index(acc_server, acc_client_id) is not nothing then
+            give back {ok: no, server: acc_server, client: nothing, message: "client " + to_text(acc_client_id) + " is already connected"}
+        end
+        set acc_client to {id: acc_client_id, input: "", output: "", requests: 0, bytes_in: 0, bytes_out: 0, name: "", closing: no}
+        set acc_clients to acc_server.clients
+        set acc_clients to push(acc_clients, acc_client)
+        set acc_server.clients to acc_clients
+        set acc_server to bump_stat(acc_server, "accepted", 1)
+        if acc_auto is yes then
+            set acc_server.next_client to acc_client_id + 1
+        else if acc_client_id >= acc_server.next_client then
+            set acc_server.next_client to acc_client_id + 1
+        end
+        give back {ok: yes, server: acc_server, client: acc_client, message: ""}
+    end
+
+    to close_client(cls_server, cls_id)
+        set cls_client to client_find(cls_server, cls_id)
+        if cls_client is nothing then
+            give back {ok: no, server: cls_server, client: nothing, message: "client " + to_text(cls_id) + " is not connected"}
+        end
+        set cls_clients to []
+        for each cls_entry in cls_server.clients
+            if cls_entry.id is not cls_id then
+                set cls_clients to push(cls_clients, cls_entry)
+            end
+        end
+        set cls_server.clients to cls_clients
+        set cls_server to bump_stat(cls_server, "closed", 1)
+        give back {ok: yes, server: cls_server, client: cls_client, message: ""}
+    end
+
+    to take_output(tko_server, tko_id)
+        set tko_client to client_find(tko_server, tko_id)
+        if tko_client is nothing then
+            give back {ok: no, server: tko_server, data: "", message: "client " + to_text(tko_id) + " is not connected"}
+        end
+        set tko_data to tko_client.output
+        set tko_client.output to ""
+        if tko_client.closing is yes then
+            set tko_closed to close_client(tko_server, tko_id)
+            give back {ok: yes, server: tko_closed.server, data: tko_data, message: ""}
+        end
+        set tko_server to replace_client(tko_server, tko_id, tko_client)
+        give back {ok: yes, server: tko_server, data: tko_data, message: ""}
+    end
+
+    to collect_output(clo_server)
+        set clo_chunks to []
+        set clo_clients to []
+        set clo_closed_count to 0
+        if not is_list(clo_server.clients) then
+            give back {server: clo_server, chunks: clo_chunks}
+        end
+        for each clo_client in clo_server.clients
+            set clo_data to clo_client.output
+            if clo_data is not "" then
+                set clo_chunks to push(clo_chunks, {id: clo_client.id, data: clo_data})
+                set clo_server to bump_stat(clo_server, "bytes_out", byte_length(clo_data))
+                set clo_client.output to ""
+                set clo_client.bytes_out to clo_client.bytes_out + byte_length(clo_data)
+            end
+            if clo_client.closing is yes then
+                set clo_closed_count to clo_closed_count + 1
+            else
+                set clo_clients to push(clo_clients, clo_client)
+            end
+        end
+        set clo_server.clients to clo_clients
+        set clo_server to bump_stat(clo_server, "closed", clo_closed_count)
+        give back {server: clo_server, chunks: clo_chunks}
+    end
+
+    to apply_delta(apd_server, apd_key, apd_delta)
+        set apd_current to 0
+        set apd_found to store_get(apd_server.store, apd_key)
+        if apd_found.found is yes then
+            set apd_parsed to parse_int(apd_found.value)
+            if apd_parsed is nothing then
+                give back {server: apd_server, response: encode_error("value is not an integer or out of range")}
+            end
+            set apd_current to apd_parsed
+        end
+        set apd_next to apd_current + apd_delta
+        set apd_server.store to store_set(apd_server.store, apd_key, to_text(apd_next))
+        give back {server: apd_server, response: encode_integer(apd_next)}
+    end
+
+    to execute_command(exc_server, exc_id, exc_command)
+        set exc_no to {server: exc_server, response: "", close: no}
+        if not is_list(exc_command) or length(exc_command) is 0 then
+            give back exc_no
+        end
+        set exc_name to uppercase(arg_text(exc_command[0]))
+        if exc_name is "PING" then
+            if length(exc_command) is 1 then
+                give back {server: exc_server, response: encode_simple("PONG"), close: no}
+            end
+            if length(exc_command) is 2 then
+                give back {server: exc_server, response: encode_bulk(arg_text(exc_command[1])), close: no}
+            end
+            give back {server: exc_server, response: encode_error("wrong number of arguments for 'ping' command"), close: no}
+        end
+        if exc_name is "ECHO" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'echo' command"), close: no}
+            end
+            give back {server: exc_server, response: encode_bulk(arg_text(exc_command[1])), close: no}
+        end
+        if exc_name is "SET" then
+            if length(exc_command) is not 3 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'set' command"), close: no}
+            end
+            set exc_server.store to store_set(exc_server.store, arg_text(exc_command[1]), arg_text(exc_command[2]))
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "GET" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'get' command"), close: no}
+            end
+            set exc_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            if exc_found.found is no then
+                give back {server: exc_server, response: encode_bulk(nothing), close: no}
+            end
+            give back {server: exc_server, response: encode_bulk(exc_found.value), close: no}
+        end
+        if exc_name is "DEL" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'del' command"), close: no}
+            end
+            set exc_removed to 0
+            set exc_i to 1
+            while exc_i < length(exc_command)
+                set exc_deleted to store_delete(exc_server.store, arg_text(exc_command[exc_i]))
+                set exc_server.store to exc_deleted.entries
+                if exc_deleted.existed is yes then
+                    set exc_removed to exc_removed + 1
+                end
+                set exc_i to exc_i + 1
+            end
+            give back {server: exc_server, response: encode_integer(exc_removed), close: no}
+        end
+        if exc_name is "EXISTS" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'exists' command"), close: no}
+            end
+            set exc_exists_count to 0
+            set exc_ei to 1
+            while exc_ei < length(exc_command)
+                set exc_exists_found to store_get(exc_server.store, arg_text(exc_command[exc_ei]))
+                if exc_exists_found.found is yes then
+                    set exc_exists_count to exc_exists_count + 1
+                end
+                set exc_ei to exc_ei + 1
+            end
+            give back {server: exc_server, response: encode_integer(exc_exists_count), close: no}
+        end
+        if exc_name is "INCR" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'incr' command"), close: no}
+            end
+            set exc_incr to apply_delta(exc_server, arg_text(exc_command[1]), 1)
+            give back {server: exc_incr.server, response: exc_incr.response, close: no}
+        end
+        if exc_name is "DECR" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'decr' command"), close: no}
+            end
+            set exc_decr to apply_delta(exc_server, arg_text(exc_command[1]), -1)
+            give back {server: exc_decr.server, response: exc_decr.response, close: no}
+        end
+        if exc_name is "INCRBY" or exc_name is "DECRBY" then
+            if length(exc_command) is not 3 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_by to parse_int(arg_text(exc_command[2]))
+            if exc_by is nothing then
+                give back {server: exc_server, response: encode_error("value is not an integer or out of range"), close: no}
+            end
+            if exc_name is "DECRBY" then
+                set exc_by to 0 - exc_by
+            end
+            set exc_by_result to apply_delta(exc_server, arg_text(exc_command[1]), exc_by)
+            give back {server: exc_by_result.server, response: exc_by_result.response, close: no}
+        end
+        if exc_name is "APPEND" then
+            if length(exc_command) is not 3 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'append' command"), close: no}
+            end
+            set exc_append_value to ""
+            set exc_append_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            if exc_append_found.found is yes then
+                set exc_append_value to arg_text(exc_append_found.value)
+            end
+            set exc_append_value to exc_append_value + arg_text(exc_command[2])
+            set exc_server.store to store_set(exc_server.store, arg_text(exc_command[1]), exc_append_value)
+            give back {server: exc_server, response: encode_integer(byte_length(exc_append_value)), close: no}
+        end
+        if exc_name is "STRLEN" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'strlen' command"), close: no}
+            end
+            set exc_strlen_value to ""
+            set exc_strlen_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            if exc_strlen_found.found is yes then
+                set exc_strlen_value to arg_text(exc_strlen_found.value)
+            end
+            give back {server: exc_server, response: encode_integer(byte_length(exc_strlen_value)), close: no}
+        end
+        if exc_name is "KEYS" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'keys' command"), close: no}
+            end
+            set exc_pattern to arg_text(exc_command[1])
+            set exc_matches to []
+            for each exc_entry in exc_server.store
+                if glob_match(exc_pattern, exc_entry.key) is yes then
+                    set exc_matches to push(exc_matches, exc_entry.key)
+                end
+            end
+            give back {server: exc_server, response: encode_array(sort(exc_matches)), close: no}
+        end
+        if exc_name is "MGET" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'mget' command"), close: no}
+            end
+            set exc_mget_values to []
+            set exc_mi to 1
+            while exc_mi < length(exc_command)
+                set exc_mget_found to store_get(exc_server.store, arg_text(exc_command[exc_mi]))
+                if exc_mget_found.found is yes then
+                    set exc_mget_values to push(exc_mget_values, exc_mget_found.value)
+                else
+                    set exc_mget_values to push(exc_mget_values, nothing)
+                end
+                set exc_mi to exc_mi + 1
+            end
+            give back {server: exc_server, response: encode_array(exc_mget_values), close: no}
+        end
+        if exc_name is "MSET" then
+            if length(exc_command) < 3 or ((length(exc_command) - 1) mod 2) is not 0 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'mset' command"), close: no}
+            end
+            set exc_msi to 1
+            while exc_msi < length(exc_command)
+                set exc_server.store to store_set(exc_server.store, arg_text(exc_command[exc_msi]), arg_text(exc_command[exc_msi + 1]))
+                set exc_msi to exc_msi + 2
+            end
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "DBSIZE" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'dbsize' command"), close: no}
+            end
+            give back {server: exc_server, response: encode_integer(length(exc_server.store)), close: no}
+        end
+        if exc_name is "FLUSHDB" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'flushdb' command"), close: no}
+            end
+            set exc_server.store to []
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "TYPE" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'type' command"), close: no}
+            end
+            set exc_type_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            if exc_type_found.found is yes then
+                give back {server: exc_server, response: encode_simple("string"), close: no}
+            end
+            give back {server: exc_server, response: encode_simple("none"), close: no}
+        end
+        if exc_name is "SELECT" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'select' command"), close: no}
+            end
+            if arg_text(exc_command[1]) is "0" then
+                give back {server: exc_server, response: encode_simple("OK"), close: no}
+            end
+            give back {server: exc_server, response: encode_error("DB index is out of range"), close: no}
+        end
+        if exc_name is "CLIENT" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'client' command"), close: no}
+            end
+            set exc_client_command to uppercase(arg_text(exc_command[1]))
+            set exc_client to client_find(exc_server, exc_id)
+            if exc_client_command is "ID" then
+                give back {server: exc_server, response: encode_integer(exc_id), close: no}
+            end
+            if exc_client_command is "GETNAME" then
+                if exc_client is nothing then
+                    give back {server: exc_server, response: encode_bulk(""), close: no}
+                end
+                give back {server: exc_server, response: encode_bulk(exc_client.name), close: no}
+            end
+            if exc_client_command is "SETNAME" then
+                if length(exc_command) is not 3 then
+                    give back {server: exc_server, response: encode_error("wrong number of arguments for 'client setname' command"), close: no}
+                end
+                if exc_client is nothing then
+                    give back {server: exc_server, response: encode_error("client is not connected"), close: no}
+                end
+                set exc_client.name to arg_text(exc_command[2])
+                set exc_server to replace_client(exc_server, exc_id, exc_client)
+                give back {server: exc_server, response: encode_simple("OK"), close: no}
+            end
+            give back {server: exc_server, response: encode_error("unknown subcommand for 'client' command"), close: no}
+        end
+        if exc_name is "COMMAND" then
+            give back {server: exc_server, response: encode_array([]), close: no}
+        end
+        if exc_name is "INFO" then
+            set exc_info_lines to [
+                "# Server",
+                "redis_version:7.0.0",
+                "rb_redis_version:" + SERVER_VERSION,
+                "# Clients",
+                "connected_clients:" + to_text(length(exc_server.clients)),
+                "# Stats",
+                "total_connections_received:" + to_text(exc_server.stats.accepted),
+                "total_commands_processed:" + to_text(exc_server.stats.commands),
+                "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in),
+                "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out),
+                "# Keyspace",
+                "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"
+            ]
+            give back {server: exc_server, response: encode_bulk(join(exc_info_lines, CRLF) + CRLF), close: no}
+        end
+        if exc_name is "QUIT" then
+            give back {server: exc_server, response: encode_simple("OK"), close: yes}
+        end
+        give back {server: exc_server, response: encode_error("unknown command '" + lowercase(exc_name) + "'"), close: no}
+    end
+
+    to drain_client(drc_server, drc_id)
+        set drc_client to client_find(drc_server, drc_id)
+        if drc_client is nothing then
+            give back {ok: no, server: drc_server, executed: 0, errors: ["client is not connected"], message: "client is not connected"}
+        end
+        set drc_buffer to drc_client.input
+        set drc_output to drc_client.output
+        set drc_executed to 0
+        set drc_errors to []
+        set drc_closing to drc_client.closing
+        while length(drc_buffer) > 0 and drc_closing is no
+            set drc_parsed to parse_command(drc_buffer)
+            if drc_parsed.need_more is yes then
+                break
+            end
+            if drc_parsed.ok is no then
+                set drc_output to drc_output + encode_error("Protocol error: " + drc_parsed.message)
+                set drc_errors to push(drc_errors, drc_parsed.message)
+                set drc_server to bump_stat(drc_server, "errors", 1)
+                if drc_parsed.consumed > 0 then
+                    set drc_buffer to slice_safe(drc_buffer, drc_parsed.consumed, length(drc_buffer) - drc_parsed.consumed)
+                else
+                    set drc_buffer to ""
+                end
+                break
+            end
+            set drc_consumed to drc_parsed.consumed
+            if drc_consumed <= 0 then
+                break
+            end
+            set drc_buffer to slice_safe(drc_buffer, drc_consumed, length(drc_buffer) - drc_consumed)
+            if length(drc_parsed.command) > 0 then
+                set drc_result to execute_command(drc_server, drc_id, drc_parsed.command)
+                set drc_server to drc_result.server
+                if drc_result.response is not "" then
+                    set drc_output to drc_output + drc_result.response
+                end
+                set drc_executed to drc_executed + 1
+                set drc_server to bump_stat(drc_server, "commands", 1)
+                if drc_result.close is yes then
+                    set drc_closing to yes
+                end
+            end
+        end
+        set drc_final to client_find(drc_server, drc_id)
+        if drc_final is not nothing then
+            set drc_final.input to drc_buffer
+            set drc_final.output to drc_output
+            set drc_final.closing to drc_closing
+            set drc_final.requests to drc_final.requests + drc_executed
+            set drc_server to replace_client(drc_server, drc_id, drc_final)
+        end
+        give back {ok: yes, server: drc_server, executed: drc_executed, errors: drc_errors, message: ""}
+    end
+
+    to feed_client(fdc_server, fdc_id, fdc_data)
+        if not is_text(fdc_data) then
+            give back {ok: no, server: fdc_server, executed: 0, errors: ["data is not text"], message: "data is not text"}
+        end
+        set fdc_client to client_find(fdc_server, fdc_id)
+        if fdc_client is nothing then
+            give back {ok: no, server: fdc_server, executed: 0, errors: ["client is not connected"], message: "client " + to_text(fdc_id) + " is not connected"}
+        end
+        if fdc_client.closing is yes then
+            give back {ok: no, server: fdc_server, executed: 0, errors: ["connection is closing"], message: "client " + to_text(fdc_id) + " is closing"}
+        end
+        set fdc_client.input to fdc_client.input + fdc_data
+        set fdc_client.bytes_in to fdc_client.bytes_in + byte_length(fdc_data)
+        set fdc_server to bump_stat(fdc_server, "bytes_in", byte_length(fdc_data))
+        set fdc_server to replace_client(fdc_server, fdc_id, fdc_client)
+        set fdc_result to drain_client(fdc_server, fdc_id)
+        set fdc_server to fdc_result.server
+        set fdc_final to client_find(fdc_server, fdc_id)
+        if fdc_final is not nothing then
+            if byte_length(fdc_final.input) > fdc_server.max_input then
+                set fdc_final.output to fdc_final.output + encode_error("Protocol error: input buffer limit exceeded")
+                set fdc_final.input to ""
+                set fdc_final.closing to yes
+                set fdc_server to bump_stat(fdc_server, "errors", 1)
+                set fdc_server to replace_client(fdc_server, fdc_id, fdc_final)
+                set fdc_result.errors to push(fdc_result.errors, "input buffer limit exceeded")
+            end
+        end
+        give back {ok: yes, server: fdc_server, executed: fdc_result.executed, errors: fdc_result.errors, message: ""}
+    end
+
+    to dispatch_event(dse_server, dse_event)
+        if not is_record(dse_event) then
+            give back {ok: no, server: dse_server, executed: 0, errors: ["event is not an object"], message: "event is not an object"}
+        end
+        if not is_text(dse_event.kind) then
+            give back {ok: no, server: dse_server, executed: 0, errors: ["event has no kind"], message: "event has no kind"}
+        end
+        set dse_kind to lowercase(dse_event.kind)
+        if dse_kind is "accept" then
+            set dse_accepted to accept_client(dse_server, dse_event.client)
+            give back {ok: dse_accepted.ok, server: dse_accepted.server, executed: 0, errors: [], message: dse_accepted.message}
+        end
+        if dse_kind is "data" then
+            set dse_fed to feed_client(dse_server, dse_event.client, dse_event.data)
+            give back {ok: dse_fed.ok, server: dse_fed.server, executed: dse_fed.executed, errors: dse_fed.errors, message: dse_fed.message}
+        end
+        if dse_kind is "close" then
+            set dse_closed to close_client(dse_server, dse_event.client)
+            give back {ok: dse_closed.ok, server: dse_closed.server, executed: 0, errors: [], message: dse_closed.message}
+        end
+        if dse_kind is "tick" or dse_kind is "idle" then
+            give back {ok: yes, server: dse_server, executed: 0, errors: [], message: ""}
+        end
+        give back {ok: no, server: dse_server, executed: 0, errors: ["unknown event kind: " + dse_kind], message: "unknown event kind: " + dse_kind}
+    end
+
+    to run_events(rne_server, rne_events)
+        set rne_server_state to rne_server
+        set rne_transcript to []
+        set rne_errors to []
+        set rne_processed to 0
+        if not is_list(rne_events) then
+            give back {ok: no, server: rne_server_state, processed: 0, transcript: [], errors: ["events are not a list"]}
+        end
+        for each rne_event in rne_events
+            set rne_result to dispatch_event(rne_server_state, rne_event)
+            set rne_server_state to rne_result.server
+            set rne_processed to rne_processed + 1
+            if rne_result.ok is no and length(rne_result.errors) is 0 then
+                set rne_errors to push(rne_errors, rne_result.message)
+            end
+            for each rne_problem in rne_result.errors
+                set rne_errors to push(rne_errors, rne_problem)
+            end
+            set rne_collected to collect_output(rne_server_state)
+            set rne_server_state to rne_collected.server
+            for each rne_chunk in rne_collected.chunks
+                set rne_transcript to push(rne_transcript, {step: rne_processed, client: rne_chunk.id, data: rne_chunk.data})
+            end
+        end
+        give back {ok: length(rne_errors) is 0, server: rne_server_state, processed: rne_processed, transcript: rne_transcript, errors: rne_errors}
+    end
+
+    to execute_text(ext_server, ext_id, ext_data)
+        set ext_fed to feed_client(ext_server, ext_id, ext_data)
+        if ext_fed.ok is no then
+            give back {ok: no, server: ext_fed.server, response: "", executed: 0, errors: ext_fed.errors, message: ext_fed.message}
+        end
+        set ext_taken to take_output(ext_fed.server, ext_id)
+        give back {ok: yes, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ""}
+    end
+
+    to listener_supported(lsu_marker)
+        give back {ok: yes, supported: no, message: "Redblue v0.8.0 exposes no TCP bind, listen, or accept API"}
+    end
+
+    to listen(lst_port)
+        give back {
+            ok: no,
+            supported: no,
+            blocked_by_core: yes,
+            listener: nothing,
+            port: lst_port,
+            message: "TCP listener API is unavailable in Redblue v0.8.0; drive the event loop with accept/data/close events recorded as REDIS-001"
+        }
+    end
+
+    to usage(usg_marker)
+        set usg_lines to [
+            SERVER_NAME + " - RESP2 key-value server with a deterministic multi-client event loop",
+            "",
+            "Usage:",
+            "  rb run src/rb-redis.rb --events FILE",
+            "  rb run src/rb-redis.rb --command TEXT",
+            "  rb run src/rb-redis.rb --listen PORT",
+            "  rb run src/rb-redis.rb --help",
+            "",
+            "Options:",
+            "  --events FILE    run a JSON list of accept/data/close events",
+            "  --command TEXT   run one command for client 1 and print the RESP reply",
+            "  --listen PORT    report the core TCP listener limitation",
+            "  --help           show this help",
+            "",
+            "Events are objects such as {\"kind\":\"accept\",\"client\":1},",
+            "{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"}, and",
+            "{\"kind\":\"close\",\"client\":1}. See README.md for the wire format."
+        ]
+        give back join(usg_lines, "\n")
+    end
+
+    to read_file_text(rft_path)
+        set rft_text to ""
+        try
+            set rft_text to files.read(rft_path)
+        catch error of Error rft_problem
+            give back {ok: no, text: "", message: rft_problem.message}
+        end
+        give back {ok: yes, text: rft_text, message: ""}
+    end
+
+    to run_command(rmc_arguments)
+        if not is_list(rmc_arguments) then
+            give back {ok: no, output: "", message: "arguments must be a list", server: nothing, transcript: []}
+        end
+        if length(rmc_arguments) is 0 then
+            give back {ok: yes, output: usage(0), message: "", server: nothing, transcript: []}
+        end
+        set rmc_first to rmc_arguments[0]
+        if rmc_first is "help" or rmc_first is "--help" or rmc_first is "-h" then
+            give back {ok: yes, output: usage(0), message: "", server: nothing, transcript: []}
+        end
+        if rmc_first is "--listen" or rmc_first is "listen" then
+            if length(rmc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--listen needs a port", server: nothing, transcript: []}
+            end
+            set rmc_port to parse_int(rmc_arguments[1])
+            if rmc_port is nothing then
+                give back {ok: no, output: "", message: "invalid port: " + rmc_arguments[1], server: nothing, transcript: []}
+            end
+            set rmc_listen to listen(rmc_port)
+            give back {ok: no, output: "", message: rmc_listen.message, server: nothing, transcript: [], blocked_by_core: yes}
+        end
+        if rmc_first is "--command" or rmc_first is "command" then
+            if length(rmc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--command needs command text", server: nothing, transcript: []}
+            end
+            set rmc_server to new_server(0)
+            set rmc_accepted to accept_client(rmc_server, 1)
+            set rmc_server to rmc_accepted.server
+            set rmc_line to ""
+            set rmc_i to 1
+            while rmc_i < length(rmc_arguments)
+                if rmc_i > 1 then
+                    set rmc_line to rmc_line + " "
+                end
+                set rmc_line to rmc_line + rmc_arguments[rmc_i]
+                set rmc_i to rmc_i + 1
+            end
+            set rmc_ran to execute_text(rmc_server, 1, rmc_line + "\n")
+            give back {ok: rmc_ran.ok, output: rmc_ran.response, message: rmc_ran.message, server: rmc_ran.server, transcript: []}
+        end
+        if rmc_first is "--events" or rmc_first is "events" or rmc_first is "--script" or rmc_first is "script" then
+            if length(rmc_arguments) < 2 then
+                give back {ok: no, output: "", message: rmc_first + " needs a file", server: nothing, transcript: []}
+            end
+            set rmc_path to rmc_arguments[1]
+            if files.exists(rmc_path) is no then
+                give back {ok: no, output: "", message: "event file not found: " + rmc_path, server: nothing, transcript: []}
+            end
+            set rmc_read to read_file_text(rmc_path)
+            if rmc_read.ok is no then
+                give back {ok: no, output: "", message: "cannot read " + rmc_path + ": " + rmc_read.message, server: nothing, transcript: []}
+            end
+            set rmc_events to nothing
+            try
+                set rmc_events to json.parse(rmc_read.text)
+            catch error of Error rmc_problem
+                give back {ok: no, output: "", message: "invalid event JSON: " + rmc_problem.message, server: nothing, transcript: []}
+            end
+            if not is_list(rmc_events) then
+                give back {ok: no, output: "", message: "event file must contain a JSON list", server: nothing, transcript: []}
+            end
+            set rmc_run to run_events(new_server(0), rmc_events)
+            set rmc_output to ""
+            for each rmc_chunk in rmc_run.transcript
+                set rmc_output to rmc_output + rmc_chunk.data
+            end
+            give back {ok: rmc_run.ok, output: rmc_output, message: "", server: rmc_run.server, transcript: rmc_run.transcript, errors: rmc_run.errors}
+        end
+        give back {ok: no, output: "", message: "unknown option: " + rmc_first + ". Try --help.", server: nothing, transcript: []}
+    end
+
+    to main(mnr_arguments)
+        set mnr_result to run_command(mnr_arguments)
+        if mnr_result.ok is yes then
+            if mnr_result.output is not "" then
+                say mnr_result.output
+            end
+        else
+            console.error("Error: " + mnr_result.message)
+        end
+    end
+
+    export all
+end
+
+RbRedis.main(sys.argv())

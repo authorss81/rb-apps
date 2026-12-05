@@ -1,0 +1,4 @@
+[package]
+name = "rb_redis"
+version = "0.2.0"
+description = "RESP2 key-value server with a concurrent multi-client event loop"
