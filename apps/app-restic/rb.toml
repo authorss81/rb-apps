@@ -1,0 +1,4 @@
+[package]
+name = "app_restic"
+version = "0.1.0"
+description = "Encrypted, deduplicated backup CLI supporting local and remote repositories"
