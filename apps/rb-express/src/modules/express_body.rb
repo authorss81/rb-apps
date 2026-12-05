@@ -3,7 +3,27 @@ import ExpressErrors
 module ExpressBody
     constant DEFAULT_LIMIT to 1048576
     constant DEFAULT_CHARSET to "utf-8"
+    constant DEFAULT_PARAMETER_LIMIT to 1000
+    constant MAX_PARAM_DEPTH to 32
     constant MAX_CHUNK_LINE to 8192
+
+    to framing_tokens(ft_headers, ft_name, ft_distinct)
+        import ExpressHttp
+        set ft_result to []
+        set ft_values to ExpressHttp.header_get_all(ft_headers, ft_name)
+        for each ft_value in ft_values
+            set ft_parts to text.split(to_text(ft_value), ",")
+            for each ft_part in ft_parts
+                set ft_part_text to trim(ft_part)
+                if ft_part_text is not "" then
+                    if ft_distinct is no or contains(ft_result, ft_part_text) is no then
+                        set ft_result to push(ft_result, ft_part_text)
+                    end
+                end
+            end
+        end
+        give back ft_result
+    end
 
     to normalize_options(no_values)
         set no_source to no_values
@@ -32,6 +52,13 @@ module ExpressBody
                 set no_charset to lowercase(trim(no_source.charset))
             end
         end
+        set no_parameter_limit to DEFAULT_PARAMETER_LIMIT
+        if is_number(no_source.parameter_limit) then
+            set no_parameter_limit to floor(no_source.parameter_limit)
+        end
+        if no_parameter_limit < 0 then
+            set no_parameter_limit to DEFAULT_PARAMETER_LIMIT
+        end
         give back {
             limit: no_limit,
             strict: no_strict,
@@ -39,7 +66,7 @@ module ExpressBody
             type: no_type,
             charset: no_charset,
             verify: no_source.verify,
-            parameter_limit: no_source.parameter_limit
+            parameter_limit: no_parameter_limit
         }
     end
 
@@ -235,6 +262,8 @@ module ExpressBody
             limit: bb_options.limit,
             strict: bb_options.strict,
             extended: bb_options.extended,
+            parameter_limit: bb_options.parameter_limit,
+            verify: bb_options.verify,
             raw_fed: 0,
             body: "",
             leftover: "",
@@ -251,31 +280,48 @@ module ExpressBody
         if charset_supported(bb_charset) is no then
             give back state_error(bb_state, 415, "unsupported_charset", "Unsupported charset", {charset: bb_charset})
         end
-        set bb_transfer to ExpressHttp.header_get(bb_request_value.headers, "transfer-encoding")
-        set bb_length_header to ExpressHttp.header_get(bb_request_value.headers, "content-length")
-        if bb_transfer is not nothing then
-            if contains(lowercase(bb_transfer), "chunked") then
-                set bb_state.framing to "chunked"
-            else if trim(bb_transfer) is not "" then
-                give back state_error(bb_state, 400, "unsupported_transfer_encoding", "Unsupported transfer encoding", {encoding: bb_transfer})
-            end
+        set bb_transfer_values to ExpressHttp.header_get_all(bb_request_value.headers, "transfer-encoding")
+        set bb_length_values to ExpressHttp.header_get_all(bb_request_value.headers, "content-length")
+        set bb_transfer_tokens to framing_tokens(bb_request_value.headers, "transfer-encoding", no)
+        set bb_length_tokens to framing_tokens(bb_request_value.headers, "content-length", yes)
+        if length(bb_length_values) > 0 and length(bb_length_tokens) is 0 then
+            give back state_error(bb_state, 400, "invalid_content_length", "Invalid Content-Length header", {value: ""})
         end
-        if bb_state.framing is not "chunked" and bb_length_header is not nothing then
+        if length(bb_length_tokens) > 1 then
+            give back state_error(bb_state, 400, "invalid_content_length", "Multiple Content-Length headers", {values: bb_length_tokens})
+        end
+        if length(bb_transfer_values) > 0 and length(bb_transfer_tokens) is 0 then
+            give back state_error(bb_state, 400, "unsupported_transfer_encoding", "Unsupported transfer encoding", {encoding: ""})
+        end
+        if length(bb_transfer_tokens) > 0 then
+            set bb_chunked_tokens to 0
+            for each bb_transfer_token in bb_transfer_tokens
+                if lowercase(trim(bb_transfer_token)) is "chunked" then
+                    set bb_chunked_tokens to bb_chunked_tokens + 1
+                else
+                    give back state_error(bb_state, 400, "unsupported_transfer_encoding", "Unsupported transfer encoding", {encoding: bb_transfer_token})
+                end
+            end
+            if bb_chunked_tokens > 1 then
+                give back state_error(bb_state, 400, "invalid_transfer_encoding", "Multiple chunked transfer encodings", {encoding: join(bb_transfer_tokens, ",")})
+            end
+            if length(bb_length_tokens) > 0 then
+                give back state_error(bb_state, 400, "conflicting_framing", "Content-Length cannot be combined with Transfer-Encoding", {transfer_encoding: join(bb_transfer_tokens, ","), content_length: bb_length_tokens[0]})
+            end
+            set bb_state.framing to "chunked"
+        end
+        if bb_state.framing is not "chunked" and length(bb_length_tokens) > 0 then
+            set bb_length_header to trim(bb_length_tokens[0])
+            if ExpressHttp.is_digit_text(bb_length_header) is no then
+                give back state_error(bb_state, 400, "invalid_content_length", "Invalid Content-Length header", {value: bb_length_header})
+            end
             set bb_length to nothing
             try
-                set bb_length to to_number(trim(bb_length_header))
+                set bb_length to to_number(bb_length_header)
             catch error
                 set bb_length to nothing
             end
-            set bb_length_valid to yes
             if bb_length is nothing then
-                set bb_length_valid to no
-            else if bb_length < 0 then
-                set bb_length_valid to no
-            else if floor(bb_length) is not bb_length then
-                set bb_length_valid to no
-            end
-            if bb_length_valid is no then
                 give back state_error(bb_state, 400, "invalid_content_length", "Invalid Content-Length header", {value: bb_length_header})
             end
             set bb_state.framing to "length"
@@ -382,27 +428,46 @@ module ExpressBody
         give back {path: ep_result, counts: ep_counts_result}
     end
 
+    to trie_numeric_index(tni_segment)
+        set tni_number to nothing
+        try
+            set tni_number to to_number(tni_segment)
+        catch error
+            set tni_number to nothing
+        end
+        if tni_number is nothing then
+            give back nothing
+        end
+        if tni_number < 0 then
+            give back nothing
+        end
+        if floor(tni_number) is not tni_number then
+            give back nothing
+        end
+        give back tni_number
+    end
+
     to trie_is_array(tia_children)
         if length(tia_children) is 0 then
             give back no
         end
         set tia_all to yes
         for each tia_child in tia_children
-            set tia_number to nothing
-            try
-                set tia_number to to_number(tia_child.segment)
-            catch error
-                set tia_number to nothing
-            end
-            if tia_number is nothing then
-                set tia_all to no
-            else if tia_number < 0 then
-                set tia_all to no
-            else if floor(tia_number) is not tia_number then
+            if trie_numeric_index(tia_child.segment) is nothing then
                 set tia_all to no
             end
         end
         give back tia_all
+    end
+
+    to trie_find_index_child(tfic_children, tfic_index)
+        for each tfic_child in tfic_children
+            set tfic_number to trie_numeric_index(tfic_child.segment)
+            if tfic_number is not nothing and tfic_number is tfic_index then
+                give back tfic_child
+            end
+        end
+        give back nothing
     end
 
     to trie_index(ti_children, ti_segment, ti_start)
@@ -547,14 +612,29 @@ module ExpressBody
     end
 
     to trie_render_object(tro_children)
-        set tro_flag to trie_is_array(tro_children)
-        set tro_parts to trie_render_list(tro_children, 0, tro_flag, [])
-        set tro_inner to join(tro_parts, ",")
-        set tro_flag to trie_is_array(tro_children)
-        if tro_flag is yes then
-            give back "[" + tro_inner + "]"
+        if trie_is_array(tro_children) is yes then
+            set tro_max to -1
+            for each tro_child in tro_children
+                set tro_number to trie_numeric_index(tro_child.segment)
+                if tro_number is not nothing and tro_number > tro_max then
+                    set tro_max to tro_number
+                end
+            end
+            set tro_parts to []
+            set tro_index to 0
+            while tro_index <= tro_max
+                set tro_child to trie_find_index_child(tro_children, tro_index)
+                if tro_child is nothing then
+                    set tro_parts to push(tro_parts, "null")
+                else
+                    set tro_parts to push(tro_parts, trie_render_child(tro_child, yes))
+                end
+                set tro_index to tro_index + 1
+            end
+            give back "[" + join(tro_parts, ",") + "]"
         end
-        give back "{" + tro_inner + "}"
+        set tro_parts to trie_render_list(tro_children, 0, no, [])
+        give back "{" + join(tro_parts, ",") + "}"
     end
 
     to trie_render_child(trc_node, trc_is_array)
@@ -581,9 +661,21 @@ module ExpressBody
         give back trie_render_object(ttj_children)
     end
 
-    to parse_urlencoded(pu_text, pu_extended)
+    to parse_urlencoded(pu_text, pu_extended, pu_options)
         import ExpressHttp
         set pu_pairs to ExpressHttp.parse_query(pu_text)
+        set pu_limit to DEFAULT_PARAMETER_LIMIT
+        if is_record(pu_options) then
+            if is_number(pu_options.parameter_limit) then
+                set pu_limit to floor(pu_options.parameter_limit)
+            end
+        end
+        if pu_limit < 0 then
+            set pu_limit to DEFAULT_PARAMETER_LIMIT
+        end
+        if length(pu_pairs) > pu_limit then
+            give back {ok: no, value: nothing, message: "too many parameters"}
+        end
         set pu_children to []
         set pu_counts to []
         for each pu_pair in pu_pairs
@@ -593,6 +685,9 @@ module ExpressBody
                 set pu_expanded to expand_empty_path(pu_path, pu_counts)
                 set pu_path to pu_expanded.path
                 set pu_counts to pu_expanded.counts
+            end
+            if length(pu_path) > MAX_PARAM_DEPTH then
+                give back {ok: no, value: nothing, message: "parameter nesting too deep"}
             end
             set pu_children to trie_add(pu_children, pu_path, 0, json.stringify(pu_pair.value))
         end
@@ -612,6 +707,32 @@ module ExpressBody
         end
         set fb_final_state.done to yes
         set fb_final_state.complete to yes
+        set fbv_verify to fb_final_state.verify
+        if fbv_verify is not nothing and fb_final_state.mode is not "skip" then
+            set fbv_result to nothing
+            try
+                set fbv_result to fbv_verify(fb_final_state.request, fb_final_state.body)
+            catch error of Error fbv_problem
+                set fb_final_state to state_error(fb_final_state, 400, "verify_failed", "Body verification failed", {reason: fbv_problem.message})
+                give back fb_final_state
+            end
+            set fbv_failed to no
+            set fbv_reason to ""
+            if fbv_result is no then
+                set fbv_failed to yes
+            else if is_record(fbv_result) then
+                if fbv_result.ok is no then
+                    set fbv_failed to yes
+                    if is_text(fbv_result.message) then
+                        set fbv_reason to fbv_result.message
+                    end
+                end
+            end
+            if fbv_failed is yes then
+                set fb_final_state to state_error(fb_final_state, 400, "verify_failed", "Body verification failed", {reason: fbv_reason})
+                give back fb_final_state
+            end
+        end
         if fb_final_state.mode is "skip" or fb_final_state.mode is "raw" then
             set fb_final_state.value to fb_final_state.body
             give back fb_final_state
@@ -642,7 +763,7 @@ module ExpressBody
             give back fb_final_state
         end
         if fb_final_state.mode is "urlencoded" then
-            set fb_url to parse_urlencoded(fb_final_state.body, fb_final_state.extended)
+            set fb_url to parse_urlencoded(fb_final_state.body, fb_final_state.extended, fb_final_state)
             if fb_url.ok is no then
                 set fb_final_state to state_error(fb_final_state, 400, "invalid_urlencoded", "Invalid URL-encoded body", {reason: fb_url.message})
                 give back fb_final_state

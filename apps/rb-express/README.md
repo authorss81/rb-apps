@@ -19,13 +19,20 @@ out, so the framework can be tested and driven without a live network socket.
 - Strict JSON validation, a configurable payload limit, charset checks,
   malformed framing errors, and URL-encoded nested bracket paths, duplicate
   keys, and empty-bracket arrays.
+- Request-smuggling defenses that reject conflicting `Content-Length` /
+  `Transfer-Encoding` headers, duplicate or comma-joined disagreeing lengths,
+  unsupported transfer codings, and repeatedly stacked chunked codings.
+- URL-encoded parameter-count and nesting-depth limits so hostile forms cannot
+  exhaust the parser.
 - CORS middleware with origin allow-lists, credentials, exposed headers,
-  method/header validation, preflight responses, `Vary` handling, and
-  `Access-Control-Max-Age`.
+  method/header validation, preflight responses, `Vary` handling,
+  `Access-Control-Max-Age`, and `preflight_continue`.
 - Structured HTTP errors with stable status codes, machine-readable codes,
-  request ids, details, `Allow` headers, and JSON error bodies.
+  request ids, details, `Allow` headers, and JSON error bodies. Responses hide
+  messages and details for unexposed `5xx` errors and echo `X-Request-Id`.
 - HTTP/1.1 parsing and response serialization, including `HEAD`, `204`, `304`,
-  and `1xx` no-body handling.
+  and `1xx` no-body handling, header-name token validation, and CRLF
+  sanitization to prevent response splitting.
 - A demo app and CLI for replaying one raw request or reading pipelined
   requests from standard input.
 
@@ -118,6 +125,7 @@ continues with an enriched request; returning a response with a numeric
 import ExpressBody
 
 set parser to ExpressBody.new_body_parser("auto", {limit: 65536, strict: yes})
+set parser to ExpressBody.new_body_parser("auto", {verify: verify_function})
 set state to ExpressBody.begin_body(parser, request)
 set fed to ExpressBody.feed_body(state, chunk)
 set final to ExpressBody.finish_body(fed.state)
@@ -129,7 +137,13 @@ Parsers support the kinds `auto`, `json`, `urlencoded`, `text`, and `raw`.
 Errors are structured HTTP errors and include codes such as
 `invalid_content_length`, `unsupported_transfer_encoding`,
 `invalid_chunk_size`, `invalid_chunk_terminator`, `payload_too_large`,
-`unsupported_charset`, and `invalid_json`.
+`unsupported_charset`, and `invalid_json`. Newer hardening codes include
+`conflicting_framing`, `invalid_transfer_encoding`, `invalid_urlencoded`, and
+`verify_failed`. The `parameter_limit` option caps URL-encoded parameter
+counts, and bracket paths deeper than 32 segments are rejected. The `verify`
+option is called as `verify(request, raw_body)` before parsing and can veto a
+body by returning `no`, returning `{ok: no, message: ...}`, or raising an
+error.
 
 ### `ExpressCors`
 
@@ -143,7 +157,8 @@ set options to ExpressCors.normalize({
     exposed_headers: "X-Total",
     credentials: yes,
     max_age: 600,
-    enforce: yes
+    enforce: yes,
+    preflight_continue: no
 })
 set result to ExpressCors.handle(options, request)
 set response to ExpressCors.apply(options, request, response)
@@ -168,7 +183,9 @@ set body to ExpressErrors.error_body(error, request)
 Every error has `status`, `status_text`, `code`, `message`, `details`,
 `headers`, `expose`, `type`, and `cause`. Response bodies use the shape
 `{"error": {"code": ..., "message": ..., "status": ...}}` and include
-`details` and `request_id` when available.
+`details` and `request_id` when available. When `expose` is `no` (the default
+for `5xx`), response bodies use the status text and omit details. A request id
+is echoed in both the body and the `X-Request-Id` response header.
 
 ### `ExpressHttp`
 

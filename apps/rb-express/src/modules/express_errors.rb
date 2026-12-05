@@ -46,6 +46,11 @@ module ExpressErrors
         set ee_status_value to 500
         if is_number(ee_status) then
             set ee_status_value to ee_status
+            if floor(ee_status_value) is not ee_status_value then
+                set ee_status_value to 500
+            else if ee_status_value < 100 or ee_status_value > 599 then
+                set ee_status_value to 500
+            end
         end
         set ee_message_value to ee_message
         set ee_message_missing to no
@@ -99,24 +104,33 @@ module ExpressErrors
             set ee_default_status to ee_status
         end
         if is_http_error(ee_value) is yes then
+            set ee_original_status to ee_value.status
+            set ee_status_value to 500
+            if ExpressHttp.valid_status_code(ee_original_status) is not nothing then
+                set ee_status_value to ee_original_status
+            end
             set ee_result to ee_value
+            set ee_result.status to ee_status_value
             if not is_list(ee_result.headers) then
                 set ee_result.headers to []
             end
-            if not is_text(ee_result.status_text) or ee_result.status_text is "" then
-                set ee_result.status_text to default_message(ee_result.status)
+            if not is_text(ee_result.status_text) or ee_result.status_text is "" or ee_status_value is not ee_original_status then
+                set ee_result.status_text to default_message(ee_status_value)
             end
             if not is_text(ee_result.message) or ee_result.message is "" then
-                set ee_result.message to default_message(ee_result.status)
+                set ee_result.message to default_message(ee_status_value)
             end
             if not is_text(ee_result.code) or ee_result.code is "" then
-                set ee_result.code to code_for_status(ee_result.status)
+                set ee_result.code to code_for_status(ee_status_value)
             end
             if not is_text(ee_result.type) or ee_result.type is "" then
                 set ee_result.type to "http_error"
             end
             if ee_result.expose is nothing then
-                set ee_result.expose to ee_result.status < 500
+                set ee_result.expose to ee_status_value < 500
+            end
+            if ee_status_value is not ee_original_status then
+                set ee_result.expose to ee_status_value < 500
             end
             give back ee_result
         end
@@ -163,6 +177,14 @@ module ExpressErrors
         give back http_error(ee_default_status, ee_fallback, nothing, nothing)
     end
 
+    to from_failure(ee_value)
+        set ee_result to normalize(ee_value, 500)
+        if ee_result is nothing then
+            set ee_result to http_error(500, "Internal Server Error", "internal_error", nothing)
+        end
+        give back ee_result
+    end
+
     to from_message(ee_message)
         set ee_status to 500
         if contains(lowercase(to_text(ee_message)), "not found") then
@@ -176,6 +198,9 @@ module ExpressErrors
     to with_headers(ee_error, ee_headers)
         import ExpressHttp
         set ee_result to normalize(ee_error, 500)
+        if ee_result is nothing then
+            set ee_result to http_error(500, "Internal Server Error", "internal_error", nothing)
+        end
         set ee_result.headers to ExpressHttp.header_merge(ee_result.headers, ee_headers)
         give back ee_result
     end
@@ -199,15 +224,26 @@ module ExpressErrors
 
     to error_body(ee_error, ee_request)
         set ee_value to normalize(ee_error, 500)
+        if ee_value is nothing then
+            set ee_value to http_error(500, "Internal Server Error", "internal_error", nothing)
+        end
+        set ee_exposed to yes
+        if ee_value.expose is no then
+            set ee_exposed to no
+        end
+        set ee_message to ee_value.message
+        if ee_exposed is no then
+            set ee_message to ee_value.status_text
+        end
         set ee_payload to {
             error: {
                 code: ee_value.code,
-                message: ee_value.message,
+                message: ee_message,
                 status: ee_value.status
             }
         }
         set ee_inner to ee_payload.error
-        if ee_value.details is not nothing then
+        if ee_exposed is yes and ee_value.details is not nothing then
             set ee_inner.details to ee_value.details
         end
         set ee_identifier to request_id(ee_request)
@@ -221,8 +257,15 @@ module ExpressErrors
     to error_response(ee_error, ee_request)
         import ExpressHttp
         set ee_value to normalize(ee_error, 500)
+        if ee_value is nothing then
+            set ee_value to http_error(500, "Internal Server Error", "internal_error", nothing)
+        end
         set ee_payload to error_body(ee_value, ee_request)
         set ee_headers to ExpressHttp.header_set(ee_value.headers, "Content-Type", "application/json; charset=utf-8")
+        set ee_identifier to request_id(ee_request)
+        if ee_identifier is not nothing then
+            set ee_headers to ExpressHttp.header_set(ee_headers, "X-Request-Id", ee_identifier)
+        end
         set ee_result to ExpressHttp.make_response(ee_value.status, ee_headers, json.stringify(ee_payload))
         set ee_result.error to ee_value
         give back ee_result

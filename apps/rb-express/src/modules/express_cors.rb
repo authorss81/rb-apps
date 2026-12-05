@@ -309,9 +309,10 @@ module ExpressCors
     to apply(ap_options, ap_request, ap_response)
         import ExpressHttp
         import ExpressErrors
-        set ap_result to handle(ap_options, ap_request)
+        set ap_config to ensure_options(ap_options)
+        set ap_result to handle(ap_config, ap_request)
         if ap_result.preflight is yes then
-            if ap_result.response is not nothing then
+            if ap_config.preflight_continue is no and ap_result.response is not nothing then
                 give back ap_result.response
             end
         end
@@ -333,11 +334,26 @@ module ExpressCors
         set mw_config to normalize(mw_options)
         give back to(mw_req, mw_res, mw_next)
             set mw_result to handle(mw_config, mw_req)
-            if mw_result.preflight is yes then
-                give back mw_result.response
-            end
             if mw_result.error is not nothing then
                 give back {ok: no, error: mw_result.error, response: nothing, message: mw_result.error.message}
+            end
+            if mw_result.preflight is yes then
+                if mw_config.preflight_continue is yes then
+                    set mw_request to mw_req
+                    if is_record(mw_request) then
+                        set mw_request.cors_headers to mw_result.headers
+                        set mw_request.cors_allowed to mw_result.allowed
+                    end
+                    give back mw_next({
+                        ok: yes,
+                        request: mw_request,
+                        cors_headers: mw_result.headers,
+                        cors_allowed: mw_result.allowed,
+                        preflight: yes,
+                        error: nothing
+                    })
+                end
+                give back mw_result.response
             end
             set mw_request to mw_req
             if is_record(mw_request) then

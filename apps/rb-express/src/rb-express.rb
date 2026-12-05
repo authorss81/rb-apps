@@ -85,6 +85,10 @@ module RbExpress
         give back route(an_app, "*", an_pattern, an_handler)
     end
 
+    to all(al_app, al_pattern, al_handler)
+        give back any(al_app, al_pattern, al_handler)
+    end
+
     to use(us_app, us_first, us_second)
         import ExpressHttp
         set us_app_value to us_app
@@ -326,7 +330,7 @@ module RbExpress
                     end
                     if is_record(rc_result) then
                         if rc_result.ok is no then
-                            give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.normalize(rc_result.message, 500)}
+                            give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.from_failure(rc_result.message)}
                         end
                     end
                     give back {handled: yes, response: rc_result, request: rc_current, error: nothing}
@@ -386,6 +390,11 @@ module RbExpress
                     if error_signal(rec_result) is yes then
                         give back {handled: yes, response: nothing, error: ExpressErrors.normalize(rec_result.error, 500)}
                     end
+                    if is_record(rec_result) then
+                        if rec_result.ok is no then
+                            give back {handled: yes, response: nothing, error: ExpressErrors.from_failure(rec_result.message)}
+                        end
+                    end
                     give back {handled: yes, response: rec_result, error: rec_current}
                 end
             end
@@ -417,7 +426,7 @@ module RbExpress
         end
         if is_record(cr_result) then
             if cr_result.ok is no then
-                give back {ok: no, response: nothing, error: ExpressErrors.normalize(cr_result.message, 500)}
+                give back {ok: no, response: nothing, error: ExpressErrors.from_failure(cr_result.message)}
             end
         end
         give back {ok: yes, response: cr_result, error: nothing}
@@ -482,7 +491,11 @@ module RbExpress
         if ra_body.error is not nothing then
             set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_body.error, ra_request_value, nothing)
             if ra_error_result.response is nothing then
-                set ra_error_response to ExpressErrors.error_response(ra_body.error, ra_request_value)
+                set ra_fallback_error to ra_body.error
+                if ra_error_result.error is not nothing then
+                    set ra_fallback_error to ra_error_result.error
+                end
+                set ra_error_response to ExpressErrors.error_response(ra_fallback_error, ra_request_value)
             else
                 set ra_error_response to ra_error_result.response
             end
@@ -496,7 +509,11 @@ module RbExpress
         if ra_chain.error is not nothing then
             set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_chain.error, ra_request_value, nothing)
             if ra_error_result.response is nothing then
-                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_chain.error, ra_request_value))
+                set ra_fallback_error to ra_chain.error
+                if ra_error_result.error is not nothing then
+                    set ra_fallback_error to ra_error_result.error
+                end
+                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
             end
             give back finalize(ra_app, ra_request_value, ra_error_result.response)
         end
@@ -513,7 +530,11 @@ module RbExpress
             end
             set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_missing, ra_request_value, nothing)
             if ra_error_result.response is nothing then
-                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_missing, ra_request_value))
+                set ra_fallback_error to ra_missing
+                if ra_error_result.error is not nothing then
+                    set ra_fallback_error to ra_error_result.error
+                end
+                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
             end
             give back finalize(ra_app, ra_request_value, ra_error_result.response)
         end
@@ -521,7 +542,11 @@ module RbExpress
         if ra_called.error is not nothing then
             set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_called.error, ra_request_value, nothing)
             if ra_error_result.response is nothing then
-                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_called.error, ra_request_value))
+                set ra_fallback_error to ra_called.error
+                if ra_error_result.error is not nothing then
+                    set ra_fallback_error to ra_error_result.error
+                end
+                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
             end
             give back finalize(ra_app, ra_request_value, ra_error_result.response)
         end
@@ -587,6 +612,10 @@ module RbExpress
         if hr_error is not nothing then
             set hr_ok to no
         end
+        set hr_message to ""
+        if hr_error is not nothing then
+            set hr_message to hr_error.message
+        end
         give back {
             ok: hr_ok,
             need_more: no,
@@ -595,7 +624,7 @@ module RbExpress
             response: hr_response,
             output: ExpressHttp.serialize_response(hr_response, hr_method),
             error: hr_error,
-            message: ""
+            message: hr_message
         }
     end
 
@@ -742,7 +771,7 @@ module RbExpress
             if rc_result.need_more is yes then
                 give back {ok: no, output: "", message: "incomplete request: " + rc_result.message}
             end
-            give back {ok: rc_result.ok, output: rc_result.output, message: rc_result.message}
+            give back {ok: yes, output: rc_result.output, message: rc_result.message}
         end
         if rc_first is "--serve" or rc_first is "serve" then
             set rc_app to demo_app(0)
@@ -787,11 +816,10 @@ module RbExpress
 
     to main(mn_arguments)
         set mn_result to run_command(mn_arguments)
-        if mn_result.ok is yes then
-            if mn_result.output is not "" then
-                say mn_result.output
-            end
-        else
+        if mn_result.output is not "" then
+            say mn_result.output
+        end
+        if mn_result.ok is no then
             console.error("Error: " + mn_result.message)
         end
     end
