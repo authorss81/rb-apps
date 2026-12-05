@@ -1,4 +1,4 @@
 [package]
 name = "btop-rb"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multi-panel CPU and memory sparkline resource monitor TUI"

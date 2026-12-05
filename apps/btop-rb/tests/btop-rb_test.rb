@@ -118,6 +118,15 @@ test "btop: parse_meminfo leaves an empty document at zero"
     expect memory.used_percent to be 0
     expect memory.swap_percent to be 0
 end
+test "btop: parse_meminfo clamps percentages when available exceeds total"
+    import btop_core
+    set memory to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 2000 kB\nSwapTotal: 500 kB\nSwapFree: 900 kB\n")
+    expect memory.used to be 0
+    expect memory.used_percent to be 0
+    expect memory.available_percent to be 100
+    expect memory.swap_used to be 0
+    expect memory.swap_percent to be 0
+end
 test "btop: parse_loadavg reads averages, task counts and last pid"
     import btop_core
     set load to btop_core.parse_loadavg("0.42 0.31 0.20 2/345 12345")
@@ -208,6 +217,10 @@ test "btop: append_sample keeps only the requested window"
     expect values to be [5, 6]
     set values to btop_core.append_sample(values, 7, 2)
     expect values to be [6, 7]
+    set clamped to btop_core.append_sample([], 5, -2)
+    expect clamped to be [5]
+    set zeroed to btop_core.append_sample([1, 2], 3, 0)
+    expect zeroed to be [3]
 end
 test "btop: initial_history starts empty with a minimum capacity"
     import btop_core
@@ -469,4 +482,329 @@ test "btop: live screen render includes real resource data"
     expect text.contains(screen, "MEM") to be yes
     expect text.contains(screen, "SYS") to be yes
     expect length(screen) > 200 to be yes
+end
+test "btop: number_or rejects malformed tokens without raising"
+    import btop_core
+    expect btop_core.number_or("42", 0) to be 42
+    expect btop_core.number_or(" 2.5 ", 0) to be 2.5
+    expect btop_core.number_or("+3", 0) to be 3
+    expect btop_core.number_or("-4", 0) to be -4
+    expect btop_core.number_or("12x", -1) to be -1
+    expect btop_core.number_or("1e3", -1) to be -1
+    expect btop_core.number_or("", -1) to be -1
+    expect btop_core.number_or(".5", -1) to be -1
+end
+test "btop: parsers tolerate corrupted counter and memory fields"
+    import btop_core
+    set cpu to btop_core.parse_cpu_line("cpu 10 nope 30 bad 5 x 6 7 8 9")
+    expect cpu.user to be 10
+    expect cpu.nice to be 0
+    expect cpu.system to be 30
+    expect cpu.idle to be 0
+    expect cpu.iowait to be 5
+    expect cpu.irq to be 0
+    expect cpu.softirq to be 6
+    expect cpu.steal to be 7
+    expect cpu.total to be 58
+    expect cpu.busy to be 53
+    set memory to btop_core.parse_meminfo("MemTotal: nope kB\nMemAvailable: 400 kB\nSwapTotal: bad kB\n")
+    expect memory.total to be 0
+    expect memory.available to be 400
+    expect memory.used to be 0
+    expect memory.swap_total to be 0
+    expect memory.swap_percent to be 0
+    set load to btop_core.parse_loadavg("fast slow 0.2 nope 42")
+    expect load.one to be 0
+    expect load.fifteen to be 0.2
+    expect load.running to be 0
+    expect load.total_tasks to be 0
+    expect load.last_pid to be 42
+    set up to btop_core.parse_uptime("oops 1")
+    expect up.seconds to be 0
+    expect up.text to be "0s"
+end
+test "btop: parse_cpu_lines reconstructs a missing aggregate from cores"
+    import btop_core
+    set parsed to btop_core.parse_cpu_lines(["cpu0 1 2 3 4", "cpu1 5 6 7 8"])
+    expect parsed.aggregate.name to be "cpu"
+    expect parsed.aggregate.user to be 6
+    expect parsed.aggregate.nice to be 8
+    expect parsed.aggregate.system to be 10
+    expect parsed.aggregate.idle to be 12
+    expect parsed.aggregate.total to be 36
+    expect length(parsed.cores) to be 2
+    set empty to btop_core.parse_cpu_lines(["intr 0"])
+    expect empty.aggregate.total to be 0
+end
+test "btop: proc path helpers normalize roots and build file paths"
+    import btop_core
+    expect btop_core.proc_root_path("/proc") to be "/proc"
+    expect btop_core.proc_root_path("/proc/") to be "/proc"
+    expect btop_core.proc_root_path("  /proc///  ") to be "/proc"
+    expect btop_core.proc_root_path("") to be "/proc"
+    expect btop_core.proc_root_path("/") to be "/"
+    expect btop_core.proc_file("/proc", "stat") to be "/proc/stat"
+    expect btop_core.proc_file("/proc/", "meminfo") to be "/proc/meminfo"
+    expect btop_core.proc_file("/", "stat") to be "/stat"
+end
+test "btop: parse_args accepts version, spaced values and proc root overrides"
+    import btop_core
+    set version to btop_core.parse_args(["--version"])
+    expect version.version to be yes
+    expect version.once to be no
+    set spaced to btop_core.parse_args(["--interval", "2", "--width", "70", "--page-size", "3", "--capacity", "10", "--proc-root", "/tmp/proc"])
+    expect spaced.interval to be 2
+    expect spaced.width to be 70
+    expect spaced.page_size to be 3
+    expect spaced.capacity to be 10
+    expect spaced.proc_root to be "/tmp/proc"
+    set trailing to btop_core.parse_args(["--proc-root=/proc/"])
+    expect trailing.proc_root to be "/proc"
+    expect length(trailing.errors) to be 0
+end
+test "btop: parse_args reports unknown flags, bad numbers and missing values"
+    import btop_core
+    set unknown to btop_core.parse_args(["--bogus"])
+    expect length(unknown.errors) to be 1
+    expect text.contains(unknown.errors[0], "unknown option") to be yes
+    set invalid to btop_core.parse_args(["--interval=nope", "--width=also-bad"])
+    expect length(invalid.errors) to be 2
+    expect invalid.interval to be 1
+    expect invalid.width to be 52
+    set missing to btop_core.parse_args(["--page-size"])
+    expect length(missing.errors) to be 1
+    expect text.contains(missing.errors[0], "missing value") to be yes
+    set followed to btop_core.parse_args(["--page-size", "--once"])
+    expect length(followed.errors) to be 1
+    expect followed.once to be yes
+    set empty_root to btop_core.parse_args(["--proc-root="])
+    expect length(empty_root.errors) to be 1
+    expect empty_root.proc_root to be "/proc"
+end
+test "btop: parse_args bounds unsafe numeric options"
+    import btop_core
+    set bounded to btop_core.parse_args(["--width=1", "--page-size=0", "--capacity=0", "--interval=-5"])
+    expect bounded.width to be 20
+    expect bounded.page_size to be 1
+    expect bounded.capacity to be 1
+    expect bounded.interval to be 0
+    set huge to btop_core.parse_args(["--width=99999", "--page-size=99999", "--capacity=999999", "--interval=999999"])
+    expect huge.width to be 400
+    expect huge.page_size to be 500
+    expect huge.capacity to be 10000
+    expect huge.interval to be 3600
+end
+test "btop: collect_snapshot_from reads a fixture proc tree deterministically"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc")
+    expect snapshot.proc_root to be "tests/fixtures/proc"
+    expect snapshot.degraded to be no
+    expect snapshot.cpu.total to be 618
+    expect snapshot.cpu.busy to be 168
+    expect length(snapshot.cores) to be 2
+    expect snapshot.cores[0].name to be "cpu0"
+    expect snapshot.cores[1].name to be "cpu1"
+    expect snapshot.cpu_count to be 2
+    expect snapshot.memory.total to be 1000
+    expect snapshot.memory.used to be 600
+    expect snapshot.memory.used_percent to be 60
+    expect snapshot.load.one to be 0.42
+    expect snapshot.load.running to be 2
+    expect snapshot.load.total_tasks to be 345
+    expect snapshot.uptime.seconds to be 12345.67
+    expect snapshot.uptime.text to be "3h 25m"
+    expect length(snapshot.time_text) to be 8
+    expect snapshot.epoch > 0 to be yes
+end
+test "btop: collect_view_from seeds history from a fixture proc tree"
+    import btop_core
+    set view to btop_core.collect_view_from(btop_core.initial_history(4), 0, "tests/fixtures/proc")
+    expect view.proc_root to be "tests/fixtures/proc"
+    expect view.degraded to be no
+    expect view.cpu_usage to be 0
+    expect view.cpu_count to be 2
+    expect view.total_cores to be 2
+    expect view.history.cpu to be [0]
+    expect view.history.mem to be [60]
+    expect view.history.swap to be [40]
+    expect length(view.history.cores) to be 2
+    expect view.history.cores[0].name to be "cpu0"
+    expect view.history.cores[0].values to be [0]
+    expect view.history.cores[1].values to be [0]
+end
+test "btop: missing proc roots degrade cleanly instead of raising"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/does-not-exist")
+    expect snapshot.degraded to be yes
+    expect snapshot.cpu.total to be 0
+    expect snapshot.memory.total to be 0
+    expect snapshot.load.total_tasks to be 0
+    expect snapshot.uptime.seconds to be 0
+    set view to btop_core.collect_view_from(btop_core.initial_history(2), 0, "tests/fixtures/does-not-exist")
+    expect view.degraded to be yes
+    expect view.history.mem to be [0]
+    set screen to btop_core.render_screen(view, btop_core.initial_state(60, 8))
+    expect text.contains(screen, "DEGRADED") to be yes
+end
+test "btop: version and expanded help text are available for packaging"
+    import btop_core
+    expect btop_core.version_text() to be "btop-rb 0.2.0"
+    set help to btop_core.help_text()
+    expect text.contains(help, "--version") to be yes
+    expect text.contains(help, "--proc-root") to be yes
+    expect text.contains(help, "--page-size") to be yes
+    expect text.contains(help, "--capacity") to be yes
+end
+test "btop: partial proc mounts surface DEGRADED with zeroed missing data"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-partial")
+    expect snapshot.degraded to be yes
+    expect snapshot.cpu.total to be 618
+    expect snapshot.memory.total to be 1000
+    expect snapshot.load.total_tasks to be 0
+    expect snapshot.uptime.seconds to be 0
+    set view to btop_core.collect_view_from(btop_core.initial_history(2), 0, "tests/fixtures/proc-partial")
+    expect view.degraded to be yes
+    set screen to btop_core.render_screen(view, btop_core.initial_state(60, 8))
+    expect text.contains(screen, "DEGRADED") to be yes
+end
+test "btop: corrupt proc data degrades instead of reporting false values"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-corrupt")
+    expect snapshot.degraded to be yes
+    expect snapshot.cpu.total to be 0
+    expect snapshot.memory.total to be 0
+    expect snapshot.memory.used to be 0
+    expect snapshot.memory.used_percent to be 0
+    expect snapshot.memory.available_percent to be 0
+    expect snapshot.memory.swap_percent to be 0
+    expect snapshot.load.one to be 0.1
+    expect snapshot.uptime.seconds to be 42.5
+end
+test "btop: MemTotal-only meminfo is marked degraded"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-memtotal-only")
+    expect snapshot.degraded to be yes
+    expect snapshot.cpu.total to be 618
+    expect snapshot.memory.total to be 1000
+    expect snapshot.memory.used_percent to be 100
+end
+test "btop: malformed load and uptime samples are marked degraded"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-malformed-samples")
+    expect snapshot.degraded to be yes
+    expect snapshot.cpu.total to be 618
+    expect snapshot.memory.total to be 1000
+    expect snapshot.load.one to be 0
+    expect snapshot.load.total_tasks to be 0
+    expect snapshot.uptime.seconds to be 0
+end
+test "btop: ansi_clear is emitted only by the interactive loop"
+    import btop_core
+    set clear to btop_core.ansi_clear()
+    expect text.contains(clear, "[2J") to be yes
+    expect text.contains(clear, "[H") to be yes
+    expect text.contains(clear, bytes.text([27])) to be yes
+    set view to btop_core.collect_view_from(btop_core.initial_history(2), 0, "tests/fixtures/proc")
+    set screen to btop_core.render_screen(view, btop_core.initial_state(60, 8))
+    expect text.contains(screen, bytes.text([27])) to be no
+    set encoded to json.stringify(view)
+    expect text.contains(encoded, bytes.text([27])) to be no
+end
+test "btop: short flags mirror their long forms"
+    import btop_core
+    expect btop_core.parse_args(["-1"]).once to be yes
+    expect btop_core.parse_args(["-i", "3"]).interval to be 3
+    expect btop_core.parse_args(["-w", "90"]).width to be 90
+    expect btop_core.parse_args(["-h"]).help to be yes
+    expect btop_core.parse_args(["-v"]).version to be yes
+end
+test "btop: run_once handles a fixture proc root in text and json modes"
+    import btop_core
+    set text_options to btop_core.parse_args(["--once", "--interval=0", "--proc-root=tests/fixtures/proc"])
+    set rendered to btop_core.once_output(text_options)
+    expect text.contains(rendered, "BT-TOP-RB") to be yes
+    expect text.contains(rendered, "cpu0") to be yes
+    set json_options to btop_core.parse_args(["--json", "--interval=0", "--proc-root=tests/fixtures/proc"])
+    set encoded to btop_core.once_output(json_options)
+    set decoded to json.parse(encoded)
+    expect decoded.proc_root to be "tests/fixtures/proc"
+    expect decoded.degraded to be no
+    expect decoded.cpu_count to be 2
+    btop_core.run_once(text_options)
+    btop_core.run_once(json_options)
+end
+test "btop: blank input quits so EOF cannot loop the TUI"
+    import btop_core
+    set state to btop_core.initial_state(60, 8)
+    set state to btop_core.apply_key(state, "", 4)
+    expect state.running to be no
+    set state to btop_core.initial_state(60, 8)
+    set state to btop_core.apply_key(state, "  ", 4)
+    expect state.running to be no
+end
+test "btop: empty loadavg and uptime files are marked degraded"
+    import btop_core
+    set empty_load to btop_core.collect_snapshot_from("tests/fixtures/proc-empty-load")
+    expect empty_load.degraded to be yes
+    expect empty_load.load.one to be 0
+    expect empty_load.load.total_tasks to be 0
+    set empty_uptime to btop_core.collect_snapshot_from("tests/fixtures/proc-empty-uptime")
+    expect empty_uptime.degraded to be yes
+    expect empty_uptime.uptime.seconds to be 0
+end
+test "btop: truncated uptime and loadavg samples are marked degraded"
+    import btop_core
+    set short_uptime to btop_core.collect_snapshot_from("tests/fixtures/proc-short-uptime")
+    expect short_uptime.degraded to be yes
+    expect short_uptime.uptime.seconds to be 42
+    set truncated to btop_core.collect_snapshot_from("tests/fixtures/proc-truncated-loadavg")
+    expect truncated.degraded to be yes
+    expect truncated.load.one to be 0.1
+    expect truncated.load.total_tasks to be 0
+    set nonnumeric to btop_core.collect_snapshot_from("tests/fixtures/proc-nonnumeric-loadavg")
+    expect nonnumeric.degraded to be yes
+    expect nonnumeric.load.running to be 0
+    expect nonnumeric.load.total_tasks to be 0
+end
+test "btop: aggregate-only stat data is marked degraded"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-aggregate-only")
+    expect snapshot.degraded to be yes
+    expect snapshot.cpu.total to be 618
+    expect length(snapshot.cores) to be 0
+    expect snapshot.cpu_count to be 1
+end
+test "btop: negative meminfo fields clamp to zero and degrade"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-negative-meminfo")
+    expect snapshot.degraded to be yes
+    expect snapshot.memory.free to be 0
+    expect snapshot.memory.available to be 0
+    expect snapshot.memory.buffers to be 0
+    expect snapshot.memory.used to be 1000
+    expect snapshot.memory.swap_used to be 0
+end
+test "btop: negative CPU counters clamp to zero and degrade"
+    import btop_core
+    set snapshot to btop_core.collect_snapshot_from("tests/fixtures/proc-negative-cpu")
+    expect snapshot.degraded to be yes
+    expect snapshot.cpu.nice to be 0
+    expect snapshot.cpu.total to be 598
+    expect snapshot.cores[0].nice to be 0
+end
+test "btop: render_screen fits every line to the configured width"
+    import btop_core
+    set memory to btop_core.parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
+    set history to btop_core.initial_history(4)
+    set history to btop_core.update_history(history, 42.5, 60, 40, [{name: "cpu0", usage: 42.5}])
+    set view to {cpu_usage: 42.5, cores: [{name: "cpu0", usage: 42.5}], memory: memory, load: {one: 0.42, five: 0.31, fifteen: 0.2, running: 2, total_tasks: 345, last_pid: 12345}, uptime: {seconds: 90061, text: "1d 1h 1m"}, cpu_count: 1, time_text: "12:00:00", history: history, total_cores: 1}
+    for each width in [20, 52, 80]
+        set state to btop_core.initial_state(width, 8)
+        set state.show_help to yes
+        set screen to btop_core.render_screen(view, state)
+        for each line in btop_core.split_lines(screen)
+            expect length(line) <= width to be yes
+        end
+    end
 end

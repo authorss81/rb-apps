@@ -6,6 +6,8 @@
 //
 // Redblue functions share one global variable scope, so every function prefixes
 // its locals with a short name to avoid clobbering a caller across a call.
+constant APP_NAME to "btop-rb"
+constant APP_VERSION to "0.2.0"
 constant SPARK_LEVELS to ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 constant ASCII_LEVELS to [".", ":", "-", "=", "+", "*", "#", "@"]
 // ---- Shared helpers ------------------------------------------------------
@@ -15,6 +17,22 @@ end
 to is_digits(idg_value)
     give back regex.is_match(idg_value, "^[0-9]+$")
 end
+to number_or(nor_value, nor_fallback)
+    set nor_text to text.trim(nor_value)
+    if regex.is_match(nor_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
+        give back to_number(nor_text)
+    end
+    give back nor_fallback
+end
+to nonnegative(nng_value)
+    if nng_value < 0 then
+        give back 0
+    end
+    give back nng_value
+end
+to is_task_counts(itc_value)
+    give back regex.is_match(itc_value, "^[0-9]+/[0-9]+$")
+end
 to split_lines(sln_value)
     give back text.split(sln_value, "\n")
 end
@@ -23,6 +41,17 @@ to split_words(swd_value)
     set swd_normalized to text.replace(swd_normalized, "\r", " ")
     set swd_normalized to text.replace(swd_normalized, "\n", " ")
     give back filter(text.split(swd_normalized, " "), is_not_empty)
+end
+to has_negative_number(hnn_text)
+    for each hnn_word in split_words(hnn_text)
+        set hnn_number to number_or(hnn_word, nothing)
+        if hnn_number is not nothing then
+            if hnn_number < 0 then
+                give back yes
+            end
+        end
+    end
+    give back no
 end
 to split_key_value(skv_line)
     set skv_separator to text.index_of(skv_line, ":")
@@ -35,7 +64,7 @@ to split_key_value(skv_line)
 end
 to number_at(nat_words, nat_index)
     if nat_index < length(nat_words) then
-        give back to_number(nat_words[nat_index])
+        give back number_or(nat_words[nat_index], 0)
     end
     give back 0
 end
@@ -124,7 +153,7 @@ end
 // ---- /proc/stat and CPU usage -------------------------------------------
 to parse_cpu_line(pcl_line)
     set pcl_words to split_words(pcl_line)
-    set pcl_cpu to {name: text_at(pcl_words, 0, "cpu"), user: number_at(pcl_words, 1), nice: number_at(pcl_words, 2), system: number_at(pcl_words, 3), idle: number_at(pcl_words, 4), iowait: number_at(pcl_words, 5), irq: number_at(pcl_words, 6), softirq: number_at(pcl_words, 7), steal: number_at(pcl_words, 8), guest: number_at(pcl_words, 9), guest_nice: number_at(pcl_words, 10), total: 0, busy: 0}
+    set pcl_cpu to {name: text_at(pcl_words, 0, "cpu"), user: nonnegative(number_at(pcl_words, 1)), nice: nonnegative(number_at(pcl_words, 2)), system: nonnegative(number_at(pcl_words, 3)), idle: nonnegative(number_at(pcl_words, 4)), iowait: nonnegative(number_at(pcl_words, 5)), irq: nonnegative(number_at(pcl_words, 6)), softirq: nonnegative(number_at(pcl_words, 7)), steal: nonnegative(number_at(pcl_words, 8)), guest: nonnegative(number_at(pcl_words, 9)), guest_nice: nonnegative(number_at(pcl_words, 10)), total: 0, busy: 0}
     set pcl_cpu.total to pcl_cpu.user + pcl_cpu.nice + pcl_cpu.system + pcl_cpu.idle + pcl_cpu.iowait + pcl_cpu.irq + pcl_cpu.softirq + pcl_cpu.steal
     set pcl_cpu.busy to pcl_cpu.user + pcl_cpu.nice + pcl_cpu.system + pcl_cpu.irq + pcl_cpu.softirq + pcl_cpu.steal
     give back pcl_cpu
@@ -142,6 +171,15 @@ to cpu_usage(cus_previous, cus_current)
     end
     give back clamp((cus_total_delta - cus_idle_delta) / cus_total_delta * 100, 0, 100)
 end
+to zero_cpu(zcp_name)
+    give back {name: zcp_name, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0}
+end
+to add_cpu(acp_left, acp_right)
+    set acp_out to {name: acp_left.name, user: acp_left.user + acp_right.user, nice: acp_left.nice + acp_right.nice, system: acp_left.system + acp_right.system, idle: acp_left.idle + acp_right.idle, iowait: acp_left.iowait + acp_right.iowait, irq: acp_left.irq + acp_right.irq, softirq: acp_left.softirq + acp_right.softirq, steal: acp_left.steal + acp_right.steal, guest: acp_left.guest + acp_right.guest, guest_nice: acp_left.guest_nice + acp_right.guest_nice, total: 0, busy: 0}
+    set acp_out.total to acp_out.user + acp_out.nice + acp_out.system + acp_out.idle + acp_out.iowait + acp_out.irq + acp_out.softirq + acp_out.steal
+    set acp_out.busy to acp_out.user + acp_out.nice + acp_out.system + acp_out.irq + acp_out.softirq + acp_out.steal
+    give back acp_out
+end
 to parse_cpu_lines(pcs_lines)
     set pcs_aggregate to nothing
     set pcs_cores to []
@@ -158,7 +196,10 @@ to parse_cpu_lines(pcs_lines)
         end
     end
     if pcs_aggregate is nothing then
-        set pcs_aggregate to parse_cpu_line("cpu")
+        set pcs_aggregate to zero_cpu("cpu")
+        for each pcs_core in pcs_cores
+            set pcs_aggregate to add_cpu(pcs_aggregate, pcs_core)
+        end
     end
     give back {aggregate: pcs_aggregate, cores: pcs_cores}
 end
@@ -190,7 +231,7 @@ to parse_meminfo(pmi_value)
         set pmi_key to pmi_pair.key
         set pmi_words to split_words(pmi_pair.value)
         if length(pmi_words) > 0 then
-            set pmi_amount to to_number(pmi_words[0])
+            set pmi_amount to nonnegative(number_or(pmi_words[0], 0))
             if pmi_key is "MemTotal" then
                 set pmi_memory.total to pmi_amount
             else if pmi_key is "MemFree" then
@@ -228,11 +269,11 @@ to parse_meminfo(pmi_value)
         set pmi_memory.swap_used to 0
     end
     if pmi_memory.total > 0 then
-        set pmi_memory.used_percent to pmi_memory.used / pmi_memory.total * 100
-        set pmi_memory.available_percent to pmi_memory.available / pmi_memory.total * 100
+        set pmi_memory.used_percent to clamp(pmi_memory.used / pmi_memory.total * 100, 0, 100)
+        set pmi_memory.available_percent to clamp(pmi_memory.available / pmi_memory.total * 100, 0, 100)
     end
     if pmi_memory.swap_total > 0 then
-        set pmi_memory.swap_percent to pmi_memory.swap_used / pmi_memory.swap_total * 100
+        set pmi_memory.swap_percent to clamp(pmi_memory.swap_used / pmi_memory.swap_total * 100, 0, 100)
     end
     give back pmi_memory
 end
@@ -270,6 +311,7 @@ to initial_history(ihs_capacity)
     give back {capacity: larger(1, ihs_capacity), cpu: [], mem: [], swap: [], cores: []}
 end
 to append_sample(asp_values, asp_value, asp_capacity)
+    set asp_capacity to larger(1, asp_capacity)
     set asp_out to asp_values
     set asp_out to push(asp_out, asp_value)
     while length(asp_out) > asp_capacity
@@ -303,37 +345,122 @@ to core_values(cvl_histories, cvl_name)
     give back []
 end
 // ---- Snapshots and views -------------------------------------------------
-to read_text_or(rto_path, rto_fallback)
-    set rto_out to rto_fallback
+to read_text_status(rts_path)
+    set rts_result to {ok: no, text: ""}
     try
-        set rto_out to files.read(rto_path)
-    catch rto_error
-        set rto_out to rto_fallback
+        set rts_text to files.read(rts_path)
+        set rts_result to {ok: yes, text: rts_text}
+    catch rts_error
+        set rts_result to {ok: no, text: ""}
     end
-    give back rto_out
+    give back rts_result
+end
+to proc_root_path(prp_root)
+    set prp_clean to text.trim(prp_root)
+    if prp_clean is "" then
+        set prp_clean to "/proc"
+    end
+    while length(prp_clean) > 1 and text.ends_with(prp_clean, "/")
+        set prp_clean to text.slice(prp_clean, 0, length(prp_clean) - 1)
+    end
+    give back prp_clean
+end
+to proc_file(prf_root, prf_name)
+    set prf_base to proc_root_path(prf_root)
+    if prf_base is "/" then
+        give back "/" + prf_name
+    end
+    give back prf_base + "/" + prf_name
+end
+to collect_snapshot_from(csf_root)
+    set csf_root_path to proc_root_path(csf_root)
+    set csf_stat_file to read_text_status(proc_file(csf_root_path, "stat"))
+    set csf_meminfo_file to read_text_status(proc_file(csf_root_path, "meminfo"))
+    set csf_load_file to read_text_status(proc_file(csf_root_path, "loadavg"))
+    set csf_uptime_file to read_text_status(proc_file(csf_root_path, "uptime"))
+    set csf_stat_text to csf_stat_file.text
+    set csf_meminfo_text to csf_meminfo_file.text
+    set csf_parsed to parse_cpu_lines(split_lines(csf_stat_text))
+    set csf_memory to parse_meminfo(csf_meminfo_text)
+    set csf_load to parse_loadavg(csf_load_file.text)
+    set csf_uptime to parse_uptime(csf_uptime_file.text)
+    set csf_now to time.now()
+    set csf_cpu_count to larger(1, length(csf_parsed.cores))
+    set csf_degraded to no
+    if csf_stat_file.ok is no or csf_meminfo_file.ok is no or csf_load_file.ok is no or csf_uptime_file.ok is no then
+        set csf_degraded to yes
+    end
+    if csf_stat_text is "" or csf_meminfo_text is "" then
+        set csf_degraded to yes
+    end
+    if csf_stat_text is not "" and csf_parsed.aggregate.total <= 0 then
+        set csf_degraded to yes
+    end
+    if csf_stat_text is not "" and length(csf_parsed.cores) is 0 then
+        set csf_degraded to yes
+    end
+    if csf_meminfo_text is not "" then
+        if csf_memory.total <= 0 then
+            set csf_degraded to yes
+        end
+        if not text.contains(csf_meminfo_text, "MemFree:") and not text.contains(csf_meminfo_text, "MemAvailable:") then
+            set csf_degraded to yes
+        end
+    end
+    if has_negative_number(csf_stat_text) is yes or has_negative_number(csf_meminfo_text) is yes then
+        set csf_degraded to yes
+    end
+    set csf_load_words to split_words(csf_load_file.text)
+    if length(csf_load_words) < 4 then
+        set csf_degraded to yes
+    else
+        if number_or(csf_load_words[0], nothing) is nothing then
+            set csf_degraded to yes
+        end
+        if not is_task_counts(csf_load_words[3]) then
+            set csf_degraded to yes
+        end
+        if length(csf_load_words) > 4 then
+            if number_or(csf_load_words[4], nothing) is nothing then
+                set csf_degraded to yes
+            end
+        end
+    end
+    set csf_uptime_words to split_words(csf_uptime_file.text)
+    if length(csf_uptime_words) < 2 then
+        set csf_degraded to yes
+    else if number_or(csf_uptime_words[0], nothing) is nothing then
+        set csf_degraded to yes
+    end
+    give back {cpu: csf_parsed.aggregate, cores: csf_parsed.cores, cpu_count: csf_cpu_count, memory: csf_memory, load: csf_load, uptime: csf_uptime, time_text: time.format(csf_now.seconds, "%H:%M:%S"), epoch: csf_now.seconds, proc_root: csf_root_path, degraded: csf_degraded}
 end
 to collect_snapshot()
-    set csn_parsed to parse_cpu_lines(split_lines(files.read("/proc/stat")))
-    set csn_memory to parse_meminfo(files.read("/proc/meminfo"))
-    set csn_load to parse_loadavg(read_text_or("/proc/loadavg", "0 0 0 0/0 0"))
-    set csn_uptime to parse_uptime(read_text_or("/proc/uptime", "0"))
-    set csn_now to time.now()
-    set csn_cpu_count to larger(1, length(csn_parsed.cores))
-    give back {cpu: csn_parsed.aggregate, cores: csn_parsed.cores, cpu_count: csn_cpu_count, memory: csn_memory, load: csn_load, uptime: csn_uptime, time_text: time.format(csn_now.seconds, "%H:%M:%S")}
+    give back collect_snapshot_from("/proc")
 end
 to build_view(bvw_previous, bvw_current, bvw_history)
     set bvw_usage to cpu_usage(bvw_previous.cpu, bvw_current.cpu)
     set bvw_cores to core_usages(bvw_previous.cores, bvw_current.cores)
     set bvw_next_history to update_history(bvw_history, bvw_usage, bvw_current.memory.used_percent, bvw_current.memory.swap_percent, bvw_cores)
-    give back {cpu_usage: bvw_usage, cores: bvw_cores, memory: bvw_current.memory, load: bvw_current.load, uptime: bvw_current.uptime, cpu_count: bvw_current.cpu_count, time_text: bvw_current.time_text, history: bvw_next_history, total_cores: length(bvw_cores)}
+    set bvw_proc_root to bvw_current.proc_root
+    if bvw_proc_root is nothing then
+        set bvw_proc_root to "/proc"
+    end
+    set bvw_degraded to bvw_current.degraded
+    if bvw_degraded is nothing then
+        set bvw_degraded to no
+    end
+    give back {cpu_usage: bvw_usage, cores: bvw_cores, memory: bvw_current.memory, load: bvw_current.load, uptime: bvw_current.uptime, cpu_count: bvw_current.cpu_count, time_text: bvw_current.time_text, history: bvw_next_history, total_cores: length(bvw_cores), proc_root: bvw_proc_root, degraded: bvw_degraded}
+end
+to collect_view_from(cvf_history, cvf_interval, cvf_root)
+    set cvf_previous to collect_snapshot_from(cvf_root)
+    if cvf_interval > 0 then
+        time.sleep(cvf_interval)
+    end
+    set cvf_current to collect_snapshot_from(cvf_root)
+    give back build_view(cvf_previous, cvf_current, cvf_history)
 end
 to collect_view(cvw_history, cvw_interval)
-    set cvw_previous to collect_snapshot()
-    if cvw_interval > 0 then
-        time.sleep(cvw_interval)
-    end
-    set cvw_current to collect_snapshot()
-    give back build_view(cvw_previous, cvw_current, cvw_history)
+    give back collect_view_from(cvw_history, cvw_interval, "/proc")
 end
 // ---- Sparklines and layout helpers --------------------------------------
 to level_for(lvf_value)
@@ -429,7 +556,7 @@ to keep_cores_visible(kcv_state, kcv_count)
 end
 to apply_key(aky_state, aky_key, aky_core_count)
     set aky_command to text.lowercase(text.trim(aky_key))
-    if aky_command is "q" or aky_command is "quit" or aky_command is "exit" then
+    if aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "" then
         set aky_state.running to no
         give back aky_state
     end
@@ -473,7 +600,7 @@ to apply_key(aky_state, aky_key, aky_core_count)
         set aky_state.message to ""
     else if aky_command is "c" or aky_command is "clear" then
         set aky_state.message to ""
-    else if aky_command is "" or aky_command is "r" or aky_command is "refresh" then
+    else if aky_command is "r" or aky_command is "refresh" then
         set aky_state.message to "Refreshed"
     else
         set aky_state.message to "Unknown key: " + aky_command
@@ -539,6 +666,7 @@ to render_mem_panel(rmp_view, rmp_state)
     set rmp_lines to push(rmp_lines, panel_rule(rmp_label + "  " + format_decimal(rmp_memory.used_percent, 1) + "%", rmp_width))
     set rmp_lines to push(rmp_lines, panel_line(sparkline_for(rmp_view.history.mem, rmp_spark_width, rmp_state.style), rmp_width))
     set rmp_lines to push(rmp_lines, panel_line("used " + format_size(rmp_memory.used) + " / " + format_size(rmp_memory.total) + "   cache " + format_size(rmp_memory.cache), rmp_width))
+    set rmp_lines to push(rmp_lines, panel_line(bar(rmp_memory.used_percent, larger(1, rmp_width - 4)), rmp_width))
     set rmp_lines to push(rmp_lines, panel_line("available " + format_size(rmp_memory.available), rmp_width))
     set rmp_swap_line to "swap " + format_decimal(rmp_memory.swap_percent, 1) + "%  " + format_size(rmp_memory.swap_used) + " / " + format_size(rmp_memory.swap_total)
     set rmp_lines to push(rmp_lines, panel_line(rmp_swap_line, rmp_width))
@@ -557,11 +685,19 @@ to render_system_panel(rspn_view, rspn_state)
     give back rspn_lines
 end
 to render_help()
-    give back ["Keys: tab cycle panel, j/k scroll cores, g/end ends", "      p pause, a ascii/block sparklines, h toggle help", "      c clear, r refresh, q quit"]
+    give back ["Keys: tab cycle panel, j/k scroll cores, g/end ends", "      p pause, a ascii/block sparklines, h toggle help", "      c clear, r refresh, q or blank line quits"]
+end
+to ansi_clear()
+    set anc_escape to bytes.text([27])
+    give back anc_escape + "[2J" + anc_escape + "[H"
 end
 to render_screen(rsc_view, rsc_state)
     set rsc_lines to []
-    set rsc_lines to push(rsc_lines, "BT-TOP-RB  " + rsc_view.time_text + "  " + to_text(rsc_view.cpu_count) + " CPUs  up " + format_duration(rsc_view.uptime.seconds))
+    set rsc_header to "BT-TOP-RB  " + rsc_view.time_text + "  " + to_text(rsc_view.cpu_count) + " CPUs  up " + format_duration(rsc_view.uptime.seconds)
+    if rsc_view.degraded is yes then
+        set rsc_header to rsc_header + "  DEGRADED"
+    end
+    set rsc_lines to push(rsc_lines, fit(rsc_header, rsc_state.width))
     for each rsc_line in render_cpu_panel(rsc_view, rsc_state)
         set rsc_lines to push(rsc_lines, rsc_line)
     end
@@ -573,7 +709,7 @@ to render_screen(rsc_view, rsc_state)
     end
     if rsc_state.show_help is yes then
         for each rsc_line in render_help()
-            set rsc_lines to push(rsc_lines, rsc_line)
+            set rsc_lines to push(rsc_lines, fit(rsc_line, rsc_state.width))
         end
     end
     set rsc_status to "focus " + rsc_state.focus + "  "
@@ -581,13 +717,60 @@ to render_screen(rsc_view, rsc_state)
         set rsc_status to rsc_status + "PAUSED  "
     end
     set rsc_status to rsc_status + rsc_state.message
-    set rsc_lines to push(rsc_lines, rsc_status)
+    set rsc_lines to push(rsc_lines, fit(rsc_status, rsc_state.width))
     give back text.join(rsc_lines, "\n")
 end
 // ---- CLI -----------------------------------------------------------------
+to equals_value(eqv_argument, eqv_prefix)
+    give back text.slice(eqv_argument, length(eqv_prefix), length(eqv_argument) - length(eqv_prefix))
+end
+to parse_numeric_option(pno_options, pno_name, pno_value)
+    set pno_number to number_or(pno_value, nothing)
+    if pno_number is nothing then
+        set pno_options.errors to push(pno_options.errors, "invalid value for --" + pno_name + ": " + pno_value)
+        give back pno_options
+    end
+    if pno_name is "interval" then
+        set pno_options.interval to pno_number
+    else if pno_name is "width" then
+        set pno_options.width to pno_number
+    else if pno_name is "page-size" then
+        set pno_options.page_size to pno_number
+    else if pno_name is "capacity" then
+        set pno_options.capacity to pno_number
+    end
+    give back pno_options
+end
+to parse_proc_root_option(ppr_options, ppr_value)
+    set ppr_clean to text.trim(ppr_value)
+    if ppr_clean is "" then
+        set ppr_options.errors to push(ppr_options.errors, "proc root must not be empty")
+    else
+        set ppr_options.proc_root to ppr_clean
+    end
+    give back ppr_options
+end
+to sanitize_options(sop_options)
+    set sop_options.width to clamp(math.floor(sop_options.width), 20, 400)
+    set sop_options.page_size to clamp(math.floor(sop_options.page_size), 1, 500)
+    set sop_options.capacity to clamp(math.floor(sop_options.capacity), 1, 10000)
+    set sop_options.interval to clamp(sop_options.interval, 0, 3600)
+    set sop_options.proc_root to proc_root_path(sop_options.proc_root)
+    give back sop_options
+end
 to parse_args(par_arg)
-    set par_options to {once: no, json: no, help: no, interval: 1, width: 52, page_size: 8, capacity: 60, ascii: no}
-    for each par_argument in par_arg
+    set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, ascii: no, proc_root: "/proc", errors: []}
+    set par_index to 0
+    while par_index < length(par_arg)
+        set par_argument to par_arg[par_index]
+        set par_next to ""
+        set par_has_next to par_index + 1 < length(par_arg)
+        if par_has_next then
+            set par_next to par_arg[par_index + 1]
+            if text.starts_with(par_next, "--") then
+                set par_has_next to no
+            end
+        end
         if par_argument is "--once" or par_argument is "-1" then
             set par_options.once to yes
         else if par_argument is "--json" then
@@ -595,26 +778,67 @@ to parse_args(par_arg)
             set par_options.once to yes
         else if par_argument is "--help" or par_argument is "-h" then
             set par_options.help to yes
+        else if par_argument is "--version" or par_argument is "-v" then
+            set par_options.version to yes
         else if par_argument is "--ascii" then
             set par_options.ascii to yes
         else if text.starts_with(par_argument, "--interval=") then
-            set par_raw to text.slice(par_argument, 11, length(par_argument) - 11)
-            set par_options.interval to to_number(par_raw)
+            set par_options to parse_numeric_option(par_options, "interval", equals_value(par_argument, "--interval="))
+        else if par_argument is "--interval" or par_argument is "-i" then
+            if par_has_next then
+                set par_options to parse_numeric_option(par_options, "interval", par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
         else if text.starts_with(par_argument, "--width=") then
-            set par_raw to text.slice(par_argument, 8, length(par_argument) - 8)
-            set par_options.width to to_number(par_raw)
+            set par_options to parse_numeric_option(par_options, "width", equals_value(par_argument, "--width="))
+        else if par_argument is "--width" or par_argument is "-w" then
+            if par_has_next then
+                set par_options to parse_numeric_option(par_options, "width", par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
         else if text.starts_with(par_argument, "--page-size=") then
-            set par_raw to text.slice(par_argument, 12, length(par_argument) - 12)
-            set par_options.page_size to to_number(par_raw)
+            set par_options to parse_numeric_option(par_options, "page-size", equals_value(par_argument, "--page-size="))
+        else if par_argument is "--page-size" then
+            if par_has_next then
+                set par_options to parse_numeric_option(par_options, "page-size", par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
         else if text.starts_with(par_argument, "--capacity=") then
-            set par_raw to text.slice(par_argument, 11, length(par_argument) - 11)
-            set par_options.capacity to to_number(par_raw)
+            set par_options to parse_numeric_option(par_options, "capacity", equals_value(par_argument, "--capacity="))
+        else if par_argument is "--capacity" then
+            if par_has_next then
+                set par_options to parse_numeric_option(par_options, "capacity", par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
+        else if text.starts_with(par_argument, "--proc-root=") then
+            set par_options to parse_proc_root_option(par_options, equals_value(par_argument, "--proc-root="))
+        else if par_argument is "--proc-root" then
+            if par_has_next then
+                set par_options to parse_proc_root_option(par_options, par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
+        else
+            set par_options.errors to push(par_options.errors, "unknown option: " + par_argument)
         end
+        set par_index to par_index + 1
     end
-    give back par_options
+    give back sanitize_options(par_options)
 end
 to help_text()
-    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rb              interactive monitor\n  rb run src/btop-rb.rb --once       print one snapshot\n  rb run src/btop-rb.rb --json       print one snapshot as JSON\n  rb run src/btop-rb.rb --ascii      use ASCII sparklines\n  rb run src/btop-rb.rb --interval=2 seconds between samples\n  rb run src/btop-rb.rb --width=60   panel width\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r/Enter         take a fresh sample\n  q               quit"
+    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rb              interactive monitor\n  rb run src/btop-rb.rb --once       print one snapshot\n  rb run src/btop-rb.rb --json       print one snapshot as JSON\n  rb run src/btop-rb.rb --ascii      use ASCII sparklines\n  rb run src/btop-rb.rb --interval=2 seconds between samples\n  rb run src/btop-rb.rb --width=60   panel width\n  rb run src/btop-rb.rb --page-size=8 visible core rows\n  rb run src/btop-rb.rb --capacity=60 sparkline history length\n  rb run src/btop-rb.rb --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rb --version    print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)"
+end
+to version_text()
+    give back APP_NAME + " " + APP_VERSION
 end
 to state_for(stf_options)
     set stf_state to initial_state(stf_options.width, stf_options.page_size)
@@ -623,20 +847,23 @@ to state_for(stf_options)
     end
     give back stf_state
 end
-to run_once(ron_options)
-    set ron_history to initial_history(ron_options.capacity)
-    set ron_view to collect_view(ron_history, ron_options.interval)
-    if ron_options.json then
-        say json.stringify(ron_view)
-    else
-        say render_screen(ron_view, state_for(ron_options))
+to once_output(oco_options)
+    set oco_history to initial_history(oco_options.capacity)
+    set oco_view to collect_view_from(oco_history, oco_options.interval, oco_options.proc_root)
+    if oco_options.json then
+        give back json.stringify(oco_view)
     end
+    give back render_screen(oco_view, state_for(oco_options))
+end
+to run_once(ron_options)
+    say once_output(ron_options)
 end
 to run_tui(rtu_options)
     set rtu_history to initial_history(rtu_options.capacity)
-    set rtu_view to collect_view(rtu_history, rtu_options.interval)
+    set rtu_view to collect_view_from(rtu_history, rtu_options.interval, rtu_options.proc_root)
     set rtu_state to state_for(rtu_options)
     while rtu_state.running is yes
+        say ansi_clear()
         say render_screen(rtu_view, rtu_state)
         print "> "
         set rtu_key to ""
@@ -648,7 +875,7 @@ to run_tui(rtu_options)
         set rtu_state to apply_key(rtu_state, rtu_key, length(rtu_view.cores))
         if rtu_state.running is yes then
             if rtu_state.paused is no then
-                set rtu_view to collect_view(rtu_view.history, rtu_options.interval)
+                set rtu_view to collect_view_from(rtu_view.history, rtu_options.interval, rtu_options.proc_root)
             end
         end
     end
@@ -658,6 +885,15 @@ to main()
     set mnt_options to parse_args(sys.argv())
     if mnt_options.help then
         say help_text()
+        give back nothing
+    end
+    if mnt_options.version then
+        say version_text()
+        give back nothing
+    end
+    if length(mnt_options.errors) > 0 then
+        say "Error: " + text.join(mnt_options.errors, "; ")
+        say "Run with --help for usage."
         give back nothing
     end
     if mnt_options.once then
