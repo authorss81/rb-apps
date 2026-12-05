@@ -552,6 +552,10 @@ module RbRedis
         end
         set tko_data to tko_client.output
         set tko_client.output to ""
+        if tko_data is not "" then
+            set tko_server to bump_stat(tko_server, "bytes_out", byte_length(tko_data))
+            set tko_client.bytes_out to tko_client.bytes_out + byte_length(tko_data)
+        end
         if tko_client.closing is yes then
             set tko_closed to close_client(tko_server, tko_id)
             give back {ok: yes, server: tko_closed.server, data: tko_data, message: ""}

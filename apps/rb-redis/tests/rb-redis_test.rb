@@ -471,3 +471,112 @@ test "malformed event files and missing files fail cleanly"
     expect contains(not_list.message, "JSON list") to be yes
     files.delete(path)
 end
+
+test "take_output records output byte statistics"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set ran to RbRedis.execute_text(server, 1, "PING\r\n")
+    expect ran.response to be "+PONG\r\n"
+    set server to ran.server
+    expect server.stats.bytes_out to be 7
+    set client to RbRedis.client_find(server, 1)
+    expect client.bytes_out to be 7
+    set info to RbRedis.execute_text(server, 1, "INFO\r\n")
+    expect contains(info.response, "total_net_output_bytes:7") to be yes
+    set server to info.server
+    expect server.stats.bytes_out is 7 to be no
+end
+
+test "protocol errors are reported and the connection keeps serving"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set bad to RbRedis.feed_client(server, 1, "*1\r\n$x\r\n")
+    expect bad.ok to be yes
+    expect length(bad.errors) to be 1
+    set server to bad.server
+    set taken to RbRedis.take_output(server, 1)
+    expect starts_with(taken.data, "-ERR Protocol error") to be yes
+    set server to taken.server
+    set good to RbRedis.execute_text(server, 1, "PING\r\n")
+    expect good.response to be "+PONG\r\n"
+end
+
+test "quit closes the client and discards later pipelined commands"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set ran to RbRedis.execute_text(server, 1, "PING\r\nQUIT\r\nGET k\r\n")
+    expect ran.response to be "+PONG\r\n+OK\r\n"
+    expect length(ran.server.clients) to be 0
+    expect ran.server.stats.closed to be 1
+end
+
+test "input buffer limit only closes when the buffer exceeds the maximum"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server.max_input to 4
+    set server to RbRedis.accept_client(server, 1).server
+    set kept to RbRedis.feed_client(server, 1, "PING")
+    expect kept.ok to be yes
+    expect length(kept.errors) to be 0
+    set server to kept.server
+    set client to RbRedis.client_find(server, 1)
+    expect client.closing to be no
+    set over to RbRedis.feed_client(server, 1, "X")
+    expect length(over.errors) to be 1
+    expect contains(over.errors[0], "input buffer limit") to be yes
+end
+
+test "event loop assigns automatic client ids and keeps replies isolated"
+    import RbRedis
+    set events to [
+        {kind: "accept"},
+        {kind: "accept"},
+        {kind: "data", client: 1, data: "SET shared a\r\n"},
+        {kind: "data", client: 2, data: "GET shared\r\n"}
+    ]
+    set result to RbRedis.run_events(RbRedis.new_server(0), events)
+    expect result.ok to be yes
+    expect length(result.transcript) to be 2
+    expect result.transcript[0].client to be 1
+    expect result.transcript[0].data to be "+OK\r\n"
+    expect result.transcript[1].client to be 2
+    expect result.transcript[1].data to be "$1\r\na\r\n"
+    expect result.server.next_client to be 3
+end
+
+test "many clients interleave without mixing reply buffers"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set i to 1
+    while i <= 5
+        set server to RbRedis.accept_client(server, i).server
+        set i to i + 1
+    end
+    set i to 1
+    while i <= 5
+        set fed to RbRedis.feed_client(server, i, "PING\r\n")
+        set server to fed.server
+        set i to i + 1
+    end
+    set collected to RbRedis.collect_output(server)
+    expect length(collected.chunks) to be 5
+    set i to 0
+    while i < length(collected.chunks)
+        expect collected.chunks[i].id to be i + 1
+        expect collected.chunks[i].data to be "+PONG\r\n"
+        set i to i + 1
+    end
+end
+
+test "multibyte bulk payloads pipeline without corrupting offsets"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set raw to "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhéll\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"
+    set ran to RbRedis.execute_text(server, 1, raw)
+    expect ran.executed to be 2
+    expect ran.response to be "+OK\r\n$5\r\nhéll\r\n"
+end
