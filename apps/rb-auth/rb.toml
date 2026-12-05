@@ -1,0 +1,4 @@
+[package]
+name = "rb_auth"
+version = "0.2.0"
+description = "Authentication core with Argon2id password hashing, rotating HMAC keys, and a refresh-token revocation store"
