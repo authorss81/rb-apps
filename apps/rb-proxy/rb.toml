@@ -1,0 +1,4 @@
+[package]
+name = "rb_proxy"
+version = "0.2.0"
+description = "HTTP reverse proxy with round-robin health checks and WebSocket upgrade tunnelling"
