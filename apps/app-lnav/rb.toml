@@ -1,0 +1,4 @@
+[package]
+name = "app-lnav"
+version = "0.1.0"
+description = "Terminal log file navigator with severity highlighting, filters, and SQL queries"
