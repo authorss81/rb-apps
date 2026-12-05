@@ -4,7 +4,10 @@ module RbRedis
     constant CRLF to "\r\n"
     constant MAX_ARGUMENTS to 1024
     constant DEFAULT_MAX_INPUT to 1048576
-
+    constant DEFAULT_MAX_CLIENTS to 10000
+    constant DEFAULT_MAX_OUTPUT to 67108864
+    constant INT64_MAX_DIGITS to "9223372036854775807"
+    constant INT64_MIN_MAG to "9223372036854775808"
     to slice_safe(ssl_value, ssl_start, ssl_count)
         if not is_text(ssl_value) then
             give back ""
@@ -29,7 +32,6 @@ module RbRedis
         end
         give back text.slice(ssl_value, ssl_start_ok, ssl_stop - ssl_start_ok)
     end
-
     to char_at(cat_value, cat_index)
         if not is_text(cat_value) then
             give back ""
@@ -39,14 +41,12 @@ module RbRedis
         end
         give back text.slice(cat_value, cat_index, 1)
     end
-
     to byte_length(byl_value)
         if not is_text(byl_value) then
             give back 0
         end
         give back length(bytes_from_text(byl_value))
     end
-
     to take_bytes(tkb_value, tkb_count)
         if not is_text(tkb_value) then
             give back ""
@@ -61,7 +61,6 @@ module RbRedis
         end
         give back bytes_text(take(tkb_bytes, tkb_size))
     end
-
     to strip_cr(stc_line)
         if not is_text(stc_line) then
             give back ""
@@ -71,18 +70,240 @@ module RbRedis
         end
         give back stc_line
     end
-
-    to parse_int(pni_text)
-        if not is_text(pni_text) then
+    to is_digit_char(idc_value)
+        if not is_text(idc_value) then
+            give back no
+        end
+        if length(idc_value) is not 1 then
+            give back no
+        end
+        set idc_code to char_code(idc_value)
+        if idc_code >= 48 and idc_code <= 57 then
+            give back yes
+        end
+        give back no
+    end
+    to normalize_digits(ndg_value)
+        if not is_text(ndg_value) then
+            give back "0"
+        end
+        set ndg_i to 0
+        while ndg_i < length(ndg_value) and char_at(ndg_value, ndg_i) is "0"
+            set ndg_i to ndg_i + 1
+        end
+        if ndg_i >= length(ndg_value) then
+            give back "0"
+        end
+        give back slice_safe(ndg_value, ndg_i, length(ndg_value) - ndg_i)
+    end
+    to compare_digits(cdg_a, cdg_b)
+        set cdg_a_norm to normalize_digits(cdg_a)
+        set cdg_b_norm to normalize_digits(cdg_b)
+        if length(cdg_a_norm) < length(cdg_b_norm) then
+            give back -1
+        end
+        if length(cdg_a_norm) > length(cdg_b_norm) then
+            give back 1
+        end
+        set cdg_i to 0
+        while cdg_i < length(cdg_a_norm)
+            set cdg_a_code to char_code(char_at(cdg_a_norm, cdg_i))
+            set cdg_b_code to char_code(char_at(cdg_b_norm, cdg_i))
+            if cdg_a_code < cdg_b_code then
+                give back -1
+            end
+            if cdg_a_code > cdg_b_code then
+                give back 1
+            end
+            set cdg_i to cdg_i + 1
+        end
+        give back 0
+    end
+    to add_digits(add_a, add_b)
+        set add_a_norm to normalize_digits(add_a)
+        set add_b_norm to normalize_digits(add_b)
+        set add_i to length(add_a_norm) - 1
+        set add_j to length(add_b_norm) - 1
+        set add_carry to 0
+        set add_out to ""
+        while add_i >= 0 or add_j >= 0 or add_carry > 0
+            set add_sum to add_carry
+            if add_i >= 0 then
+                set add_sum to add_sum + char_code(char_at(add_a_norm, add_i)) - 48
+                set add_i to add_i - 1
+            end
+            if add_j >= 0 then
+                set add_sum to add_sum + char_code(char_at(add_b_norm, add_j)) - 48
+                set add_j to add_j - 1
+            end
+            set add_carry to floor(add_sum / 10)
+            set add_digit to add_sum - add_carry * 10
+            set add_out to to_text(add_digit) + add_out
+        end
+        give back normalize_digits(add_out)
+    end
+    to subtract_digits(sub_a, sub_b)
+        set sub_a_norm to normalize_digits(sub_a)
+        set sub_b_norm to normalize_digits(sub_b)
+        set sub_i to length(sub_a_norm) - 1
+        set sub_j to length(sub_b_norm) - 1
+        set sub_borrow to 0
+        set sub_out to ""
+        while sub_i >= 0
+            set sub_digit to char_code(char_at(sub_a_norm, sub_i)) - 48 - sub_borrow
+            if sub_j >= 0 then
+                set sub_digit to sub_digit - (char_code(char_at(sub_b_norm, sub_j)) - 48)
+                set sub_j to sub_j - 1
+            end
+            if sub_digit < 0 then
+                set sub_digit to sub_digit + 10
+                set sub_borrow to 1
+            else
+                set sub_borrow to 0
+            end
+            set sub_out to to_text(sub_digit) + sub_out
+            set sub_i to sub_i - 1
+        end
+        give back normalize_digits(sub_out)
+    end
+    to signed_add(sad_current, sad_delta)
+        set sad_cur_negative to no
+        set sad_cur_digits to normalize_digits(sad_current)
+        if starts_with(sad_current, "-") then
+            set sad_cur_negative to yes
+            set sad_cur_digits to normalize_digits(slice_safe(sad_current, 1, length(sad_current) - 1))
+        end
+        set sad_delta_negative to no
+        set sad_delta_digits to normalize_digits(sad_delta)
+        if starts_with(sad_delta, "-") then
+            set sad_delta_negative to yes
+            set sad_delta_digits to normalize_digits(slice_safe(sad_delta, 1, length(sad_delta) - 1))
+        end
+        set sad_result_negative to no
+        set sad_magnitude to "0"
+        if sad_cur_negative is sad_delta_negative then
+            set sad_magnitude to add_digits(sad_cur_digits, sad_delta_digits)
+            set sad_result_negative to sad_cur_negative
+        else
+            set sad_compare to compare_digits(sad_cur_digits, sad_delta_digits)
+            if sad_compare is 0 then
+                set sad_magnitude to "0"
+                set sad_result_negative to no
+            else if sad_compare > 0 then
+                set sad_magnitude to subtract_digits(sad_cur_digits, sad_delta_digits)
+                set sad_result_negative to sad_cur_negative
+            else
+                set sad_magnitude to subtract_digits(sad_delta_digits, sad_cur_digits)
+                set sad_result_negative to sad_delta_negative
+            end
+        end
+        set sad_magnitude to normalize_digits(sad_magnitude)
+        set sad_overflow to no
+        if sad_result_negative is yes then
+            if compare_digits(sad_magnitude, INT64_MIN_MAG) > 0 then
+                set sad_overflow to yes
+            end
+        else
+            if compare_digits(sad_magnitude, INT64_MAX_DIGITS) > 0 then
+                set sad_overflow to yes
+            end
+        end
+        if sad_overflow is yes then
+            give back {overflow: yes, text: "0"}
+        end
+        if sad_magnitude is "0" then
+            give back {overflow: no, text: "0"}
+        end
+        if sad_result_negative is yes then
+            give back {overflow: no, text: "-" + sad_magnitude}
+        end
+        give back {overflow: no, text: sad_magnitude}
+    end
+    to parse_int_text(pit_text)
+        if not is_text(pit_text) then
             give back nothing
         end
-        set pni_clean to trim(pni_text)
-        if pni_clean is "" then
+        set pit_length to length(pit_text)
+        if pit_length is 0 then
+            give back nothing
+        end
+        set pit_index to 0
+        set pit_negative to no
+        if char_at(pit_text, 0) is "-" then
+            set pit_negative to yes
+            set pit_index to 1
+            if pit_index >= pit_length then
+                give back nothing
+            end
+        end
+        set pit_first to char_at(pit_text, pit_index)
+        if is_digit_char(pit_first) is no then
+            give back nothing
+        end
+        if pit_first is "0" then
+            if pit_length is not pit_index + 1 then
+                give back nothing
+            end
+            if pit_negative is yes then
+                give back nothing
+            end
+            give back "0"
+        end
+        set pit_scan to pit_index
+        while pit_scan < pit_length
+            if is_digit_char(char_at(pit_text, pit_scan)) is no then
+                give back nothing
+            end
+            set pit_scan to pit_scan + 1
+        end
+        set pit_digits to slice_safe(pit_text, pit_index, pit_length - pit_index)
+        if pit_negative is yes then
+            give back "-" + pit_digits
+        end
+        give back pit_digits
+    end
+    to in_int64_range(iir_value)
+        if iir_value is "0" then
+            give back yes
+        end
+        if starts_with(iir_value, "-") then
+            if compare_digits(slice_safe(iir_value, 1, length(iir_value) - 1), INT64_MIN_MAG) <= 0 then
+                give back yes
+            end
+            give back no
+        end
+        if compare_digits(iir_value, INT64_MAX_DIGITS) <= 0 then
+            give back yes
+        end
+        give back no
+    end
+    to parse_int64_text(pi6_text)
+        set pi6_canonical to parse_int_text(pi6_text)
+        if pi6_canonical is nothing then
+            give back nothing
+        end
+        if in_int64_range(pi6_canonical) is no then
+            give back nothing
+        end
+        give back pi6_canonical
+    end
+    to negate_int_text(nit_text)
+        if nit_text is "0" then
+            give back "0"
+        end
+        if starts_with(nit_text, "-") then
+            give back slice_safe(nit_text, 1, length(nit_text) - 1)
+        end
+        give back "-" + nit_text
+    end
+    to parse_int(pni_text)
+        set pni_canonical to parse_int64_text(pni_text)
+        if pni_canonical is nothing then
             give back nothing
         end
         set pni_value to nothing
         try
-            set pni_value to to_number(pni_clean)
+            set pni_value to to_number(pni_canonical)
         catch error
             give back nothing
         end
@@ -94,7 +315,15 @@ module RbRedis
         end
         give back pni_value
     end
-
+    to is_whole_number(iwn_value)
+        if not is_number(iwn_value) then
+            give back no
+        end
+        if floor(iwn_value) is not iwn_value then
+            give back no
+        end
+        give back yes
+    end
     to find_line_end(fle_raw, fle_start)
         if not is_text(fle_raw) then
             give back nothing
@@ -112,7 +341,6 @@ module RbRedis
         end
         give back fle_from + fle_offset
     end
-
     to read_line(rdl_raw, rdl_start)
         set rdl_end to find_line_end(rdl_raw, rdl_start)
         if rdl_end is nothing then
@@ -121,7 +349,31 @@ module RbRedis
         set rdl_line to strip_cr(slice_safe(rdl_raw, rdl_start, rdl_end - rdl_start))
         give back {found: yes, line: rdl_line, next: rdl_end + 1}
     end
-
+    to read_crlf_line(rcr_raw, rcr_start)
+        if not is_text(rcr_raw) then
+            give back {found: no, need_more: yes, line: "", next: rcr_start, message: "payload is not text"}
+        end
+        set rcr_from to rcr_start
+        if rcr_from < 0 then
+            set rcr_from to 0
+        end
+        if rcr_from > length(rcr_raw) then
+            set rcr_from to length(rcr_raw)
+        end
+        set rcr_rest to slice_safe(rcr_raw, rcr_from, length(rcr_raw) - rcr_from)
+        set rcr_crlf to text.index_of(rcr_rest, CRLF)
+        set rcr_lf to text.index_of(rcr_rest, "\n")
+        if rcr_lf is nothing then
+            give back {found: no, need_more: yes, line: "", next: length(rcr_raw), message: "incomplete line"}
+        end
+        if rcr_crlf is nothing then
+            give back {found: no, need_more: no, line: "", next: rcr_from, message: "line must end with CRLF"}
+        end
+        if rcr_lf is not rcr_crlf + 1 then
+            give back {found: no, need_more: no, line: "", next: rcr_from, message: "line must end with CRLF"}
+        end
+        give back {found: yes, need_more: no, line: slice_safe(rcr_raw, rcr_from, rcr_crlf), next: rcr_from + rcr_crlf + 2, message: ""}
+    end
     to tokenize_inline(tki_line)
         set tki_tokens to []
         set tki_current to ""
@@ -170,19 +422,15 @@ module RbRedis
         end
         give back tki_tokens
     end
-
     to encode_simple(ens_value)
         give back "+" + to_text(ens_value) + CRLF
     end
-
     to encode_error(ene_message)
         give back "-ERR " + to_text(ene_message) + CRLF
     end
-
     to encode_integer(eni_value)
         give back ":" + to_text(eni_value) + CRLF
     end
-
     to encode_bulk(enb_value)
         if enb_value is nothing then
             give back "$-1" + CRLF
@@ -190,7 +438,6 @@ module RbRedis
         set enb_text to to_text(enb_value)
         give back "$" + to_text(byte_length(enb_text)) + CRLF + enb_text + CRLF
     end
-
     to encode_array(ena_values)
         if ena_values is nothing then
             give back "*-1" + CRLF
@@ -204,7 +451,16 @@ module RbRedis
         end
         give back ena_output
     end
-
+    to encode_command(enc_arguments)
+        if not is_list(enc_arguments) then
+            give back ""
+        end
+        set enc_output to "*" + to_text(length(enc_arguments)) + CRLF
+        for each enc_argument in enc_arguments
+            set enc_output to enc_output + encode_bulk(arg_text(enc_argument))
+        end
+        give back enc_output
+    end
     to parse_resp_element(pre_raw, pre_offset)
         if not is_text(pre_raw) then
             give back {ok: no, need_more: no, next: pre_offset, value: nothing, message: "payload is not text"}
@@ -213,9 +469,12 @@ module RbRedis
             give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete element"}
         end
         set pre_type to char_at(pre_raw, pre_offset)
-        set pre_line_result to read_line(pre_raw, pre_offset)
+        set pre_line_result to read_crlf_line(pre_raw, pre_offset)
         if pre_line_result.found is no then
-            give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete element header"}
+            if pre_line_result.need_more is yes then
+                give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete element header"}
+            end
+            give back {ok: no, need_more: no, next: pre_offset, value: nothing, message: pre_line_result.message}
         end
         set pre_line to pre_line_result.line
         set pre_next to pre_line_result.next
@@ -224,7 +483,10 @@ module RbRedis
             if pre_length is nothing then
                 give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid bulk length"}
             end
-            if pre_length < 0 then
+            if pre_length < -1 then
+                give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid bulk length"}
+            end
+            if pre_length is -1 then
                 give back {ok: yes, need_more: no, next: pre_next, value: nothing, message: ""}
             end
             set pre_remainder to slice_safe(pre_raw, pre_next, length(pre_raw) - pre_next)
@@ -238,30 +500,29 @@ module RbRedis
                 give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid bulk payload"}
             end
             set pre_after to pre_next + length(pre_value)
-            if pre_after + 1 > length(pre_raw) then
+            if pre_after >= length(pre_raw) then
                 give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete bulk terminator"}
             end
-            if pre_after + 2 > length(pre_raw) and char_at(pre_raw, pre_after) is "\r" then
+            if char_at(pre_raw, pre_after) is not "\r" then
+                give back {ok: no, need_more: no, next: pre_after, value: nothing, message: "invalid bulk terminator"}
+            end
+            if pre_after + 2 > length(pre_raw) then
                 give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete bulk terminator"}
             end
-            set pre_terminator to slice_safe(pre_raw, pre_after, 2)
-            if pre_terminator is CRLF then
-                give back {ok: yes, need_more: no, next: pre_after + 2, value: pre_value, message: ""}
+            if slice_safe(pre_raw, pre_after, 2) is not CRLF then
+                give back {ok: no, need_more: no, next: pre_after, value: nothing, message: "invalid bulk terminator"}
             end
-            if char_at(pre_raw, pre_after) is "\n" then
-                give back {ok: yes, need_more: no, next: pre_after + 1, value: pre_value, message: ""}
-            end
-            give back {ok: no, need_more: no, next: pre_after, value: nothing, message: "invalid bulk terminator"}
+            give back {ok: yes, need_more: no, next: pre_after + 2, value: pre_value, message: ""}
         end
         if pre_type is "+" then
             give back {ok: yes, need_more: no, next: pre_next, value: slice_safe(pre_line, 1, length(pre_line) - 1), message: ""}
         end
         if pre_type is ":" then
-            set pre_integer to parse_int(slice_safe(pre_line, 1, length(pre_line) - 1))
+            set pre_integer to parse_int64_text(slice_safe(pre_line, 1, length(pre_line) - 1))
             if pre_integer is nothing then
                 give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid integer"}
             end
-            give back {ok: yes, need_more: no, next: pre_next, value: to_text(pre_integer), message: ""}
+            give back {ok: yes, need_more: no, next: pre_next, value: pre_integer, message: ""}
         end
         if pre_type is "-" then
             give back {ok: yes, need_more: no, next: pre_next, value: slice_safe(pre_line, 1, length(pre_line) - 1), message: ""}
@@ -271,11 +532,13 @@ module RbRedis
         end
         give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "unknown RESP type"}
     end
-
     to parse_array_command(pac_raw)
-        set pac_head to read_line(pac_raw, 0)
+        set pac_head to read_crlf_line(pac_raw, 0)
         if pac_head.found is no then
-            give back {ok: no, need_more: yes, consumed: 0, command: [], message: "incomplete array header"}
+            if pac_head.need_more is yes then
+                give back {ok: no, need_more: yes, consumed: 0, command: [], message: "incomplete array header"}
+            end
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: pac_head.message}
         end
         set pac_count to parse_int(slice_safe(pac_head.line, 1, length(pac_head.line) - 1))
         if pac_count is nothing then
@@ -284,7 +547,10 @@ module RbRedis
         if pac_count > MAX_ARGUMENTS then
             give back {ok: no, need_more: no, consumed: 0, command: [], message: "too many arguments"}
         end
-        if pac_count < 0 then
+        if pac_count < -1 then
+            give back {ok: no, need_more: no, consumed: 0, command: [], message: "invalid array length"}
+        end
+        if pac_count is -1 then
             give back {ok: yes, need_more: no, consumed: pac_head.next, command: [], message: ""}
         end
         set pac_offset to pac_head.next
@@ -304,7 +570,6 @@ module RbRedis
         end
         give back {ok: yes, need_more: no, consumed: pac_offset, command: pac_command, message: ""}
     end
-
     to parse_inline_command(pic_raw)
         set pic_line to read_line(pic_raw, 0)
         if pic_line.found is no then
@@ -313,9 +578,12 @@ module RbRedis
         if trim(pic_line.line) is "" then
             give back {ok: yes, need_more: no, consumed: pic_line.next, command: [], message: ""}
         end
-        give back {ok: yes, need_more: no, consumed: pic_line.next, command: tokenize_inline(pic_line.line), message: ""}
+        set pic_command to tokenize_inline(pic_line.line)
+        if length(pic_command) > MAX_ARGUMENTS then
+            give back {ok: no, need_more: no, consumed: pic_line.next, command: [], message: "too many arguments"}
+        end
+        give back {ok: yes, need_more: no, consumed: pic_line.next, command: pic_command, message: ""}
     end
-
     to parse_command(pcm_raw)
         if not is_text(pcm_raw) then
             give back {ok: no, need_more: no, consumed: 0, command: [], message: "command is not text"}
@@ -328,7 +596,6 @@ module RbRedis
         end
         give back parse_inline_command(pcm_raw)
     end
-
     to arg_text(art_value)
         if is_text(art_value) then
             give back art_value
@@ -338,7 +605,6 @@ module RbRedis
         end
         give back to_text(art_value)
     end
-
     to store_get(stg_entries, stg_key)
         if not is_list(stg_entries) then
             give back {found: no, value: nothing}
@@ -350,7 +616,6 @@ module RbRedis
         end
         give back {found: no, value: nothing}
     end
-
     to store_set(sts_entries, sts_key, sts_value)
         set sts_result to []
         set sts_done to no
@@ -371,7 +636,6 @@ module RbRedis
         end
         give back sts_result
     end
-
     to store_delete(std_entries, std_key)
         set std_result to []
         set std_existed to no
@@ -386,7 +650,6 @@ module RbRedis
         end
         give back {entries: std_result, existed: std_existed}
     end
-
     to store_keys(stk_entries)
         set stk_keys to []
         if is_list(stk_entries) then
@@ -396,7 +659,69 @@ module RbRedis
         end
         give back sort(stk_keys)
     end
-
+    to char_code(chc_value)
+        if not is_text(chc_value) then
+            give back -1
+        end
+        if length(chc_value) is 0 then
+            give back -1
+        end
+        set chc_bytes to bytes_from_text(chc_value)
+        give back chc_bytes[0]
+    end
+    to bracket_match(brm_pattern, brm_start, brm_char)
+        set brm_i to brm_start + 1
+        set brm_negate to no
+        if char_at(brm_pattern, brm_i) is "^" then
+            set brm_negate to yes
+            set brm_i to brm_i + 1
+        end
+        set brm_found to no
+        set brm_closed to no
+        set brm_code to char_code(brm_char)
+        set brm_plen to length(brm_pattern)
+        while brm_i < brm_plen
+            set brm_c to char_at(brm_pattern, brm_i)
+            if brm_c is "]" then
+                set brm_closed to yes
+                set brm_i to brm_i + 1
+                break
+            end
+            if brm_c is "\\" and brm_i + 1 < brm_plen then
+                set brm_i to brm_i + 1
+                if char_at(brm_pattern, brm_i) is brm_char then
+                    set brm_found to yes
+                end
+                set brm_i to brm_i + 1
+                skip
+            end
+            if brm_i + 2 < brm_plen and char_at(brm_pattern, brm_i + 1) is "-" and char_at(brm_pattern, brm_i + 2) is not "]" then
+                set brm_low to char_code(brm_c)
+                set brm_high to char_code(char_at(brm_pattern, brm_i + 2))
+                if brm_low > brm_high then
+                    set brm_swap to brm_low
+                    set brm_low to brm_high
+                    set brm_high to brm_swap
+                end
+                if brm_code >= brm_low and brm_code <= brm_high then
+                    set brm_found to yes
+                end
+                set brm_i to brm_i + 3
+                skip
+            end
+            if brm_c is brm_char then
+                set brm_found to yes
+            end
+            set brm_i to brm_i + 1
+        end
+        if brm_closed is no then
+            set brm_i to brm_plen
+        end
+        if brm_negate is yes then
+            set brm_found to not brm_found
+        end
+        give back {matched: brm_found, next: brm_i}
+    end
     to glob_match(glm_pattern, glm_text)
         if not is_text(glm_pattern) or not is_text(glm_text) then
             give back no
@@ -405,23 +730,38 @@ module RbRedis
         set glm_t to 0
         set glm_star to nothing
         set glm_mark to 0
-        while glm_t < length(glm_text)
-            if glm_p < length(glm_pattern) then
+        set glm_plen to length(glm_pattern)
+        set glm_tlen to length(glm_text)
+        while glm_t < glm_tlen
+            set glm_matched to no
+            set glm_advance to 1
+            if glm_p < glm_plen then
                 set glm_char to char_at(glm_pattern, glm_p)
-                if glm_char is "?" or glm_char is char_at(glm_text, glm_t) then
-                    set glm_p to glm_p + 1
-                    set glm_t to glm_t + 1
-                else if glm_char is "*" then
+                if glm_char is "*" then
                     set glm_star to glm_p
                     set glm_mark to glm_t
                     set glm_p to glm_p + 1
-                else if glm_star is not nothing then
-                    set glm_p to glm_star + 1
-                    set glm_mark to glm_mark + 1
-                    set glm_t to glm_mark
+                    skip
+                else if glm_char is "?" then
+                    set glm_matched to yes
+                else if glm_char is "[" then
+                    set glm_class to bracket_match(glm_pattern, glm_p, char_at(glm_text, glm_t))
+                    set glm_matched to glm_class.matched
+                    set glm_advance to glm_class.next - glm_p
+                else if glm_char is "\\" and glm_p + 1 < glm_plen then
+                    set glm_p to glm_p + 1
+                    if char_at(glm_pattern, glm_p) is char_at(glm_text, glm_t) then
+                        set glm_matched to yes
+                    end
                 else
-                    give back no
+                    if glm_char is char_at(glm_text, glm_t) then
+                        set glm_matched to yes
+                    end
                 end
+            end
+            if glm_matched is yes then
+                set glm_p to glm_p + glm_advance
+                set glm_t to glm_t + 1
             else if glm_star is not nothing then
                 set glm_p to glm_star + 1
                 set glm_mark to glm_mark + 1
@@ -430,12 +770,14 @@ module RbRedis
                 give back no
             end
         end
-        while glm_p < length(glm_pattern) and char_at(glm_pattern, glm_p) is "*"
+        while glm_p < glm_plen and char_at(glm_pattern, glm_p) is "*"
             set glm_p to glm_p + 1
         end
-        give back glm_p is length(glm_pattern)
+        if glm_p is glm_plen then
+            give back yes
+        end
+        give back no
     end
-
     to bump_stat(bst_server, bst_name, bst_amount)
         set bst_stats to bst_server.stats
         if bst_name is "accepted" then
@@ -450,22 +792,76 @@ module RbRedis
             set bst_stats.bytes_in to bst_stats.bytes_in + bst_amount
         else if bst_name is "bytes_out" then
             set bst_stats.bytes_out to bst_stats.bytes_out + bst_amount
+        else if bst_name is "rejected" then
+            set bst_stats.rejected to bst_stats.rejected + bst_amount
+        else if bst_name is "events" then
+            set bst_stats.events to bst_stats.events + bst_amount
+        else if bst_name is "ticks" then
+            set bst_stats.ticks to bst_stats.ticks + bst_amount
+        else if bst_name is "idle_closed" then
+            set bst_stats.idle_closed to bst_stats.idle_closed + bst_amount
+        else if bst_name is "shutdowns" then
+            set bst_stats.shutdowns to bst_stats.shutdowns + bst_amount
         end
         set bst_server.stats to bst_stats
         give back bst_server
     end
-
     to new_server(nsv_marker)
-        give back {
-            store: [],
-            clients: [],
-            next_client: 1,
-            max_input: DEFAULT_MAX_INPUT,
-            version: SERVER_VERSION,
-            stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0}
-        }
+        give back {store: [], clients: [], next_client: 1, max_input: DEFAULT_MAX_INPUT, max_output: DEFAULT_MAX_OUTPUT, max_clients: DEFAULT_MAX_CLIENTS, idle_timeout: 0, clock: 0, shutting_down: no, version: SERVER_VERSION, stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0, rejected: 0, events: 0, ticks: 0, idle_closed: 0, shutdowns: 0}}
     end
-
+    to configure_server(cfs_server, cfs_options)
+        if not is_record(cfs_server) then
+            give back {ok: no, server: cfs_server, message: "server is not an object"}
+        end
+        if not is_record(cfs_options) then
+            give back {ok: no, server: cfs_server, message: "options are not an object"}
+        end
+        set cfs_max_input to cfs_server.max_input
+        set cfs_max_output to cfs_server.max_output
+        set cfs_max_clients to cfs_server.max_clients
+        set cfs_idle_timeout to cfs_server.idle_timeout
+        if cfs_options.max_input is not nothing then
+            if not is_whole_number(cfs_options.max_input) then
+                give back {ok: no, server: cfs_server, message: "max_input must be a non-negative integer"}
+            end
+            if cfs_options.max_input < 0 then
+                give back {ok: no, server: cfs_server, message: "max_input must be a non-negative integer"}
+            end
+            set cfs_max_input to cfs_options.max_input
+        end
+        if cfs_options.max_output is not nothing then
+            if not is_whole_number(cfs_options.max_output) then
+                give back {ok: no, server: cfs_server, message: "max_output must be a non-negative integer"}
+            end
+            if cfs_options.max_output < 0 then
+                give back {ok: no, server: cfs_server, message: "max_output must be a non-negative integer"}
+            end
+            set cfs_max_output to cfs_options.max_output
+        end
+        if cfs_options.max_clients is not nothing then
+            if not is_whole_number(cfs_options.max_clients) then
+                give back {ok: no, server: cfs_server, message: "max_clients must be a non-negative integer"}
+            end
+            if cfs_options.max_clients < 0 then
+                give back {ok: no, server: cfs_server, message: "max_clients must be a non-negative integer"}
+            end
+            set cfs_max_clients to cfs_options.max_clients
+        end
+        if cfs_options.idle_timeout is not nothing then
+            if not is_whole_number(cfs_options.idle_timeout) then
+                give back {ok: no, server: cfs_server, message: "idle_timeout must be a non-negative integer"}
+            end
+            if cfs_options.idle_timeout < 0 then
+                give back {ok: no, server: cfs_server, message: "idle_timeout must be a non-negative integer"}
+            end
+            set cfs_idle_timeout to cfs_options.idle_timeout
+        end
+        set cfs_server.max_input to cfs_max_input
+        set cfs_server.max_output to cfs_max_output
+        set cfs_server.max_clients to cfs_max_clients
+        set cfs_server.idle_timeout to cfs_idle_timeout
+        give back {ok: yes, server: cfs_server, message: ""}
+    end
     to client_index(cli_server, cli_id)
         if not is_record(cli_server) or not is_list(cli_server.clients) then
             give back nothing
@@ -479,7 +875,6 @@ module RbRedis
         end
         give back nothing
     end
-
     to client_find(clf_server, clf_id)
         set clf_index to client_index(clf_server, clf_id)
         if clf_index is nothing then
@@ -487,7 +882,6 @@ module RbRedis
         end
         give back clf_server.clients[clf_index]
     end
-
     to replace_client(rpc_server, rpc_id, rpc_client)
         set rpc_clients to []
         if is_list(rpc_server.clients) then
@@ -502,7 +896,6 @@ module RbRedis
         set rpc_server.clients to rpc_clients
         give back rpc_server
     end
-
     to accept_client(acc_server, acc_id)
         set acc_client_id to acc_id
         set acc_auto to no
@@ -510,13 +903,25 @@ module RbRedis
             set acc_client_id to acc_server.next_client
             set acc_auto to yes
         end
-        if not is_number(acc_client_id) then
-            give back {ok: no, server: acc_server, client: nothing, message: "client id must be a number"}
+        if not is_whole_number(acc_client_id) then
+            give back {ok: no, server: acc_server, client: nothing, message: "client id must be an integer"}
         end
         if client_index(acc_server, acc_client_id) is not nothing then
             give back {ok: no, server: acc_server, client: nothing, message: "client " + to_text(acc_client_id) + " is already connected"}
         end
-        set acc_client to {id: acc_client_id, input: "", output: "", requests: 0, bytes_in: 0, bytes_out: 0, name: "", closing: no}
+        if acc_server.shutting_down is yes then
+            set acc_server to bump_stat(acc_server, "rejected", 1)
+            give back {ok: no, server: acc_server, client: nothing, message: "server is shutting down"}
+        end
+        if is_number(acc_server.max_clients) then
+            if acc_server.max_clients > 0 then
+                if length(acc_server.clients) >= acc_server.max_clients then
+                    set acc_server to bump_stat(acc_server, "rejected", 1)
+                    give back {ok: no, server: acc_server, client: nothing, message: "maximum number of clients reached"}
+                end
+            end
+        end
+        set acc_client to {id: acc_client_id, input: "", output: "", requests: 0, bytes_in: 0, bytes_out: 0, name: "", peer: "", created: acc_server.clock, last_active: acc_server.clock, closing: no}
         set acc_clients to acc_server.clients
         set acc_clients to push(acc_clients, acc_client)
         set acc_server.clients to acc_clients
@@ -528,7 +933,6 @@ module RbRedis
         end
         give back {ok: yes, server: acc_server, client: acc_client, message: ""}
     end
-
     to close_client(cls_server, cls_id)
         set cls_client to client_find(cls_server, cls_id)
         if cls_client is nothing then
@@ -544,7 +948,6 @@ module RbRedis
         set cls_server to bump_stat(cls_server, "closed", 1)
         give back {ok: yes, server: cls_server, client: cls_client, message: ""}
     end
-
     to take_output(tko_server, tko_id)
         set tko_client to client_find(tko_server, tko_id)
         if tko_client is nothing then
@@ -563,7 +966,6 @@ module RbRedis
         set tko_server to replace_client(tko_server, tko_id, tko_client)
         give back {ok: yes, server: tko_server, data: tko_data, message: ""}
     end
-
     to collect_output(clo_server)
         set clo_chunks to []
         set clo_clients to []
@@ -589,22 +991,115 @@ module RbRedis
         set clo_server to bump_stat(clo_server, "closed", clo_closed_count)
         give back {server: clo_server, chunks: clo_chunks}
     end
-
+    to client_line(cln_server, cln_client)
+        set cln_age to cln_server.clock - cln_client.created
+        if cln_age < 0 then
+            set cln_age to 0
+        end
+        set cln_idle to cln_server.clock - cln_client.last_active
+        if cln_idle < 0 then
+            set cln_idle to 0
+        end
+        set cln_flags to "N"
+        if cln_client.closing is yes then
+            set cln_flags to "C"
+        end
+        set cln_line to "id=" + to_text(cln_client.id)
+        set cln_line to cln_line + " name=" + cln_client.name
+        set cln_line to cln_line + " addr=" + cln_client.peer
+        set cln_line to cln_line + " requests=" + to_text(cln_client.requests)
+        set cln_line to cln_line + " bytes_in=" + to_text(cln_client.bytes_in)
+        set cln_line to cln_line + " bytes_out=" + to_text(cln_client.bytes_out)
+        set cln_line to cln_line + " age=" + to_text(cln_age)
+        set cln_line to cln_line + " idle=" + to_text(cln_idle)
+        set cln_line to cln_line + " flags=" + cln_flags
+        give back cln_line
+    end
+    to request_close(rcq_server, rcq_id)
+        set rcq_client to client_find(rcq_server, rcq_id)
+        if rcq_client is nothing then
+            give back {ok: no, server: rcq_server, client: nothing, message: "client " + to_text(rcq_id) + " is not connected"}
+        end
+        set rcq_client.closing to yes
+        set rcq_server to replace_client(rcq_server, rcq_id, rcq_client)
+        give back {ok: yes, server: rcq_server, client: rcq_client, message: ""}
+    end
+    to shutdown_server(sdn_server)
+        set sdn_server.shutting_down to yes
+        set sdn_clients to []
+        set sdn_count to 0
+        for each sdn_client in sdn_server.clients
+            if sdn_client.closing is no then
+                set sdn_client.closing to yes
+                set sdn_count to sdn_count + 1
+            end
+            set sdn_clients to push(sdn_clients, sdn_client)
+        end
+        set sdn_server.clients to sdn_clients
+        set sdn_server to bump_stat(sdn_server, "shutdowns", 1)
+        give back {ok: yes, server: sdn_server, closed: sdn_count, message: ""}
+    end
+    to reap_idle_clients(rip_server)
+        if not is_number(rip_server.idle_timeout) then
+            give back {server: rip_server, closed: 0}
+        end
+        if rip_server.idle_timeout <= 0 then
+            give back {server: rip_server, closed: 0}
+        end
+        set rip_clients to []
+        set rip_closed to 0
+        for each rip_client in rip_server.clients
+            if rip_client.closing is yes then
+                set rip_clients to push(rip_clients, rip_client)
+            else if rip_server.clock - rip_client.last_active >= rip_server.idle_timeout then
+                set rip_client.closing to yes
+                set rip_closed to rip_closed + 1
+                set rip_clients to push(rip_clients, rip_client)
+            else
+                set rip_clients to push(rip_clients, rip_client)
+            end
+        end
+        set rip_server.clients to rip_clients
+        set rip_server to bump_stat(rip_server, "idle_closed", rip_closed)
+        give back {server: rip_server, closed: rip_closed}
+    end
+    to enforce_output_limit(eol_server, eol_id)
+        set eol_client to client_find(eol_server, eol_id)
+        if eol_client is nothing then
+            give back {server: eol_server, exceeded: no}
+        end
+        if eol_client.closing is yes then
+            give back {server: eol_server, exceeded: no}
+        end
+        if not is_number(eol_server.max_output) or eol_server.max_output <= 0 then
+            give back {server: eol_server, exceeded: no}
+        end
+        if byte_length(eol_client.output) <= eol_server.max_output then
+            give back {server: eol_server, exceeded: no}
+        end
+        set eol_client.output to eol_client.output + encode_error("Protocol error: output buffer limit exceeded")
+        set eol_client.closing to yes
+        set eol_server to replace_client(eol_server, eol_id, eol_client)
+        set eol_server to bump_stat(eol_server, "errors", 1)
+        give back {server: eol_server, exceeded: yes}
+    end
     to apply_delta(apd_server, apd_key, apd_delta)
-        set apd_current to 0
+        set apd_current to "0"
         set apd_found to store_get(apd_server.store, apd_key)
         if apd_found.found is yes then
-            set apd_parsed to parse_int(apd_found.value)
+            set apd_parsed to parse_int64_text(apd_found.value)
             if apd_parsed is nothing then
                 give back {server: apd_server, response: encode_error("value is not an integer or out of range")}
             end
             set apd_current to apd_parsed
         end
-        set apd_next to apd_current + apd_delta
-        set apd_server.store to store_set(apd_server.store, apd_key, to_text(apd_next))
-        give back {server: apd_server, response: encode_integer(apd_next)}
+        set apd_sum to signed_add(apd_current, apd_delta)
+        if apd_sum.overflow is yes then
+            give back {server: apd_server, response: encode_error("increment or decrement would overflow")}
+        end
+        set apd_server.store to store_set(apd_server.store, apd_key, apd_sum.text)
+        give back {server: apd_server, response: encode_integer(apd_sum.text)}
     end
-
     to execute_command(exc_server, exc_id, exc_command)
         set exc_no to {server: exc_server, response: "", close: no}
         if not is_list(exc_command) or length(exc_command) is 0 then
@@ -678,26 +1173,26 @@ module RbRedis
             if length(exc_command) is not 2 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'incr' command"), close: no}
             end
-            set exc_incr to apply_delta(exc_server, arg_text(exc_command[1]), 1)
+            set exc_incr to apply_delta(exc_server, arg_text(exc_command[1]), "1")
             give back {server: exc_incr.server, response: exc_incr.response, close: no}
         end
         if exc_name is "DECR" then
             if length(exc_command) is not 2 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'decr' command"), close: no}
             end
-            set exc_decr to apply_delta(exc_server, arg_text(exc_command[1]), -1)
+            set exc_decr to apply_delta(exc_server, arg_text(exc_command[1]), "-1")
             give back {server: exc_decr.server, response: exc_decr.response, close: no}
         end
         if exc_name is "INCRBY" or exc_name is "DECRBY" then
             if length(exc_command) is not 3 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
             end
-            set exc_by to parse_int(arg_text(exc_command[2]))
+            set exc_by to parse_int64_text(arg_text(exc_command[2]))
             if exc_by is nothing then
                 give back {server: exc_server, response: encode_error("value is not an integer or out of range"), close: no}
             end
             if exc_name is "DECRBY" then
-                set exc_by to 0 - exc_by
+                set exc_by to negate_int_text(exc_by)
             end
             set exc_by_result to apply_delta(exc_server, arg_text(exc_command[1]), exc_by)
             give back {server: exc_by_result.server, response: exc_by_result.response, close: no}
@@ -757,7 +1252,7 @@ module RbRedis
             give back {server: exc_server, response: encode_array(exc_mget_values), close: no}
         end
         if exc_name is "MSET" then
-            if length(exc_command) < 3 or ((length(exc_command) - 1) mod 2) is not 0 then
+            if length(exc_command) < 3 or (length(exc_command) - 1) % 2 is not 0 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'mset' command"), close: no}
             end
             set exc_msi to 1
@@ -825,26 +1320,56 @@ module RbRedis
                 set exc_server to replace_client(exc_server, exc_id, exc_client)
                 give back {server: exc_server, response: encode_simple("OK"), close: no}
             end
+            if exc_client_command is "LIST" then
+                set exc_lines to []
+                for each exc_peer in exc_server.clients
+                    set exc_lines to push(exc_lines, client_line(exc_server, exc_peer))
+                end
+                give back {server: exc_server, response: encode_bulk(join(exc_lines, CRLF) + CRLF), close: no}
+            end
+            if exc_client_command is "INFO" then
+                if exc_client is nothing then
+                    give back {server: exc_server, response: encode_bulk(""), close: no}
+                end
+                give back {server: exc_server, response: encode_bulk(client_line(exc_server, exc_client) + CRLF), close: no}
+            end
+            if exc_client_command is "KILL" then
+                if length(exc_command) < 3 then
+                    give back {server: exc_server, response: encode_error("wrong number of arguments for 'client kill' command"), close: no}
+                end
+                set exc_kill_token to uppercase(arg_text(exc_command[2]))
+                if exc_kill_token is "ADDR" or exc_kill_token is "LADDR" or exc_kill_token is "TYPE" or exc_kill_token is "USER" or exc_kill_token is "SKIPME" then
+                    give back {server: exc_server, response: encode_error("unsupported CLIENT KILL filter: " + exc_kill_token), close: no}
+                end
+                set exc_kill_index to 2
+                if exc_kill_token is "ID" then
+                    set exc_kill_index to 3
+                end
+                if length(exc_command) <= exc_kill_index then
+                    give back {server: exc_server, response: encode_error("wrong number of arguments for 'client kill' command"), close: no}
+                end
+                set exc_kill_id to parse_int(arg_text(exc_command[exc_kill_index]))
+                if exc_kill_id is nothing then
+                    give back {server: exc_server, response: encode_error("value is not an integer or out of range"), close: no}
+                end
+                set exc_kill_target to client_find(exc_server, exc_kill_id)
+                if exc_kill_target is nothing then
+                    give back {server: exc_server, response: encode_integer(0), close: no}
+                end
+                set exc_kill_target.closing to yes
+                set exc_server to replace_client(exc_server, exc_kill_id, exc_kill_target)
+                if exc_kill_id is exc_id then
+                    give back {server: exc_server, response: encode_integer(1), close: yes}
+                end
+                give back {server: exc_server, response: encode_integer(1), close: no}
+            end
             give back {server: exc_server, response: encode_error("unknown subcommand for 'client' command"), close: no}
         end
         if exc_name is "COMMAND" then
             give back {server: exc_server, response: encode_array([]), close: no}
         end
         if exc_name is "INFO" then
-            set exc_info_lines to [
-                "# Server",
-                "redis_version:7.0.0",
-                "rb_redis_version:" + SERVER_VERSION,
-                "# Clients",
-                "connected_clients:" + to_text(length(exc_server.clients)),
-                "# Stats",
-                "total_connections_received:" + to_text(exc_server.stats.accepted),
-                "total_commands_processed:" + to_text(exc_server.stats.commands),
-                "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in),
-                "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out),
-                "# Keyspace",
-                "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"
-            ]
+            set exc_info_lines to ["# Server", "redis_version:7.0.0", "rb_redis_version:" + SERVER_VERSION, "# Clients", "connected_clients:" + to_text(length(exc_server.clients)), "maxclients:" + to_text(exc_server.max_clients), "# Stats", "total_connections_received:" + to_text(exc_server.stats.accepted), "rejected_connections:" + to_text(exc_server.stats.rejected), "total_commands_processed:" + to_text(exc_server.stats.commands), "total_events_processed:" + to_text(exc_server.stats.events), "total_ticks_processed:" + to_text(exc_server.stats.ticks), "idle_clients_closed:" + to_text(exc_server.stats.idle_closed), "server_shutdowns:" + to_text(exc_server.stats.shutdowns), "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in), "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out), "# Keyspace", "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"]
             give back {server: exc_server, response: encode_bulk(join(exc_info_lines, CRLF) + CRLF), close: no}
         end
         if exc_name is "QUIT" then
@@ -852,7 +1377,6 @@ module RbRedis
         end
         give back {server: exc_server, response: encode_error("unknown command '" + lowercase(exc_name) + "'"), close: no}
     end
-
     to drain_client(drc_server, drc_id)
         set drc_client to client_find(drc_server, drc_id)
         if drc_client is nothing then
@@ -872,11 +1396,7 @@ module RbRedis
                 set drc_output to drc_output + encode_error("Protocol error: " + drc_parsed.message)
                 set drc_errors to push(drc_errors, drc_parsed.message)
                 set drc_server to bump_stat(drc_server, "errors", 1)
-                if drc_parsed.consumed > 0 then
-                    set drc_buffer to slice_safe(drc_buffer, drc_parsed.consumed, length(drc_buffer) - drc_parsed.consumed)
-                else
-                    set drc_buffer to ""
-                end
+                set drc_buffer to ""
                 break
             end
             set drc_consumed to drc_parsed.consumed
@@ -907,7 +1427,6 @@ module RbRedis
         end
         give back {ok: yes, server: drc_server, executed: drc_executed, errors: drc_errors, message: ""}
     end
-
     to feed_client(fdc_server, fdc_id, fdc_data)
         if not is_text(fdc_data) then
             give back {ok: no, server: fdc_server, executed: 0, errors: ["data is not text"], message: "data is not text"}
@@ -921,30 +1440,40 @@ module RbRedis
         end
         set fdc_client.input to fdc_client.input + fdc_data
         set fdc_client.bytes_in to fdc_client.bytes_in + byte_length(fdc_data)
+        set fdc_client.last_active to fdc_server.clock
         set fdc_server to bump_stat(fdc_server, "bytes_in", byte_length(fdc_data))
         set fdc_server to replace_client(fdc_server, fdc_id, fdc_client)
         set fdc_result to drain_client(fdc_server, fdc_id)
         set fdc_server to fdc_result.server
         set fdc_final to client_find(fdc_server, fdc_id)
         if fdc_final is not nothing then
-            if byte_length(fdc_final.input) > fdc_server.max_input then
+            if is_number(fdc_server.max_input) and fdc_server.max_input > 0 and byte_length(fdc_final.input) > fdc_server.max_input then
                 set fdc_final.output to fdc_final.output + encode_error("Protocol error: input buffer limit exceeded")
                 set fdc_final.input to ""
                 set fdc_final.closing to yes
                 set fdc_server to bump_stat(fdc_server, "errors", 1)
                 set fdc_server to replace_client(fdc_server, fdc_id, fdc_final)
                 set fdc_result.errors to push(fdc_result.errors, "input buffer limit exceeded")
+            else
+                set fdc_limited to enforce_output_limit(fdc_server, fdc_id)
+                set fdc_server to fdc_limited.server
+                if fdc_limited.exceeded is yes then
+                    set fdc_result.errors to push(fdc_result.errors, "output buffer limit exceeded")
+                end
             end
         end
         give back {ok: yes, server: fdc_server, executed: fdc_result.executed, errors: fdc_result.errors, message: ""}
     end
-
     to dispatch_event(dse_server, dse_event)
         if not is_record(dse_event) then
             give back {ok: no, server: dse_server, executed: 0, errors: ["event is not an object"], message: "event is not an object"}
         end
+        set dse_server to bump_stat(dse_server, "events", 1)
         if not is_text(dse_event.kind) then
             give back {ok: no, server: dse_server, executed: 0, errors: ["event has no kind"], message: "event has no kind"}
+        end
+        if is_number(dse_event.now) then
+            set dse_server.clock to dse_event.now
         end
         set dse_kind to lowercase(dse_event.kind)
         if dse_kind is "accept" then
@@ -959,29 +1488,42 @@ module RbRedis
             set dse_closed to close_client(dse_server, dse_event.client)
             give back {ok: dse_closed.ok, server: dse_closed.server, executed: 0, errors: [], message: dse_closed.message}
         end
+        if dse_kind is "eof" or dse_kind is "half_close" then
+            set dse_eof to request_close(dse_server, dse_event.client)
+            give back {ok: dse_eof.ok, server: dse_eof.server, executed: 0, errors: [], message: dse_eof.message}
+        end
         if dse_kind is "tick" or dse_kind is "idle" then
-            give back {ok: yes, server: dse_server, executed: 0, errors: [], message: ""}
+            set dse_server to bump_stat(dse_server, "ticks", 1)
+            set dse_reap to reap_idle_clients(dse_server)
+            give back {ok: yes, server: dse_reap.server, executed: 0, errors: [], message: ""}
+        end
+        if dse_kind is "shutdown" then
+            set dse_shutdown to shutdown_server(dse_server)
+            give back {ok: yes, server: dse_shutdown.server, executed: 0, errors: [], message: dse_shutdown.message}
         end
         give back {ok: no, server: dse_server, executed: 0, errors: ["unknown event kind: " + dse_kind], message: "unknown event kind: " + dse_kind}
     end
-
     to run_events(rne_server, rne_events)
         set rne_server_state to rne_server
         set rne_transcript to []
         set rne_errors to []
         set rne_processed to 0
         if not is_list(rne_events) then
-            give back {ok: no, server: rne_server_state, processed: 0, transcript: [], errors: ["events are not a list"]}
+            give back {ok: no, server: rne_server_state, processed: 0, transcript: [], errors: ["events are not a list"], message: "events are not a list"}
         end
         for each rne_event in rne_events
             set rne_result to dispatch_event(rne_server_state, rne_event)
             set rne_server_state to rne_result.server
             set rne_processed to rne_processed + 1
+            set rne_step_errors to []
             if rne_result.ok is no and length(rne_result.errors) is 0 then
-                set rne_errors to push(rne_errors, rne_result.message)
+                set rne_step_errors to push(rne_step_errors, rne_result.message)
             end
             for each rne_problem in rne_result.errors
-                set rne_errors to push(rne_errors, rne_problem)
+                set rne_step_errors to push(rne_step_errors, rne_problem)
+            end
+            for each rne_problem in rne_step_errors
+                set rne_errors to push(rne_errors, "step " + to_text(rne_processed) + ": " + rne_problem)
             end
             set rne_collected to collect_output(rne_server_state)
             set rne_server_state to rne_collected.server
@@ -989,56 +1531,33 @@ module RbRedis
                 set rne_transcript to push(rne_transcript, {step: rne_processed, client: rne_chunk.id, data: rne_chunk.data})
             end
         end
-        give back {ok: length(rne_errors) is 0, server: rne_server_state, processed: rne_processed, transcript: rne_transcript, errors: rne_errors}
+        set rne_message to ""
+        if length(rne_errors) > 0 then
+            set rne_message to join(rne_errors, "; ")
+        end
+        give back {ok: length(rne_errors) is 0, server: rne_server_state, processed: rne_processed, transcript: rne_transcript, errors: rne_errors, message: rne_message}
     end
-
     to execute_text(ext_server, ext_id, ext_data)
         set ext_fed to feed_client(ext_server, ext_id, ext_data)
         if ext_fed.ok is no then
             give back {ok: no, server: ext_fed.server, response: "", executed: 0, errors: ext_fed.errors, message: ext_fed.message}
         end
         set ext_taken to take_output(ext_fed.server, ext_id)
+        if length(ext_fed.errors) > 0 then
+            give back {ok: no, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: join(ext_fed.errors, "; ")}
+        end
         give back {ok: yes, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ""}
     end
-
     to listener_supported(lsu_marker)
         give back {ok: yes, supported: no, message: "Redblue v0.8.0 exposes no TCP bind, listen, or accept API"}
     end
-
     to listen(lst_port)
-        give back {
-            ok: no,
-            supported: no,
-            blocked_by_core: yes,
-            listener: nothing,
-            port: lst_port,
-            message: "TCP listener API is unavailable in Redblue v0.8.0; drive the event loop with accept/data/close events recorded as REDIS-001"
-        }
+        give back {ok: no, supported: no, blocked_by_core: yes, listener: nothing, port: lst_port, message: "TCP listener API is unavailable in Redblue v0.8.0; drive the event loop with accept/data/close events recorded as REDIS-001"}
     end
-
     to usage(usg_marker)
-        set usg_lines to [
-            SERVER_NAME + " - RESP2 key-value server with a deterministic multi-client event loop",
-            "",
-            "Usage:",
-            "  rb run src/rb-redis.rb --events FILE",
-            "  rb run src/rb-redis.rb --command TEXT",
-            "  rb run src/rb-redis.rb --listen PORT",
-            "  rb run src/rb-redis.rb --help",
-            "",
-            "Options:",
-            "  --events FILE    run a JSON list of accept/data/close events",
-            "  --command TEXT   run one command for client 1 and print the RESP reply",
-            "  --listen PORT    report the core TCP listener limitation",
-            "  --help           show this help",
-            "",
-            "Events are objects such as {\"kind\":\"accept\",\"client\":1},",
-            "{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"}, and",
-            "{\"kind\":\"close\",\"client\":1}. See README.md for the wire format."
-        ]
+        set usg_lines to [SERVER_NAME + " - RESP2 key-value server with a deterministic multi-client event loop", "", "Usage:", "  rb run src/rb-redis.rb --events FILE", "  rb run src/rb-redis.rb --command TEXT", "  rb run src/rb-redis.rb --listen PORT", "  rb run src/rb-redis.rb --help", "", "Options:", "  --events FILE    run a JSON list of accept/data/close events", "  --command TEXT   run one command for client 1 and print the RESP reply", "  --listen PORT    report the core TCP listener limitation", "  --help           show this help", "", "Events are objects such as {\"kind\":\"accept\",\"client\":1},", "{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"}, and", "{\"kind\":\"close\",\"client\":1}. See README.md for the wire format."]
         give back join(usg_lines, "\n")
     end
-
     to read_file_text(rft_path)
         set rft_text to ""
         try
@@ -1048,7 +1567,6 @@ module RbRedis
         end
         give back {ok: yes, text: rft_text, message: ""}
     end
-
     to run_command(rmc_arguments)
         if not is_list(rmc_arguments) then
             give back {ok: no, output: "", message: "arguments must be a list", server: nothing, transcript: []}
@@ -1075,19 +1593,39 @@ module RbRedis
             if length(rmc_arguments) < 2 then
                 give back {ok: no, output: "", message: "--command needs command text", server: nothing, transcript: []}
             end
+            set rmc_chunks to []
+            set rmc_current to []
+            set rmc_i to 1
+            while rmc_i < length(rmc_arguments)
+                set rmc_argument to rmc_arguments[rmc_i]
+                if rmc_argument is "--command" then
+                    if length(rmc_current) > 0 then
+                        set rmc_chunks to push(rmc_chunks, rmc_current)
+                    end
+                    set rmc_current to []
+                else
+                    set rmc_current to push(rmc_current, rmc_argument)
+                end
+                set rmc_i to rmc_i + 1
+            end
+            if length(rmc_current) > 0 then
+                set rmc_chunks to push(rmc_chunks, rmc_current)
+            end
+            if length(rmc_chunks) is 0 then
+                give back {ok: no, output: "", message: "--command needs command text", server: nothing, transcript: []}
+            end
             set rmc_server to new_server(0)
             set rmc_accepted to accept_client(rmc_server, 1)
             set rmc_server to rmc_accepted.server
-            set rmc_line to ""
-            set rmc_i to 1
-            while rmc_i < length(rmc_arguments)
-                if rmc_i > 1 then
-                    set rmc_line to rmc_line + " "
+            set rmc_payload to ""
+            for each rmc_chunk in rmc_chunks
+                if length(rmc_chunk) is 1 then
+                    set rmc_payload to rmc_payload + arg_text(rmc_chunk[0]) + "\n"
+                else
+                    set rmc_payload to rmc_payload + encode_command(rmc_chunk)
                 end
-                set rmc_line to rmc_line + rmc_arguments[rmc_i]
-                set rmc_i to rmc_i + 1
             end
-            set rmc_ran to execute_text(rmc_server, 1, rmc_line + "\n")
+            set rmc_ran to execute_text(rmc_server, 1, rmc_payload)
             give back {ok: rmc_ran.ok, output: rmc_ran.response, message: rmc_ran.message, server: rmc_ran.server, transcript: []}
         end
         if rmc_first is "--events" or rmc_first is "events" or rmc_first is "--script" or rmc_first is "script" then
@@ -1116,23 +1654,23 @@ module RbRedis
             for each rmc_chunk in rmc_run.transcript
                 set rmc_output to rmc_output + rmc_chunk.data
             end
-            give back {ok: rmc_run.ok, output: rmc_output, message: "", server: rmc_run.server, transcript: rmc_run.transcript, errors: rmc_run.errors}
+            give back {ok: rmc_run.ok, output: rmc_output, message: rmc_run.message, server: rmc_run.server, transcript: rmc_run.transcript, errors: rmc_run.errors}
         end
         give back {ok: no, output: "", message: "unknown option: " + rmc_first + ". Try --help.", server: nothing, transcript: []}
     end
-
     to main(mnr_arguments)
         set mnr_result to run_command(mnr_arguments)
-        if mnr_result.ok is yes then
-            if mnr_result.output is not "" then
-                say mnr_result.output
+        if mnr_result.output is not "" then
+            say mnr_result.output
+        end
+        if mnr_result.ok is no then
+            set mnr_message to "Error: " + mnr_result.message
+            if mnr_result.message is "" then
+                set mnr_message to "Error: command failed"
             end
-        else
-            console.error("Error: " + mnr_result.message)
+            console.error(mnr_message)
         end
     end
-
     export all
 end
-
 RbRedis.main(sys.argv())

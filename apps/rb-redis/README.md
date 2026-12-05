@@ -3,7 +3,7 @@
 `rb-redis` is a pure-Redblue RESP2 key-value server with a deterministic,
 multi-client event loop. It parses the Redis wire protocol, keeps an in-memory
 keyspace, and multiplexes independent connection buffers through `accept`,
-`data`, and `close` events.
+`data`, `close`, `eof`, `tick`, and `shutdown` events.
 
 Slice 2 focuses on concurrent client handling. The event loop is pure user-space
 state, so tests can interleave commands from many clients without a real network
@@ -14,8 +14,12 @@ and without timing-dependent sleeps.
 - RESP2 command parser for multibulk arrays, bulk strings, simple strings,
   integers, null bulks, inline commands, quoted arguments, and pipelined input.
 - Incremental parsing: a partial frame stays buffered until the rest arrives.
-- Independent per-client input and output buffers with a configurable input
-  buffer limit.
+- Independent per-client input and output buffers with configurable input and
+  output buffer limits.
+- Connection admission control with a configurable maximum client count and
+  rejected-connection accounting.
+- Graceful `eof`/`half_close` draining, whole-server `shutdown` that flushes
+  every queued reply, and idle-client reaping driven by `tick` events.
 - Shared keyspace across all clients, automatic client ids, explicit closes,
   and clean rejection of data for disconnected clients.
 - Deterministic event loop that records a transcript of replies by event step
@@ -25,8 +29,10 @@ and without timing-dependent sleeps.
 - Counter commands: `INCR`, `DECR`, `INCRBY`, and `DECRBY`, including integer
   validation errors.
 - Connection commands: `PING`, `ECHO`, `CLIENT ID`, `CLIENT GETNAME`,
-  `CLIENT SETNAME`, `COMMAND`, `INFO`, `SELECT`, and `QUIT`.
-- Globbing `KEYS` patterns with `*`, `?`, and literal matching.
+  `CLIENT SETNAME`, `CLIENT LIST`, `CLIENT INFO`, `CLIENT KILL`, `COMMAND`,
+  `INFO`, `SELECT`, and `QUIT`.
+- Redis-compatible globbing in `KEYS` with `*`, `?`, bracket classes
+  (`[abc]`, `[^abc]`, `[a-z]`), and backslash escaping.
 - CLI event replay from JSON for reproducible multi-client scripts.
 
 ## Layout
@@ -53,22 +59,29 @@ rb run src/rb-redis.rb --events events.json
 rb run src/rb-redis.rb --listen 6379
 ```
 
-`--command TEXT` accepts either one shell argument or several:
+`--command TEXT` accepts either one shell argument or several. A single
+argument is parsed as inline command text; two or more arguments are encoded
+directly as one RESP multibulk command, so spaces and empty values are
+preserved. Repeating `--command` pipelines several commands against one server:
 
 ```sh
-rb run src/rb-redis.rb --command SET greeting hello
-rb run src/rb-redis.rb --command GET greeting
+rb run src/rb-redis.rb --command SET greeting "hello world"
+rb run src/rb-redis.rb --command SET blank ""
+rb run src/rb-redis.rb --command SET greeting "hello world" --command GET greeting
 ```
 
-Each invocation starts a fresh in-memory server, so the two commands above do
-not share state. Use an event file to script a sequence of commands against one
+Each invocation starts a fresh in-memory server, so separate invocations do not
+share state. Use an event file to script a sequence of commands against one
 server.
 
 ## Event files
 
 An event file is a JSON list. `accept` creates a connection, `data` feeds bytes
-to one client, and `close` removes it. `client` is optional for `accept`; when
-omitted the server assigns the next id.
+to one client, `close` removes it, `eof` drains queued replies and closes
+gracefully, `tick` advances the logical clock and reaps idle clients, and
+`shutdown` flushes every client and stops accepting connections. `client` is
+optional for `accept`; when omitted the server assigns the next id. Any event
+may carry a numeric `now` field, which becomes the server clock for that event.
 
 ```json
 [
@@ -76,7 +89,8 @@ omitted the server assigns the next id.
   {"kind": "accept", "client": 2},
   {"kind": "data", "client": 1, "data": "SET greeting hello\r\nPING\r\n"},
   {"kind": "data", "client": 2, "data": "GET greeting\r\n"},
-  {"kind": "close", "client": 1}
+  {"kind": "tick", "now": 30},
+  {"kind": "eof", "client": 1}
 ]
 ```
 
@@ -87,8 +101,11 @@ stream, so the two successful commands in the example produce:
 +OK\r\n+PONG\r\n$5\r\nhello\r\n
 ```
 
-Unknown event kinds, duplicate accepts, and data for missing clients are
-reported as errors without stopping the rest of the script.
+Unknown event kinds, duplicate accepts, malformed protocol data, and data for
+missing clients are reported as errors without stopping the rest of the script.
+Each error names the failing event step, and the CLI still prints the partial
+RESP output produced before the failure. Redblue has no process-exit API, so the
+CLI prints a diagnostic but cannot return a non-zero exit code (see `REDIS-003`).
 
 ## Module API
 
@@ -110,16 +127,20 @@ Important functions:
 
 | Function | Result |
 | --- | --- |
-| `new_server(marker)` | empty server state |
-| `accept_client(server, id)` | `{ok, server, client, message}` |
-| `close_client(server, id)` | `{ok, server, client, message}` |
+| `new_server(marker)` | empty server state with default limits |
+| `configure_server(server, options)` | validate and apply `max_input`, `max_output`, `max_clients`, `idle_timeout` |
+| `accept_client(server, id)` | `{ok, server, client, message}` with admission control |
+| `close_client(server, id)` | `{ok, server, client, message}` immediate close |
+| `request_close(server, id)` | mark a client closing so queued output flushes first |
 | `feed_client(server, id, data)` | `{ok, server, executed, errors, message}` |
 | `drain_client(server, id)` | parses all complete buffered commands |
 | `take_output(server, id)` | `{server, data, message}` and clears one buffer |
 | `collect_output(server)` | `{server, chunks}` for every non-empty buffer |
 | `execute_text(server, id, data)` | feed plus take-output convenience |
-| `dispatch_event(server, event)` | handle one accept/data/close/tick event |
+| `dispatch_event(server, event)` | handle one accept/data/close/eof/tick/shutdown event |
 | `run_events(server, events)` | `{ok, server, processed, transcript, errors}` |
+| `shutdown_server(server)` | mark every client closing and reject future accepts |
+| `reap_idle_clients(server)` | close clients idle past `idle_timeout` at the current clock |
 | `parse_command(raw)` | `{ok, need_more, consumed, command, message}` |
 | `encode_simple(text)` | RESP simple string |
 | `encode_error(text)` | RESP error |
@@ -175,6 +196,13 @@ order supplied, drains every complete command available to a client, then
 collects output. This makes multi-client tests reproducible without threads,
 select loops, or timing races.
 
+Production-hardening controls are all deterministic value state. `max_clients`
+rejects new connections once full, `max_output` closes a client that produces
+too much queued output, `idle_timeout` reaps clients whose last activity is old
+at the current event clock, and `shutdown` performs a final flush before the
+server refuses further accepts. `CLIENT LIST`, `CLIENT INFO`, and `CLIENT KILL`
+expose and manage the same connection table.
+
 ## Tests
 
 From `apps/rb-redis`:
@@ -184,11 +212,14 @@ rb test
 ```
 
 The suite covers RESP encoding and parsing, every incomplete-prefix boundary,
-malformed frames, string and counter commands, globbing, multi-client shared
-state, independent output buffers, partial and pipelined commands, automatic
-client ids, duplicate and orphan handling, event transcripts, input buffer
-limits, clean `QUIT`, metadata commands, listener capability, and the CLI event
-replay path.
+malformed frames, string and counter commands, globbing classes and escaping,
+multi-client shared state, independent output buffers, partial and pipelined
+commands, automatic client ids, duplicate and orphan handling, event
+transcripts, input buffer limits, clean `QUIT`, metadata commands, admission
+control, output backpressure, idle reaping, graceful `eof` and `shutdown`,
+client management, case-insensitive `CLIENT KILL`, integer limit validation,
+listener capability, and the CLI event replay path including partial-output
+diagnostics.
 
 ## Core limitations
 
