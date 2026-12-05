@@ -580,3 +580,59 @@ test "multibyte bulk payloads pipeline without corrupting offsets"
     expect ran.executed to be 2
     expect ran.response to be "+OK\r\n$5\r\nhéll\r\n"
 end
+
+test "interleaved partial frames stay isolated per client"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set first to RbRedis.feed_client(server, 1, "SET shared va")
+    expect first.executed to be 0
+    set server to first.server
+    set probe to RbRedis.feed_client(server, 2, "GET shared\r\n")
+    expect probe.executed to be 1
+    set server to probe.server
+    set probe_out to RbRedis.take_output(server, 2)
+    expect probe_out.data to be "$-1\r\n"
+    set server to probe_out.server
+    set second to RbRedis.feed_client(server, 1, "lue\r\nGET shared\r\n")
+    expect second.executed to be 2
+    set server to second.server
+    set one_out to RbRedis.take_output(server, 1)
+    expect one_out.data to be "+OK\r\n$5\r\nvalue\r\n"
+    set server to one_out.server
+    set see to RbRedis.execute_text(server, 2, "GET shared\r\n")
+    expect see.response to be "$5\r\nvalue\r\n"
+end
+
+test "event loop preserves per-client ordering across pipelined bursts"
+    import RbRedis
+    set events to [
+        {kind: "accept", client: 1},
+        {kind: "accept", client: 2},
+        {kind: "data", client: 1, data: "SET a 1\r\nINCR a\r\nGET a\r\n"},
+        {kind: "data", client: 2, data: "GET a\r\nSET b 2\r\nGET b\r\n"},
+        {kind: "data", client: 1, data: "MGET a b\r\n"},
+        {kind: "close", client: 2},
+        {kind: "data", client: 1, data: "DBSIZE\r\n"}
+    ]
+    set result to RbRedis.run_events(RbRedis.new_server(0), events)
+    expect result.ok to be yes
+    expect result.processed to be 7
+    expect length(result.transcript) to be 4
+    expect result.transcript[0].step to be 3
+    expect result.transcript[0].client to be 1
+    expect result.transcript[0].data to be "+OK\r\n:2\r\n$1\r\n2\r\n"
+    expect result.transcript[1].step to be 4
+    expect result.transcript[1].client to be 2
+    expect result.transcript[1].data to be "$1\r\n2\r\n+OK\r\n$1\r\n2\r\n"
+    expect result.transcript[2].step to be 5
+    expect result.transcript[2].client to be 1
+    expect result.transcript[2].data to be "*2\r\n$1\r\n2\r\n$1\r\n2\r\n"
+    expect result.transcript[3].step to be 7
+    expect result.transcript[3].client to be 1
+    expect result.transcript[3].data to be ":2\r\n"
+    expect result.server.stats.commands to be 8
+    expect result.server.stats.closed to be 1
+    expect length(result.server.clients) to be 1
+end
