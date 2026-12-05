@@ -20,6 +20,17 @@ module RbAuthCrypto
         [48491, 64321, 55723, 8067],
         [8569, 4990, 52505, 23520]
     ]
+    constant RC_ARGON2_MIN_TIME to 1
+    constant RC_ARGON2_MAX_TIME to 64
+    constant RC_ARGON2_MIN_MEMORY to 8
+    constant RC_ARGON2_MAX_MEMORY to 262144
+    constant RC_ARGON2_MIN_PARALLELISM to 1
+    constant RC_ARGON2_MAX_PARALLELISM to 16
+    constant RC_ARGON2_MIN_HASH to 4
+    constant RC_ARGON2_MAX_HASH to 1024
+    constant RC_ARGON2_MIN_SALT to 8
+    constant RC_ARGON2_MAX_SALT to 64
+    constant RC_PHC_MAX_LENGTH to 512
     constant RC_SIGMA to [
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
@@ -774,6 +785,83 @@ module RbAuthCrypto
         give back rc_diff is 0
     end
 
+    to rc_is_hex(value)
+        if not is_text(value) then
+            give back no
+        end
+        if length(value) mod 2 is not 0 then
+            give back no
+        end
+        set ih_i to 0
+        while ih_i < length(value)
+            if text.index_of("0123456789abcdefABCDEF", text.slice(value, ih_i, 1)) is nothing then
+                give back no
+            end
+            set ih_i to ih_i + 1
+        end
+        give back yes
+    end
+
+    to rc_validate_argon2_cost(time_cost, memory_cost, parallelism)
+        if not is_number(time_cost) or not is_number(memory_cost) or not is_number(parallelism) then
+            give back {ok: no, error: "argon2 cost parameters must be numbers"}
+        end
+        if floor(time_cost) is not time_cost or floor(memory_cost) is not memory_cost or floor(parallelism) is not parallelism then
+            give back {ok: no, error: "argon2 cost parameters must be integers"}
+        end
+        if time_cost < RC_ARGON2_MIN_TIME or time_cost > RC_ARGON2_MAX_TIME then
+            give back {ok: no, error: "argon2 time cost out of range"}
+        end
+        if memory_cost < RC_ARGON2_MIN_MEMORY or memory_cost > RC_ARGON2_MAX_MEMORY then
+            give back {ok: no, error: "argon2 memory cost out of range"}
+        end
+        if parallelism < RC_ARGON2_MIN_PARALLELISM or parallelism > RC_ARGON2_MAX_PARALLELISM then
+            give back {ok: no, error: "argon2 parallelism out of range"}
+        end
+        if memory_cost < 8 * parallelism then
+            give back {ok: no, error: "argon2 memory must be at least 8 KiB per lane"}
+        end
+        give back {ok: yes}
+    end
+
+    to rc_validate_argon2_params(time_cost, memory_cost, parallelism, hash_length)
+        set ap_cost to rc_validate_argon2_cost(time_cost, memory_cost, parallelism)
+        if ap_cost.ok is no then
+            give back ap_cost
+        end
+        if not is_number(hash_length) then
+            give back {ok: no, error: "argon2 hash length must be an integer"}
+        end
+        if floor(hash_length) is not hash_length then
+            give back {ok: no, error: "argon2 hash length must be an integer"}
+        end
+        if hash_length < RC_ARGON2_MIN_HASH or hash_length > RC_ARGON2_MAX_HASH then
+            give back {ok: no, error: "argon2 hash length out of range"}
+        end
+        give back {ok: yes}
+    end
+
+    to rc_validate_argon2_salt(salt_bytes)
+        if not is_list(salt_bytes) then
+            give back {ok: no, error: "argon2 salt must be bytes"}
+        end
+        if length(salt_bytes) < RC_ARGON2_MIN_SALT or length(salt_bytes) > RC_ARGON2_MAX_SALT then
+            give back {ok: no, error: "argon2 salt length out of range"}
+        end
+        give back {ok: yes}
+    end
+
+    to rc_hmac_sha256_verify_hex(key, message, expected_hex)
+        if not is_text(expected_hex) or length(expected_hex) is not 64 then
+            give back no
+        end
+        if not rc_is_hex(expected_hex) then
+            give back no
+        end
+        set hv_actual to lowercase(rc_hmac_sha256_hex(key, message))
+        give back rc_constant_time_equal(bytes.from_text(hv_actual), bytes.from_text(lowercase(expected_hex)))
+    end
+
     to rc_random_bytes(count)
         set rr_out to []
         while length(rr_out) < count
@@ -835,31 +923,81 @@ module RbAuthCrypto
     end
 
     to rc_parse_phc(encoded)
-        if not ends_with(encoded, "") then
+        if not is_text(encoded) then
+            give back {ok: no, error: "invalid encoded hash"}
+        end
+        if length(encoded) < 8 or length(encoded) > RC_PHC_MAX_LENGTH then
+            give back {ok: no, error: "invalid encoded hash"}
+        end
+        if not starts_with(encoded, "$") then
             give back {ok: no, error: "invalid encoded hash"}
         end
         set pp_parts to split(encoded, "$")
-        if length(pp_parts) < 6 then
+        if length(pp_parts) is not 6 then
             give back {ok: no, error: "invalid encoded hash"}
         end
         set pp_algorithm to pp_parts[1]
+        if pp_algorithm is not "argon2id" and pp_algorithm is not "argon2i" and pp_algorithm is not "argon2d" then
+            give back {ok: no, error: "unsupported algorithm"}
+        end
         set pp_version to pp_parts[2]
+        if pp_version is not "v=19" then
+            give back {ok: no, error: "unsupported version"}
+        end
         set pp_parameters to pp_parts[3]
         set pp_salt to pp_parts[4]
         set pp_hash to pp_parts[5]
+        if pp_salt is "" or pp_hash is "" then
+            give back {ok: no, error: "invalid encoded hash"}
+        end
         set pp_fields to split(pp_parameters, ",")
         set pp_values to {m: 0, t: 0, p: 0}
+        set pp_seen_m to no
+        set pp_seen_t to no
+        set pp_seen_p to no
         for each pp_field in pp_fields
             set pp_pair to split(pp_field, "=")
-            if length(pp_pair) is 2 then
-                if pp_pair[0] is "m" then
-                    set pp_values.m to floor(to_number(pp_pair[1]))
-                else if pp_pair[0] is "t" then
-                    set pp_values.t to floor(to_number(pp_pair[1]))
-                else if pp_pair[0] is "p" then
-                    set pp_values.p to floor(to_number(pp_pair[1]))
-                end
+            if length(pp_pair) is not 2 then
+                give back {ok: no, error: "invalid parameters"}
             end
+            set pp_key to pp_pair[0]
+            set pp_number to 0
+            try
+                set pp_number to to_number(pp_pair[1])
+            catch pp_error
+                give back {ok: no, error: "invalid parameters"}
+            end
+            if not is_number(pp_number) or floor(pp_number) is not pp_number or pp_number < 0 then
+                give back {ok: no, error: "invalid parameters"}
+            end
+            if pp_key is "m" then
+                if pp_seen_m is yes then
+                    give back {ok: no, error: "duplicate parameter"}
+                end
+                set pp_seen_m to yes
+                set pp_values.m to pp_number
+            else if pp_key is "t" then
+                if pp_seen_t is yes then
+                    give back {ok: no, error: "duplicate parameter"}
+                end
+                set pp_seen_t to yes
+                set pp_values.t to pp_number
+            else if pp_key is "p" then
+                if pp_seen_p is yes then
+                    give back {ok: no, error: "duplicate parameter"}
+                end
+                set pp_seen_p to yes
+                set pp_values.p to pp_number
+            else
+                give back {ok: no, error: "unsupported parameter"}
+            end
+        end
+        if pp_seen_m is no or pp_seen_t is no or pp_seen_p is no then
+            give back {ok: no, error: "missing parameter"}
+        end
+        set pp_cost to rc_validate_argon2_cost(pp_values.t, pp_values.m, pp_values.p)
+        if pp_cost.ok is no then
+            give back {ok: no, error: pp_cost.error}
         end
         give back {ok: yes, algorithm: pp_algorithm, version: pp_version, memory: pp_values.m, time: pp_values.t, parallelism: pp_values.p, salt: pp_salt, hash: pp_hash}
     end
@@ -878,7 +1016,25 @@ module RbAuthCrypto
         give back "$argon2id$v=19$m=" + to_text(floor(memory_cost)) + ",t=" + to_text(floor(time_cost)) + ",p=" + to_text(floor(parallelism)) + "$" + ph_salt_text + "$" + ph_hash_text
     end
 
+    to rc_argon2id_hash_checked(password_text, salt_bytes, time_cost, memory_cost, parallelism, hash_length)
+        if not is_text(password_text) then
+            give back {ok: no, error: "password must be text"}
+        end
+        set hc_params to rc_validate_argon2_params(time_cost, memory_cost, parallelism, hash_length)
+        if hc_params.ok is no then
+            give back hc_params
+        end
+        set hc_salt to rc_validate_argon2_salt(salt_bytes)
+        if hc_salt.ok is no then
+            give back hc_salt
+        end
+        give back {ok: yes, encoded: rc_argon2id_hash_bytes(password_text, salt_bytes, time_cost, memory_cost, parallelism, hash_length)}
+    end
+
     to rc_argon2id_verify(password, encoded)
+        if not is_text(password) then
+            give back {ok: no, error: "password must be text"}
+        end
         set pv_parsed to rc_parse_phc(encoded)
         if pv_parsed.ok is no then
             give back {ok: no, error: pv_parsed.error}
@@ -894,6 +1050,14 @@ module RbAuthCrypto
         catch pv_error
             give back {ok: no, error: "invalid encoded hash"}
         end
+        set pv_salt_check to rc_validate_argon2_salt(pv_salt)
+        if pv_salt_check.ok is no then
+            give back {ok: no, error: pv_salt_check.error}
+        end
+        set pv_params to rc_validate_argon2_params(pv_parsed.time, pv_parsed.memory, pv_parsed.parallelism, length(pv_expected))
+        if pv_params.ok is no then
+            give back {ok: no, error: pv_params.error}
+        end
         set pv_actual to rc_argon2id_bytes(password, pv_salt, pv_parsed.time, pv_parsed.memory, pv_parsed.parallelism, length(pv_expected))
         if rc_constant_time_equal(pv_actual, pv_expected) then
             give back {ok: yes, valid: yes}
@@ -903,6 +1067,33 @@ module RbAuthCrypto
 
     to rc_argon2id_check(password, encoded)
         give back rc_argon2id_verify(password, encoded).valid
+    end
+
+    to rc_argon2id_needs_rehash(encoded, time_cost, memory_cost, parallelism, hash_length)
+        set nr_parsed to rc_parse_phc(encoded)
+        if nr_parsed.ok is no then
+            give back {ok: no, needs_rehash: yes, error: nr_parsed.error}
+        end
+        if nr_parsed.algorithm is not "argon2id" then
+            give back {ok: no, needs_rehash: yes, error: "unsupported algorithm"}
+        end
+        set nr_params to rc_validate_argon2_params(time_cost, memory_cost, parallelism, hash_length)
+        if nr_params.ok is no then
+            give back {ok: no, needs_rehash: yes, error: nr_params.error}
+        end
+        if nr_parsed.time is not time_cost or nr_parsed.memory is not memory_cost or nr_parsed.parallelism is not parallelism then
+            give back {ok: yes, needs_rehash: yes, reason: "cost parameters changed"}
+        end
+        set nr_expected to []
+        try
+            set nr_expected to rc_base64url_decode(nr_parsed.hash)
+        catch nr_error
+            give back {ok: no, needs_rehash: yes, error: "invalid encoded hash"}
+        end
+        if length(nr_expected) is not hash_length then
+            give back {ok: yes, needs_rehash: yes, reason: "hash length changed"}
+        end
+        give back {ok: yes, needs_rehash: no, reason: "parameters current"}
     end
 
     export all

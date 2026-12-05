@@ -13,6 +13,89 @@ module RbAuthTokens
         give back {version: RT_VERSION, tokens: []}
     end
 
+    to rt_family_revoked(store, family)
+        import RbAuthCrypto
+        set fr_i to 0
+        while fr_i < length(store.tokens)
+            if store.tokens[fr_i].family is family and store.tokens[fr_i].status is "revoked" then
+                give back yes
+            end
+            set fr_i to fr_i + 1
+        end
+        give back no
+    end
+
+    to rt_valid_hash(token_hash)
+        import RbAuthCrypto
+        if not is_text(token_hash) then
+            give back no
+        end
+        if length(token_hash) is not 64 then
+            give back no
+        end
+        give back RbAuthCrypto.rc_is_hex(token_hash)
+    end
+
+    to rt_validate_store(store)
+        import RbAuthCrypto
+        if not is_record(store) then
+            give back {ok: no, error: "refresh store must be a record"}
+        end
+        if store.version is not RT_VERSION then
+            give back {ok: no, error: "unsupported refresh store version"}
+        end
+        if not is_list(store.tokens) then
+            give back {ok: no, error: "refresh token list must be a list"}
+        end
+        set vs_hashes to []
+        set vs_i to 0
+        while vs_i < length(store.tokens)
+            set vs_record to store.tokens[vs_i]
+            if not is_record(vs_record) then
+                give back {ok: no, error: "refresh token record must be a record"}
+            end
+            if not rt_valid_hash(vs_record.hash) then
+                give back {ok: no, error: "invalid refresh token hash"}
+            end
+            if not is_text(vs_record.family) or vs_record.family is "" then
+                give back {ok: no, error: "invalid refresh token family"}
+            end
+            if not is_text(vs_record.user) or vs_record.user is "" then
+                give back {ok: no, error: "invalid refresh token user"}
+            end
+            if not is_number(vs_record.issued_at) or not is_number(vs_record.expires_at) then
+                give back {ok: no, error: "invalid refresh token timestamps"}
+            end
+            if not is_number(vs_record.used_at) or not is_number(vs_record.revoked_at) then
+                give back {ok: no, error: "invalid refresh token lifecycle timestamps"}
+            end
+            if not is_number(vs_record.generation) then
+                give back {ok: no, error: "invalid refresh token generation"}
+            end
+            if floor(vs_record.generation) is not vs_record.generation or vs_record.generation < 1 then
+                give back {ok: no, error: "invalid refresh token generation"}
+            end
+            if vs_record.status is not "active" and vs_record.status is not "used" and vs_record.status is not "revoked" then
+                give back {ok: no, error: "invalid refresh token status"}
+            end
+            if not is_text(vs_record.replaced_by) then
+                give back {ok: no, error: "invalid replaced_by value"}
+            end
+            set vs_seen to no
+            for each vs_hash in vs_hashes
+                if vs_hash is vs_record.hash then
+                    set vs_seen to yes
+                end
+            end
+            if vs_seen is yes then
+                give back {ok: no, error: "duplicate refresh token hash"}
+            end
+            append("vs_hashes", vs_record.hash)
+            set vs_i to vs_i + 1
+        end
+        give back {ok: yes}
+    end
+
     to rt_hash(raw_token)
         import RbAuthCrypto
         give back hash.sha256(bytes.from_text(raw_token))
@@ -73,9 +156,18 @@ module RbAuthTokens
 
     to rt_issue(store, family, user, now, ttl_seconds, raw_token)
         import RbAuthCrypto
+        if not is_text(user) or user is "" then
+            give back {ok: no, error: "refresh token user must not be empty", store: store}
+        end
+        if not is_number(now) or not is_number(ttl_seconds) then
+            give back {ok: no, error: "refresh token timestamps must be numbers", store: store}
+        end
         set ri_family to family
         if not is_text(ri_family) or ri_family is "" then
             set ri_family to rt_new_family()
+        end
+        if rt_family_revoked(store, ri_family) then
+            give back {ok: no, error: "refresh token family revoked", store: store}
         end
         set ri_raw to raw_token
         if not is_text(ri_raw) or ri_raw is "" then
@@ -128,6 +220,9 @@ module RbAuthTokens
         if rv_record.status is "used" then
             give back {ok: no, valid: no, reason: "refresh token already used", record: rv_record}
         end
+        if is_number(now) and rv_record.issued_at > now then
+            give back {ok: no, valid: no, reason: "refresh token issued in the future", record: rv_record}
+        end
         if rv_record.expires_at > 0 and rv_record.expires_at <= now then
             give back {ok: no, valid: no, reason: "refresh token expired", record: rv_record}
         end
@@ -175,6 +270,61 @@ module RbAuthTokens
         }
         set rv_result to rt_update_token(store, rv_record.hash, rv_updated)
         give back {ok: yes, store: rv_result.store, revoked: yes, record: rv_updated}
+    end
+
+    to rt_revoke_hash(store, token_hash, now)
+        import RbAuthCrypto
+        if not rt_valid_hash(token_hash) then
+            give back {ok: no, error: "invalid refresh token hash", store: store, revoked: no}
+        end
+        set rh_found to rt_find_hash(store, token_hash)
+        if rh_found.ok is no then
+            give back {ok: no, error: rh_found.error, store: store, revoked: no}
+        end
+        set rh_record to rh_found.record
+        if rh_record.status is "revoked" then
+            give back {ok: yes, store: store, revoked: no, record: rh_record}
+        end
+        set rh_updated to {
+            hash: rh_record.hash,
+            family: rh_record.family,
+            user: rh_record.user,
+            issued_at: rh_record.issued_at,
+            expires_at: rh_record.expires_at,
+            used_at: rh_record.used_at,
+            revoked_at: floor(now),
+            replaced_by: rh_record.replaced_by,
+            generation: rh_record.generation,
+            status: "revoked"
+        }
+        set rh_result to rt_update_token(store, rh_record.hash, rh_updated)
+        give back {ok: yes, store: rh_result.store, revoked: yes, record: rh_updated}
+    end
+
+    to rt_revoke_all(store, now)
+        import RbAuthCrypto
+        set ra_count to 0
+        set ra_tokens to []
+        for each ra_record in store.tokens
+            if ra_record.status is not "revoked" then
+                append("ra_tokens", {
+                    hash: ra_record.hash,
+                    family: ra_record.family,
+                    user: ra_record.user,
+                    issued_at: ra_record.issued_at,
+                    expires_at: ra_record.expires_at,
+                    used_at: ra_record.used_at,
+                    revoked_at: floor(now),
+                    replaced_by: ra_record.replaced_by,
+                    generation: ra_record.generation,
+                    status: "revoked"
+                })
+                set ra_count to ra_count + 1
+            else
+                append("ra_tokens", ra_record)
+            end
+        end
+        give back {ok: yes, store: {version: RT_VERSION, tokens: ra_tokens}, revoked: ra_count}
     end
 
     to rt_revoke_family(store, family, now)
@@ -242,6 +392,12 @@ module RbAuthTokens
         if rr_record.status is "used" then
             set rr_revoked to rt_revoke_family(store, rr_record.family, now)
             give back {ok: no, error: "refresh token reuse detected", store: rr_revoked.store, reuse: yes, family: rr_record.family}
+        end
+        if not is_number(now) or not is_number(ttl_seconds) then
+            give back {ok: no, error: "refresh token timestamps must be numbers", store: store, reuse: no}
+        end
+        if rr_record.issued_at > floor(now) then
+            give back {ok: no, error: "refresh token issued in the future", store: store, reuse: no}
         end
         if rr_record.expires_at > 0 and rr_record.expires_at <= now then
             give back {ok: no, error: "refresh token expired", store: store, reuse: no}
@@ -398,11 +554,17 @@ module RbAuthTokens
 
     to rt_from_json(text_value)
         import RbAuthCrypto
+        set rf_store to {}
         try
-            give back {ok: yes, store: json.parse(text_value)}
+            set rf_store to json.parse(text_value)
         catch rt_error
             give back {ok: no, error: "invalid refresh store json"}
         end
+        set rf_check to rt_validate_store(rf_store)
+        if rf_check.ok is no then
+            give back {ok: no, error: rf_check.error}
+        end
+        give back {ok: yes, store: rf_store}
     end
 
     export all

@@ -11,6 +11,42 @@ import RbAuthCrypto
 module RbAuthKeys
     constant RK_VERSION to 1
     constant RK_TOKEN_PREFIX to "rbk1"
+    constant RK_MAX_KEY_ID to 128
+
+    to rk_valid_key_id(key_id)
+        import RbAuthCrypto
+        if not is_text(key_id) then
+            give back no
+        end
+        if key_id is "" or length(key_id) > RK_MAX_KEY_ID then
+            give back no
+        end
+        if trim(key_id) is not key_id then
+            give back no
+        end
+        if contains(key_id, ".") or contains(key_id, "|") or contains(key_id, "$") or contains(key_id, ",") then
+            give back no
+        end
+        set vi_i to 0
+        while vi_i < length(key_id)
+            if text.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-:", text.slice(key_id, vi_i, 1)) is nothing then
+                give back no
+            end
+            set vi_i to vi_i + 1
+        end
+        give back yes
+    end
+
+    to rk_valid_secret(secret_hex)
+        import RbAuthCrypto
+        if not RbAuthCrypto.rc_is_hex(secret_hex) then
+            give back no
+        end
+        if length(secret_hex) < 32 then
+            give back no
+        end
+        give back yes
+    end
 
     to rk_now_or(now, fallback)
         import RbAuthCrypto
@@ -18,6 +54,28 @@ module RbAuthKeys
             give back now
         end
         give back fallback
+    end
+
+    to rk_valid_time(now)
+        import RbAuthCrypto
+        if not is_number(now) then
+            give back {ok: no, error: "timestamp must be a number"}
+        end
+        if now < 0 then
+            give back {ok: no, error: "timestamp must not be negative"}
+        end
+        give back {ok: yes, value: floor(now)}
+    end
+
+    to rk_valid_span(seconds, label)
+        import RbAuthCrypto
+        if not is_number(seconds) then
+            give back {ok: no, error: label + " must be a number"}
+        end
+        if seconds < 0 then
+            give back {ok: no, error: label + " must not be negative"}
+        end
+        give back {ok: yes, value: floor(seconds)}
     end
 
     to rk_new_ring()
@@ -63,13 +121,20 @@ module RbAuthKeys
         if key_id is "" then
             give back {ok: no, error: "key id must not be empty", ring: ring}
         end
+        if not rk_valid_key_id(key_id) then
+            give back {ok: no, error: "invalid key id: " + key_id, ring: ring}
+        end
         if rk_find(ring, key_id).ok is yes then
             give back {ok: no, error: "duplicate key id: " + key_id, ring: ring}
         end
-        if not is_text(secret_hex) or length(secret_hex) < 32 then
+        if not rk_valid_secret(secret_hex) then
             give back {ok: no, error: "secret must be at least 16 hex bytes", ring: ring}
         end
-        set ra_key to rk_key_record(key_id, secret_hex, "active", rk_now_or(now, 0), "")
+        set ra_time to rk_valid_time(now)
+        if ra_time.ok is no then
+            give back {ok: no, error: ra_time.error, ring: ring}
+        end
+        set ra_key to rk_key_record(key_id, secret_hex, "active", ra_time.value, "")
         set ra_keys to []
         for each ra_existing in ring.keys
             set ra_updated to ra_existing
@@ -115,20 +180,28 @@ module RbAuthKeys
 
     to rk_rotate(ring, new_id, secret_hex, now, overlap_seconds)
         import RbAuthCrypto
-        set rr_now to rk_now_or(now, 0)
+        set rr_time to rk_valid_time(now)
+        if rr_time.ok is no then
+            give back {ok: no, error: rr_time.error, ring: ring}
+        end
+        set rr_span to rk_valid_span(overlap_seconds, "overlap")
+        if rr_span.ok is no then
+            give back {ok: no, error: rr_span.error, ring: ring}
+        end
+        set rr_now to rr_time.value
         if new_id is "" then
             give back {ok: no, error: "key id must not be empty", ring: ring}
+        end
+        if not rk_valid_key_id(new_id) then
+            give back {ok: no, error: "invalid key id: " + new_id, ring: ring}
         end
         if rk_find(ring, new_id).ok is yes then
             give back {ok: no, error: "duplicate key id: " + new_id, ring: ring}
         end
-        if not is_text(secret_hex) or length(secret_hex) < 32 then
+        if not rk_valid_secret(secret_hex) then
             give back {ok: no, error: "secret must be at least 16 hex bytes", ring: ring}
         end
-        set rr_overlap to floor(overlap_seconds)
-        if rr_overlap < 0 then
-            set rr_overlap to 0
-        end
+        set rr_overlap to rr_span.value
         set rr_keys to []
         set rr_old_active to ring.active
         for each rr_key in ring.keys
@@ -151,6 +224,11 @@ module RbAuthKeys
         give back {ok: yes, ring: {version: RK_VERSION, active: new_id, keys: rr_keys}, key: rr_new, previous: rr_old_active}
     end
 
+    to rk_add_key_with_overlap(ring, key_id, secret_hex, now, overlap_seconds)
+        import RbAuthCrypto
+        give back rk_rotate(ring, key_id, secret_hex, now, overlap_seconds)
+    end
+
     to rk_activate(ring, key_id)
         import RbAuthCrypto
         set ra_found to rk_find(ring, key_id)
@@ -163,7 +241,15 @@ module RbAuthKeys
         set ra_keys to []
         for each ra_key in ring.keys
             if ra_key.id is key_id then
-                append("ra_keys", rk_with_status(ra_key, "active"))
+                append("ra_keys", {
+                    id: ra_key.id,
+                    secret: ra_key.secret,
+                    status: "active",
+                    created_at: ra_key.created_at,
+                    activated_at: ra_key.activated_at,
+                    expires_at: 0,
+                    rotated_from: ra_key.rotated_from
+                })
             else if ra_key.id is ring.active then
                 append("ra_keys", rk_with_status(ra_key, "retiring"))
             else
@@ -182,9 +268,13 @@ module RbAuthKeys
         if key_id is ring.active then
             give back {ok: no, error: "cannot retire the active key", ring: ring}
         end
-        set rt_grace to floor(grace_seconds)
-        if rt_grace < 0 then
-            set rt_grace to 0
+        set rt_time to rk_valid_time(now)
+        if rt_time.ok is no then
+            give back {ok: no, error: rt_time.error, ring: ring}
+        end
+        set rt_span to rk_valid_span(grace_seconds, "grace")
+        if rt_span.ok is no then
+            give back {ok: no, error: rt_span.error, ring: ring}
         end
         set rt_key to rk_with_status(rt_found.key, "retiring")
         set rt_key to {
@@ -193,7 +283,7 @@ module RbAuthKeys
             status: rt_key.status,
             created_at: rt_key.created_at,
             activated_at: rt_key.activated_at,
-            expires_at: rk_now_or(now, 0) + rt_grace,
+            expires_at: rt_time.value + rt_span.value,
             rotated_from: rt_key.rotated_from
         }
         give back rk_update_key(ring, key_id, rt_key)
@@ -205,6 +295,10 @@ module RbAuthKeys
         if rv_found.ok is no then
             give back {ok: no, error: rv_found.error, ring: ring}
         end
+        set rv_time to rk_valid_time(now)
+        if rv_time.ok is no then
+            give back {ok: no, error: rv_time.error, ring: ring}
+        end
         set rv_key to rk_with_status(rv_found.key, "revoked")
         set rv_key to {
             id: rv_key.id,
@@ -212,7 +306,7 @@ module RbAuthKeys
             status: rv_key.status,
             created_at: rv_key.created_at,
             activated_at: rv_key.activated_at,
-            expires_at: rk_now_or(now, 0),
+            expires_at: rv_time.value,
             rotated_from: rv_key.rotated_from
         }
         set rv_result to rk_update_key(ring, key_id, rv_key)
@@ -243,7 +337,11 @@ module RbAuthKeys
 
     to rk_prune(ring, now)
         import RbAuthCrypto
-        set rp_now to rk_now_or(now, 0)
+        set rp_time to rk_valid_time(now)
+        if rp_time.ok is no then
+            give back {ok: no, error: rp_time.error, ring: ring, removed: 0}
+        end
+        set rp_now to rp_time.value
         set rp_keys to []
         set rp_removed to 0
         for each rp_key in ring.keys
@@ -296,6 +394,9 @@ module RbAuthKeys
 
     to rk_sign_with(ring, key_id, message, now)
         import RbAuthCrypto
+        if not is_text(message) then
+            give back {ok: no, error: "message must be text"}
+        end
         set rs_found to rk_find(ring, key_id)
         if rs_found.ok is no then
             give back {ok: no, error: rs_found.error}
@@ -303,7 +404,14 @@ module RbAuthKeys
         if rs_found.key.status is not "active" then
             give back {ok: no, error: "key is not active: " + key_id}
         end
-        set rs_issued to rk_now_or(now, 0)
+        set rs_time to rk_valid_time(now)
+        if rs_time.ok is no then
+            give back {ok: no, error: rs_time.error}
+        end
+        set rs_issued to rs_time.value
+        if rs_found.key.expires_at > 0 and rs_issued >= rs_found.key.expires_at then
+            give back {ok: no, error: "key expired: " + key_id}
+        end
         set rs_canonical to rk_canonical(key_id, rs_issued, message)
         give back {
             ok: yes,
@@ -341,6 +449,12 @@ module RbAuthKeys
         catch rv_error
             give back {ok: no, valid: no, reason: "malformed timestamp"}
         end
+        if not is_number(rv_issued) or floor(rv_issued) is not rv_issued or rv_issued < 0 then
+            give back {ok: no, valid: no, reason: "malformed timestamp"}
+        end
+        if is_number(now) and rv_issued > floor(now) then
+            give back {ok: no, valid: no, reason: "token issued in the future"}
+        end
         set rv_found to rk_find(ring, rv_kid)
         if rv_found.ok is no then
             give back {ok: no, valid: no, reason: "unknown key"}
@@ -358,9 +472,6 @@ module RbAuthKeys
             if rv_age > max_age_seconds then
                 give back {ok: no, valid: no, reason: "token expired"}
             end
-            if rv_age < 0 then
-                give back {ok: no, valid: no, reason: "token issued in the future"}
-            end
         end
         give back {ok: yes, valid: yes, reason: "signature valid", kid: rv_kid, issued_at: rv_issued}
     end
@@ -370,6 +481,74 @@ module RbAuthKeys
         give back rk_verify(ring, token, message, now, max_age_seconds).valid
     end
 
+    to rk_validate_ring(ring)
+        import RbAuthCrypto
+        if not is_record(ring) then
+            give back {ok: no, error: "key ring must be a record"}
+        end
+        if ring.version is not RK_VERSION then
+            give back {ok: no, error: "unsupported key ring version"}
+        end
+        if not is_text(ring.active) then
+            give back {ok: no, error: "active key id must be text"}
+        end
+        if not is_list(ring.keys) then
+            give back {ok: no, error: "key list must be a list"}
+        end
+        set vr_ids to []
+        set vr_active_found to no
+        set vr_active_count to 0
+        set vr_i to 0
+        while vr_i < length(ring.keys)
+            set vr_key to ring.keys[vr_i]
+            if not is_record(vr_key) then
+                give back {ok: no, error: "key record must be a record"}
+            end
+            if not rk_valid_key_id(vr_key.id) then
+                give back {ok: no, error: "invalid key id"}
+            end
+            if not rk_valid_secret(vr_key.secret) then
+                give back {ok: no, error: "invalid key secret"}
+            end
+            if vr_key.status is not "active" and vr_key.status is not "retiring" and vr_key.status is not "revoked" then
+                give back {ok: no, error: "invalid key status"}
+            end
+            if not is_number(vr_key.created_at) or not is_number(vr_key.activated_at) or not is_number(vr_key.expires_at) then
+                give back {ok: no, error: "invalid key timestamps"}
+            end
+            if not is_text(vr_key.rotated_from) then
+                give back {ok: no, error: "invalid rotated_from value"}
+            end
+            set vr_seen to no
+            for each vr_id in vr_ids
+                if vr_id is vr_key.id then
+                    set vr_seen to yes
+                end
+            end
+            if vr_seen is yes then
+                give back {ok: no, error: "duplicate key id: " + vr_key.id}
+            end
+            append("vr_ids", vr_key.id)
+            if vr_key.status is "active" then
+                set vr_active_count to vr_active_count + 1
+            end
+            if vr_key.id is ring.active then
+                set vr_active_found to yes
+                if vr_key.status is not "active" then
+                    give back {ok: no, error: "active key is not marked active"}
+                end
+            end
+            set vr_i to vr_i + 1
+        end
+        if vr_active_count > 1 then
+            give back {ok: no, error: "key ring has multiple active keys"}
+        end
+        if ring.active is not "" and vr_active_found is no then
+            give back {ok: no, error: "active key is missing from the ring"}
+        end
+        give back {ok: yes}
+    end
+
     to rk_to_json(ring)
         import RbAuthCrypto
         give back json.stringify(ring)
@@ -377,11 +556,17 @@ module RbAuthKeys
 
     to rk_from_json(text_value)
         import RbAuthCrypto
+        set rj_ring to {}
         try
-            give back {ok: yes, ring: json.parse(text_value)}
+            set rj_ring to json.parse(text_value)
         catch rj_error
             give back {ok: no, error: "invalid key ring json"}
         end
+        set rj_check to rk_validate_ring(rj_ring)
+        if rj_check.ok is no then
+            give back {ok: no, error: rj_check.error}
+        end
+        give back {ok: yes, ring: rj_ring}
     end
 
     export all
