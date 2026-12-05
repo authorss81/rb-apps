@@ -75,6 +75,29 @@ test "goaccess: parse_time reads Apache timestamps"
     set bad_month to goaccess_core.parse_time("10/Foo/2000:13:55:36 -0700")
     expect bad_month.ok to be no
 end
+test "goaccess: parse_time validates calendar dates and sane years"
+    import goaccess_core
+    set feb31 to goaccess_core.parse_time("31/Feb/2000:13:55:36 -0700")
+    expect feb31.ok to be no
+    set apr31 to goaccess_core.parse_time("31/Apr/2000:13:55:36 -0700")
+    expect apr31.ok to be no
+    set nonleap to goaccess_core.parse_time("29/Feb/2001:13:55:36 -0700")
+    expect nonleap.ok to be no
+    set leap to goaccess_core.parse_time("29/Feb/2000:13:55:36 -0700")
+    expect leap.ok to be yes
+    set century to goaccess_core.parse_time("29/Feb/2100:13:55:36 -0700")
+    expect century.ok to be no
+    set huge_year to goaccess_core.parse_time("10/Oct/999999999999:13:55:36 -0700")
+    expect huge_year.ok to be no
+    set wide_year to goaccess_core.parse_time("10/Oct/10000:13:55:36 -0700")
+    expect wide_year.ok to be no
+    set old_year to goaccess_core.parse_time("10/Oct/1969:13:55:36 -0700")
+    expect old_year.ok to be no
+    set zero_day to goaccess_core.parse_time("00/Oct/2000:13:55:36 -0700")
+    expect zero_day.ok to be no
+    set fractional_hour to goaccess_core.parse_time("10/Oct/2000:1.5:55:36 -0700")
+    expect fractional_hour.ok to be no
+end
 test "goaccess: parse_request splits method path and query"
     import goaccess_core
     set basic to goaccess_core.parse_request("GET /a/b?x=1&y=2 HTTP/1.1")
@@ -135,6 +158,25 @@ test "goaccess: parse_line rejects malformed records"
     set dash to goaccess_core.parse_line("127.0.0.1 - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" 304 - \"-\" \"x\"", "combined")
     expect dash.ok to be yes
     expect dash.entry.bytes to be 0
+end
+test "goaccess: parse_line rejects fractional status and junk bytes"
+    import goaccess_core
+    set prefix to "127.0.0.1 - - [10/Oct/2000:13:55:36 -0700] \"GET / HTTP/1.0\" "
+    set fractional_status to goaccess_core.parse_line(prefix + "200.9 1 \"-\" \"x\"", "combined")
+    expect fractional_status.ok to be no
+    set junk_bytes to goaccess_core.parse_line(prefix + "200 abc \"-\" \"x\"", "combined")
+    expect junk_bytes.ok to be no
+    set negative_bytes to goaccess_core.parse_line(prefix + "200 -5 \"-\" \"x\"", "combined")
+    expect negative_bytes.ok to be no
+    set fractional_bytes to goaccess_core.parse_line(prefix + "200 1.5 \"-\" \"x\"", "combined")
+    expect fractional_bytes.ok to be no
+    set low_status to goaccess_core.parse_line(prefix + "099 1 \"-\" \"x\"", "combined")
+    expect low_status.ok to be no
+    set high_status to goaccess_core.parse_line(prefix + "600 1 \"-\" \"x\"", "combined")
+    expect high_status.ok to be no
+    set zero_bytes to goaccess_core.parse_line(prefix + "200 0 \"-\" \"x\"", "combined")
+    expect zero_bytes.ok to be yes
+    expect zero_bytes.entry.bytes to be 0
 end
 test "goaccess: referrer_site strips schemes and paths"
     import goaccess_core
@@ -462,6 +504,37 @@ test "goaccess: formatting helpers render bytes and columns"
     expect text.contains(line, "/index.html") to be yes
     expect text.contains(line, "2 kB") to be yes
 end
+test "goaccess: formatting handles terabyte values"
+    import goaccess_core
+    expect goaccess_core.format_bytes(1099511627775) to be "1024 GB"
+    expect goaccess_core.format_bytes(1099511627776) to be "1 TB"
+    expect goaccess_core.format_bytes(1125899906842624) to be "1024 TB"
+end
+test "goaccess: percent decoding preserves invalid escapes"
+    import goaccess_core
+    expect goaccess_core.percent_decode("%41%42", no) to be "AB"
+    expect goaccess_core.percent_decode("bad%zz", no) to be "bad%zz"
+    expect goaccess_core.percent_decode("bad%2", no) to be "bad%2"
+end
+test "goaccess: parser handles IPv6 escaped quotes and extra fields"
+    import goaccess_core
+    set ipv6_line to "2001:db8::1 - - [10/Oct/2000:13:55:36 -0700] \"GET /v6 HTTP/1.1\" 200 9 \"-\" \"curl/7.68.0\""
+    set ipv6 to goaccess_core.parse_line(ipv6_line, "combined")
+    expect ipv6.ok to be yes
+    expect ipv6.entry.host to be "2001:db8::1"
+    set ipv6_stats to goaccess_core.aggregate_lines([ipv6_line], "combined")
+    expect ipv6_stats.hosts[0].label to be "2001:db8::1"
+    set tokens to goaccess_core.split_log_tokens("a \"Agent \\\"quoted\\\" value\" b")
+    expect length(tokens) to be 3
+    expect tokens[1] to be "Agent \"quoted\" value"
+    set extra_line to "1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /e HTTP/1.1\" 200 1 \"-\" \"x\" extra trailing"
+    set extra to goaccess_core.parse_line(extra_line, "combined")
+    expect extra.ok to be yes
+    expect extra.entry.user_agent to be "x"
+    set extra_stats to goaccess_core.aggregate_lines([extra_line], "combined")
+    expect extra_stats.total to be 1
+    expect extra_stats.invalid to be 0
+end
 test "goaccess: render_screen shows summary tabs and rows"
     import goaccess_core
     set read to goaccess_core.read_log_lines("tests/fixtures/access.log")
@@ -514,6 +587,18 @@ test "goaccess: render_report includes all panels"
     expect text.contains(report, "Hourly distribution") to be yes
     expect text.contains(report, "/index.html") to be yes
     expect text.contains(report, "6.9 kB") to be yes
+end
+test "goaccess: render_report surfaces capped parse warnings"
+    import goaccess_core
+    set read to goaccess_core.read_log_lines("tests/fixtures/access.log")
+    set stats to goaccess_core.aggregate_lines(read.lines, "combined")
+    set report to goaccess_core.render_report(stats, {limit: 5})
+    expect text.contains(report, "Invalid 1") to be yes
+    expect text.contains(report, "Parse warnings:") to be yes
+    expect text.contains(report, stats.errors[0]) to be yes
+    set empty_stats to goaccess_core.aggregate_lines([], "combined")
+    set empty_report to goaccess_core.render_report(empty_stats, {limit: 5})
+    expect text.contains(empty_report, "Parse warnings:") to be no
 end
 test "goaccess: html_escape protects special characters"
     import goaccess_core
@@ -652,4 +737,504 @@ test "goaccess: common and vhost formats aggregate"
     expect vhost.total to be 1
     expect vhost.unique_hosts to be 1
     expect vhost.hosts[0].label to be "10.0.0.2"
+end
+test "goaccess: vhost common and missing-agent records aggregate"
+    import goaccess_core
+    set common_lines to ["www.example.com 10.0.0.2 - - [10/Oct/2000:14:05:00 -0700] \"GET / HTTP/1.1\" 200 12"]
+    set common to goaccess_core.aggregate_lines(common_lines, "vhost")
+    expect common.total to be 1
+    expect common.invalid to be 0
+    expect common.unique_hosts to be 1
+    expect common.hosts[0].label to be "10.0.0.2"
+    expect common.unique_referrers to be 0
+    expect common.unique_user_agents to be 0
+    set missing_agent_lines to ["www.example.com 10.0.0.2 - - [10/Oct/2000:14:05:00 -0700] \"GET / HTTP/1.1\" 200 12 \"http://ref.example.com/\""]
+    set missing to goaccess_core.aggregate_lines(missing_agent_lines, "vhost")
+    expect missing.total to be 1
+    expect missing.invalid to be 0
+    expect missing.unique_referrers to be 1
+    expect missing.unique_user_agents to be 0
+    set parsed to goaccess_core.parse_line(missing_agent_lines[0], "vhost")
+    expect parsed.ok to be yes
+    expect parsed.entry.vhost to be "www.example.com"
+    expect parsed.entry.host to be "10.0.0.2"
+    expect parsed.entry.user_agent to be "-"
+end
+test "goaccess: incremental accumulator matches batch aggregation"
+    import goaccess_core
+    set read to goaccess_core.read_log_lines("tests/fixtures/access.log")
+    set batch to goaccess_core.aggregate_lines(read.lines, "combined")
+    set acc to goaccess_core.empty_accumulator(0)
+    for each line in read.lines
+        set acc to goaccess_core.accumulate_line(acc, line, "combined")
+    end
+    set incremental to goaccess_core.finalize_accumulator(acc)
+    expect incremental.total to be batch.total
+    expect incremental.valid to be batch.valid
+    expect incremental.invalid to be batch.invalid
+    expect incremental.bandwidth to be batch.bandwidth
+    expect incremental.unique_visitors to be batch.unique_visitors
+    expect incremental.unique_files to be batch.unique_files
+    expect incremental.unique_static_files to be batch.unique_static_files
+    expect incremental.unique_404 to be batch.unique_404
+    expect incremental.unique_referrers to be batch.unique_referrers
+    expect incremental.unique_user_agents to be batch.unique_user_agents
+    expect incremental.unique_hosts to be batch.unique_hosts
+    expect incremental.first_date to be batch.first_date
+    expect incremental.last_date to be batch.last_date
+    expect length(incremental.status_codes) to be length(batch.status_codes)
+    expect length(incremental.hours) to be length(batch.hours)
+    expect length(incremental.errors) to be length(batch.errors)
+end
+test "goaccess: accumulate_line separates blank invalid and valid lines"
+    import goaccess_core
+    set acc to goaccess_core.empty_accumulator(0)
+    set acc to goaccess_core.accumulate_line(acc, "   ", "combined")
+    set acc to goaccess_core.accumulate_line(acc, "not a log line", "combined")
+    set acc to goaccess_core.accumulate_line(acc, "10.0.0.2 - - [10/Oct/2000:14:05:00 -0700] \"GET /style.css HTTP/1.1\" 200 512", "combined")
+    expect acc.invalid to be 1
+    expect acc.valid to be 1
+    expect acc.total to be 1
+    expect acc.bandwidth to be 512
+    expect length(acc.errors) to be 1
+    set stats to goaccess_core.finalize_accumulator(acc)
+    expect stats.total to be 1
+    expect stats.invalid to be 1
+    expect length(stats.errors) to be 1
+end
+test "goaccess: accumulator caps recorded parse errors"
+    import goaccess_core
+    set acc to goaccess_core.empty_accumulator(0)
+    set index to 0
+    while index < 60
+        set acc to goaccess_core.accumulate_line(acc, "broken line " + to_text(index), "combined")
+        set index to index + 1
+    end
+    expect acc.invalid to be 60
+    expect length(acc.errors) to be 50
+end
+test "goaccess: empty accumulator and stats finalize cleanly"
+    import goaccess_core
+    set stats to goaccess_core.finalize_accumulator(goaccess_core.empty_accumulator(0))
+    expect stats.total to be 0
+    expect stats.invalid to be 0
+    expect stats.first_date to be "-"
+    expect stats.last_date to be "-"
+    expect stats.visitors_by_date to be []
+    expect stats.bandwidth to be 0
+    expect length(stats.generated_at) > 0 to be yes
+end
+test "goaccess: tailer holds back a partial trailing line"
+    import goaccess_core
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", nothing)
+    set first to goaccess_core.tailer_refresh(tailer, "10.0.0.2 - - [10/Oct/2000:14:05:00 -0700] \"GET /a HTTP/1.1\" 200 5\n10.0.0.3 - - [10/Oct/2000:14:06:00 -0700] \"GET /b HTTP/1.1\" 200 7")
+    expect first.tailer.offset to be 1
+    expect first.tailer.stats.total to be 1
+    expect first.appended to be 1
+    set second to goaccess_core.tailer_refresh(first.tailer, "10.0.0.2 - - [10/Oct/2000:14:05:00 -0700] \"GET /a HTTP/1.1\" 200 5\n10.0.0.3 - - [10/Oct/2000:14:06:00 -0700] \"GET /b HTTP/1.1\" 200 7\n")
+    expect second.tailer.offset to be 2
+    expect second.tailer.stats.total to be 2
+    expect second.appended to be 1
+    expect second.tailer.stats.bandwidth to be 12
+end
+test "goaccess: complete_lines holds back a log without a trailing newline"
+    import goaccess_core
+    expect goaccess_core.complete_lines("a\nb\n") to be ["a", "b"]
+    expect goaccess_core.complete_lines("a\nb") to be ["a"]
+    expect goaccess_core.complete_lines("a") to be []
+    expect goaccess_core.complete_lines("") to be []
+    set line to "1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /a HTTP/1.1\" 200 1 \"-\" \"x\""
+    set tailer to goaccess_core.new_tailer("combined", "x.log", nothing)
+    set held to goaccess_core.tailer_refresh(tailer, line)
+    expect held.tailer.offset to be 0
+    expect held.tailer.stats.total to be 0
+    set completed to goaccess_core.tailer_refresh(held.tailer, line + "\n")
+    expect completed.tailer.offset to be 1
+    expect completed.tailer.stats.total to be 1
+    set static_stats to goaccess_core.aggregate_lines([line], "combined")
+    expect static_stats.total to be 1
+end
+test "goaccess: tailer appends only new lines on refresh"
+    import goaccess_core
+    set text to files.read("tests/fixtures/access.log")
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", nothing)
+    set first to goaccess_core.tailer_refresh(tailer, text)
+    expect first.tailer.offset to be 6
+    expect first.tailer.stats.total to be 5
+    expect first.tailer.stats.invalid to be 1
+    expect first.appended to be 6
+    set same to goaccess_core.tailer_refresh(first.tailer, text)
+    expect same.appended to be 0
+    expect same.tailer.stats.total to be 5
+    set extra to "1.1.1.1 - - [12/Oct/2000:01:00:00 +0000] \"GET /a HTTP/1.1\" 200 10 \"-\" \"curl/7.68.0\"\n"
+    set second to goaccess_core.tailer_refresh(first.tailer, text + extra)
+    expect second.appended to be 1
+    expect second.tailer.offset to be 7
+    expect second.tailer.stats.total to be 6
+    expect second.tailer.stats.bandwidth to be 7072
+end
+test "goaccess: tailer detects truncation and rewrites"
+    import goaccess_core
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", nothing)
+    set full to goaccess_core.tailer_refresh(tailer, "a\nb\nc\n")
+    expect full.tailer.offset to be 3
+    set truncated to goaccess_core.tailer_refresh(full.tailer, "a\n")
+    expect truncated.rebuilt to be yes
+    expect truncated.tailer.offset to be 1
+    expect truncated.tailer.rebuilds to be 1
+    set rewritten to goaccess_core.tailer_refresh(full.tailer, "x\ny\nz\n")
+    expect rewritten.rebuilt to be yes
+    expect rewritten.tailer.offset to be 3
+    expect rewritten.tailer.rebuilds to be 1
+end
+test "goaccess: tailer_read reports missing and empty files"
+    import goaccess_core
+    set missing to goaccess_core.tailer_read(goaccess_core.new_tailer("combined", "tests/fixtures/no-such.log", nothing))
+    expect missing.ok to be no
+    expect text.contains(missing.message, "not found") to be yes
+    set empty_path to "tests/fixtures/tmp-empty.log"
+    files.write(empty_path, "")
+    set empty to goaccess_core.tailer_read(goaccess_core.new_tailer("combined", empty_path, nothing))
+    expect empty.ok to be yes
+    expect empty.tailer.offset to be 0
+    expect empty.tailer.stats.total to be 0
+    files.delete(empty_path)
+end
+test "goaccess: checkpoint round trip preserves the accumulator"
+    import goaccess_core
+    set checkpoint to "tests/fixtures/tmp-roundtrip.ckpt"
+    set text to files.read("tests/fixtures/access.log")
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", checkpoint)
+    set refreshed to goaccess_core.tailer_refresh(tailer, text)
+    set saved to goaccess_core.save_checkpoint(checkpoint, refreshed.tailer)
+    expect saved.ok to be yes
+    expect files.exists(checkpoint) to be yes
+    set loaded to goaccess_core.load_checkpoint(checkpoint)
+    expect loaded.ok to be yes
+    expect loaded.state.version to be 1
+    expect loaded.state.format to be "combined"
+    expect loaded.state.offset to be 6
+    expect loaded.state.acc.total to be 5
+    expect loaded.state.acc.bandwidth to be 7062
+    set opened to goaccess_core.open_tailer("tests/fixtures/access.log", "combined", checkpoint)
+    expect opened.resumed to be yes
+    expect opened.tailer.offset to be 6
+    expect opened.tailer.stats.total to be 5
+    files.delete(checkpoint)
+end
+test "goaccess: checkpoint resume counts only appended lines"
+    import goaccess_core
+    set log to "tests/fixtures/tmp-resume.log"
+    set checkpoint to "tests/fixtures/tmp-resume.ckpt"
+    set base to files.read("tests/fixtures/access.log")
+    files.write(log, base)
+    set tailer to goaccess_core.new_tailer("combined", log, checkpoint)
+    set first to goaccess_core.tailer_read(tailer)
+    expect first.ok to be yes
+    expect first.tailer.stats.total to be 5
+    set saved to goaccess_core.tailer_checkpoint(first.tailer)
+    expect saved.ok to be yes
+    files.append(log, "1.1.1.1 - - [12/Oct/2000:01:00:00 +0000] \"GET /a HTTP/1.1\" 200 10 \"-\" \"curl/7.68.0\"\n")
+    set reopened to goaccess_core.open_tailer(log, "combined", checkpoint)
+    expect reopened.resumed to be yes
+    expect reopened.tailer.offset to be 6
+    set second to goaccess_core.tailer_read(reopened.tailer)
+    expect second.appended to be 1
+    expect second.tailer.offset to be 7
+    expect second.tailer.stats.total to be 6
+    expect second.tailer.stats.bandwidth to be 7072
+    expect second.tailer.stats.unique_hosts to be 4
+    files.delete(log)
+    files.delete(checkpoint)
+end
+test "goaccess: checkpoint rejects corruption and empty files"
+    import goaccess_core
+    set missing to goaccess_core.load_checkpoint("tests/fixtures/tmp-missing.ckpt")
+    expect missing.ok to be no
+    expect text.contains(missing.message, "not found") to be yes
+    set empty_path to "tests/fixtures/tmp-empty.ckpt"
+    files.write(empty_path, "")
+    set empty to goaccess_core.load_checkpoint(empty_path)
+    expect empty.ok to be no
+    expect text.contains(empty.message, "empty") to be yes
+    set bad_path to "tests/fixtures/tmp-bad.ckpt"
+    files.write(bad_path, "garbage without a checksum\n")
+    set bad to goaccess_core.load_checkpoint(bad_path)
+    expect bad.ok to be no
+    expect text.contains(bad.message, "checksum") to be yes
+    files.delete(empty_path)
+    files.delete(bad_path)
+end
+test "goaccess: checkpoint rejects tampered bodies and versions"
+    import goaccess_core
+    set path to "tests/fixtures/tmp-tamper.ckpt"
+    set payload to {version: 1, format: "combined", offset: 2, prefix_hash: "abc", acc: goaccess_core.empty_accumulator(0)}
+    set body to json.stringify(payload)
+    files.write(path, hash_sha256(body) + " " + body + "\n")
+    set tampered to "{\"version\": 1, \"format\": \"combined\", \"offset\": 9}"
+    files.write(path, hash_sha256(body) + " " + tampered + "\n")
+    set checked to goaccess_core.load_checkpoint(path)
+    expect checked.ok to be no
+    expect text.contains(checked.message, "checksum") to be yes
+    set versioned to {version: 99, format: "combined", offset: 2, prefix_hash: "abc", acc: goaccess_core.empty_accumulator(0)}
+    set version_body to json.stringify(versioned)
+    files.write(path, hash_sha256(version_body) + " " + version_body + "\n")
+    set old to goaccess_core.load_checkpoint(path)
+    expect old.ok to be no
+    expect text.contains(old.message, "version") to be yes
+    set broken to {version: 1, format: "combined", offset: 2, prefix_hash: "abc", acc: {total: 1}}
+    set broken_body to json.stringify(broken)
+    files.write(path, hash_sha256(broken_body) + " " + broken_body + "\n")
+    set invalid to goaccess_core.load_checkpoint(path)
+    expect invalid.ok to be no
+    expect text.contains(invalid.message, "accumulator") to be yes
+    files.delete(path)
+end
+test "goaccess: open_tailer ignores a format mismatch"
+    import goaccess_core
+    set checkpoint to "tests/fixtures/tmp-format.ckpt"
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", checkpoint)
+    set refreshed to goaccess_core.tailer_refresh(tailer, files.read("tests/fixtures/access.log"))
+    set saved to goaccess_core.save_checkpoint(checkpoint, refreshed.tailer)
+    expect saved.ok to be yes
+    set opened to goaccess_core.open_tailer("tests/fixtures/access.log", "vhost", checkpoint)
+    expect opened.resumed to be no
+    expect opened.tailer.offset to be 0
+    expect text.contains(opened.message, "format") to be yes
+    files.delete(checkpoint)
+end
+test "goaccess: tailer_checkpoint counts saves and errors"
+    import goaccess_core
+    set checkpoint to "tests/fixtures/tmp-count.ckpt"
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", checkpoint)
+    set tailer to goaccess_core.tailer_refresh(tailer, files.read("tests/fixtures/access.log")).tailer
+    set first to goaccess_core.tailer_checkpoint(tailer)
+    expect first.ok to be yes
+    set second to goaccess_core.tailer_checkpoint(first.tailer)
+    expect second.ok to be yes
+    expect second.tailer.checkpoint_saves to be 2
+    files.delete(checkpoint)
+    set broken to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", "/nonexistent-dir-app-goaccess/checkpoint")
+    set failed to goaccess_core.tailer_checkpoint(broken)
+    expect failed.ok to be no
+    expect failed.tailer.checkpoint_errors to be 1
+    expect length(failed.tailer.last_error) > 0 to be yes
+    set none to goaccess_core.tailer_checkpoint(goaccess_core.new_tailer("combined", "tests/fixtures/access.log", nothing))
+    expect none.ok to be no
+    expect none.message to be "no checkpoint path"
+end
+test "goaccess: default_checkpoint_path derives from the log"
+    import goaccess_core
+    expect goaccess_core.default_checkpoint_path("access.log") to be "access.log.goaccess.ckpt"
+    expect goaccess_core.default_checkpoint_path("") to be ""
+    expect goaccess_core.default_checkpoint_path(nothing) to be ""
+end
+test "goaccess: render_prometheus exposes counters and panels"
+    import goaccess_core
+    set read to goaccess_core.read_log_lines("tests/fixtures/access.log")
+    set stats to goaccess_core.aggregate_lines(read.lines, "combined")
+    set metrics to goaccess_core.render_prometheus(stats, nothing)
+    expect text.contains(metrics, "# HELP goaccess_info") to be yes
+    expect text.contains(metrics, "# TYPE goaccess_requests_total counter") to be yes
+    expect text.contains(metrics, "goaccess_requests_total{" + "result=\"valid\"} 5") to be yes
+    expect text.contains(metrics, "goaccess_requests_total{" + "result=\"invalid\"} 1") to be yes
+    expect text.contains(metrics, "goaccess_bandwidth_bytes_total 7062") to be yes
+    expect text.contains(metrics, "goaccess_unique_visitors 3") to be yes
+    expect text.contains(metrics, "goaccess_unique_hosts 3") to be yes
+    expect text.contains(metrics, "goaccess_panel_hits{" + "panel=\"status_codes\",label=\"200\"} 3") to be yes
+    expect text.contains(metrics, "goaccess_tail_offset_lines 0") to be yes
+    expect text.contains(metrics, "goaccess_tailer_up 1") to be yes
+    expect text.ends_with(metrics, "\n") to be yes
+end
+test "goaccess: render_prometheus reports tailer metadata"
+    import goaccess_core
+    set stats to goaccess_core.aggregate_lines([], "combined")
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", nothing)
+    set tailer to goaccess_core.tailer_refresh(tailer, files.read("tests/fixtures/access.log")).tailer
+    set tailer.rebuilds to 2
+    set tailer.checkpoint_saves to 4
+    set tailer.checkpoint_errors to 1
+    set metrics to goaccess_core.render_prometheus(tailer.stats, tailer)
+    expect text.contains(metrics, "goaccess_tail_offset_lines 6") to be yes
+    expect text.contains(metrics, "goaccess_tail_lines_appended_total 6") to be yes
+    expect text.contains(metrics, "goaccess_tail_rebuilds_total 2") to be yes
+    expect text.contains(metrics, "goaccess_checkpoint_saves_total 4") to be yes
+    expect text.contains(metrics, "goaccess_checkpoint_errors_total 1") to be yes
+end
+test "goaccess: prom helpers escape labels and format values"
+    import goaccess_core
+    set escaped to goaccess_core.prom_escape_label("a\"b\\c\nd")
+    expect text.contains(escaped, "\\\"") to be yes
+    expect text.contains(escaped, "\\\\") to be yes
+    expect text.contains(escaped, "\\n") to be yes
+    expect goaccess_core.prom_value(5) to be "5"
+    expect goaccess_core.prom_value(5.5) to be "5.5"
+    expect goaccess_core.prom_value("nope") to be "0"
+    expect goaccess_core.prom_labels([]) to be ""
+    expect goaccess_core.prom_labels([["a", "b"]]) to be "{" + "a=\"b\"}"
+    set hostile to goaccess_core.render_prometheus(goaccess_core.aggregate_lines(["1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /a HTTP/1.1\" 200 1 \"-\" \"x\""], "combined"), nothing)
+    expect text.contains(hostile, "goaccess_panel_hits") to be yes
+end
+test "goaccess: write_metrics writes an exposition file"
+    import goaccess_core
+    set output to "tests/fixtures/tmp-metrics.prom"
+    set read to goaccess_core.read_log_lines("tests/fixtures/access.log")
+    set stats to goaccess_core.aggregate_lines(read.lines, "combined")
+    set written to goaccess_core.write_metrics(output, stats, nothing)
+    expect written.ok to be yes
+    expect files.exists(output) to be yes
+    set content to files.read(output)
+    expect text.contains(content, "goaccess_requests_total") to be yes
+    expect text.contains(content, "goaccess_info") to be yes
+    files.delete(output)
+end
+test "goaccess: run_once writes metrics for a one-shot analysis"
+    import goaccess_core
+    set output to "tests/fixtures/tmp-run-metrics.prom"
+    if files.exists(output) then
+        files.delete(output)
+    end
+    set options to goaccess_core.parse_args(["--log", "tests/fixtures/access.log", "--metrics", output])
+    goaccess_core.run_once(options)
+    expect files.exists(output) to be yes
+    expect text.contains(files.read(output), "goaccess_bandwidth_bytes_total 7062") to be yes
+    files.delete(output)
+end
+test "goaccess: parse_args reads slice two streaming options"
+    import goaccess_core
+    set defaults to goaccess_core.parse_args([])
+    expect defaults.follow to be no
+    expect defaults.checkpoint is nothing to be yes
+    expect defaults.metrics is nothing to be yes
+    expect defaults.max_refreshes to be 0
+    set options to goaccess_core.parse_args(["--follow", "--log", "a.log", "--checkpoint", "a.ckpt", "--metrics", "a.prom", "--max-refreshes", "3"])
+    expect options.follow to be yes
+    expect options.log to be "a.log"
+    expect options.checkpoint to be "a.ckpt"
+    expect options.metrics to be "a.prom"
+    expect options.max_refreshes to be 3
+    set equal to goaccess_core.parse_args(["--tail", "--log=b.log", "--checkpoint=b.ckpt", "--metrics=b.prom", "--max-refreshes=0"])
+    expect equal.follow to be yes
+    expect equal.log to be "b.log"
+    expect equal.checkpoint to be "b.ckpt"
+    expect equal.metrics to be "b.prom"
+    expect equal.max_refreshes to be 0
+    set help to goaccess_core.help_text(0)
+    expect text.contains(help, "--follow") to be yes
+    expect text.contains(help, "--checkpoint") to be yes
+    expect text.contains(help, "--metrics") to be yes
+end
+test "goaccess: run_follow performs a bounded refresh with checkpoint and metrics"
+    import goaccess_core
+    set checkpoint to "tests/fixtures/tmp-follow.ckpt"
+    set html to "tests/fixtures/tmp-follow.html"
+    set metrics to "tests/fixtures/tmp-follow.prom"
+    set options to {log: "tests/fixtures/access.log", format: "combined", checkpoint: checkpoint, html: html, out: nothing, metrics: metrics, max_refreshes: 1, interval: 0, limit: 5}
+    goaccess_core.run_follow(options)
+    expect files.exists(checkpoint) to be yes
+    expect files.exists(html) to be yes
+    expect files.exists(metrics) to be yes
+    expect text.contains(files.read(html), "app-goaccess dashboard") to be yes
+    set exposition to files.read(metrics)
+    expect text.contains(exposition, "goaccess_tail_offset_lines 6") to be yes
+    expect text.contains(exposition, "goaccess_requests_total{" + "result=\"valid\"} 5") to be yes
+    set loaded to goaccess_core.load_checkpoint(checkpoint)
+    expect loaded.ok to be yes
+    expect loaded.state.offset to be 6
+    files.delete(checkpoint)
+    files.delete(html)
+    files.delete(metrics)
+end
+test "goaccess: prometheus lifetime counters survive truncation and rebuild"
+    import goaccess_core
+    set line_one to "1.1.1.1 - - [10/Oct/2000:01:00:00 +0000] \"GET /a HTTP/1.1\" 200 100 \"-\" \"curl/7.68.0\""
+    set line_two to "2.2.2.2 - - [10/Oct/2000:01:00:01 +0000] \"GET /b HTTP/1.1\" 404 100 \"-\" \"curl/7.68.0\""
+    set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", nothing)
+    set first to goaccess_core.tailer_refresh(tailer, line_one + "\n" + line_two + "\n" + "not a log line\n")
+    expect first.tailer.valid_total to be 2
+    expect first.tailer.invalid_total to be 1
+    expect first.tailer.bandwidth_total to be 200
+    set first_metrics to goaccess_core.render_prometheus(first.tailer.stats, first.tailer)
+    expect text.contains(first_metrics, "goaccess_requests_total{" + "result=\"valid\"} 2") to be yes
+    expect text.contains(first_metrics, "goaccess_requests_total{" + "result=\"invalid\"} 1") to be yes
+    expect text.contains(first_metrics, "goaccess_bandwidth_bytes_total 200") to be yes
+    set truncated to goaccess_core.tailer_refresh(first.tailer, line_one + "\n")
+    expect truncated.rebuilt to be yes
+    expect truncated.tailer.stats.valid to be 1
+    expect truncated.tailer.stats.bandwidth to be 100
+    expect truncated.tailer.valid_total >= first.tailer.valid_total to be yes
+    expect truncated.tailer.invalid_total >= first.tailer.invalid_total to be yes
+    expect truncated.tailer.bandwidth_total >= first.tailer.bandwidth_total to be yes
+    set second_metrics to goaccess_core.render_prometheus(truncated.tailer.stats, truncated.tailer)
+    expect text.contains(second_metrics, "goaccess_requests_total{" + "result=\"valid\"} 3") to be yes
+    expect text.contains(second_metrics, "goaccess_requests_total{" + "result=\"invalid\"} 1") to be yes
+    expect text.contains(second_metrics, "goaccess_bandwidth_bytes_total 300") to be yes
+end
+test "goaccess: tailer tolerates a transiently missing log"
+    import goaccess_core
+    set log to "tests/fixtures/tmp-transient.log"
+    set line_one to "1.1.1.1 - - [10/Oct/2000:01:00:00 +0000] \"GET /a HTTP/1.1\" 200 10 \"-\" \"curl/7.68.0\""
+    set line_two to "2.2.2.2 - - [10/Oct/2000:01:00:01 +0000] \"GET /b HTTP/1.1\" 200 20 \"-\" \"curl/7.68.0\""
+    set line_three to "3.3.3.3 - - [10/Oct/2000:01:00:02 +0000] \"GET /c HTTP/1.1\" 200 30 \"-\" \"curl/7.68.0\""
+    files.write(log, line_one + "\n" + line_two + "\n")
+    set tailer to goaccess_core.new_tailer("combined", log, nothing)
+    set first to goaccess_core.tailer_read(tailer)
+    expect first.ok to be yes
+    expect first.transient to be no
+    expect first.tailer.up to be 1
+    expect first.tailer.offset to be 2
+    files.delete(log)
+    set missing to goaccess_core.tailer_read(first.tailer)
+    expect missing.ok to be yes
+    expect missing.transient to be yes
+    expect missing.tailer.up to be 0
+    expect missing.tailer.offset to be 2
+    expect missing.tailer.stats.total to be 2
+    expect text.contains(missing.message, "not found") to be yes
+    files.write(log, line_one + "\n" + line_two + "\n" + line_three + "\n")
+    set returned to goaccess_core.tailer_read(missing.tailer)
+    expect returned.ok to be yes
+    expect returned.transient to be no
+    expect returned.tailer.up to be 1
+    expect returned.appended to be 1
+    expect returned.tailer.offset to be 3
+    expect returned.tailer.stats.total to be 3
+    files.delete(log)
+end
+test "goaccess: apply_key treats an empty command as end-of-input quit"
+    import goaccess_core
+    set state to goaccess_core.apply_key(goaccess_core.initial_state(10), "", 10)
+    expect state.running to be no
+    set refreshed to goaccess_core.apply_key(goaccess_core.initial_state(10), "r", 10)
+    expect refreshed.running to be yes
+    expect refreshed.message to be "Refreshed"
+end
+test "goaccess: parse_args reports unknown options and invalid formats"
+    import goaccess_core
+    set unknown to goaccess_core.parse_args(["--log", "a.log", "--bogus"])
+    expect length(unknown.errors) to be 1
+    expect text.contains(unknown.errors[0], "unknown option") to be yes
+    expect text.contains(unknown.errors[0], "--bogus") to be yes
+    set bad to goaccess_core.parse_args(["--format=banana", "--report"])
+    expect length(bad.errors) to be 1
+    expect text.contains(bad.errors[0], "invalid --format") to be yes
+    set good to goaccess_core.parse_args(["--format", "vhost"])
+    expect length(good.errors) to be 0
+    set failed to goaccess_core.main(["--bogus"])
+    expect failed.ok to be no
+end
+test "goaccess: run_once returns a failure result for a missing log"
+    import goaccess_core
+    set options to goaccess_core.parse_args(["--log", "tests/fixtures/tmp-missing-run.log", "--report"])
+    set result to goaccess_core.run_once(options)
+    expect result.ok to be no
+    expect text.contains(result.message, "not found") to be yes
+    set main_result to goaccess_core.main(["--log", "tests/fixtures/tmp-missing-run.log", "--report"])
+    expect main_result.ok to be no
+end
+test "goaccess: follow_interval clamps unbounded zero intervals"
+    import goaccess_core
+    expect goaccess_core.follow_interval({interval: 0, max_refreshes: 0}) to be 1
+    expect goaccess_core.follow_interval({interval: 0, max_refreshes: 2}) to be 0
+    expect goaccess_core.follow_interval({interval: 3, max_refreshes: 0}) to be 3
 end

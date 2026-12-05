@@ -11,9 +11,11 @@
 // See docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations.
 module Goaccess
     constant APP_NAME to "app-goaccess"
-    constant APP_VERSION to "0.1.0"
+    constant APP_VERSION to "0.2.0"
     constant DEFAULT_LIMIT to 20
     constant DEFAULT_PAGE_SIZE to 15
+    constant CHECKPOINT_VERSION to 1
+    constant DEFAULT_CHECKPOINT_SUFFIX to ".goaccess.ckpt"
     constant PANEL_ORDER to ["visitors", "requests", "hosts", "files", "static", "not_found", "referrers", "referrer_sites", "user_agents", "browsers", "operating_systems", "status_codes", "methods", "mime_types", "hours"]
     // ---- small text and number helpers --------------------------------------
     to slice_safe(ssv_value, ssv_start, ssv_count)
@@ -145,10 +147,9 @@ module Goaccess
         while pdc_index < length(pdc_text)
             set pdc_ch to char_at(pdc_text, pdc_index)
             if pdc_ch is "%" and pdc_index + 2 < length(pdc_text) then
-                set pdc_hi to hex_value(char_at(pdc_text, pdc_index + 1))
-                set pdc_lo to hex_value(char_at(pdc_text, pdc_index + 2))
-                if pdc_hi is not nothing and pdc_lo is not nothing then
-                    set pdc_bytes to push(pdc_bytes, pdc_hi * 16 + pdc_lo)
+                set pdc_pair to hex_to_number(slice_safe(pdc_text, pdc_index + 1, 2))
+                if pdc_pair is not nothing then
+                    set pdc_bytes to push(pdc_bytes, pdc_pair)
                     set pdc_index to pdc_index + 3
                 else
                     for each pdc_raw in bytes.from_text(pdc_ch)
@@ -241,6 +242,31 @@ module Goaccess
         end
         give back 0
     end
+    to is_leap_year(ily_year)
+        if ily_year % 4 is not 0 then
+            give back no
+        end
+        if ily_year % 100 is not 0 then
+            give back yes
+        end
+        if ily_year % 400 is 0 then
+            give back yes
+        end
+        give back no
+    end
+    to days_in_month(dim_month, dim_year)
+        if dim_month is 2 then
+            if is_leap_year(dim_year) is yes then
+                give back 29
+            end
+            give back 28
+        end
+        set dim_days to [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        if dim_month < 1 or dim_month > 12 then
+            give back 0
+        end
+        give back dim_days[dim_month - 1]
+    end
     to parse_time(pat_value)
         if not is_text(pat_value) then
             give back {ok: no, message: "timestamp is not text"}
@@ -254,11 +280,20 @@ module Goaccess
         if length(pat_date_parts) is not 3 then
             give back {ok: no, message: "timestamp has no date fields"}
         end
+        if not is_digits(pat_date_parts[0]) or not is_digits(pat_date_parts[2]) then
+            give back {ok: no, message: "timestamp has an invalid date"}
+        end
         set pat_day to number_or(pat_date_parts[0], -1)
         set pat_month to month_number(pat_date_parts[1])
         set pat_year to number_or(pat_date_parts[2], -1)
-        if pat_day < 1 or pat_day > 31 or pat_month < 1 or pat_year < 1970 then
+        if pat_day < 1 or pat_month < 1 or pat_year < 1970 or pat_year > 9999 then
             give back {ok: no, message: "timestamp has an invalid date"}
+        end
+        if pat_day > days_in_month(pat_month, pat_year) then
+            give back {ok: no, message: "timestamp has an invalid date"}
+        end
+        if not is_digits(pat_parts[1]) or not is_digits(pat_parts[2]) then
+            give back {ok: no, message: "timestamp has an invalid time"}
         end
         set pat_hour to number_or(pat_parts[1], -1)
         set pat_minute to number_or(pat_parts[2], -1)
@@ -267,6 +302,9 @@ module Goaccess
         set pat_second_raw to pat_second_text
         if pat_space is not nothing then
             set pat_second_raw to slice_safe(pat_second_text, 0, pat_space)
+        end
+        if not is_digits(pat_second_raw) then
+            give back {ok: no, message: "timestamp has an invalid time"}
         end
         set pat_second to number_or(pat_second_raw, -1)
         if pat_hour < 0 or pat_hour > 23 or pat_minute < 0 or pat_minute > 59 or pat_second < 0 or pat_second > 60 then
@@ -396,7 +434,7 @@ module Goaccess
         set pln_tokens to split_log_tokens(pln_line)
         set pln_offset to 0
         set pln_vhost to ""
-        if pln_format is "vhost" and length(pln_tokens) >= 10 then
+        if pln_format is "vhost" and length(pln_tokens) >= 8 then
             set pln_vhost to pln_tokens[0]
             set pln_offset to 1
         end
@@ -422,12 +460,18 @@ module Goaccess
         if pln_host is "" then
             give back {ok: no, message: "line has no host", entry: nothing}
         end
+        if not is_digits(pln_status_text) then
+            give back {ok: no, message: "line has an invalid status", entry: nothing}
+        end
         set pln_status to number_or(pln_status_text, -1)
         if pln_status < 100 or pln_status > 599 then
             give back {ok: no, message: "line has an invalid status", entry: nothing}
         end
         set pln_bytes to 0
         if pln_bytes_text is not "-" then
+            if not is_digits(pln_bytes_text) then
+                give back {ok: no, message: "line has an invalid byte count", entry: nothing}
+            end
             set pln_bytes to number_or(pln_bytes_text, 0)
         end
         if pln_bytes < 0 then
@@ -568,10 +612,6 @@ module Goaccess
             give back "Safari"
         else if text.contains(dbr_lower, "msie ") or text.contains(dbr_lower, "trident/") then
             give back "Internet Explorer"
-        else if text.contains(dbr_lower, "curl/") then
-            give back "curl"
-        else if text.contains(dbr_lower, "wget/") then
-            give back "wget"
         end
         give back "Other"
     end
@@ -635,6 +675,9 @@ module Goaccess
         if not is_record(mge_map) then
             give back nothing
         end
+        if not is_list(mge_map.entries) then
+            give back nothing
+        end
         for each mge_pair in mge_map.entries
             if mge_pair[0] is mge_key then
                 give back mge_pair[1]
@@ -644,6 +687,35 @@ module Goaccess
     end
     to map_put(mpt_map, mpt_key, mpt_value)
         give back collections.put(mpt_map, mpt_key, mpt_value)
+    end
+    to field_or(for_record, for_key, for_fallback)
+        if not is_record(for_record) then
+            give back for_fallback
+        end
+        set for_value to nothing
+        if for_key is "offset" then
+            set for_value to for_record.offset
+        else if for_key is "appended" then
+            set for_value to for_record.appended
+        else if for_key is "rebuilds" then
+            set for_value to for_record.rebuilds
+        else if for_key is "checkpoint_saves" then
+            set for_value to for_record.checkpoint_saves
+        else if for_key is "checkpoint_errors" then
+            set for_value to for_record.checkpoint_errors
+        else if for_key is "up" then
+            set for_value to for_record.up
+        else if for_key is "valid_total" then
+            set for_value to for_record.valid_total
+        else if for_key is "invalid_total" then
+            set for_value to for_record.invalid_total
+        else if for_key is "bandwidth_total" then
+            set for_value to for_record.bandwidth_total
+        end
+        if for_value is nothing then
+            give back for_fallback
+        end
+        give back for_value
     end
     to group_visit(gvs_groups, gvs_key, gvs_bytes, gvs_visitor)
         set gvs_existing to map_get(gvs_groups, gvs_key)
@@ -679,115 +751,114 @@ module Goaccess
     to empty_stats(ems_marker)
         give back {total: 0, valid: 0, invalid: 0, bandwidth: 0, unique_visitors: 0, unique_files: 0, unique_static_files: 0, unique_404: 0, unique_referrers: 0, unique_user_agents: 0, unique_hosts: 0, visitors_by_date: [], requests_by_date: [], hosts: [], files: [], static_files: [], not_found: [], referrers: [], referrer_sites: [], user_agents: [], browsers: [], operating_systems: [], status_codes: [], methods: [], mime_types: [], hours: [], errors: [], first_date: "-", last_date: "-", generated_at: ""}
     end
-    to aggregate_lines(agl_lines, agl_format)
-        set agl_stats to empty_stats(0)
-        set agl_date_groups to collections.defaultdict(nothing)
-        set agl_host_groups to collections.defaultdict(nothing)
-        set agl_file_groups to collections.defaultdict(nothing)
-        set agl_static_groups to collections.defaultdict(nothing)
-        set agl_missing_groups to collections.defaultdict(nothing)
-        set agl_referrer_groups to collections.defaultdict(nothing)
-        set agl_site_groups to collections.defaultdict(nothing)
-        set agl_agent_groups to collections.defaultdict(nothing)
-        set agl_browser_groups to collections.defaultdict(nothing)
-        set agl_os_groups to collections.defaultdict(nothing)
-        set agl_status_groups to collections.defaultdict(nothing)
-        set agl_method_groups to collections.defaultdict(nothing)
-        set agl_mime_groups to collections.defaultdict(nothing)
-        set agl_hour_groups to collections.defaultdict(nothing)
-        set agl_visitors to []
-        set agl_files to []
-        set agl_static_files to []
-        set agl_missing to []
-        set agl_referrers to []
-        set agl_agents to []
-        set agl_hosts to []
-        if not is_list(agl_lines) then
-            give back agl_stats
+    to empty_accumulator(eac_marker)
+        give back {total: 0, valid: 0, invalid: 0, bandwidth: 0, first_date: "-", last_date: "-", errors: [], visitors_list: [], files_list: [], static_list: [], missing_list: [], referrers_list: [], agents_list: [], hosts_list: [], date_groups: collections.defaultdict(nothing), host_groups: collections.defaultdict(nothing), file_groups: collections.defaultdict(nothing), static_groups: collections.defaultdict(nothing), missing_groups: collections.defaultdict(nothing), referrer_groups: collections.defaultdict(nothing), site_groups: collections.defaultdict(nothing), agent_groups: collections.defaultdict(nothing), browser_groups: collections.defaultdict(nothing), os_groups: collections.defaultdict(nothing), status_groups: collections.defaultdict(nothing), method_groups: collections.defaultdict(nothing), mime_groups: collections.defaultdict(nothing), hour_groups: collections.defaultdict(nothing)}
+    end
+    to accumulate_entry(ace_acc, ace_raw)
+        set ace_entry to classify(ace_raw)
+        set ace_acc.total to ace_acc.total + 1
+        set ace_acc.valid to ace_acc.valid + 1
+        set ace_acc.bandwidth to ace_acc.bandwidth + ace_entry.bytes
+        set ace_host to ace_entry.host
+        set ace_path to ace_entry.path
+        set ace_acc.visitors_list to list_add(ace_acc.visitors_list, ace_host)
+        set ace_acc.hosts_list to list_add(ace_acc.hosts_list, ace_host)
+        set ace_acc.files_list to list_add(ace_acc.files_list, ace_path)
+        if ace_acc.first_date is "-" then
+            set ace_acc.first_date to ace_entry.date
+        else if date_key(ace_entry.date) < date_key(ace_acc.first_date) then
+            set ace_acc.first_date to ace_entry.date
         end
-        for each agl_line in agl_lines
-            set agl_parsed to parse_line(agl_line, agl_format)
-            if agl_parsed.ok is no then
-                if text.trim(agl_line) is not "" then
-                    set agl_stats.invalid to agl_stats.invalid + 1
-                    if length(agl_stats.errors) < 50 then
-                        set agl_stats.errors to push(agl_stats.errors, agl_parsed.message)
-                    end
-                end
-            else
-                set agl_entry to classify(agl_parsed.entry)
-                set agl_stats.total to agl_stats.total + 1
-                set agl_stats.valid to agl_stats.valid + 1
-                set agl_stats.bandwidth to agl_stats.bandwidth + agl_entry.bytes
-                set agl_host to agl_entry.host
-                set agl_path to agl_entry.path
-                set agl_visitors to list_add(agl_visitors, agl_host)
-                set agl_hosts to list_add(agl_hosts, agl_host)
-                set agl_files to list_add(agl_files, agl_path)
-                if agl_stats.first_date is "-" then
-                    set agl_stats.first_date to agl_entry.date
-                else if date_key(agl_entry.date) < date_key(agl_stats.first_date) then
-                    set agl_stats.first_date to agl_entry.date
-                end
-                if agl_stats.last_date is "-" then
-                    set agl_stats.last_date to agl_entry.date
-                else if date_key(agl_entry.date) > date_key(agl_stats.last_date) then
-                    set agl_stats.last_date to agl_entry.date
-                end
-                set agl_date_groups to group_visit(agl_date_groups, agl_entry.date, agl_entry.bytes, agl_host)
-                set agl_host_groups to group_visit(agl_host_groups, agl_host, agl_entry.bytes, agl_host)
-                set agl_file_groups to group_visit(agl_file_groups, agl_path, agl_entry.bytes, agl_host)
-                set agl_browser_groups to group_visit(agl_browser_groups, agl_entry.browser, agl_entry.bytes, agl_host)
-                set agl_os_groups to group_visit(agl_os_groups, agl_entry.os, agl_entry.bytes, agl_host)
-                set agl_status_groups to group_visit(agl_status_groups, to_text(agl_entry.status), agl_entry.bytes, agl_host)
-                set agl_method_groups to group_visit(agl_method_groups, agl_entry.method, agl_entry.bytes, agl_host)
-                set agl_mime_groups to group_visit(agl_mime_groups, agl_entry.mime, agl_entry.bytes, agl_host)
-                set agl_hour_groups to group_visit(agl_hour_groups, agl_entry.hour, agl_entry.bytes, agl_host)
-                if agl_entry.is_static is yes then
-                    set agl_static_files to list_add(agl_static_files, agl_path)
-                    set agl_static_groups to group_visit(agl_static_groups, agl_path, agl_entry.bytes, agl_host)
-                end
-                if agl_entry.status is 404 then
-                    set agl_missing to list_add(agl_missing, agl_path)
-                    set agl_missing_groups to group_visit(agl_missing_groups, agl_path, agl_entry.bytes, agl_host)
-                end
-                if agl_entry.referrer is not "-" and agl_entry.referrer is not "" then
-                    set agl_referrers to list_add(agl_referrers, agl_entry.referrer)
-                    set agl_referrer_groups to group_visit(agl_referrer_groups, agl_entry.referrer, agl_entry.bytes, agl_host)
-                end
-                if agl_entry.referrer_site is not "-" and agl_entry.referrer_site is not "" then
-                    set agl_site_groups to group_visit(agl_site_groups, agl_entry.referrer_site, agl_entry.bytes, agl_host)
-                end
-                if agl_entry.user_agent is not "-" and agl_entry.user_agent is not "" then
-                    set agl_agents to list_add(agl_agents, agl_entry.user_agent)
-                    set agl_agent_groups to group_visit(agl_agent_groups, agl_entry.user_agent, agl_entry.bytes, agl_host)
+        if ace_acc.last_date is "-" then
+            set ace_acc.last_date to ace_entry.date
+        else if date_key(ace_entry.date) > date_key(ace_acc.last_date) then
+            set ace_acc.last_date to ace_entry.date
+        end
+        set ace_acc.date_groups to group_visit(ace_acc.date_groups, ace_entry.date, ace_entry.bytes, ace_host)
+        set ace_acc.host_groups to group_visit(ace_acc.host_groups, ace_host, ace_entry.bytes, ace_host)
+        set ace_acc.file_groups to group_visit(ace_acc.file_groups, ace_path, ace_entry.bytes, ace_host)
+        set ace_acc.browser_groups to group_visit(ace_acc.browser_groups, ace_entry.browser, ace_entry.bytes, ace_host)
+        set ace_acc.os_groups to group_visit(ace_acc.os_groups, ace_entry.os, ace_entry.bytes, ace_host)
+        set ace_acc.status_groups to group_visit(ace_acc.status_groups, to_text(ace_entry.status), ace_entry.bytes, ace_host)
+        set ace_acc.method_groups to group_visit(ace_acc.method_groups, ace_entry.method, ace_entry.bytes, ace_host)
+        set ace_acc.mime_groups to group_visit(ace_acc.mime_groups, ace_entry.mime, ace_entry.bytes, ace_host)
+        set ace_acc.hour_groups to group_visit(ace_acc.hour_groups, ace_entry.hour, ace_entry.bytes, ace_host)
+        if ace_entry.is_static is yes then
+            set ace_acc.static_list to list_add(ace_acc.static_list, ace_path)
+            set ace_acc.static_groups to group_visit(ace_acc.static_groups, ace_path, ace_entry.bytes, ace_host)
+        end
+        if ace_entry.status is 404 then
+            set ace_acc.missing_list to list_add(ace_acc.missing_list, ace_path)
+            set ace_acc.missing_groups to group_visit(ace_acc.missing_groups, ace_path, ace_entry.bytes, ace_host)
+        end
+        if ace_entry.referrer is not "-" and ace_entry.referrer is not "" then
+            set ace_acc.referrers_list to list_add(ace_acc.referrers_list, ace_entry.referrer)
+            set ace_acc.referrer_groups to group_visit(ace_acc.referrer_groups, ace_entry.referrer, ace_entry.bytes, ace_host)
+        end
+        if ace_entry.referrer_site is not "-" and ace_entry.referrer_site is not "" then
+            set ace_acc.site_groups to group_visit(ace_acc.site_groups, ace_entry.referrer_site, ace_entry.bytes, ace_host)
+        end
+        if ace_entry.user_agent is not "-" and ace_entry.user_agent is not "" then
+            set ace_acc.agents_list to list_add(ace_acc.agents_list, ace_entry.user_agent)
+            set ace_acc.agent_groups to group_visit(ace_acc.agent_groups, ace_entry.user_agent, ace_entry.bytes, ace_host)
+        end
+        give back ace_acc
+    end
+    to accumulate_line(acl_acc, acl_raw, acl_format)
+        set acl_parsed to parse_line(acl_raw, acl_format)
+        if acl_parsed.ok is no then
+            if is_text(acl_raw) and text.trim(acl_raw) is not "" then
+                set acl_acc.invalid to acl_acc.invalid + 1
+                if length(acl_acc.errors) < 50 then
+                    set acl_acc.errors to push(acl_acc.errors, acl_parsed.message)
                 end
             end
+            give back acl_acc
         end
-        set agl_stats.unique_visitors to length(agl_visitors)
-        set agl_stats.unique_files to length(agl_files)
-        set agl_stats.unique_static_files to length(agl_static_files)
-        set agl_stats.unique_404 to length(agl_missing)
-        set agl_stats.unique_referrers to length(agl_referrers)
-        set agl_stats.unique_user_agents to length(agl_agents)
-        set agl_stats.unique_hosts to length(agl_hosts)
-        set agl_stats.visitors_by_date to sort(groups_to_rows(agl_date_groups), "label")
-        set agl_stats.requests_by_date to agl_stats.visitors_by_date
-        set agl_stats.hosts to groups_to_rows(agl_host_groups)
-        set agl_stats.files to groups_to_rows(agl_file_groups)
-        set agl_stats.static_files to groups_to_rows(agl_static_groups)
-        set agl_stats.not_found to groups_to_rows(agl_missing_groups)
-        set agl_stats.referrers to groups_to_rows(agl_referrer_groups)
-        set agl_stats.referrer_sites to groups_to_rows(agl_site_groups)
-        set agl_stats.user_agents to groups_to_rows(agl_agent_groups)
-        set agl_stats.browsers to groups_to_rows(agl_browser_groups)
-        set agl_stats.operating_systems to groups_to_rows(agl_os_groups)
-        set agl_stats.status_codes to groups_to_rows(agl_status_groups)
-        set agl_stats.methods to groups_to_rows(agl_method_groups)
-        set agl_stats.mime_types to groups_to_rows(agl_mime_groups)
-        set agl_stats.hours to sort(groups_to_rows(agl_hour_groups), "label")
-        set agl_stats.generated_at to time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")
-        give back agl_stats
+        give back accumulate_entry(acl_acc, acl_parsed.entry)
+    end
+    to finalize_accumulator(fac_acc)
+        set fac_stats to empty_stats(0)
+        set fac_stats.total to fac_acc.total
+        set fac_stats.valid to fac_acc.valid
+        set fac_stats.invalid to fac_acc.invalid
+        set fac_stats.bandwidth to fac_acc.bandwidth
+        set fac_stats.errors to fac_acc.errors
+        set fac_stats.first_date to fac_acc.first_date
+        set fac_stats.last_date to fac_acc.last_date
+        set fac_stats.unique_visitors to length(fac_acc.visitors_list)
+        set fac_stats.unique_files to length(fac_acc.files_list)
+        set fac_stats.unique_static_files to length(fac_acc.static_list)
+        set fac_stats.unique_404 to length(fac_acc.missing_list)
+        set fac_stats.unique_referrers to length(fac_acc.referrers_list)
+        set fac_stats.unique_user_agents to length(fac_acc.agents_list)
+        set fac_stats.unique_hosts to length(fac_acc.hosts_list)
+        set fac_stats.visitors_by_date to sort(groups_to_rows(fac_acc.date_groups), "label")
+        set fac_stats.requests_by_date to fac_stats.visitors_by_date
+        set fac_stats.hosts to groups_to_rows(fac_acc.host_groups)
+        set fac_stats.files to groups_to_rows(fac_acc.file_groups)
+        set fac_stats.static_files to groups_to_rows(fac_acc.static_groups)
+        set fac_stats.not_found to groups_to_rows(fac_acc.missing_groups)
+        set fac_stats.referrers to groups_to_rows(fac_acc.referrer_groups)
+        set fac_stats.referrer_sites to groups_to_rows(fac_acc.site_groups)
+        set fac_stats.user_agents to groups_to_rows(fac_acc.agent_groups)
+        set fac_stats.browsers to groups_to_rows(fac_acc.browser_groups)
+        set fac_stats.operating_systems to groups_to_rows(fac_acc.os_groups)
+        set fac_stats.status_codes to groups_to_rows(fac_acc.status_groups)
+        set fac_stats.methods to groups_to_rows(fac_acc.method_groups)
+        set fac_stats.mime_types to groups_to_rows(fac_acc.mime_groups)
+        set fac_stats.hours to sort(groups_to_rows(fac_acc.hour_groups), "label")
+        set fac_stats.generated_at to time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")
+        give back fac_stats
+    end
+    to aggregate_lines(agl_lines, agl_format)
+        set agl_acc to empty_accumulator(0)
+        if is_list(agl_lines) then
+            for each agl_line in agl_lines
+                set agl_acc to accumulate_line(agl_acc, agl_line, agl_format)
+            end
+        end
+        give back finalize_accumulator(agl_acc)
     end
     // ---- panels and sorting -------------------------------------------------
     to panel_title(pnt_panel)
@@ -974,6 +1045,10 @@ module Goaccess
             set apk_state.running to no
             give back apk_state
         end
+        if apk_command is "" then
+            set apk_state.running to no
+            give back apk_state
+        end
         if apk_command is "tab" or apk_command is "t" or apk_command is "right" or apk_command is "]" then
             set apk_state.panel to next_panel(apk_state.panel, 1)
             set apk_state.selected to 0
@@ -1030,7 +1105,7 @@ module Goaccess
             set apk_state.message to ""
         else if apk_command is "c" or apk_command is "clear" then
             set apk_state.message to ""
-        else if apk_command is "" or apk_command is "r" or apk_command is "refresh" then
+        else if apk_command is "r" or apk_command is "refresh" then
             set apk_state.message to "Refreshed"
         else
             set apk_state.message to "Unknown key: " + apk_command
@@ -1130,15 +1205,120 @@ module Goaccess
         if rsc_state.show_help is yes then
             set rsc_lines to push(rsc_lines, "Keys: tab next panel, [/left previous panel, j/down next, k/up previous")
             set rsc_lines to push(rsc_lines, "      g/home first, end last, next/pgdn page down, prev/pgup page up")
-            set rsc_lines to push(rsc_lines, "      s sort, p pause, h/? help, c clear, r/Enter refresh, q quit")
+            set rsc_lines to push(rsc_lines, "      s sort, p pause, h/? help, c clear, r refresh, q/blank quit")
         else
-            set rsc_lines to push(rsc_lines, "Keys: tab panel  j/k move  next/prev page  s sort  p pause  h help  q quit")
+            set rsc_lines to push(rsc_lines, "Keys: tab panel  j/k move  next/prev page  s sort  p pause  h help  r refresh  q/blank quit")
         end
         set rsc_lines to push(rsc_lines, "Selected " + to_text(rsc_state.selected + 1) + " of " + to_text(length(rsc_rows)) + "  " + rsc_state.message)
         give back text.join(rsc_lines, "\n")
     end
     to help_text(hlt_marker)
-        give back APP_NAME + " " + APP_VERSION + " - a real-time Redblue web log analyzer\n\nUsage:\n  rb run src/app-goaccess.rb --log FILE [--tui]\n  rb run src/app-goaccess.rb --log FILE --report\n  rb run src/app-goaccess.rb --log FILE --json\n  rb run src/app-goaccess.rb --log FILE --html OUT.html\n  rb run src/app-goaccess.rb --serve --out OUT.html\n  rb run src/app-goaccess.rb --help\n\nOptions:\n  --log FILE         access log to analyze\n  --format FORMAT    combined (default), common, or vhost\n  --html FILE        write the HTML dashboard and exit\n  --report           print a plain-text report and exit\n  --json             print the aggregate stats as JSON and exit\n  --tui              run the interactive terminal dashboard\n  --serve            read log lines from stdin and rewrite --out HTML\n  --out FILE         HTML file refreshed by --serve\n  --interval N       seconds between refreshes (default 1)\n  --page-size N      TUI rows per page (default 15)\n  --limit N          rows per panel in HTML/report (default 20)\n  --help             show this help\n\nKeys:\n  tab / [            next or previous panel\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  s                  cycle sort: hits, visitors, bandwidth, label\n  p                  pause or resume refresh\n  h/?                toggle help\n  c                  clear the status message\n  r/Enter            refresh the analyzer\n  q                  quit\n\nRedblue has no TCP listener, raw key or terminal-size API, so --serve rewrites\nan HTML file for an external static server and the TUI waits for Enter. See\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - a real-time Redblue web log analyzer\n\nUsage:\n  rb run src/app-goaccess.rb --log FILE [--tui]\n  rb run src/app-goaccess.rb --log FILE --report\n  rb run src/app-goaccess.rb --log FILE --json\n  rb run src/app-goaccess.rb --log FILE --html OUT.html\n  rb run src/app-goaccess.rb --log FILE --follow --html OUT.html\n  rb run src/app-goaccess.rb --log FILE --metrics metrics.prom\n  rb run src/app-goaccess.rb --serve --out OUT.html\n  rb run src/app-goaccess.rb --help\n\nOptions:\n  --log FILE         access log to analyze\n  --format FORMAT    combined (default), common, or vhost\n  --html FILE        write the HTML dashboard and exit\n  --report           print a plain-text report and exit\n  --json             print the aggregate stats as JSON and exit\n  --tui              run the interactive terminal dashboard\n  --serve            read log lines from stdin and rewrite --out HTML\n  --follow           tail the log with incremental aggregation\n  --out FILE         HTML file refreshed by --follow or --serve\n  --checkpoint FILE  crash-safe tailer checkpoint (default FILE.goaccess.ckpt)\n  --metrics FILE     write Prometheus metrics (text exposition format)\n  --max-refreshes N  stop --follow after N refresh rounds (default: forever)\n  --interval N       seconds between refreshes (default 1)\n  --page-size N      TUI rows per page (default 15)\n  --limit N          rows per panel in HTML/report (default 20)\n  --help             show this help\n\nKeys:\n  tab / [            next or previous panel\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  s                  cycle sort: hits, visitors, bandwidth, label\n  p                  pause or resume refresh\n  h/?                toggle help\n  c                  clear the status message\n  r                  refresh the analyzer\n  q / blank line     quit (a blank line is also end-of-input)\n\nRedblue has no TCP listener, raw key or terminal-size API, so --serve rewrites\nan HTML file for an external static server and the TUI waits for Enter. --follow\nre-reads the log and feeds only new complete lines into the incremental\naccumulator, saving an atomic checksummed checkpoint after every round. See\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations."
+    end
+    // ---- Prometheus metrics -------------------------------------------------
+    to prom_escape_label(pel_value)
+        set pel_text to to_text(pel_value)
+        set pel_text to text.replace(pel_text, "\\", "\\\\")
+        set pel_text to text.replace(pel_text, "\"", "\\\"")
+        set pel_text to text.replace(pel_text, "\n", "\\n")
+        give back pel_text
+    end
+    to prom_value(pva_value)
+        if not is_number(pva_value) then
+            give back "0"
+        end
+        give back to_text(math.round(pva_value * 1000000) / 1000000)
+    end
+    to prom_labels(plb_pairs)
+        if not is_list(plb_pairs) or length(plb_pairs) is 0 then
+            give back ""
+        end
+        set plb_parts to []
+        for each plb_pair in plb_pairs
+            set plb_parts to push(plb_parts, plb_pair[0] + "=\"" + prom_escape_label(plb_pair[1]) + "\"")
+        end
+        give back "{" + text.join(plb_parts, ",") + "}"
+    end
+    to prom_sample(psm_name, psm_pairs, psm_value)
+        give back psm_name + prom_labels(psm_pairs) + " " + prom_value(psm_value)
+    end
+    to prom_panel_lines(ppl_stats)
+        set ppl_lines to []
+        for each ppl_panel in PANEL_ORDER
+            set ppl_rows to sort_panel(panel_rows(ppl_stats, ppl_panel), "hits", yes)
+            for each ppl_row in ppl_rows
+                set ppl_pairs to [["panel", ppl_panel], ["label", ppl_row.label]]
+                set ppl_lines to push(ppl_lines, prom_sample("goaccess_panel_hits", ppl_pairs, ppl_row.hits))
+                set ppl_lines to push(ppl_lines, prom_sample("goaccess_panel_visitors", ppl_pairs, ppl_row.visitors))
+                set ppl_lines to push(ppl_lines, prom_sample("goaccess_panel_bandwidth_bytes", ppl_pairs, ppl_row.bandwidth))
+            end
+        end
+        give back ppl_lines
+    end
+    to render_prometheus(rpm_stats, rpm_extra)
+        set rpm_meta to rpm_extra
+        if not is_record(rpm_meta) then
+            set rpm_meta to {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1}
+        end
+        set rpm_lines to []
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_info Build and version information.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_info gauge")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_info", [["name", APP_NAME], ["version", APP_VERSION]], 1))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_requests_total Access-log lines processed (monotonic lifetime).")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_requests_total counter")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_requests_total", [["result", "valid"]], field_or(rpm_meta, "valid_total", rpm_stats.valid)))
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_requests_total", [["result", "invalid"]], field_or(rpm_meta, "invalid_total", rpm_stats.invalid)))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_bandwidth_bytes_total Response bytes served (monotonic lifetime).")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_bandwidth_bytes_total counter")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_bandwidth_bytes_total", [], field_or(rpm_meta, "bandwidth_total", rpm_stats.bandwidth)))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_unique_visitors Unique client hosts seen.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_unique_visitors gauge")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_unique_visitors", [], rpm_stats.unique_visitors))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_unique_files Unique requested files.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_unique_files gauge")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_unique_files", [], rpm_stats.unique_files))
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_unique_static_files", [], rpm_stats.unique_static_files))
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_unique_404", [], rpm_stats.unique_404))
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_unique_referrers", [], rpm_stats.unique_referrers))
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_unique_user_agents", [], rpm_stats.unique_user_agents))
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_unique_hosts", [], rpm_stats.unique_hosts))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_panel_hits Hits per dashboard panel row.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_panel_hits gauge")
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_panel_visitors Visitors per dashboard panel row.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_panel_visitors gauge")
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_panel_bandwidth_bytes Bandwidth per dashboard panel row.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_panel_bandwidth_bytes gauge")
+        for each rpm_panel_line in prom_panel_lines(rpm_stats)
+            set rpm_lines to push(rpm_lines, rpm_panel_line)
+        end
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_tail_offset_lines Complete log lines consumed by the tailer.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_tail_offset_lines gauge")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_tail_offset_lines", [], field_or(rpm_meta, "offset", 0)))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_tail_lines_appended_total Lines appended to the incremental accumulator.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_tail_lines_appended_total counter")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_tail_lines_appended_total", [], field_or(rpm_meta, "appended", 0)))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_tail_rebuilds_total Times the tailer rebuilt after rotation or truncation.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_tail_rebuilds_total counter")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_tail_rebuilds_total", [], field_or(rpm_meta, "rebuilds", 0)))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_checkpoint_saves_total Successful checkpoint writes.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_checkpoint_saves_total counter")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_checkpoint_saves_total", [], field_or(rpm_meta, "checkpoint_saves", 0)))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_checkpoint_errors_total Failed checkpoint writes.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_checkpoint_errors_total counter")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_checkpoint_errors_total", [], field_or(rpm_meta, "checkpoint_errors", 0)))
+        set rpm_lines to push(rpm_lines, "# HELP goaccess_tailer_up Whether the tailer has loaded the log.")
+        set rpm_lines to push(rpm_lines, "# TYPE goaccess_tailer_up gauge")
+        set rpm_lines to push(rpm_lines, prom_sample("goaccess_tailer_up", [], field_or(rpm_meta, "up", 1)))
+        give back text.join(rpm_lines, "\n") + "\n"
+    end
+    to write_metrics(wmt_path, wmt_stats, wmt_extra)
+        set wmt_text to render_prometheus(wmt_stats, wmt_extra)
+        try
+            files.write(wmt_path, wmt_text)
+        catch error of Error wmt_problem
+            give back {ok: no, message: "cannot write metrics " + wmt_path + ": " + wmt_problem.message}
+        end
+        give back {ok: yes, message: ""}
     end
     // ---- plain text and HTML dashboards ------------------------------------
     to render_report(rrp_stats, rrp_options)
@@ -1165,6 +1345,14 @@ module Goaccess
                 for each rrp_index from 0 to rrp_last
                     set rrp_lines to push(rrp_lines, panel_line(rrp_rows[rrp_index], no))
                 end
+            end
+        end
+        if length(rrp_stats.errors) > 0 then
+            set rrp_lines to push(rrp_lines, "")
+            set rrp_lines to push(rrp_lines, "Parse warnings:")
+            set rrp_error_limit to smaller(9, length(rrp_stats.errors) - 1)
+            for each rrp_error_index from 0 to rrp_error_limit
+                set rrp_lines to push(rrp_lines, "  - " + rrp_stats.errors[rrp_error_index])
             end
         end
         give back text.join(rrp_lines, "\n")
@@ -1259,7 +1447,7 @@ module Goaccess
     end
     // ---- command line -------------------------------------------------------
     to parse_args(par_arguments)
-        set par_options to {log: nothing, html: nothing, out: nothing, json: no, report: no, tui: no, serve: no, help: no, format: "combined", interval: 1, page_size: DEFAULT_PAGE_SIZE, limit: DEFAULT_LIMIT}
+        set par_options to {log: nothing, html: nothing, out: nothing, checkpoint: nothing, metrics: nothing, json: no, report: no, tui: no, serve: no, follow: no, help: no, format: "combined", interval: 1, page_size: DEFAULT_PAGE_SIZE, limit: DEFAULT_LIMIT, max_refreshes: 0, errors: []}
         set par_index to 0
         while par_index < length(par_arguments)
             set par_argument to par_arguments[par_index]
@@ -1273,6 +1461,8 @@ module Goaccess
                 set par_options.tui to yes
             else if par_argument is "--serve" then
                 set par_options.serve to yes
+            else if par_argument is "--follow" or par_argument is "--tail" then
+                set par_options.follow to yes
             else if par_argument is "--log" then
                 if par_index + 1 < length(par_arguments) then
                     set par_index to par_index + 1
@@ -1322,8 +1512,34 @@ module Goaccess
                 end
             else if text.starts_with(par_argument, "--limit=") then
                 set par_options.limit to larger(1, math.floor(number_or(slice_safe(par_argument, 8, length(par_argument) - 8), DEFAULT_LIMIT)))
+            else if par_argument is "--checkpoint" then
+                if par_index + 1 < length(par_arguments) then
+                    set par_index to par_index + 1
+                    set par_options.checkpoint to par_arguments[par_index]
+                end
+            else if text.starts_with(par_argument, "--checkpoint=") then
+                set par_options.checkpoint to slice_safe(par_argument, 13, length(par_argument) - 13)
+            else if par_argument is "--metrics" then
+                if par_index + 1 < length(par_arguments) then
+                    set par_index to par_index + 1
+                    set par_options.metrics to par_arguments[par_index]
+                end
+            else if text.starts_with(par_argument, "--metrics=") then
+                set par_options.metrics to slice_safe(par_argument, 10, length(par_argument) - 10)
+            else if par_argument is "--max-refreshes" then
+                if par_index + 1 < length(par_arguments) then
+                    set par_index to par_index + 1
+                    set par_options.max_refreshes to larger(0, math.floor(number_or(par_arguments[par_index], 0)))
+                end
+            else if text.starts_with(par_argument, "--max-refreshes=") then
+                set par_options.max_refreshes to larger(0, math.floor(number_or(slice_safe(par_argument, 16, length(par_argument) - 16), 0)))
+            else
+                set par_options.errors to push(par_options.errors, "unknown option: " + par_argument)
             end
             set par_index to par_index + 1
+        end
+        if par_options.format is not "combined" and par_options.format is not "common" and par_options.format is not "vhost" then
+            set par_options.errors to push(par_options.errors, "invalid --format: " + par_options.format + " (expected combined, common, or vhost)")
         end
         give back par_options
     end
@@ -1359,44 +1575,329 @@ module Goaccess
         end
         give back {ok: yes, message: ""}
     end
+    // ---- crash-safe checkpointing -----------------------------------------
+    to checkpoint_payload(cpl_tailer)
+        give back {version: CHECKPOINT_VERSION, format: cpl_tailer.format, offset: cpl_tailer.offset, prefix_hash: cpl_tailer.prefix_hash, valid_total: cpl_tailer.valid_total, invalid_total: cpl_tailer.invalid_total, bandwidth_total: cpl_tailer.bandwidth_total, acc: cpl_tailer.acc, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+    end
+    to format_checkpoint(fcp_payload)
+        set fcp_body to json.stringify(fcp_payload)
+        give back hash_sha256(fcp_body) + " " + fcp_body + "\n"
+    end
+    to save_checkpoint(scp_path, scp_tailer)
+        if not is_text(scp_path) or scp_path is "" then
+            give back {ok: no, message: "no checkpoint path given"}
+        end
+        set scp_content to format_checkpoint(checkpoint_payload(scp_tailer))
+        set scp_temporary to scp_path + ".tmp"
+        try
+            files.write(scp_temporary, scp_content)
+            files.rename(scp_temporary, scp_path)
+        catch error of Error scp_problem
+            give back {ok: no, message: "cannot write checkpoint " + scp_path + ": " + scp_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to load_payload(lpl_line)
+        if not is_text(lpl_line) or text.trim(lpl_line) is "" then
+            give back {ok: no, payload: nothing, message: "checkpoint is empty"}
+        end
+        set lpl_separator to text.index_of(lpl_line, " ")
+        if lpl_separator is nothing or lpl_separator is 0 then
+            give back {ok: no, payload: nothing, message: "checkpoint has no checksum"}
+        end
+        set lpl_checksum to text.slice(lpl_line, 0, lpl_separator)
+        set lpl_body to text.slice(lpl_line, lpl_separator + 1, length(lpl_line) - lpl_separator - 1)
+        if hash_sha256(lpl_body) is not lpl_checksum then
+            give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+        end
+        set lpl_payload to nothing
+        try
+            set lpl_payload to json.parse(lpl_body)
+        catch error
+            give back {ok: no, payload: nothing, message: "checkpoint is not valid JSON"}
+        end
+        if not is_record(lpl_payload) then
+            give back {ok: no, payload: nothing, message: "checkpoint payload is not an object"}
+        end
+        give back {ok: yes, payload: lpl_payload, message: ""}
+    end
+    to accumulator_valid(acv_acc)
+        if not is_record(acv_acc) then
+            give back no
+        end
+        if not is_number(acv_acc.total) or not is_number(acv_acc.valid) or not is_number(acv_acc.invalid) or not is_number(acv_acc.bandwidth) then
+            give back no
+        end
+        if not is_text(acv_acc.first_date) or not is_text(acv_acc.last_date) then
+            give back no
+        end
+        if not is_list(acv_acc.errors) or not is_list(acv_acc.visitors_list) or not is_list(acv_acc.files_list) or not is_list(acv_acc.static_list) or not is_list(acv_acc.missing_list) or not is_list(acv_acc.referrers_list) or not is_list(acv_acc.agents_list) or not is_list(acv_acc.hosts_list) then
+            give back no
+        end
+        if not is_record(acv_acc.date_groups) or not is_record(acv_acc.host_groups) or not is_record(acv_acc.file_groups) or not is_record(acv_acc.static_groups) or not is_record(acv_acc.missing_groups) or not is_record(acv_acc.referrer_groups) or not is_record(acv_acc.site_groups) or not is_record(acv_acc.agent_groups) or not is_record(acv_acc.browser_groups) or not is_record(acv_acc.os_groups) or not is_record(acv_acc.status_groups) or not is_record(acv_acc.method_groups) or not is_record(acv_acc.mime_groups) or not is_record(acv_acc.hour_groups) then
+            give back no
+        end
+        give back yes
+    end
+    to load_checkpoint(lcp_path)
+        if not is_text(lcp_path) or lcp_path is "" then
+            give back {ok: no, state: nothing, message: "no checkpoint path given"}
+        end
+        if files.exists(lcp_path) is no then
+            give back {ok: no, state: nothing, message: "checkpoint not found: " + lcp_path}
+        end
+        set lcp_lines to []
+        try
+            set lcp_lines to files.lines(lcp_path)
+        catch error of Error lcp_problem
+            give back {ok: no, state: nothing, message: "cannot read checkpoint: " + lcp_problem.message}
+        end
+        if length(lcp_lines) is 0 then
+            give back {ok: no, state: nothing, message: "checkpoint is empty"}
+        end
+        set lcp_loaded to load_payload(lcp_lines[0])
+        if lcp_loaded.ok is no then
+            give back {ok: no, state: nothing, message: lcp_loaded.message}
+        end
+        set lcp_state to lcp_loaded.payload
+        if not is_number(lcp_state.version) or lcp_state.version is not CHECKPOINT_VERSION then
+            give back {ok: no, state: nothing, message: "unsupported checkpoint version"}
+        end
+        if not is_text(lcp_state.format) or not is_text(lcp_state.prefix_hash) then
+            give back {ok: no, state: nothing, message: "checkpoint metadata is invalid"}
+        end
+        if not is_number(lcp_state.offset) or lcp_state.offset < 0 then
+            give back {ok: no, state: nothing, message: "checkpoint offset is invalid"}
+        end
+        if accumulator_valid(lcp_state.acc) is no then
+            give back {ok: no, state: nothing, message: "checkpoint accumulator is invalid"}
+        end
+        give back {ok: yes, state: lcp_state, message: ""}
+    end
+    // ---- incremental file tailer ------------------------------------------
+    to new_tailer(nwt_format, nwt_log, nwt_checkpoint)
+        give back {format: nwt_format, log_path: nwt_log, checkpoint_path: nwt_checkpoint, offset: 0, prefix_hash: hash_sha256(""), acc: empty_accumulator(0), stats: empty_stats(0), ingested: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, valid_total: 0, invalid_total: 0, bandwidth_total: 0, up: 1, last_error: "", last_refresh: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+    end
+    to open_tailer(opt_log, opt_format, opt_checkpoint)
+        set opt_tailer to new_tailer(opt_format, opt_log, opt_checkpoint)
+        if not is_text(opt_checkpoint) or opt_checkpoint is "" then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: ""}
+        end
+        set opt_loaded to load_checkpoint(opt_checkpoint)
+        if opt_loaded.ok is no then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: opt_loaded.message}
+        end
+        if opt_loaded.state.format is not opt_format then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: "checkpoint format does not match " + opt_format}
+        end
+        set opt_tailer.offset to math.floor(opt_loaded.state.offset)
+        set opt_tailer.prefix_hash to opt_loaded.state.prefix_hash
+        set opt_tailer.acc to opt_loaded.state.acc
+        set opt_tailer.ingested to opt_tailer.offset
+        set opt_tailer.stats to finalize_accumulator(opt_tailer.acc)
+        if is_number(opt_loaded.state.valid_total) then
+            set opt_tailer.valid_total to opt_loaded.state.valid_total
+        else
+            set opt_tailer.valid_total to opt_tailer.acc.valid
+        end
+        if is_number(opt_loaded.state.invalid_total) then
+            set opt_tailer.invalid_total to opt_loaded.state.invalid_total
+        else
+            set opt_tailer.invalid_total to opt_tailer.acc.invalid
+        end
+        if is_number(opt_loaded.state.bandwidth_total) then
+            set opt_tailer.bandwidth_total to opt_loaded.state.bandwidth_total
+        else
+            set opt_tailer.bandwidth_total to opt_tailer.acc.bandwidth
+        end
+        give back {ok: yes, tailer: opt_tailer, resumed: yes, message: ""}
+    end
+    to complete_lines(cml_text)
+        if not is_text(cml_text) or cml_text is "" then
+            give back []
+        end
+        set cml_lines to text.split(cml_text, "\n")
+        if length(cml_lines) > 0 then
+            set cml_lines to take(cml_lines, length(cml_lines) - 1)
+        end
+        give back cml_lines
+    end
+    to list_prefix(lpf_values, lpf_count)
+        set lpf_result to []
+        set lpf_index to 0
+        set lpf_end to smaller(lpf_count, length(lpf_values))
+        while lpf_index < lpf_end
+            set lpf_result to push(lpf_result, lpf_values[lpf_index])
+            set lpf_index to lpf_index + 1
+        end
+        give back lpf_result
+    end
+    to lines_prefix_hash(lph_lines, lph_count)
+        if lph_count <= 0 then
+            give back hash_sha256("")
+        end
+        give back hash_sha256(text.join(list_prefix(lph_lines, lph_count), "\n"))
+    end
+    to tailer_refresh(trf_tailer, trf_text)
+        set trf_lines to complete_lines(trf_text)
+        set trf_total to length(trf_lines)
+        set trf_rebuilt to no
+        set trf_processed to 0
+        if trf_total < trf_tailer.offset then
+            set trf_tailer.acc to empty_accumulator(0)
+            set trf_tailer.offset to 0
+            set trf_tailer.prefix_hash to hash_sha256("")
+            set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
+            set trf_rebuilt to yes
+        else if trf_tailer.offset > 0 then
+            if lines_prefix_hash(trf_lines, trf_tailer.offset) is not trf_tailer.prefix_hash then
+                set trf_tailer.acc to empty_accumulator(0)
+                set trf_tailer.offset to 0
+                set trf_tailer.prefix_hash to hash_sha256("")
+                set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
+                set trf_rebuilt to yes
+            end
+        end
+        set trf_before_valid to trf_tailer.acc.valid
+        set trf_before_invalid to trf_tailer.acc.invalid
+        set trf_before_bandwidth to trf_tailer.acc.bandwidth
+        set trf_index to trf_tailer.offset
+        while trf_index < trf_total
+            set trf_tailer.acc to accumulate_line(trf_tailer.acc, trf_lines[trf_index], trf_tailer.format)
+            set trf_tailer.ingested to trf_tailer.ingested + 1
+            set trf_processed to trf_processed + 1
+            set trf_index to trf_index + 1
+        end
+        set trf_tailer.offset to trf_total
+        set trf_tailer.prefix_hash to lines_prefix_hash(trf_lines, trf_total)
+        set trf_tailer.appended to trf_tailer.appended + trf_processed
+        set trf_tailer.valid_total to trf_tailer.valid_total + (trf_tailer.acc.valid - trf_before_valid)
+        set trf_tailer.invalid_total to trf_tailer.invalid_total + (trf_tailer.acc.invalid - trf_before_invalid)
+        set trf_tailer.bandwidth_total to trf_tailer.bandwidth_total + (trf_tailer.acc.bandwidth - trf_before_bandwidth)
+        set trf_tailer.stats to finalize_accumulator(trf_tailer.acc)
+        set trf_tailer.last_refresh to time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")
+        give back {tailer: trf_tailer, appended: trf_processed, rebuilt: trf_rebuilt}
+    end
+    to tailer_text(txt_tailer)
+        if not is_text(txt_tailer.log_path) or txt_tailer.log_path is "" then
+            give back {ok: no, text: "", message: "no log file given"}
+        end
+        if files.exists(txt_tailer.log_path) is no then
+            give back {ok: no, text: "", message: "log file not found: " + txt_tailer.log_path}
+        end
+        set txt_text to ""
+        try
+            set txt_text to files.read(txt_tailer.log_path)
+        catch error of Error txt_problem
+            give back {ok: no, text: "", message: "cannot read " + txt_tailer.log_path + ": " + txt_problem.message}
+        end
+        give back {ok: yes, text: txt_text, message: ""}
+    end
+    to tailer_read(tlr_tailer)
+        set tlr_read to tailer_text(tlr_tailer)
+        if tlr_read.ok is no then
+            if tlr_tailer.offset > 0 or tlr_tailer.ingested > 0 then
+                set tlr_tailer.up to 0
+                set tlr_tailer.last_error to tlr_read.message
+                give back {ok: yes, tailer: tlr_tailer, appended: 0, rebuilt: no, transient: yes, message: tlr_read.message}
+            end
+            give back {ok: no, tailer: tlr_tailer, appended: 0, rebuilt: no, transient: no, message: tlr_read.message}
+        end
+        set tlr_result to tailer_refresh(tlr_tailer, tlr_read.text)
+        set tlr_tailer to tlr_result.tailer
+        set tlr_tailer.up to 1
+        set tlr_tailer.last_error to ""
+        give back {ok: yes, tailer: tlr_tailer, appended: tlr_result.appended, rebuilt: tlr_result.rebuilt, transient: no, message: ""}
+    end
+    to tailer_checkpoint(tcp_tailer)
+        if not is_text(tcp_tailer.checkpoint_path) or tcp_tailer.checkpoint_path is "" then
+            give back {ok: no, tailer: tcp_tailer, message: "no checkpoint path"}
+        end
+        set tcp_saved to save_checkpoint(tcp_tailer.checkpoint_path, tcp_tailer)
+        if tcp_saved.ok is yes then
+            set tcp_tailer.checkpoint_saves to tcp_tailer.checkpoint_saves + 1
+        else
+            set tcp_tailer.checkpoint_errors to tcp_tailer.checkpoint_errors + 1
+            set tcp_tailer.last_error to tcp_saved.message
+        end
+        give back {ok: tcp_saved.ok, tailer: tcp_tailer, message: tcp_saved.message}
+    end
+    to default_checkpoint_path(dcp_log)
+        if not is_text(dcp_log) or dcp_log is "" then
+            give back ""
+        end
+        give back dcp_log + DEFAULT_CHECKPOINT_SUFFIX
+    end
     to run_once(ron_options)
         set ron_result to read_and_aggregate(ron_options)
         if ron_result.ok is no then
             console.error("Error: " + ron_result.message)
-            give back nothing
+            give back {ok: no, message: ron_result.message}
+        end
+        set ron_ok to yes
+        set ron_message to ""
+        if ron_options.metrics is not nothing then
+            set ron_metrics to write_metrics(ron_options.metrics, ron_result.stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 0})
+            if ron_metrics.ok is no then
+                console.error("Error: " + ron_metrics.message)
+                set ron_ok to no
+                set ron_message to ron_metrics.message
+            end
         end
         if ron_options.json is yes then
             say json.stringify(ron_result.stats)
-            give back nothing
+            give back {ok: ron_ok, message: ron_message}
         end
         if ron_options.report is yes then
             say render_report(ron_result.stats, ron_options)
-            give back nothing
+            give back {ok: ron_ok, message: ron_message}
         end
         if ron_options.html is not nothing then
             set ron_write to write_html(ron_options.html, ron_result.stats, ron_options)
             if ron_write.ok is no then
                 console.error("Error: " + ron_write.message)
+                set ron_ok to no
+                set ron_message to ron_write.message
             else
                 say "Wrote HTML dashboard to " + ron_options.html
             end
         end
-        give back nothing
+        give back {ok: ron_ok, message: ron_message}
     end
     to run_tui(rtu_options)
         if rtu_options.log is nothing then
             console.error("Error: --log FILE is required for the TUI.")
-            give back nothing
+            give back {ok: no, message: "--log FILE is required for the TUI."}
         end
-        set rtu_stats to empty_stats(0)
+        set rtu_open to open_tailer(rtu_options.log, rtu_options.format, rtu_options.checkpoint)
+        set rtu_tailer to rtu_open.tailer
+        set rtu_stats to rtu_tailer.stats
         set rtu_state to initial_state(rtu_options.page_size)
+        set rtu_warned to no
         while rtu_state.running is yes
-            set rtu_result to read_and_aggregate(rtu_options)
+            set rtu_result to tailer_read(rtu_tailer)
             if rtu_result.ok is no then
                 console.error("Error: " + rtu_result.message)
-                give back nothing
+                give back {ok: no, message: rtu_result.message}
             end
-            set rtu_stats to rtu_result.stats
+            set rtu_tailer to rtu_result.tailer
+            if rtu_result.transient is yes then
+                if rtu_warned is no then
+                    console.error("Warning: " + rtu_result.message + " (waiting for the log to return)")
+                    set rtu_warned to yes
+                end
+            else
+                set rtu_warned to no
+            end
+            set rtu_saved to tailer_checkpoint(rtu_tailer)
+            set rtu_tailer to rtu_saved.tailer
+            if rtu_options.metrics is not nothing then
+                set rtu_metrics to write_metrics(rtu_options.metrics, rtu_tailer.stats, rtu_tailer)
+                if rtu_metrics.ok is no then
+                    console.error("Error: " + rtu_metrics.message)
+                end
+            end
+            set rtu_stats to rtu_tailer.stats
             say render_screen(rtu_stats, rtu_state)
             print "> "
             set rtu_key to ""
@@ -1414,17 +1915,19 @@ module Goaccess
             end
         end
         say "Goodbye."
-        give back nothing
+        give back {ok: yes, message: ""}
     end
     to run_server(rsv_options)
-        set rsv_lines to []
+        set rsv_acc to empty_accumulator(0)
         if rsv_options.log is not nothing then
             set rsv_seed to read_log_lines(rsv_options.log)
             if rsv_seed.ok is no then
                 console.error("Error: " + rsv_seed.message)
                 give back nothing
             end
-            set rsv_lines to rsv_seed.lines
+            for each rsv_seed_line in rsv_seed.lines
+                set rsv_acc to accumulate_line(rsv_acc, rsv_seed_line, rsv_options.format)
+            end
         end
         if rsv_options.out is nothing then
             while yes
@@ -1441,17 +1944,29 @@ module Goaccess
                 if rsv_line is "" then
                     break
                 end
-                set rsv_lines to push(rsv_lines, rsv_line)
+                set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_options.format)
             end
-            set rsv_stats to aggregate_lines(rsv_lines, rsv_options.format)
+            set rsv_stats to finalize_accumulator(rsv_acc)
+            if rsv_options.metrics is not nothing then
+                set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+                if rsv_metrics.ok is no then
+                    console.error("Error: " + rsv_metrics.message)
+                end
+            end
             say render_html(rsv_stats, rsv_options)
             give back nothing
         end
-        set rsv_stats to aggregate_lines(rsv_lines, rsv_options.format)
+        set rsv_stats to finalize_accumulator(rsv_acc)
         set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
         if rsv_write.ok is no then
             console.error("Error: " + rsv_write.message)
             give back nothing
+        end
+        if rsv_options.metrics is not nothing then
+            set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+            if rsv_metrics.ok is no then
+                console.error("Error: " + rsv_metrics.message)
+            end
         end
         say "Serving dashboard to " + rsv_options.out + " (stdin line stream; Ctrl-D to stop)."
         while yes
@@ -1469,28 +1984,122 @@ module Goaccess
                 break
             end
             if text.trim(rsv_line) is not "" then
-                set rsv_lines to push(rsv_lines, rsv_line)
-                set rsv_stats to aggregate_lines(rsv_lines, rsv_options.format)
+                set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_options.format)
+                set rsv_stats to finalize_accumulator(rsv_acc)
                 set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
+                if rsv_write.ok is no then
+                    console.error("Error: " + rsv_write.message)
+                end
+                if rsv_options.metrics is not nothing then
+                    set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+                    if rsv_metrics.ok is no then
+                        console.error("Error: " + rsv_metrics.message)
+                    end
+                end
             end
         end
         give back nothing
+    end
+    to follow_interval(fiv_options)
+        set fiv_interval to fiv_options.interval
+        if not is_number(fiv_interval) then
+            set fiv_interval to 1
+        end
+        if fiv_interval < 0 then
+            set fiv_interval to 0
+        end
+        if fiv_interval < 1 and fiv_options.max_refreshes is 0 then
+            set fiv_interval to 1
+        end
+        give back fiv_interval
+    end
+    to run_follow(rfl_options)
+        if not is_text(rfl_options.log) or rfl_options.log is "" then
+            console.error("Error: --log FILE is required for --follow.")
+            give back {ok: no, message: "--log FILE is required for --follow."}
+        end
+        set rfl_checkpoint to rfl_options.checkpoint
+        if rfl_checkpoint is nothing then
+            set rfl_checkpoint to default_checkpoint_path(rfl_options.log)
+        end
+        set rfl_open to open_tailer(rfl_options.log, rfl_options.format, rfl_checkpoint)
+        set rfl_tailer to rfl_open.tailer
+        if rfl_open.resumed is yes then
+            say "Resumed from checkpoint at line " + to_text(rfl_tailer.offset) + "."
+        else if rfl_open.message is not "" then
+            say "Starting fresh (" + rfl_open.message + ")."
+        end
+        if rfl_options.html is nothing and rfl_options.out is not nothing then
+            set rfl_options.html to rfl_options.out
+        end
+        set rfl_interval to follow_interval(rfl_options)
+        set rfl_rounds to 0
+        set rfl_warned to no
+        while yes
+            set rfl_read to tailer_read(rfl_tailer)
+            if rfl_read.ok is no then
+                console.error("Error: " + rfl_read.message)
+                give back {ok: no, message: rfl_read.message}
+            end
+            set rfl_tailer to rfl_read.tailer
+            if rfl_read.transient is yes then
+                if rfl_warned is no then
+                    console.error("Warning: " + rfl_read.message + " (waiting for the log to return)")
+                    set rfl_warned to yes
+                end
+            else
+                set rfl_warned to no
+            end
+            set rfl_saved to tailer_checkpoint(rfl_tailer)
+            set rfl_tailer to rfl_saved.tailer
+            if rfl_saved.ok is no and rfl_saved.message is not "no checkpoint path" then
+                console.error("Warning: " + rfl_saved.message)
+            end
+            if rfl_options.html is not nothing then
+                set rfl_write to write_html(rfl_options.html, rfl_tailer.stats, rfl_options)
+                if rfl_write.ok is no then
+                    console.error("Error: " + rfl_write.message)
+                end
+            end
+            if rfl_options.metrics is not nothing then
+                set rfl_metrics to write_metrics(rfl_options.metrics, rfl_tailer.stats, rfl_tailer)
+                if rfl_metrics.ok is no then
+                    console.error("Error: " + rfl_metrics.message)
+                end
+            end
+            set rfl_rounds to rfl_rounds + 1
+            if rfl_options.max_refreshes > 0 and rfl_rounds >= rfl_options.max_refreshes then
+                break
+            end
+            if rfl_interval > 0 then
+                time.sleep(rfl_interval)
+            end
+        end
+        give back {ok: yes, message: ""}
     end
     to main(mna_arguments)
         set mna_options to parse_args(mna_arguments)
         if mna_options.help is yes then
             say help_text(0)
-            give back nothing
+            give back {ok: yes, message: ""}
+        end
+        if length(mna_options.errors) > 0 then
+            for each mna_error in mna_options.errors
+                console.error("Error: " + mna_error)
+            end
+            give back {ok: no, message: text.join(mna_options.errors, "; ")}
         end
         if mna_options.serve is yes then
             run_server(mna_options)
-            give back nothing
+            give back {ok: yes, message: ""}
         end
-        if mna_options.json is yes or mna_options.report is yes or mna_options.html is not nothing then
-            run_once(mna_options)
-            give back nothing
+        if mna_options.follow is yes then
+            give back run_follow(mna_options)
         end
-        run_tui(mna_options)
+        if mna_options.json is yes or mna_options.report is yes or mna_options.html is not nothing or mna_options.metrics is not nothing then
+            give back run_once(mna_options)
+        end
+        give back run_tui(mna_options)
     end
     export all
 end

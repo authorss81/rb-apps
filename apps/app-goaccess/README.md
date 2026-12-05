@@ -10,7 +10,7 @@ Redblue implementation with no third-party dependencies and no network access.
 
 ## Features
 
-- Apache/Nginx log parsing for the combined, common, and vhost combined formats.
+- Apache/Nginx log parsing for the combined, common, vhost common, and vhost combined formats.
 - Quoted-field tokenizer that understands escaped quotes, spaces inside fields,
   and bracketed timestamps.
 - Request parsing into method, target, path, query, and protocol, including
@@ -27,7 +27,13 @@ Redblue implementation with no third-party dependencies and no network access.
   live refresh of an appended log file.
 - Plain-text reports, JSON output, and a responsive dark HTML dashboard with
   per-panel share bars and optional auto-refresh.
-- A `--serve` line stream that rewrites the HTML dashboard as log lines arrive.
+- A `--serve` line stream that rewrites the HTML dashboard as log lines arrive,
+  feeding only new lines into the running accumulator.
+- A `--follow` tailer that consumes only new complete log lines, rebuilds after
+  rotation or truncation, and persists an atomic checksummed checkpoint so a
+  restart resumes exactly where it stopped.
+- Prometheus metrics in the text exposition format for counters, panel rows, and
+  tailer/checkpoint health, ready for a node_exporter textfile collector.
 - Deterministic unit and integration tests with an access-log fixture.
 
 ## Layout
@@ -38,7 +44,7 @@ apps/app-goaccess/
   rb.toml
   redblue.manifest
   src/app-goaccess.rb                 entry point
-  src/modules/goaccess_core.rb        parser, metrics, TUI, HTML and CLI
+  src/modules/goaccess_core.rb        parser, accumulator, tailer, metrics, TUI, HTML and CLI
   modules/                            symlink used by imports from the app root
   tests/app-goaccess_test.rb          unit and integration tests
   tests/fixtures/access.log           sample combined access log
@@ -67,7 +73,61 @@ rb run src/app-goaccess.rb --log tests/fixtures/access.log --html dashboard.html
 
 # Stream log lines from stdin and refresh the HTML dashboard file
 tail -F /var/log/nginx/access.log | rb run src/app-goaccess.rb --serve --out dashboard.html
+
+# Tail a log file with incremental aggregation, checkpointing and metrics
+rb run src/app-goaccess.rb --log /var/log/nginx/access.log --follow \
+  --html dashboard.html --checkpoint access.ckpt --metrics access.prom --interval 2
+
+# Write Prometheus metrics for a one-shot analysis
+rb run src/app-goaccess.rb --log tests/fixtures/access.log --metrics access.prom
 ```
+
+### Streaming tailer and crash-safe checkpoints
+
+`--follow` re-reads the log each `--interval` seconds, but it only feeds **new
+complete lines** into the running accumulator; already-consumed lines are never
+re-parsed. A trailing partial line is held back until its newline arrives. A
+one-shot `--report`/`--json`/`--html` analysis of a static log still reads a
+final line that lacks a trailing newline; only the incremental tailer holds it
+back.
+
+After each refresh the full accumulator (counters, unique-visitor sets, and
+every panel group) is written to the checkpoint atomically:
+
+1. the payload is serialised to JSON and prefixed with its SHA-256 checksum;
+2. the record is written to `FILE.tmp`;
+3. `FILE.tmp` is renamed over `FILE`.
+
+When the file disappears during rotation, a tailer that already consumed lines
+keeps its state, emits `goaccess_tailer_up 0`, warns once, and retries instead of
+exiting; only an initial load with no data is fatal. `--follow` intervals below
+one second are raised to one second unless `--max-refreshes` bounds the loop, so
+`--interval 0` cannot busy-spin forever.
+
+On startup the checkpoint is loaded, the checksum, version, format, and record
+shape are validated, and the first `offset` lines are re-hashed. A checksum
+failure, a different log format, or a re-hashed prefix that no longer matches
+(a rotated or rewritten log) triggers a clean rebuild instead of corrupt data.
+The re-hash also detects truncation when the file now has fewer lines than the
+checkpoint offset. Because Redblue exposes no `fsync`, power-loss durability of
+the final rename still depends on the operating system writeback policy.
+
+### Prometheus metrics
+
+`--metrics FILE` writes the text exposition format. It includes:
+
+- `goaccess_requests_total{result="valid|invalid"}` and
+  `goaccess_bandwidth_bytes_total`, held as monotonic lifetime counters on the
+  tailer so rotations, truncation, and rebuilds never make them decrease;
+- unique visitor/file/static/404/referrer/agent/host gauges;
+- `goaccess_panel_{hits,visitors,bandwidth_bytes}` for every panel row, labelled
+  by `panel` and `label`, with Prometheus-escaped label values;
+- `goaccess_tail_offset_lines`, `goaccess_tail_lines_appended_total`,
+  `goaccess_tail_rebuilds_total`, `goaccess_checkpoint_{saves,errors}_total`,
+  and `goaccess_tailer_up` for tailer and checkpoint health.
+
+The file can be scraped by a node_exporter textfile collector or served by any
+static metrics bridge; app-goaccess itself never opens a network socket.
 
 ### Options
 
@@ -80,7 +140,11 @@ tail -F /var/log/nginx/access.log | rb run src/app-goaccess.rb --serve --out das
 | `--json` | Print the aggregate statistics as JSON and exit. |
 | `--tui` | Run the interactive terminal dashboard. |
 | `--serve` | Read log lines from stdin and rewrite `--out`. |
-| `--out FILE` | HTML file refreshed by `--serve`. |
+| `--follow` | Tail `--log` with incremental aggregation and checkpoints. |
+| `--out FILE` | HTML file refreshed by `--follow` or `--serve`. |
+| `--checkpoint FILE` | Checkpoint path for `--follow` (default `FILE.goaccess.ckpt`). |
+| `--metrics FILE` | Write Prometheus metrics to `FILE`. |
+| `--max-refreshes N` | Stop `--follow` after `N` rounds (`0` means forever). |
 | `--interval N` | Seconds between refreshes (default `1`). |
 | `--page-size N` | TUI rows per page (default `15`). |
 | `--limit N` | Rows per panel in reports and HTML (default `20`). |
@@ -95,8 +159,10 @@ Combined log format:
 ```
 
 Common log format drops the referrer and user-agent fields. The vhost format
-adds a virtual-host field before the client host. Lines that do not parse are
-counted as invalid and surfaced as HTML/report warnings.
+adds a virtual-host field before the client host and accepts both common records
+(8 fields) and combined records (9 fields); a vhost combined record that omits
+the user-agent is treated as `-`. Lines that do not parse are counted as invalid
+and surfaced as HTML/report warnings.
 
 ## Keys
 
@@ -114,8 +180,8 @@ counted as invalid and surfaced as HTML/report warnings.
 | `p` | pause or resume refresh |
 | `h` / `?` | toggle help |
 | `c` | clear the status message |
-| `r` / `Enter` | refresh now |
-| `q` | quit |
+| `r` / `refresh` | refresh now |
+| `q` / blank line | quit (a blank line is also end-of-input, so Ctrl-D exits) |
 
 ## Tests
 
@@ -127,7 +193,12 @@ The suite covers bounds helpers, timestamp and request parsing, quoted-field
 tokenization, combined/common/vhost records, classifier output, grouping
 helpers, every aggregation panel, panel sorting and paging, TUI state
 transitions, text/JSON/HTML rendering, argument parsing, fixture loading, and
-HTML file writing.
+HTML file writing. Slice 2 adds incremental-vs-batch accumulator equivalence,
+partial-line holdback, append-only tailing, truncation and rewrite rebuilds,
+checkpoint round trips and resume, corruption/version/format rejection,
+checkpoint error counters, monotonic lifetime counters across rebuilds,
+transient log disappearance/reappearance, Prometheus rendering and label
+escaping, CLI option/format validation, and metrics file writing.
 
 ## Redblue core limitations
 
@@ -139,8 +210,13 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
 - The TUI reads a line at a time and waits for Enter instead of reacting to a
   single keypress.
 - The TUI uses a fixed page size instead of the current terminal height.
-- Real-time refresh re-reads the log file rather than using an OS tail/inotify
-  stream.
+- The tailer re-reads the whole log file each refresh to discover new lines
+  (no OS tail/inotify/offset-read API), but it only parses and aggregates the
+  new complete lines, so repeated work is bounded by the file I/O.
+- Checkpoint writes use an atomic temp-file rename but cannot call `fsync`, so
+  power-loss durability depends on the OS writeback policy.
+- The CLI cannot return a non-zero process exit status, so failed runs print
+  `Error: ...` and return an `{ok: no, message: ...}` result but still exit 0.
 
 These limitations are recorded as `[BLOCKED_BY_CORE]` entries in
 `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
