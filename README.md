@@ -4,4 +4,4 @@ Canonical practical CLI/TUI & core application incubator built natively in **Red
 
 ## Applications
 - `btop-rb`, `sysmon`, `todo_cli`, `csv_inspector`, `pass_manager`, `api_tester`, `spreadsheet`, `vector_canvas`, `markdown_ide`
-- `app-httpd`, `app-markdown`, `app-kv`, `app-ssg`, `app-git`, `app-lsp`
+- `app-httpd`, `app-markdown`, `app-kv`, `app-ssg`, `app-git`, `app-lsp`, `app-bandwhich`

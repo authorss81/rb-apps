@@ -1,0 +1,4 @@
+[package]
+name = "app-bandwhich"
+version = "0.1.0"
+description = "Real-time terminal bandwidth monitor with per-process and per-connection usage"
