@@ -1,0 +1,4 @@
+[package]
+name = "app-tokei"
+version = "0.1.0"
+description = "Fast code statistics CLI reporting lines, comments, and blanks by language"

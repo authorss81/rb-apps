@@ -1,0 +1,3 @@
+# build
+all:
+	echo done
