@@ -13,25 +13,32 @@ without a network or a timer.
   body.
 - `Content-Length` and `Transfer-Encoding: chunked` bodies.
 - Header helpers that are case-insensitive and token-aware.
-- URL parsing with scheme, host, port, user info, and base path.
+- URL parsing with scheme, host, port, user info, and base path; only
+  `http`, `https`, `ws`, and `wss` are accepted and query/fragment URLs are
+  rejected.
 - Round-robin upstream selection that skips inactive and unhealthy upstreams.
 - Consecutive `healthy_after` successes and `unhealthy_after` failures flip
   upstream health, with per-upstream and proxy-wide statistics.
-- Round-robin health-check planning, custom health paths, and a deterministic
-  tick schedule.
+- Round-robin health-check planning, custom health paths, configurable health
+  methods, and a deterministic tick schedule.
+- Health thresholds are clamped to valid positive counts, intervals are clamped
+  to non-negative values, and upstreams can be activated, drained, and reset.
 - Request forwarding with base-path joining, `Host` rewriting,
-  `X-Forwarded-Host`, `X-Forwarded-For`, hop-by-hop header removal, and
-  `Connection: close` or `Connection: Upgrade`.
-- RFC 6455 WebSocket handshake validation and `Sec-WebSocket-Accept`
-  generation.
+  `X-Forwarded-Host`, appended `X-Forwarded-For`, RFC 7230 hop-by-hop header
+  removal (including headers named by `Connection`), and `Connection: close` or
+  `Connection: Upgrade`.
+- RFC 6455 WebSocket handshake validation that requires `GET`, HTTP/1.1, and
+  the exact `13` version token, plus `Sec-WebSocket-Accept` generation.
 - Pure-Redblue SHA-1, used for the WebSocket accept key.
 - WebSocket frame codec with FIN, opcodes, masking, 7/16/64-bit lengths,
-  partial-input buffering, control-frame validation, and payload-size limits.
+  partial-input buffering, control-frame validation, reserved-opcode rejection,
+  and payload-size limits. Helpers build ping, pong, and close control frames.
 - Bidirectional tunnel buffers that enforce client-to-server masking and
-  server-to-client non-masking.
+  server-to-client non-masking, with input-buffer limits and byte accounting.
 - JSON/TOML configuration loading and deterministic event replay.
-- CLI helpers for routing a target, replaying a raw request, planning a health
-  check, computing an accept key, and replaying event files.
+- CLI helpers for routing a target, replaying a raw request, planning health
+  checks and rounds, printing statistics, computing an accept key, and
+  replaying event files.
 
 ## Layout
 
@@ -54,6 +61,8 @@ From `apps/rb-proxy`:
 rb run src/rb-proxy.rb --help
 rb run src/rb-proxy.rb --upstream http://127.0.0.1:8081 --route /hello?name=Ada
 rb run src/rb-proxy.rb --upstream http://127.0.0.1:8081 --health
+rb run src/rb-proxy.rb --upstream http://127.0.0.1:8081 --health-round
+rb run src/rb-proxy.rb --upstream http://127.0.0.1:8081 --stats
 rb run src/rb-proxy.rb --accept dGhlIHNhbXBsZSBub25jZQ==
 rb run src/rb-proxy.rb --config config.toml --events events.json
 ```
@@ -68,9 +77,12 @@ Example `config.toml`:
 
 ```toml
 health_path = "/health"
+health_method = "GET"
 healthy_after = 2
 unhealthy_after = 3
 check_interval = 30
+max_frame = 16777216
+max_input = 16777216
 upstreams = ["http://127.0.0.1:8081/api", "http://127.0.0.1:8082"]
 ```
 
@@ -102,6 +114,8 @@ Important functions:
 | `header_set(headers, name, value)` | header list with one value |
 | `header_remove(headers, name)` | header list without the named header |
 | `header_has_token(headers, name, token)` | `yes` or `no` |
+| `header_values(headers, name)` | every matching value |
+| `header_tokens(headers, name)` | lowercased comma tokens |
 | `sha1_bytes(bytes)` | SHA-1 digest as a byte list |
 | `sha1_hex(text)` | SHA-1 digest as lowercase hex |
 | `websocket_accept_key(key)` | RFC 6455 accept value |
@@ -110,12 +124,19 @@ Important functions:
 | `parse_frame(bytes, max)` | `{ok, need_more, consumed, frame, message}` |
 | `encode_frame(opcode, payload, fin, mask)` | frame byte list |
 | `encode_text_frame(text, fin, mask)` | text frame byte list |
+| `encode_ping_frame(text, mask)` | ping frame byte list |
+| `encode_pong_frame(text, mask)` | pong frame byte list |
+| `encode_close_frame(code, reason, mask)` | close frame byte list |
 | `unmask_payload(payload, mask)` | XORed byte list |
 | `frame_payload_text(frame)` | UTF-8 payload text or `""` |
 | `new_upstream(url)` | `{ok, upstream, message}` |
 | `new_proxy(marker)` | empty proxy state |
 | `add_upstream(proxy, url)` | `{ok, proxy, upstream, message}` |
 | `remove_upstream(proxy, id)` | `{ok, proxy, upstream, message}` |
+| `activate_upstream(proxy, id)` | mark an upstream active and due |
+| `deactivate_upstream(proxy, id)` | drain an upstream from rotation |
+| `set_upstream_active(proxy, id, active)` | set the active flag explicitly |
+| `reset_upstream_health(proxy, id)` | clear failure state and mark healthy |
 | `select_upstream(proxy)` | next healthy upstream |
 | `record_health(proxy, id, result)` | updated health state |
 | `health_check_target(proxy, upstream)` | `{upstream, url, method, path, target, headers}` |
@@ -152,7 +173,7 @@ A proxy record tracks:
     tunnels: [],
     next_tunnel: 1,
     max_frame: 16777216,
-    max_input: 2097152,
+    max_input: 16777216,
     stats: {requests: 0, proxied: 0, rejected: 0, health_checks: 0,
             health_failures: 0, ws_upgrades: 0, ws_frames: 0,
             bytes_relayed: 0, tunnels_closed: 0}
@@ -169,13 +190,19 @@ headers, body, and client address. `action` is `forward`, `websocket`, or
 
 ## WebSocket tunnel
 
-`websocket_upgrade` validates `Connection: Upgrade`, `Upgrade: websocket`,
-`Sec-WebSocket-Version: 13`, and `Sec-WebSocket-Key`, then returns a `101`
-response and a tunnel record. The tunnel keeps separate client and upstream
-buffers and outbound queues. `tunnel_feed` accepts text or byte lists; clients
-must send masked frames and the upstream must send unmasked frames. Partial
-frames stay buffered until complete. A close frame moves the tunnel to
-`closing`, and `close_tunnel` removes it.
+`websocket_upgrade` requires `GET`, HTTP/1.1, `Connection: Upgrade`,
+`Upgrade: websocket`, an exact `Sec-WebSocket-Version: 13` token, and
+`Sec-WebSocket-Key`, then returns a `101` response and a tunnel record. The
+tunnel keeps separate client and upstream buffers and outbound queues.
+`tunnel_feed` accepts text or byte lists; clients must send masked frames and
+the upstream must send unmasked frames. Partial frames stay buffered until
+complete, and an over-limit input buffer closes the tunnel. Reserved opcodes,
+invalid lengths, masking violations, and one-byte close payloads are rejected.
+Protocol violations and close frames move the tunnel to `closing`, persist the
+terminal reason, and cause later feeds to be rejected. `encode_close_frame`
+truncates reasons on whole UTF-8 character boundaries, and `close_tunnel`
+removes the tunnel. Use `encode_ping_frame`, `encode_pong_frame`, and
+`encode_close_frame` to build control frames for either side.
 
 ## Events
 
@@ -187,8 +214,13 @@ network. Supported kinds:
   {"kind": "upstream", "url": "http://127.0.0.1:8081/api"},
   {"kind": "health", "id": 1, "ok": false, "status": 500},
   {"kind": "health_check"},
+  {"kind": "health_check_round"},
+  {"kind": "activate", "id": 1},
+  {"kind": "deactivate", "id": 2},
+  {"kind": "reset_health", "id": 1},
   {"kind": "tick", "seconds": 30},
   {"kind": "request", "target": "/hello"},
+  {"kind": "stats"},
   {"kind": "ws_upgrade", "client": 7, "target": "/chat", "headers": [
     {"name": "Connection", "value": "Upgrade"},
     {"name": "Upgrade", "value": "websocket"},
@@ -196,14 +228,17 @@ network. Supported kinds:
     {"name": "Sec-WebSocket-Version", "value": "13"}
   ]},
   {"kind": "ws_data", "tunnel": 1, "side": "client", "data": [129, 133, 1, 2, 3, 4, 104, 104, 108, 109, 108]},
+  {"kind": "ws_frame", "tunnel": 1, "side": "client", "opcode": 9, "payload": "hi"},
   {"kind": "ws_take", "tunnel": 1, "side": "upstream"},
   {"kind": "ws_close", "tunnel": 1}
 ]
 ```
 
 `ws_data` carries raw frame bytes; use `encode_text_frame` to build them.
-`ws_take` drains a tunnel direction. Unknown kinds and invalid operations are
-collected in the result's `errors` list.
+`ws_frame` builds a frame from an opcode and payload, masking automatically for
+the client side. `ws_take` drains a tunnel direction, and `stats` returns the
+proxy counters. Unknown kinds and invalid operations are collected in the
+result's `errors` list.
 
 ## Tests
 
@@ -217,9 +252,12 @@ The suite covers text and URL helpers, header token matching, HTTP request
 parsing including chunked and incomplete bodies, response serialization,
 published SHA-1 vectors, RFC 6455 accept keys and handshake errors, frame
 encoding and masking, partial frames at every boundary, extended lengths,
-control-frame validation, round-robin selection and unhealthy skipping,
-health thresholds and scheduling, forwarded request rewriting, WebSocket
-tunnel relay and masking enforcement, event replay, configuration, and the CLI.
+control-frame validation and helpers, reserved opcodes, invalid 64-bit lengths,
+round-robin selection and unhealthy skipping, activation and health reset,
+health thresholds, scheduling and configuration clamping, forwarded request
+rewriting with Connection-named header removal and appended forwarding, stats,
+WebSocket tunnel relay, masking enforcement and input limits, event replay, and
+the CLI.
 
 ## Core limitations
 
