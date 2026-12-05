@@ -1,0 +1,4 @@
+[package]
+name = "app-goaccess"
+version = "0.1.0"
+description = "Real-time web log analyzer with an interactive TUI and HTML dashboard"
