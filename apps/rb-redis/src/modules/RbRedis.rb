@@ -8,6 +8,16 @@ module RbRedis
     constant DEFAULT_MAX_OUTPUT to 67108864
     constant INT64_MAX_DIGITS to "9223372036854775807"
     constant INT64_MIN_MAG to "9223372036854775808"
+    to char_code(chc_value)
+        if not is_text(chc_value) then
+            give back -1
+        end
+        if length(chc_value) is 0 then
+            give back -1
+        end
+        set chc_bytes to bytes_from_text(chc_value)
+        give back chc_bytes[0]
+    end
     to slice_safe(ssl_value, ssl_start, ssl_count)
         if not is_text(ssl_value) then
             give back ""
@@ -60,6 +70,30 @@ module RbRedis
             set tkb_size to length(tkb_bytes)
         end
         give back bytes_text(take(tkb_bytes, tkb_size))
+    end
+    to take_text_bytes(ttb_value, ttb_limit)
+        if not is_text(ttb_value) then
+            give back ""
+        end
+        set ttb_size to ttb_limit
+        if ttb_size < 0 then
+            set ttb_size to 0
+        end
+        if byte_length(ttb_value) <= ttb_size then
+            give back ttb_value
+        end
+        set ttb_safe to 0
+        set ttb_seen to 0
+        set ttb_i to 0
+        while ttb_i < length(ttb_value)
+            set ttb_seen to ttb_seen + byte_length(char_at(ttb_value, ttb_i))
+            if ttb_seen > ttb_size then
+                break
+            end
+            set ttb_safe to ttb_seen
+            set ttb_i to ttb_i + 1
+        end
+        give back take_bytes(ttb_value, ttb_safe)
     end
     to strip_cr(stc_line)
         if not is_text(stc_line) then
@@ -417,10 +451,13 @@ module RbRedis
             end
             set tki_i to tki_i + 1
         end
+        if tki_quote is not "" or tki_escape is yes then
+            give back {ok: no, tokens: [], message: "unbalanced quotes in request"}
+        end
         if tki_have is yes then
             set tki_tokens to push(tki_tokens, tki_current)
         end
-        give back tki_tokens
+        give back {ok: yes, tokens: tki_tokens, message: ""}
     end
     to encode_simple(ens_value)
         give back "+" + to_text(ens_value) + CRLF
@@ -460,6 +497,28 @@ module RbRedis
             set enc_output to enc_output + encode_bulk(arg_text(enc_argument))
         end
         give back enc_output
+    end
+    to command_specs()
+        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "quit", arity: 1, flags: ["fast"]}]
+    end
+    to command_spec_find(csf_name)
+        set csf_lower to lowercase(csf_name)
+        for each csf_spec in command_specs()
+            if csf_spec.name is csf_lower then
+                give back csf_spec
+            end
+        end
+        give back nothing
+    end
+    to command_spec_info(csi_spec)
+        set csi_info to "*3" + CRLF
+        set csi_info to csi_info + encode_bulk(csi_spec.name)
+        set csi_info to csi_info + encode_integer(csi_spec.arity)
+        set csi_info to csi_info + encode_array(csi_spec.flags)
+        give back csi_info
+    end
+    to command_spec_docs(csd_spec)
+        give back encode_array([csd_spec.name + " command"])
     end
     to parse_resp_element(pre_raw, pre_offset)
         if not is_text(pre_raw) then
@@ -578,7 +637,11 @@ module RbRedis
         if trim(pic_line.line) is "" then
             give back {ok: yes, need_more: no, consumed: pic_line.next, command: [], message: ""}
         end
-        set pic_command to tokenize_inline(pic_line.line)
+        set pic_tokenized to tokenize_inline(pic_line.line)
+        if pic_tokenized.ok is no then
+            give back {ok: no, need_more: no, consumed: pic_line.next, command: [], message: pic_tokenized.message}
+        end
+        set pic_command to pic_tokenized.tokens
         if length(pic_command) > MAX_ARGUMENTS then
             give back {ok: no, need_more: no, consumed: pic_line.next, command: [], message: "too many arguments"}
         end
@@ -649,25 +712,6 @@ module RbRedis
             end
         end
         give back {entries: std_result, existed: std_existed}
-    end
-    to store_keys(stk_entries)
-        set stk_keys to []
-        if is_list(stk_entries) then
-            for each stk_entry in stk_entries
-                set stk_keys to push(stk_keys, stk_entry.key)
-            end
-        end
-        give back sort(stk_keys)
-    end
-    to char_code(chc_value)
-        if not is_text(chc_value) then
-            give back -1
-        end
-        if length(chc_value) is 0 then
-            give back -1
-        end
-        set chc_bytes to bytes_from_text(chc_value)
-        give back chc_bytes[0]
     end
     to bracket_match(brm_pattern, brm_start, brm_char)
         set brm_i to brm_start + 1
@@ -802,12 +846,24 @@ module RbRedis
             set bst_stats.idle_closed to bst_stats.idle_closed + bst_amount
         else if bst_name is "shutdowns" then
             set bst_stats.shutdowns to bst_stats.shutdowns + bst_amount
+        else if bst_name is "reads" then
+            set bst_stats.reads to bst_stats.reads + bst_amount
+        else if bst_name is "writes" then
+            set bst_stats.writes to bst_stats.writes + bst_amount
+        else if bst_name is "partial_writes" then
+            set bst_stats.partial_writes to bst_stats.partial_writes + bst_amount
+        else if bst_name is "listener_accepts" then
+            set bst_stats.listener_accepts to bst_stats.listener_accepts + bst_amount
+        else if bst_name is "listener_rejects" then
+            set bst_stats.listener_rejects to bst_stats.listener_rejects + bst_amount
+        else if bst_name is "rounds" then
+            set bst_stats.rounds to bst_stats.rounds + bst_amount
         end
         set bst_server.stats to bst_stats
         give back bst_server
     end
     to new_server(nsv_marker)
-        give back {store: [], clients: [], next_client: 1, max_input: DEFAULT_MAX_INPUT, max_output: DEFAULT_MAX_OUTPUT, max_clients: DEFAULT_MAX_CLIENTS, idle_timeout: 0, clock: 0, shutting_down: no, version: SERVER_VERSION, stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0, rejected: 0, events: 0, ticks: 0, idle_closed: 0, shutdowns: 0}}
+        give back {store: [], clients: [], listeners: [], next_client: 1, next_listener: 1, max_input: DEFAULT_MAX_INPUT, max_output: DEFAULT_MAX_OUTPUT, max_clients: DEFAULT_MAX_CLIENTS, idle_timeout: 0, clock: 0, shutting_down: no, version: SERVER_VERSION, stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0, rejected: 0, events: 0, ticks: 0, idle_closed: 0, shutdowns: 0, reads: 0, writes: 0, partial_writes: 0, listener_accepts: 0, listener_rejects: 0, rounds: 0}}
     end
     to configure_server(cfs_server, cfs_options)
         if not is_record(cfs_server) then
@@ -906,6 +962,9 @@ module RbRedis
         if not is_whole_number(acc_client_id) then
             give back {ok: no, server: acc_server, client: nothing, message: "client id must be an integer"}
         end
+        if acc_client_id < 1 then
+            give back {ok: no, server: acc_server, client: nothing, message: "client id must be a positive integer"}
+        end
         if client_index(acc_server, acc_client_id) is not nothing then
             give back {ok: no, server: acc_server, client: nothing, message: "client " + to_text(acc_client_id) + " is already connected"}
         end
@@ -921,7 +980,7 @@ module RbRedis
                 end
             end
         end
-        set acc_client to {id: acc_client_id, input: "", output: "", requests: 0, bytes_in: 0, bytes_out: 0, name: "", peer: "", created: acc_server.clock, last_active: acc_server.clock, closing: no}
+        set acc_client to {id: acc_client_id, input: "", output: "", requests: 0, bytes_in: 0, bytes_out: 0, name: "", peer: "", listener: nothing, created: acc_server.clock, last_active: acc_server.clock, closing: no}
         set acc_clients to acc_server.clients
         set acc_clients to push(acc_clients, acc_client)
         set acc_server.clients to acc_clients
@@ -1036,6 +1095,15 @@ module RbRedis
             set sdn_clients to push(sdn_clients, sdn_client)
         end
         set sdn_server.clients to sdn_clients
+        set sdn_listeners to []
+        if is_list(sdn_server.listeners) then
+            for each sdn_listener in sdn_server.listeners
+                set sdn_listener.state to "closed"
+                set sdn_listener.queue to []
+                set sdn_listeners to push(sdn_listeners, sdn_listener)
+            end
+        end
+        set sdn_server.listeners to sdn_listeners
         set sdn_server to bump_stat(sdn_server, "shutdowns", 1)
         give back {ok: yes, server: sdn_server, closed: sdn_count, message: ""}
     end
@@ -1082,6 +1150,19 @@ module RbRedis
         set eol_server to replace_client(eol_server, eol_id, eol_client)
         set eol_server to bump_stat(eol_server, "errors", 1)
         give back {server: eol_server, exceeded: yes}
+    end
+    to cap_output_buffer(cob_server, cob_output)
+        if not is_text(cob_output) then
+            give back {server: cob_server, output: cob_output, exceeded: no}
+        end
+        if not is_number(cob_server.max_output) or cob_server.max_output <= 0 then
+            give back {server: cob_server, output: cob_output, exceeded: no}
+        end
+        if byte_length(cob_output) <= cob_server.max_output then
+            give back {server: cob_server, output: cob_output, exceeded: no}
+        end
+        set cob_server to bump_stat(cob_server, "errors", 1)
+        give back {server: cob_server, output: cob_output + encode_error("Protocol error: output buffer limit exceeded"), exceeded: yes}
     end
     to apply_delta(apd_server, apd_key, apd_delta)
         set apd_current to "0"
@@ -1192,6 +1273,9 @@ module RbRedis
                 give back {server: exc_server, response: encode_error("value is not an integer or out of range"), close: no}
             end
             if exc_name is "DECRBY" then
+                if exc_by is "-9223372036854775808" then
+                    give back {server: exc_server, response: encode_error("decrement would overflow"), close: no}
+                end
                 set exc_by to negate_int_text(exc_by)
             end
             set exc_by_result to apply_delta(exc_server, arg_text(exc_command[1]), exc_by)
@@ -1305,7 +1389,10 @@ module RbRedis
             end
             if exc_client_command is "GETNAME" then
                 if exc_client is nothing then
-                    give back {server: exc_server, response: encode_bulk(""), close: no}
+                    give back {server: exc_server, response: encode_bulk(nothing), close: no}
+                end
+                if exc_client.name is "" then
+                    give back {server: exc_server, response: encode_bulk(nothing), close: no}
                 end
                 give back {server: exc_server, response: encode_bulk(exc_client.name), close: no}
             end
@@ -1316,7 +1403,16 @@ module RbRedis
                 if exc_client is nothing then
                     give back {server: exc_server, response: encode_error("client is not connected"), close: no}
                 end
-                set exc_client.name to arg_text(exc_command[2])
+                set exc_client_name to arg_text(exc_command[2])
+                set exc_client_name_i to 0
+                while exc_client_name_i < length(exc_client_name)
+                    set exc_client_name_code to char_code(char_at(exc_client_name, exc_client_name_i))
+                    if exc_client_name_code < 33 or exc_client_name_code > 126 then
+                        give back {server: exc_server, response: encode_error("Client names cannot contain spaces, newlines or special characters."), close: no}
+                    end
+                    set exc_client_name_i to exc_client_name_i + 1
+                end
+                set exc_client.name to exc_client_name
                 set exc_server to replace_client(exc_server, exc_id, exc_client)
                 give back {server: exc_server, response: encode_simple("OK"), close: no}
             end
@@ -1366,10 +1462,64 @@ module RbRedis
             give back {server: exc_server, response: encode_error("unknown subcommand for 'client' command"), close: no}
         end
         if exc_name is "COMMAND" then
-            give back {server: exc_server, response: encode_array([]), close: no}
+            set exc_command_sub to ""
+            if length(exc_command) >= 2 then
+                set exc_command_sub to uppercase(arg_text(exc_command[1]))
+            end
+            if exc_command_sub is "" then
+                set exc_command_out to "*" + to_text(length(command_specs())) + CRLF
+                for each exc_command_spec in command_specs()
+                    set exc_command_out to exc_command_out + command_spec_info(exc_command_spec)
+                end
+                give back {server: exc_server, response: exc_command_out, close: no}
+            end
+            if exc_command_sub is "COUNT" then
+                if length(exc_command) is not 2 then
+                    give back {server: exc_server, response: encode_error("wrong number of arguments for 'command count' command"), close: no}
+                end
+                give back {server: exc_server, response: encode_integer(length(command_specs())), close: no}
+            end
+            if exc_command_sub is "INFO" then
+                set exc_command_names to skip(exc_command, 2)
+                set exc_command_out to "*" + to_text(length(exc_command_names)) + CRLF
+                for each exc_command_name in exc_command_names
+                    set exc_command_spec to command_spec_find(arg_text(exc_command_name))
+                    if exc_command_spec is nothing then
+                        set exc_command_out to exc_command_out + "*-1" + CRLF
+                    else
+                        set exc_command_out to exc_command_out + command_spec_info(exc_command_spec)
+                    end
+                end
+                give back {server: exc_server, response: exc_command_out, close: no}
+            end
+            if exc_command_sub is "DOCS" then
+                set exc_command_names to skip(exc_command, 2)
+                if length(exc_command_names) is 0 then
+                    set exc_command_names to command_specs()
+                end
+                set exc_command_out to "*" + to_text(length(exc_command_names) * 2) + CRLF
+                for each exc_command_name in exc_command_names
+                    if is_record(exc_command_name) then
+                        set exc_command_spec to exc_command_name
+                        set exc_command_out to exc_command_out + encode_bulk(exc_command_spec.name)
+                        set exc_command_out to exc_command_out + command_spec_docs(exc_command_spec)
+                    else
+                        set exc_command_spec to command_spec_find(arg_text(exc_command_name))
+                        if exc_command_spec is nothing then
+                            set exc_command_out to exc_command_out + encode_bulk(arg_text(exc_command_name))
+                            set exc_command_out to exc_command_out + "*-1" + CRLF
+                        else
+                            set exc_command_out to exc_command_out + encode_bulk(exc_command_spec.name)
+                            set exc_command_out to exc_command_out + command_spec_docs(exc_command_spec)
+                        end
+                    end
+                end
+                give back {server: exc_server, response: exc_command_out, close: no}
+            end
+            give back {server: exc_server, response: encode_error("unknown subcommand for 'command' command"), close: no}
         end
         if exc_name is "INFO" then
-            set exc_info_lines to ["# Server", "redis_version:7.0.0", "rb_redis_version:" + SERVER_VERSION, "# Clients", "connected_clients:" + to_text(length(exc_server.clients)), "maxclients:" + to_text(exc_server.max_clients), "# Stats", "total_connections_received:" + to_text(exc_server.stats.accepted), "rejected_connections:" + to_text(exc_server.stats.rejected), "total_commands_processed:" + to_text(exc_server.stats.commands), "total_events_processed:" + to_text(exc_server.stats.events), "total_ticks_processed:" + to_text(exc_server.stats.ticks), "idle_clients_closed:" + to_text(exc_server.stats.idle_closed), "server_shutdowns:" + to_text(exc_server.stats.shutdowns), "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in), "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out), "# Keyspace", "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"]
+            set exc_info_lines to ["# Server", "redis_version:7.0.0", "rb_redis_version:" + SERVER_VERSION, "# Clients", "connected_clients:" + to_text(length(exc_server.clients)), "maxclients:" + to_text(exc_server.max_clients), "# Stats", "total_connections_received:" + to_text(exc_server.stats.accepted), "rejected_connections:" + to_text(exc_server.stats.rejected), "total_commands_processed:" + to_text(exc_server.stats.commands), "total_events_processed:" + to_text(exc_server.stats.events), "total_ticks_processed:" + to_text(exc_server.stats.ticks), "idle_clients_closed:" + to_text(exc_server.stats.idle_closed), "server_shutdowns:" + to_text(exc_server.stats.shutdowns), "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in), "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out), "listener_accepts:" + to_text(exc_server.stats.listener_accepts), "listener_rejects:" + to_text(exc_server.stats.listener_rejects), "read_events:" + to_text(exc_server.stats.reads), "write_events:" + to_text(exc_server.stats.writes), "partial_writes:" + to_text(exc_server.stats.partial_writes), "loop_rounds:" + to_text(exc_server.stats.rounds), "# Listeners", "registered_listeners:" + to_text(length(exc_server.listeners)), "# Keyspace", "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"]
             give back {server: exc_server, response: encode_bulk(join(exc_info_lines, CRLF) + CRLF), close: no}
         end
         if exc_name is "QUIT" then
@@ -1415,6 +1565,14 @@ module RbRedis
                 if drc_result.close is yes then
                     set drc_closing to yes
                 end
+                set drc_capped to cap_output_buffer(drc_server, drc_output)
+                set drc_server to drc_capped.server
+                set drc_output to drc_capped.output
+                if drc_capped.exceeded is yes then
+                    set drc_closing to yes
+                    set drc_errors to push(drc_errors, "output buffer limit exceeded")
+                    break
+                end
             end
         end
         set drc_final to client_find(drc_server, drc_id)
@@ -1443,23 +1601,22 @@ module RbRedis
         set fdc_client.last_active to fdc_server.clock
         set fdc_server to bump_stat(fdc_server, "bytes_in", byte_length(fdc_data))
         set fdc_server to replace_client(fdc_server, fdc_id, fdc_client)
+        if is_number(fdc_server.max_input) and fdc_server.max_input > 0 and byte_length(fdc_client.input) > fdc_server.max_input then
+            set fdc_client.output to fdc_client.output + encode_error("Protocol error: input buffer limit exceeded")
+            set fdc_client.input to ""
+            set fdc_client.closing to yes
+            set fdc_server to bump_stat(fdc_server, "errors", 1)
+            set fdc_server to replace_client(fdc_server, fdc_id, fdc_client)
+            give back {ok: yes, server: fdc_server, executed: 0, errors: ["input buffer limit exceeded"], message: ""}
+        end
         set fdc_result to drain_client(fdc_server, fdc_id)
         set fdc_server to fdc_result.server
         set fdc_final to client_find(fdc_server, fdc_id)
         if fdc_final is not nothing then
-            if is_number(fdc_server.max_input) and fdc_server.max_input > 0 and byte_length(fdc_final.input) > fdc_server.max_input then
-                set fdc_final.output to fdc_final.output + encode_error("Protocol error: input buffer limit exceeded")
-                set fdc_final.input to ""
-                set fdc_final.closing to yes
-                set fdc_server to bump_stat(fdc_server, "errors", 1)
-                set fdc_server to replace_client(fdc_server, fdc_id, fdc_final)
-                set fdc_result.errors to push(fdc_result.errors, "input buffer limit exceeded")
-            else
-                set fdc_limited to enforce_output_limit(fdc_server, fdc_id)
-                set fdc_server to fdc_limited.server
-                if fdc_limited.exceeded is yes then
-                    set fdc_result.errors to push(fdc_result.errors, "output buffer limit exceeded")
-                end
+            set fdc_limited to enforce_output_limit(fdc_server, fdc_id)
+            set fdc_server to fdc_limited.server
+            if fdc_limited.exceeded is yes then
+                set fdc_result.errors to push(fdc_result.errors, "output buffer limit exceeded")
             end
         end
         give back {ok: yes, server: fdc_server, executed: fdc_result.executed, errors: fdc_result.errors, message: ""}
@@ -1548,6 +1705,541 @@ module RbRedis
         end
         give back {ok: yes, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ""}
     end
+    to new_listener(nwl_port, nwl_options)
+        set nwl_host to "127.0.0.1"
+        set nwl_backlog to 128
+        set nwl_max to 0
+        set nwl_name to ""
+        if is_record(nwl_options) then
+            if is_text(nwl_options.host) then
+                set nwl_host to nwl_options.host
+            end
+            if is_whole_number(nwl_options.backlog) then
+                if nwl_options.backlog >= 0 then
+                    set nwl_backlog to nwl_options.backlog
+                end
+            end
+            if is_whole_number(nwl_options.max_connections) then
+                if nwl_options.max_connections >= 0 then
+                    set nwl_max to nwl_options.max_connections
+                end
+            end
+            if is_text(nwl_options.name) then
+                set nwl_name to nwl_options.name
+            end
+        end
+        give back {id: 0, host: nwl_host, port: nwl_port, backlog: nwl_backlog, max_connections: nwl_max, name: nwl_name, state: "listening", queue: [], accepted: 0, rejected: 0, bound_at: 0}
+    end
+    to listener_find(lsf_server, lsf_id)
+        if not is_record(lsf_server) or not is_list(lsf_server.listeners) then
+            give back nothing
+        end
+        set lsf_i to 0
+        while lsf_i < length(lsf_server.listeners)
+            if lsf_server.listeners[lsf_i].id is lsf_id then
+                give back lsf_server.listeners[lsf_i]
+            end
+            set lsf_i to lsf_i + 1
+        end
+        give back nothing
+    end
+    to listener_active_count(lac_server, lac_listener_id)
+        set lac_count to 0
+        if not is_record(lac_server) or not is_list(lac_server.clients) then
+            give back 0
+        end
+        for each lac_client in lac_server.clients
+            if lac_client.listener is lac_listener_id and lac_client.closing is no then
+                set lac_count to lac_count + 1
+            end
+        end
+        give back lac_count
+    end
+    to listener_replace(lrp_server, lrp_id, lrp_listener)
+        set lrp_listeners to []
+        if is_list(lrp_server.listeners) then
+            for each lrp_entry in lrp_server.listeners
+                if lrp_entry.id is lrp_id then
+                    set lrp_listeners to push(lrp_listeners, lrp_listener)
+                else
+                    set lrp_listeners to push(lrp_listeners, lrp_entry)
+                end
+            end
+        end
+        set lrp_server.listeners to lrp_listeners
+        give back lrp_server
+    end
+    to listener_line(lln_listener)
+        set lln_line to "id=" + to_text(lln_listener.id)
+        set lln_line to lln_line + " name=" + lln_listener.name
+        set lln_line to lln_line + " addr=" + lln_listener.host + ":" + to_text(lln_listener.port)
+        set lln_line to lln_line + " state=" + lln_listener.state
+        set lln_line to lln_line + " queued=" + to_text(length(lln_listener.queue))
+        set lln_line to lln_line + " backlog=" + to_text(lln_listener.backlog)
+        set lln_line to lln_line + " accepted=" + to_text(lln_listener.accepted)
+        set lln_line to lln_line + " rejected=" + to_text(lln_listener.rejected)
+        give back lln_line
+    end
+    to listener_options_valid(lov_options)
+        if not is_record(lov_options) then
+            give back {ok: yes, message: ""}
+        end
+        if lov_options.host is not nothing and not is_text(lov_options.host) then
+            give back {ok: no, message: "listener host must be text"}
+        end
+        if lov_options.name is not nothing and not is_text(lov_options.name) then
+            give back {ok: no, message: "listener name must be text"}
+        end
+        if lov_options.backlog is not nothing then
+            if not is_whole_number(lov_options.backlog) then
+                give back {ok: no, message: "listener backlog must be a non-negative integer"}
+            end
+            if lov_options.backlog < 0 then
+                give back {ok: no, message: "listener backlog must be a non-negative integer"}
+            end
+        end
+        if lov_options.max_connections is not nothing then
+            if not is_whole_number(lov_options.max_connections) then
+                give back {ok: no, message: "listener max_connections must be a non-negative integer"}
+            end
+            if lov_options.max_connections < 0 then
+                give back {ok: no, message: "listener max_connections must be a non-negative integer"}
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
+    to bind_listener(bnd_server, bnd_port, bnd_options)
+        if not is_record(bnd_server) then
+            give back {ok: no, supported: no, blocked_by_core: no, server: bnd_server, listener: nothing, message: "server is not an object"}
+        end
+        if bnd_server.shutting_down is yes then
+            give back {ok: no, supported: no, blocked_by_core: no, server: bnd_server, listener: nothing, message: "server is shutting down"}
+        end
+        if not is_whole_number(bnd_port) then
+            give back {ok: no, supported: no, blocked_by_core: no, server: bnd_server, listener: nothing, message: "port must be an integer"}
+        end
+        if bnd_port < 0 or bnd_port > 65535 then
+            give back {ok: no, supported: no, blocked_by_core: no, server: bnd_server, listener: nothing, message: "port must be between 0 and 65535"}
+        end
+        set bnd_valid to listener_options_valid(bnd_options)
+        if bnd_valid.ok is no then
+            give back {ok: no, supported: no, blocked_by_core: no, server: bnd_server, listener: nothing, message: bnd_valid.message}
+        end
+        if is_list(bnd_server.listeners) then
+            for each bnd_existing in bnd_server.listeners
+                if bnd_existing.port is bnd_port and bnd_existing.state is "listening" then
+                    give back {ok: no, supported: no, blocked_by_core: no, server: bnd_server, listener: nothing, message: "port " + to_text(bnd_port) + " is already bound"}
+                end
+            end
+        end
+        set bnd_listener to new_listener(bnd_port, bnd_options)
+        set bnd_id to bnd_server.next_listener
+        if not is_whole_number(bnd_id) then
+            set bnd_id to length(bnd_server.listeners) + 1
+        else if bnd_id < 1 then
+            set bnd_id to length(bnd_server.listeners) + 1
+        end
+        set bnd_listener.id to bnd_id
+        set bnd_listener.bound_at to bnd_server.clock
+        set bnd_server.listeners to push(bnd_server.listeners, bnd_listener)
+        set bnd_server.next_listener to bnd_id + 1
+        give back {ok: yes, supported: no, blocked_by_core: yes, server: bnd_server, listener: bnd_listener, message: "virtual listener registered; real TCP bind and accept are blocked by core (REDIS-001)"}
+    end
+    to close_listener(cll_server, cll_id)
+        set cll_listener to listener_find(cll_server, cll_id)
+        if cll_listener is nothing then
+            give back {ok: no, server: cll_server, listener: nothing, message: "listener " + to_text(cll_id) + " is not registered"}
+        end
+        set cll_listener.state to "closed"
+        set cll_listener.queue to []
+        set cll_server to listener_replace(cll_server, cll_id, cll_listener)
+        give back {ok: yes, server: cll_server, listener: cll_listener, message: ""}
+    end
+    to accept_connection(acc_server, acc_id, acc_peer, acc_listener_id)
+        set acc_result to accept_client(acc_server, acc_id)
+        if acc_result.ok is no then
+            give back acc_result
+        end
+        set acc_client to acc_result.client
+        if is_text(acc_peer) then
+            set acc_client.peer to acc_peer
+        end
+        set acc_client.listener to acc_listener_id
+        set acc_result.server to replace_client(acc_result.server, acc_client.id, acc_client)
+        give back acc_result
+    end
+    to enqueue_connection(enq_server, enq_listener_id, enq_peer)
+        if not is_record(enq_server) then
+            give back {ok: no, server: enq_server, listener: nothing, entry: nothing, message: "server is not an object"}
+        end
+        set enq_listener to listener_find(enq_server, enq_listener_id)
+        if enq_listener is nothing then
+            give back {ok: no, server: enq_server, listener: nothing, entry: nothing, message: "listener " + to_text(enq_listener_id) + " is not registered"}
+        end
+        if enq_listener.state is not "listening" then
+            set enq_listener.rejected to enq_listener.rejected + 1
+            set enq_server to bump_stat(enq_server, "listener_rejects", 1)
+            set enq_server to listener_replace(enq_server, enq_listener_id, enq_listener)
+            give back {ok: no, server: enq_server, listener: enq_listener, entry: nothing, message: "listener is not accepting connections"}
+        end
+        if enq_server.shutting_down is yes then
+            set enq_listener.rejected to enq_listener.rejected + 1
+            set enq_server to bump_stat(enq_server, "listener_rejects", 1)
+            set enq_server to listener_replace(enq_server, enq_listener_id, enq_listener)
+            give back {ok: no, server: enq_server, listener: enq_listener, entry: nothing, message: "server is shutting down"}
+        end
+        if is_number(enq_listener.backlog) then
+            if enq_listener.backlog > 0 then
+                if length(enq_listener.queue) >= enq_listener.backlog then
+                    set enq_listener.rejected to enq_listener.rejected + 1
+                    set enq_server to bump_stat(enq_server, "listener_rejects", 1)
+                    set enq_server to listener_replace(enq_server, enq_listener_id, enq_listener)
+                    give back {ok: no, server: enq_server, listener: enq_listener, entry: nothing, message: "listener backlog is full"}
+                end
+            end
+        end
+        set enq_entry to {peer: arg_text(enq_peer), queued: enq_server.clock}
+        set enq_listener.queue to push(enq_listener.queue, enq_entry)
+        set enq_server to listener_replace(enq_server, enq_listener_id, enq_listener)
+        give back {ok: yes, server: enq_server, listener: enq_listener, entry: enq_entry, message: ""}
+    end
+    to accept_pending(acp_server, acp_listener_id)
+        if not is_record(acp_server) then
+            give back {ok: no, server: acp_server, listener: nothing, accepted: [], errors: ["server is not an object"], message: "server is not an object"}
+        end
+        set acp_listener to listener_find(acp_server, acp_listener_id)
+        if acp_listener is nothing then
+            give back {ok: no, server: acp_server, listener: nothing, accepted: [], errors: ["listener is not registered"], message: "listener " + to_text(acp_listener_id) + " is not registered"}
+        end
+        if acp_server.shutting_down is yes then
+            give back {ok: no, server: acp_server, listener: acp_listener, accepted: [], errors: ["server is shutting down"], message: "server is shutting down"}
+        end
+        if acp_listener.state is not "listening" then
+            give back {ok: no, server: acp_server, listener: acp_listener, accepted: [], errors: ["listener is not listening"], message: "listener is not accepting connections"}
+        end
+        set acp_queue to acp_listener.queue
+        set acp_accepted to []
+        set acp_errors to []
+        while length(acp_queue) > 0
+            if acp_server.shutting_down is yes then
+                set acp_errors to push(acp_errors, "server is shutting down")
+                break
+            end
+            if is_number(acp_server.max_clients) then
+                if acp_server.max_clients > 0 then
+                    if length(acp_server.clients) >= acp_server.max_clients then
+                        set acp_errors to push(acp_errors, "maximum number of clients reached")
+                        break
+                    end
+                end
+            end
+            if is_number(acp_listener.max_connections) then
+                if acp_listener.max_connections > 0 then
+                    if listener_active_count(acp_server, acp_listener.id) >= acp_listener.max_connections then
+                        set acp_errors to push(acp_errors, "listener connection limit reached")
+                        break
+                    end
+                end
+            end
+            set acp_entry to acp_queue[0]
+            set acp_queue to skip(acp_queue, 1)
+            set acp_result to accept_connection(acp_server, nothing, acp_entry.peer, acp_listener.id)
+            set acp_server to acp_result.server
+            if acp_result.ok is no then
+                set acp_errors to push(acp_errors, acp_result.message)
+                break
+            end
+            set acp_listener.accepted to acp_listener.accepted + 1
+            set acp_accepted to push(acp_accepted, acp_result.client.id)
+            set acp_server to bump_stat(acp_server, "listener_accepts", 1)
+        end
+        set acp_listener.queue to acp_queue
+        set acp_server to listener_replace(acp_server, acp_listener.id, acp_listener)
+        set acp_message to ""
+        if length(acp_errors) > 0 then
+            set acp_message to join(acp_errors, "; ")
+        end
+        give back {ok: length(acp_errors) is 0, server: acp_server, listener: acp_listener, accepted: acp_accepted, errors: acp_errors, message: acp_message}
+    end
+    to readiness(rdn_server)
+        set rdn_readers to []
+        set rdn_writers to []
+        set rdn_closing to []
+        set rdn_listeners to []
+        if not is_record(rdn_server) then
+            give back {readers: rdn_readers, writers: rdn_writers, closing: rdn_closing, listeners: rdn_listeners}
+        end
+        if is_list(rdn_server.clients) then
+            for each rdn_client in rdn_server.clients
+                if rdn_client.closing is yes then
+                    set rdn_closing to push(rdn_closing, rdn_client.id)
+                    if is_text(rdn_client.output) then
+                        if length(rdn_client.output) > 0 then
+                            set rdn_writers to push(rdn_writers, rdn_client.id)
+                        end
+                    end
+                else
+                    if is_text(rdn_client.input) then
+                        if length(rdn_client.input) > 0 then
+                            set rdn_readers to push(rdn_readers, rdn_client.id)
+                        end
+                    end
+                    if is_text(rdn_client.output) then
+                        if length(rdn_client.output) > 0 then
+                            set rdn_writers to push(rdn_writers, rdn_client.id)
+                        end
+                    end
+                end
+            end
+        end
+        if is_list(rdn_server.listeners) then
+            for each rdn_listener in rdn_server.listeners
+                if rdn_listener.state is "listening" and length(rdn_listener.queue) > 0 then
+                    set rdn_listeners to push(rdn_listeners, rdn_listener.id)
+                end
+            end
+        end
+        give back {readers: rdn_readers, writers: rdn_writers, closing: rdn_closing, listeners: rdn_listeners}
+    end
+    to drain_client_budget(dcb_server, dcb_id, dcb_max)
+        set dcb_client to client_find(dcb_server, dcb_id)
+        if dcb_client is nothing then
+            give back {ok: no, server: dcb_server, executed: 0, errors: ["client is not connected"], message: "client is not connected"}
+        end
+        set dcb_buffer to dcb_client.input
+        set dcb_output to dcb_client.output
+        set dcb_executed to 0
+        set dcb_errors to []
+        set dcb_closing to dcb_client.closing
+        set dcb_limit to 0
+        if is_whole_number(dcb_max) then
+            if dcb_max > 0 then
+                set dcb_limit to dcb_max
+            end
+        end
+        while length(dcb_buffer) > 0 and dcb_closing is no
+            if dcb_limit > 0 and dcb_executed >= dcb_limit then
+                break
+            end
+            set dcb_parsed to parse_command(dcb_buffer)
+            if dcb_parsed.need_more is yes then
+                break
+            end
+            if dcb_parsed.ok is no then
+                set dcb_output to dcb_output + encode_error("Protocol error: " + dcb_parsed.message)
+                set dcb_errors to push(dcb_errors, dcb_parsed.message)
+                set dcb_server to bump_stat(dcb_server, "errors", 1)
+                set dcb_buffer to ""
+                break
+            end
+            set dcb_consumed to dcb_parsed.consumed
+            if dcb_consumed <= 0 then
+                break
+            end
+            set dcb_buffer to slice_safe(dcb_buffer, dcb_consumed, length(dcb_buffer) - dcb_consumed)
+            if length(dcb_parsed.command) > 0 then
+                set dcb_result to execute_command(dcb_server, dcb_id, dcb_parsed.command)
+                set dcb_server to dcb_result.server
+                if dcb_result.response is not "" then
+                    set dcb_output to dcb_output + dcb_result.response
+                end
+                set dcb_executed to dcb_executed + 1
+                set dcb_server to bump_stat(dcb_server, "commands", 1)
+                if dcb_result.close is yes then
+                    set dcb_closing to yes
+                end
+                set dcb_capped to cap_output_buffer(dcb_server, dcb_output)
+                set dcb_server to dcb_capped.server
+                set dcb_output to dcb_capped.output
+                if dcb_capped.exceeded is yes then
+                    set dcb_closing to yes
+                    set dcb_errors to push(dcb_errors, "output buffer limit exceeded")
+                    break
+                end
+            end
+        end
+        set dcb_final to client_find(dcb_server, dcb_id)
+        if dcb_final is not nothing then
+            set dcb_final.input to dcb_buffer
+            set dcb_final.output to dcb_output
+            set dcb_final.closing to dcb_closing
+            set dcb_final.requests to dcb_final.requests + dcb_executed
+            set dcb_server to replace_client(dcb_server, dcb_id, dcb_final)
+        end
+        give back {ok: yes, server: dcb_server, executed: dcb_executed, errors: dcb_errors, message: ""}
+    end
+    to take_output_chunk(toc_server, toc_id, toc_limit)
+        set toc_client to client_find(toc_server, toc_id)
+        if toc_client is nothing then
+            give back {ok: no, server: toc_server, data: "", remaining: 0, closed: no, message: "client " + to_text(toc_id) + " is not connected"}
+        end
+        set toc_data to toc_client.output
+        set toc_taken to toc_data
+        set toc_limit_ok to no
+        if is_whole_number(toc_limit) then
+            if toc_limit >= 0 then
+                set toc_limit_ok to yes
+            end
+        end
+        if toc_limit_ok is yes then
+            if byte_length(toc_data) > toc_limit then
+                set toc_taken to take_text_bytes(toc_data, toc_limit)
+                set toc_client.output to slice_safe(toc_data, length(toc_taken), length(toc_data) - length(toc_taken))
+                if toc_taken is not "" then
+                    set toc_server to bump_stat(toc_server, "partial_writes", 1)
+                end
+            else
+                set toc_client.output to ""
+            end
+        else
+            set toc_client.output to ""
+        end
+        if toc_taken is not "" then
+            set toc_server to bump_stat(toc_server, "bytes_out", byte_length(toc_taken))
+            set toc_server to bump_stat(toc_server, "writes", 1)
+            set toc_client.bytes_out to toc_client.bytes_out + byte_length(toc_taken)
+        end
+        if toc_client.closing is yes and toc_client.output is "" then
+            set toc_closed to close_client(toc_server, toc_id)
+            give back {ok: yes, server: toc_closed.server, data: toc_taken, remaining: 0, closed: yes, message: ""}
+        end
+        set toc_server to replace_client(toc_server, toc_id, toc_client)
+        give back {ok: yes, server: toc_server, data: toc_taken, remaining: byte_length(toc_client.output), closed: no, message: ""}
+    end
+    to service_once(svo_server, svo_options)
+        if not is_record(svo_server) then
+            give back {ok: no, server: svo_server, accepted: [], transcript: [], errors: ["server is not an object"], executed: 0, busy: no, message: "server is not an object"}
+        end
+        set svo_max_commands to 64
+        set svo_max_write to 65536
+        if is_record(svo_options) then
+            if is_whole_number(svo_options.max_commands) then
+                if svo_options.max_commands > 0 then
+                    set svo_max_commands to svo_options.max_commands
+                end
+            end
+            if is_whole_number(svo_options.max_write_bytes) then
+                if svo_options.max_write_bytes >= 0 then
+                    set svo_max_write to svo_options.max_write_bytes
+                end
+            end
+            if is_number(svo_options.now) then
+                set svo_server.clock to svo_options.now
+            end
+        end
+        set svo_server_state to svo_server
+        set svo_accepted to []
+        set svo_transcript to []
+        set svo_errors to []
+        set svo_executed to 0
+        set svo_ready_before to readiness(svo_server_state)
+        for each svo_listener_id in svo_ready_before.listeners
+            set svo_ap to accept_pending(svo_server_state, svo_listener_id)
+            set svo_server_state to svo_ap.server
+            for each svo_client_id in svo_ap.accepted
+                set svo_accepted to push(svo_accepted, svo_client_id)
+            end
+            for each svo_problem in svo_ap.errors
+                set svo_errors to push(svo_errors, svo_problem)
+            end
+        end
+        set svo_readers to readiness(svo_server_state).readers
+        for each svo_reader_id in svo_readers
+            if client_find(svo_server_state, svo_reader_id) is not nothing then
+                set svo_drained to drain_client_budget(svo_server_state, svo_reader_id, svo_max_commands)
+                set svo_server_state to svo_drained.server
+                set svo_executed to svo_executed + svo_drained.executed
+                set svo_server_state to bump_stat(svo_server_state, "reads", 1)
+                for each svo_problem in svo_drained.errors
+                    set svo_errors to push(svo_errors, svo_problem)
+                end
+                set svo_limited to enforce_output_limit(svo_server_state, svo_reader_id)
+                set svo_server_state to svo_limited.server
+                if svo_limited.exceeded is yes then
+                    set svo_errors to push(svo_errors, "output buffer limit exceeded")
+                end
+            end
+        end
+        set svo_writers to readiness(svo_server_state).writers
+        for each svo_writer_id in svo_writers
+            set svo_chunk to take_output_chunk(svo_server_state, svo_writer_id, svo_max_write)
+            set svo_server_state to svo_chunk.server
+            if svo_chunk.data is not "" then
+                set svo_transcript to push(svo_transcript, {client: svo_writer_id, data: svo_chunk.data})
+            end
+        end
+        set svo_closing to readiness(svo_server_state).closing
+        for each svo_closing_id in svo_closing
+            set svo_closing_client to client_find(svo_server_state, svo_closing_id)
+            if svo_closing_client is not nothing then
+                if svo_closing_client.output is "" then
+                    set svo_closed to close_client(svo_server_state, svo_closing_id)
+                    set svo_server_state to svo_closed.server
+                end
+            end
+        end
+        set svo_server_state to bump_stat(svo_server_state, "rounds", 1)
+        set svo_after to readiness(svo_server_state)
+        set svo_busy to no
+        if length(svo_after.readers) > 0 or length(svo_after.writers) > 0 or length(svo_after.listeners) > 0 then
+            set svo_busy to yes
+        end
+        set svo_message to ""
+        if length(svo_errors) > 0 then
+            set svo_message to join(svo_errors, "; ")
+        end
+        give back {ok: length(svo_errors) is 0, server: svo_server_state, accepted: svo_accepted, transcript: svo_transcript, errors: svo_errors, executed: svo_executed, busy: svo_busy, message: svo_message}
+    end
+    to run_loop(rlp_server, rlp_options)
+        set rlp_max_rounds to 100
+        if is_record(rlp_options) then
+            if is_whole_number(rlp_options.max_rounds) then
+                if rlp_options.max_rounds > 0 then
+                    set rlp_max_rounds to rlp_options.max_rounds
+                end
+            end
+        end
+        set rlp_state to rlp_server
+        set rlp_rounds to 0
+        set rlp_accepted to []
+        set rlp_transcript to []
+        set rlp_errors to []
+        while rlp_rounds < rlp_max_rounds
+            set rlp_step to service_once(rlp_state, rlp_options)
+            set rlp_state to rlp_step.server
+            set rlp_rounds to rlp_rounds + 1
+            for each rlp_client_id in rlp_step.accepted
+                set rlp_accepted to push(rlp_accepted, rlp_client_id)
+            end
+            for each rlp_chunk in rlp_step.transcript
+                set rlp_transcript to push(rlp_transcript, rlp_chunk)
+            end
+            for each rlp_problem in rlp_step.errors
+                set rlp_errors to push(rlp_errors, rlp_problem)
+            end
+            if rlp_step.busy is no then
+                break
+            end
+            if length(rlp_step.accepted) is 0 and length(rlp_step.transcript) is 0 and rlp_step.executed is 0 then
+                break
+            end
+        end
+        set rlp_after to readiness(rlp_state)
+        set rlp_busy to no
+        if length(rlp_after.readers) > 0 or length(rlp_after.writers) > 0 or length(rlp_after.listeners) > 0 then
+            set rlp_busy to yes
+        end
+        set rlp_truncated to no
+        if rlp_busy is yes and rlp_rounds >= rlp_max_rounds then
+            set rlp_truncated to yes
+            set rlp_errors to push(rlp_errors, "max_rounds exhausted with pending work")
+        end
+        set rlp_message to ""
+        if length(rlp_errors) > 0 then
+            set rlp_message to join(rlp_errors, "; ")
+        end
+        give back {ok: length(rlp_errors) is 0, server: rlp_state, rounds: rlp_rounds, accepted: rlp_accepted, transcript: rlp_transcript, errors: rlp_errors, busy: rlp_busy, truncated: rlp_truncated, message: rlp_message}
+    end
     to listener_supported(lsu_marker)
         give back {ok: yes, supported: no, message: "Redblue v0.8.0 exposes no TCP bind, listen, or accept API"}
     end
@@ -1585,6 +2277,9 @@ module RbRedis
             set rmc_port to parse_int(rmc_arguments[1])
             if rmc_port is nothing then
                 give back {ok: no, output: "", message: "invalid port: " + rmc_arguments[1], server: nothing, transcript: []}
+            end
+            if rmc_port < 0 or rmc_port > 65535 then
+                give back {ok: no, output: "", message: "port must be between 0 and 65535", server: nothing, transcript: []}
             end
             set rmc_listen to listen(rmc_port)
             give back {ok: no, output: "", message: rmc_listen.message, server: nothing, transcript: [], blocked_by_core: yes}

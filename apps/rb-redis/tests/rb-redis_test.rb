@@ -362,8 +362,19 @@ test "client and server metadata commands report connection state"
     expect r3.response to be "$6\r\nworker\r\n"
     set server to r3.server
     set r4 to RbRedis.execute_text(server, 7, "COMMAND\r\n")
-    expect r4.response to be "*0\r\n"
+    expect starts_with(r4.response, "*") to be yes
+    expect contains(r4.response, "ping") to be yes
     set server to r4.server
+    set r4b to RbRedis.execute_text(server, 7, "COMMAND COUNT\r\n")
+    expect starts_with(r4b.response, ":") to be yes
+    expect r4b.response is ":0\r\n" to be no
+    set server to r4b.server
+    set r4c to RbRedis.execute_text(server, 7, "COMMAND INFO GET\r\n")
+    expect contains(r4c.response, "get") to be yes
+    set server to r4c.server
+    set r4d to RbRedis.execute_text(server, 7, "COMMAND DOCS GET\r\n")
+    expect contains(r4d.response, "get") to be yes
+    set server to r4d.server
     set r5 to RbRedis.execute_text(server, 7, "INFO\r\n")
     expect starts_with(r5.response, "$") to be yes
     expect contains(r5.response, "rb_redis_version:0.2.0") to be yes
@@ -832,6 +843,10 @@ test "configure_server and accept_client reject fractional numbers"
     expect bad_client.ok to be no
     expect contains(bad_client.message, "integer") to be yes
     expect length(bad_client.server.clients) to be 0
+    set negative_client to RbRedis.accept_client(server, -1)
+    expect negative_client.ok to be no
+    expect contains(negative_client.message, "positive") to be yes
+    expect length(negative_client.server.clients) to be 0
 end
 test "inline parser enforces the argument limit"
     import RbRedis
@@ -876,4 +891,561 @@ test "run_events reports the failing step and the CLI keeps partial output"
     expect bad_command.ok to be no
     expect contains(bad_command.message, "invalid bulk length") to be yes
     expect contains(bad_command.output, "-ERR Protocol error") to be yes
+end
+test "virtual listeners validate ports and expose lifecycle state"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    expect RbRedis.bind_listener(server, 70000, nothing).ok to be no
+    expect contains(RbRedis.bind_listener(server, 70000, nothing).message, "between 0 and 65535") to be yes
+    expect RbRedis.bind_listener(server, "6379", nothing).ok to be no
+    expect RbRedis.bind_listener(server, -1, nothing).ok to be no
+    expect RbRedis.bind_listener(server, 6379, {backlog: -1}).ok to be no
+    expect RbRedis.bind_listener(server, 6379, {backlog: 1.5}).ok to be no
+    expect RbRedis.bind_listener(server, 6379, {max_connections: -2}).ok to be no
+    expect RbRedis.bind_listener(server, 6379, {host: 5}).ok to be no
+    set bound to RbRedis.bind_listener(server, 6379, {host: "0.0.0.0", backlog: 2, max_connections: 3, name: "main"})
+    expect bound.ok to be yes
+    expect bound.supported to be no
+    expect bound.blocked_by_core to be yes
+    expect bound.listener.id to be 1
+    expect bound.listener.port to be 6379
+    expect bound.listener.host to be "0.0.0.0"
+    expect bound.listener.backlog to be 2
+    expect bound.listener.max_connections to be 3
+    set server to bound.server
+    expect server.next_listener to be 2
+    set found to RbRedis.listener_find(server, 1)
+    expect found.name to be "main"
+    expect RbRedis.listener_find(server, 99) is nothing to be yes
+    set line to RbRedis.listener_line(found)
+    expect contains(line, "addr=0.0.0.0:6379") to be yes
+    expect contains(line, "state=listening") to be yes
+    expect contains(line, "backlog=2") to be yes
+    set second to RbRedis.bind_listener(server, 6380, nothing)
+    expect second.listener.id to be 2
+    set closed to RbRedis.close_listener(second.server, 2)
+    expect closed.ok to be yes
+    expect closed.listener.state to be "closed"
+    expect length(closed.listener.queue) to be 0
+    expect RbRedis.close_listener(closed.server, 99).ok to be no
+end
+test "listener backlog admits connections in order and enforces limits"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 6379, {backlog: 2}).server
+    set first to RbRedis.enqueue_connection(server, 1, "10.0.0.1:5000")
+    expect first.ok to be yes
+    expect first.entry.peer to be "10.0.0.1:5000"
+    set server to first.server
+    set server to RbRedis.enqueue_connection(server, 1, "10.0.0.2:5001").server
+    set overflow to RbRedis.enqueue_connection(server, 1, "10.0.0.3:5002")
+    expect overflow.ok to be no
+    expect contains(overflow.message, "backlog") to be yes
+    expect overflow.server.stats.listener_rejects to be 1
+    expect overflow.server.listeners[0].rejected to be 1
+    set server to overflow.server
+    set accepted to RbRedis.accept_pending(server, 1)
+    expect accepted.ok to be yes
+    expect length(accepted.accepted) to be 2
+    expect accepted.accepted[0] to be 1
+    expect accepted.accepted[1] to be 2
+    set server to accepted.server
+    expect length(server.clients) to be 2
+    expect RbRedis.client_find(server, 1).peer to be "10.0.0.1:5000"
+    expect RbRedis.client_find(server, 2).peer to be "10.0.0.2:5001"
+    expect server.listeners[0].accepted to be 2
+    expect server.stats.listener_accepts to be 2
+    expect length(server.listeners[0].queue) to be 0
+    expect RbRedis.enqueue_connection(server, 99, "x").ok to be no
+    expect RbRedis.accept_pending(server, 99).ok to be no
+end
+test "listener admission respects connection client and shutdown limits"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 7000, {max_connections: 1, backlog: 5}).server
+    set server to RbRedis.enqueue_connection(server, 1, "a").server
+    set server to RbRedis.enqueue_connection(server, 1, "b").server
+    set first to RbRedis.accept_pending(server, 1)
+    expect length(first.accepted) to be 1
+    expect contains(first.message, "listener connection limit") to be yes
+    expect length(first.listener.queue) to be 1
+    set server to first.server
+    set second to RbRedis.accept_pending(server, 1)
+    expect length(second.accepted) to be 0
+    expect contains(second.message, "listener connection limit") to be yes
+    set server to second.server
+    set server to RbRedis.configure_server(server, {max_clients: 1}).server
+    set server to RbRedis.bind_listener(server, 7001, nothing).server
+    set server to RbRedis.enqueue_connection(server, 2, "c").server
+    set limited to RbRedis.accept_pending(server, 2)
+    expect length(limited.accepted) to be 0
+    expect contains(limited.message, "maximum number of clients") to be yes
+    set server to limited.server
+    set server to RbRedis.enqueue_connection(server, 2, "d").server
+    set server to RbRedis.shutdown_server(server).server
+    set rejected to RbRedis.accept_pending(server, 2)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "shutting down") to be yes
+end
+test "readiness reports readable writable closing and pending descriptors"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 6379, nothing).server
+    set server to RbRedis.enqueue_connection(server, 1, "peer").server
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.feed_client(server, 1, "PING\r\n").server
+    set server to RbRedis.feed_client(server, 2, "SET k").server
+    set ready to RbRedis.readiness(server)
+    expect length(ready.readers) to be 1
+    expect ready.readers[0] to be 2
+    expect length(ready.writers) to be 1
+    expect ready.writers[0] to be 1
+    expect length(ready.listeners) to be 1
+    expect ready.listeners[0] to be 1
+    set server to RbRedis.request_close(server, 1).server
+    set closing to RbRedis.readiness(server)
+    expect length(closing.closing) to be 1
+    expect closing.closing[0] to be 1
+    expect closing.writers[0] to be 1
+    expect length(RbRedis.readiness("nope").readers) to be 0
+end
+test "budgeted drain leaves pipelined commands for later rounds"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set client to RbRedis.client_find(server, 1)
+    set client.input to "SET b 2\r\nSET c 3\r\nGET b\r\n"
+    set server to RbRedis.replace_client(server, 1, client)
+    set first to RbRedis.drain_client_budget(server, 1, 2)
+    expect first.ok to be yes
+    expect first.executed to be 2
+    set server to first.server
+    expect RbRedis.client_find(server, 1).input to be "GET b\r\n"
+    set output to RbRedis.take_output(server, 1)
+    expect output.data to be "+OK\r\n+OK\r\n"
+    set server to output.server
+    set second to RbRedis.drain_client_budget(server, 1, 0)
+    expect second.executed to be 1
+    set server to second.server
+    expect RbRedis.client_find(server, 1).input to be ""
+    set final to RbRedis.take_output(server, 1)
+    expect final.data to be "$1\r\n2\r\n"
+    expect RbRedis.drain_client_budget(server, 99, 1).ok to be no
+end
+test "partial output writes preserve the unsent tail and close after flush"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.feed_client(server, 1, "PING\r\nPING\r\n").server
+    set first to RbRedis.take_output_chunk(server, 1, 7)
+    expect first.ok to be yes
+    expect first.data to be "+PONG\r\n"
+    expect first.remaining to be 7
+    expect first.closed to be no
+    set server to first.server
+    expect server.stats.partial_writes to be 1
+    expect server.stats.bytes_out to be 7
+    expect server.stats.writes to be 1
+    set second to RbRedis.take_output_chunk(server, 1, 7)
+    expect second.data to be "+PONG\r\n"
+    expect second.remaining to be 0
+    set server to second.server
+    expect RbRedis.client_find(server, 1).output to be ""
+    set server to RbRedis.feed_client(server, 1, "PING\r\n").server
+    set server to RbRedis.request_close(server, 1).server
+    set chunk to RbRedis.take_output_chunk(server, 1, 3)
+    expect chunk.data to be "+PO"
+    expect chunk.closed to be no
+    set server to chunk.server
+    set rest to RbRedis.take_output_chunk(server, 1, 100)
+    expect rest.data to be "NG\r\n"
+    expect rest.closed to be yes
+    expect RbRedis.client_find(rest.server, 1) is nothing to be yes
+    expect RbRedis.take_output_chunk(server, 99, 1).ok to be no
+end
+test "service_once accepts pending connections drains readers and flushes writers"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 6379, nothing).server
+    set server to RbRedis.enqueue_connection(server, 1, "peer:1").server
+    set server to RbRedis.enqueue_connection(server, 1, "peer:2").server
+    set server to RbRedis.accept_client(server, 10).server
+    set client to RbRedis.client_find(server, 10)
+    set client.input to "PING\r\n"
+    set server to RbRedis.replace_client(server, 10, client)
+    set step to RbRedis.service_once(server, {max_commands: 8, max_write_bytes: 1024})
+    expect step.ok to be yes
+    expect length(step.accepted) to be 2
+    expect step.accepted[0] to be 11
+    expect step.accepted[1] to be 12
+    expect step.executed to be 1
+    expect length(step.transcript) to be 1
+    expect step.transcript[0].client to be 10
+    expect step.transcript[0].data to be "+PONG\r\n"
+    expect step.busy to be no
+    set server to step.server
+    expect length(server.clients) to be 3
+    expect server.stats.rounds to be 1
+    expect server.stats.reads to be 1
+    expect server.stats.writes to be 1
+    expect RbRedis.client_find(server, 10).input to be ""
+    expect RbRedis.service_once("nope", nothing).ok to be no
+end
+test "run loop services buffered work fairly until every client is idle"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 6379, {backlog: 4}).server
+    set server to RbRedis.enqueue_connection(server, 1, "p1").server
+    set server to RbRedis.enqueue_connection(server, 1, "p2").server
+    set server to RbRedis.enqueue_connection(server, 1, "p3").server
+    set looped to RbRedis.run_loop(server, {max_commands: 2, max_write_bytes: 16, max_rounds: 20})
+    expect looped.ok to be yes
+    expect length(looped.accepted) to be 3
+    expect length(looped.server.clients) to be 3
+    expect looped.rounds to be 1
+    set server to looped.server
+    set c1 to RbRedis.client_find(server, 1)
+    set c1.input to "SET a 1\r\nINCR a\r\nGET a\r\nPING\r\n"
+    set server to RbRedis.replace_client(server, 1, c1)
+    set c2 to RbRedis.client_find(server, 2)
+    set c2.input to "GET a\r\nPING\r\nPING\r\n"
+    set server to RbRedis.replace_client(server, 2, c2)
+    set again to RbRedis.run_loop(server, {max_commands: 1, max_write_bytes: 4, max_rounds: 20})
+    expect again.ok to be yes
+    expect again.rounds > 1 to be yes
+    expect again.server.stats.partial_writes > 0 to be yes
+    set seen1 to ""
+    set seen2 to ""
+    for each chunk in again.transcript
+        if chunk.client is 1 then
+            set seen1 to seen1 + chunk.data
+        end
+        if chunk.client is 2 then
+            set seen2 to seen2 + chunk.data
+        end
+    end
+    expect seen1 to be "+OK\r\n:2\r\n$1\r\n2\r\n+PONG\r\n"
+    expect seen2 to be "$1\r\n1\r\n+PONG\r\n+PONG\r\n"
+    expect again.server.stats.reads >= 2 to be yes
+    set partial to RbRedis.client_find(again.server, 3)
+    set partial.input to "SET unfinished"
+    set stalled_server to RbRedis.replace_client(again.server, 3, partial)
+    set stalled to RbRedis.run_loop(stalled_server, {max_commands: 1, max_rounds: 5})
+    expect stalled.ok to be yes
+    expect stalled.busy to be yes
+    expect stalled.truncated to be no
+    expect stalled.rounds to be 1
+    expect RbRedis.client_find(stalled.server, 3).input to be "SET unfinished"
+end
+test "info reports listener and event loop statistics"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 6379, nothing).server
+    set server to RbRedis.enqueue_connection(server, 1, "peer").server
+    set server to RbRedis.accept_pending(server, 1).server
+    set info to RbRedis.execute_text(server, 1, "INFO\r\n")
+    expect contains(info.response, "registered_listeners:1") to be yes
+    expect contains(info.response, "listener_accepts:1") to be yes
+    expect contains(info.response, "loop_rounds:0") to be yes
+    set looped to RbRedis.run_loop(info.server, {max_rounds: 2})
+    set info2 to RbRedis.execute_text(looped.server, 1, "INFO\r\n")
+    expect contains(info2.response, "loop_rounds:1") to be yes
+end
+test "listener connection limits track active clients and release on close"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 7000, {max_connections: 1, backlog: 5}).server
+    set server to RbRedis.enqueue_connection(server, 1, "a").server
+    set server to RbRedis.enqueue_connection(server, 1, "b").server
+    set first to RbRedis.accept_pending(server, 1)
+    expect length(first.accepted) to be 1
+    expect contains(first.message, "listener connection limit") to be yes
+    expect length(first.listener.queue) to be 1
+    set server to RbRedis.close_client(first.server, first.accepted[0]).server
+    expect length(server.clients) to be 0
+    set second to RbRedis.accept_pending(server, 1)
+    expect second.ok to be yes
+    expect length(second.accepted) to be 1
+    expect second.accepted[0] to be 2
+    expect length(second.listener.queue) to be 0
+    set server to second.server
+    set server to RbRedis.enqueue_connection(server, 1, "c").server
+    set concurrent to RbRedis.accept_pending(server, 1)
+    expect concurrent.ok to be no
+    expect length(concurrent.accepted) to be 0
+    expect contains(concurrent.message, "listener connection limit") to be yes
+    expect length(concurrent.listener.queue) to be 1
+end
+test "multibyte partial output writes respect the byte budget"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set client to RbRedis.client_find(server, 1)
+    set client.output to "héllo"
+    set server to RbRedis.replace_client(server, 1, client)
+    set first to RbRedis.take_output_chunk(server, 1, 4)
+    expect first.ok to be yes
+    expect first.data to be "hél"
+    expect RbRedis.byte_length(first.data) to be 4
+    expect first.remaining to be 2
+    expect server.stats.bytes_out to be 0
+    set server to first.server
+    expect server.stats.bytes_out to be 4
+    expect server.stats.partial_writes to be 1
+    set rest to RbRedis.take_output_chunk(server, 1, 100)
+    expect rest.data to be "lo"
+    expect rest.remaining to be 0
+    set server to rest.server
+    set server to RbRedis.accept_client(server, 2).server
+    set second_client to RbRedis.client_find(server, 2)
+    set second_client.output to "é"
+    set server to RbRedis.replace_client(server, 2, second_client)
+    set inside to RbRedis.take_output_chunk(server, 2, 1)
+    expect inside.data to be ""
+    expect inside.remaining to be 2
+end
+test "inline parser rejects unbalanced quotes and keeps valid quoted values"
+    import RbRedis
+    set double_bad to RbRedis.parse_command("SET k \"unterminated\r\n")
+    expect double_bad.ok to be no
+    expect double_bad.need_more to be no
+    expect length(double_bad.command) to be 0
+    expect contains(double_bad.message, "unbalanced quotes") to be yes
+    set single_bad to RbRedis.parse_command("ECHO 'unterminated\r\n")
+    expect single_bad.ok to be no
+    expect single_bad.need_more to be no
+    expect contains(single_bad.message, "unbalanced quotes") to be yes
+    set double_ok to RbRedis.parse_command("SET k \"hello world\"\r\n")
+    expect double_ok.ok to be yes
+    expect double_ok.command[2] to be "hello world"
+    set single_ok to RbRedis.parse_command("ECHO 'single quoted'\r\n")
+    expect single_ok.ok to be yes
+    expect single_ok.command[1] to be "single quoted"
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set bad to RbRedis.feed_client(server, 1, "SET k \"unterminated\r\n")
+    expect length(bad.errors) to be 1
+    expect contains(bad.errors[0], "unbalanced quotes") to be yes
+    set server to bad.server
+    set taken to RbRedis.take_output(server, 1)
+    expect starts_with(taken.data, "-ERR Protocol error: unbalanced quotes") to be yes
+    set server to taken.server
+    set good to RbRedis.execute_text(server, 1, "PING\r\n")
+    expect good.response to be "+PONG\r\n"
+end
+test "integer counters guard int64 boundaries and preserve values on overflow"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET max 9223372036854775807\r\n").server
+    set over_max to RbRedis.execute_text(server, 1, "INCR max\r\n")
+    expect starts_with(over_max.response, "-ERR ") to be yes
+    expect contains(over_max.response, "overflow") to be yes
+    set server to over_max.server
+    expect RbRedis.store_get(server.store, "max").value to be "9223372036854775807"
+    set by_max to RbRedis.execute_text(server, 1, "INCRBY max 1\r\n")
+    expect starts_with(by_max.response, "-ERR ") to be yes
+    expect contains(by_max.response, "overflow") to be yes
+    set server to by_max.server
+    expect RbRedis.store_get(server.store, "max").value to be "9223372036854775807"
+    set server to RbRedis.execute_text(server, 1, "SET min -9223372036854775808\r\n").server
+    set under_min to RbRedis.execute_text(server, 1, "DECR min\r\n")
+    expect starts_with(under_min.response, "-ERR ") to be yes
+    expect contains(under_min.response, "overflow") to be yes
+    set server to under_min.server
+    expect RbRedis.store_get(server.store, "min").value to be "-9223372036854775808"
+    set by_min to RbRedis.execute_text(server, 1, "DECRBY min 1\r\n")
+    expect starts_with(by_min.response, "-ERR ") to be yes
+    expect contains(by_min.response, "overflow") to be yes
+    set server to by_min.server
+    expect RbRedis.store_get(server.store, "min").value to be "-9223372036854775808"
+    set server to RbRedis.execute_text(server, 1, "SET edge 9223372036854775806\r\n").server
+    set edge_incr to RbRedis.execute_text(server, 1, "INCR edge\r\n")
+    expect edge_incr.response to be ":9223372036854775807\r\n"
+    set server to edge_incr.server
+    set server to RbRedis.execute_text(server, 1, "SET low -9223372036854775807\r\n").server
+    set low_decr to RbRedis.execute_text(server, 1, "DECR low\r\n")
+    expect low_decr.response to be ":-9223372036854775808\r\n"
+    set server to low_decr.server
+    set server to RbRedis.execute_text(server, 1, "SET decr_min -1\r\n").server
+    set min_decrby to RbRedis.execute_text(server, 1, "DECRBY decr_min -9223372036854775808\r\n")
+    expect starts_with(min_decrby.response, "-ERR ") to be yes
+    expect contains(min_decrby.response, "decrement would overflow") to be yes
+    expect RbRedis.store_get(min_decrby.server.store, "decr_min").value to be "-1"
+end
+test "resp parser handles empty and null boundary frames"
+    import RbRedis
+    set empty_array to RbRedis.parse_command("*0\r\n")
+    expect empty_array.ok to be yes
+    expect empty_array.consumed to be 4
+    expect length(empty_array.command) to be 0
+    set null_array to RbRedis.parse_command("*-1\r\n")
+    expect null_array.ok to be yes
+    expect null_array.consumed to be 5
+    expect length(null_array.command) to be 0
+    set empty_bulk to RbRedis.parse_command("*1\r\n$0\r\n\r\n")
+    expect empty_bulk.ok to be yes
+    expect length(empty_bulk.command) to be 1
+    expect empty_bulk.command[0] to be ""
+    expect empty_bulk.consumed to be 10
+    set null_bulk to RbRedis.parse_command("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$-1\r\n")
+    expect null_bulk.ok to be yes
+    expect null_bulk.command[2] is nothing to be yes
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set empty_set to RbRedis.execute_text(server, 1, "*3\r\n$3\r\nSET\r\n$0\r\n\r\n$0\r\n\r\n")
+    expect empty_set.response to be "+OK\r\n"
+    set server to empty_set.server
+    set empty_get to RbRedis.execute_text(server, 1, "*2\r\n$3\r\nGET\r\n$0\r\n\r\n")
+    expect empty_get.response to be "$0\r\n\r\n"
+    set server to empty_get.server
+    set null_set to RbRedis.execute_text(server, 1, "*3\r\n$3\r\nSET\r\n$1\r\nn\r\n$-1\r\n")
+    expect null_set.response to be "+OK\r\n"
+    set server to null_set.server
+    set null_get to RbRedis.execute_text(server, 1, "*2\r\n$3\r\nGET\r\n$1\r\nn\r\n")
+    expect null_get.response to be "$0\r\n\r\n"
+end
+test "listener and cli boundaries reject duplicate ports and out-of-range values"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set first to RbRedis.bind_listener(server, 6380, nothing)
+    expect first.ok to be yes
+    set duplicate to RbRedis.bind_listener(first.server, 6380, nothing)
+    expect duplicate.ok to be no
+    expect contains(duplicate.message, "already bound") to be yes
+    expect length(duplicate.server.listeners) to be 1
+    set closed to RbRedis.close_listener(duplicate.server, 1)
+    expect closed.ok to be yes
+    set rebound to RbRedis.bind_listener(closed.server, 6380, nothing)
+    expect rebound.ok to be yes
+    expect rebound.listener.id to be 2
+    set high to RbRedis.run_command(["--listen", "70000"])
+    expect high.ok to be no
+    expect contains(high.message, "between 0 and 65535") to be yes
+    set low to RbRedis.run_command(["--listen", "-1"])
+    expect low.ok to be no
+    expect contains(low.message, "between 0 and 65535") to be yes
+end
+test "event loop enforces max_output during budgeted drains and writes"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.configure_server(server, {max_output: 8}).server
+    set server to RbRedis.accept_client(server, 1).server
+    set client to RbRedis.client_find(server, 1)
+    set client.input to "PING\r\nPING\r\nPING\r\nPING\r\nPING\r\n"
+    set server to RbRedis.replace_client(server, 1, client)
+    set step to RbRedis.service_once(server, {max_commands: 5, max_write_bytes: 0})
+    expect step.ok to be no
+    expect contains(step.message, "output buffer limit") to be yes
+    expect step.server.stats.errors to be 1
+    set bounded to RbRedis.client_find(step.server, 1)
+    expect bounded.closing to be yes
+    expect contains(bounded.output, "-ERR Protocol error: output buffer limit exceeded") to be yes
+    expect contains(bounded.output, "+PONG\r\n+PONG\r\n+PONG\r\n") to be no
+    set looped to RbRedis.run_loop(server, {max_commands: 1, max_write_bytes: 1, max_rounds: 200})
+    expect looped.ok to be no
+    expect contains(looped.message, "output buffer limit") to be yes
+    expect looped.server.stats.errors >= 1 to be yes
+    set seen to ""
+    for each chunk in looped.transcript
+        if chunk.client is 1 then
+            set seen to seen + chunk.data
+        end
+    end
+    expect contains(seen, "-ERR Protocol error: output buffer limit exceeded") to be yes
+    expect contains(seen, "+PONG\r\n+PONG\r\n+PONG\r\n") to be no
+end
+test "service loop closes draining clients with no queued output"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.request_close(server, 1).server
+    set step to RbRedis.service_once(server, {max_commands: 1, max_write_bytes: 1})
+    expect step.ok to be yes
+    expect length(step.server.clients) to be 0
+    expect step.server.stats.closed to be 1
+    expect step.busy to be no
+    set server to RbRedis.accept_client(step.server, 2).server
+    set server to RbRedis.request_close(server, 2).server
+    set looped to RbRedis.run_loop(server, {max_rounds: 3})
+    expect looped.ok to be yes
+    expect looped.rounds to be 1
+    expect length(looped.server.clients) to be 0
+    expect looped.server.stats.closed to be 2
+    expect looped.busy to be no
+end
+test "shutdown closes listeners drops queued accepts and rejects new binds"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.bind_listener(server, 6379, {backlog: 4}).server
+    set server to RbRedis.enqueue_connection(server, 1, "peer").server
+    set down to RbRedis.shutdown_server(server)
+    expect down.ok to be yes
+    expect down.server.listeners[0].state to be "closed"
+    expect length(down.server.listeners[0].queue) to be 0
+    set bind_again to RbRedis.bind_listener(down.server, 6380, nothing)
+    expect bind_again.ok to be no
+    expect contains(bind_again.message, "shutting down") to be yes
+    expect bind_again.blocked_by_core to be no
+    set pending to RbRedis.accept_pending(down.server, 1)
+    expect pending.ok to be no
+    expect contains(pending.message, "shutting down") to be yes
+end
+test "run loop reports exhausted rounds while work remains"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set client to RbRedis.client_find(server, 1)
+    set client.input to "PING\r\nPING\r\nPING\r\nPING\r\nPING\r\nPING\r\nPING\r\nPING\r\nPING\r\nPING\r\n"
+    set server to RbRedis.replace_client(server, 1, client)
+    set looped to RbRedis.run_loop(server, {max_commands: 1, max_rounds: 3})
+    expect looped.ok to be no
+    expect looped.busy to be yes
+    expect looped.truncated to be yes
+    expect looped.rounds to be 3
+    expect contains(looped.message, "max_rounds") to be yes
+    expect length(RbRedis.client_find(looped.server, 1).input) > 0 to be yes
+end
+test "input buffer limit rejects a complete oversized command before execution"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server.max_input to 10
+    set server to RbRedis.accept_client(server, 1).server
+    set payload to ""
+    set i to 0
+    while i < 100
+        set payload to payload + "x"
+        set i to i + 1
+    end
+    set raw to "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100\r\n" + payload + "\r\n"
+    set fed to RbRedis.feed_client(server, 1, raw)
+    expect fed.ok to be yes
+    expect length(fed.errors) to be 1
+    expect contains(fed.errors[0], "input buffer limit") to be yes
+    set server to fed.server
+    expect RbRedis.store_get(server.store, "k").found to be no
+    expect RbRedis.client_find(server, 1).closing to be yes
+end
+test "client names reject spaces and control characters and unset names are null"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set unset to RbRedis.execute_text(server, 1, "CLIENT GETNAME\r\n")
+    expect unset.response to be "$-1\r\n"
+    set server to unset.server
+    set spaced to RbRedis.execute_text(server, 1, "CLIENT SETNAME \"a b\"\r\n")
+    expect starts_with(spaced.response, "-ERR ") to be yes
+    expect contains(spaced.response, "cannot contain") to be yes
+    set server to spaced.server
+    expect RbRedis.client_find(server, 1).name to be ""
+    set injected to RbRedis.execute_text(server, 1, "*3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$4\r\na\r\nb\r\n")
+    expect starts_with(injected.response, "-ERR ") to be yes
+    expect contains(injected.response, "cannot contain") to be yes
+    set server to injected.server
+    set cleared to RbRedis.execute_text(server, 1, "CLIENT SETNAME \"\"\r\n")
+    expect cleared.response to be "+OK\r\n"
+    set server to cleared.server
+    set unset_again to RbRedis.execute_text(server, 1, "CLIENT GETNAME\r\n")
+    expect unset_again.response to be "$-1\r\n"
 end

@@ -24,13 +24,20 @@ and without timing-dependent sleeps.
   and clean rejection of data for disconnected clients.
 - Deterministic event loop that records a transcript of replies by event step
   and client id.
+- Virtual TCP listener table with host, port, backlog, per-listener connection
+  limits, a pending accept queue, and accepted/rejected accounting. Real socket
+  binding still reports `[BLOCKED_BY_CORE]` (`REDIS-001`).
+- Readiness planner that reports readable, writable, closing, and
+  pending-accept descriptors, mirroring what `select`/`poll` would expose.
+- Fair service loop with per-client command budgets and partial output writes,
+  so a busy client cannot starve its peers or hold an unbounded write buffer.
 - String commands: `SET`, `GET`, `APPEND`, `STRLEN`, `MGET`, `MSET`, `DEL`,
   `EXISTS`, `TYPE`, `KEYS`, `DBSIZE`, and `FLUSHDB`.
 - Counter commands: `INCR`, `DECR`, `INCRBY`, and `DECRBY`, including integer
   validation errors.
 - Connection commands: `PING`, `ECHO`, `CLIENT ID`, `CLIENT GETNAME`,
-  `CLIENT SETNAME`, `CLIENT LIST`, `CLIENT INFO`, `CLIENT KILL`, `COMMAND`,
-  `INFO`, `SELECT`, and `QUIT`.
+  `CLIENT SETNAME`, `CLIENT LIST`, `CLIENT INFO`, `CLIENT KILL`, `COMMAND`
+  (`COUNT`, `INFO`, `DOCS`), `INFO`, `SELECT`, and `QUIT`.
 - Redis-compatible globbing in `KEYS` with `*`, `?`, bracket classes
   (`[abc]`, `[^abc]`, `[a-z]`), and backslash escaping.
 - CLI event replay from JSON for reproducible multi-client scripts.
@@ -43,8 +50,8 @@ apps/rb-redis/
   rb.toml
   redblue.manifest
   src/rb-redis.rb              protocol, store, event loop, listener guard, CLI
-  modules/RbRedis.rb           import link for `rb test`
-  src/modules/RbRedis.rb       import link for running from `src/`
+  modules/RbRedis.rb           mirror of src/rb-redis.rb for `rb test` (keep in sync)
+  src/modules/RbRedis.rb       mirror of src/rb-redis.rb for `src/` imports (keep in sync)
   tests/rb-redis_test.rb       deterministic unit and integration tests
 ```
 
@@ -140,6 +147,18 @@ Important functions:
 | `dispatch_event(server, event)` | handle one accept/data/close/eof/tick/shutdown event |
 | `run_events(server, events)` | `{ok, server, processed, transcript, errors}` |
 | `shutdown_server(server)` | mark every client closing and reject future accepts |
+| `new_listener(port, options)` | listener record with host, backlog, limits, and an empty accept queue |
+| `bind_listener(server, port, options)` | validate and register a virtual listener (`blocked_by_core` for real sockets) |
+| `listener_find(server, id)` | listener record or `nothing` |
+| `listener_line(listener)` | one-line listener description for diagnostics |
+| `close_listener(server, id)` | mark a listener closed and drop its pending accepts |
+| `enqueue_connection(server, listener, peer)` | queue a pending TCP connection under the listener backlog |
+| `accept_pending(server, listener)` | admit queued connections subject to client and listener limits |
+| `readiness(server)` | `{readers, writers, closing, listeners}` descriptor sets |
+| `drain_client_budget(server, id, max_commands)` | parse at most `max_commands` buffered commands |
+| `take_output_chunk(server, id, max_bytes)` | flush up to `max_bytes` and keep the unsent tail |
+| `service_once(server, options)` | one fair accept/read/write round with budgets |
+| `run_loop(server, options)` | repeat `service_once` until the server is idle or a round makes no progress |
 | `reap_idle_clients(server)` | close clients idle past `idle_timeout` at the current clock |
 | `parse_command(raw)` | `{ok, need_more, consumed, command, message}` |
 | `encode_simple(text)` | RESP simple string |
@@ -203,6 +222,18 @@ at the current event clock, and `shutdown` performs a final flush before the
 server refuses further accepts. `CLIENT LIST`, `CLIENT INFO`, and `CLIENT KILL`
 expose and manage the same connection table.
 
+The concurrent transport layer is modeled explicitly so the event loop can be
+exercised without a kernel socket. `bind_listener` registers a listener with a
+backlog and optional per-listener connection limit, `enqueue_connection` feeds
+pending peers, and `accept_pending` admits them in FIFO order while respecting
+`max_clients`. `readiness` reports which clients have buffered input, which
+have queued output, which are closing, and which listeners have pending
+accepts. `service_once` performs one fair round: accept pending peers, drain a
+bounded number of commands per readable client, then write a bounded number of
+bytes per writable client. `run_loop` repeats that round until the server is
+idle or no further progress is possible, so partial frames and stalled writers
+cannot spin forever.
+
 ## Tests
 
 From `apps/rb-redis`:
@@ -219,7 +250,10 @@ transcripts, input buffer limits, clean `QUIT`, metadata commands, admission
 control, output backpressure, idle reaping, graceful `eof` and `shutdown`,
 client management, case-insensitive `CLIENT KILL`, integer limit validation,
 listener capability, and the CLI event replay path including partial-output
-diagnostics.
+diagnostics. Slice 2 adds coverage for virtual listener validation and
+lifecycle, FIFO accept queues, backlog and per-listener connection limits,
+readiness descriptor sets, budgeted draining, partial output writes, fair
+`service_once` rounds, and `run_loop` progress and stall handling.
 
 ## Core limitations
 
