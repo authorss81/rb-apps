@@ -17,7 +17,8 @@ out, so the framework can be tested and driven without a live network socket.
 - Body modes for JSON, URL-encoded forms, text, raw bytes, and automatic
   content-type detection.
 - Strict JSON validation, a configurable payload limit, charset checks,
-  malformed framing errors, and URL-encoded nested bracket paths and arrays.
+  malformed framing errors, and URL-encoded nested bracket paths, duplicate
+  keys, and empty-bracket arrays.
 - CORS middleware with origin allow-lists, credentials, exposed headers,
   method/header validation, preflight responses, `Vary` handling, and
   `Access-Control-Max-Age`.

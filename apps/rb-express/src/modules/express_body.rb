@@ -316,6 +316,72 @@ module ExpressBody
         give back sb_path
     end
 
+    to count_get(cg_counts, cg_key)
+        if not is_list(cg_counts) then
+            give back 0
+        end
+        for each cg_entry in cg_counts
+            if is_record(cg_entry) then
+                if cg_entry.key is cg_key then
+                    give back cg_entry.count
+                end
+            end
+        end
+        give back 0
+    end
+
+    to count_set(cs_counts, cs_key, cs_value)
+        set cs_result to []
+        set cs_found to no
+        if is_list(cs_counts) then
+            for each cs_entry in cs_counts
+                if is_record(cs_entry) and cs_entry.key is cs_key then
+                    set cs_result to push(cs_result, {key: cs_key, count: cs_value})
+                    set cs_found to yes
+                else
+                    set cs_result to push(cs_result, cs_entry)
+                end
+            end
+        end
+        if cs_found is no then
+            set cs_result to push(cs_result, {key: cs_key, count: cs_value})
+        end
+        give back cs_result
+    end
+
+    to expand_empty_path(ep_path, ep_counts)
+        set ep_result to []
+        set ep_counts_result to ep_counts
+        set ep_index to 0
+        while ep_index < length(ep_path)
+            set ep_segment to to_text(ep_path[ep_index])
+            set ep_key to json.stringify(ep_result)
+            if ep_segment is "" then
+                set ep_next to count_get(ep_counts_result, ep_key)
+                set ep_segment to to_text(ep_next)
+                set ep_counts_result to count_set(ep_counts_result, ep_key, ep_next + 1)
+            else
+                set ep_numeric to nothing
+                try
+                    set ep_numeric to to_number(ep_segment)
+                catch error
+                    set ep_numeric to nothing
+                end
+                if ep_numeric is not nothing then
+                    if ep_numeric >= 0 and floor(ep_numeric) is ep_numeric then
+                        set ep_current to count_get(ep_counts_result, ep_key)
+                        if ep_numeric + 1 > ep_current then
+                            set ep_counts_result to count_set(ep_counts_result, ep_key, ep_numeric + 1)
+                        end
+                    end
+                end
+            end
+            set ep_result to push(ep_result, ep_segment)
+            set ep_index to ep_index + 1
+        end
+        give back {path: ep_result, counts: ep_counts_result}
+    end
+
     to trie_is_array(tia_children)
         if length(tia_children) is 0 then
             give back no
@@ -364,6 +430,29 @@ module ExpressBody
         give back tr_result
     end
 
+    to trie_with_value(tw_node, tw_value)
+        set tw_children to []
+        if is_list(tw_node.children) then
+            set tw_children to tw_node.children
+        end
+        if tw_node.has_value is yes then
+            if trie_is_array(tw_children) is yes and length(tw_children) > 0 then
+                set tw_new_children to push(tw_children, {segment: to_text(length(tw_children)), children: [], value: tw_value, has_value: yes})
+                give back {segment: tw_node.segment, children: tw_new_children, value: nothing, has_value: no}
+            end
+            set tw_new_children to [
+                {segment: "0", children: tw_children, value: tw_node.value, has_value: yes},
+                {segment: "1", children: [], value: tw_value, has_value: yes}
+            ]
+            give back {segment: tw_node.segment, children: tw_new_children, value: nothing, has_value: no}
+        end
+        if trie_is_array(tw_children) is yes and length(tw_children) > 0 then
+            set tw_new_children to push(tw_children, {segment: to_text(length(tw_children)), children: [], value: tw_value, has_value: yes})
+            give back {segment: tw_node.segment, children: tw_new_children, value: nothing, has_value: no}
+        end
+        give back {segment: tw_node.segment, children: tw_children, value: tw_value, has_value: yes}
+    end
+
     to trie_add(ta_children, ta_path, ta_index, ta_value)
         set ta_frames to []
         set ta_current to ta_children
@@ -386,12 +475,7 @@ module ExpressBody
         if ta_missing is no then
             set ta_leaf_frame to ta_frames[ta_last - ta_index]
             set ta_old_leaf to ta_leaf_frame.children[ta_leaf_frame.position]
-            set ta_node to {
-                segment: ta_old_leaf.segment,
-                children: ta_old_leaf.children,
-                value: ta_value,
-                has_value: yes
-            }
+            set ta_node to trie_with_value(ta_old_leaf, ta_value)
             set ta_level to ta_last
             set ta_root to ta_children
             while ta_level >= ta_index
@@ -501,10 +585,14 @@ module ExpressBody
         import ExpressHttp
         set pu_pairs to ExpressHttp.parse_query(pu_text)
         set pu_children to []
+        set pu_counts to []
         for each pu_pair in pu_pairs
             set pu_path to [pu_pair.name]
             if pu_extended is yes then
                 set pu_path to split_bracket_key(pu_pair.name)
+                set pu_expanded to expand_empty_path(pu_path, pu_counts)
+                set pu_path to pu_expanded.path
+                set pu_counts to pu_expanded.counts
             end
             set pu_children to trie_add(pu_children, pu_path, 0, json.stringify(pu_pair.value))
         end
@@ -674,7 +762,7 @@ module ExpressBody
                     else if starts_with(fb_state.pending, "\n") then
                         set fb_state.pending to ExpressHttp.slice_safe(fb_state.pending, 1, length(fb_state.pending) - 1)
                         set fb_state.chunk_phase to "size"
-                    else if fb_state.pending is "\r" then
+                    else if fb_state.pending is "" or fb_state.pending is "\r" then
                         set fb_progress to no
                     else
                         set fb_state to state_error(fb_state, 400, "invalid_chunk_terminator", "Invalid chunk terminator", nothing)

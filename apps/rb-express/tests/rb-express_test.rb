@@ -769,3 +769,85 @@ test "demo app exposes documented routes and error behavior"
     expect boom.status to be 418
     expect boom.error.code to be "teapot"
 end
+
+test "chunked parser advances when chunks split at every byte boundary"
+    import ExpressBody
+    set wire to "4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trace: one\r\n\r\nEXTRA"
+    set request to {
+        method: "POST",
+        path: "/chunked",
+        headers: [{name: "Transfer-Encoding", value: "chunked"}],
+        body: nothing,
+        raw_body: "",
+        body_chunks: []
+    }
+    set state to ExpressBody.begin_body(ExpressBody.new_body_parser("auto", {}), request)
+    set offset to 0
+    while offset < length(wire)
+        set fed to ExpressBody.feed_body(state, text.slice(wire, offset, 1))
+        set state to fed.state
+        set offset to offset + 1
+    end
+    expect state.done to be yes
+    expect state.body to be "Wikipedia"
+    expect state.leftover to be "EXTRA"
+    expect state.trailers[0].name to be "X-Trace"
+    expect state.trailers[0].value to be "one"
+end
+
+test "cors preflight enforces origins while allowing requests without origin"
+    import ExpressCors
+    set options to ExpressCors.normalize({origin: ["https://good.example"], methods: "GET,POST", enforce: yes})
+    set rejected to ExpressCors.handle(options, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://bad.example"},
+            {name: "Access-Control-Request-Method", value: "POST"}
+        ]
+    })
+    expect rejected.ok to be no
+    expect rejected.error.status to be 403
+    expect rejected.error.code to be "cors_origin_not_allowed"
+
+    set accepted to ExpressCors.handle(options, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://good.example"},
+            {name: "Access-Control-Request-Method", value: "POST"}
+        ]
+    })
+    expect accepted.ok to be yes
+    expect accepted.response.status to be 204
+
+    set same_origin to ExpressCors.handle(options, {method: "GET", path: "/items", headers: []})
+    expect same_origin.ok to be yes
+    expect same_origin.allowed to be no
+end
+
+test "urlencoded parser appends duplicate keys and empty bracket arrays"
+    import ExpressBody
+    set parser to ExpressBody.new_body_parser("auto", {extended: yes})
+    set request to {method: "POST", headers: [{name: "content-type", value: "application/x-www-form-urlencoded"}], body: nothing, raw_body: ""}
+
+    set duplicate to ExpressBody.parse_body(request, ["a=1&a=2&a=3"], parser)
+    expect duplicate.ok to be yes
+    expect is_list(duplicate.value.a) to be yes
+    expect duplicate.value.a[0] to be "1"
+    expect duplicate.value.a[2] to be "3"
+
+    set empty to ExpressBody.parse_body(request, ["tags[]=x&tags[]=y"], parser)
+    expect empty.ok to be yes
+    expect empty.value.tags[0] to be "x"
+    expect empty.value.tags[1] to be "y"
+
+    set mixed to ExpressBody.parse_body(request, ["items[0]=a&items[]=b"], parser)
+    expect mixed.value.items[0] to be "a"
+    expect mixed.value.items[1] to be "b"
+
+    set nested to ExpressBody.parse_body(request, ["user[name]=ada&user[roles][]=admin&user[roles][]=author"], parser)
+    expect nested.value.user.name to be "ada"
+    expect nested.value.user.roles[0] to be "admin"
+    expect nested.value.user.roles[1] to be "author"
+end

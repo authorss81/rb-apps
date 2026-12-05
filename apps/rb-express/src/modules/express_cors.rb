@@ -278,6 +278,10 @@ module ExpressCors
             set ch_requested_method to ExpressHttp.header_get(ch_request.headers, "access-control-request-method")
             set ch_requested_headers to ExpressHttp.header_get(ch_request.headers, "access-control-request-headers")
             if ch_value.enforce is yes then
+                if ch_origin is not nothing and trim(to_text(ch_origin)) is not "" and ch_allowed is no then
+                    set ch_error to ExpressErrors.http_error(403, "CORS origin is not allowed", "cors_origin_not_allowed", {origin: ch_origin})
+                    give back {ok: no, preflight: yes, allowed: no, headers: [], response: nothing, error: ch_error}
+                end
                 if method_allowed(ch_value, ch_requested_method) is no then
                     set ch_error to ExpressErrors.http_error(403, "CORS method is not allowed", "cors_method_not_allowed", {method: ch_requested_method})
                     give back {ok: no, preflight: yes, allowed: no, headers: [], response: nothing, error: ch_error}
@@ -294,8 +298,10 @@ module ExpressCors
         end
         set ch_headers to actual_headers(ch_value, ch_request)
         if ch_allowed is no and ch_value.enforce is yes then
-            set ch_error to ExpressErrors.http_error(403, "CORS origin is not allowed", "cors_origin_not_allowed", {origin: ch_origin})
-            give back {ok: no, preflight: no, allowed: no, headers: ch_headers, response: nothing, error: ch_error}
+            if ch_origin is not nothing and trim(to_text(ch_origin)) is not "" then
+                set ch_error to ExpressErrors.http_error(403, "CORS origin is not allowed", "cors_origin_not_allowed", {origin: ch_origin})
+                give back {ok: no, preflight: no, allowed: no, headers: ch_headers, response: nothing, error: ch_error}
+            end
         end
         give back {ok: yes, preflight: no, allowed: ch_allowed, headers: ch_headers, response: nothing, error: nothing}
     end
