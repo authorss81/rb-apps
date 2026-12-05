@@ -1,0 +1,4 @@
+[package]
+name = "app-k9s"
+version = "0.1.0"
+description = "Kubernetes cluster TUI for browsing pods, logs, exec sessions, and resource metrics"
