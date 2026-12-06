@@ -13,6 +13,7 @@ edited by this slice.
 | HEXYL-005 | [BLOCKED_BY_CORE] | app-hexyl / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI validates options and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so scripts must inspect stderr. | `exit(code)` / `process.exit(code)` are unavailable; `main` prints errors and returns normally. |
 
 Slice hardening did not require additional core features: the hex formatter,
-byte classifier, ANSI styling, ASCII panel, offset/page navigation, line-oriented
-command state machine, JSON renderer, and deterministic tests all use existing
-Redblue text, list, record, JSON, math, and file APIs.
+byte classifier, ANSI styling, ASCII panel, offset/page navigation, text and
+hex-pattern search with forward/backward wrapping, non-mutating command state,
+line-oriented command state machine, JSON renderer, and deterministic tests all
+use existing Redblue text, list, record, JSON, math, and file APIs.

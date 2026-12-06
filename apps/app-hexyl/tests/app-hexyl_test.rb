@@ -707,4 +707,220 @@ test "hexyl: help text documents the CLI and core limits"
     expect text.contains(help, "--interactive") to be yes
     expect text.contains(help, "Byte classes") to be yes
     expect text.contains(help, "UTF-8") to be yes
+    expect text.contains(help, "--search") to be yes
+    expect text.contains(help, "--search-hex") to be yes
+    expect text.contains(help, "find-next") to be yes
+end
+test "hexyl: parse_hex_pattern accepts common separators and prefixes"
+    import hexyl_core
+    expect hexyl_core.hx_parse_hex_pattern("41 42") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("4142") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("0x41 0x42") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("0X4142") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("41:42") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("41-42") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("41_42") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("\t41\n42 ") to be [65, 66]
+    expect hexyl_core.hx_parse_hex_pattern("4") to be [4]
+    expect hexyl_core.hx_parse_hex_pattern("0x4") to be [4]
+    expect hexyl_core.hx_parse_hex_pattern("") is nothing to be yes
+    expect hexyl_core.hx_parse_hex_pattern("zz") is nothing to be yes
+    expect hexyl_core.hx_parse_hex_pattern("0x") is nothing to be yes
+    expect hexyl_core.hx_parse_hex_pattern("4g") is nothing to be yes
+    expect hexyl_core.hx_parse_hex_pattern("abc") is nothing to be yes
+    expect hexyl_core.hx_parse_hex_pattern(65) is nothing to be yes
+end
+test "hexyl: find_bytes locates matches, handles overlap and wraps"
+    import hexyl_core
+    set data to bytes.from_text("abcabc")
+    set needle to bytes.from_text("abc")
+    expect hexyl_core.hx_find_bytes(data, needle, 0, no) to be 0
+    expect hexyl_core.hx_find_bytes(data, needle, 1, no) to be 3
+    expect hexyl_core.hx_find_bytes(data, needle, 4, no) is nothing to be yes
+    expect hexyl_core.hx_find_bytes(data, needle, 4, yes) to be 0
+    expect hexyl_core.hx_find_bytes(data, needle, 99, no) is nothing to be yes
+    expect hexyl_core.hx_find_bytes(data, needle, 99, yes) to be 0
+    expect hexyl_core.hx_find_bytes(data, needle, 0 - 5, no) to be 0
+    expect hexyl_core.hx_find_bytes(data, [], 0, yes) is nothing to be yes
+    expect hexyl_core.hx_find_bytes(data, bytes.from_text("zz"), 0, yes) is nothing to be yes
+    set repeated to bytes.from_text("aaaa")
+    expect hexyl_core.hx_find_bytes(repeated, bytes.from_text("aa"), 1, no) to be 1
+    expect hexyl_core.hx_find_bytes("not a list", needle, 0, yes) is nothing to be yes
+    expect hexyl_core.hx_find_bytes(data, needle, nothing, yes) is nothing to be yes
+    expect hexyl_core.hx_match_at(data, 0, needle) to be yes
+    expect hexyl_core.hx_match_at(data, 3, needle) to be yes
+    expect hexyl_core.hx_match_at(data, 1, needle) to be no
+    expect hexyl_core.hx_match_at(data, 5, needle) to be no
+    expect hexyl_core.hx_match_at("not a list", 0, needle) to be no
+    expect hexyl_core.hx_match_at(data, nothing, needle) to be no
+end
+test "hexyl: find_previous searches backward and wraps"
+    import hexyl_core
+    set data to bytes.from_text("abcabc")
+    set needle to bytes.from_text("abc")
+    expect hexyl_core.hx_find_previous(data, needle, 6, no) to be 3
+    expect hexyl_core.hx_find_previous(data, needle, 3, no) to be 0
+    expect hexyl_core.hx_find_previous(data, needle, 1, no) to be 0
+    expect hexyl_core.hx_find_previous(data, needle, 1, yes) to be 0
+    set suffix to bytes.from_text("bc")
+    expect hexyl_core.hx_find_previous(data, suffix, 1, no) is nothing to be yes
+    expect hexyl_core.hx_find_previous(data, suffix, 1, yes) to be 4
+    expect hexyl_core.hx_find_previous(data, needle, 0, yes) to be 3
+    expect hexyl_core.hx_find_previous(data, needle, 99, no) to be 3
+    expect hexyl_core.hx_find_previous(data, needle, 0, no) is nothing to be yes
+    set repeated to bytes.from_text("aaaa")
+    expect hexyl_core.hx_find_previous(repeated, bytes.from_text("aa"), 4, no) to be 2
+    expect hexyl_core.hx_find_previous(data, [], 6, yes) is nothing to be yes
+    expect hexyl_core.hx_find_previous(data, needle, nothing, yes) is nothing to be yes
+end
+test "hexyl: parse_args reads search and search-hex options"
+    import hexyl_core
+    set text_search to hexyl_core.hx_parse_args(["-s", "Hello", "f"])
+    expect text_search.search to be "Hello"
+    expect text_search.search_hex is nothing to be yes
+    expect text_search.errors to be []
+    expect hexyl_core.hx_parse_args(["--find", "Hi", "f"]).search to be "Hi"
+    expect hexyl_core.hx_parse_args(["--search=Hi", "f"]).search to be "Hi"
+    expect hexyl_core.hx_parse_args(["--find=Hi", "f"]).search to be "Hi"
+    set hex_search to hexyl_core.hx_parse_args(["-x", "41 42", "f"])
+    expect hex_search.search_hex to be "41 42"
+    expect hex_search.search is nothing to be yes
+    expect hexyl_core.hx_parse_args(["--find-hex", "4142", "f"]).search_hex to be "4142"
+    expect hexyl_core.hx_parse_args(["--search-hex=0x41", "f"]).search_hex to be "0x41"
+    expect hexyl_core.hx_parse_args(["--find-hex=41", "f"]).search_hex to be "41"
+end
+test "hexyl: parse_args rejects invalid or conflicting search options"
+    import hexyl_core
+    set missing to hexyl_core.hx_parse_args(["--search"])
+    expect text.contains(missing.errors[0], "needs a text value") to be yes
+    set missing_hex to hexyl_core.hx_parse_args(["--search-hex"])
+    expect text.contains(missing_hex.errors[0], "needs a hex pattern") to be yes
+    set empty to hexyl_core.hx_parse_args(["--search=", "f"])
+    expect text.contains(empty.errors[0], "non-empty") to be yes
+    set bad_hex to hexyl_core.hx_parse_args(["--search-hex=zz", "f"])
+    expect text.contains(bad_hex.errors[0], "invalid hex pattern") to be yes
+    set both to hexyl_core.hx_parse_args(["--search=Hi", "--search-hex=41", "f"])
+    expect text.contains(both.errors[0], "either --search or --search-hex") to be yes
+end
+test "hexyl: initial state jumps to text and hex search matches"
+    import hexyl_core
+    set data to bytes.from_text("xxHelloHello")
+    set options to hexyl_core.hx_parse_args(["--search=Hello", "f"])
+    set state to hexyl_core.hx_initial_state(options, data)
+    expect state.offset to be 2
+    expect state.search_match to be 2
+    expect state.search_length to be 5
+    expect state.search_kind to be "text"
+    expect state.search to be "Hello"
+    expect text.contains(state.message, "found 5 byte(s) at 00000002") to be yes
+    set later_options to hexyl_core.hx_parse_args(["--search=Hello", "--offset=3", "f"])
+    set later to hexyl_core.hx_initial_state(later_options, data)
+    expect later.offset to be 7
+    set missing_options to hexyl_core.hx_parse_args(["--search=zzz", "f"])
+    set missing to hexyl_core.hx_initial_state(missing_options, data)
+    expect missing.offset to be 0
+    expect text.contains(missing.message, "text not found") to be yes
+    set binary to [0, 1, 2, 3, 0, 1]
+    set hex_options to hexyl_core.hx_parse_args(["--search-hex=0001", "--offset=1", "f"])
+    set hex_state to hexyl_core.hx_initial_state(hex_options, binary)
+    expect hex_state.offset to be 4
+    expect hex_state.search_kind to be "hex"
+    expect hex_state.search_length to be 2
+end
+test "hexyl: initial state reports invalid search patterns without moving"
+    import hexyl_core
+    set options to hexyl_core.hx_default_options()
+    set options.path to "f"
+    set options.search_hex to "zz"
+    set state to hexyl_core.hx_initial_state(options, [1, 2, 3])
+    expect state.offset to be 0
+    expect state.search_match is nothing to be yes
+    expect text.contains(state.message, "invalid search pattern") to be yes
+end
+test "hexyl: interactive search commands move forward, backward, and wrap"
+    import hexyl_core
+    set options to hexyl_core.hx_parse_args(["--width=4", "--rows=2", "f"])
+    set state to hexyl_core.hx_initial_state(options, bytes.from_text("abcabcabc"))
+    set first to hexyl_core.hx_apply_command(state, "find abc")
+    expect first.state.offset to be 0
+    expect first.state.search_kind to be "text"
+    expect text.contains(first.state.message, "found 3 byte(s)") to be yes
+    set next to hexyl_core.hx_apply_command(first.state, "find-next")
+    expect next.state.offset to be 3
+    set third to hexyl_core.hx_apply_command(next.state, "find-next")
+    expect third.state.offset to be 6
+    set wrapped to hexyl_core.hx_apply_command(third.state, "find-next")
+    expect wrapped.state.offset to be 0
+    set previous to hexyl_core.hx_apply_command(first.state, "S")
+    expect previous.state.offset to be 6
+    set previous_again to hexyl_core.hx_apply_command(previous.state, "find-prev")
+    expect previous_again.state.offset to be 3
+    set missing to hexyl_core.hx_apply_command(previous_again.state, "find zzz")
+    expect missing.state.offset to be 3
+    expect text.contains(missing.state.message, "text not found") to be yes
+end
+test "hexyl: interactive hex search commands parse byte patterns"
+    import hexyl_core
+    set options to hexyl_core.hx_parse_args(["--width=4", "--rows=2", "f"])
+    set state to hexyl_core.hx_initial_state(options, bytes.from_text("abcabc"))
+    set first to hexyl_core.hx_apply_command(state, "find-hex 62")
+    expect first.state.offset to be 1
+    expect first.state.search_kind to be "hex"
+    expect first.state.search_hex to be "62"
+    set next to hexyl_core.hx_apply_command(first.state, "find-hex")
+    expect next.state.offset to be 4
+    set previous to hexyl_core.hx_apply_command(next.state, "find-hex-prev")
+    expect previous.state.offset to be 1
+    set pair to hexyl_core.hx_apply_command(state, "x 62 63")
+    expect pair.state.offset to be 1
+    expect pair.state.search_length to be 2
+    set invalid to hexyl_core.hx_apply_command(pair.state, "find-hex zz")
+    expect invalid.state.offset to be 1
+    expect text.contains(invalid.state.message, "invalid hex pattern") to be yes
+    set no_pattern to hexyl_core.hx_apply_command(state, "find-hex")
+    expect text.contains(no_pattern.state.message, "needs a hex pattern") to be yes
+    set no_text to hexyl_core.hx_apply_command(state, "find")
+    expect text.contains(no_text.state.message, "needs a text pattern") to be yes
+end
+test "hexyl: search results are exposed in JSON output"
+    import hexyl_core
+    set options to hexyl_core.hx_parse_args(["--search=bc", "--width=4", "f"])
+    set state to hexyl_core.hx_initial_state(options, bytes.from_text("abcabc"))
+    set parsed to json.parse(json.stringify(hexyl_core.hx_render_json(state)))
+    expect parsed.search_kind to be "text"
+    expect parsed.search to be "bc"
+    expect parsed.search_match to be 1
+    expect parsed.search_length to be 2
+    expect parsed.offset to be 1
+end
+test "hexyl: commands do not mutate the caller's state record"
+    import hexyl_core
+    set options to hexyl_core.hx_parse_args(["--width=4", "--rows=2", "f"])
+    set state to hexyl_core.hx_initial_state(options, bytes.from_text("0123456789abcdef"))
+    set moved to hexyl_core.hx_apply_command(state, "g 8")
+    expect moved.state.offset to be 8
+    expect state.offset to be 0
+    set wide to hexyl_core.hx_apply_command(state, "width 8")
+    expect wide.state.width to be 8
+    expect state.width to be 4
+    set searched to hexyl_core.hx_apply_command(state, "find 89")
+    expect searched.state.offset to be 8
+    expect state.search_match is nothing to be yes
+end
+test "hexyl: parse_offset accepts signs and digit separators"
+    import hexyl_core
+    expect hexyl_core.hx_parse_offset("+16") to be 16
+    expect hexyl_core.hx_parse_offset("1_000") to be 1000
+    expect hexyl_core.hx_parse_offset("0x1_000") to be 4096
+    expect hexyl_core.hx_parse_offset("-0x10") to be 0 - 16
+    expect hexyl_core.hx_parse_offset("0b1010_1010") to be 170
+    expect hexyl_core.hx_parse_offset("0o1_7") to be 15
+    expect hexyl_core.hx_parse_offset("9_007_199_254_740_991") to be 9007199254740991
+    expect hexyl_core.hx_parse_offset("_1") is nothing to be yes
+    expect hexyl_core.hx_parse_offset("1_") is nothing to be yes
+    expect hexyl_core.hx_parse_offset("1__0") is nothing to be yes
+    expect hexyl_core.hx_parse_offset("0x_1") is nothing to be yes
+    expect hexyl_core.hx_parse_offset("++1") is nothing to be yes
+    expect hexyl_core.hx_parse_offset("+-1") is nothing to be yes
+    expect hexyl_core.hx_parse_offset("9_007_199_254_740_992") is nothing to be yes
 end

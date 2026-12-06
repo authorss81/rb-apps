@@ -39,6 +39,10 @@ rb run src/app-hexyl.rb --offset 0x40 --length 128 FILE
 # Start the line-oriented viewer
 rb run src/app-hexyl.rb -i FILE
 
+# Jump to the first text or byte-pattern match
+rb run src/app-hexyl.rb --search "needle" FILE
+rb run src/app-hexyl.rb --search-hex "41 42" FILE
+
 # Machine-readable visible page
 rb run src/app-hexyl.rb --json FILE
 
@@ -50,10 +54,12 @@ cat FILE | rb run src/app-hexyl.rb -
 
 | Option | Description |
 | --- | --- |
-| `-o`, `--offset N` | Start at byte offset `N` (decimal, `0x` hex, `0b` binary, or `0o` octal). |
+| `-o`, `--offset N` | Start at byte offset `N` (decimal, `0x` hex, `0b` binary, or `0o` octal; `_` digit separators and a leading `+` are accepted). |
 | `-l`, `--length N` | Show at most `N` bytes from the offset. |
 | `-w`, `--width N` | Bytes per line, 1-64 (default 16). |
 | `-r`, `--rows N` | Rows per page, 1-200 (default 16). |
+| `-s`, `--search TEXT` | Jump to the first occurrence of UTF-8 text. `--find` is an alias. |
+| `-x`, `--search-hex HEX` | Jump to a byte pattern such as `41 42`, `0x4142`, or `41:42`. `--find-hex` is an alias. |
 | `--color[=MODE]` | Color mode: `auto`, `always`, or `never`. `--color` alone means `always`. |
 | `--no-color`, `--plain` | Disable ANSI coloring. |
 | `-i`, `--interactive`, `--tui` | Start the line-oriented viewer. |
@@ -74,6 +80,10 @@ only. A blank line, `q`, `quit`, or EOF exits.
 | `g`, `home`, `first` | First page. |
 | `G`, `end`, `last` | Last page. |
 | `g OFFSET`, `:OFFSET`, `OFFSET` | Jump to a decimal or hex offset. |
+| `s`, `find`, `search` | Repeat the previous search, or search text with `find TEXT`. |
+| `find-next`, `find-hex` | Find the next text or hex-pattern match; searches wrap. |
+| `S`, `find-prev`, `find-hex-prev` | Find the previous text or byte-pattern match. |
+| `x HEX`, `find-hex HEX` | Search for a byte pattern. |
 | `width N`, `rows N` | Change the layout. |
 | `color on\|off\|auto` | Toggle ANSI coloring. |
 | `reload`, `refresh` | Re-read the file or refresh the status. |
@@ -91,6 +101,16 @@ only. A blank line, `q`, `quit`, or EOF exits.
 | `high` | `0x80`-`0xff` | bright magenta |
 
 The ASCII panel shows printable bytes literally and every other byte as `.`.
+
+## Searching
+
+Text searches operate on the exact UTF-8 bytes of the pattern. Hex patterns
+accept continuous digits, byte groups separated by spaces, colons, dashes, or
+underscores, and optional `0x` prefixes: `4142`, `41 42`, `0x41 0x42`, and
+`41:42` all select the bytes `41 42`. A single hex digit is treated as a
+whole byte, so `4` selects `0x04`. Continuous searches wrap around the file,
+and JSON output reports `search_kind`, `search`, `search_hex`, `search_match`,
+and `search_length` so automation can inspect the current match.
 
 ## Development
 

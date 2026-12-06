@@ -219,6 +219,8 @@ module Hexyl
         if text.starts_with(hx_parse_offset__po_clean, "-") then
             set hx_parse_offset__po_negative to yes
             set hx_parse_offset__po_clean to text.slice(hx_parse_offset__po_clean, 1, length(hx_parse_offset__po_clean) - 1)
+        else if text.starts_with(hx_parse_offset__po_clean, "+") then
+            set hx_parse_offset__po_clean to text.slice(hx_parse_offset__po_clean, 1, length(hx_parse_offset__po_clean) - 1)
         end
         set hx_parse_offset__po_base to 10
         set hx_parse_offset__po_digits to "0123456789abcdef"
@@ -238,6 +240,28 @@ module Hexyl
         if hx_parse_offset__po_clean is "" then
             give back nothing
         end
+        set hx_parse_offset__po_joined to ""
+        set hx_parse_offset__po_seen_digit to no
+        set hx_parse_offset__po_prev_underscore to no
+        set hx_parse_offset__po_scan to 0
+        while hx_parse_offset__po_scan < length(hx_parse_offset__po_clean)
+            set hx_parse_offset__po_scan_char to text.slice(hx_parse_offset__po_clean, hx_parse_offset__po_scan, 1)
+            if hx_parse_offset__po_scan_char is "_" then
+                if hx_parse_offset__po_seen_digit is no or hx_parse_offset__po_prev_underscore is yes then
+                    give back nothing
+                end
+                set hx_parse_offset__po_prev_underscore to yes
+            else
+                set hx_parse_offset__po_joined to hx_parse_offset__po_joined + hx_parse_offset__po_scan_char
+                set hx_parse_offset__po_seen_digit to yes
+                set hx_parse_offset__po_prev_underscore to no
+            end
+            set hx_parse_offset__po_scan to hx_parse_offset__po_scan + 1
+        end
+        if hx_parse_offset__po_prev_underscore is yes then
+            give back nothing
+        end
+        set hx_parse_offset__po_clean to hx_parse_offset__po_joined
         set hx_parse_offset__po_total to 0
         set hx_parse_offset__po_index to 0
         while hx_parse_offset__po_index < length(hx_parse_offset__po_clean)
@@ -273,6 +297,167 @@ module Hexyl
             give back nothing
         end
         give back hx_parse_bounded__pb_number
+    end
+    to hx_parse_hex_pattern(value)
+        if is_text(value) is no then
+            give back nothing
+        end
+        set hx_parse_hex_pattern__hp_text to text.lowercase(text.trim(value))
+        if hx_parse_hex_pattern__hp_text is "" then
+            give back nothing
+        end
+        set hx_parse_hex_pattern__hp_text to text.replace(hx_parse_hex_pattern__hp_text, ":", " ")
+        set hx_parse_hex_pattern__hp_text to text.replace(hx_parse_hex_pattern__hp_text, ",", " ")
+        set hx_parse_hex_pattern__hp_text to text.replace(hx_parse_hex_pattern__hp_text, "-", " ")
+        set hx_parse_hex_pattern__hp_text to text.replace(hx_parse_hex_pattern__hp_text, "_", " ")
+        set hx_parse_hex_pattern__hp_tokens to hx_split_words(hx_parse_hex_pattern__hp_text)
+        set hx_parse_hex_pattern__hp_out to []
+        for each hx_parse_hex_pattern__hp_token in hx_parse_hex_pattern__hp_tokens
+            set hx_parse_hex_pattern__hp_token to hx_parse_hex_pattern__hp_token
+            if text.starts_with(hx_parse_hex_pattern__hp_token, "0x") then
+                set hx_parse_hex_pattern__hp_token to text.slice(hx_parse_hex_pattern__hp_token, 2, length(hx_parse_hex_pattern__hp_token) - 2)
+            end
+            if hx_parse_hex_pattern__hp_token is "" then
+                give back nothing
+            end
+            if length(hx_parse_hex_pattern__hp_token) % 2 is not 0 then
+                if length(hx_parse_hex_pattern__hp_token) is 1 then
+                    set hx_parse_hex_pattern__hp_token to "0" + hx_parse_hex_pattern__hp_token
+                else
+                    give back nothing
+                end
+            end
+            set hx_parse_hex_pattern__hp_index to 0
+            while hx_parse_hex_pattern__hp_index < length(hx_parse_hex_pattern__hp_token)
+                set hx_parse_hex_pattern__hp_high to text.index_of(HEX_DIGITS, text.slice(hx_parse_hex_pattern__hp_token, hx_parse_hex_pattern__hp_index, 1))
+                set hx_parse_hex_pattern__hp_low to text.index_of(HEX_DIGITS, text.slice(hx_parse_hex_pattern__hp_token, hx_parse_hex_pattern__hp_index + 1, 1))
+                if hx_parse_hex_pattern__hp_high is nothing or hx_parse_hex_pattern__hp_low is nothing then
+                    give back nothing
+                end
+                set hx_parse_hex_pattern__hp_out to push(hx_parse_hex_pattern__hp_out, hx_parse_hex_pattern__hp_high * 16 + hx_parse_hex_pattern__hp_low)
+                set hx_parse_hex_pattern__hp_index to hx_parse_hex_pattern__hp_index + 2
+            end
+        end
+        if length(hx_parse_hex_pattern__hp_out) is 0 then
+            give back nothing
+        end
+        give back hx_parse_hex_pattern__hp_out
+    end
+    to hx_match_at(data, offset, needle)
+        if is_list(data) is no or is_list(needle) is no then
+            give back no
+        end
+        if is_number(offset) is no then
+            give back no
+        end
+        if offset < 0 then
+            give back no
+        end
+        if offset + length(needle) > length(data) then
+            give back no
+        end
+        set hx_match_at__ma_index to 0
+        while hx_match_at__ma_index < length(needle)
+            if data[offset + hx_match_at__ma_index] is not needle[hx_match_at__ma_index] then
+                give back no
+            end
+            set hx_match_at__ma_index to hx_match_at__ma_index + 1
+        end
+        give back yes
+    end
+    to hx_find_bytes(data, needle, start, wrap)
+        if is_list(data) is no or is_list(needle) is no then
+            give back nothing
+        end
+        if is_number(start) is no then
+            give back nothing
+        end
+        set hx_find_bytes__fb_size to length(data)
+        set hx_find_bytes__fb_count to length(needle)
+        if hx_find_bytes__fb_count <= 0 or hx_find_bytes__fb_size <= 0 then
+            give back nothing
+        end
+        if hx_find_bytes__fb_count > hx_find_bytes__fb_size then
+            give back nothing
+        end
+        set hx_find_bytes__fb_start to math.floor(start)
+        set hx_find_bytes__fb_position to hx_find_bytes__fb_start
+        if hx_find_bytes__fb_position < 0 then
+            set hx_find_bytes__fb_position to 0
+            set hx_find_bytes__fb_start to 0
+        end
+        if hx_find_bytes__fb_position >= hx_find_bytes__fb_size then
+            if wrap is yes then
+                set hx_find_bytes__fb_position to 0
+                set hx_find_bytes__fb_start to 0
+            else
+                give back nothing
+            end
+        end
+        while hx_find_bytes__fb_position + hx_find_bytes__fb_count <= hx_find_bytes__fb_size
+            if hx_match_at(data, hx_find_bytes__fb_position, needle) is yes then
+                give back hx_find_bytes__fb_position
+            end
+            set hx_find_bytes__fb_position to hx_find_bytes__fb_position + 1
+        end
+        if wrap is no then
+            give back nothing
+        end
+        set hx_find_bytes__fb_position to 0
+        while hx_find_bytes__fb_position < hx_find_bytes__fb_start
+            if hx_find_bytes__fb_position + hx_find_bytes__fb_count > hx_find_bytes__fb_size then
+                break
+            end
+            if hx_match_at(data, hx_find_bytes__fb_position, needle) is yes then
+                give back hx_find_bytes__fb_position
+            end
+            set hx_find_bytes__fb_position to hx_find_bytes__fb_position + 1
+        end
+        give back nothing
+    end
+    to hx_find_previous(data, needle, start, wrap)
+        if is_list(data) is no or is_list(needle) is no then
+            give back nothing
+        end
+        if is_number(start) is no then
+            give back nothing
+        end
+        set hx_find_previous__fp_size to length(data)
+        set hx_find_previous__fp_count to length(needle)
+        if hx_find_previous__fp_count <= 0 or hx_find_previous__fp_size <= 0 then
+            give back nothing
+        end
+        if hx_find_previous__fp_count > hx_find_previous__fp_size then
+            give back nothing
+        end
+        set hx_find_previous__fp_upper to math.floor(start) - 1
+        if hx_find_previous__fp_upper > hx_find_previous__fp_size - hx_find_previous__fp_count then
+            set hx_find_previous__fp_upper to hx_find_previous__fp_size - hx_find_previous__fp_count
+        end
+        if hx_find_previous__fp_upper < 0 then
+            if wrap is no then
+                give back nothing
+            end
+            set hx_find_previous__fp_upper to hx_find_previous__fp_size - hx_find_previous__fp_count
+        end
+        set hx_find_previous__fp_position to hx_find_previous__fp_upper
+        while hx_find_previous__fp_position >= 0
+            if hx_match_at(data, hx_find_previous__fp_position, needle) is yes then
+                give back hx_find_previous__fp_position
+            end
+            set hx_find_previous__fp_position to hx_find_previous__fp_position - 1
+        end
+        if wrap is no then
+            give back nothing
+        end
+        set hx_find_previous__fp_position to hx_find_previous__fp_size - hx_find_previous__fp_count
+        while hx_find_previous__fp_position > hx_find_previous__fp_upper
+            if hx_match_at(data, hx_find_previous__fp_position, needle) is yes then
+                give back hx_find_previous__fp_position
+            end
+            set hx_find_previous__fp_position to hx_find_previous__fp_position - 1
+        end
+        give back nothing
     end
     // ---- Navigation ------------------------------------------------------
     to hx_clamp_offset(value, size)
@@ -389,7 +574,7 @@ module Hexyl
             end
             set hx_render_line__rl_index to hx_render_line__rl_index + 1
         end
-        give back hx_hex_offset(offset, hx_offset_field_width(finish)) + "  " + text.join(hx_render_line__rl_cells, " ") + "  |" + text.join(hx_render_line__rl_ascii, "") + "|"
+        give back hx_hex_offset(offset, hx_offset_field_width(length(data))) + "  " + text.join(hx_render_line__rl_cells, " ") + "  |" + text.join(hx_render_line__rl_ascii, "") + "|"
     end
     to hx_render_row(data, offset, width)
         give back hx_render_line(data, offset, width, no, length(data))
@@ -433,7 +618,40 @@ module Hexyl
     end
     // ---- Viewer state ----------------------------------------------------
     to hx_default_options()
-        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, errors: []}
+        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, errors: []}
+    end
+    to hx_copy_state(state)
+        give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match}
+    end
+    to hx_state_needle(state)
+        if state.search_kind is "hex" then
+            if state.search_hex is nothing then
+                give back nothing
+            end
+            give back hx_parse_hex_pattern(to_text(state.search_hex))
+        end
+        if state.search is nothing then
+            give back nothing
+        end
+        if to_text(state.search) is "" then
+            give back nothing
+        end
+        give back bytes.from_text(to_text(state.search))
+    end
+    to hx_state_pattern(state)
+        if state.search_kind is "hex" then
+            give back to_text(state.search_hex)
+        end
+        give back to_text(state.search)
+    end
+    to hx_found_message(found, count, size)
+        give back "found " + to_text(count) + " byte(s) at " + hx_hex_offset(found, hx_offset_field_width(size))
+    end
+    to hx_missing_message(kind, pattern)
+        if kind is "hex" then
+            give back "hex pattern not found: " + hx_sanitize(to_text(pattern))
+        end
+        give back "text not found: " + hx_sanitize(to_text(pattern))
     end
     to hx_visible_finish(state)
         if state.limit is nothing then
@@ -453,7 +671,28 @@ module Hexyl
         if options.color is "always" then
             set hx_initial_state__is_use_color to yes
         end
-        give back {path: options.path, data: data, size: length(data), offset: hx_clamp_offset(options.offset, length(data)), width: options.width, rows: options.rows, use_color: hx_initial_state__is_use_color, color_mode: options.color, limit: options.length, message: "", running: yes, show_help: no}
+        set hx_initial_state__is_kind to "text"
+        if options.search_hex is not nothing then
+            set hx_initial_state__is_kind to "hex"
+        end
+        set hx_initial_state__is_state to {path: options.path, data: data, size: length(data), offset: hx_clamp_offset(options.offset, length(data)), width: options.width, rows: options.rows, use_color: hx_initial_state__is_use_color, color_mode: options.color, limit: options.length, message: "", running: yes, show_help: no, search: options.search, search_hex: options.search_hex, search_kind: hx_initial_state__is_kind, search_length: 0, search_match: nothing}
+        if options.search is not nothing or options.search_hex is not nothing then
+            set hx_initial_state__is_needle to hx_state_needle(hx_initial_state__is_state)
+            if hx_initial_state__is_needle is nothing then
+                set hx_initial_state__is_state.message to "invalid search pattern"
+            else
+                set hx_initial_state__is_match to hx_find_bytes(data, hx_initial_state__is_needle, hx_initial_state__is_state.offset, no)
+                if hx_initial_state__is_match is nothing then
+                    set hx_initial_state__is_state.message to hx_missing_message(hx_initial_state__is_kind, hx_state_pattern(hx_initial_state__is_state))
+                else
+                    set hx_initial_state__is_state.offset to hx_initial_state__is_match
+                    set hx_initial_state__is_state.search_match to hx_initial_state__is_match
+                    set hx_initial_state__is_state.search_length to length(hx_initial_state__is_needle)
+                    set hx_initial_state__is_state.message to hx_found_message(hx_initial_state__is_match, length(hx_initial_state__is_needle), hx_initial_state__is_state.size)
+                end
+            end
+        end
+        give back hx_initial_state__is_state
     end
     to hx_header(state)
         set hx_header__hd_path to "-"
@@ -478,12 +717,12 @@ module Hexyl
         end
         set hx_footer__ft_hint to hx_sanitize(to_text(state.message))
         if hx_footer__ft_hint is "" then
-            set hx_footer__ft_hint to "[n]ext [p]rev [g]oto [q]uit"
+            set hx_footer__ft_hint to "[n]ext [p]rev [s]earch [g]oto [q]uit"
         end
         give back "bytes " + to_text(state.offset) + "-" + to_text(hx_footer__ft_last) + " of " + to_text(state.size) + "  " + hx_footer__ft_hint
     end
     to hx_help_lines()
-        give back ["Keys: n/next page down, p/prev page up, j/k scroll one line", "      g/home first, G/end last, g OFFSET or :OFFSET jump", "      width N, rows N, color on|off|auto, reload, refresh", "      h/? toggle help, q/blank line quit (each command needs Enter)"]
+        give back ["Keys: n/next page down, p/prev page up, j/k scroll one line", "      g/home first, G/end last, g OFFSET or :OFFSET jump", "      s/find TEXT or x/find-hex HEX find next; S/find-prev goes back", "      find-next repeats, width N, rows N, color on|off|auto, reload", "      h/? toggle help, q/blank line quit (each command needs Enter)"]
     end
     to hx_legend(use_color)
         set hx_legend__lg_parts to []
@@ -554,7 +793,7 @@ module Hexyl
             set hx_render_json__rj_lines to push(hx_render_json__rj_lines, {offset: hx_render_json__rj_line_offset, hex: text.join(hx_render_json__rj_cells, " "), ascii: hx_render_json__rj_ascii, classes: hx_render_json__rj_classes})
             set hx_render_json__rj_row to hx_render_json__rj_row + 1
         end
-        give back {path: state.path, size: state.size, offset: state.offset, width: state.width, rows: state.rows, limit: state.limit, page: hx_current_page(state.offset, state.size, state.rows, state.width), pages: hx_page_count(state.size, state.rows, state.width), lines: hx_render_json__rj_lines}
+        give back {path: state.path, size: state.size, offset: state.offset, width: state.width, rows: state.rows, limit: state.limit, page: hx_current_page(state.offset, state.size, state.rows, state.width), pages: hx_page_count(state.size, state.rows, state.width), search_kind: state.search_kind, search: state.search, search_hex: state.search_hex, search_match: state.search_match, search_length: state.search_length, lines: hx_render_json__rj_lines}
     end
     // ---- Command handling ------------------------------------------------
     to hx_toggle(value)
@@ -562,6 +801,69 @@ module Hexyl
             give back no
         end
         give back yes
+    end
+    to hx_run_search(state, kind, forward, pattern)
+        set hx_run_search__rs_kind to kind
+        if hx_run_search__rs_kind is nothing then
+            set hx_run_search__rs_kind to state.search_kind
+        end
+        if hx_run_search__rs_kind is not "hex" then
+            set hx_run_search__rs_kind to "text"
+        end
+        set hx_run_search__rs_pattern to pattern
+        if hx_run_search__rs_pattern is nothing then
+            if hx_run_search__rs_kind is "hex" then
+                set hx_run_search__rs_pattern to state.search_hex
+            else
+                set hx_run_search__rs_pattern to state.search
+            end
+        end
+        if hx_run_search__rs_pattern is nothing then
+            if hx_run_search__rs_kind is "hex" then
+                give back {offset: state.offset, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, message: "find-hex needs a hex pattern"}
+            end
+            give back {offset: state.offset, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, message: "find needs a text pattern"}
+        end
+        set hx_run_search__rs_pattern_text to to_text(hx_run_search__rs_pattern)
+        set hx_run_search__rs_needle to nothing
+        if hx_run_search__rs_kind is "hex" then
+            set hx_run_search__rs_needle to hx_parse_hex_pattern(hx_run_search__rs_pattern_text)
+        else if hx_run_search__rs_pattern_text is not "" then
+            set hx_run_search__rs_needle to bytes.from_text(hx_run_search__rs_pattern_text)
+        end
+        if hx_run_search__rs_needle is nothing then
+            if hx_run_search__rs_kind is "hex" then
+                give back {offset: state.offset, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, message: "invalid hex pattern: " + hx_sanitize(hx_run_search__rs_pattern_text)}
+            end
+            give back {offset: state.offset, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, message: "invalid text pattern"}
+        end
+        set hx_run_search__rs_start to state.offset
+        if state.search_match is not nothing and state.search_match is state.offset then
+            if forward is yes then
+                if state.search_length > 0 then
+                    set hx_run_search__rs_start to state.offset + state.search_length
+                else
+                    set hx_run_search__rs_start to state.offset + 1
+                end
+            end
+        end
+        set hx_run_search__rs_match to nothing
+        if forward is yes then
+            set hx_run_search__rs_match to hx_find_bytes(state.data, hx_run_search__rs_needle, hx_run_search__rs_start, yes)
+        else
+            set hx_run_search__rs_match to hx_find_previous(state.data, hx_run_search__rs_needle, hx_run_search__rs_start, yes)
+        end
+        set hx_run_search__rs_search to state.search
+        set hx_run_search__rs_search_hex to state.search_hex
+        if hx_run_search__rs_kind is "hex" then
+            set hx_run_search__rs_search_hex to hx_run_search__rs_pattern_text
+        else
+            set hx_run_search__rs_search to hx_run_search__rs_pattern_text
+        end
+        if hx_run_search__rs_match is nothing then
+            give back {offset: state.offset, search: hx_run_search__rs_search, search_hex: hx_run_search__rs_search_hex, search_kind: hx_run_search__rs_kind, search_length: length(hx_run_search__rs_needle), search_match: nothing, message: hx_missing_message(hx_run_search__rs_kind, hx_run_search__rs_pattern_text)}
+        end
+        give back {offset: hx_run_search__rs_match, search: hx_run_search__rs_search, search_hex: hx_run_search__rs_search_hex, search_kind: hx_run_search__rs_kind, search_length: length(hx_run_search__rs_needle), search_match: hx_run_search__rs_match, message: hx_found_message(hx_run_search__rs_match, length(hx_run_search__rs_needle), state.size)}
     end
     // ---- File access -----------------------------------------------------
     to hx_load_file(path)
@@ -588,7 +890,7 @@ module Hexyl
         give back "page " + to_text(hx_current_page(state.offset, state.size, state.rows, state.width)) + "/" + to_text(hx_page_count(state.size, state.rows, state.width)) + "  offset " + hx_hex_offset(state.offset, hx_offset_field_width(state.size))
     end
     to hx_apply_command(state, line)
-        set hx_apply_command__ac_state to state
+        set hx_apply_command__ac_state to hx_copy_state(state)
         set hx_apply_command__ac_output to nothing
         set hx_apply_command__ac_quit to no
         set hx_apply_command__ac_trimmed to text.trim(line)
@@ -605,10 +907,14 @@ module Hexyl
         set hx_apply_command__ac_command to text.lowercase(hx_apply_command__ac_raw)
         if hx_apply_command__ac_raw is "G" then
             set hx_apply_command__ac_command to "end"
+        else if hx_apply_command__ac_raw is "S" then
+            set hx_apply_command__ac_command to "find-prev"
         end
         set hx_apply_command__ac_value to nothing
+        set hx_apply_command__ac_value_tail to nothing
         if length(hx_apply_command__ac_words) > 1 then
             set hx_apply_command__ac_value to hx_apply_command__ac_words[1]
+            set hx_apply_command__ac_value_tail to text.join(skip(hx_apply_command__ac_words, 1), " ")
         end
         if hx_apply_command__ac_command is "q" or hx_apply_command__ac_command is "quit" or hx_apply_command__ac_command is "exit" then
             set hx_apply_command__ac_state.running to no
@@ -682,6 +988,58 @@ module Hexyl
             else
                 set hx_apply_command__ac_state.message to "color must be on, off, or auto"
             end
+        else if hx_apply_command__ac_command is "find" or hx_apply_command__ac_command is "search" or hx_apply_command__ac_command is "s" or hx_apply_command__ac_command is "find-next" or hx_apply_command__ac_command is "search-next" then
+            if hx_apply_command__ac_value_tail is nothing then
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, nothing, yes, nothing)
+            else
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, "text", yes, hx_apply_command__ac_value_tail)
+            end
+            set hx_apply_command__ac_state.offset to hx_apply_command__ac_result.offset
+            set hx_apply_command__ac_state.search to hx_apply_command__ac_result.search
+            set hx_apply_command__ac_state.search_hex to hx_apply_command__ac_result.search_hex
+            set hx_apply_command__ac_state.search_kind to hx_apply_command__ac_result.search_kind
+            set hx_apply_command__ac_state.search_length to hx_apply_command__ac_result.search_length
+            set hx_apply_command__ac_state.search_match to hx_apply_command__ac_result.search_match
+            set hx_apply_command__ac_state.message to hx_apply_command__ac_result.message
+        else if hx_apply_command__ac_command is "find-hex" or hx_apply_command__ac_command is "hex" or hx_apply_command__ac_command is "x" or hx_apply_command__ac_command is "find-bytes" then
+            if hx_apply_command__ac_value_tail is nothing then
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, "hex", yes, nothing)
+            else
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, "hex", yes, hx_apply_command__ac_value_tail)
+            end
+            set hx_apply_command__ac_state.offset to hx_apply_command__ac_result.offset
+            set hx_apply_command__ac_state.search to hx_apply_command__ac_result.search
+            set hx_apply_command__ac_state.search_hex to hx_apply_command__ac_result.search_hex
+            set hx_apply_command__ac_state.search_kind to hx_apply_command__ac_result.search_kind
+            set hx_apply_command__ac_state.search_length to hx_apply_command__ac_result.search_length
+            set hx_apply_command__ac_state.search_match to hx_apply_command__ac_result.search_match
+            set hx_apply_command__ac_state.message to hx_apply_command__ac_result.message
+        else if hx_apply_command__ac_command is "find-prev" or hx_apply_command__ac_command is "search-prev" or hx_apply_command__ac_command is "find-previous" then
+            if hx_apply_command__ac_value_tail is nothing then
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, nothing, no, nothing)
+            else
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, "text", no, hx_apply_command__ac_value_tail)
+            end
+            set hx_apply_command__ac_state.offset to hx_apply_command__ac_result.offset
+            set hx_apply_command__ac_state.search to hx_apply_command__ac_result.search
+            set hx_apply_command__ac_state.search_hex to hx_apply_command__ac_result.search_hex
+            set hx_apply_command__ac_state.search_kind to hx_apply_command__ac_result.search_kind
+            set hx_apply_command__ac_state.search_length to hx_apply_command__ac_result.search_length
+            set hx_apply_command__ac_state.search_match to hx_apply_command__ac_result.search_match
+            set hx_apply_command__ac_state.message to hx_apply_command__ac_result.message
+        else if hx_apply_command__ac_command is "find-hex-prev" or hx_apply_command__ac_command is "hex-prev" then
+            if hx_apply_command__ac_value_tail is nothing then
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, "hex", no, nothing)
+            else
+                set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, "hex", no, hx_apply_command__ac_value_tail)
+            end
+            set hx_apply_command__ac_state.offset to hx_apply_command__ac_result.offset
+            set hx_apply_command__ac_state.search to hx_apply_command__ac_result.search
+            set hx_apply_command__ac_state.search_hex to hx_apply_command__ac_result.search_hex
+            set hx_apply_command__ac_state.search_kind to hx_apply_command__ac_result.search_kind
+            set hx_apply_command__ac_state.search_length to hx_apply_command__ac_result.search_length
+            set hx_apply_command__ac_state.search_match to hx_apply_command__ac_result.search_match
+            set hx_apply_command__ac_state.message to hx_apply_command__ac_result.message
         else if hx_apply_command__ac_command is "reload" then
             set hx_apply_command__ac_reloaded to hx_load_file(state.path)
             if hx_apply_command__ac_reloaded.ok is no then
@@ -795,6 +1153,64 @@ module Hexyl
                     set hx_parse_args__pa_options.length to hx_parse_args__pa_parsed
                 end
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--search" or hx_parse_args__pa_argument is "--find" or hx_parse_args__pa_argument is "-s" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a text value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_search to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_args__pa_search is "" then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a non-empty text value")
+                    else
+                        set hx_parse_args__pa_options.search to hx_parse_args__pa_search
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--search=") then
+                set hx_parse_args__pa_search to text.slice(hx_parse_args__pa_argument, 9, length(hx_parse_args__pa_argument) - 9)
+                if hx_parse_args__pa_search is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--search needs a non-empty text value")
+                else
+                    set hx_parse_args__pa_options.search to hx_parse_args__pa_search
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "--find=") then
+                set hx_parse_args__pa_search to text.slice(hx_parse_args__pa_argument, 7, length(hx_parse_args__pa_argument) - 7)
+                if hx_parse_args__pa_search is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--find needs a non-empty text value")
+                else
+                    set hx_parse_args__pa_options.search to hx_parse_args__pa_search
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--search-hex" or hx_parse_args__pa_argument is "--find-hex" or hx_parse_args__pa_argument is "-x" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a hex pattern")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_search to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_hex_pattern(hx_parse_args__pa_search) is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "invalid hex pattern: " + hx_sanitize(hx_parse_args__pa_search))
+                    else
+                        set hx_parse_args__pa_options.search_hex to hx_parse_args__pa_search
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--search-hex=") then
+                set hx_parse_args__pa_search to text.slice(hx_parse_args__pa_argument, 13, length(hx_parse_args__pa_argument) - 13)
+                if hx_parse_hex_pattern(hx_parse_args__pa_search) is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "invalid hex pattern: " + hx_sanitize(hx_parse_args__pa_search))
+                else
+                    set hx_parse_args__pa_options.search_hex to hx_parse_args__pa_search
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "--find-hex=") then
+                set hx_parse_args__pa_search to text.slice(hx_parse_args__pa_argument, 11, length(hx_parse_args__pa_argument) - 11)
+                if hx_parse_hex_pattern(hx_parse_args__pa_search) is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "invalid hex pattern: " + hx_sanitize(hx_parse_args__pa_search))
+                else
+                    set hx_parse_args__pa_options.search_hex to hx_parse_args__pa_search
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
             else if hx_parse_args__pa_argument is "--width" or hx_parse_args__pa_argument is "-w" then
                 if hx_parse_args__pa_index + 1 >= length(arguments) then
                     set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--width needs a value")
@@ -845,6 +1261,9 @@ module Hexyl
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
             end
         end
+        if hx_parse_args__pa_options.search is not nothing and hx_parse_args__pa_options.search_hex is not nothing then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --search or --search-hex, not both")
+        end
         if length(hx_parse_args__pa_positional) > 1 then
             set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "expected a single file path, got " + to_text(length(hx_parse_args__pa_positional)))
         end
@@ -860,7 +1279,7 @@ module Hexyl
     end
     // ---- Help and entry point --------------------------------------------
     to hx_help_text()
-        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal or 0x hex)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
     end
     to hx_run_tui(state)
         while state.running is yes
