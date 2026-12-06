@@ -708,12 +708,26 @@ end
 test "run_command cleans up its cooperative lock file"
     import TodoCli
     set path to "tests/.todo_cli_run_lock_clean.json"
+    set prefix to ".todo_cli_run_lock_clean.json.lock.tmp."
     if files.exists(path) then
         files.delete(path)
     end
+    set names_before to path.list("tests")
+    for each name_before in names_before
+        if starts_with(name_before, prefix) then
+            files.delete("tests/" + name_before)
+        end
+    end
     TodoCli.run_command(path, ["add", "Locked"], 1800000000)
     expect files.exists(path + ".lock") to be no
-    expect files.exists(path + ".lock.tmp") to be no
+    set names_after to path.list("tests")
+    set leftovers to 0
+    for each name_after in names_after
+        if starts_with(name_after, prefix) then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
     files.delete(path)
 end
 test "acquire_lock blocks a live owner and release removes it"
@@ -1545,4 +1559,412 @@ test "normalize_store assigns unique ids for many duplicate ids"
     expect normalized.tasks[0].id to be 7
     expect normalized.tasks[299].id to be 306
     expect normalized.next_id to be 307
+end
+test "dry-run validates mutations without touching the store or leaving a lock"
+    import TodoCli
+    set path to "tests/.todo_cli_dry_run.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set added to TodoCli.run_command(path, ["--dry-run", "add", "Ghost"], 1800000000)
+    expect added.ok to be yes
+    expect added.changed to be yes
+    expect added.output to be "Added #1: Ghost"
+    expect files.exists(path) to be no
+    expect files.exists(path + ".lock") to be no
+    TodoCli.run_command(path, ["add", "Real"], 1800000000)
+    set original_text to files.read(path)
+    set done to TodoCli.run_command(path, ["--dry-run", "done", "1"], 1800000000)
+    expect done.ok to be yes
+    expect done.changed to be yes
+    expect done.output to be "Completed #1: Real"
+    expect files.read(path) to be original_text
+    set removed to TodoCli.run_command(path, ["--dry-run", "remove", "1"], 1800000000)
+    expect removed.ok to be yes
+    expect removed.changed to be yes
+    expect files.read(path) to be original_text
+    set listed to TodoCli.run_command(path, ["list"], 1800000000)
+    expect contains(listed.output, "#1 Real") to be yes
+    expect files.read(path) to be original_text
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "import merges tasks reassigns colliding ids and preserves fields"
+    import TodoCli
+    set path to "tests/.todo_cli_import_target.json"
+    set source_path to "tests/.todo_cli_import_source.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(source_path) then
+        files.delete(source_path)
+    end
+    set now to 1800000000
+    TodoCli.run_command(path, ["add", "Current one", "--tag", "home"], now)
+    TodoCli.run_command(path, ["add", "Current two"], now)
+    set incoming to TodoCli.add_task(TodoCli.empty_store(), "Imported done", ["work"], TodoCli.parse_deadline("2027-01-16").value, 100)
+    set incoming to TodoCli.complete_task(incoming, 1, 200)
+    set incoming to TodoCli.add_task(incoming, "Imported pending", ["urgent", "WORK"], nothing, 110)
+    set saved to TodoCli.save_store(source_path, incoming)
+    expect saved.ok to be yes
+    set result to TodoCli.run_command(path, ["import", source_path], now)
+    expect result.ok to be yes
+    expect result.changed to be yes
+    expect result.output to be "Imported 2 task(s) from " + source_path + "."
+    set loaded to TodoCli.load_store(path)
+    expect length(loaded.store.tasks) to be 4
+    expect loaded.store.tasks[0].title to be "Current one"
+    expect loaded.store.tasks[1].title to be "Current two"
+    expect loaded.store.tasks[2].id to be 3
+    expect loaded.store.tasks[2].title to be "Imported done"
+    expect loaded.store.tasks[2].done to be yes
+    expect loaded.store.tasks[2].completed to be 200
+    expect loaded.store.tasks[2].tags to be ["work"]
+    expect time.format(loaded.store.tasks[2].deadline, "%Y-%m-%d") to be "2027-01-16"
+    expect loaded.store.tasks[3].id to be 4
+    expect loaded.store.tasks[3].title to be "Imported pending"
+    expect loaded.store.tasks[3].done to be no
+    expect loaded.store.tasks[3].tags to be ["urgent", "work"]
+    expect loaded.store.next_id to be 5
+    expect files.exists(source_path) to be yes
+    files.delete(path)
+    files.delete(source_path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "import reports missing directories corrupt files and bad arguments"
+    import TodoCli
+    set path to "tests/.todo_cli_import_errors.json"
+    set source_path to "tests/.todo_cli_import_bad_source.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(source_path) then
+        files.delete(source_path)
+    end
+    set missing to TodoCli.run_command(path, ["import", "tests/.todo_cli_import_absent.json"], 1800000000)
+    expect missing.ok to be no
+    expect contains(missing.message, "does not exist") to be yes
+    set directory to TodoCli.run_command(path, ["import", "tests"], 1800000000)
+    expect directory.ok to be no
+    expect contains(directory.message, "directory") to be yes
+    files.write(source_path, "{not json")
+    set corrupt to TodoCli.run_command(path, ["import", source_path], 1800000000)
+    expect corrupt.ok to be no
+    expect contains(corrupt.message, "Cannot read task store") to be yes
+    expect files.exists(source_path) to be yes
+    set no_path to TodoCli.run_command(path, ["import"], 1800000000)
+    expect no_path.ok to be no
+    expect contains(no_path.message, "needs a file path") to be yes
+    set extra to TodoCli.run_command(path, ["import", source_path, "junk"], 1800000000)
+    expect extra.ok to be no
+    expect contains(extra.message, "at most one") to be yes
+    set unknown to TodoCli.run_command(path, ["import", "--wat"], 1800000000)
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown option") to be yes
+    expect files.exists(path) to be no
+    files.delete(source_path)
+end
+test "import replace swaps the whole store and dry-run keeps the old one"
+    import TodoCli
+    set path to "tests/.todo_cli_import_replace.json"
+    set source_path to "tests/.todo_cli_import_replace_source.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(source_path) then
+        files.delete(source_path)
+    end
+    set now to 1800000000
+    TodoCli.run_command(path, ["add", "Old task"], now)
+    set incoming to TodoCli.add_task(TodoCli.empty_store(), "Only task", ["safe"], nothing, 5)
+    TodoCli.save_store(source_path, incoming)
+    set preview to TodoCli.run_command(path, ["--dry-run", "import", "--replace", source_path], now)
+    expect preview.ok to be yes
+    expect preview.changed to be yes
+    expect contains(preview.output, "replaced existing tasks") to be yes
+    expect length(TodoCli.load_store(path).store.tasks) to be 1
+    expect TodoCli.load_store(path).store.tasks[0].title to be "Old task"
+    set replaced to TodoCli.run_command(path, ["import", "--replace", source_path], now)
+    expect replaced.ok to be yes
+    expect replaced.changed to be yes
+    expect replaced.output to be "Imported 1 task(s) from " + source_path + " (replaced existing tasks)."
+    set loaded to TodoCli.load_store(path)
+    expect length(loaded.store.tasks) to be 1
+    expect loaded.store.tasks[0].title to be "Only task"
+    expect loaded.store.tasks[0].tags to be ["safe"]
+    files.delete(path)
+    files.delete(source_path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "import of an empty store is a no-op that leaves the file alone"
+    import TodoCli
+    set path to "tests/.todo_cli_import_empty.json"
+    set source_path to "tests/.todo_cli_import_empty_source.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    TodoCli.run_command(path, ["add", "Keep"], 1800000000)
+    TodoCli.save_store(source_path, TodoCli.empty_store())
+    set original_text to files.read(path)
+    set result to TodoCli.run_command(path, ["import", source_path], 1800000000)
+    expect result.ok to be yes
+    expect result.changed to be no
+    expect result.output to be "Imported 0 task(s) from " + source_path + "."
+    expect files.read(path) to be original_text
+    files.delete(path)
+    files.delete(source_path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "parse_import_args supports replace and literal dash paths"
+    import TodoCli
+    set flagged to TodoCli.parse_import_args(["store.json", "--replace"])
+    expect flagged.ok to be yes
+    expect flagged.file to be "store.json"
+    expect flagged.replace to be yes
+    set leading to TodoCli.parse_import_args(["--replace", "store.json"])
+    expect leading.ok to be yes
+    expect leading.replace to be yes
+    set literal to TodoCli.parse_import_args(["--", "--replace"])
+    expect literal.ok to be yes
+    expect literal.file to be "--replace"
+    expect literal.replace to be no
+    expect TodoCli.parse_import_args([]).ok to be no
+    expect TodoCli.parse_import_args(["a.json", "b.json"]).ok to be no
+    set unknown to TodoCli.parse_import_args(["--bad"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown option") to be yes
+end
+test "retag renames a tag across tasks and avoids duplicates"
+    import TodoCli
+    set path to "tests/.todo_cli_retag.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set now to 1800000000
+    TodoCli.run_command(path, ["add", "One", "--tag", "home", "--tag", "work"], now)
+    TodoCli.run_command(path, ["add", "Two", "--tag", "home"], now)
+    TodoCli.run_command(path, ["add", "Three", "--tag", "work"], now)
+    set renamed to TodoCli.run_command(path, ["retag", "HOME", "House"], now)
+    expect renamed.ok to be yes
+    expect renamed.changed to be yes
+    expect renamed.output to be "Renamed tag 'home' to 'house'."
+    set loaded to TodoCli.load_store(path)
+    expect loaded.store.tasks[0].tags to be ["house", "work"]
+    expect loaded.store.tasks[1].tags to be ["house"]
+    expect loaded.store.tasks[2].tags to be ["work"]
+    set missing to TodoCli.run_command(path, ["retag", "absent", "new"], now)
+    expect missing.ok to be yes
+    expect missing.changed to be no
+    expect missing.output to be "No task has tag 'absent'."
+    set same to TodoCli.run_command(path, ["retag", "work", "work"], now)
+    expect same.ok to be yes
+    expect same.changed to be no
+    expect contains(same.output, "already named that") to be yes
+    set too_few to TodoCli.run_command(path, ["retag", "work"], now)
+    expect too_few.ok to be no
+    expect contains(too_few.message, "old tag and a new tag") to be yes
+    set too_many to TodoCli.run_command(path, ["retag", "a", "b", "c"], now)
+    expect too_many.ok to be no
+    expect contains(too_many.message, "exactly") to be yes
+    set blank to TodoCli.run_command(path, ["retag", " ", "b"], now)
+    expect blank.ok to be no
+    expect contains(blank.message, "non-empty old tag") to be yes
+    set blank_new to TodoCli.run_command(path, ["retag", "work", " "], now)
+    expect blank_new.ok to be no
+    expect contains(blank_new.message, "non-empty new tag") to be yes
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "retag merges an existing destination tag without duplicating it"
+    import TodoCli
+    set store to TodoCli.empty_store()
+    set store to TodoCli.add_task(store, "Both", ["old", "new"], nothing, 1)
+    set store to TodoCli.add_task(store, "Only old", ["old"], nothing, 2)
+    set renamed to TodoCli.rename_tag(store, "old", "new")
+    expect renamed.tasks[0].tags to be ["new"]
+    expect renamed.tasks[1].tags to be ["new"]
+    set unchanged to TodoCli.rename_tag(store, "missing", "new")
+    expect unchanged.tasks[0].tags to be ["old", "new"]
+    set blank to TodoCli.rename_tag(store, "old", "")
+    expect blank.tasks[0].tags to be ["old", "new"]
+end
+test "duplicate clones a task as pending and keeps tags and deadline"
+    import TodoCli
+    set path to "tests/.todo_cli_duplicate.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set now to 1800000000
+    TodoCli.run_command(path, ["add", "Original", "--tag", "home", "--due", "2027-01-16"], now)
+    TodoCli.run_command(path, ["done", "1"], now)
+    set copied to TodoCli.run_command(path, ["duplicate", "1"], now)
+    expect copied.ok to be yes
+    expect copied.changed to be yes
+    expect copied.output to be "Duplicated #1 as #2: Original"
+    set loaded to TodoCli.load_store(path)
+    expect length(loaded.store.tasks) to be 2
+    expect loaded.store.tasks[1].title to be "Original"
+    expect loaded.store.tasks[1].done to be no
+    expect loaded.store.tasks[1].completed to be nothing
+    expect loaded.store.tasks[1].tags to be ["home"]
+    expect time.format(loaded.store.tasks[1].deadline, "%Y-%m-%d") to be "2027-01-16"
+    expect loaded.store.tasks[1].created to be now
+    set cloned to TodoCli.run_command(path, ["clone", "2"], now)
+    expect cloned.ok to be yes
+    expect contains(cloned.output, "Duplicated #2 as #3") to be yes
+    set missing to TodoCli.run_command(path, ["duplicate", "99"], now)
+    expect missing.ok to be no
+    expect contains(missing.message, "No task with id 99") to be yes
+    set extra to TodoCli.run_command(path, ["duplicate", "1", "junk"], now)
+    expect extra.ok to be no
+    expect contains(extra.message, "exactly one") to be yes
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "default cli options include a disabled dry-run flag"
+    import TodoCli
+    set options to TodoCli.default_cli_options()
+    expect options.dry_run to be no
+    expect options.lock to be yes
+    set parsed to TodoCli.parse_cli_options(["--dry-run", "--no-lock", "list"])
+    expect parsed.ok to be yes
+    expect parsed.options.dry_run to be yes
+    expect parsed.options.lock to be no
+    expect parsed.args to be ["list"]
+end
+
+test "long hostile titles and tags are sanitized and escaped without rescanning"
+    import TodoCli
+    set esc to bytes.text([27])
+    set c1 to bytes.text([194, 128])
+    set bidi to bytes.text([226, 128, 174])
+    set chunk to "safe" + esc + bidi + c1 + "text-"
+    set parts to []
+    set i to 0
+    while i < 1000
+        set parts to push(parts, chunk)
+        set i to i + 1
+    end
+    set long_text to join(parts, "")
+    expect length(long_text) > 10000 to be yes
+    set clean to TodoCli.sanitize_display(long_text)
+    expect contains(clean, esc) to be no
+    expect contains(clean, c1) to be no
+    expect contains(clean, bidi) to be no
+    expect contains(clean, "safe text-") to be yes
+    set encoded to TodoCli.safe_json({title: long_text, tags: [long_text]})
+    expect contains(encoded, esc) to be no
+    expect contains(encoded, c1) to be no
+    expect contains(encoded, bidi) to be no
+    set decoded to json.parse(encoded)
+    expect decoded.title to be long_text
+    expect decoded.tags[0] to be long_text
+end
+test "long titles and tags survive add list search and export file round trips"
+    import TodoCli
+    set path to "tests/.todo_cli_long_values.json"
+    set export_path to "tests/.todo_cli_long_values_export.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(export_path) then
+        files.delete(export_path)
+    end
+    set esc to bytes.text([27])
+    set c1 to bytes.text([194, 128])
+    set bidi to bytes.text([226, 128, 174])
+    set chunk to "safe" + esc + bidi + c1 + "text-"
+    set parts to []
+    set i to 0
+    while i < 1000
+        set parts to push(parts, chunk)
+        set i to i + 1
+    end
+    set long_text to join(parts, "")
+    set now to 1800000000
+    set added to TodoCli.run_command(path, ["add", long_text, "--tag", long_text], now)
+    expect added.ok to be yes
+    set listed to TodoCli.run_command(path, ["list"], now)
+    expect listed.ok to be yes
+    expect contains(listed.output, esc) to be no
+    expect contains(listed.output, c1) to be no
+    expect contains(listed.output, bidi) to be no
+    set found to TodoCli.run_command(path, ["search", "safe"], now)
+    expect found.ok to be yes
+    expect contains(found.output, "#1") to be yes
+    set written to TodoCli.run_command(path, ["export", export_path], now)
+    expect written.ok to be yes
+    set export_text to files.read(export_path)
+    expect contains(export_text, esc) to be no
+    expect contains(export_text, c1) to be no
+    expect contains(export_text, bidi) to be no
+    set loaded_export to TodoCli.load_store(export_path)
+    expect loaded_export.ok to be yes
+    expect loaded_export.store.tasks[0].title to be long_text
+    expect loaded_export.store.tasks[0].tags[0] to be long_text
+    files.delete(path)
+    files.delete(export_path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "dry-run refuses export FILE without creating it"
+    import TodoCli
+    set path to "tests/.todo_cli_dry_run_export.json"
+    set export_path to "tests/.todo_cli_dry_run_export_out.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(export_path) then
+        files.delete(export_path)
+    end
+    set now to 1800000000
+    TodoCli.run_command(path, ["add", "Keep"], now)
+    set refused to TodoCli.run_command(path, ["--dry-run", "export", export_path], now)
+    expect refused.ok to be no
+    expect contains(refused.message, "dry-run") to be yes
+    expect files.exists(export_path) to be no
+    set json_refused to TodoCli.run_command(path, ["--json", "--dry-run", "export", export_path], now)
+    expect json_refused.ok to be no
+    expect contains(json_refused.message, "dry-run") to be yes
+    expect files.exists(export_path) to be no
+    set preview to TodoCli.run_command(path, ["--dry-run", "export"], now)
+    expect preview.ok to be yes
+    expect contains(preview.output, "Keep") to be yes
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "special device paths are rejected instead of being read or written"
+    import TodoCli
+    set loaded to TodoCli.load_store("/dev/zero")
+    expect loaded.ok to be no
+    expect contains(loaded.message, "not a regular file") to be yes
+    set saved to TodoCli.save_store("/dev/zero", TodoCli.empty_store())
+    expect saved.ok to be no
+    expect contains(saved.message, "not a regular file") to be yes
+    set path to "tests/.todo_cli_special_import.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set imported to TodoCli.run_command(path, ["import", "/dev/zero"], 1800000000)
+    expect imported.ok to be no
+    expect contains(imported.message, "not a regular file") to be yes
+    expect files.exists(path) to be no
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
 end

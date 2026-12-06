@@ -11,12 +11,16 @@ edited by the todo_cli slice.
 | TODO-003 | [BLOCKED_BY_CORE] | todo_cli / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI validates flags, IDs, dates, sort fields, and limits and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so scripts must inspect stderr or call `run_command` and check `ok`. |
 | TODO-004 | [BLOCKED_BY_CORE] | todo_cli / stdlib files | No `lstat`, `readlink`, `realpath`, inode, or hardlink-identity API is exposed, so todo_cli cannot detect that the store path and lock path name the same file through a symlink or hardlink. Lexical aliases are not a concern for the default `<store>.lock` suffix, but canonical file identity remains unavailable. |
 | TODO-005 | [BLOCKED_BY_CORE] | todo_cli / stdlib files | No `stat` or modification-time API exists. Lock staleness therefore uses the recorded epoch and PID liveness instead of lock-file mtime, and a machine without a readable `/proc` cannot distinguish a live unknown owner from a dead one until the stale timeout expires. |
+| TODO-006 | [BLOCKED_BY_CORE] | todo_cli / stdlib files | No `stat`, file-type, `lstat`, or bounded-read API exists. The CLI rejects directories and known special trees (`/dev`, `/proc`, `/sys`) before reading a store or import source, so `/dev/zero` and similar devices cannot exhaust memory. An arbitrary FIFO outside those trees is still indistinguishable from a regular file and `files.read` blocks until a writer appears; there is also no way to cap the size of a regular file before it is read. |
 
 Slice 2 hardening did not require new core features: atomic temp-file renames,
-unique temporary siblings, checksum-free JSON schema validation, unsupported
-store-version refusal, UTF-8 BOM tolerance, corrupt-store quarantine,
-cooperative locking, search, stable sorting, limits, JSON output, export,
-end-of-options parsing, Unicode-preserving control-character sanitization,
-safe task-id wraparound, idempotent no-op mutations, and edge-case tests are all
-implemented with existing Redblue text, record, JSON, time,
-regular-expression, and file APIs.
+fail-closed unique temporary siblings and quarantine names, checksum-free JSON
+schema validation, unsupported store-version refusal, UTF-8 BOM tolerance,
+corrupt-store quarantine, cooperative locking, search, stable sorting, limits,
+JSON output, escaped file exports, end-of-options parsing, linear-time
+Unicode-preserving control-character sanitization, safe task-id wraparound,
+idempotent no-op mutations, in-memory `--dry-run` validation (including refusal
+to write `export FILE`), collision-free store imports with `--replace`, bulk tag
+renaming, task duplication, special-device path rejection, and long-value
+edge-case tests are all implemented with existing Redblue text, record, JSON,
+time, regular-expression, and file APIs.

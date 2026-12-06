@@ -56,6 +56,27 @@ module TodoCli
             give back no
         end
     end
+    to path_is_special_device(path)
+        if not is_text(path) then
+            give back no
+        end
+        set psd_resolved to to_text(path.normalize(path))
+        try
+            set psd_resolved to to_text(path.resolve(path))
+        catch error
+            set psd_resolved to to_text(path.normalize(path))
+        end
+        if psd_resolved is "/dev" or starts_with(psd_resolved, "/dev/") then
+            give back yes
+        end
+        if psd_resolved is "/proc" or starts_with(psd_resolved, "/proc/") then
+            give back yes
+        end
+        if psd_resolved is "/sys" or starts_with(psd_resolved, "/sys/") then
+            give back yes
+        end
+        give back no
+    end
     to is_bidi_control(value)
         if value is bytes.text([216, 156]) then
             give back yes
@@ -189,23 +210,123 @@ module TodoCli
         end
         give back ""
     end
+    to bidi_escape_code(second, third)
+        if second is 128 and third is 142 then
+            give back "u200e"
+        end
+        if second is 128 and third is 143 then
+            give back "u200f"
+        end
+        if second is 128 and third is 170 then
+            give back "u202a"
+        end
+        if second is 128 and third is 171 then
+            give back "u202b"
+        end
+        if second is 128 and third is 172 then
+            give back "u202c"
+        end
+        if second is 128 and third is 173 then
+            give back "u202d"
+        end
+        if second is 128 and third is 174 then
+            give back "u202e"
+        end
+        if second is 129 and third is 166 then
+            give back "u2066"
+        end
+        if second is 129 and third is 167 then
+            give back "u2067"
+        end
+        if second is 129 and third is 168 then
+            give back "u2068"
+        end
+        if second is 129 and third is 169 then
+            give back "u2069"
+        end
+        give back ""
+    end
     to escape_json_controls(value)
         if not is_text(value) then
             give back to_text(value)
         end
-        set ejc_parts to []
+        set ejc_backslash to bytes.text([92])
+        set ejc_bytes to bytes.from_text(value)
+        set ejc_length to length(ejc_bytes)
+        set ejc_out to []
+        set ejc_pending to []
+        set ejc_buffer to []
         set ejc_index to 0
-        while ejc_index < length(value)
-            set ejc_char to text.slice(value, ejc_index, 1)
-            set ejc_escape to json_control_escape(ejc_char)
-            if ejc_escape is "" then
-                set ejc_parts to push(ejc_parts, ejc_char)
-            else
-                set ejc_parts to push(ejc_parts, ejc_escape)
+        while ejc_index < ejc_length
+            set ejc_byte to ejc_bytes[ejc_index]
+            set ejc_next to nothing
+            if ejc_index + 1 < ejc_length then
+                set ejc_next to ejc_bytes[ejc_index + 1]
             end
-            set ejc_index to ejc_index + 1
+            set ejc_next2 to nothing
+            if ejc_index + 2 < ejc_length then
+                set ejc_next2 to ejc_bytes[ejc_index + 2]
+            end
+            set ejc_escape to ""
+            set ejc_width to 1
+            if ejc_byte < 32 or ejc_byte is 127 then
+                set ejc_escape to ejc_backslash + "u00" + two_hex(ejc_byte)
+            else if ejc_byte is 194 then
+                if ejc_next is not nothing then
+                    if ejc_next >= 128 and ejc_next <= 159 then
+                        set ejc_escape to ejc_backslash + "u00" + two_hex(ejc_next)
+                        set ejc_width to 2
+                    end
+                end
+            else if ejc_byte is 216 then
+                if ejc_next is 156 then
+                    set ejc_escape to ejc_backslash + "u061c"
+                    set ejc_width to 2
+                end
+            else if ejc_byte is 226 then
+                if ejc_next is not nothing then
+                    if ejc_next2 is not nothing then
+                        set ejc_bidi to bidi_escape_code(ejc_next, ejc_next2)
+                        if ejc_bidi is not "" then
+                            set ejc_escape to ejc_backslash + ejc_bidi
+                            set ejc_width to 3
+                        end
+                    end
+                end
+            else if ejc_byte is 239 then
+                if ejc_next is 187 then
+                    if ejc_next2 is 191 then
+                        set ejc_escape to ejc_backslash + "ufeff"
+                        set ejc_width to 3
+                    end
+                end
+            end
+            if ejc_escape is "" then
+                set ejc_buffer to push(ejc_buffer, ejc_byte)
+            else
+                if length(ejc_buffer) > 0 then
+                    set ejc_pending to push(ejc_pending, bytes.text(ejc_buffer))
+                    set ejc_buffer to []
+                end
+                set ejc_pending to push(ejc_pending, ejc_escape)
+            end
+            if length(ejc_buffer) >= 256 then
+                set ejc_pending to push(ejc_pending, bytes.text(ejc_buffer))
+                set ejc_buffer to []
+            end
+            if length(ejc_pending) >= 256 then
+                set ejc_out to push(ejc_out, join(ejc_pending, ""))
+                set ejc_pending to []
+            end
+            set ejc_index to ejc_index + ejc_width
         end
-        give back join(ejc_parts, "")
+        if length(ejc_buffer) > 0 then
+            set ejc_pending to push(ejc_pending, bytes.text(ejc_buffer))
+        end
+        if length(ejc_pending) > 0 then
+            set ejc_out to push(ejc_out, join(ejc_pending, ""))
+        end
+        give back join(ejc_out, "")
     end
     to safe_json(value)
         give back escape_json_controls(json.stringify(value))
@@ -214,19 +335,71 @@ module TodoCli
         if not is_text(value) then
             give back to_text(value)
         end
-        set sd_parts to []
+        set sd_bytes to bytes.from_text(value)
+        set sd_length to length(sd_bytes)
+        set sd_out to []
+        set sd_buffer to []
         set sd_index to 0
-        while sd_index < length(value)
-            set sd_char to text.slice(value, sd_index, 1)
-            set sd_kind to display_char_kind(sd_char)
-            if sd_kind is "space" then
-                set sd_parts to push(sd_parts, " ")
-            else if sd_kind is "keep" then
-                set sd_parts to push(sd_parts, sd_char)
+        while sd_index < sd_length
+            set sd_byte to sd_bytes[sd_index]
+            set sd_next to nothing
+            if sd_index + 1 < sd_length then
+                set sd_next to sd_bytes[sd_index + 1]
             end
-            set sd_index to sd_index + 1
+            set sd_next2 to nothing
+            if sd_index + 2 < sd_length then
+                set sd_next2 to sd_bytes[sd_index + 2]
+            end
+            set sd_width to 1
+            set sd_keep to yes
+            if sd_byte < 32 then
+                set sd_byte to 32
+            else if sd_byte is 127 then
+                set sd_keep to no
+            else if sd_byte >= 128 then
+                if sd_byte is 194 then
+                    if sd_next is not nothing then
+                        if sd_next >= 128 and sd_next <= 159 then
+                            set sd_keep to no
+                            set sd_width to 2
+                        end
+                    end
+                else if sd_byte is 216 then
+                    if sd_next is 156 then
+                        set sd_keep to no
+                        set sd_width to 2
+                    end
+                else if sd_byte is 226 then
+                    if sd_next is not nothing then
+                        if sd_next2 is not nothing then
+                            if bidi_escape_code(sd_next, sd_next2) is not "" then
+                                set sd_keep to no
+                                set sd_width to 3
+                            end
+                        end
+                    end
+                else if sd_byte is 239 then
+                    if sd_next is 187 then
+                        if sd_next2 is 191 then
+                            set sd_keep to no
+                            set sd_width to 3
+                        end
+                    end
+                end
+            end
+            if sd_keep is yes then
+                set sd_buffer to push(sd_buffer, sd_byte)
+            end
+            if length(sd_buffer) >= 256 then
+                set sd_out to push(sd_out, bytes.text(sd_buffer))
+                set sd_buffer to []
+            end
+            set sd_index to sd_index + sd_width
         end
-        give back join(sd_parts, "")
+        if length(sd_buffer) > 0 then
+            set sd_out to push(sd_out, bytes.text(sd_buffer))
+        end
+        give back join(sd_out, "")
     end
     to sanitize_output(value)
         if not is_text(value) then
@@ -479,12 +652,19 @@ module TodoCli
         end
         give back {version: STORE_VERSION, next_id: ns_next_id, tasks: ns_tasks}
     end
+    to merge_stores(current, incoming)
+        set ms_combined to chain(current.tasks, incoming.tasks)
+        give back normalize_store({version: STORE_VERSION, next_id: current.next_id, tasks: ms_combined})
+    end
     to load_store(path)
         if not files.exists(path) then
             give back {ok: yes, kind: "", store: empty_store(), message: ""}
         end
         if path_is_directory(path) is yes then
             give back {ok: no, kind: "io", store: empty_store(), message: "Cannot read task store: path is a directory"}
+        end
+        if path_is_special_device(path) is yes then
+            give back {ok: no, kind: "io", store: empty_store(), message: "Cannot read task store: path is not a regular file"}
         end
         set text to ""
         try
@@ -653,6 +833,9 @@ module TodoCli
             set utp_attempt to utp_attempt + 1
             set utp_candidate to utp_base + "-" + to_text(utp_attempt)
         end
+        if files.exists(utp_candidate) then
+            give back nothing
+        end
         give back utp_candidate
     end
     to save_store(path, store)
@@ -662,9 +845,15 @@ module TodoCli
         if trim(path) is "" then
             give back {ok: no, message: "no store path given"}
         end
+        if path_is_special_device(path) is yes then
+            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": path is not a regular file"}
+        end
         set ss_temporary to unique_temp_path(path, ".tmp")
+        if ss_temporary is nothing then
+            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": no unique temporary path available"}
+        end
         try
-            files.write(ss_temporary, json.stringify(store))
+            files.write(ss_temporary, safe_json(store))
             files.rename(ss_temporary, path)
         catch error of Error problem
             remove_file_quiet(ss_temporary)
@@ -692,6 +881,9 @@ module TodoCli
         while files.exists(qs_backup) and qs_attempt < 100
             set qs_attempt to qs_attempt + 1
             set qs_backup to qs_base + "-" + to_text(qs_attempt)
+        end
+        if files.exists(qs_backup) then
+            give back ""
         end
         try
             files.rename(path, qs_backup)
@@ -768,6 +960,15 @@ module TodoCli
         set task to {id: at_id, title: clean_title, done: no, tags: normalize_tags(tags), created: created, deadline: deadline, completed: nothing}
         give back {version: store.version, next_id: free_task_id(next_id_candidate(at_id), chain(at_seen, [at_id])), tasks: push(store.tasks, task)}
     end
+    to duplicate_task(store, id, now)
+        set dt_source to find_task(store, id)
+        if dt_source is nothing then
+            give back store
+        end
+        set dt_created to now
+        set dt_updated to add_task(store, dt_source.title, dt_source.tags, dt_source.deadline, dt_created)
+        give back dt_updated
+    end
     to complete_task(store, id, now)
         set task to find_task(store, id)
         if task is nothing then
@@ -821,6 +1022,31 @@ module TodoCli
         end
         set updated to {id: task.id, title: task.title, done: task.done, tags: kept, created: task.created, deadline: task.deadline, completed: task.completed}
         give back replace_task(store, id, updated)
+    end
+    to rename_tag(store, old_tag, new_tag)
+        set rt_old to lowercase(trim(old_tag))
+        set rt_new to lowercase(trim(new_tag))
+        if rt_old is "" or rt_new is "" then
+            give back store
+        end
+        set rt_tasks to []
+        for each rt_task in store.tasks
+            set rt_tags to []
+            for each rt_tag in rt_task.tags
+                if rt_tag is rt_old then
+                    if not (rt_new is in rt_tags) then
+                        set rt_tags to push(rt_tags, rt_new)
+                    end
+                else
+                    if not (rt_tag is in rt_tags) then
+                        set rt_tags to push(rt_tags, rt_tag)
+                    end
+                end
+            end
+            set rt_updated to {id: rt_task.id, title: rt_task.title, done: rt_task.done, tags: rt_tags, created: rt_task.created, deadline: rt_task.deadline, completed: rt_task.completed}
+            set rt_tasks to push(rt_tasks, rt_updated)
+        end
+        give back {version: store.version, next_id: store.next_id, tasks: rt_tasks}
     end
     to set_task_deadline(store, id, deadline)
         set task to find_task(store, id)
@@ -1325,6 +1551,40 @@ module TodoCli
         end
         give back {ok: yes, title: title, tags: tags, deadline: deadline, message: ""}
     end
+    to parse_import_args(arguments)
+        set pia_file to nothing
+        set pia_replace to no
+        set pia_index to 0
+        while pia_index < length(arguments)
+            set pia_token to arguments[pia_index]
+            if pia_token is "--replace" then
+                set pia_replace to yes
+            else if pia_token is "--" then
+                if pia_index + 1 < length(arguments) then
+                    if pia_file is not nothing then
+                        give back {ok: no, file: nothing, replace: pia_replace, message: "The import command takes at most one file path."}
+                    end
+                    set pia_file to arguments[pia_index + 1]
+                end
+                set pia_index to length(arguments)
+            else if starts_with(pia_token, "--") then
+                give back {ok: no, file: nothing, replace: pia_replace, message: "Unknown option: " + sanitize_display(pia_token)}
+            else
+                if pia_file is not nothing then
+                    give back {ok: no, file: nothing, replace: pia_replace, message: "The import command takes at most one file path."}
+                end
+                set pia_file to pia_token
+            end
+            set pia_index to pia_index + 1
+        end
+        if pia_file is nothing then
+            give back {ok: no, file: nothing, replace: pia_replace, message: "import needs a file path."}
+        end
+        if trim(pia_file) is "" then
+            give back {ok: no, file: nothing, replace: pia_replace, message: "import needs a file path."}
+        end
+        give back {ok: yes, file: pia_file, replace: pia_replace, message: ""}
+    end
     to list_error(message)
         give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, search: nothing, sort_field: "none", descending: no, limit: nothing, message: message}
     end
@@ -1491,7 +1751,7 @@ module TodoCli
         give back {total: length(sr_store.tasks), pending: length(query_tasks(sr_store, "pending", nothing, no, nothing, sr_now)), done: length(query_tasks(sr_store, "done", nothing, no, nothing, sr_now)), overdue: length(query_tasks(sr_store, "pending", nothing, yes, nothing, sr_now)), tags: sr_tags, tag_count: length(sr_tags)}
     end
     to usage()
-        give back "todo_cli - a small task manager with tags and deadlines\n\nUsage:\n  rb run src/todo_cli.rb [--file STORE] [--json] [--quiet] <command> [options]\n\nCommands:\n  add <title...> [--tag TAG]... [--due DATE]   Add a task\n  list [options]                                List tasks\n  search <text>                                 Search titles and tags\n  show <id>                                     Show one task\n  done <id>                                     Mark a task done\n  undo <id>                                     Mark a task pending\n  edit <id> <title...>                          Rename a task\n  tag <id> <tag...>                             Add tags\n  untag <id> <tag>                              Remove a tag\n  due <id> <date|none>                          Set or clear a deadline\n  remove <id>                                   Delete a task\n  clear                                         Delete completed tasks\n  tags                                          List all tags\n  stats                                         Show counts\n  export [FILE]                                 Print or write the JSON store\n  version                                       Show the version\n  help                                          Show this help\n\nGlobal options:\n  --file STORE | -f STORE      Use STORE instead of .todo_cli.json\n  --json                       Machine-readable output for list/show/stats/tags\n  --quiet | -q                 Suppress normal output\n  --no-lock                    Skip the cooperative store lock\n  --                           End option parsing for literal dash arguments\n\nList options:\n  --all | --pending | --done   Choose a status (default: pending)\n  --tag TAG                    Only tasks carrying TAG\n  --search TEXT | -s TEXT      Only tasks whose title or tags contain TEXT\n  --overdue                    Only overdue tasks\n  --due DATE                   Tasks due on or before DATE\n  --sort FIELD                 Sort by id, title, created, due, or status\n  --reverse | --desc           Reverse the sort order\n  --limit N | -n N             Show at most N tasks\n\nDates are written YYYY-MM-DD. The default store is .todo_cli.json.\nStore updates are atomic and guarded by a cooperative lock file."
+        give back "todo_cli - a small task manager with tags and deadlines\n\nUsage:\n  rb run src/todo_cli.rb [--file STORE] [--json] [--quiet] <command> [options]\n\nCommands:\n  add <title...> [--tag TAG]... [--due DATE]   Add a task\n  list [options]                                List tasks\n  search <text>                                 Search titles and tags\n  show <id>                                     Show one task\n  done <id>                                     Mark a task done\n  undo <id>                                     Mark a task pending\n  edit <id> <title...>                          Rename a task\n  tag <id> <tag...>                             Add tags\n  untag <id> <tag>                              Remove a tag\n  retag <old> <new>                             Rename a tag everywhere\n  due <id> <date|none>                          Set or clear a deadline\n  duplicate <id>                                Clone a task as pending\n  remove <id>                                   Delete a task\n  clear                                         Delete completed tasks\n  tags                                          List all tags\n  stats                                         Show counts\n  import FILE [--replace]                       Merge or replace from a JSON store\n  export [FILE]                                 Print or write the JSON store\n  version                                       Show the version\n  help                                          Show this help\n\nGlobal options:\n  --file STORE | -f STORE      Use STORE instead of .todo_cli.json\n  --json                       Machine-readable output for list/show/stats/tags\n  --quiet | -q                 Suppress normal output\n  --no-lock                    Skip the cooperative store lock\n  --dry-run                    Validate a mutation without saving the store\n  --                           End option parsing for literal dash arguments\n\nList options:\n  --all | --pending | --done   Choose a status (default: pending)\n  --tag TAG                    Only tasks carrying TAG\n  --search TEXT | -s TEXT      Only tasks whose title or tags contain TEXT\n  --overdue                    Only overdue tasks\n  --due DATE                   Tasks due on or before DATE\n  --sort FIELD                 Sort by id, title, created, due, or status\n  --reverse | --desc           Reverse the sort order\n  --limit N | -n N             Show at most N tasks\n\nDates are written YYYY-MM-DD. The default store is .todo_cli.json.\nStore updates are atomic and guarded by a cooperative lock file."
     end
     to command_error(store, message)
         give back {ok: no, store: store, output: "", changed: no, warnings: [], message: sanitize_display(message)}
@@ -1500,6 +1760,9 @@ module TodoCli
         give back {ok: yes, store: store, output: sanitize_output(output), changed: changed, warnings: [], message: ""}
     end
     to dispatch(store, arguments, now)
+        give back dispatch_with_dry_run(store, arguments, now, no)
+    end
+    to dispatch_with_dry_run(store, arguments, now, dry_run)
         if length(arguments) is 0 then
             set parsed to parse_list_args([])
             set tasks to select_tasks(store, parsed, now)
@@ -1527,6 +1790,27 @@ module TodoCli
             set updated to add_task(store, parsed.title, parsed.tags, parsed.deadline, now)
             set task to updated.tasks[length(updated.tasks) - 1]
             give back command_success(updated, "Added #" + to_text(task.id) + ": " + sanitize_display(task.title), yes)
+        end
+        if command is "duplicate" or command is "clone" then
+            if length(rest) is 0 then
+                give back command_error(store, "duplicate needs a task id.")
+            end
+            if length(rest) > 1 then
+                give back command_error(store, "The duplicate command takes exactly one task id.")
+            end
+            set parsed_id to parse_positive_id(rest[0])
+            if parsed_id.ok is no then
+                give back command_error(store, parsed_id.message)
+            end
+            set task to find_task(store, parsed_id.value)
+            if task is nothing then
+                give back command_error(store, "No task with id " + to_text(parsed_id.value) + ".")
+            end
+            set duplicate_source_id to task.id
+            set duplicate_source_title to task.title
+            set updated to duplicate_task(store, duplicate_source_id, now)
+            set copy to updated.tasks[length(updated.tasks) - 1]
+            give back command_success(updated, "Duplicated #" + to_text(duplicate_source_id) + " as #" + to_text(copy.id) + ": " + sanitize_display(duplicate_source_title), yes)
         end
         if command is "list" or command is "ls" then
             set parsed to parse_list_args(rest)
@@ -1683,6 +1967,36 @@ module TodoCli
             set updated to remove_task_tag(store, task.id, target_tag)
             give back command_success(updated, "Removed tag '" + sanitize_display(target_tag) + "' from #" + to_text(task.id) + ".", yes)
         end
+        if command is "retag" then
+            if length(rest) < 2 then
+                give back command_error(store, "retag needs an old tag and a new tag.")
+            end
+            if length(rest) > 2 then
+                give back command_error(store, "The retag command takes exactly an old tag and a new tag.")
+            end
+            set old_tag to lowercase(trim(rest[0]))
+            set new_tag to lowercase(trim(rest[1]))
+            if old_tag is "" then
+                give back command_error(store, "retag needs a non-empty old tag.")
+            end
+            if new_tag is "" then
+                give back command_error(store, "retag needs a non-empty new tag.")
+            end
+            set found_any to no
+            for each existing_task in store.tasks
+                if old_tag is in existing_task.tags then
+                    set found_any to yes
+                end
+            end
+            if found_any is no then
+                give back command_success(store, "No task has tag '" + sanitize_display(old_tag) + "'.", no)
+            end
+            if old_tag is new_tag then
+                give back command_success(store, "Tag '" + sanitize_display(old_tag) + "' is already named that.", no)
+            end
+            set updated to rename_tag(store, old_tag, new_tag)
+            give back command_success(updated, "Renamed tag '" + sanitize_display(old_tag) + "' to '" + sanitize_display(new_tag) + "'.", yes)
+        end
         if command is "due" or command is "deadline" then
             if length(rest) < 2 then
                 give back command_error(store, "due needs a task id and a date or 'none'.")
@@ -1741,12 +2055,44 @@ module TodoCli
             end
             give back command_success(updated, "Removed " + to_text(removed) + " completed task(s).", yes)
         end
+        if command is "import" then
+            set import_args to parse_import_args(rest)
+            if import_args.ok is no then
+                give back command_error(store, import_args.message)
+            end
+            if files.exists(import_args.file) is no then
+                give back command_error(store, "Cannot import '" + sanitize_display(import_args.file) + "': file does not exist.")
+            end
+            if path_is_directory(import_args.file) is yes then
+                give back command_error(store, "Cannot import '" + sanitize_display(import_args.file) + "': path is a directory.")
+            end
+            if path_is_special_device(import_args.file) is yes then
+                give back command_error(store, "Cannot import '" + sanitize_display(import_args.file) + "': path is not a regular file.")
+            end
+            set imported to load_store(import_args.file)
+            if imported.ok is no then
+                give back command_error(store, imported.message)
+            end
+            set incoming to imported.store
+            set import_count to length(incoming.tasks)
+            if import_args.replace is yes then
+                give back command_success(incoming, "Imported " + to_text(import_count) + " task(s) from " + sanitize_display(import_args.file) + " (replaced existing tasks).", yes)
+            end
+            if import_count is 0 then
+                give back command_success(store, "Imported 0 task(s) from " + sanitize_display(import_args.file) + ".", no)
+            end
+            set merged to merge_stores(store, incoming)
+            give back command_success(merged, "Imported " + to_text(import_count) + " task(s) from " + sanitize_display(import_args.file) + ".", yes)
+        end
         if command is "export" then
             if length(rest) > 1 then
                 give back command_error(store, "The export command takes at most one file path.")
             end
             set text to safe_json(store)
             if length(rest) > 0 then
+                if dry_run is yes then
+                    give back command_error(store, "export FILE cannot be used with --dry-run.")
+                end
                 set saved to save_store(rest[0], store)
                 if saved.ok is no then
                     give back command_error(store, saved.message)
@@ -1775,7 +2121,7 @@ module TodoCli
     end
     to dispatch_with_options(dwo_store, dwo_arguments, dwo_now, dwo_options)
         if dwo_options.json is no then
-            give back dispatch(dwo_store, dwo_arguments, dwo_now)
+            give back dispatch_with_dry_run(dwo_store, dwo_arguments, dwo_now, dwo_options.dry_run)
         end
         if length(dwo_arguments) is 0 then
             set dwo_parsed to parse_list_args([])
@@ -1838,6 +2184,9 @@ module TodoCli
                 give back command_error(dwo_store, "The export command takes at most one file path.")
             end
             if length(dwo_rest) > 0 then
+                if dwo_options.dry_run is yes then
+                    give back command_error(dwo_store, "export FILE cannot be used with --dry-run.")
+                end
                 set dwo_saved to save_store(dwo_rest[0], dwo_store)
                 if dwo_saved.ok is no then
                     give back command_error(dwo_store, dwo_saved.message)
@@ -1852,10 +2201,10 @@ module TodoCli
             end
             give back command_success(dwo_store, safe_json({name: APP_NAME, version: APP_VERSION}), no)
         end
-        give back dispatch(dwo_store, dwo_arguments, dwo_now)
+        give back dispatch_with_dry_run(dwo_store, dwo_arguments, dwo_now, dwo_options.dry_run)
     end
     to default_cli_options()
-        give back {json: no, quiet: no, lock: yes, file: nothing}
+        give back {json: no, quiet: no, lock: yes, dry_run: no, file: nothing}
     end
     to parse_cli_options(arguments)
         set pco_options to default_cli_options()
@@ -1884,6 +2233,9 @@ module TodoCli
                 set pco_index to pco_index + 1
             else if pco_token is "--no-lock" then
                 set pco_options.lock to no
+                set pco_index to pco_index + 1
+            else if pco_token is "--dry-run" then
+                set pco_options.dry_run to yes
                 set pco_index to pco_index + 1
             else if pco_token is "--" then
                 if length(pco_rest) is 0 then
@@ -1930,6 +2282,9 @@ module TodoCli
         end
         set al_payload to lock_payload(pid, session)
         set al_temporary to unique_temp_path(path, ".tmp")
+        if al_temporary is nothing then
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "cannot write lock " + sanitize_display(path) + ": no unique temporary path available"}
+        end
         try
             files.write(al_temporary, json.stringify(al_payload) + "
 ")
@@ -1981,7 +2336,7 @@ module TodoCli
             set rcl_warnings to push(rcl_warnings, sanitize_display(rcl_warning))
         end
         set rcl_result to dispatch_with_options(rcl_loaded.store, rcl_arguments, rcl_now, rcl_options)
-        if rcl_result.ok is yes and rcl_result.changed is yes then
+        if rcl_result.ok is yes and rcl_result.changed is yes and rcl_options.dry_run is not yes then
             set rcl_saved to save_store(rcl_store_path, rcl_result.store)
             if rcl_saved.ok is no then
                 give back {ok: no, store: rcl_result.store, output: rcl_result.output, changed: yes, warnings: rcl_warnings, message: rcl_saved.message}

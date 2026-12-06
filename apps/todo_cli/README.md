@@ -3,8 +3,9 @@
 A small, readable task manager for the terminal. Tasks are stored as JSON, can be
 tagged, and may have deadlines. Slice 2 adds crash-safe persistence, a cooperative
 single-writer lock, corrupt-store recovery, search/sort/limit, JSON output,
-strict version and numeric validation, end-of-options parsing, and idempotent
-no-op handling for repeated mutations.
+strict version and numeric validation, end-of-options parsing, idempotent
+no-op handling for repeated mutations, dry-run validation, store import/merge,
+bulk tag renaming, and task duplication.
 
 ## Run
 
@@ -30,6 +31,7 @@ rb run src/todo_cli.rb add "Write report" --file /tmp/tasks.json
 | Command | Description |
 | --- | --- |
 | `add <title...> [--tag TAG]... [--due DATE]` | Add a task. |
+| `duplicate <id>` / `clone <id>` | Clone a task as a new pending task. |
 | `list [options]` | List tasks. Defaults to pending tasks. |
 | `search <text>` | Search every title and tag, case-insensitively. |
 | `show <id>` | Show one task. |
@@ -38,11 +40,13 @@ rb run src/todo_cli.rb add "Write report" --file /tmp/tasks.json
 | `edit <id> <title...>` | Rename a task. |
 | `tag <id> <tag...>` | Add one or more tags. |
 | `untag <id> <tag>` | Remove a tag. |
+| `retag <old> <new>` | Rename a tag on every task that carries it. |
 | `due <id> <date\|none>` | Set or clear a deadline. |
 | `remove <id>` | Delete a task. |
 | `clear` | Delete all completed tasks. |
 | `tags` | List all tags in use. |
 | `stats` | Show total, pending, done, overdue, and tag counts. |
+| `import FILE [--replace]` | Merge tasks from a JSON store, or replace the current store. |
 | `export [FILE]` | Print the store as JSON, or write it to `FILE`. |
 | `version` | Show the version. |
 | `help` | Show usage. |
@@ -64,6 +68,9 @@ Global options:
 - `--json` prints machine-readable output for `list`, `search`, `show`, `stats`,
   `tags`, `export`, and `version`.
 - `--quiet` / `-q` suppresses normal output.
+- `--dry-run` validates and runs a mutation against an in-memory store without
+  saving it, so scripts can preview changes safely. It also refuses
+  `export FILE`; use plain `export` to preview JSON without writing a file.
 - `--no-lock` skips the cooperative lock for an intentional read-only or
   recovery operation.
 - `--` ends option parsing, so titles, tags, and searches may begin with `-`.
@@ -77,6 +84,19 @@ no-op without rewriting the store.
 Dates use `YYYY-MM-DD`. Datetimes such as `2026-12-10 09:30:00` are also accepted.
 A deadline is overdue once its day has passed; tasks due within the next 24 hours
 are marked `due soon`.
+
+`import FILE` validates the source store, appends its tasks, and assigns fresh
+IDs when they would collide with existing tasks while preserving titles, tags,
+deadlines, completion state, and timestamps. `import --replace FILE` swaps the
+whole store. A corrupt or missing import source is reported without being
+quarantined or modifying the current store. Combine `import` with `--dry-run`
+to preview the merge before writing it.
+
+Store and import paths must be regular files. Directories and known special
+trees such as `/dev`, `/proc`, and `/sys` are rejected before reading so devices
+like `/dev/zero` cannot hang the CLI or exhaust memory. Redblue has no `stat`
+or file-type call, so an arbitrary FIFO outside those trees cannot be detected
+and should not be passed as a store or import path.
 
 ## Store format
 
