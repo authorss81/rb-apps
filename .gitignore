@@ -10,6 +10,3 @@ Thumbs.db
 *.log
 *.tmp
 *.lock
-
-# Access-log fixtures used by app-goaccess tests
-!apps/app-goaccess/tests/fixtures/*.log
