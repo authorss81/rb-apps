@@ -1,0 +1,2 @@
+// known source
+fn main() {}

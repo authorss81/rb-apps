@@ -172,6 +172,112 @@ test "tokei: python triple quoted text is still code"
     expect counts.code to be 3
     expect counts.comments to be 0
 end
+test "tokei: multi-line python triple quoted strings hide comment markers"
+    import tokei_core
+    set python to tokei_core.language_for_extension("py")
+    set counts to tokei_core.count_source("\"\"\"\n# not a comment\n/* also not a comment */\n\"\"\"\nvalue = 1\n", python)
+    expect counts.lines to be 5
+    expect counts.code to be 5
+    expect counts.comments to be 0
+    expect counts.blanks to be 0
+    set single to tokei_core.count_source("'''\n# not a comment\n'''\n", python)
+    expect single.code to be 3
+    expect single.comments to be 0
+    set raw to tokei_core.count_source("r\"\"\"\n# not a comment\n\"\"\"\n", python)
+    expect raw.code to be 3
+    expect raw.comments to be 0
+    set formatted to tokei_core.count_source("f\"\"\"\n# not a comment\n\"\"\"\n", python)
+    expect formatted.code to be 3
+    expect formatted.comments to be 0
+end
+test "tokei: multi-line template literals hide comment markers"
+    import tokei_core
+    set javascript to tokei_core.language_for_extension("js")
+    set counts to tokei_core.count_source("const text = `\n// not a comment\n/* not a block */\n`;\nlet x = 1;\n", javascript)
+    expect counts.code to be 5
+    expect counts.comments to be 0
+    expect counts.blanks to be 0
+end
+test "tokei: multi-line raw strings hide comment markers"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    set raw to tokei_core.count_source("let text = r#\"\n// not a comment\n/* not a block */\n\"#;\nlet x = 1;\n", rust)
+    expect raw.code to be 5
+    expect raw.comments to be 0
+    set cpp to tokei_core.language_for_extension("cpp")
+    set cpp_raw to tokei_core.count_source("auto text = R\"tag(\n// not a comment\n)tag\";\nint x = 1;\n", cpp)
+    expect cpp_raw.code to be 4
+    expect cpp_raw.comments to be 0
+end
+test "tokei: escaped quotes and unterminated strings keep their state"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    set continued to tokei_core.count_source("let text = \"first \\\n// still string\";\nlet x = 1;\n", rust)
+    expect continued.code to be 3
+    expect continued.comments to be 0
+    set open to tokei_core.count_source("let text = \"\"\"\n// still string\n", rust)
+    expect open.code to be 2
+    expect open.comments to be 0
+end
+test "tokei: rust lifetimes are not string openers"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    set counts to tokei_core.count_source("fn first<'a>(s: &'a str) -> &'a str {\n    // comment\n    s\n}\n", rust)
+    expect counts.lines to be 4
+    expect counts.code to be 3
+    expect counts.comments to be 1
+end
+test "tokei: rust char literals close on the same line"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    set counts to tokei_core.count_source("let a = 'x';\nlet b = '\\'';\nlet c = '\\n';\n// comment\n", rust)
+    expect counts.code to be 3
+    expect counts.comments to be 1
+end
+test "tokei: unterminated single-line strings do not hide the next line"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    set counts to tokei_core.count_source("let s = \"unterminated\n// real comment\nlet t = 1;\n", rust)
+    expect counts.code to be 2
+    expect counts.comments to be 1
+end
+test "tokei: apostrophes in markup and prose are not string delimiters"
+    import tokei_core
+    set html to tokei_core.language_for_extension("html")
+    set html_counts to tokei_core.count_source("<p>It's fine</p>\n<!-- comment -->\n", html)
+    expect html_counts.code to be 1
+    expect html_counts.comments to be 1
+    set markdown to tokei_core.language_for_extension("md")
+    set markdown_counts to tokei_core.count_source("It's fine\n<!-- comment -->\n", markdown)
+    expect markdown_counts.code to be 1
+    expect markdown_counts.comments to be 1
+    set text to tokei_core.language_for_extension("txt")
+    set text_counts to tokei_core.count_source("It's fine\n", text)
+    expect text_counts.code to be 1
+    expect text_counts.comments to be 0
+end
+test "tokei: haskell ocaml and lisp primes are not string openers"
+    import tokei_core
+    set haskell to tokei_core.language_for_extension("hs")
+    set haskell_counts to tokei_core.count_source("foo' x = 1\n-- comment\n", haskell)
+    expect haskell_counts.code to be 1
+    expect haskell_counts.comments to be 1
+    set ocaml to tokei_core.language_for_extension("ml")
+    set ocaml_counts to tokei_core.count_source("let id (x : 'a) = x\n(* comment *)\n", ocaml)
+    expect ocaml_counts.code to be 1
+    expect ocaml_counts.comments to be 1
+    set lisp to tokei_core.language_for_extension("lisp")
+    set lisp_counts to tokei_core.count_source("'(a b)\n; comment\n", lisp)
+    expect lisp_counts.code to be 1
+    expect lisp_counts.comments to be 1
+end
+test "tokei: single quoted strings still hide comments in scripting languages"
+    import tokei_core
+    set python to tokei_core.language_for_extension("py")
+    set counts to tokei_core.count_source("url = 'http://example.com' # trailing\n", python)
+    expect counts.code to be 1
+    expect counts.comments to be 0
+end
 test "tokei: CRLF line endings and blank whitespace are handled"
     import tokei_core
     set rust to tokei_core.language_for_extension("rs")
@@ -204,13 +310,53 @@ end
 test "tokei: count_file skips binary files"
     import tokei_core
     set rust to tokei_core.language_for_extension("rs")
-    set path to "tests/.tokei_binary.rs"
-    files.write(path, "let a = 1;" + bytes.text([0]) + "binary")
-    set counts to tokei_core.count_file(path, rust)
+    set counts to tokei_core.count_file("tests/fixtures/binary/blob.rs", rust)
     expect counts.ok to be no
     expect counts.skipped to be yes
     expect counts.lines to be 0
+end
+test "tokei: whole-file reads enforce a post-read size limit"
+    import tokei_core
+    expect tokei_core.max_file_bytes(0) > 0 to be yes
+    expect tokei_core.exceeds_read_limit("1234", 4) to be no
+    expect tokei_core.exceeds_read_limit("12345", 4) to be yes
+    expect tokei_core.exceeds_read_limit("", 4) to be no
+    expect tokei_core.exceeds_read_limit("12345", 0) to be no
+end
+test "tokei: real read path rejects files over the byte cap"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    set path to "tests/fixtures/tmp-oversized.rs"
+    set chunk to tokei_core.repeat_text("x", 1024)
+    set content to ""
+    set index to 0
+    while index < 8193
+        set content to content + chunk
+        set index to index + 1
+    end
+    files.write(path, content)
+    set counts to tokei_core.count_file(path, rust)
     files.delete(path)
+    expect counts.ok to be no
+    expect counts.skipped to be no
+    expect text.contains(counts.message, "read limit") to be yes
+end
+test "tokei: shadow comparison enforces read limits and a frame budget"
+    import tokei_core
+    set path to "tests/fixtures/tmp-shadow-limit.rs"
+    files.write(path, "12345")
+    expect tokei_core.same_entry_with_limit(path, path, 0, {remaining: 10}, 4) to be no
+    expect tokei_core.same_entry_with_limit(path, path, 0, {remaining: 10}, 5) to be yes
+    files.delete(path)
+    expect tokei_core.same_entry_budget("tests/fixtures/shadow/modules", "tests/fixtures/shadow/modules", 0, {remaining: 0}) to be no
+    expect tokei_core.same_entry_budget("tests/fixtures/shadow/modules", "tests/fixtures/shadow/modules", 0, {remaining: 10}) to be yes
+end
+test "tokei: walker stops at a total directory budget"
+    import tokei_core
+    set walked to tokei_core.walk_directory_budget("tests/fixtures/sample", tokei_core.default_options(), [], [], 1)
+    expect length(walked.errors) to be 1
+    expect text.contains(walked.errors[0].message, "directory budget") to be yes
+    expect length(walked.files) > 0 to be yes
 end
 test "tokei: collect_files walks recursively and skips hidden and ignored dirs"
     import tokei_core
@@ -230,6 +376,30 @@ test "tokei: shadowed module directories are not counted twice"
     expect tokei_core.same_names(["a"], ["b"]) to be no
     expect tokei_core.is_shadowed_source_dir("modules", "modules") to be yes
     expect tokei_core.is_shadowed_source_dir("tests/fixtures/sample", "sample") to be no
+end
+test "tokei: matching module names with different content are not shadowed"
+    import tokei_core
+    expect tokei_core.is_shadowed_source_dir("tests/fixtures/shadow/modules", "modules") to be no
+    set collected to tokei_core.collect_files(["tests/fixtures/shadow"], tokei_core.default_options())
+    expect length(collected.errors) to be 0
+    expect length(collected.files) to be 2
+    expect contains(collected.files, "tests/fixtures/shadow/modules/a.rs") to be yes
+    expect contains(collected.files, "tests/fixtures/shadow/src/modules/a.rs") to be yes
+end
+test "tokei: walker detects alias cycles through ancestor listing signatures"
+    import tokei_core
+    set options to tokei_core.default_options()
+    set options.hidden to yes
+    set walked to tokei_core.walk_directory_budget("tests/fixtures/.cycle", options, [], [], 100)
+    set found to no
+    for each problem in walked.errors
+        if text.contains(problem.message, "directory cycle") is yes then
+            set found to yes
+        end
+    end
+    expect found to be yes
+    expect contains(walked.files, "tests/fixtures/.cycle/root.rs") to be yes
+    expect contains(walked.files, "tests/fixtures/.cycle/dir/back/root.rs") to be no
 end
 test "tokei: build_report totals the sample fixture"
     import tokei_core
@@ -395,12 +565,110 @@ test "tokei: render_files shows one row per source file"
     expect text.contains(screen, "tests/fixtures/sample/nested/lib.py") to be yes
     expect text.contains(screen, "Total") to be yes
 end
+test "tokei: wide numeric columns are never truncated or concatenated"
+    import tokei_core
+    expect tokei_core.pad_left("1234567", 6) to be "1234567"
+    expect length(tokei_core.pad_left("7", 3)) to be 3
+    set report to {files: [{path: "huge.rs", language: "Rust", lines: 1234567, code: 1234567, comments: 12, blanks: 1}], languages: [{name: "Rust", files: 1234567, lines: 1234567, code: 1234567, comments: 12, blanks: 1}], totals: {files: 1234567, lines: 1234567, code: 1234567, comments: 12, blanks: 1}}
+    set file_screen to tokei_core.render_files(report)
+    expect text.contains(file_screen, "1234567") to be yes
+    expect text.contains(file_screen, "12345671234567") to be no
+    set summary_screen to tokei_core.render_summary(report)
+    expect text.contains(summary_screen, "1234567") to be yes
+    expect text.contains(summary_screen, "12345671234567") to be no
+end
 test "tokei: render_report omits the file table by default"
     import tokei_core
     set report to tokei_core.build_report(["tests/fixtures/sample"], tokei_core.default_options())
     set screen to tokei_core.render_report(report, tokei_core.default_options())
     expect text.contains(screen, "main.rs") to be no
     expect text.contains(screen, "Language") to be yes
+end
+test "tokei: sanitize_display replaces control characters and respects the limit"
+    import tokei_core
+    set esc to bytes.text([27])
+    expect tokei_core.sanitize_display("plain", 20) to be "plain"
+    expect tokei_core.sanitize_display(esc + "[31m" + bytes.text([10]) + "x", 20) to be "?[31m?x"
+    expect tokei_core.sanitize_display(bytes.text([9, 13, 127]), 10) to be "???"
+    expect tokei_core.sanitize_display("abcdef", 3) to be "abc"
+    expect tokei_core.sanitize_display("abc", 0) to be "abc"
+end
+test "tokei: sanitize_display replaces unicode control bidi and separator characters"
+    import tokei_core
+    set rlo to bytes.text([226, 128, 174])
+    set lri to bytes.text([226, 129, 166])
+    set rli to bytes.text([226, 129, 167])
+    set fsi to bytes.text([226, 129, 168])
+    set pdi to bytes.text([226, 129, 169])
+    set line_sep to bytes.text([226, 128, 168])
+    set para_sep to bytes.text([226, 128, 169])
+    set nel to bytes.text([194, 133])
+    set csi to bytes.text([194, 155])
+    set zwsp to bytes.text([226, 128, 139])
+    set shy to bytes.text([194, 173])
+    expect tokei_core.sanitize_display("a" + rlo + "b", 0) to be "a?b"
+    expect tokei_core.sanitize_display(nel + csi, 0) to be "??"
+    expect tokei_core.sanitize_display(line_sep + para_sep, 0) to be "??"
+    expect tokei_core.sanitize_display(lri + rli + fsi + pdi, 0) to be "????"
+    expect tokei_core.sanitize_display(zwsp + shy, 0) to be "??"
+end
+test "tokei: json output sanitizes hostile file names and errors"
+    import tokei_core
+    set rlo to bytes.text([226, 128, 174])
+    set line_sep to bytes.text([226, 128, 168])
+    set report to {files: [{path: "safe" + rlo + "name.rs", language: "Rust", lines: 1, code: 1, comments: 0, blanks: 0}], languages: [], totals: {files: 1, lines: 1, code: 1, comments: 0, blanks: 0}, errors: [{path: "bad" + line_sep + "path", message: "oops" + rlo}]}
+    set options to tokei_core.default_options()
+    set options.files to yes
+    set encoded to json.stringify(tokei_core.report_to_json(report, options))
+    expect text.contains(encoded, rlo) to be no
+    expect text.contains(encoded, line_sep) to be no
+    expect text.contains(encoded, "safe?name.rs") to be yes
+    expect text.contains(encoded, "bad?path") to be yes
+    expect text.contains(encoded, "oops?") to be yes
+end
+test "tokei: file rows sanitize hostile ANSI and newline filenames"
+    import tokei_core
+    set esc to bytes.text([27])
+    set nl to bytes.text([10])
+    set hostile to "safe" + esc + "[31m" + nl + "injected.rs"
+    set report to {files: [{path: hostile, language: "Rust", lines: 1, code: 1, comments: 0, blanks: 0}]}
+    set screen to tokei_core.render_files(report)
+    expect text.contains(screen, esc) to be no
+    expect text.contains(screen, "safe?[31m?injected.rs") to be yes
+    expect length(text.split(screen, "\n")) to be 5
+end
+test "tokei: large synthetic file sets are summarised deterministically"
+    import tokei_core
+    set records to []
+    set index to 0
+    while index < 1200
+        set name to "Rust"
+        if index % 3 is 0 then
+            set name to "Python"
+        end
+        if index % 5 is 0 then
+            set name to "JavaScript"
+        end
+        set records to push(records, {path: "file-" + to_text(index), language: name, lines: 4, code: 2, comments: 1, blanks: 1})
+        set index to index + 1
+    end
+    set totals to tokei_core.total_files_impl(records)
+    expect totals.files to be 1200
+    expect totals.lines to be 4800
+    expect totals.code to be 2400
+    expect totals.comments to be 1200
+    expect totals.blanks to be 1200
+    set repeated_totals to tokei_core.total_files_impl(records)
+    expect json.stringify(repeated_totals) to be json.stringify(totals)
+    set summaries to tokei_core.summarize_languages(records)
+    expect length(summaries) to be 3
+    set repeated_summaries to tokei_core.summarize_languages(records)
+    expect json.stringify(repeated_summaries) to be json.stringify(summaries)
+    set summary_total to 0
+    for each summary in summaries
+        set summary_total to summary_total + summary.files
+    end
+    expect summary_total to be 1200
 end
 test "tokei: report_to_json serialises languages and totals"
     import tokei_core
@@ -482,6 +750,12 @@ test "tokei: help and version text describe the CLI"
     expect text.contains(help, "--json") to be yes
     expect text.contains(help, "--languages") to be yes
     expect text.contains(help, "recursively") to be yes
+    expect text.contains(help, tokei_core.version_text(0)) to be yes
+    expect tokei_core.version_text(0) to be "app-tokei 0.1.0"
+    set version_options to tokei_core.parse_args(["--version"])
+    expect version_options.version to be yes
+    set short_version to tokei_core.parse_args(["-V"])
+    expect short_version.version to be yes
 end
 test "tokei: split helpers trim and deduplicate"
     import tokei_core
@@ -511,11 +785,13 @@ end
 test "tokei: unknown extensions are ignored in reports"
     import tokei_core
     set options to tokei_core.default_options()
-    set report to tokei_core.build_report(["tests/fixtures/sample/nested/lib.py"], options)
-    expect report.totals.files to be 1
-    set ignored to tokei_core.build_report(["tests/fixtures/named/Makefile"], options)
-    expect ignored.totals.files to be 1
-    expect ignored.languages[0].name to be "Makefile"
+    set ignored to tokei_core.build_report(["tests/fixtures/mixed/notes.unknown"], options)
+    expect ignored.totals.files to be 0
+    expect ignored.totals.lines to be 0
+    expect ignored.languages to be []
+    expect ignored.errors to be []
+    set known to tokei_core.build_report(["tests/fixtures/sample/nested/lib.py"], options)
+    expect known.totals.files to be 1
 end
 test "tokei: explicit files bypass hidden and ignore filters"
     import tokei_core
@@ -524,4 +800,177 @@ test "tokei: explicit files bypass hidden and ignore filters"
     expect report.totals.lines to be 2
     expect report.totals.comments to be 1
     expect report.totals.code to be 1
+end
+test "tokei: filename lookup is case insensitive"
+    import tokei_core
+    expect tokei_core.language_for_filename("DOCKERFILE").name to be "Dockerfile"
+    expect tokei_core.language_for_filename("MAKEFILE").name to be "Makefile"
+    expect tokei_core.language_for_filename("ContainerFile").name to be "Dockerfile"
+    expect tokei_core.language_for_filename("CMakeLists.txt").name to be "CMake"
+    expect tokei_core.language_for_filename("cmakelists.txt").name to be "CMake"
+    expect tokei_core.language_for_filename("Makefile.old") is nothing to be yes
+    expect tokei_core.language_for_filename(nothing) is nothing to be yes
+end
+test "tokei: newer language extensions resolve"
+    import tokei_core
+    set cases to [["sol", "Solidity"], ["f90", "Fortran"], ["adb", "Ada"], ["vhd", "VHDL"], ["sv", "Verilog"], ["tex", "TeX"], ["elm", "Elm"], ["purs", "PureScript"], ["d", "D"], ["wat", "WebAssembly"], ["rkt", "Racket"], ["gd", "GDScript"], ["cu", "CUDA"], ["glsl", "GLSL"], ["hlsl", "HLSL"], ["vala", "Vala"], ["pas", "Pascal"], ["pro", "Prolog"], ["tcl", "Tcl"], ["awk", "Awk"], ["bat", "Batch"], ["pyx", "Cython"]]
+    for each case in cases
+        expect tokei_core.language_for_extension(case[0]).name to be case[1]
+    end
+end
+test "tokei: language filters accept names extensions and aliases"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    expect tokei_core.language_matches(rust, "Rust") to be yes
+    expect tokei_core.language_matches(rust, "rust") to be yes
+    expect tokei_core.language_matches(rust, "rs") to be yes
+    expect tokei_core.language_matches(rust, "RS") to be yes
+    expect tokei_core.language_matches(rust, "python") to be no
+    set csharp to tokei_core.language_for_extension("cs")
+    expect tokei_core.language_matches(csharp, "csharp") to be yes
+    expect tokei_core.language_matches(csharp, "cs") to be yes
+    set cpp to tokei_core.language_for_extension("cpp")
+    expect tokei_core.language_matches(cpp, "c++") to be yes
+    expect tokei_core.language_matches(cpp, "cpp") to be yes
+    expect tokei_core.language_matches(cpp, "cplusplus") to be yes
+    set go to tokei_core.language_for_extension("go")
+    expect tokei_core.language_matches(go, "golang") to be yes
+    set wasm to tokei_core.language_for_extension("wat")
+    expect tokei_core.language_matches(wasm, "wasm") to be yes
+end
+test "tokei: language filters match whole names only"
+    import tokei_core
+    set c to tokei_core.language_for_extension("c")
+    set cpp to tokei_core.language_for_extension("cpp")
+    set css to tokei_core.language_for_extension("css")
+    expect tokei_core.language_matches(c, "c") to be yes
+    expect tokei_core.language_matches(cpp, "c") to be no
+    expect tokei_core.language_matches(css, "c") to be no
+end
+test "tokei: extension language filters keep only requested languages"
+    import tokei_core
+    set options to tokei_core.default_options()
+    set options.languages to ["rs"]
+    set report to tokei_core.build_report(["tests/fixtures/sample"], options)
+    expect report.totals.files to be 1
+    expect report.totals.lines to be 11
+    expect length(report.languages) to be 1
+    expect report.languages[0].name to be "Rust"
+    set options.languages to ["JS"]
+    set javascript to tokei_core.build_report(["tests/fixtures/sample"], options)
+    expect javascript.totals.files to be 1
+    expect javascript.languages[0].name to be "JavaScript"
+end
+test "tokei: newer language comment syntaxes are counted"
+    import tokei_core
+    set fortran to tokei_core.language_for_extension("f90")
+    set fortran_counts to tokei_core.count_source("! note\nprogram x\nend program\n", fortran)
+    expect fortran_counts.comments to be 1
+    expect fortran_counts.code to be 2
+    set elm to tokei_core.language_for_extension("elm")
+    set elm_counts to tokei_core.count_source("{- outer\n{- inner -}\n-}\nmain = 1\n", elm)
+    expect elm_counts.comments to be 3
+    expect elm_counts.code to be 1
+    set tex to tokei_core.language_for_extension("tex")
+    set tex_counts to tokei_core.count_source("% note\nplain tex line\n", tex)
+    expect tex_counts.comments to be 1
+    expect tex_counts.code to be 1
+    set wasm to tokei_core.language_for_extension("wat")
+    set wasm_counts to tokei_core.count_source("(;\ncomment\n;)\n(module)\n", wasm)
+    expect wasm_counts.comments to be 3
+    expect wasm_counts.code to be 1
+end
+test "tokei: legacy CR-only and mixed newlines are normalised"
+    import tokei_core
+    expect tokei_core.source_lines("a\rb\r") to be ["a", "b"]
+    expect tokei_core.source_lines("a\r\nb\nc") to be ["a", "b", "c"]
+    expect tokei_core.source_lines("a\r\nb\rc") to be ["a", "b", "c"]
+    expect tokei_core.source_lines("a\rb\r\nc\nd") to be ["a", "b", "c", "d"]
+    set python to tokei_core.language_for_extension("py")
+    set counts to tokei_core.count_source("value = 1\r# note\r\r", python)
+    expect counts.lines to be 3
+    expect counts.code to be 1
+    expect counts.comments to be 1
+    expect counts.blanks to be 1
+    set mixed to tokei_core.count_source("value = 1\r\n# note\rpass\r\n", python)
+    expect mixed.lines to be 3
+    expect mixed.code to be 2
+    expect mixed.comments to be 1
+end
+test "tokei: unicode whitespace lines are blank"
+    import tokei_core
+    set rust to tokei_core.language_for_extension("rs")
+    set nbsp to bytes.text([194, 160])
+    set ideographic to bytes.text([227, 128, 128])
+    set counts to tokei_core.count_source("fn main() {}\n" + nbsp + "\n" + ideographic + "\n" + nbsp + ideographic + "\n", rust)
+    expect counts.lines to be 4
+    expect counts.code to be 1
+    expect counts.comments to be 0
+    expect counts.blanks to be 3
+end
+test "tokei: common tool and dependency directories are ignored"
+    import tokei_core
+    set options to tokei_core.default_options()
+    expect tokei_core.is_ignored_name(".venv", options) to be yes
+    expect tokei_core.is_ignored_name("venv", options) to be yes
+    expect tokei_core.is_ignored_name(".idea", options) to be yes
+    expect tokei_core.is_ignored_name(".next", options) to be yes
+    expect tokei_core.is_ignored_name("bower_components", options) to be yes
+    expect tokei_core.is_ignored_name("src", options) to be no
+    set open to tokei_core.default_options()
+    set open.use_ignore to no
+    expect tokei_core.is_ignored_name(".venv", open) to be no
+end
+test "tokei: duplicate targets and paths are counted once"
+    import tokei_core
+    set report to tokei_core.build_report(["tests/fixtures/sample", "tests/fixtures/sample/", "tests/fixtures/sample/main.rs"], tokei_core.default_options())
+    expect report.totals.files to be 3
+    expect report.totals.lines to be 24
+    expect length(tokei_core.deduplicate_files(["a", "a", "./a"])) to be 1
+end
+test "tokei: large path sets are deduplicated without quadratic scans"
+    import tokei_core
+    set paths to []
+    set index to 0
+    while index < 2000
+        set paths to push(paths, "tree/branch-" + to_text(index % 50) + "/file-" + to_text(index) + ".rs")
+        set index to index + 1
+    end
+    set unique to tokei_core.sorted_unique(paths)
+    expect length(unique) to be 2000
+    expect unique[0] to be "tree/branch-0/file-0.rs"
+    expect contains(unique, "tree/branch-49/file-1999.rs") to be yes
+    expect tokei_core.sorted_unique(["b", "a", "b", "a"]) to be ["a", "b"]
+    set ordered to []
+    for each name in ["b", "a", "c", "a"]
+        set ordered to tokei_core.sorted_add(ordered, name)
+    end
+    expect ordered to be ["a", "b", "c"]
+    expect tokei_core.sorted_contains(ordered, "b") to be yes
+    expect tokei_core.sorted_contains(ordered, "z") to be no
+    set doubled to paths
+    set index to 0
+    while index < 1000
+        set doubled to push(doubled, paths[index])
+        set index to index + 1
+    end
+    set deduped to tokei_core.deduplicate_files(doubled)
+    expect length(deduped) to be 2000
+    expect contains(deduped, "tree/branch-49/file-1999.rs") to be yes
+end
+test "tokei: unknown extensions in a directory do not abort the report"
+    import tokei_core
+    set report to tokei_core.build_report(["tests/fixtures/mixed"], tokei_core.default_options())
+    expect report.totals.files to be 1
+    expect report.totals.lines to be 2
+    expect report.languages[0].name to be "Rust"
+    expect report.errors to be []
+end
+test "tokei: module alias does not hide the real source directory"
+    import tokei_core
+    set collected to tokei_core.collect_files(["."], tokei_core.default_options())
+    expect collected.errors to be []
+    expect contains(collected.files, "./src/modules/tokei_core.rb") to be yes
+    expect contains(collected.files, "./src/app-tokei.rb") to be yes
+    expect contains(collected.files, "./modules/tokei_core.rb") to be no
 end

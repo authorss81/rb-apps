@@ -3,21 +3,16 @@ module Tokei
     constant APP_VERSION to "0.1.0"
     constant TABLE_WIDTH to 76
     constant FILE_WIDTH to 94
-    constant DEFAULT_IGNORED to ["node_modules", "target", "vendor", "dist", "build", "coverage", "__pycache__", ".git", ".hg", ".svn"]
+    constant DEFAULT_IGNORED to ["node_modules", "target", "vendor", "dist", "build", "coverage", "__pycache__", ".git", ".hg", ".svn", ".venv", "venv", ".idea", ".vscode", ".gradle", ".next", ".nuxt", "bower_components", "Pods", "DerivedData", ".tox", ".mypy_cache", ".pytest_cache", ".cache"]
+    constant MAX_WALK_DEPTH to 128
+    constant MAX_WALK_DIRECTORIES to 50000
+    constant MAX_SHADOW_FRAMES to 4096
+    constant MAX_FILE_BYTES to 8388608
     to is_whitespace(twc_value)
-        if twc_value is " " then
-            give back yes
+        if twc_value is "" then
+            give back no
         end
-        if twc_value is "\t" then
-            give back yes
-        end
-        if twc_value is "\r" then
-            give back yes
-        end
-        if twc_value is bytes.text([12]) then
-            give back yes
-        end
-        if twc_value is bytes.text([11]) then
+        if text.trim(twc_value) is "" then
             give back yes
         end
         give back no
@@ -29,7 +24,7 @@ module Tokei
         give back {name: lng_name, extensions: lng_extensions, filenames: lng_filenames, line_comments: lng_line_comments, block_comments: lng_blocks}
     end
     to language_definitions()
-        give back [language("Redblue", ["rb"], [], ["//", "#"], [block("/*", "*/", no)]), language("Rust", ["rs"], [], ["//"], [block("/*", "*/", yes)]), language("Python", ["py", "pyw", "pyi"], [], ["#"], []), language("JavaScript", ["js", "jsx", "mjs", "cjs"], [], ["//"], [block("/*", "*/", no)]), language("TypeScript", ["ts", "tsx", "mts", "cts"], [], ["//"], [block("/*", "*/", no)]), language("Go", ["go"], [], ["//"], [block("/*", "*/", no)]), language("C", ["c", "h"], [], ["//"], [block("/*", "*/", no)]), language("C++", ["cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++"], [], ["//"], [block("/*", "*/", no)]), language("Java", ["java"], [], ["//"], [block("/*", "*/", no)]), language("C#", ["cs"], [], ["//"], [block("/*", "*/", no)]), language("Swift", ["swift"], [], ["//"], [block("/*", "*/", yes)]), language("Kotlin", ["kt", "kts"], [], ["//"], [block("/*", "*/", yes)]), language("Scala", ["scala", "sc"], [], ["//"], [block("/*", "*/", yes)]), language("Shell", ["sh", "bash", "zsh", "ksh", "fish"], [".bashrc", ".zshrc", ".profile"], ["#"], []), language("HTML", ["html", "htm", "xhtml"], [], [], [block("<!--", "-->", no)]), language("XML", ["xml", "svg", "xsl", "xslt", "plist"], [], [], [block("<!--", "-->", no)]), language("CSS", ["css"], [], [], [block("/*", "*/", no)]), language("SCSS", ["scss", "sass", "less"], [], ["//"], [block("/*", "*/", no)]), language("JSON", ["json", "jsonl", "geojson"], [], [], []), language("YAML", ["yml", "yaml"], [], ["#"], []), language("TOML", ["toml"], [], ["#"], []), language("Markdown", ["md", "markdown", "mdx"], [], [], [block("<!--", "-->", no)]), language("SQL", ["sql"], [], ["--"], [block("/*", "*/", no)]), language("PHP", ["php", "phtml"], [], ["//", "#"], [block("/*", "*/", no)]), language("Ruby", ["rake", "gemspec"], ["Gemfile", "Rakefile", "Guardfile", "Capfile"], ["#"], [block("=begin", "=end", no)]), language("Lua", ["lua"], [], ["--"], [block("--[[", "]]", no)]), language("Perl", ["pl", "pm"], [], ["#"], []), language("Haskell", ["hs", "lhs"], [], ["--"], [block("{-", "-}", yes)]), language("Elixir", ["ex", "exs"], [], ["#"], []), language("Erlang", ["erl", "hrl"], [], ["%"], []), language("Dart", ["dart"], [], ["//"], [block("/*", "*/", no)]), language("R", ["r"], [], ["#"], []), language("Dockerfile", [], ["Dockerfile", "Containerfile"], ["#"], []), language("Makefile", ["mk", "mak"], ["Makefile", "makefile", "GNUmakefile"], ["#"], []), language("Nix", ["nix"], [], ["#"], [block("/*", "*/", no)]), language("Zig", ["zig"], [], ["//"], []), language("Nim", ["nim"], [], ["#"], [block("#[", "]#", yes)]), language("Protocol Buffers", ["proto"], [], ["//"], [block("/*", "*/", no)]), language("GraphQL", ["graphql", "gql"], [], ["#"], []), language("Vue", ["vue"], [], ["//"], [block("<!--", "-->", no), block("/*", "*/", no)]), language("Svelte", ["svelte"], [], ["//"], [block("<!--", "-->", no), block("/*", "*/", no)]), language("Objective-C", ["m", "mm"], [], ["//"], [block("/*", "*/", no)]), language("Assembly", ["asm", "s"], [], [";", "#"], [block("/*", "*/", no)]), language("PowerShell", ["ps1", "psm1", "psd1"], [], ["#"], [block("<#", "#>", yes)]), language("F#", ["fs", "fsi", "fsx"], [], ["//"], [block("(*", "*)", yes)]), language("OCaml", ["ml", "mli"], [], [], [block("(*", "*)", yes)]), language("Clojure", ["clj", "cljs", "cljc", "edn"], [], [";"], []), language("Lisp", ["lisp", "el", "scm"], [], [";"], []), language("CoffeeScript", ["coffee"], [], ["#"], [block("###", "###", no)]), language("Groovy", ["groovy", "gradle"], [], ["//"], [block("/*", "*/", no)]), language("Julia", ["jl"], [], ["#"], [block("#=", "=#", yes)]), language("Crystal", ["cr"], [], ["#"], []), language("Vim Script", ["vim"], [], ["\""], []), language("HCL", ["tf", "tfvars", "hcl"], [], ["#", "//"], [block("/*", "*/", no)]), language("CMake", ["cmake"], ["CMakeLists.txt"], ["#"], []), language("INI", ["ini", "cfg", "conf"], [], [";", "#"], []), language("CSV", ["csv", "tsv"], [], [], []), language("Text", ["txt"], [], [], [])]
+        give back [language("Redblue", ["rb"], [], ["//", "#"], [block("/*", "*/", no)]), language("Rust", ["rs"], [], ["//"], [block("/*", "*/", yes)]), language("Python", ["py", "pyw", "pyi"], [], ["#"], []), language("JavaScript", ["js", "jsx", "mjs", "cjs"], [], ["//"], [block("/*", "*/", no)]), language("TypeScript", ["ts", "tsx", "mts", "cts"], [], ["//"], [block("/*", "*/", no)]), language("Go", ["go"], [], ["//"], [block("/*", "*/", no)]), language("C", ["c", "h"], [], ["//"], [block("/*", "*/", no)]), language("C++", ["cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++"], [], ["//"], [block("/*", "*/", no)]), language("Java", ["java"], [], ["//"], [block("/*", "*/", no)]), language("C#", ["cs"], [], ["//"], [block("/*", "*/", no)]), language("Swift", ["swift"], [], ["//"], [block("/*", "*/", yes)]), language("Kotlin", ["kt", "kts"], [], ["//"], [block("/*", "*/", yes)]), language("Scala", ["scala", "sc"], [], ["//"], [block("/*", "*/", yes)]), language("Shell", ["sh", "bash", "zsh", "ksh", "fish"], [".bashrc", ".zshrc", ".profile"], ["#"], []), language("HTML", ["html", "htm", "xhtml"], [], [], [block("<!--", "-->", no)]), language("XML", ["xml", "svg", "xsl", "xslt", "plist"], [], [], [block("<!--", "-->", no)]), language("CSS", ["css"], [], [], [block("/*", "*/", no)]), language("SCSS", ["scss", "sass", "less"], [], ["//"], [block("/*", "*/", no)]), language("JSON", ["json", "jsonl", "geojson"], [], [], []), language("YAML", ["yml", "yaml"], [], ["#"], []), language("TOML", ["toml"], [], ["#"], []), language("Markdown", ["md", "markdown", "mdx"], [], [], [block("<!--", "-->", no)]), language("SQL", ["sql"], [], ["--"], [block("/*", "*/", no)]), language("PHP", ["php", "phtml"], [], ["//", "#"], [block("/*", "*/", no)]), language("Ruby", ["rake", "gemspec"], ["Gemfile", "Rakefile", "Guardfile", "Capfile"], ["#"], [block("=begin", "=end", no)]), language("Lua", ["lua"], [], ["--"], [block("--[[", "]]", no)]), language("Perl", ["pl", "pm"], [], ["#"], []), language("Haskell", ["hs", "lhs"], [], ["--"], [block("{-", "-}", yes)]), language("Elixir", ["ex", "exs"], [], ["#"], []), language("Erlang", ["erl", "hrl"], [], ["%"], []), language("Dart", ["dart"], [], ["//"], [block("/*", "*/", no)]), language("R", ["r"], [], ["#"], []), language("Dockerfile", [], ["Dockerfile", "Containerfile"], ["#"], []), language("Makefile", ["mk", "mak"], ["Makefile", "makefile", "GNUmakefile"], ["#"], []), language("Nix", ["nix"], [], ["#"], [block("/*", "*/", no)]), language("Zig", ["zig"], [], ["//"], []), language("Nim", ["nim"], [], ["#"], [block("#[", "]#", yes)]), language("Protocol Buffers", ["proto"], [], ["//"], [block("/*", "*/", no)]), language("GraphQL", ["graphql", "gql"], [], ["#"], []), language("Vue", ["vue"], [], ["//"], [block("<!--", "-->", no), block("/*", "*/", no)]), language("Svelte", ["svelte"], [], ["//"], [block("<!--", "-->", no), block("/*", "*/", no)]), language("Objective-C", ["m", "mm"], [], ["//"], [block("/*", "*/", no)]), language("Assembly", ["asm", "s"], [], [";", "#"], [block("/*", "*/", no)]), language("PowerShell", ["ps1", "psm1", "psd1"], [], ["#"], [block("<#", "#>", yes)]), language("F#", ["fs", "fsi", "fsx"], [], ["//"], [block("(*", "*)", yes)]), language("OCaml", ["ml", "mli"], [], [], [block("(*", "*)", yes)]), language("Clojure", ["clj", "cljs", "cljc", "edn"], [], [";"], []), language("Lisp", ["lisp", "el", "scm"], [], [";"], []), language("CoffeeScript", ["coffee"], [], ["#"], [block("###", "###", no)]), language("Groovy", ["groovy", "gradle"], [], ["//"], [block("/*", "*/", no)]), language("Julia", ["jl"], [], ["#"], [block("#=", "=#", yes)]), language("Crystal", ["cr"], [], ["#"], []), language("Vim Script", ["vim"], [], ["\""], []), language("HCL", ["tf", "tfvars", "hcl"], [], ["#", "//"], [block("/*", "*/", no)]), language("CMake", ["cmake"], ["CMakeLists.txt"], ["#"], []), language("INI", ["ini", "cfg", "conf"], [], [";", "#"], []), language("CSV", ["csv", "tsv"], [], [], []), language("Text", ["txt"], [], [], []), language("Solidity", ["sol"], [], ["//"], [block("/*", "*/", no)]), language("Fortran", ["f", "for", "f90", "f95", "f03", "f08"], [], ["!"], []), language("Ada", ["adb", "ads"], [], ["--"], []), language("VHDL", ["vhd", "vhdl"], [], ["--"], []), language("Verilog", ["v", "sv", "svh"], [], ["//"], [block("/*", "*/", no)]), language("TeX", ["tex", "sty", "cls"], [], ["%"], []), language("Elm", ["elm"], [], ["--"], [block("{-", "-}", yes)]), language("PureScript", ["purs"], [], ["--"], [block("{-", "-}", yes)]), language("D", ["d"], [], ["//"], [block("/*", "*/", no)]), language("WebAssembly", ["wat", "wast"], [], [";;"], [block("(;", ";)", yes)]), language("Racket", ["rkt"], [], [";"], [block("#|", "|#", yes)]), language("GDScript", ["gd"], [], ["#"], []), language("CUDA", ["cu", "cuh"], [], ["//"], [block("/*", "*/", no)]), language("GLSL", ["glsl", "vert", "frag", "geom", "comp"], [], ["//"], [block("/*", "*/", no)]), language("HLSL", ["hlsl"], [], ["//"], [block("/*", "*/", no)]), language("Vala", ["vala"], [], ["//"], [block("/*", "*/", no)]), language("Pascal", ["pas", "pp"], [], ["//"], [block("{", "}", no), block("(*", "*)", no)]), language("Prolog", ["pro"], [], ["%"], [block("/*", "*/", no)]), language("Tcl", ["tcl"], [], ["#"], []), language("Awk", ["awk"], [], ["#"], []), language("Batch", ["bat", "cmd"], [], ["REM", "rem", "::"], []), language("Cython", ["pyx", "pxd"], [], ["#"], [])]
     end
     to starts_at(sts_value, sts_index, sts_prefix)
         if sts_index < 0 then
@@ -62,11 +57,198 @@ module Tokei
         end
         give back nothing
     end
+    to raw_string_open(rso_line, rso_index)
+        if starts_at(rso_line, rso_index, "R\"") is yes then
+            set rso_search to rso_index + 2
+            while rso_search < length(rso_line)
+                if text.slice(rso_line, rso_search, 1) is "(" then
+                    set rso_delimiter to text.slice(rso_line, rso_index + 2, rso_search - rso_index - 2)
+                    give back {close: ")" + rso_delimiter + "\"", open: rso_search - rso_index + 1, raw: yes}
+                end
+                set rso_search to rso_search + 1
+            end
+            give back nothing
+        end
+        set rso_cursor to rso_index
+        if starts_at(rso_line, rso_index, "br\"") is yes then
+            set rso_cursor to rso_index + 2
+        else if starts_at(rso_line, rso_index, "bR\"") is yes then
+            set rso_cursor to rso_index + 2
+        else if starts_at(rso_line, rso_index, "r") is yes and length(rso_line) > rso_index + 1 then
+            if text.slice(rso_line, rso_index + 1, 1) is "#" or text.slice(rso_line, rso_index + 1, 1) is "\"" then
+                set rso_cursor to rso_index + 1
+            else
+                give back nothing
+            end
+        else
+            give back nothing
+        end
+        set rso_hashes to 0
+        while rso_cursor < length(rso_line) and text.slice(rso_line, rso_cursor, 1) is "#"
+            set rso_hashes to rso_hashes + 1
+            set rso_cursor to rso_cursor + 1
+        end
+        if rso_cursor >= length(rso_line) then
+            give back nothing
+        end
+        if text.slice(rso_line, rso_cursor, 1) is not "\"" then
+            give back nothing
+        end
+        set rso_close to "\""
+        set rso_hash_index to 0
+        while rso_hash_index < rso_hashes
+            set rso_close to rso_close + "#"
+            set rso_hash_index to rso_hash_index + 1
+        end
+        give back {close: rso_close, open: rso_cursor - rso_index + 1, raw: yes}
+    end
+    to prefixed_triple_open(pto_line, pto_index)
+        if pto_index > 0 then
+            if text.contains("abcdefghijklmnopqrstuvwxyz0123456789_", text.lowercase(text.slice(pto_line, pto_index - 1, 1))) is yes then
+                give back nothing
+            end
+        end
+        set pto_cursor to pto_index
+        set pto_count to 0
+        while pto_cursor < length(pto_line) and pto_count < 2
+            set pto_ch to text.lowercase(text.slice(pto_line, pto_cursor, 1))
+            if pto_ch is "r" or pto_ch is "b" or pto_ch is "u" or pto_ch is "f" then
+                set pto_cursor to pto_cursor + 1
+                set pto_count to pto_count + 1
+            else
+                set pto_count to 2
+            end
+        end
+        if pto_cursor is pto_index then
+            give back nothing
+        end
+        if starts_at(pto_line, pto_cursor, "\"\"\"") is yes then
+            give back {close: "\"\"\"", open: pto_cursor - pto_index + 3, raw: no, multiline: yes}
+        end
+        if starts_at(pto_line, pto_cursor, "'''") is yes then
+            give back {close: "'''", open: pto_cursor - pto_index + 3, raw: no, multiline: yes}
+        end
+        give back nothing
+    end
+    to char_literal_open(clo_line, clo_index)
+        if text.slice(clo_line, clo_index, 1) is not "'" then
+            give back nothing
+        end
+        set clo_cursor to clo_index + 1
+        if clo_cursor >= length(clo_line) then
+            give back nothing
+        end
+        if text.slice(clo_line, clo_cursor, 1) is "\\" then
+            set clo_cursor to clo_cursor + 1
+            if clo_cursor >= length(clo_line) then
+                give back nothing
+            end
+            set clo_escape to text.slice(clo_line, clo_cursor, 1)
+            if clo_escape is "u" and clo_cursor + 1 < length(clo_line) and text.slice(clo_line, clo_cursor + 1, 1) is "{" then
+                set clo_cursor to clo_cursor + 2
+                while clo_cursor < length(clo_line) and text.slice(clo_line, clo_cursor, 1) is not "}"
+                    set clo_cursor to clo_cursor + 1
+                end
+                if clo_cursor >= length(clo_line) then
+                    give back nothing
+                end
+            else if clo_escape is "x" then
+                set clo_cursor to clo_cursor + 2
+            else
+                set clo_cursor to clo_cursor + 1
+            end
+        else
+            set clo_cursor to clo_cursor + 1
+        end
+        if clo_cursor < length(clo_line) and text.slice(clo_line, clo_cursor, 1) is "'" then
+            give back {close: "'", open: 1, raw: no, multiline: no}
+        end
+        give back nothing
+    end
+    to string_style(sts_language)
+        set sts_name to ""
+        if sts_language is not nothing then
+            set sts_name to text.lowercase(sts_language.name)
+        end
+        set sts_single to "string"
+        set sts_double to yes
+        set sts_backtick to no
+        set sts_triple to no
+        set sts_raw to no
+        if sts_name is "python" or sts_name is "cython" or sts_name is "gdscript" or sts_name is "javascript" or sts_name is "typescript" or sts_name is "coffeescript" or sts_name is "groovy" or sts_name is "rust" or sts_name is "c#" or sts_name is "kotlin" or sts_name is "scala" or sts_name is "swift" or sts_name is "dart" or sts_name is "julia" or sts_name is "elixir" then
+            set sts_triple to yes
+        end
+        if sts_name is "rust" or sts_name is "c++" then
+            set sts_raw to yes
+        end
+        if sts_name is "javascript" or sts_name is "typescript" or sts_name is "coffeescript" or sts_name is "groovy" or sts_name is "go" or sts_name is "perl" or sts_name is "ruby" or sts_name is "shell" then
+            set sts_backtick to yes
+        end
+        if sts_name is "text" or sts_name is "csv" then
+            set sts_single to "none"
+            set sts_double to no
+        else if sts_name is "html" or sts_name is "xml" or sts_name is "markdown" or sts_name is "json" then
+            set sts_single to "none"
+        else if sts_name is "haskell" or sts_name is "clojure" or sts_name is "lisp" or sts_name is "racket" or sts_name is "tex" or sts_name is "swift" or sts_name is "vim script" or sts_name is "webassembly" or sts_name is "batch" then
+            set sts_single to "none"
+        else if sts_name is "rust" or sts_name is "c" or sts_name is "c++" or sts_name is "objective-c" or sts_name is "java" or sts_name is "c#" or sts_name is "go" or sts_name is "kotlin" or sts_name is "scala" or sts_name is "d" or sts_name is "zig" or sts_name is "nim" or sts_name is "vala" or sts_name is "ocaml" or sts_name is "ada" or sts_name is "assembly" or sts_name is "cuda" or sts_name is "glsl" or sts_name is "hlsl" or sts_name is "f#" or sts_name is "vhdl" or sts_name is "julia" or sts_name is "crystal" then
+            set sts_single to "char"
+        end
+        give back {single: sts_single, double: sts_double, backtick: sts_backtick, triple: sts_triple, raw: sts_raw}
+    end
+    to string_open_at(soa_line, soa_index, soa_language)
+        set soa_style to string_style(soa_language)
+        if soa_style.triple is yes then
+            set soa_prefixed to prefixed_triple_open(soa_line, soa_index)
+            if soa_prefixed is not nothing then
+                give back soa_prefixed
+            end
+            if starts_at(soa_line, soa_index, "\"\"\"") is yes then
+                give back {close: "\"\"\"", open: 3, raw: no, multiline: yes}
+            end
+            if starts_at(soa_line, soa_index, "'''") is yes then
+                give back {close: "'''", open: 3, raw: no, multiline: yes}
+            end
+        end
+        if soa_style.raw is yes then
+            set soa_raw to raw_string_open(soa_line, soa_index)
+            if soa_raw is not nothing then
+                set soa_raw.multiline to yes
+                give back soa_raw
+            end
+        end
+        set soa_ch to text.slice(soa_line, soa_index, 1)
+        if soa_ch is "\"" and soa_style.double is yes then
+            give back {close: "\"", open: 1, raw: no, multiline: no}
+        end
+        if soa_ch is "`" and soa_style.backtick is yes then
+            give back {close: "`", open: 1, raw: no, multiline: yes}
+        end
+        if soa_ch is "'" then
+            if soa_style.single is "string" then
+                give back {close: "'", open: 1, raw: no, multiline: no}
+            end
+            if soa_style.single is "char" then
+                give back char_literal_open(soa_line, soa_index)
+            end
+        end
+        give back nothing
+    end
     to scan_line(scl_line, scl_language, scl_state)
         set scl_has_code to no
         set scl_has_comment to no
-        set scl_in_string to ""
-        set scl_escaped to no
+        if scl_state.string is nothing then
+            set scl_state.string to ""
+        end
+        if scl_state.escaped is nothing then
+            set scl_state.escaped to no
+        end
+        if scl_state.raw is nothing then
+            set scl_state.raw to no
+        end
+        if scl_state.multiline is nothing then
+            set scl_state.multiline to no
+        end
         set scl_index to 0
         while scl_index < length(scl_line)
             if scl_state.block is not nothing then
@@ -84,17 +266,35 @@ module Tokei
                 else
                     set scl_index to scl_index + 1
                 end
-            else if scl_in_string is not "" then
+            else if scl_state.string is not "" then
                 set scl_has_code to yes
-                set scl_ch to text.slice(scl_line, scl_index, 1)
-                if scl_escaped is yes then
-                    set scl_escaped to no
-                else if scl_ch is "\\" then
-                    set scl_escaped to yes
-                else if scl_ch is scl_in_string then
-                    set scl_in_string to ""
+                set scl_close to scl_state.string
+                if scl_state.raw is yes then
+                    if starts_at(scl_line, scl_index, scl_close) is yes then
+                        set scl_state.string to ""
+                        set scl_state.raw to no
+                        set scl_state.multiline to no
+                        set scl_index to scl_index + length(scl_close)
+                    else
+                        set scl_index to scl_index + 1
+                    end
+                else
+                    set scl_ch to text.slice(scl_line, scl_index, 1)
+                    if scl_state.escaped is yes then
+                        set scl_state.escaped to no
+                        set scl_index to scl_index + 1
+                    else if starts_at(scl_line, scl_index, scl_close) is yes then
+                        set scl_state.string to ""
+                        set scl_state.escaped to no
+                        set scl_state.multiline to no
+                        set scl_index to scl_index + length(scl_close)
+                    else if scl_ch is "\\" then
+                        set scl_state.escaped to yes
+                        set scl_index to scl_index + 1
+                    else
+                        set scl_index to scl_index + 1
+                    end
                 end
-                set scl_index to scl_index + 1
             else
                 set scl_block to find_block_start(scl_line, scl_index, scl_language)
                 if scl_block is not nothing then
@@ -106,19 +306,31 @@ module Tokei
                     set scl_has_comment to yes
                     set scl_index to length(scl_line)
                 else
-                    set scl_ch to text.slice(scl_line, scl_index, 1)
-                    if scl_ch is "\"" or scl_ch is "'" or scl_ch is "`" then
-                        set scl_in_string to scl_ch
+                    set scl_open to string_open_at(scl_line, scl_index, scl_language)
+                    if scl_open is not nothing then
+                        set scl_state.string to scl_open.close
+                        set scl_state.raw to scl_open.raw
+                        set scl_state.multiline to scl_open.multiline
+                        set scl_state.escaped to no
                         set scl_has_code to yes
-                        set scl_index to scl_index + 1
-                    else if is_whitespace(scl_ch) is yes then
-                        set scl_index to scl_index + 1
+                        set scl_index to scl_index + scl_open.open
                     else
-                        set scl_has_code to yes
-                        set scl_index to scl_index + 1
+                        set scl_ch to text.slice(scl_line, scl_index, 1)
+                        if is_whitespace(scl_ch) is yes then
+                            set scl_index to scl_index + 1
+                        else
+                            set scl_has_code to yes
+                            set scl_index to scl_index + 1
+                        end
                     end
                 end
             end
+        end
+        if scl_state.string is not "" and scl_state.multiline is not yes and scl_state.escaped is not yes then
+            set scl_state.string to ""
+            set scl_state.raw to no
+            set scl_state.multiline to no
+            set scl_state.escaped to no
         end
         give back {has_code: scl_has_code, has_comment: scl_has_comment, state: scl_state}
     end
@@ -138,8 +350,13 @@ module Tokei
         end
         give back stb_value
     end
+    to normalize_newlines(nnl_value)
+        set nnl_value to text.replace(nnl_value, "\r\n", "\n")
+        set nnl_value to text.replace(nnl_value, "\r", "\n")
+        give back nnl_value
+    end
     to source_lines(src_source)
-        set src_source to strip_bom(src_source)
+        set src_source to normalize_newlines(strip_bom(src_source))
         if src_source is "" then
             give back []
         end
@@ -151,7 +368,7 @@ module Tokei
     end
     to count_source(cnt_source, cnt_language)
         set cnt_counts to {lines: 0, code: 0, comments: 0, blanks: 0}
-        set cnt_state to {block: nothing, depth: 0}
+        set cnt_state to {block: nothing, depth: 0, string: "", escaped: no, raw: no, multiline: no}
         for each cnt_line in source_lines(cnt_source)
             set cnt_scan to scan_line(cnt_line, cnt_language, cnt_state)
             set cnt_state to cnt_scan.state
@@ -165,6 +382,32 @@ module Tokei
             end
         end
         give back cnt_counts
+    end
+    to language_aliases()
+        give back [{alias: "csharp", name: "C#"}, {alias: "cplusplus", name: "C++"}, {alias: "cpp", name: "C++"}, {alias: "objc", name: "Objective-C"}, {alias: "objectivec", name: "Objective-C"}, {alias: "golang", name: "Go"}, {alias: "fsharp", name: "F#"}, {alias: "protobuf", name: "Protocol Buffers"}, {alias: "proto3", name: "Protocol Buffers"}, {alias: "shellscript", name: "Shell"}, {alias: "docker", name: "Dockerfile"}, {alias: "make", name: "Makefile"}, {alias: "vimscript", name: "Vim Script"}, {alias: "scheme", name: "Lisp"}, {alias: "wasm", name: "WebAssembly"}]
+    end
+    to language_matches(lgm_language, lgm_filter)
+        if lgm_language is nothing then
+            give back no
+        end
+        set lgm_wanted to text.lowercase(text.trim(to_text(lgm_filter)))
+        if lgm_wanted is "" then
+            give back no
+        end
+        if text.lowercase(lgm_language.name) is lgm_wanted then
+            give back yes
+        end
+        for each lgm_extension in lgm_language.extensions
+            if text.lowercase(lgm_extension) is lgm_wanted then
+                give back yes
+            end
+        end
+        for each lgm_alias in language_aliases()
+            if lgm_alias.alias is lgm_wanted and text.lowercase(lgm_alias.name) is text.lowercase(lgm_language.name) then
+                give back yes
+            end
+        end
+        give back no
     end
     to language_for_extension(lfe_extension)
         if lfe_extension is nothing then
@@ -184,9 +427,13 @@ module Tokei
         give back nothing
     end
     to language_for_filename(lff_filename)
+        if lff_filename is nothing then
+            give back nothing
+        end
+        set lff_wanted to text.lowercase(to_text(lff_filename))
         for each lff_language in language_definitions()
             for each lff_candidate in lff_language.filenames
-                if lff_candidate is lff_filename then
+                if text.lowercase(lff_candidate) is lff_wanted then
                     give back lff_language
                 end
             end
@@ -201,12 +448,24 @@ module Tokei
         end
         give back language_for_extension(path.extension(lfp_filename))
     end
+    to exceeds_read_limit(exl_source, exl_limit)
+        if exl_limit <= 0 then
+            give back no
+        end
+        give back length(bytes.from_text(exl_source)) > exl_limit
+    end
+    to max_file_bytes(mfb_marker)
+        give back MAX_FILE_BYTES
+    end
     to count_file(cnf_path, cnf_language)
         set cnf_source to ""
         try
             set cnf_source to files.read(cnf_path)
         catch error of Error cnf_problem
             give back {ok: no, skipped: no, path: cnf_path, language: cnf_language.name, lines: 0, code: 0, comments: 0, blanks: 0, message: "cannot read " + cnf_path + ": " + cnf_problem.message}
+        end
+        if exceeds_read_limit(cnf_source, MAX_FILE_BYTES) is yes then
+            give back {ok: no, skipped: no, path: cnf_path, language: cnf_language.name, lines: 0, code: 0, comments: 0, blanks: 0, message: "file exceeds " + to_text(MAX_FILE_BYTES) + " byte read limit; streaming unavailable"}
         end
         if text.contains(cnf_source, bytes.text([0])) is yes then
             give back {ok: no, skipped: yes, path: cnf_path, language: cnf_language.name, lines: 0, code: 0, comments: 0, blanks: 0, message: "binary file skipped"}
@@ -242,14 +501,100 @@ module Tokei
         end
         give back no
     end
-    to sorted_unique(sun_values)
-        set sun_result to []
-        for each sun_value in sort(sun_values)
-            if contains(sun_result, sun_value) is no then
-                set sun_result to push(sun_result, sun_value)
+    to text_compare(tcp_left, tcp_right)
+        if tcp_left is tcp_right then
+            give back 0
+        end
+        set tcp_pair to sort([tcp_left, tcp_right])
+        if tcp_pair[0] is tcp_left then
+            give back -1
+        end
+        give back 1
+    end
+    to sorted_insert_index(sii_values, sii_target)
+        set sii_low to 0
+        set sii_high to length(sii_values)
+        while sii_low < sii_high
+            set sii_mid to math.floor((sii_low + sii_high) / 2)
+            if text_compare(sii_values[sii_mid], sii_target) < 0 then
+                set sii_low to sii_mid + 1
+            else
+                set sii_high to sii_mid
             end
         end
+        give back sii_low
+    end
+    to sorted_contains(scr_values, scr_target)
+        set scr_index to sorted_insert_index(scr_values, scr_target)
+        if scr_index < length(scr_values) then
+            if scr_values[scr_index] is scr_target then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to sorted_add(sad_values, sad_target)
+        set sad_index to sorted_insert_index(sad_values, sad_target)
+        if sad_index < length(sad_values) then
+            if sad_values[sad_index] is sad_target then
+                give back sad_values
+            end
+        end
+        set sad_result to []
+        set sad_cursor to 0
+        set sad_inserted to no
+        while sad_cursor < length(sad_values)
+            if sad_inserted is no and sad_cursor is sad_index then
+                set sad_result to push(sad_result, sad_target)
+                set sad_inserted to yes
+            end
+            set sad_result to push(sad_result, sad_values[sad_cursor])
+            set sad_cursor to sad_cursor + 1
+        end
+        if sad_inserted is no then
+            set sad_result to push(sad_result, sad_target)
+        end
+        give back sad_result
+    end
+    to sorted_unique(sun_values)
+        set sun_sorted to sort(sun_values)
+        set sun_result to []
+        set sun_last to nothing
+        set sun_index to 0
+        while sun_index < length(sun_sorted)
+            set sun_value to sun_sorted[sun_index]
+            if sun_last is nothing or sun_value is not sun_last then
+                set sun_result to push(sun_result, sun_value)
+                set sun_last to sun_value
+            end
+            set sun_index to sun_index + 1
+        end
         give back sun_result
+    end
+    to deduplicate_files(ddf_paths)
+        set ddf_ordered to sorted_unique(ddf_paths)
+        set ddf_pairs to []
+        set ddf_index to 0
+        while ddf_index < length(ddf_ordered)
+            set ddf_pairs to push(ddf_pairs, {key: to_text(path.resolve(ddf_ordered[ddf_index])), path: ddf_ordered[ddf_index], order: ddf_index})
+            set ddf_index to ddf_index + 1
+        end
+        set ddf_pairs to sort(ddf_pairs, "order")
+        set ddf_pairs to sort(ddf_pairs, "key")
+        set ddf_kept to []
+        set ddf_last to nothing
+        for each ddf_pair in ddf_pairs
+            if ddf_last is nothing or ddf_pair.key is not ddf_last then
+                set ddf_kept to push(ddf_kept, {order: ddf_pair.order, path: ddf_pair.path})
+                set ddf_last to ddf_pair.key
+            end
+        end
+        set ddf_kept to sort(ddf_kept, "order")
+        set ddf_result to []
+        for each ddf_entry in ddf_kept
+            set ddf_result to push(ddf_result, ddf_entry.path)
+        end
+        give back ddf_result
     end
     to same_names(smn_left, smn_right)
         if length(smn_left) is not length(smn_right) then
@@ -261,6 +606,71 @@ module Tokei
             end
         end
         give back yes
+    end
+    to same_entry_with_limit(sme_left, sme_right, sme_depth, sme_budget, sme_limit)
+        if sme_depth > 16 then
+            give back no
+        end
+        if sme_budget.remaining <= 0 then
+            give back no
+        end
+        set sme_budget.remaining to sme_budget.remaining - 1
+        set sme_left_names to nothing
+        set sme_right_names to nothing
+        try
+            set sme_left_names to sort(path.list(sme_left))
+        catch error of Error sme_problem
+            set sme_left_names to nothing
+        end
+        try
+            set sme_right_names to sort(path.list(sme_right))
+        catch error of Error sme_problem
+            set sme_right_names to nothing
+        end
+        if sme_left_names is nothing and sme_right_names is nothing then
+            set sme_left_text to nothing
+            set sme_right_text to nothing
+            try
+                set sme_left_text to files.read(sme_left)
+            catch error of Error sme_problem
+                set sme_left_text to nothing
+            end
+            if sme_left_text is not nothing and exceeds_read_limit(sme_left_text, sme_limit) is yes then
+                give back no
+            end
+            try
+                set sme_right_text to files.read(sme_right)
+            catch error of Error sme_problem
+                set sme_right_text to nothing
+            end
+            if sme_right_text is not nothing and exceeds_read_limit(sme_right_text, sme_limit) is yes then
+                give back no
+            end
+            if sme_left_text is nothing or sme_right_text is nothing then
+                give back no
+            end
+            give back sme_left_text is sme_right_text
+        end
+        if sme_left_names is nothing or sme_right_names is nothing then
+            give back no
+        end
+        if same_names(sme_left_names, sme_right_names) is no then
+            give back no
+        end
+        for each sme_name in sme_left_names
+            set sme_left_child to to_text(path.join(sme_left, sme_name))
+            set sme_right_child to to_text(path.join(sme_right, sme_name))
+            if same_entry_with_limit(sme_left_child, sme_right_child, sme_depth + 1, sme_budget, sme_limit) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to same_entry(sme_left, sme_right, sme_depth)
+        give back same_entry_with_limit(sme_left, sme_right, sme_depth, {remaining: MAX_SHADOW_FRAMES}, MAX_FILE_BYTES)
+    end
+    to same_entry_budget(sme_left, sme_right, sme_depth, sme_budget)
+        give back same_entry_with_limit(sme_left, sme_right, sme_depth, sme_budget, MAX_FILE_BYTES)
     end
     to is_shadowed_source_dir(shd_full, shd_name)
         if shd_name is not "modules" then
@@ -274,62 +684,78 @@ module Tokei
         if files.exists(shd_candidate) is no then
             give back no
         end
-        set shd_outer to nothing
-        set shd_inner to nothing
-        try
-            set shd_outer to sort(path.list(shd_full))
-        catch error of Error shd_problem
-            set shd_outer to nothing
-        end
-        try
-            set shd_inner to sort(path.list(shd_candidate))
-        catch error of Error shd_problem
-            set shd_inner to nothing
-        end
-        if shd_outer is nothing or shd_inner is nothing then
-            give back no
-        end
-        give back same_names(shd_outer, shd_inner)
+        give back same_entry(shd_full, shd_candidate, 0)
     end
-    to walk_directory(wdr_root, wdr_options, wdr_files, wdr_errors)
-        set wdr_stack to [wdr_root]
+    to walk_directory_budget(wdr_root, wdr_options, wdr_files, wdr_errors, wdr_limit)
+        set wdr_stack to [{path: wdr_root, depth: 0, ancestors: [], signatures: []}]
+        set wdr_seen to [to_text(path.resolve(wdr_root))]
+        set wdr_visited to 0
         while length(wdr_stack) > 0
-            set wdr_current to wdr_stack[length(wdr_stack) - 1]
+            if wdr_visited >= wdr_limit then
+                set wdr_errors to push(wdr_errors, {path: wdr_root, message: "maximum directory budget reached"})
+                give back {files: wdr_files, errors: wdr_errors}
+            end
+            set wdr_visited to wdr_visited + 1
+            set wdr_frame to wdr_stack[length(wdr_stack) - 1]
             set wdr_stack to without_last(wdr_stack)
+            set wdr_current to wdr_frame.path
             set wdr_names to []
             try
                 set wdr_names to sort(path.list(wdr_current))
             catch error of Error wdr_problem
                 set wdr_errors to push(wdr_errors, {path: wdr_current, message: wdr_problem.message})
             end
-            for each wdr_name in wdr_names
-                set wdr_full to to_text(path.join(wdr_current, wdr_name))
-                set wdr_skip to no
-                if is_hidden_name(wdr_name) is yes and wdr_options.hidden is no then
-                    set wdr_skip to yes
-                end
-                if is_ignored_name(wdr_name, wdr_options) is yes then
-                    set wdr_skip to yes
-                end
-                if is_excluded_path(wdr_full, wdr_name, wdr_options) is yes then
-                    set wdr_skip to yes
-                end
-                if wdr_skip is no then
-                    set wdr_child to nothing
-                    try
-                        set wdr_child to path.list(wdr_full)
-                    catch error of Error wdr_problem
-                        set wdr_child to nothing
+            set wdr_signature to text.join(wdr_names, "\n")
+            set wdr_next_ancestors to push(wdr_frame.ancestors, to_text(path.resolve(wdr_current)))
+            set wdr_child_signatures to push(wdr_frame.signatures, wdr_signature)
+            set wdr_cycle to no
+            if length(wdr_names) > 0 and contains(wdr_frame.signatures, wdr_signature) is yes then
+                set wdr_errors to push(wdr_errors, {path: wdr_current, message: "directory cycle detected"})
+                set wdr_cycle to yes
+            end
+            if wdr_cycle is no then
+                for each wdr_name in wdr_names
+                    set wdr_full to to_text(path.join(wdr_current, wdr_name))
+                    set wdr_skip to no
+                    if is_hidden_name(wdr_name) is yes and wdr_options.hidden is no then
+                        set wdr_skip to yes
                     end
-                    if wdr_child is nothing then
-                        set wdr_files to push(wdr_files, wdr_full)
-                    else if is_shadowed_source_dir(wdr_full, wdr_name) is no then
-                        set wdr_stack to push(wdr_stack, wdr_full)
+                    if is_ignored_name(wdr_name, wdr_options) is yes then
+                        set wdr_skip to yes
+                    end
+                    if is_excluded_path(wdr_full, wdr_name, wdr_options) is yes then
+                        set wdr_skip to yes
+                    end
+                    if wdr_skip is no then
+                        set wdr_child to nothing
+                        try
+                            set wdr_child to path.list(wdr_full)
+                        catch error of Error wdr_problem
+                            set wdr_child to nothing
+                        end
+                        if wdr_child is nothing then
+                            set wdr_files to push(wdr_files, wdr_full)
+                        else
+                            set wdr_resolved to to_text(path.resolve(wdr_full))
+                            if contains(wdr_frame.ancestors, wdr_resolved) is yes then
+                                set wdr_errors to push(wdr_errors, {path: wdr_full, message: "directory cycle detected"})
+                            else if is_shadowed_source_dir(wdr_full, wdr_name) is no and sorted_contains(wdr_seen, wdr_resolved) is no then
+                                set wdr_seen to sorted_add(wdr_seen, wdr_resolved)
+                                if wdr_frame.depth >= MAX_WALK_DEPTH then
+                                    set wdr_errors to push(wdr_errors, {path: wdr_full, message: "maximum walk depth reached"})
+                                else
+                                    set wdr_stack to push(wdr_stack, {path: wdr_full, depth: wdr_frame.depth + 1, ancestors: wdr_next_ancestors, signatures: wdr_child_signatures})
+                                end
+                            end
+                        end
                     end
                 end
             end
         end
         give back {files: wdr_files, errors: wdr_errors}
+    end
+    to walk_directory(wdr_root, wdr_options, wdr_files, wdr_errors)
+        give back walk_directory_budget(wdr_root, wdr_options, wdr_files, wdr_errors, MAX_WALK_DIRECTORIES)
     end
     to collect_files(clt_targets, clt_options)
         set clt_files to []
@@ -355,14 +781,14 @@ module Tokei
                 end
             end
         end
-        give back {files: sorted_unique(clt_files), errors: clt_errors}
+        give back {files: deduplicate_files(clt_files), errors: clt_errors}
     end
     to language_allowed(lga_language, lga_options)
         if length(lga_options.languages) is 0 then
             give back yes
         end
         for each lga_name in lga_options.languages
-            if text.lowercase(lga_name) is text.lowercase(lga_language.name) then
+            if language_matches(lga_language, lga_name) is yes then
                 give back yes
             end
         end
@@ -485,37 +911,188 @@ module Tokei
         if pdl_width <= 0 then
             give back ""
         end
-        set pdl_shortened to pdl_value
-        if length(pdl_value) > pdl_width then
-            set pdl_shortened to text.slice(pdl_value, 0, pdl_width)
+        give back text.align(to_text(pdl_value), pdl_width, "right")
+    end
+    to widest_number(wdn_records, wdn_field, wdn_min)
+        set wdn_widest to 0
+        for each wdn_record in wdn_records
+            set wdn_size to length(to_text(field_value(wdn_record, wdn_field)))
+            if wdn_size > wdn_widest then
+                set wdn_widest to wdn_size
+            end
         end
-        give back text.align(pdl_shortened, pdl_width, "right")
+        if wdn_widest >= wdn_min then
+            give back wdn_widest + 1
+        end
+        give back wdn_min
+    end
+    to codepoint_of(cpo_bytes)
+        if is_list(cpo_bytes) is no then
+            give back 0
+        end
+        set cpo_count to length(cpo_bytes)
+        if cpo_count <= 0 then
+            give back 0
+        end
+        if cpo_count is 1 then
+            give back cpo_bytes[0]
+        end
+        if cpo_count is 2 then
+            give back cpo_bytes[0] % 32 * 64 + cpo_bytes[1] % 64
+        end
+        if cpo_count is 3 then
+            give back cpo_bytes[0] % 16 * 4096 + cpo_bytes[1] % 64 * 64 + cpo_bytes[2] % 64
+        end
+        if cpo_count is 4 then
+            give back cpo_bytes[0] % 8 * 262144 + cpo_bytes[1] % 64 * 4096 + cpo_bytes[2] % 64 * 64 + cpo_bytes[3] % 64
+        end
+        give back 0
+    end
+    to is_unsafe_codepoint(iuc_code)
+        if is_number(iuc_code) is no then
+            give back yes
+        end
+        set iuc_code to math.floor(iuc_code)
+        if iuc_code < 32 then
+            give back yes
+        end
+        if iuc_code is 127 then
+            give back yes
+        end
+        if iuc_code >= 128 and iuc_code <= 159 then
+            give back yes
+        end
+        if iuc_code is 173 then
+            give back yes
+        end
+        if iuc_code >= 1536 and iuc_code <= 1541 then
+            give back yes
+        end
+        if iuc_code is 1564 then
+            give back yes
+        end
+        if iuc_code is 1757 then
+            give back yes
+        end
+        if iuc_code is 1807 then
+            give back yes
+        end
+        if iuc_code >= 2192 and iuc_code <= 2193 then
+            give back yes
+        end
+        if iuc_code is 2274 then
+            give back yes
+        end
+        if iuc_code >= 6155 and iuc_code <= 6158 then
+            give back yes
+        end
+        if iuc_code >= 8203 and iuc_code <= 8207 then
+            give back yes
+        end
+        if iuc_code >= 8232 and iuc_code <= 8238 then
+            give back yes
+        end
+        if iuc_code >= 8288 and iuc_code <= 8292 then
+            give back yes
+        end
+        if iuc_code >= 8294 and iuc_code <= 8303 then
+            give back yes
+        end
+        if iuc_code is 65279 then
+            give back yes
+        end
+        if iuc_code >= 65529 and iuc_code <= 65531 then
+            give back yes
+        end
+        if iuc_code is 69821 or iuc_code is 69837 then
+            give back yes
+        end
+        if iuc_code >= 78896 and iuc_code <= 78911 then
+            give back yes
+        end
+        if iuc_code >= 113824 and iuc_code <= 113827 then
+            give back yes
+        end
+        if iuc_code >= 119155 and iuc_code <= 119162 then
+            give back yes
+        end
+        if iuc_code is 917505 then
+            give back yes
+        end
+        if iuc_code >= 917536 and iuc_code <= 917631 then
+            give back yes
+        end
+        give back no
+    end
+    to sanitize_display(snd_value, snd_max)
+        set snd_value to to_text(snd_value)
+        set snd_out to ""
+        set snd_index to 0
+        while snd_index < length(snd_value)
+            set snd_char to text.slice(snd_value, snd_index, 1)
+            if is_unsafe_codepoint(codepoint_of(bytes.from_text(snd_char))) is yes then
+                set snd_out to snd_out + "?"
+            else
+                set snd_out to snd_out + snd_char
+            end
+            set snd_index to snd_index + 1
+        end
+        if snd_max > 0 then
+            if length(snd_out) > snd_max then
+                set snd_out to text.slice(snd_out, 0, snd_max)
+            end
+        end
+        give back snd_out
     end
     to render_summary(rnd_report)
-        set rnd_bar to repeat_text("=", TABLE_WIDTH)
-        set rnd_thin to repeat_text("-", TABLE_WIDTH)
+        set rnd_records to []
+        for each rnd_language in rnd_report.languages
+            set rnd_records to push(rnd_records, rnd_language)
+        end
+        set rnd_records to push(rnd_records, rnd_report.totals)
+        set rnd_files_width to widest_number(rnd_records, "files", 8)
+        set rnd_lines_width to widest_number(rnd_records, "lines", 10)
+        set rnd_code_width to widest_number(rnd_records, "code", 10)
+        set rnd_comments_width to widest_number(rnd_records, "comments", 10)
+        set rnd_blanks_width to widest_number(rnd_records, "blanks", 10)
+        set rnd_width to TABLE_WIDTH
+        set rnd_needed to 20 + rnd_files_width + rnd_lines_width + rnd_code_width + rnd_comments_width + rnd_blanks_width
+        if rnd_needed > rnd_width then
+            set rnd_width to rnd_needed
+        end
+        set rnd_bar to repeat_text("=", rnd_width)
+        set rnd_thin to repeat_text("-", rnd_width)
         set rnd_lines to []
         set rnd_lines to push(rnd_lines, rnd_bar)
-        set rnd_lines to push(rnd_lines, pad_right("Language", 20) + pad_left("Files", 8) + pad_left("Lines", 10) + pad_left("Code", 10) + pad_left("Comments", 10) + pad_left("Blanks", 10))
+        set rnd_lines to push(rnd_lines, pad_right("Language", 20) + pad_left("Files", rnd_files_width) + pad_left("Lines", rnd_lines_width) + pad_left("Code", rnd_code_width) + pad_left("Comments", rnd_comments_width) + pad_left("Blanks", rnd_blanks_width))
         set rnd_lines to push(rnd_lines, rnd_bar)
         for each rnd_language in rnd_report.languages
-            set rnd_lines to push(rnd_lines, pad_right(rnd_language.name, 20) + pad_left(to_text(rnd_language.files), 8) + pad_left(to_text(rnd_language.lines), 10) + pad_left(to_text(rnd_language.code), 10) + pad_left(to_text(rnd_language.comments), 10) + pad_left(to_text(rnd_language.blanks), 10))
+            set rnd_lines to push(rnd_lines, pad_right(rnd_language.name, 20) + pad_left(to_text(rnd_language.files), rnd_files_width) + pad_left(to_text(rnd_language.lines), rnd_lines_width) + pad_left(to_text(rnd_language.code), rnd_code_width) + pad_left(to_text(rnd_language.comments), rnd_comments_width) + pad_left(to_text(rnd_language.blanks), rnd_blanks_width))
         end
         set rnd_lines to push(rnd_lines, rnd_thin)
         set rnd_totals to rnd_report.totals
-        set rnd_lines to push(rnd_lines, pad_right("Total", 20) + pad_left(to_text(rnd_totals.files), 8) + pad_left(to_text(rnd_totals.lines), 10) + pad_left(to_text(rnd_totals.code), 10) + pad_left(to_text(rnd_totals.comments), 10) + pad_left(to_text(rnd_totals.blanks), 10))
+        set rnd_lines to push(rnd_lines, pad_right("Total", 20) + pad_left(to_text(rnd_totals.files), rnd_files_width) + pad_left(to_text(rnd_totals.lines), rnd_lines_width) + pad_left(to_text(rnd_totals.code), rnd_code_width) + pad_left(to_text(rnd_totals.comments), rnd_comments_width) + pad_left(to_text(rnd_totals.blanks), rnd_blanks_width))
         set rnd_lines to push(rnd_lines, rnd_bar)
         give back text.join(rnd_lines, "\n")
     end
     to render_files(rnd_report)
-        set rnd_bar to repeat_text("=", FILE_WIDTH)
-        set rnd_thin to repeat_text("-", FILE_WIDTH)
+        set rnd_lines_width to widest_number(rnd_report.files, "lines", 6)
+        set rnd_code_width to widest_number(rnd_report.files, "code", 6)
+        set rnd_comments_width to widest_number(rnd_report.files, "comments", 9)
+        set rnd_blanks_width to widest_number(rnd_report.files, "blanks", 7)
+        set rnd_width to FILE_WIDTH
+        set rnd_needed to 50 + 16 + rnd_lines_width + rnd_code_width + rnd_comments_width + rnd_blanks_width
+        if rnd_needed > rnd_width then
+            set rnd_width to rnd_needed
+        end
+        set rnd_bar to repeat_text("=", rnd_width)
+        set rnd_thin to repeat_text("-", rnd_width)
         set rnd_lines to []
         set rnd_lines to push(rnd_lines, rnd_bar)
-        set rnd_lines to push(rnd_lines, pad_right("File", 50) + pad_right("Language", 16) + pad_left("Lines", 6) + pad_left("Code", 6) + pad_left("Comments", 9) + pad_left("Blanks", 7))
+        set rnd_lines to push(rnd_lines, pad_right("File", 50) + pad_right("Language", 16) + pad_left("Lines", rnd_lines_width) + pad_left("Code", rnd_code_width) + pad_left("Comments", rnd_comments_width) + pad_left("Blanks", rnd_blanks_width))
         set rnd_lines to push(rnd_lines, rnd_bar)
         for each rnd_file in sort(rnd_report.files, "path")
-            set rnd_lines to push(rnd_lines, pad_right(rnd_file.path, 50) + pad_right(rnd_file.language, 16) + pad_left(to_text(rnd_file.lines), 6) + pad_left(to_text(rnd_file.code), 6) + pad_left(to_text(rnd_file.comments), 9) + pad_left(to_text(rnd_file.blanks), 7))
+            set rnd_lines to push(rnd_lines, pad_right(sanitize_display(rnd_file.path, 0), 50) + pad_right(rnd_file.language, 16) + pad_left(to_text(rnd_file.lines), rnd_lines_width) + pad_left(to_text(rnd_file.code), rnd_code_width) + pad_left(to_text(rnd_file.comments), rnd_comments_width) + pad_left(to_text(rnd_file.blanks), rnd_blanks_width))
         end
         set rnd_lines to push(rnd_lines, rnd_bar)
         give back text.join(rnd_lines, "\n")
@@ -526,20 +1103,28 @@ module Tokei
         end
         give back render_summary(rnd_report)
     end
+    to sanitize_errors(ser_errors)
+        set ser_result to []
+        for each ser_error in ser_errors
+            set ser_result to push(ser_result, {path: sanitize_display(ser_error.path, 0), message: sanitize_display(ser_error.message, 0)})
+        end
+        give back ser_result
+    end
     to report_to_json(rpt_report, rpt_options)
         set rpt_languages to []
         for each rpt_language in rpt_report.languages
             set rpt_languages to push(rpt_languages, {name: rpt_language.name, files: rpt_language.files, lines: rpt_language.lines, code: rpt_language.code, comments: rpt_language.comments, blanks: rpt_language.blanks})
         end
         set rpt_totals to {files: rpt_report.totals.files, lines: rpt_report.totals.lines, code: rpt_report.totals.code, comments: rpt_report.totals.comments, blanks: rpt_report.totals.blanks}
+        set rpt_errors to sanitize_errors(rpt_report.errors)
         if rpt_options.files is yes then
             set rpt_files to []
             for each rpt_file in sort(rpt_report.files, "path")
-                set rpt_files to push(rpt_files, {path: rpt_file.path, language: rpt_file.language, lines: rpt_file.lines, code: rpt_file.code, comments: rpt_file.comments, blanks: rpt_file.blanks})
+                set rpt_files to push(rpt_files, {path: sanitize_display(rpt_file.path, 0), language: rpt_file.language, lines: rpt_file.lines, code: rpt_file.code, comments: rpt_file.comments, blanks: rpt_file.blanks})
             end
-            give back {languages: rpt_languages, totals: rpt_totals, files: rpt_files, errors: rpt_report.errors}
+            give back {languages: rpt_languages, totals: rpt_totals, files: rpt_files, errors: rpt_errors}
         end
-        give back {languages: rpt_languages, totals: rpt_totals, errors: rpt_report.errors}
+        give back {languages: rpt_languages, totals: rpt_totals, errors: rpt_errors}
     end
     to default_options()
         give back {json: no, files: no, hidden: no, use_ignore: yes, help: no, version: no, sort_field: "code", sort_desc: yes, languages: [], excludes: [], targets: []}
@@ -641,6 +1226,9 @@ module Tokei
         end
         give back par_options
     end
+    to version_text(vtx_marker)
+        give back APP_NAME + " " + APP_VERSION
+    end
     to help_text(hlt_marker)
         give back APP_NAME + " " + APP_VERSION + " - fast code statistics by language\n\nUsage:\n  rb run src/app-tokei.rb [options] [paths]\n\nOptions:\n  --files              show a per-file table\n  --json               print the report as JSON\n  --languages LIST     only count comma-separated languages (for example rust,python)\n  --exclude LIST       skip comma-separated file or directory names\n  --hidden             include hidden files and directories\n  --no-ignore          include default ignored directories such as node_modules and target\n  --sort FIELD         sort by files, lines, code, comments, blanks, or name\n  --asc, --desc        sort ascending or descending\n  -h, --help           show this help\n  -V, --version        show the version\n\nPaths default to the current directory. Directories are scanned recursively."
     end
@@ -651,12 +1239,12 @@ module Tokei
             give back nothing
         end
         if mna_options.version is yes then
-            say APP_NAME + " " + APP_VERSION
+            say version_text(0)
             give back nothing
         end
         set mna_report to build_report(mna_options.targets, mna_options)
         for each mna_problem in mna_report.errors
-            console.error(APP_NAME + ": " + mna_problem.path + ": " + mna_problem.message)
+            console.error(APP_NAME + ": " + sanitize_display(mna_problem.path, 0) + ": " + sanitize_display(mna_problem.message, 0))
         end
         if mna_options.json is yes then
             say json.stringify(report_to_json(mna_report, mna_options))
