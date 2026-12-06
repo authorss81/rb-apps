@@ -1,0 +1,4 @@
+[package]
+name = "app-dust"
+version = "0.1.0"
+description = "Disk usage analyzer with a tree view, depth limits and proportional size bars"
