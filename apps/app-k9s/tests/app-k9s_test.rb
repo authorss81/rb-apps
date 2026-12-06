@@ -528,3 +528,150 @@ test "k9s: load_pod_log falls back to the API transport"
     expect loaded.entries[0].message to be "from-api"
     expect loaded.entries[0].level to be "INFO"
 end
+test "k9s: kubeconfig paths flow maps data fields and token files"
+    import app_k9s_core
+    expect app_k9s_core.kubeconfig_paths("a:b::c") to be ["a", "b", "c"]
+    set first_path to "/tmp/app-k9s-kube-one.yaml"
+    set second_path to "/tmp/app-k9s-kube-two.yaml"
+    set token_path to "/tmp/app-k9s-token.txt"
+    set first to "current-context: one\nclusters:\n- name: c1\n  cluster: {server: https://c1.example:6443, insecure-skip-tls-verify: true, certificate-authority-data: ca-one}\ncontexts:\n- name: one\n  context: {cluster: c1, user: u1, namespace: team-a}\nusers:\n- name: u1\n  user:\n    token: tok-one\n"
+    set second to "clusters:\n- name: c2\n  cluster:\n    server: https://c2.example:6443\n    proxy-url: http://proxy.example\ncontexts:\n- name: two\n  context:\n    cluster: c2\n    user: u2\nusers:\n- name: u2\n  user:\n    tokenFile: " + token_path + "\n    client-certificate-data: cert-two\n    client-key-data: key-two\n"
+    files.write(first_path, first)
+    files.write(second_path, second)
+    files.write(token_path, "  secret-token\n")
+    set merged to app_k9s_core.load_kubeconfigs([first_path, second_path])
+    expect merged.ok to be yes
+    expect merged.config.current_context to be "one"
+    expect length(merged.config.clusters) to be 2
+    expect length(merged.config.contexts) to be 2
+    expect length(merged.config.users) to be 2
+    set flow to app_k9s_core.resolve_context(merged.config, "one")
+    expect flow.ok to be yes
+    expect flow.server to be "https://c1.example:6443"
+    expect flow.insecure to be yes
+    expect flow.certificate_authority_data to be "ca-one"
+    expect flow.namespace to be "team-a"
+    expect flow.token to be "tok-one"
+    set file_user to app_k9s_core.resolve_context(merged.config, "two")
+    expect file_user.ok to be yes
+    expect file_user.server to be "https://c2.example:6443"
+    expect file_user.proxy_url to be "http://proxy.example"
+    expect file_user.token to be ""
+    expect file_user.client_certificate_data to be "cert-two"
+    expect file_user.client_key_data to be "key-two"
+    set with_token to app_k9s_core.apply_token_file(file_user)
+    expect with_token.token to be "secret-token"
+    files.delete(first_path)
+    files.delete(second_path)
+    files.delete(token_path)
+end
+test "k9s: parse_pod reads init containers owners and init failures"
+    import app_k9s_core
+    set now to app_k9s_core.parse_epoch("2026-01-03T00:00:00Z")
+    set raw to json.parse("{\"metadata\":{\"name\":\"init-0\",\"namespace\":\"default\",\"creationTimestamp\":\"2026-01-02T00:00:00Z\",\"ownerReferences\":[{\"name\":\"init-rs\",\"kind\":\"ReplicaSet\"}]},\"spec\":{\"initContainers\":[{\"name\":\"setup\",\"image\":\"busybox\"}],\"containers\":[{\"name\":\"app\",\"image\":\"app:1\"}]},\"status\":{\"phase\":\"Pending\",\"initContainerStatuses\":[{\"name\":\"setup\",\"ready\":false,\"restartCount\":2,\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\"}}}],\"containerStatuses\":[{\"name\":\"app\",\"ready\":false,\"restartCount\":1,\"state\":{\"waiting\":{\"reason\":\"PodInitializing\"}}}]}}")
+    set pod to app_k9s_core.parse_pod(raw, now)
+    expect pod.owner to be "init-rs"
+    expect pod.init_container_names to be ["setup"]
+    expect pod.init_restarts to be 2
+    expect pod.restarts to be 3
+    expect pod.status to be "PodInitializing"
+    expect pod.init_container_statuses[0].reason to be "CrashLoopBackOff"
+    set init_only to json.parse("{\"metadata\":{\"name\":\"init-1\"},\"spec\":{\"initContainers\":[{\"name\":\"setup\",\"image\":\"busybox\"}],\"containers\":[{\"name\":\"app\",\"image\":\"app:1\"}]},\"status\":{\"phase\":\"Pending\",\"initContainerStatuses\":[{\"name\":\"setup\",\"ready\":false,\"restartCount\":0,\"state\":{\"waiting\":{\"reason\":\"ImagePullBackOff\"}}}]}}")
+    set init_pod to app_k9s_core.parse_pod(init_only, now)
+    expect init_pod.status to be "Init:ImagePullBackOff"
+end
+test "k9s: log parsing strips CRLF and level filters use presets"
+    import app_k9s_core
+    set entries to app_k9s_core.parse_log_entries("2026-01-02T00:00:00Z INFO ready\r\nERROR broken\r\nWARN slow\r\nCRITICAL down\r\nFATAL gone\r\n", "crlf.log")
+    expect length(entries) to be 5
+    expect entries[0].message to be "ready"
+    expect entries[0].timestamp to be "2026-01-02T00:00:00Z"
+    expect text.contains(entries[1].message, "\r") to be no
+    expect app_k9s_core.severity_levels("errors") to be ["ERROR", "CRITICAL", "FATAL"]
+    expect app_k9s_core.severity_levels("warn") to be ["WARN", "ERROR", "CRITICAL", "FATAL"]
+    expect length(app_k9s_core.severity_levels("all")) to be 0
+    expect app_k9s_core.parse_levels("warning, err, info") to be ["WARN", "ERROR", "INFO"]
+    set errors to app_k9s_core.filter_log_entries(entries, app_k9s_core.severity_levels("errors"), "")
+    expect length(errors) to be 3
+    expect errors[0].level to be "ERROR"
+    expect errors[2].level to be "FATAL"
+end
+test "k9s: apply_key configures levels sort field and container"
+    import app_k9s_core
+    set entries to app_k9s_core.parse_log_entries("INFO one\nERROR two\nWARN three\n", "x.log")
+    set state to app_k9s_core.initial_state(10)
+    set state.view to "logs"
+    set state to app_k9s_core.apply_key(state, ":errors", 3)
+    expect state.levels to be ["ERROR", "CRITICAL", "FATAL"]
+    expect length(app_k9s_core.visible_logs(entries, state)) to be 1
+    set state to app_k9s_core.apply_key(state, ":levels INFO,error", 3)
+    expect state.levels to be ["INFO", "ERROR"]
+    expect length(app_k9s_core.visible_logs(entries, state)) to be 2
+    set state to app_k9s_core.apply_key(state, ":level all", 3)
+    expect length(state.levels) to be 0
+    expect length(app_k9s_core.visible_logs(entries, state)) to be 3
+    set state to app_k9s_core.apply_key(state, ":sort CPU", 3)
+    expect state.sort_field to be "cpu"
+    expect state.sort_desc to be yes
+    set state to app_k9s_core.apply_key(state, ":sort nope", 3)
+    expect contains(state.message, "Unknown sort field") to be yes
+    set state to app_k9s_core.apply_key(state, ":container sidecar", 3)
+    expect state.container to be "sidecar"
+end
+test "k9s: command parsing honours quotes and defaults to sh"
+    import app_k9s_core
+    expect app_k9s_core.parse_command_words("sh -c \"echo hi\"") to be ["sh", "-c", "echo hi"]
+    expect app_k9s_core.parse_command_words("  printf   'a b'  ") to be ["printf", "a b"]
+    expect app_k9s_core.parse_command_words("") to be []
+    expect app_k9s_core.percent_encode("a%b c") to be "a%25b%20c"
+    expect app_k9s_core.percent_encode("a/b?c") to be "a%2Fb%3Fc"
+    set resolved to {ok: yes, name: "dev", cluster: "c", user: "u", namespace: "apps", server: "https://dev.example", token: "", username: "", password: "", certificate_authority: "", client_certificate: "", client_key: "", insecure: no, error: ""}
+    set built to app_k9s_core.build_exec_request(resolved, "apps", "web-0", "web", "")
+    expect built.ok to be yes
+    expect built.request.command to be ["sh"]
+    set quoted to app_k9s_core.build_exec_request(resolved, "apps", "web-0", "web", "printf 'hi there'")
+    expect quoted.request.command to be ["printf", "hi there"]
+    expect text.contains(quoted.request.url, "command=hi%20there") to be yes
+end
+test "k9s: choose_container falls back to the pod container list"
+    import app_k9s_core
+    set pod to {container_names: ["web", "sidecar"]}
+    expect app_k9s_core.choose_container(pod, "sidecar") to be "sidecar"
+    expect app_k9s_core.choose_container(pod, "missing") to be "web"
+    expect app_k9s_core.choose_container(pod, "") to be "web"
+    set empty_pod to {container_names: []}
+    expect app_k9s_core.choose_container(empty_pod, "explicit") to be "explicit"
+    expect app_k9s_core.choose_container(empty_pod, "") to be "app"
+end
+test "k9s: parse_args accepts hardening flags and clamps numeric values"
+    import app_k9s_core
+    set flags to app_k9s_core.parse_args(["-A", "--levels", "errors", "--limit", "50", "--page-size", "0", "--tail", "-5"])
+    expect flags.all_namespaces to be yes
+    expect flags.levels to be "errors"
+    expect flags.limit to be 50
+    expect flags.page_size to be 15
+    expect flags.tail to be 0
+    set clamped to app_k9s_core.parse_args(["--page-size", "9999", "--limit", "-1", "--level", "warn"])
+    expect clamped.page_size to be 200
+    expect clamped.limit to be 0
+    expect clamped.levels to be "warn"
+    set resolved to {namespace: "default"}
+    expect app_k9s_core.effective_namespace(flags, resolved) to be ""
+    set namespaced to app_k9s_core.parse_args(["--namespace", "apps"])
+    expect app_k9s_core.effective_namespace(namespaced, resolved) to be "apps"
+    expect app_k9s_core.effective_namespace(app_k9s_core.parse_args([]), resolved) to be "default"
+end
+test "k9s: fetch_pod_pages follows continue tokens without duplicating rows"
+    import app_k9s_core
+    import app_k9s_fixtures
+    set now to app_k9s_core.parse_epoch("2026-01-03T00:00:00Z")
+    set result to app_k9s_fixtures.fetch_pages("https://dev.example", "default", 1, now)
+    expect result.ok to be yes
+    expect length(result.pods) to be 2
+    expect result.pods[0].name to be "page-1"
+    expect result.pods[1].name to be "page-2"
+    set paths to [app_k9s_core.list_query_path("/api/v1/pods", 10, ""), app_k9s_core.list_query_path("/api/v1/pods", 0, "a b"), app_k9s_core.list_query_path("/api/v1/pods", 10, "a b")]
+    expect paths[0] to be "/api/v1/pods?limit=10"
+    expect paths[1] to be "/api/v1/pods?continue=a%20b"
+    expect paths[2] to be "/api/v1/pods?limit=10&continue=a%20b"
+end

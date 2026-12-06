@@ -19,6 +19,16 @@ module K9sFixtures
         import app_k9s_core
         give back app_k9s_core.load_pod_log(options, resolved, namespace, pod, container, transport)
     end
+    to transport_paged(url)
+        if text.contains(url, "continue=cursor-2") then
+            give back {ok: yes, body: "{\"items\":[{\"metadata\":{\"name\":\"page-2\",\"namespace\":\"default\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"img\"}]},\"status\":{\"phase\":\"Running\"}}]}", error: ""}
+        end
+        give back {ok: yes, body: "{\"items\":[{\"metadata\":{\"name\":\"page-1\",\"namespace\":\"default\"},\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"img\"}]},\"status\":{\"phase\":\"Running\"}}],\"metadata\":{\"continue\":\"cursor-2\"}}", error: ""}
+    end
+    to fetch_pages(url, namespace, limit, now)
+        import app_k9s_core
+        give back app_k9s_core.fetch_pod_pages(url, namespace, limit, transport_paged, now)
+    end
     to fetch(url)
         import app_k9s_core
         give back app_k9s_core.fetch_json(url, transport)

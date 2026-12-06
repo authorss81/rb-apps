@@ -11,6 +11,7 @@ constant APP_VERSION to "0.1.0"
 constant DEFAULT_PAGE_SIZE to 15
 constant DEFAULT_LOG_TAIL to 200
 constant VIEW_ORDER to ["pods", "logs", "metrics", "exec"]
+constant LOG_LEVEL_ORDER to ["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "ERROR", "CRITICAL", "FATAL"]
 // ---- small text, number and format helpers -------------------------------
 to text_value(value)
     if value is nothing then
@@ -228,7 +229,7 @@ to percent_encode(value)
     set index to 0
     while index < length(source)
         set character to char_at(source, index)
-        if regex.is_match(character, "^[A-Za-z0-9%._~-]$") then
+        if regex.is_match(character, "^[A-Za-z0-9._~-]$") then
             set result to result + character
         else if character is " " then
             set result to result + "%20"
@@ -304,17 +305,30 @@ to read_env(name)
     end
     give back ""
 end
-to default_kubeconfig_path()
-    set configured to read_env("KUBECONFIG")
-    if is_not_blank(configured) then
-        set first to text.split(configured, ":")[0]
-        if is_not_blank(first) then
-            give back text.trim(first)
+to kubeconfig_paths(value)
+    set result to []
+    for each part in text.split(to_text(value), ":")
+        if is_not_blank(part) then
+            set result to push(result, text.trim(part))
         end
+    end
+    give back result
+end
+to default_kubeconfig_paths()
+    set configured to kubeconfig_paths(read_env("KUBECONFIG"))
+    if length(configured) > 0 then
+        give back configured
     end
     set home to read_env("HOME")
     if is_not_blank(home) then
-        give back text.trim(home) + "/.kube/config"
+        give back [text.trim(home) + "/.kube/config"]
+    end
+    give back [".kube/config"]
+end
+to default_kubeconfig_path()
+    set paths to default_kubeconfig_paths()
+    if length(paths) > 0 then
+        give back paths[0]
     end
     give back ".kube/config"
 end
@@ -378,7 +392,7 @@ to yaml_unquote(value)
     give back text_value
 end
 to new_kube_item()
-    give back {name: "", server: "", namespace: "", cluster: "", user: "", token: "", username: "", password: "", certificate_authority: "", client_certificate: "", client_key: "", insecure: no, sub: ""}
+    give back {name: "", server: "", namespace: "", cluster: "", user: "", token: "", token_file: "", username: "", password: "", certificate_authority: "", certificate_authority_data: "", client_certificate: "", client_certificate_data: "", client_key: "", client_key_data: "", insecure: no, proxy_url: "", sub: ""}
 end
 to assign_kube_item(item, section, source)
     set separator to text.index_of(source, ":")
@@ -399,22 +413,30 @@ to assign_kube_item(item, section, source)
         set item.user to value
     else if key is "token" then
         set item.token to value
+    else if key is "tokenFile" or key is "token-file" then
+        set item.token_file to value
     else if key is "username" then
         set item.username to value
     else if key is "password" then
         set item.password to value
     else if key is "certificate-authority" then
         set item.certificate_authority to value
+    else if key is "certificate-authority-data" then
+        set item.certificate_authority_data to value
     else if key is "client-certificate" then
         set item.client_certificate to value
+    else if key is "client-certificate-data" then
+        set item.client_certificate_data to value
     else if key is "client-key" then
         set item.client_key to value
+    else if key is "client-key-data" then
+        set item.client_key_data to value
+    else if key is "proxy-url" then
+        set item.proxy_url to value
     else if key is "insecure-skip-tls-verify" then
         if text.lowercase(value) is "true" or text.lowercase(value) is "yes" then
             set item.insecure to yes
         end
-    else if key is "cluster" and section is "contexts" then
-        set item.cluster to value
     end
     give back item
 end
@@ -430,6 +452,53 @@ to flush_kube_item(config, section, item)
         set config.users to push(config.users, item)
     end
     give back config
+end
+to split_flow_map(value)
+    set source to text.trim(to_text(value))
+    if text.starts_with(source, "{") and text.ends_with(source, "}") then
+        set source to slice_safe(source, 1, length(source) - 2)
+    end
+    set parts to []
+    set current to ""
+    set in_single to no
+    set in_double to no
+    set index to 0
+    while index < length(source)
+        set character to char_at(source, index)
+        if character is "'" and in_double is no then
+            if in_single is yes then
+                set in_single to no
+            else
+                set in_single to yes
+            end
+            set current to current + character
+        else if character is "\"" and in_single is no then
+            if in_double is yes then
+                set in_double to no
+            else
+                set in_double to yes
+            end
+            set current to current + character
+        else if character is "," and in_single is no and in_double is no then
+            if text.trim(current) is not "" then
+                set parts to push(parts, text.trim(current))
+            end
+            set current to ""
+        else
+            set current to current + character
+        end
+        set index to index + 1
+    end
+    if text.trim(current) is not "" then
+        set parts to push(parts, text.trim(current))
+    end
+    give back parts
+end
+to assign_flow_map(item, section, value)
+    for each part in split_flow_map(value)
+        set item to assign_kube_item(item, section, part)
+    end
+    give back item
 end
 to parse_kubeconfig(content)
     set config to {ok: yes, current_context: "", clusters: [], contexts: [], users: [], error: ""}
@@ -474,6 +543,8 @@ to parse_kubeconfig(content)
                         set value to text.trim(text.slice(body, separator + 1, length(body) - separator - 1))
                         if value is "" then
                             set current.sub to key
+                        else if text.starts_with(value, "{") then
+                            set current to assign_flow_map(current, section, value)
                         else
                             set current to assign_kube_item(current, section, body)
                         end
@@ -494,6 +565,41 @@ to load_kubeconfig(path_value)
     end
     give back {ok: yes, config: parse_kubeconfig(content), error: ""}
 end
+to load_kubeconfigs(paths)
+    set merged to {ok: yes, current_context: "", clusters: [], contexts: [], users: [], error: ""}
+    set loaded_count to 0
+    set first_error to ""
+    for each path_value in paths
+        set loaded to load_kubeconfig(path_value)
+        if loaded.ok is no then
+            if first_error is "" then
+                set first_error to loaded.error
+            end
+        else
+            set loaded_count to loaded_count + 1
+            set config to loaded.config
+            if merged.current_context is "" and is_not_blank(config.current_context) then
+                set merged.current_context to config.current_context
+            end
+            for each item in config.clusters
+                set merged.clusters to push(merged.clusters, item)
+            end
+            for each item in config.contexts
+                set merged.contexts to push(merged.contexts, item)
+            end
+            for each item in config.users
+                set merged.users to push(merged.users, item)
+            end
+        end
+    end
+    if loaded_count is 0 then
+        if first_error is "" then
+            set first_error to "no kubeconfig files could be loaded"
+        end
+        give back {ok: no, config: nothing, error: first_error}
+    end
+    give back {ok: yes, config: merged, error: ""}
+end
 to find_named(items, name)
     for each item in items
         if item.name is name then
@@ -512,25 +618,46 @@ to resolve_context(config, requested)
     end
     set context to find_named(config.contexts, context_name)
     if context is nothing then
-        give back {ok: no, name: context_name, cluster: "", user: "", namespace: "default", server: "", token: "", username: "", password: "", certificate_authority: "", client_certificate: "", client_key: "", insecure: no, error: "unknown context: " + context_name}
+        give back {ok: no, name: context_name, cluster: "", user: "", namespace: "default", server: "", token: "", token_file: "", username: "", password: "", certificate_authority: "", certificate_authority_data: "", client_certificate: "", client_certificate_data: "", client_key: "", client_key_data: "", insecure: no, proxy_url: "", error: "unknown context: " + context_name}
     end
     set cluster to find_named(config.clusters, context.cluster)
     set user to find_named(config.users, context.user)
-    set resolved to {ok: yes, name: context_name, cluster: context.cluster, user: context.user, namespace: "default", server: "", token: "", username: "", password: "", certificate_authority: "", client_certificate: "", client_key: "", insecure: no, error: ""}
+    set resolved to {ok: yes, name: context_name, cluster: context.cluster, user: context.user, namespace: "default", server: "", token: "", token_file: "", username: "", password: "", certificate_authority: "", certificate_authority_data: "", client_certificate: "", client_certificate_data: "", client_key: "", client_key_data: "", insecure: no, proxy_url: "", error: ""}
     if is_not_blank(context.namespace) then
         set resolved.namespace to context.namespace
     end
     if cluster is not nothing then
         set resolved.server to cluster.server
         set resolved.certificate_authority to cluster.certificate_authority
+        set resolved.certificate_authority_data to cluster.certificate_authority_data
+        set resolved.proxy_url to cluster.proxy_url
         set resolved.insecure to cluster.insecure
     end
     if user is not nothing then
         set resolved.token to user.token
+        set resolved.token_file to user.token_file
         set resolved.username to user.username
         set resolved.password to user.password
         set resolved.client_certificate to user.client_certificate
+        set resolved.client_certificate_data to user.client_certificate_data
         set resolved.client_key to user.client_key
+        set resolved.client_key_data to user.client_key_data
+    end
+    give back resolved
+end
+to apply_token_file(resolved)
+    if is_not_blank(resolved.token) or is_blank(resolved.token_file) then
+        give back resolved
+    end
+    set content to ""
+    try
+        set content to files.read(text.trim(resolved.token_file))
+    catch error
+        give back resolved
+    end
+    set token to text.trim(content)
+    if token is not "" then
+        set resolved.token to token
     end
     give back resolved
 end
@@ -638,6 +765,7 @@ to parse_pod(raw, now)
     set created to ""
     set uid to ""
     set labels to {}
+    set owner to ""
     if is_record(metadata) then
         set name to to_text(metadata.name)
         set uid to text_value(metadata.uid)
@@ -648,6 +776,13 @@ to parse_pod(raw, now)
         if is_record(metadata.labels) then
             set labels to metadata.labels
         end
+        if is_list(metadata.ownerReferences) then
+            if length(metadata.ownerReferences) > 0 then
+                if is_record(metadata.ownerReferences[0]) then
+                    set owner to text_value(metadata.ownerReferences[0].name)
+                end
+            end
+        end
     end
     set containers to []
     set container_names to []
@@ -656,6 +791,15 @@ to parse_pod(raw, now)
             set container to parse_container_spec(raw_container)
             set containers to push(containers, container)
             set container_names to push(container_names, container.name)
+        end
+    end
+    set init_containers to []
+    set init_container_names to []
+    if is_record(spec) and is_list(spec.initContainers) then
+        for each raw_container in spec.initContainers
+            set container to parse_container_spec(raw_container)
+            set init_containers to push(init_containers, container)
+            set init_container_names to push(init_container_names, container.name)
         end
     end
     set statuses to []
@@ -679,6 +823,24 @@ to parse_pod(raw, now)
             end
         end
     end
+    set init_statuses to []
+    set init_restarts to 0
+    set init_waiting_reason to ""
+    set init_terminated_reason to ""
+    if is_record(status) and is_list(status.initContainerStatuses) then
+        for each raw_status in status.initContainerStatuses
+            set status_row to parse_container_status(raw_status)
+            set init_statuses to push(init_statuses, status_row)
+            set init_restarts to init_restarts + status_row.restart_count
+            if status_row.state is "Waiting" and init_waiting_reason is "" then
+                set init_waiting_reason to status_row.reason
+            end
+            if status_row.state is "Terminated" and init_terminated_reason is "" then
+                set init_terminated_reason to status_row.reason
+            end
+        end
+    end
+    set restarts to restarts + init_restarts
     set total to length(containers)
     if total is 0 then
         set total to length(statuses)
@@ -694,6 +856,10 @@ to parse_pod(raw, now)
         set display_status to waiting_reason
     else if terminated_reason is not "" then
         set display_status to terminated_reason
+    else if init_waiting_reason is not "" then
+        set display_status to "Init:" + init_waiting_reason
+    else if init_terminated_reason is not "" and init_terminated_reason is not "Completed" then
+        set display_status to "Init:" + init_terminated_reason
     else if phase is "Running" and ready_count < total then
         set display_status to "NotReady"
     end
@@ -709,7 +875,7 @@ to parse_pod(raw, now)
     if length(containers) > 0 then
         set image to containers[0].image
     end
-    give back {name: name, namespace: namespace, uid: uid, created: created, age: format_age(created, now), phase: phase, status: display_status, ready: to_text(ready_count) + "/" + to_text(total), ready_count: ready_count, total_containers: total, restarts: restarts, node: node, pod_ip: pod_ip, image: image, containers: containers, container_names: container_names, container_statuses: statuses, labels: labels, cpu_millicores: 0, memory_bytes: 0, cpu_text: "-", memory_text: "-"}
+    give back {name: name, namespace: namespace, uid: uid, created: created, age: format_age(created, now), phase: phase, status: display_status, ready: to_text(ready_count) + "/" + to_text(total), ready_count: ready_count, total_containers: total, restarts: restarts, init_restarts: init_restarts, node: node, pod_ip: pod_ip, owner: owner, image: image, containers: containers, container_names: container_names, container_statuses: statuses, init_containers: init_containers, init_container_names: init_container_names, init_container_statuses: init_statuses, labels: labels, cpu_millicores: 0, memory_bytes: 0, cpu_text: "-", memory_text: "-"}
 end
 to parse_pod_list(raw, now)
     set items to []
@@ -833,8 +999,49 @@ to strip_level_prefix(message, match)
     end
     give back message
 end
+to parse_levels(value)
+    set result to []
+    set normalized to text.replace(to_text(value), " ", ",")
+    for each part in text.split(normalized, ",")
+        if is_not_blank(part) then
+            set level to normalize_level(part)
+            if level is not "UNKNOWN" and not contains(result, level) then
+                set result to push(result, level)
+            end
+        end
+    end
+    give back result
+end
+to severity_levels(value)
+    set choice to text.lowercase(text.trim(to_text(value)))
+    if choice is "all" or choice is "off" or choice is "none" or choice is "" then
+        give back []
+    end
+    if choice is "errors" or choice is "error" then
+        give back ["ERROR", "CRITICAL", "FATAL"]
+    end
+    if choice is "warn" or choice is "warnings" or choice is "warning" then
+        give back ["WARN", "ERROR", "CRITICAL", "FATAL"]
+    end
+    if choice is "info" then
+        give back ["INFO", "NOTICE", "WARN", "ERROR", "CRITICAL", "FATAL"]
+    end
+    if choice is "debug" then
+        give back ["DEBUG", "INFO", "NOTICE", "WARN", "ERROR", "CRITICAL", "FATAL"]
+    end
+    if choice is "trace" then
+        give back LOG_LEVEL_ORDER
+    end
+    give back parse_levels(choice)
+end
+to describe_levels(levels)
+    if length(levels) is 0 then
+        give back "all"
+    end
+    give back text.join(levels, ",")
+end
 to parse_log_line(raw, number, source)
-    set line to to_text(raw)
+    set line to text.replace(to_text(raw), "\r", "")
     set timestamp to ""
     set message to line
     if regex.is_match(line, "^[0-9]+-[0-9]+-[0-9]+T") then
@@ -932,6 +1139,47 @@ to log_level_counts(entries)
     give back counts
 end
 // ---- exec requests and sessions ------------------------------------------
+to parse_command_words(value)
+    set source to to_text(value)
+    set words to []
+    set current to ""
+    set in_single to no
+    set in_double to no
+    set index to 0
+    while index < length(source)
+        set character to char_at(source, index)
+        if character is "\\" and in_single is no then
+            if index + 1 < length(source) then
+                set index to index + 1
+                set current to current + char_at(source, index)
+            end
+        else if character is "'" and in_double is no then
+            if in_single is yes then
+                set in_single to no
+            else
+                set in_single to yes
+            end
+        else if character is "\"" and in_single is no then
+            if in_double is yes then
+                set in_double to no
+            else
+                set in_double to yes
+            end
+        else if (character is " " or character is "\t" or character is "\n") and in_single is no and in_double is no then
+            if current is not "" then
+                set words to push(words, current)
+                set current to ""
+            end
+        else
+            set current to current + character
+        end
+        set index to index + 1
+    end
+    if current is not "" then
+        set words to push(words, current)
+    end
+    give back words
+end
 to build_exec_request(resolved, namespace, pod, container, command)
     if is_blank(pod) then
         give back {ok: no, request: nothing, error: "exec needs a pod name"}
@@ -957,7 +1205,10 @@ to build_exec_request(resolved, namespace, pod, container, command)
     end
     set path_value to "/api/v1/namespaces/" + percent_encode(namespace_value) + "/pods/" + percent_encode(pod) + "/exec"
     set query to "container=" + percent_encode(container_value) + "&stdin=1&stdout=1&stderr=1&tty=1"
-    set tokens to split_words(command)
+    set tokens to parse_command_words(command)
+    if length(tokens) is 0 then
+        set tokens to ["sh"]
+    end
     for each token in tokens
         set query to query + "&command=" + percent_encode(token)
     end
@@ -1039,7 +1290,7 @@ to initial_state(page_size)
     if size < 1 then
         set size to DEFAULT_PAGE_SIZE
     end
-    give back {view: "pods", selected: 0, offset: 0, page_size: size, sort_field: "name", sort_desc: no, search: "", levels: [], namespace: "", show_help: no, follow: yes, running: yes, message: "", context_name: "", sessions: [], active_session: -1, log_title: ""}
+    give back {view: "pods", selected: 0, offset: 0, page_size: size, sort_field: "name", sort_desc: no, search: "", levels: [], namespace: "", container: "", show_help: no, follow: yes, running: yes, message: "", context_name: "", sessions: [], active_session: -1, log_title: ""}
 end
 to keep_visible(state, count)
     if count <= 0 then
@@ -1132,6 +1383,16 @@ to cycle_pod_sort(field)
     end
     give back {field: "name", desc: no}
 end
+to is_sort_field(value)
+    set field to text.lowercase(text.trim(to_text(value)))
+    if field is "name" or field is "namespace" or field is "status" or field is "age" then
+        give back yes
+    end
+    if field is "cpu" or field is "memory" or field is "restarts" then
+        give back yes
+    end
+    give back no
+end
 to view_index(view)
     set index to 0
     while index < length(VIEW_ORDER)
@@ -1196,6 +1457,39 @@ to apply_key(state, key, count)
         else if directive is "all" then
             set state.namespace to ""
             set state.message to "Namespace: all"
+        else if directive is "errors" or directive is "warn" or directive is "info" or directive is "debug" or directive is "trace" then
+            set state.levels to severity_levels(directive)
+            set state.selected to 0
+            set state.offset to 0
+            set state.message to "Levels: " + describe_levels(state.levels)
+        else if text.starts_with(directive, "levels ") or text.starts_with(directive, "level ") then
+            set offset to 7
+            if text.starts_with(directive, "levels ") then
+                set offset to 7
+            else
+                set offset to 6
+            end
+            set state.levels to severity_levels(slice_safe(directive, offset, length(directive) - offset))
+            set state.selected to 0
+            set state.offset to 0
+            set state.message to "Levels: " + describe_levels(state.levels)
+        else if text.starts_with(directive, "sort ") then
+            set field to text.lowercase(text.trim(slice_safe(directive, 5, length(directive) - 5)))
+            if is_sort_field(field) is yes then
+                set state.sort_field to field
+                set state.sort_desc to no
+                if field is "age" or field is "cpu" or field is "memory" or field is "restarts" then
+                    set state.sort_desc to yes
+                end
+                set state.selected to 0
+                set state.offset to 0
+                set state.message to "Sorted by " + field
+            else
+                set state.message to "Unknown sort field: " + field
+            end
+        else if text.starts_with(directive, "container ") then
+            set state.container to text.trim(slice_safe(directive, 10, length(directive) - 10))
+            set state.message to "Container: " + state.container
         else
             set state.message to "Unknown command: " + directive
         end
@@ -1438,7 +1732,7 @@ to render_screen(view, state)
     give back text.join(lines, "\n")
 end
 to help_text()
-    give back APP_NAME + " " + APP_VERSION + " - a Kubernetes cluster TUI\n\nUsage:\n  rb run src/app-k9s.rb --kubeconfig ~/.kube/config\n  rb run src/app-k9s.rb --snapshot DIR\n  rb run src/app-k9s.rb --pods pods.json --metrics metrics.json --log app.log\n  rb run src/app-k9s.rb --kubeconfig FILE --live --namespace default\n  rb run src/app-k9s.rb --once --pods pods.json\n  rb run src/app-k9s.rb --json --pods pods.json --metrics metrics.json\n  rb run src/app-k9s.rb --exec --pod NAME --container NAME --command \"sh -c ls\"\n\nOptions:\n  --kubeconfig FILE   kubeconfig to read (default $KUBECONFIG or ~/.kube/config)\n  --context NAME      context to use (default current-context)\n  --namespace NAME    namespace filter\n  --snapshot DIR      read DIR/pods.json, DIR/metrics.json and DIR/logs\n  --pods FILE         Kubernetes PodList JSON\n  --metrics FILE      metrics.k8s.io PodMetricsList JSON\n  --log FILE          Kubernetes log text to display\n  --replay FILE       recorded exec transcript\n  --live              call the API server with Redblue network.get\n  --server URL        API server override\n  --page-size N       rows per page (default 15)\n  --tail N            log lines to keep (default 200)\n  --sort FIELD        name, namespace, status, age, cpu, memory, restarts\n  --once              print one view and exit\n  --json              print pods and metrics as JSON and exit\n  --exec              build an exec request (or replay a transcript)\n  --pod NAME          pod for --exec\n  --container NAME    container for --exec\n  --command TEXT      command for --exec (default sh)\n  --help              show this help\n  --version           show the version\n\nKeys:\n  tab / [            next or previous view\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  p                  pods view\n  m                  metrics view\n  l / Enter          logs view\n  x                  exec view\n  b / esc            back to pods\n  s                  cycle sort: name, namespace, status, age, cpu, memory, restarts\n  f                  toggle log follow\n  /TEXT              filter rows or log lines\n  :ns NAME           select a namespace\n  :all               show all namespaces\n  h/?                toggle help\n  c                  clear the message and filter\n  r / Enter          refresh\n  q                  quit\n\nRedblue has no request-header, TLS-option, raw-key or WebSocket API. Live\nauthenticated clusters and SPDY/WebSocket exec streams are therefore blocked;\nsee docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md. Snapshot mode and injected transports\ncover the parsing, view, log and exec-session models without a cluster."
+    give back APP_NAME + " " + APP_VERSION + " - a Kubernetes cluster TUI\n\nUsage:\n  rb run src/app-k9s.rb --kubeconfig ~/.kube/config\n  rb run src/app-k9s.rb --snapshot DIR\n  rb run src/app-k9s.rb --pods pods.json --metrics metrics.json --log app.log\n  rb run src/app-k9s.rb --kubeconfig FILE --live --namespace default\n  rb run src/app-k9s.rb --once --pods pods.json\n  rb run src/app-k9s.rb --json --pods pods.json --metrics metrics.json\n  rb run src/app-k9s.rb --exec --pod NAME --container NAME --command \"sh -c ls\"\n\nOptions:\n  --kubeconfig FILE   kubeconfig file or colon-separated list (default $KUBECONFIG)\n  --context NAME      context to use (default current-context)\n  --namespace NAME    namespace filter\n  --all-namespaces    show every namespace (-A)\n  --snapshot DIR      read DIR/pods.json, DIR/metrics.json and DIR/logs\n  --pods FILE         Kubernetes PodList JSON\n  --metrics FILE      metrics.k8s.io PodMetricsList JSON\n  --log FILE          Kubernetes log text to display\n  --replay FILE       recorded exec transcript\n  --live              call the API server with Redblue network.get\n  --server URL        API server override\n  --page-size N       rows per page (default 15)\n  --tail N            log lines to keep (default 200)\n  --limit N           pod API page size when --live follows continue tokens\n  --levels LIST       log levels to show, e.g. ERROR,WARN (default all)\n  --sort FIELD        name, namespace, status, age, cpu, memory, restarts\n  --once              print one view and exit\n  --json              print pods and metrics as JSON and exit\n  --exec              build an exec request (or replay a transcript)\n  --pod NAME          pod for --exec\n  --container NAME    container for --exec and logs\n  --command TEXT      command for --exec (default sh; quotes are honoured)\n  --help              show this help\n  --version           show the version\n\nKeys:\n  tab / [            next or previous view\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  p                  pods view\n  m                  metrics view\n  l / Enter          logs view\n  x                  exec view\n  b / esc            back to pods\n  s                  cycle sort: name, namespace, status, age, cpu, memory, restarts\n  f                  toggle log follow\n  /TEXT              filter rows or log lines\n  :ns NAME           select a namespace\n  :all               show all namespaces\n  :levels LIST       filter logs by level; :errors, :warn, :info, :debug, :trace\n  :sort FIELD        jump directly to a sort field\n  :container NAME    choose the container for logs and exec\n  h/?                toggle help\n  c                  clear the message and filter\n  r / Enter          refresh\n  q                  quit\n\nRedblue has no request-header, TLS-option, raw-key or WebSocket API. Live\nauthenticated clusters and SPDY/WebSocket exec streams are therefore blocked;\nsee docs/ledger/app-k9s.md and docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md. Snapshot\nmode and injected transports cover the parsing, view, log and exec-session\nmodels without a cluster."
 end
 // ---- file and transport helpers ------------------------------------------
 to load_json_file(path_value)
@@ -1570,6 +1864,60 @@ to pod_metrics_path(namespace)
     end
     give back "/apis/metrics.k8s.io/v1beta1/namespaces/" + percent_encode(namespace) + "/pods"
 end
+to effective_namespace(options, resolved)
+    if options.all_namespaces is yes then
+        give back ""
+    end
+    set namespace to options.namespace
+    if is_blank(namespace) then
+        set namespace to resolved.namespace
+    end
+    give back namespace
+end
+to list_query_path(path_value, limit, cursor)
+    set query to ""
+    if limit > 0 then
+        set query to "limit=" + to_text(limit)
+    end
+    if is_not_blank(cursor) then
+        if query is not "" then
+            set query to query + "&continue=" + percent_encode(cursor)
+        else
+            set query to query + "continue=" + percent_encode(cursor)
+        end
+    end
+    if query is "" then
+        give back path_value
+    end
+    give back path_value + "?" + query
+end
+to fetch_pod_pages(base, namespace, limit, transport, now)
+    set collected to []
+    set cursor to ""
+    set pages to 0
+    while pages < 1000
+        set request_path to list_query_path(pod_namespace_path(namespace), limit, cursor)
+        set response to fetch_json(api_url(base, request_path), transport)
+        if response.ok is no then
+            give back {ok: no, pods: [], error: response.error}
+        end
+        for each page_pod in parse_pod_list(response.value, now)
+            set collected to push(collected, page_pod)
+        end
+        set next_cursor to ""
+        if is_record(response.value) then
+            if is_record(response.value.metadata) then
+                set next_cursor to text.trim(text_value(response.value.metadata.continue))
+            end
+        end
+        if next_cursor is "" or next_cursor is cursor then
+            give back {ok: yes, pods: collected, error: ""}
+        end
+        set cursor to next_cursor
+        set pages to pages + 1
+    end
+    give back {ok: yes, pods: collected, error: ""}
+end
 to load_api_data(options, resolved, transport, now)
     set base to resolved.server
     if is_not_blank(options.server) then
@@ -1578,15 +1926,12 @@ to load_api_data(options, resolved, transport, now)
     if is_blank(base) then
         give back {ok: no, pods: [], metrics: [], log_entries: [], error: "no API server configured"}
     end
-    set namespace to options.namespace
-    if is_blank(namespace) then
-        set namespace to resolved.namespace
+    set namespace to effective_namespace(options, resolved)
+    set pods_result to fetch_pod_pages(base, namespace, options.limit, transport, now)
+    if pods_result.ok is no then
+        give back {ok: no, pods: [], metrics: [], log_entries: [], error: pods_result.error}
     end
-    set pods_response to fetch_json(api_url(base, pod_namespace_path(namespace)), transport)
-    if pods_response.ok is no then
-        give back {ok: no, pods: [], metrics: [], log_entries: [], error: pods_response.error}
-    end
-    set pods to parse_pod_list(pods_response.value, now)
+    set pods to pods_result.pods
     set metrics to []
     set metrics_response to fetch_json(api_url(base, pod_metrics_path(namespace)), transport)
     if metrics_response.ok is yes then
@@ -1647,7 +1992,7 @@ to load_pod_log(options, resolved, namespace, pod, container, transport)
 end
 // ---- argument parsing ----------------------------------------------------
 to default_options()
-    give back {help: no, version: no, once: no, json: no, live: no, exec: no, kubeconfig: "", context: "", namespace: "", snapshot: "", pods_file: "", metrics_file: "", log_file: "", replay: "", server: "", page_size: DEFAULT_PAGE_SIZE, tail: DEFAULT_LOG_TAIL, sort: "name", pod: "", container: "", command: "sh", unknown: []}
+    give back {help: no, version: no, once: no, json: no, live: no, exec: no, all_namespaces: no, kubeconfig: "", context: "", namespace: "", snapshot: "", pods_file: "", metrics_file: "", log_file: "", replay: "", server: "", page_size: DEFAULT_PAGE_SIZE, tail: DEFAULT_LOG_TAIL, limit: 0, levels: "", sort: "name", pod: "", container: "", command: "sh", unknown: []}
 end
 to apply_option(options, name, value)
     if name is "--help" or name is "-h" then
@@ -1661,6 +2006,8 @@ to apply_option(options, name, value)
         set options.once to yes
     else if name is "--live" then
         set options.live to yes
+    else if name is "--all-namespaces" or name is "-A" then
+        set options.all_namespaces to yes
     else if name is "--exec" or name is "-x" then
         set options.exec to yes
     else if name is "--kubeconfig" then
@@ -1685,6 +2032,10 @@ to apply_option(options, name, value)
         set options.page_size to number_or(value, DEFAULT_PAGE_SIZE)
     else if name is "--tail" then
         set options.tail to number_or(value, DEFAULT_LOG_TAIL)
+    else if name is "--limit" then
+        set options.limit to number_or(value, 0)
+    else if name is "--levels" or name is "--level" then
+        set options.levels to value
     else if name is "--sort" then
         set options.sort to value
     else if name is "--pod" then
@@ -1708,10 +2059,37 @@ to option_takes_value(name)
     if name is "--replay" or name is "--server" or name is "--page-size" or name is "--tail" then
         give back yes
     end
+    if name is "--limit" or name is "--levels" or name is "--level" then
+        give back yes
+    end
     if name is "--sort" or name is "--pod" or name is "--container" or name is "-c" or name is "--command" then
         give back yes
     end
     give back no
+end
+to normalize_options(options)
+    set options.page_size to math.floor(options.page_size)
+    if options.page_size < 1 then
+        set options.page_size to DEFAULT_PAGE_SIZE
+    end
+    if options.page_size > 200 then
+        set options.page_size to 200
+    end
+    set options.tail to math.floor(options.tail)
+    if options.tail < 0 then
+        set options.tail to 0
+    end
+    if options.tail > 100000 then
+        set options.tail to 100000
+    end
+    set options.limit to math.floor(options.limit)
+    if options.limit < 0 then
+        set options.limit to 0
+    end
+    if options.limit > 10000 then
+        set options.limit to 10000
+    end
+    give back options
 end
 to parse_args(arguments)
     set options to default_options()
@@ -1738,26 +2116,36 @@ to parse_args(arguments)
         set options to apply_option(options, name, value)
         set index to index + 1
     end
-    give back options
+    give back normalize_options(options)
 end
 // ---- app data flow -------------------------------------------------------
 to resolve_options_context(options)
-    set path_value to options.kubeconfig
-    if is_blank(path_value) then
-        set path_value to default_kubeconfig_path()
+    set candidates to kubeconfig_paths(options.kubeconfig)
+    if length(candidates) is 0 then
+        set candidates to default_kubeconfig_paths()
     end
-    if not files.exists(path_value) then
+    set paths to []
+    for each path_value in candidates
+        if files.exists(path_value) then
+            set paths to push(paths, path_value)
+        end
+    end
+    if length(paths) is 0 then
         if is_not_blank(options.server) then
-            set namespace to options.namespace
+            set namespace to effective_namespace(options, {namespace: "default"})
             if is_blank(namespace) then
                 set namespace to "default"
             end
-            set direct to {ok: yes, name: "(server)", cluster: "", user: "", namespace: namespace, server: options.server, token: "", username: "", password: "", certificate_authority: "", client_certificate: "", client_key: "", insecure: no, error: ""}
+            set direct to {ok: yes, name: "(server)", cluster: "", user: "", namespace: namespace, server: options.server, token: "", token_file: "", username: "", password: "", certificate_authority: "", certificate_authority_data: "", client_certificate: "", client_certificate_data: "", client_key: "", client_key_data: "", insecure: no, proxy_url: "", error: ""}
             give back {ok: yes, resolved: direct, error: ""}
         end
-        give back {ok: no, resolved: {ok: no, name: "", cluster: "", user: "", namespace: "default", server: "", token: "", username: "", password: "", certificate_authority: "", client_certificate: "", client_key: "", insecure: no, error: ""}, error: "kubeconfig not found: " + path_value}
+        set missing to ""
+        if length(candidates) > 0 then
+            set missing to candidates[0]
+        end
+        give back {ok: no, resolved: {ok: no, name: "", cluster: "", user: "", namespace: "default", server: "", token: "", token_file: "", username: "", password: "", certificate_authority: "", certificate_authority_data: "", client_certificate: "", client_certificate_data: "", client_key: "", client_key_data: "", insecure: no, proxy_url: "", error: ""}, error: "kubeconfig not found: " + missing}
     end
-    set loaded to load_kubeconfig(path_value)
+    set loaded to load_kubeconfigs(paths)
     if loaded.ok is no then
         give back {ok: no, resolved: nothing, error: loaded.error}
     end
@@ -1765,6 +2153,7 @@ to resolve_options_context(options)
     if resolved.ok is no then
         give back {ok: no, resolved: resolved, error: resolved.error}
     end
+    set resolved to apply_token_file(resolved)
     give back {ok: yes, resolved: resolved, error: ""}
 end
 to load_app_data(options, transport, now)
@@ -1803,16 +2192,30 @@ to selected_pod(view, state)
     set index to clamp(state.selected, 0, length(rows) - 1)
     give back rows[index]
 end
+to choose_container(pod, requested)
+    set wanted to text.trim(to_text(requested))
+    if wanted is not "" and contains(pod.container_names, wanted) then
+        give back wanted
+    end
+    if length(pod.container_names) > 0 then
+        give back pod.container_names[0]
+    end
+    if wanted is not "" then
+        give back wanted
+    end
+    give back "app"
+end
 to open_selected_exec(view, state, options, resolved)
     set pod to selected_pod(view, state)
     if pod is nothing then
         set state.message to "No pod selected"
         give back state
     end
-    set container to options.container
-    if is_blank(container) and length(pod.container_names) > 0 then
-        set container to pod.container_names[0]
+    set requested to options.container
+    if is_blank(requested) then
+        set requested to state.container
     end
+    set container to choose_container(pod, requested)
     set request_result to build_exec_request(resolved, pod.namespace, pod.name, container, options.command)
     if request_result.ok is no then
         set state.message to request_result.error
@@ -1833,10 +2236,7 @@ to load_selected_log(data, view, state, options, resolved, transport)
         set state.message to "No pod selected"
         give back state
     end
-    set container to pod.container_names[0]
-    if is_blank(container) then
-        set container to "app"
-    end
+    set container to choose_container(pod, state.container)
     set loaded to load_pod_log(options, resolved, pod.namespace, pod.name, container, transport)
     if loaded.ok is no then
         set state.message to loaded.error
@@ -1859,11 +2259,22 @@ to run_once(options, transport)
     set state to initial_state(options.page_size)
     set state.context_name to data.resolved.name
     set state.namespace to options.namespace
-    set state.sort_field to options.sort
+    if options.all_namespaces is yes then
+        set state.namespace to ""
+    end
+    set sort_field to text.lowercase(text.trim(options.sort))
+    if is_sort_field(sort_field) is no then
+        set sort_field to "name"
+    end
+    set state.sort_field to sort_field
+    if sort_field is "age" or sort_field is "cpu" or sort_field is "memory" or sort_field is "restarts" then
+        set state.sort_desc to yes
+    end
+    set state.levels to severity_levels(options.levels)
     set state.view to "pods"
     set view to build_view(data, state)
     if options.json is yes then
-        say json.stringify({context: data.resolved.name, namespace: options.namespace, pods: data.pods, metrics: data.metrics})
+        say json.stringify({context: data.resolved.name, namespace: state.namespace, pods: data.pods, metrics: data.metrics})
     else
         say render_screen(view, state)
     end
@@ -1900,7 +2311,18 @@ to run_tui(options, transport)
     set state to initial_state(options.page_size)
     set state.context_name to data.resolved.name
     set state.namespace to options.namespace
-    set state.sort_field to options.sort
+    if options.all_namespaces is yes then
+        set state.namespace to ""
+    end
+    set sort_field to text.lowercase(text.trim(options.sort))
+    if is_sort_field(sort_field) is no then
+        set sort_field to "name"
+    end
+    set state.sort_field to sort_field
+    if sort_field is "age" or sort_field is "cpu" or sort_field is "memory" or sort_field is "restarts" then
+        set state.sort_desc to yes
+    end
+    set state.levels to severity_levels(options.levels)
     set state.log_title to data.log_title
     set view to build_view(data, state)
     while state.running is yes
