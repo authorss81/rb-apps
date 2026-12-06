@@ -189,6 +189,23 @@ test "sysmon: sort_processes orders by field and can reverse"
     expect sysmon_core.sort_processes(processes, "cpu", yes)[0].pid to be 1
     expect sysmon_core.sort_processes(processes, "name", no)[0].name to be "a"
     expect sysmon_core.sort_processes(processes, "mem_percent", yes)[0].pid to be 3
+    expect sysmon_core.sort_processes(processes, "mem", yes)[0].pid to be 3
+    expect sysmon_core.sort_processes(processes, "memory", no)[0].pid to be 1
+    expect sysmon_core.sort_processes(processes, "rss", yes)[0].pid to be 3
+    expect sysmon_core.sort_processes(processes, "command", no)[0].name to be "a"
+end
+test "sysmon: mem sorting drives the rendered process table"
+    import sysmon_core
+    set mem_processes to [{pid: 2, name: "ten", command: "ten", state: "S", cpu: 0, mem_percent: 10, rss_kb: 100}, {pid: 3, name: "ninety", command: "ninety", state: "S", cpu: 0, mem_percent: 90, rss_kb: 900}, {pid: 1, name: "fifty", command: "fifty", state: "S", cpu: 0, mem_percent: 50, rss_kb: 500}]
+    set mem_view to {cpu_usage: 0, cpu_count: 1, memory: {total: 1000, used: 0, used_percent: 0}, processes: mem_processes, total_processes: 3, time_text: "12:00:00", elapsed_ticks: 0}
+    set mem_state to sysmon_core.initial_state(10)
+    set mem_state.sort_field to "mem"
+    set mem_state.sort_desc to yes
+    set mem_screen to sysmon_core.render_screen(mem_view, mem_state)
+    expect text.index_of(mem_screen, "ninety") < text.index_of(mem_screen, "fifty") to be yes
+    expect text.index_of(mem_screen, "fifty") < text.index_of(mem_screen, "ten") to be yes
+    set mem_options to sysmon_core.parse_args(["--sort=mem"])
+    expect mem_options.sort_field to be "mem"
 end
 test "sysmon: formatting helpers produce stable display text"
     import sysmon_core
@@ -323,6 +340,22 @@ test "sysmon: render_screen handles an empty process list"
     set screen to sysmon_core.render_screen(view, sysmon_core.initial_state(10))
     expect text.contains(screen, "no processes visible") to be yes
     expect text.contains(screen, "Selected 1 of 0") to be yes
+end
+test "sysmon: render_screen clamps stale selection and offset after a refresh"
+    import sysmon_core
+    set shrunk_view to {cpu_usage: 0, cpu_count: 1, memory: {total: 1000, used: 0, used_percent: 0}, processes: [{pid: 7, name: "only", command: "only-process", state: "S", cpu: 1, mem_percent: 2, rss_kb: 100}], total_processes: 1, time_text: "12:00:00", elapsed_ticks: 0}
+    set shrunk_state to sysmon_core.initial_state(5)
+    set shrunk_state.selected to 6
+    set shrunk_state.offset to 6
+    set shrunk_screen to sysmon_core.render_screen(shrunk_view, shrunk_state)
+    expect text.contains(shrunk_screen, "only-process") to be yes
+    expect text.contains(shrunk_screen, "Selected 1 of 1") to be yes
+    expect text.contains(shrunk_screen, "no processes visible") to be no
+    set empty_state to sysmon_core.initial_state(5)
+    set empty_state.selected to 8
+    set empty_state.offset to 8
+    set empty_screen to sysmon_core.render_screen({cpu_usage: 0, cpu_count: 1, memory: {total: 0, used: 0, used_percent: 0}, processes: [], total_processes: 0, time_text: "00:00:00", elapsed_ticks: 0}, empty_state)
+    expect text.contains(empty_screen, "Selected 1 of 0") to be yes
 end
 test "sysmon: help text names the interactive keys"
     import sysmon_core
@@ -984,4 +1017,317 @@ test "sysmon: malformed baselines are quarantined and minimal valid baselines re
     expect mv_view.cpu_usage >= 0 to be yes
     expect length(mv_view.history.samples) to be 1
     files.delete(mv_path)
+end
+// ---- Slice 2 hardening: proc selection, load/uptime, swap and persistence ----
+test "sysmon: parse_cpu_lines selects the aggregate and counts only core lines"
+    import sysmon_core
+    set pcl_lines to ["intr 0", "cpu0 1 2 3 4", "cpu  100 20 30 400 50 5 6 7 8 9", "cpufreq 9", "cpu1 0 0 0 1"]
+    set parsed to sysmon_core.parse_cpu_lines(pcl_lines)
+    expect parsed.cpu.name to be "cpu"
+    expect parsed.cpu.total to be 618
+    expect parsed.cpu_count to be 2
+    expect sysmon_core.count_cpus(["cpu", "cpu0", "cpufreq 1", "cpu12 1", "cpuX 1"]) to be 2
+    set fallback to sysmon_core.parse_cpu_lines(["cpu0 5 0 0 0"])
+    expect fallback.cpu.name to be "cpu0"
+    expect fallback.cpu.total to be 5
+    expect fallback.cpu_count to be 1
+    set empty to sysmon_core.parse_cpu_lines([])
+    expect empty.cpu.total to be 0
+    expect empty.cpu_count to be 1
+    expect sysmon_core.select_cpu_line(["intr 0", "cpu1 1 2 3 4"]) to be "cpu1 1 2 3 4"
+    expect sysmon_core.select_cpu_line(["intr 0"]) to be ""
+    expect sysmon_core.select_cpu_line(["cpufreq 9"]) to be ""
+    set no_cpu to sysmon_core.parse_cpu_lines(["cpufreq 9"])
+    expect no_cpu.cpu.name to be "cpu"
+    expect no_cpu.cpu.total to be 0
+    expect no_cpu.cpu_count to be 1
+end
+test "sysmon: parse_meminfo reports cache and swap pressure"
+    import sysmon_core
+    set text to "MemTotal: 1000 kB\nMemFree: 200 kB\nMemAvailable: 400 kB\nBuffers: 50 kB\nCached: 100 kB\nSReclaimable: 30 kB\nShmem: 10 kB\nSwapTotal: 500 kB\nSwapFree: 300 kB\n"
+    set memory to sysmon_core.parse_meminfo(text)
+    expect memory.cache to be 170
+    expect memory.swap_used to be 200
+    expect memory.swap_percent to be 40
+    expect memory.used to be 600
+    expect memory.used_percent to be 60
+    set over to sysmon_core.parse_meminfo("MemTotal: 100 kB\nMemFree: 50 kB\nMemAvailable: 200 kB\n")
+    expect over.used to be 0
+    expect over.used_percent to be 0
+    expect over.available_percent to be 100
+    set no_swap to sysmon_core.parse_meminfo("MemTotal: 100 kB\nMemFree: 10 kB\n")
+    expect no_swap.swap_total to be 0
+    expect no_swap.swap_percent to be 0
+    expect sysmon_core.parse_meminfo("Cached: -40 kB\nShmem: 20 kB\n").cache to be 0
+end
+test "sysmon: parse_loadavg and parse_uptime handle real and malformed docs"
+    import sysmon_core
+    set load to sysmon_core.parse_loadavg("0.42 0.31 0.20 2/345 12345")
+    expect load.one to be 0.42
+    expect load.five to be 0.31
+    expect load.fifteen to be 0.20
+    expect load.running to be 2
+    expect load.total_tasks to be 345
+    expect load.last_pid to be 12345
+    set malformed to sysmon_core.parse_loadavg("x y z a/b c")
+    expect malformed.one to be 0
+    expect malformed.running to be 0
+    expect malformed.total_tasks to be 0
+    expect sysmon_core.parse_loadavg("").last_pid to be 0
+    set uptime to sysmon_core.parse_uptime("90061.70 987.65")
+    expect uptime.seconds to be 90061.7
+    expect uptime.days to be 1
+    expect uptime.hours to be 1
+    expect uptime.minutes to be 1
+    expect uptime.text to be "1d 1h 1m"
+    expect sysmon_core.parse_uptime("3661 1").text to be "1h 1m"
+    expect sysmon_core.parse_uptime("61 1").text to be "1m 1s"
+    expect sysmon_core.parse_uptime("5 1").text to be "5s"
+    expect sysmon_core.parse_uptime("-10 1").seconds to be 0
+    expect sysmon_core.format_duration(-1) to be "0s"
+end
+test "sysmon: fixture snapshots expose load and uptime without extra warnings"
+    import sysmon_core
+    set snapshot to sysmon_core.collect_snapshot_from("tests/fixtures/proc")
+    expect snapshot.load.one to be 0.42
+    expect snapshot.load.five to be 0.31
+    expect snapshot.load.fifteen to be 0.20
+    expect snapshot.load.running to be 2
+    expect snapshot.load.total_tasks to be 345
+    expect snapshot.load.last_pid to be 12345
+    expect snapshot.uptime.seconds to be 90061.7
+    expect snapshot.uptime.text to be "1d 1h 1m"
+    expect snapshot.degraded to be no
+    set missing to sysmon_core.collect_snapshot_from("tests/fixtures/does-not-exist")
+    expect missing.load.one to be 0
+    expect missing.uptime.seconds to be 0
+    expect missing.uptime.text to be "0s"
+end
+test "sysmon: missing loadavg and uptime both degrade the snapshot"
+    import sysmon_core
+    set snapshot to sysmon_core.collect_snapshot_from("tests/fixtures/proc-no-load")
+    expect snapshot.degraded to be yes
+    set joined to text.join(snapshot.errors, "; ")
+    expect text.contains(joined, "loadavg unavailable") to be yes
+    expect text.contains(joined, "uptime unavailable") to be yes
+    expect snapshot.load.one to be 0
+    expect snapshot.uptime.seconds to be 0
+    expect sysmon_core.collect_snapshot_from("tests/fixtures/proc").degraded to be no
+end
+test "sysmon: load, uptime and swap render without breaking minimal views"
+    import sysmon_core
+    set view to {cpu_usage: 12.5, cpu_count: 2, memory: {total: 1000, used: 400, used_percent: 40, swap_total: 500, swap_used: 200, swap_percent: 40}, load: {one: 0.42, five: 0.31, fifteen: 0.2, running: 2, total_tasks: 345, last_pid: 1}, uptime: {seconds: 90061, days: 1, hours: 1, minutes: 1, text: "1d 1h 1m"}, processes: [], total_processes: 0, time_text: "12:00:00"}
+    set state to sysmon_core.initial_state(10)
+    set state.color to no
+    set screen to sysmon_core.render_screen(view, state)
+    expect text.contains(screen, "LOAD") to be yes
+    expect text.contains(screen, "0.42") to be yes
+    expect text.contains(screen, "1d 1h 1m") to be yes
+    expect text.contains(screen, "SWAP") to be yes
+    expect text.contains(screen, "40%") to be yes
+    set minimal to {cpu_usage: 0, cpu_count: 1, processes: [], total_processes: 0, time_text: "00:00:00"}
+    set minimal_screen to sysmon_core.render_screen(minimal, sysmon_core.initial_state(5))
+    expect text.contains(minimal_screen, "LOAD") to be yes
+    expect text.contains(minimal_screen, "no processes visible") to be yes
+    set partial_row to sysmon_core.process_row({}, no)
+    expect length(partial_row) to be 78
+end
+test "sysmon: sorting, sparklines and history values tolerate malformed input"
+    import sysmon_core
+    expect sysmon_core.sort_processes("not a list", "cpu", no) to be []
+    set partial to sysmon_core.sort_processes([{pid: 2}, {pid: 1}], "missing", no)
+    expect length(partial) to be 2
+    expect length(sysmon_core.sparkline_values(["bogus", {value: 100}], 2)) to be 2
+    expect sysmon_core.sparkline_values(["bogus", {value: 100}], 2) to be ".@"
+    expect sysmon_core.sparkline_values(nothing, 3) to be "   "
+    expect sysmon_core.history_values("not a list", "cpu") to be []
+    expect length(sysmon_core.append_sample([1], 2, "bogus")) to be 2
+    expect length(sysmon_core.append_sample([1], 2, -5)) to be 1
+end
+test "sysmon: sample and checkpoint validation rejects malformed history entries"
+    import sysmon_core
+    set good to {epoch: 1, time_text: "12:00:00", cpu_usage: 1, mem_percent: 2, used: 3, total: 4, processes: 5, degraded: no}
+    expect sysmon_core.sample_valid(good) to be yes
+    expect sysmon_core.sample_valid({cpu_usage: 1}) to be no
+    expect sysmon_core.sample_valid("nope") to be no
+    set bad_degraded to good
+    set bad_degraded.degraded to "maybe"
+    expect sysmon_core.sample_valid(bad_degraded) to be no
+    set path to "tests/fixtures/tmp-sysmon-bad-sample.ckpt"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set history to sysmon_core.initial_history(3)
+    set options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set payload to sysmon_core.checkpoint_payload(history, options)
+    set inner to payload.payload
+    set inner.samples to [{epoch: 1, time_text: "12:00:00", cpu_usage: 1, mem_percent: 2, used: 3, total: 4}]
+    set payload.payload to inner
+    files.write(path, sysmon_core.format_checkpoint(payload))
+    set rejected to sysmon_core.read_checkpoint(path)
+    expect rejected.ok to be no
+    set recovered to sysmon_core.load_or_recover_checkpoint(path, 3)
+    expect recovered.recovered to be yes
+    expect recovered.history.corruptions to be 1
+    expect files.exists(recovered.backup) to be yes
+    files.delete(recovered.backup)
+    set cap_path to "tests/fixtures/tmp-sysmon-bad-capacity.ckpt"
+    set cap_payload to sysmon_core.checkpoint_payload(history, options)
+    set cap_inner to cap_payload.payload
+    set cap_inner.capacity to 100000
+    set cap_payload.payload to cap_inner
+    files.write(cap_path, sysmon_core.format_checkpoint(cap_payload))
+    expect sysmon_core.read_checkpoint(cap_path).ok to be no
+    files.delete(cap_path)
+    set frac_payload to sysmon_core.checkpoint_payload(history, options)
+    set frac_inner to frac_payload.payload
+    set frac_inner.capacity to 3.5
+    set frac_payload.payload to frac_inner
+    files.write(cap_path, sysmon_core.format_checkpoint(frac_payload))
+    expect sysmon_core.read_checkpoint(cap_path).ok to be no
+    files.delete(cap_path)
+    set cfg_payload to sysmon_core.checkpoint_payload(history, options)
+    set cfg to cfg_payload.config
+    set cfg.sort_desc to "maybe"
+    set cfg_payload.config to cfg
+    files.write(cap_path, sysmon_core.format_checkpoint(cfg_payload))
+    expect sysmon_core.read_checkpoint(cap_path).ok to be no
+    files.delete(cap_path)
+end
+test "sysmon: checkpoints reject trailing data but allow blank lines"
+    import sysmon_core
+    set path to "tests/fixtures/tmp-sysmon-trailing.ckpt"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set history to sysmon_core.initial_history(3)
+    set options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set saved to sysmon_core.save_checkpoint(path, history, options)
+    expect saved.ok to be yes
+    files.append(path, "\n")
+    expect sysmon_core.read_checkpoint(path).ok to be yes
+    files.append(path, "junk\n")
+    set rejected to sysmon_core.read_checkpoint(path)
+    expect rejected.ok to be no
+    expect text.contains(rejected.message, "trailing data") to be yes
+    files.delete(path)
+end
+test "sysmon: failed atomic writes clean up their temporary file"
+    import sysmon_core
+    set target to "tests/fixtures/proc"
+    set temporary to "tests/fixtures/proc.tmp"
+    if files.exists(temporary) is yes then
+        files.delete(temporary)
+    end
+    set history to sysmon_core.initial_history(3)
+    set options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set written to sysmon_core.write_checkpoint(target, sysmon_core.checkpoint_payload(history, options))
+    expect written.ok to be no
+    expect files.exists(temporary) to be no
+end
+test "sysmon: CLI format aliases, sort synonyms and lock conflicts"
+    import sysmon_core
+    set json to sysmon_core.parse_args(["--format=json", "--sort=memory"])
+    expect json.format to be "json"
+    expect json.json to be yes
+    expect json.once to be yes
+    expect json.sort_field to be "mem"
+    set text_mode to sysmon_core.parse_args(["--format", "text", "--sort", "command"])
+    expect text_mode.format to be "text"
+    expect text_mode.once to be yes
+    expect text_mode.sort_field to be "name"
+    set text_equal to sysmon_core.parse_args(["--format=text"])
+    expect text_equal.format to be "text"
+    expect text_equal.once to be yes
+    expect sysmon_core.parse_args([]).once to be no
+    expect sysmon_core.parse_args(["--sort=rss"]).sort_field to be "mem"
+    set bad_format to sysmon_core.parse_args(["--format=xml"])
+    expect bad_format.format to be "text"
+    expect text.contains(text.join(bad_format.errors, "; "), "invalid --format") to be yes
+    set conflict to sysmon_core.parse_args(["--history", "same.ckpt", "--lock", "same.ckpt"])
+    expect text.contains(text.join(conflict.errors, "; "), "--lock must differ") to be yes
+    set empty_lock to sysmon_core.parse_args(["--lock="])
+    expect empty_lock.lock_path is nothing to be yes
+    expect text.contains(text.join(empty_lock.errors, "; "), "--lock must not be empty") to be yes
+    set missing_format to sysmon_core.parse_args(["--format"])
+    expect text.contains(text.join(missing_format.errors, "; "), "missing value for --format") to be yes
+end
+test "sysmon: default one-shot text output carries no ANSI clear bytes"
+    import sysmon_core
+    set view to sysmon_core.collect_view_from(sysmon_core.initial_history(5), 0, "tests/fixtures/proc")
+    set options to sysmon_core.parse_args(["--once"])
+    expect options.once to be yes
+    set output to sysmon_core.render_once_text(view, options)
+    expect text.contains(output, "SYSMON") to be yes
+    expect text.contains(output, bytes.text([27])) to be no
+    set no_color_options to sysmon_core.parse_args(["--once", "--no-color"])
+    expect text.contains(sysmon_core.render_once_text(view, no_color_options), bytes.text([27])) to be no
+end
+// ---- Review fixes: capacity overrides, TUI save warnings, numeric PIDs and path identity ----
+test "sysmon: --capacity overrides a persisted checkpoint window"
+    import sysmon_core
+    set oc_path to "tests/fixtures/tmp-sysmon-capacity.ckpt"
+    if files.exists(oc_path) is yes then
+        files.delete(oc_path)
+    end
+    set oc_history to sysmon_core.initial_history(60)
+    set oc_samples to []
+    for each oc_i from 0 to 9
+        set oc_samples to push(oc_samples, {epoch: oc_i, time_text: "12:00:00", cpu_usage: oc_i, mem_percent: 40, used: 400, total: 1000, processes: 1, degraded: no})
+    end
+    set oc_history.samples to oc_samples
+    set oc_options to {interval: 0, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set oc_saved to sysmon_core.save_checkpoint(oc_path, oc_history, oc_options)
+    expect oc_saved.ok to be yes
+    set oc_explicit to sysmon_core.parse_args(["--history", oc_path, "--capacity", "7"])
+    expect oc_explicit.capacity_explicit to be yes
+    set oc_loaded_explicit to sysmon_core.open_history(oc_explicit)
+    expect oc_loaded_explicit.history.capacity to be 7
+    expect length(oc_loaded_explicit.history.samples) <= 7 to be yes
+    set oc_default to sysmon_core.parse_args(["--history", oc_path])
+    expect oc_default.capacity_explicit to be no
+    set oc_loaded_default to sysmon_core.open_history(oc_default)
+    expect oc_loaded_default.history.capacity to be 60
+    expect length(oc_loaded_default.history.samples) to be 10
+    files.delete(oc_path)
+end
+test "sysmon: TUI exit surfaces checkpoint save failures"
+    import sysmon_core
+    set pf_view to sysmon_core.collect_view_from(sysmon_core.initial_history(3), 0, "tests/fixtures/proc")
+    set pf_options to sysmon_core.parse_args(["--history", "tests/fixtures/no-such-dir/state.ckpt"])
+    set pf_persisted to sysmon_core.persist_view(pf_options, pf_view)
+    expect pf_persisted.degraded to be yes
+    expect pf_persisted.save_ok to be no
+    set pf_joined to text.join(pf_persisted.errors, "; ")
+    expect text.contains(pf_joined, "cannot write checkpoint") to be yes
+    set pf_warning to sysmon_core.persist_warning(pf_persisted)
+    expect text.contains(pf_warning, "cannot write checkpoint") to be yes
+    set pf_ok_options to sysmon_core.parse_args(["--no-history"])
+    set pf_ok_view to sysmon_core.persist_view(pf_ok_options, pf_view)
+    expect pf_ok_view.save_ok to be yes
+    expect sysmon_core.persist_warning(pf_ok_view) to be ""
+end
+test "sysmon: read_process_from accepts numeric and text pids"
+    import sysmon_core
+    set rp_numeric to sysmon_core.read_process_from("tests/fixtures/proc", 1)
+    expect rp_numeric.pid to be 1
+    expect rp_numeric.name to be "init"
+    set rp_text to sysmon_core.read_process_from("tests/fixtures/proc", "1")
+    expect rp_text.pid to be 1
+    expect rp_text.name to be "init"
+    set rp_live to sysmon_core.read_process(1)
+    expect type_of(rp_live.pid) to be "number"
+    expect rp_live.pid to be 1
+end
+test "sysmon: lock and history paths collide after normalization"
+    import sysmon_core
+    set lc_dot to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "./state.ckpt"])
+    expect text.contains(text.join(lc_dot.errors, "; "), "--lock must differ") to be yes
+    set lc_parent to sysmon_core.parse_args(["--history", "sub/../state.ckpt", "--lock", "state.ckpt"])
+    expect text.contains(text.join(lc_parent.errors, "; "), "--lock must differ") to be yes
+    set lc_reverse to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "sub/../state.ckpt"])
+    expect text.contains(text.join(lc_reverse.errors, "; "), "--lock must differ") to be yes
+    set lc_distinct to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "state.lock"])
+    expect text.contains(text.join(lc_distinct.errors, "; "), "--lock must differ") to be no
+    expect length(lc_distinct.errors) to be 0
 end

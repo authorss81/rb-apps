@@ -141,57 +141,106 @@ to cpu_usage(previous, current)
     end
     give back clamp((total_delta - idle_delta) / total_delta * 100, 0, 100)
 end
-to count_cpus(lines)
-    set total to 0
-    for each line in lines
-        if text.starts_with(line, "cpu") and not text.starts_with(line, "cpu ") then
-            set total to total + 1
-        end
-    end
-    give back total
+to is_core_cpu_name(name)
+    give back regex.is_match(name, "^cpu[0-9]+$")
 end
-// ---- /proc/meminfo -------------------------------------------------------
-to parse_meminfo(value)
-    set memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0}
-    set has_available to no
-    for each line in split_lines(value)
-        set pair to split_key_value(line)
-        set key to pair.key
-        set words to split_words(pair.value)
-        if key is "MemAvailable" then
-            set has_available to yes
-        end
-        if length(words) > 0 then
-            set amount to nonnegative(number_or(words[0], 0))
-            if key is "MemTotal" then
-                set memory.total to amount
-            else if key is "MemFree" then
-                set memory.free to amount
-            else if key is "MemAvailable" then
-                set memory.available to amount
-            else if key is "Buffers" then
-                set memory.buffers to amount
-            else if key is "Cached" then
-                set memory.cached to amount
-            else if key is "SwapTotal" then
-                set memory.swap_total to amount
-            else if key is "SwapFree" then
-                set memory.swap_free to amount
+to count_cpus(lines)
+    set ccp_total to 0
+    for each ccp_line in lines
+        set ccp_words to split_words(ccp_line)
+        if length(ccp_words) > 0 then
+            if is_core_cpu_name(ccp_words[0]) then
+                set ccp_total to ccp_total + 1
             end
         end
     end
-    if has_available is no then
-        set memory.available to memory.free
+    give back ccp_total
+end
+to select_cpu_line(lines)
+    set scl_fallback to nothing
+    for each scl_line in lines
+        set scl_words to split_words(scl_line)
+        if length(scl_words) > 0 then
+            if scl_words[0] is "cpu" then
+                give back scl_line
+            end
+            if scl_fallback is nothing then
+                if is_core_cpu_name(scl_words[0]) then
+                    set scl_fallback to scl_line
+                end
+            end
+        end
     end
-    set memory.used to memory.total - memory.available
-    if memory.used < 0 then
-        set memory.used to 0
+    if scl_fallback is nothing then
+        give back ""
     end
-    if memory.total > 0 then
-        set memory.used_percent to memory.used / memory.total * 100
-        set memory.available_percent to memory.available / memory.total * 100
+    give back scl_fallback
+end
+to parse_cpu_lines(lines)
+    set pcl_line to select_cpu_line(lines)
+    set pcl_cpu to zero_cpu()
+    if pcl_line is not "" then
+        set pcl_cpu to parse_cpu_line(pcl_line)
     end
-    give back memory
+    give back {cpu: pcl_cpu, cpu_count: larger(1, count_cpus(lines))}
+end
+// ---- /proc/meminfo -------------------------------------------------------
+to parse_meminfo(value)
+    set pmi_memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, sreclaimable: 0, shmem: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0, cache: 0, swap_used: 0, swap_percent: 0}
+    set pmi_has_available to no
+    for each pmi_line in split_lines(value)
+        set pmi_pair to split_key_value(pmi_line)
+        set pmi_key to pmi_pair.key
+        set pmi_words to split_words(pmi_pair.value)
+        if pmi_key is "MemAvailable" then
+            set pmi_has_available to yes
+        end
+        if length(pmi_words) > 0 then
+            set pmi_amount to nonnegative(number_or(pmi_words[0], 0))
+            if pmi_key is "MemTotal" then
+                set pmi_memory.total to pmi_amount
+            else if pmi_key is "MemFree" then
+                set pmi_memory.free to pmi_amount
+            else if pmi_key is "MemAvailable" then
+                set pmi_memory.available to pmi_amount
+            else if pmi_key is "Buffers" then
+                set pmi_memory.buffers to pmi_amount
+            else if pmi_key is "Cached" then
+                set pmi_memory.cached to pmi_amount
+            else if pmi_key is "SReclaimable" then
+                set pmi_memory.sreclaimable to pmi_amount
+            else if pmi_key is "Shmem" then
+                set pmi_memory.shmem to pmi_amount
+            else if pmi_key is "SwapTotal" then
+                set pmi_memory.swap_total to pmi_amount
+            else if pmi_key is "SwapFree" then
+                set pmi_memory.swap_free to pmi_amount
+            end
+        end
+    end
+    if pmi_has_available is no then
+        set pmi_memory.available to pmi_memory.free
+    end
+    set pmi_memory.used to pmi_memory.total - pmi_memory.available
+    if pmi_memory.used < 0 then
+        set pmi_memory.used to 0
+    end
+    set pmi_memory.cache to pmi_memory.buffers + pmi_memory.cached + pmi_memory.sreclaimable - pmi_memory.shmem
+    if pmi_memory.cache < 0 then
+        set pmi_memory.cache to 0
+    end
+    set pmi_memory.swap_used to pmi_memory.swap_total - pmi_memory.swap_free
+    if pmi_memory.swap_used < 0 then
+        set pmi_memory.swap_used to 0
+    end
+    if pmi_memory.total > 0 then
+        set pmi_memory.used_percent to clamp(pmi_memory.used / pmi_memory.total * 100, 0, 100)
+        set pmi_memory.available_percent to clamp(pmi_memory.available / pmi_memory.total * 100, 0, 100)
+    end
+    if pmi_memory.swap_total > 0 then
+        set pmi_memory.swap_percent to clamp(pmi_memory.swap_used / pmi_memory.swap_total * 100, 0, 100)
+    end
+    give back pmi_memory
 end
 // ---- /proc/<pid> ---------------------------------------------------------
 to parse_process_stat(pid, line)
@@ -278,11 +327,12 @@ to proc_file(root, name)
     give back base + "/" + name
 end
 to read_process_from(root, pid)
-    set stat_text to files.read(proc_file(root, pid + "/stat"))
-    set process to parse_process_stat(pid, stat_text)
+    set rpf_pid to to_text(pid)
+    set stat_text to files.read(proc_file(root, rpf_pid + "/stat"))
+    set process to parse_process_stat(rpf_pid, stat_text)
     set status_text to nothing
     try
-        set status_text to files.read(proc_file(root, pid + "/status"))
+        set status_text to files.read(proc_file(root, rpf_pid + "/status"))
     catch error
         set status_text to nothing
     end
@@ -303,7 +353,7 @@ to read_process_from(root, pid)
     end
     set cmdline_text to nothing
     try
-        set cmdline_text to files.read(proc_file(root, pid + "/cmdline"))
+        set cmdline_text to files.read(proc_file(root, rpf_pid + "/cmdline"))
     catch error
         set cmdline_text to nothing
     end
@@ -353,6 +403,48 @@ end
 to list_processes()
     give back list_processes_from("/proc")
 end
+// ---- /proc/loadavg and /proc/uptime -------------------------------------
+to parse_loadavg(value)
+    set pla_words to split_words(value)
+    set pla_load to {one: number_at(pla_words, 0), five: number_at(pla_words, 1), fifteen: number_at(pla_words, 2), running: 0, total_tasks: 0, last_pid: number_at(pla_words, 4)}
+    if length(pla_words) > 3 then
+        set pla_counts to text.split(pla_words[3], "/")
+        if length(pla_counts) > 0 then
+            if is_digits(pla_counts[0]) then
+                set pla_load.running to to_number(pla_counts[0])
+            end
+        end
+        if length(pla_counts) > 1 then
+            if is_digits(pla_counts[1]) then
+                set pla_load.total_tasks to to_number(pla_counts[1])
+            end
+        end
+    end
+    give back pla_load
+end
+to format_duration(seconds)
+    set fdu_total to math.floor(clamp(number_or(seconds, 0), 0, 1000000000))
+    set fdu_days to math.floor(fdu_total / 86400)
+    set fdu_hours to math.floor(fdu_total % 86400 / 3600)
+    set fdu_minutes to math.floor(fdu_total % 3600 / 60)
+    set fdu_secs to fdu_total % 60
+    if fdu_days > 0 then
+        give back to_text(fdu_days) + "d " + to_text(fdu_hours) + "h " + to_text(fdu_minutes) + "m"
+    end
+    if fdu_hours > 0 then
+        give back to_text(fdu_hours) + "h " + to_text(fdu_minutes) + "m"
+    end
+    if fdu_minutes > 0 then
+        give back to_text(fdu_minutes) + "m " + to_text(fdu_secs) + "s"
+    end
+    give back to_text(fdu_secs) + "s"
+end
+to parse_uptime(value)
+    set pup_words to split_words(value)
+    set pup_seconds to nonnegative(number_at(pup_words, 0))
+    set pup_total to math.floor(pup_seconds)
+    give back {seconds: pup_seconds, days: math.floor(pup_total / 86400), hours: math.floor(pup_total % 86400 / 3600), minutes: math.floor(pup_total % 3600 / 60), text: format_duration(pup_seconds)}
+end
 // ---- Snapshots and views -------------------------------------------------
 to collect_snapshot_from(root)
     set base to proc_root_path(root)
@@ -369,12 +461,8 @@ to collect_snapshot_from(root)
         set degraded to yes
     end
     set stat_lines to split_lines(stat_read.text)
-    set cpu to zero_cpu()
-    if length(stat_lines) > 0 then
-        if text.trim(stat_lines[0]) is not "" then
-            set cpu to parse_cpu_line(stat_lines[0])
-        end
-    end
+    set parsed_cpu to parse_cpu_lines(stat_lines)
+    set cpu to parsed_cpu.cpu
     if stat_read.ok is yes and text.trim(stat_read.text) is "" then
         set degraded to yes
         set errors to push(errors, "stat is empty")
@@ -401,8 +489,32 @@ to collect_snapshot_from(root)
     for each process_error in process_read.errors
         set errors to push(errors, process_error)
     end
+    set load_read to read_text_status(proc_file(base, "loadavg"))
+    set load to {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}
+    if load_read.ok is yes then
+        set load to parse_loadavg(load_read.text)
+        if length(split_words(load_read.text)) < 4 then
+            set degraded to yes
+            set errors to push(errors, "loadavg is incomplete")
+        end
+    else
+        set degraded to yes
+        set errors to push(errors, "loadavg unavailable: " + load_read.message)
+    end
+    set uptime_read to read_text_status(proc_file(base, "uptime"))
+    set uptime to {seconds: 0, days: 0, hours: 0, minutes: 0, text: "0s"}
+    if uptime_read.ok is yes then
+        set uptime to parse_uptime(uptime_read.text)
+        if length(split_words(uptime_read.text)) < 2 then
+            set degraded to yes
+            set errors to push(errors, "uptime is incomplete")
+        end
+    else
+        set degraded to yes
+        set errors to push(errors, "uptime unavailable: " + uptime_read.message)
+    end
     set now to time.now()
-    give back {cpu: cpu, cpu_count: larger(1, count_cpus(stat_lines)), memory: memory, processes: process_read.processes, time_text: time.format(now.seconds, "%H:%M:%S"), epoch: now.seconds, proc_root: base, degraded: degraded, errors: errors}
+    give back {cpu: cpu, cpu_count: parsed_cpu.cpu_count, memory: memory, load: load, uptime: uptime, processes: process_read.processes, time_text: time.format(now.seconds, "%H:%M:%S"), epoch: now.seconds, proc_root: base, degraded: degraded, errors: errors}
 end
 to collect_snapshot()
     give back collect_snapshot_from("/proc")
@@ -448,7 +560,7 @@ to build_view(previous, current)
     if record_get(current, "degraded", no) is yes then
         set degraded to yes
     end
-    give back {cpu_usage: cpu_usage(previous.cpu, current.cpu), cpu_count: current.cpu_count, memory: current.memory, processes: processes, total_processes: length(processes), time_text: current.time_text, elapsed_ticks: elapsed_ticks, epoch: record_get(current, "epoch", 0), proc_root: record_get(current, "proc_root", "/proc"), degraded: degraded, errors: record_get(current, "errors", [])}
+    give back {cpu_usage: cpu_usage(previous.cpu, current.cpu), cpu_count: current.cpu_count, memory: current.memory, load: record_get(current, "load", {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}), uptime: record_get(current, "uptime", {seconds: 0, days: 0, hours: 0, minutes: 0, text: "0s"}), processes: processes, total_processes: length(processes), time_text: current.time_text, elapsed_ticks: elapsed_ticks, epoch: record_get(current, "epoch", 0), proc_root: record_get(current, "proc_root", "/proc"), degraded: degraded, errors: record_get(current, "errors", [])}
 end
 // ---- Rolling history and persistence ------------------------------------
 to drop_first(values)
@@ -468,7 +580,7 @@ to initial_history(capacity)
     give back {capacity: cap, samples: [], baseline: nothing, saves: 0, errors: 0, loads: 0, corruptions: 0, session: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
 end
 to append_sample(values, value, capacity)
-    set as_cap to larger(1, capacity)
+    set as_cap to clamp(math.floor(number_or(capacity, DEFAULT_HISTORY_CAPACITY)), 1, MAX_HISTORY_CAPACITY)
     set as_out to values
     if not is_list(as_out) then
         set as_out to []
@@ -481,7 +593,9 @@ to append_sample(values, value, capacity)
 end
 to history_sample(view)
     set memory to record_get(view, "memory", {})
-    give back {epoch: record_get(view, "epoch", 0), time_text: record_get(view, "time_text", ""), cpu_usage: record_get(view, "cpu_usage", 0), mem_percent: record_get(memory, "used_percent", 0), used: record_get(memory, "used", 0), total: record_get(memory, "total", 0), processes: record_get(view, "total_processes", 0), degraded: record_get(view, "degraded", no)}
+    set load to record_get(view, "load", {})
+    set uptime to record_get(view, "uptime", {})
+    give back {epoch: record_get(view, "epoch", 0), time_text: record_get(view, "time_text", ""), cpu_usage: record_get(view, "cpu_usage", 0), mem_percent: record_get(memory, "used_percent", 0), swap_percent: record_get(memory, "swap_percent", 0), used: record_get(memory, "used", 0), total: record_get(memory, "total", 0), load_one: record_get(load, "one", 0), uptime_seconds: record_get(uptime, "seconds", 0), processes: record_get(view, "total_processes", 0), degraded: record_get(view, "degraded", no)}
 end
 to update_history(history, view, snapshot)
     set cap to number_or(record_get(history, "capacity", DEFAULT_HISTORY_CAPACITY), DEFAULT_HISTORY_CAPACITY)
@@ -496,7 +610,7 @@ to snapshot_payload(snapshot)
             set processes to push(processes, {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: process.rss_kb, cpu_ticks: process.cpu_ticks})
         end
     end
-    give back {cpu: snapshot.cpu, cpu_count: snapshot.cpu_count, memory: snapshot.memory, processes: processes, time_text: snapshot.time_text, epoch: record_get(snapshot, "epoch", 0), proc_root: record_get(snapshot, "proc_root", "/proc"), degraded: record_get(snapshot, "degraded", no), errors: record_get(snapshot, "errors", [])}
+    give back {cpu: snapshot.cpu, cpu_count: snapshot.cpu_count, memory: snapshot.memory, load: record_get(snapshot, "load", {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}), uptime: record_get(snapshot, "uptime", {seconds: 0, days: 0, hours: 0, minutes: 0, text: "0s"}), processes: processes, time_text: snapshot.time_text, epoch: record_get(snapshot, "epoch", 0), proc_root: record_get(snapshot, "proc_root", "/proc"), degraded: record_get(snapshot, "degraded", no), errors: record_get(snapshot, "errors", [])}
 end
 to previous_snapshot_for(history, root)
     if is_record(history) then
@@ -589,6 +703,24 @@ to baseline_valid(baseline)
     end
     give back yes
 end
+to sample_valid(sample)
+    if not is_record(sample) then
+        give back no
+    end
+    for each field in ["epoch", "cpu_usage", "mem_percent", "used", "total", "processes"]
+        if not is_number(record_get(sample, field, nothing)) then
+            give back no
+        end
+    end
+    if not is_text(record_get(sample, "time_text", "")) then
+        give back no
+    end
+    set sv_degraded to record_get(sample, "degraded", no)
+    if sv_degraded is not yes and sv_degraded is not no then
+        give back no
+    end
+    give back yes
+end
 to checkpoint_valid(payload)
     if not is_record(payload) then
         give back no
@@ -603,8 +735,14 @@ to checkpoint_valid(payload)
     if not is_record(inner) then
         give back no
     end
-    if not is_list(record_get(inner, "samples", nothing)) then
+    set samples to record_get(inner, "samples", nothing)
+    if not is_list(samples) then
         give back no
+    end
+    for each sample in samples
+        if sample_valid(sample) is no then
+            give back no
+        end
     end
     set baseline to record_get(inner, "baseline", nothing)
     if baseline is not nothing then
@@ -612,8 +750,28 @@ to checkpoint_valid(payload)
             give back no
         end
     end
-    if not is_number(record_get(inner, "capacity", nothing)) then
+    set capacity to record_get(inner, "capacity", nothing)
+    if not is_number(capacity) then
         give back no
+    end
+    if capacity < 1 or capacity > MAX_HISTORY_CAPACITY then
+        give back no
+    end
+    if math.floor(capacity) is not capacity then
+        give back no
+    end
+    set config to record_get(payload, "config", nothing)
+    if config is not nothing then
+        if not is_record(config) then
+            give back no
+        end
+        if not is_number(record_get(config, "page_size", nothing)) then
+            give back no
+        end
+        set config_sort_desc to record_get(config, "sort_desc", yes)
+        if config_sort_desc is not yes and config_sort_desc is not no then
+            give back no
+        end
     end
     give back yes
 end
@@ -632,6 +790,23 @@ to history_from_payload(payload)
     set history.loads to history.loads + 1
     give back history
 end
+to remove_file_quiet(path)
+    if not is_text(path) then
+        give back nothing
+    end
+    if text.trim(path) is "" then
+        give back nothing
+    end
+    if files.exists(path) is no then
+        give back nothing
+    end
+    try
+        files.delete(path)
+    catch error
+        give back nothing
+    end
+    give back nothing
+end
 to write_checkpoint(path, payload)
     if not is_text(path) then
         give back {ok: no, message: "no checkpoint path given"}
@@ -644,6 +819,7 @@ to write_checkpoint(path, payload)
         files.write(temporary, format_checkpoint(payload))
         files.rename(temporary, path)
     catch error of Error problem
+        remove_file_quiet(temporary)
         give back {ok: no, message: "cannot write checkpoint " + path + ": " + problem.message}
     end
     give back {ok: yes, message: ""}
@@ -683,6 +859,13 @@ to read_checkpoint(path)
     end
     if length(lines) is 0 then
         give back {ok: no, payload: nothing, history: nothing, message: "checkpoint is empty"}
+    end
+    set rc_index to 1
+    while rc_index < length(lines)
+        if text.trim(lines[rc_index]) is not "" then
+            give back {ok: no, payload: nothing, history: nothing, message: "checkpoint has trailing data"}
+        end
+        set rc_index to rc_index + 1
     end
     set loaded to load_payload(lines[0])
     if loaded.ok is no then
@@ -980,8 +1163,30 @@ to apply_key(state, key, count)
     end
     give back keep_visible(state, count)
 end
+to sort_key_for(field)
+    set skf_value to text.lowercase(text.trim(to_text(field)))
+    if skf_value is "mem" or skf_value is "memory" or skf_value is "rss" then
+        give back "mem_percent"
+    end
+    if skf_value is "command" then
+        give back "name"
+    end
+    give back skf_value
+end
 to sort_processes(processes, field, descending)
-    set ordered to sort(processes, field)
+    if not is_list(processes) then
+        give back []
+    end
+    set ordered to processes
+    try
+        set ordered to sort(processes, sort_key_for(field))
+    catch error
+        try
+            set ordered to sort(processes)
+        catch inner_error
+            set ordered to processes
+        end
+    end
     if descending then
         set ordered to reverse(ordered)
     end
@@ -1022,12 +1227,12 @@ to process_row(process, selected)
     if selected then
         set marker to ">"
     end
-    set pr_command to sanitize_display(process.command, 40)
+    set pr_command to sanitize_display(record_get(process, "command", ""), 40)
     if pr_command is "" then
-        set pr_command to sanitize_display(process.name, 40)
+        set pr_command to sanitize_display(record_get(process, "name", ""), 40)
     end
-    set pr_state to sanitize_display(process.state, 2)
-    give back marker + " " + fit_right(to_text(process.pid), 7) + " " + fit_right(format_decimal(process.cpu, 1), 6) + " " + fit_right(format_decimal(process.mem_percent, 1), 6) + " " + fit_right(format_size(process.rss_kb), 10) + " " + fit(pr_state, 2) + " " + fit(pr_command, 40)
+    set pr_state to sanitize_display(record_get(process, "state", "?"), 2)
+    give back marker + " " + fit_right(to_text(number_or(record_get(process, "pid", 0), 0)), 7) + " " + fit_right(format_decimal(number_or(record_get(process, "cpu", 0), 0), 1), 6) + " " + fit_right(format_decimal(number_or(record_get(process, "mem_percent", 0), 0), 1), 6) + " " + fit_right(format_size(number_or(record_get(process, "rss_kb", 0), 0)), 10) + " " + fit(pr_state, 2) + " " + fit(pr_command, 40)
 end
 to ansi_clear()
     set escape to bytes.text([27])
@@ -1042,11 +1247,22 @@ to sparkline_values(values, width)
     if width <= 0 then
         give back ""
     end
-    set spark_start to larger(0, length(values) - width)
+    set sp_values to values
+    if not is_list(sp_values) then
+        set sp_values to []
+    end
+    set spark_start to larger(0, length(sp_values) - width)
     set spark_out to ""
     set spark_index to spark_start
-    while spark_index < length(values)
-        set spark_out to spark_out + spark_level(record_get(values[spark_index], "value", values[spark_index]))
+    while spark_index < length(sp_values)
+        set spark_sample to sp_values[spark_index]
+        set spark_value to 0
+        if is_record(spark_sample) then
+            set spark_value to record_get(spark_sample, "value", 0)
+        else if is_number(spark_sample) then
+            set spark_value to spark_sample
+        end
+        set spark_out to spark_out + spark_level(number_or(spark_value, 0))
         set spark_index to spark_index + 1
     end
     while length(spark_out) < width
@@ -1056,6 +1272,9 @@ to sparkline_values(values, width)
 end
 to history_values(samples, field)
     set hv_values to []
+    if not is_list(samples) then
+        give back hv_values
+    end
     for each hv_sample in samples
         set hv_values to push(hv_values, {value: record_get(hv_sample, field, 0)})
     end
@@ -1066,13 +1285,30 @@ to render_screen(view, state)
     if record_get(state, "color", yes) is yes then
         set lines to push(lines, ansi_clear())
     end
-    set header to "SYSMON  " + sanitize_display(view.time_text, 32) + "  " + to_text(view.total_processes) + " processes  " + to_text(view.cpu_count) + " CPUs"
+    set rs_time to record_get(view, "time_text", "")
+    set rs_total to number_or(record_get(view, "total_processes", 0), 0)
+    set rs_cpus to number_or(record_get(view, "cpu_count", 1), 1)
+    set rs_cpu_usage to number_or(record_get(view, "cpu_usage", 0), 0)
+    set header to "SYSMON  " + sanitize_display(rs_time, 32) + "  " + to_text(rs_total) + " processes  " + to_text(rs_cpus) + " CPUs"
     if record_get(view, "degraded", no) is yes then
         set header to header + "  DEGRADED"
     end
     set lines to push(lines, header)
-    set lines to push(lines, "CPU    " + fit_right(format_decimal(view.cpu_usage, 1) + "%", 6) + "  [" + bar(view.cpu_usage, 24) + "]")
-    set lines to push(lines, "MEM    " + fit_right(format_decimal(view.memory.used_percent, 1) + "%", 6) + "  [" + bar(view.memory.used_percent, 24) + "]  " + format_size(view.memory.used) + " / " + format_size(view.memory.total))
+    set lines to push(lines, "CPU    " + fit_right(format_decimal(rs_cpu_usage, 1) + "%", 6) + "  [" + bar(rs_cpu_usage, 24) + "]")
+    set rs_memory to record_get(view, "memory", {})
+    set rs_mem_pct to number_or(record_get(rs_memory, "used_percent", 0), 0)
+    set rs_mem_used to number_or(record_get(rs_memory, "used", 0), 0)
+    set rs_mem_total to number_or(record_get(rs_memory, "total", 0), 0)
+    set lines to push(lines, "MEM    " + fit_right(format_decimal(rs_mem_pct, 1) + "%", 6) + "  [" + bar(rs_mem_pct, 24) + "]  " + format_size(rs_mem_used) + " / " + format_size(rs_mem_total))
+    set rs_load to record_get(view, "load", {})
+    set rs_uptime to record_get(view, "uptime", {})
+    set lines to push(lines, "LOAD   " + format_decimal(number_or(record_get(rs_load, "one", 0), 0), 2) + " " + format_decimal(number_or(record_get(rs_load, "five", 0), 0), 2) + " " + format_decimal(number_or(record_get(rs_load, "fifteen", 0), 0), 2) + "   UP " + sanitize_display(record_get(rs_uptime, "text", "0s"), 32))
+    set rs_swap_total to number_or(record_get(rs_memory, "swap_total", 0), 0)
+    if rs_swap_total > 0 then
+        set rs_swap_pct to number_or(record_get(rs_memory, "swap_percent", 0), 0)
+        set rs_swap_used to number_or(record_get(rs_memory, "swap_used", 0), 0)
+        set lines to push(lines, "SWAP   " + fit_right(format_decimal(rs_swap_pct, 1) + "%", 6) + "  [" + bar(rs_swap_pct, 24) + "]  " + format_size(rs_swap_used) + " / " + format_size(rs_swap_total))
+    end
     set history to record_get(view, "history", nothing)
     if is_record(history) then
         set samples to record_get(history, "samples", [])
@@ -1080,43 +1316,88 @@ to render_screen(view, state)
             set lines to push(lines, "TREND  CPU [" + sparkline_values(history_values(samples, "cpu_usage"), 24) + "]  MEM [" + sparkline_values(history_values(samples, "mem_percent"), 24) + "]")
         end
     end
-    set lines to push(lines, "SORT   " + state.sort_field + "  (s cycles)")
+    set rs_sort_field to record_get(state, "sort_field", "cpu")
+    set lines to push(lines, "SORT   " + rs_sort_field + "  (s cycles)")
     set errors to record_get(view, "errors", [])
     if is_list(errors) and length(errors) > 0 then
         set lines to push(lines, "WARN   " + to_text(length(errors)) + " collector issue(s): " + sanitize_display(text_at(errors, 0, ""), 120))
     end
     set lines to push(lines, "")
     set lines to push(lines, "  " + fit_right("PID", 7) + " " + fit_right("CPU%", 6) + " " + fit_right("MEM%", 6) + " " + fit_right("RSS", 10) + " " + fit("S", 2) + " COMMAND")
-    set ordered to sort_processes(view.processes, state.sort_field, state.sort_desc)
-    if length(ordered) is 0 then
+    set rs_processes to record_get(view, "processes", [])
+    set ordered to sort_processes(rs_processes, rs_sort_field, record_get(state, "sort_desc", yes))
+    set rs_count to length(ordered)
+    set rs_display_selected to clamp(math.floor(number_or(record_get(state, "selected", 0), 0)), 0, larger(0, rs_count - 1))
+    if rs_count is 0 then
         set lines to push(lines, "  (no processes visible)")
     else
-        set last to smaller(state.offset + state.page_size - 1, length(ordered) - 1)
-        for each index from state.offset to last
-            set lines to push(lines, process_row(ordered[index], index is state.selected))
+        set rs_page_size to larger(1, math.floor(number_or(record_get(state, "page_size", DEFAULT_PAGE_SIZE), DEFAULT_PAGE_SIZE)))
+        set rs_offset to clamp(larger(0, math.floor(number_or(record_get(state, "offset", 0), 0))), 0, rs_count - 1)
+        if rs_display_selected < rs_offset then
+            set rs_offset to rs_display_selected
+        end
+        if rs_display_selected >= rs_offset + rs_page_size then
+            set rs_offset to rs_display_selected - rs_page_size + 1
+        end
+        set rs_offset to clamp(rs_offset, 0, larger(0, rs_count - rs_page_size))
+        set last to smaller(rs_offset + rs_page_size - 1, rs_count - 1)
+        for each index from rs_offset to last
+            set lines to push(lines, process_row(ordered[index], index is rs_display_selected))
         end
     end
     set lines to push(lines, "")
-    if state.show_help is yes then
+    if record_get(state, "show_help", no) is yes then
         set lines to push(lines, "Keys: j/down next, k/up previous, g/home first, end last")
         set lines to push(lines, "      next/pgdn page down, prev/pgup page up, s sort")
         set lines to push(lines, "      h/? help, c clear message, r refresh, q/blank quit")
     else
         set lines to push(lines, "Keys: j/k move  next/prev page  g/end ends  s sort  h help  q quit")
     end
-    set lines to push(lines, "Selected " + to_text(state.selected + 1) + " of " + to_text(length(ordered)) + "  " + sanitize_display(state.message, 120))
+    set lines to push(lines, "Selected " + to_text(rs_display_selected + 1) + " of " + to_text(rs_count) + "  " + sanitize_display(record_get(state, "message", ""), 120))
     give back text.join(lines, "\n")
 end
 // ---- CLI -----------------------------------------------------------------
 to cli_after(argument, prefix)
     give back text.slice(argument, length(prefix), length(argument) - length(prefix))
 end
+to normalize_sort_field(field)
+    set nsf_value to text.lowercase(text.trim(field))
+    if nsf_value is "cpu" then
+        give back "cpu"
+    end
+    if nsf_value is "mem" or nsf_value is "memory" or nsf_value is "rss" then
+        give back "mem"
+    end
+    if nsf_value is "pid" then
+        give back "pid"
+    end
+    if nsf_value is "name" or nsf_value is "command" then
+        give back "name"
+    end
+    give back ""
+end
 to sort_field_valid(field)
-    set value to text.lowercase(text.trim(field))
-    if value is "cpu" or value is "mem" or value is "pid" or value is "name" then
+    give back normalize_sort_field(field) is not ""
+end
+to normalized_path(path_value)
+    set np_result to to_text(path_value)
+    try
+        set np_result to to_text(path.resolve(path_value))
+    catch error
+        set np_result to to_text(path_value)
+    end
+    give back np_result
+end
+to paths_collide(left, right)
+    if not is_text(left) or not is_text(right) then
+        give back no
+    end
+    set pc_left_text to text.trim(left)
+    set pc_right_text to text.trim(right)
+    if pc_left_text is pc_right_text then
         give back yes
     end
-    give back no
+    give back normalized_path(pc_left_text) is normalized_path(pc_right_text)
 end
 to parse_number_option(options, name, value)
     set parsed to number_or(value, nothing)
@@ -1130,13 +1411,14 @@ to parse_number_option(options, name, value)
         set options.page_size to parsed
     else if name is "capacity" then
         set options.capacity to parsed
+        set options.capacity_explicit to yes
     else if name is "max-refreshes" then
         set options.max_refreshes to parsed
     end
     give back options
 end
 to parse_args(arguments)
-    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, errors: []}
+    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, format: "text", format_explicit: no, errors: []}
     set index to 0
     while index < length(arguments)
         set argument to arguments[index]
@@ -1154,7 +1436,19 @@ to parse_args(arguments)
             set options.once to yes
         else if argument is "--json" then
             set options.json to yes
+            set options.format to "json"
             set options.once to yes
+        else if text.starts_with(argument, "--format=") then
+            set options.format to text.lowercase(cli_after(argument, "--format="))
+            set options.format_explicit to yes
+        else if argument is "--format" or argument is "-f" then
+            if has_next then
+                set options.format to text.lowercase(next_value)
+                set options.format_explicit to yes
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
         else if argument is "--help" or argument is "-h" or argument is "help" then
             set options.help to yes
         else if argument is "--version" or argument is "-v" then
@@ -1263,11 +1557,22 @@ to parse_args(arguments)
             set options.history to nothing
         end
     end
-    if not sort_field_valid(options.sort_field) then
+    set normalized_sort to normalize_sort_field(options.sort_field)
+    if normalized_sort is "" then
         set options.errors to push(options.errors, "invalid --sort: " + options.sort_field + " (expected cpu, mem, pid, or name)")
         set options.sort_field to "cpu"
     else
-        set options.sort_field to text.lowercase(options.sort_field)
+        set options.sort_field to normalized_sort
+    end
+    set options.format to text.lowercase(text.trim(to_text(options.format)))
+    if options.format is "json" then
+        set options.json to yes
+        set options.once to yes
+    else if options.format is not "text" then
+        set options.errors to push(options.errors, "invalid --format: " + options.format + " (expected text or json)")
+        set options.format to "text"
+    else if options.format_explicit is yes then
+        set options.once to yes
     end
     set options.interval to clamp(options.interval, 0, MAX_INTERVAL)
     set options.page_size to clamp(math.floor(options.page_size), 1, MAX_PAGE_SIZE)
@@ -1279,13 +1584,25 @@ to parse_args(arguments)
             set options.lock_path to default_lock_path(options.history)
         end
     end
+    if is_text(options.lock_path) then
+        set options.lock_path to text.trim(options.lock_path)
+        if options.lock_path is "" then
+            set options.errors to push(options.errors, "--lock must not be empty")
+            set options.lock_path to nothing
+        end
+    end
+    if options.use_lock is yes and is_text(options.history) and is_text(options.lock_path) then
+        if paths_collide(options.history, options.lock_path) is yes then
+            set options.errors to push(options.errors, "--lock must differ from --history")
+        end
+    end
     give back options
 end
 to version_text()
     give back SYSMON_NAME + " " + SYSMON_VERSION
 end
 to help_text()
-    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         initial sort: cpu, mem, pid, name\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; a corrupt\ncheckpoint is quarantined and the monitor starts fresh. Redblue has no fsync,\nfile-lock, thread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         initial sort: cpu, mem, pid, name\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; a corrupt\ncheckpoint is quarantined and the monitor starts fresh. Redblue has no fsync,\nfile-lock, thread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
 end
 to state_from_options(options)
     set state to initial_state(options.page_size)
@@ -1304,20 +1621,52 @@ to open_history(options)
     if loaded.history is not nothing then
         set history to loaded.history
     end
+    if record_get(options, "capacity_explicit", no) is yes then
+        set oh_capacity to clamp(math.floor(number_or(options.capacity, DEFAULT_HISTORY_CAPACITY)), 1, MAX_HISTORY_CAPACITY)
+        set history.capacity to oh_capacity
+        if is_list(history.samples) then
+            while length(history.samples) > oh_capacity
+                set history.samples to drop_first(history.samples)
+            end
+        else
+            set history.samples to []
+        end
+    end
     set history.session to new_session(current_pid(options.proc_root))
     give back {history: history, loaded: loaded}
 end
 to persist_view(options, view)
     if options.history is nothing then
+        set view.save_ok to yes
+        set view.save_message to ""
         give back view
     end
     set saved to save_checkpoint(options.history, view.history, options)
     set view.history to saved.history
     if saved.ok is no then
         set view.degraded to yes
-        set view.errors to push(view.errors, saved.message)
+        set pv_errors to record_get(view, "errors", [])
+        if not is_list(pv_errors) then
+            set pv_errors to []
+        end
+        set view.errors to push(pv_errors, saved.message)
+        set view.save_ok to no
+        set view.save_message to saved.message
+    else
+        set view.save_ok to yes
+        set view.save_message to ""
     end
     give back view
+end
+to persist_warning(view)
+    if record_get(view, "save_ok", yes) is no then
+        set pw_message to record_get(view, "save_message", "")
+        if pw_message is "" then
+            give back "Warning: history was not saved."
+        end
+        give back "Warning: " + pw_message
+    end
+    give back ""
 end
 to tui_next(state, key, count, refreshes, max_refreshes)
     set tui_command to text.lowercase(text.trim(key))
@@ -1364,12 +1713,22 @@ to run_tui(options)
         set tui_state to tui_decision.state
         if tui_state.running is yes and tui_decision.refresh is yes then
             set tui_view to collect_view_from(tui_view.history, options.interval, options.proc_root)
+            set tui_state to keep_visible(tui_state, length(tui_view.processes))
             set tui_refreshes to tui_refreshes + 1
         end
     end
     set tui_view to persist_view(options, tui_view)
+    set tui_warning to persist_warning(tui_view)
+    if tui_warning is not "" then
+        console.error(tui_warning)
+    end
     say "Goodbye."
     give back {ok: yes, history: tui_view.history, refreshes: tui_refreshes}
+end
+to render_once_text(view, options)
+    set rot_state to state_from_options(options)
+    set rot_state.color to no
+    give back render_screen(view, rot_state)
 end
 to run_once(options)
     set opened to open_history(options)
@@ -1380,10 +1739,10 @@ to run_once(options)
         set view.errors to push(view.errors, "recovered corrupt checkpoint: " + opened.loaded.message)
     end
     set view to persist_view(options, view)
-    if options.json then
+    if options.json or record_get(options, "format", "text") is "json" then
         say json.stringify(view)
     else
-        say render_screen(view, state_from_options(options))
+        say render_once_text(view, options)
     end
     give back {ok: yes, view: view}
 end
