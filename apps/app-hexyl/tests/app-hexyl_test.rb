@@ -214,6 +214,13 @@ test "hexyl: page geometry handles empty and partial pages"
     expect hexyl_core.hx_current_page(0, 100, 2, 8) to be 1
     expect hexyl_core.hx_current_page(32, 100, 2, 8) to be 3
     expect hexyl_core.hx_current_page(99, 100, 2, 8) to be 7
+    expect hexyl_core.hx_current_page(0, 100, 0, 8) to be 0
+    expect hexyl_core.hx_current_page(0, 100, 2, 0) to be 0
+    expect hexyl_core.hx_current_page(0, 100, 0 - 1, 8) to be 0
+    expect hexyl_core.hx_current_page(0, 100, 2, 0 - 1) to be 0
+    set state to {path: "f", data: [], size: 100, offset: 0, width: 0, rows: 0, use_color: no, color_mode: "auto", limit: nothing, message: "", running: yes, show_help: no, search: nothing, search_hex: nothing, search_kind: "text", search_length: 0, search_match: nothing}
+    set header to hexyl_core.hx_header(state)
+    expect text.contains(header, "page 0/0") to be yes
 end
 test "hexyl: page navigation moves and clamps at both ends"
     import hexyl_core
@@ -481,6 +488,9 @@ test "hexyl: header and screen sanitize control characters in paths"
     import hexyl_core
     set esc to bytes.text([27])
     set del to bytes.text([127])
+    set c1_csi to bytes.text([194,155])
+    set c1_nel to bytes.text([194,133])
+    set bidi_override to bytes.text([226,128,174])
     set dirty to "evil" + esc + "[31mred" + "\n" + "FORGED" + "\r" + del
     set options to hexyl_core.hx_parse_args([dirty])
     set state to hexyl_core.hx_initial_state(options, bytes.from_text("AB"))
@@ -494,8 +504,33 @@ test "hexyl: header and screen sanitize control characters in paths"
     expect text.contains(screen, esc) to be no
     expect text.contains(screen, del) to be no
     expect text.contains(screen, "evil?[31mred?FORGED??") to be yes
+    set hostile to "evil" + c1_csi + "31mRED" + c1_nel + "FORGED" + bidi_override
+    set hostile_options to hexyl_core.hx_parse_args([hostile])
+    set hostile_state to hexyl_core.hx_initial_state(hostile_options, bytes.from_text("AB"))
+    set hostile_header to hexyl_core.hx_header(hostile_state)
+    expect text.contains(hostile_header, c1_csi) to be no
+    expect text.contains(hostile_header, c1_nel) to be no
+    expect text.contains(hostile_header, bidi_override) to be no
+    expect text.contains(hostile_header, "evil?31mRED?FORGED?") to be yes
+    set hostile_screen to hexyl_core.hx_render_screen(hostile_state)
+    expect text.contains(hostile_screen, c1_csi) to be no
+    expect text.contains(hostile_screen, c1_nel) to be no
+    expect text.contains(hostile_screen, bidi_override) to be no
     set report to hexyl_core.hx_render_json(state)
     expect report.path to be dirty
+    set hostile_report to hexyl_core.hx_render_json(hostile_state)
+    expect hostile_report.path to be hostile
+    set serialized to json.stringify(hostile_report)
+    expect text.contains(serialized, c1_csi) to be yes
+    set escaped to hexyl_core.hx_json_escape_unsafe(serialized)
+    expect text.contains(escaped, c1_csi) to be no
+    expect text.contains(escaped, c1_nel) to be no
+    expect text.contains(escaped, bidi_override) to be no
+    expect text.contains(escaped, "\\u009b") to be yes
+    expect text.contains(escaped, "\\u0085") to be yes
+    expect text.contains(escaped, "\\u202e") to be yes
+    set parsed to json.parse(escaped)
+    expect parsed.path to be hostile
     set state.message to "note" + esc + "[31m"
     set message_screen to hexyl_core.hx_render_screen(state)
     expect text.contains(message_screen, esc) to be no
@@ -504,27 +539,65 @@ test "hexyl: header and screen sanitize control characters in paths"
     expect missing.ok to be no
     expect text.contains(missing.message, esc) to be no
     expect text.contains(missing.message, "\n") to be no
+    set hostile_missing to hexyl_core.hx_load_file("missing" + c1_csi + "31mRED" + c1_nel + "FORGED" + bidi_override)
+    expect hostile_missing.ok to be no
+    expect text.contains(hostile_missing.message, c1_csi) to be no
+    expect text.contains(hostile_missing.message, c1_nel) to be no
+    expect text.contains(hostile_missing.message, bidi_override) to be no
+    expect text.contains(hostile_missing.message, "missing?31mRED?FORGED?") to be yes
 end
 test "hexyl: option and command diagnostics sanitize control characters"
     import hexyl_core
     set esc to bytes.text([27])
-    set dirty_option to "bad" + esc + "[31m\nx"
+    set c1_csi to bytes.text([194,155])
+    set c1_nel to bytes.text([194,133])
+    set bidi_override to bytes.text([226,128,174])
+    set dirty_option to "bad" + esc + "[31m\nx" + c1_csi + "y" + c1_nel + "z" + bidi_override
     set color to hexyl_core.hx_parse_args(["--color=" + dirty_option, "f"])
     expect text.contains(color.errors[0], esc) to be no
     expect text.contains(color.errors[0], "\n") to be no
-    expect text.contains(color.errors[0], "bad?[31m?x") to be yes
+    expect text.contains(color.errors[0], c1_csi) to be no
+    expect text.contains(color.errors[0], c1_nel) to be no
+    expect text.contains(color.errors[0], bidi_override) to be no
+    expect text.contains(color.errors[0], "bad?[31m?x?y?z?") to be yes
     set unknown to hexyl_core.hx_parse_args(["--" + dirty_option, "f"])
     expect text.contains(unknown.errors[0], esc) to be no
     expect text.contains(unknown.errors[0], "\n") to be no
+    expect text.contains(unknown.errors[0], c1_csi) to be no
     set options to hexyl_core.hx_parse_args(["--width=4", "f"])
     set state to hexyl_core.hx_initial_state(options, bytes.from_text("0123"))
-    set dirty_command to "bad" + esc + "[31m"
+    set dirty_command to "bad" + esc + "[31m" + c1_csi + "x" + c1_nel + bidi_override
     set invalid to hexyl_core.hx_apply_command(state, "g " + dirty_command)
     expect text.contains(invalid.state.message, esc) to be no
-    expect text.contains(invalid.state.message, "bad?[31m") to be yes
+    expect text.contains(invalid.state.message, c1_csi) to be no
+    expect text.contains(invalid.state.message, c1_nel) to be no
+    expect text.contains(invalid.state.message, bidi_override) to be no
+    expect text.contains(invalid.state.message, "bad?[31m?x??") to be yes
     set unknown_command to hexyl_core.hx_apply_command(state, dirty_command)
     expect text.contains(unknown_command.state.message, esc) to be no
-    expect text.contains(unknown_command.state.message, "bad?[31m") to be yes
+    expect text.contains(unknown_command.state.message, c1_csi) to be no
+    expect text.contains(unknown_command.state.message, "bad?[31m?x??") to be yes
+end
+test "hexyl: sanitize preserves printable Unicode and replaces invisible controls"
+    import hexyl_core
+    set c1_csi to bytes.text([194,155])
+    set c1_nel to bytes.text([194,133])
+    set bidi_override to bytes.text([226,128,174])
+    set bidi_isolate to bytes.text([226,129,166])
+    set zero_width to bytes.text([226,128,139])
+    set dirty to "a" + c1_csi + "b" + c1_nel + "c" + bidi_override + "d" + bidi_isolate + "e" + zero_width + "f"
+    set clean to hexyl_core.hx_sanitize(dirty)
+    expect clean to be "a?b?c?d?e?f"
+    expect text.contains(clean, c1_csi) to be no
+    expect text.contains(clean, c1_nel) to be no
+    expect text.contains(clean, bidi_override) to be no
+    expect text.contains(clean, bidi_isolate) to be no
+    expect text.contains(clean, zero_width) to be no
+    expect hexyl_core.hx_sanitize("café 😀") to be "café 😀"
+    expect hexyl_core.hx_utf8_codepoint(bytes.from_text("A")) to be 65
+    expect hexyl_core.hx_utf8_codepoint(bytes.from_text("é")) to be 233
+    expect hexyl_core.hx_utf8_codepoint(bytes.from_text("😀")) to be 128512
+    expect hexyl_core.hx_utf8_codepoint(bytes.from_text(c1_csi)) to be 155
 end
 test "hexyl: render_screen shows help and a byte-class legend on request"
     import hexyl_core
@@ -923,4 +996,81 @@ test "hexyl: parse_offset accepts signs and digit separators"
     expect hexyl_core.hx_parse_offset("++1") is nothing to be yes
     expect hexyl_core.hx_parse_offset("+-1") is nothing to be yes
     expect hexyl_core.hx_parse_offset("9_007_199_254_740_992") is nothing to be yes
+end
+test "hexyl: cell_in_match covers only the active match range"
+    import hexyl_core
+    expect hexyl_core.hx_cell_in_match(2, 2, 3) to be yes
+    expect hexyl_core.hx_cell_in_match(3, 2, 3) to be yes
+    expect hexyl_core.hx_cell_in_match(4, 2, 3) to be yes
+    expect hexyl_core.hx_cell_in_match(1, 2, 3) to be no
+    expect hexyl_core.hx_cell_in_match(5, 2, 3) to be no
+    expect hexyl_core.hx_cell_in_match(2, nothing, 3) to be no
+    expect hexyl_core.hx_cell_in_match(2, 2, 0) to be no
+    expect hexyl_core.hx_cell_in_match(2, 2, 0 - 1) to be no
+end
+test "hexyl: style_cell adds class color and optional reverse highlight"
+    import hexyl_core
+    set esc to bytes.text([27])
+    set plain to hexyl_core.hx_style_cell("41", "printable", no, yes)
+    expect plain to be "41"
+    set colored to hexyl_core.hx_style_cell("41", "printable", yes, no)
+    expect text.contains(colored, esc + "[92m") to be yes
+    expect text.contains(colored, esc + "[7m") to be no
+    set highlighted to hexyl_core.hx_style_cell("41", "printable", yes, yes)
+    expect text.starts_with(highlighted, esc + "[7m") to be yes
+    expect text.contains(highlighted, esc + "[92m") to be yes
+    expect text.ends_with(highlighted, esc + "[27m") to be yes
+end
+test "hexyl: screen highlights the active search match when color is enabled"
+    import hexyl_core
+    set data to bytes.from_text("xxneedlexx")
+    set colored_options to hexyl_core.hx_parse_args(["--color=always", "--search=needle", "--width=8", "--rows=2", "f"])
+    set colored_state to hexyl_core.hx_initial_state(colored_options, data)
+    expect colored_state.offset to be 2
+    expect colored_state.search_length to be 6
+    set colored_screen to hexyl_core.hx_render_screen(colored_state)
+    expect text.contains(colored_screen, "[7m") to be yes
+    expect text.contains(colored_screen, "[27m") to be yes
+    expect text.contains(colored_screen, "6e") to be yes
+    set plain_options to hexyl_core.hx_parse_args(["--search=needle", "--width=8", "--rows=2", "f"])
+    set plain_state to hexyl_core.hx_initial_state(plain_options, data)
+    set plain_screen to hexyl_core.hx_render_screen(plain_state)
+    expect text.contains(plain_screen, "[7m") to be no
+    expect text.contains(plain_screen, "|needlexx|") to be yes
+end
+test "hexyl: split_quoted parses spaces, empty tokens and escapes"
+    import hexyl_core
+    expect hexyl_core.hx_split_quoted("find \"hello world\"") to be ["find", "hello world"]
+    expect hexyl_core.hx_split_quoted("  a\tb  ") to be ["a", "b"]
+    expect hexyl_core.hx_split_quoted("find ''") to be ["find", ""]
+    expect hexyl_core.hx_split_quoted("find a\\ b") to be ["find", "a b"]
+    expect hexyl_core.hx_split_quoted("find a\\nb") to be ["find", "a\nb"]
+    expect hexyl_core.hx_split_quoted("") to be []
+end
+test "hexyl: quoted interactive searches preserve spaces in the pattern"
+    import hexyl_core
+    set options to hexyl_core.hx_parse_args(["--width=8", "--rows=2", "f"])
+    set state to hexyl_core.hx_initial_state(options, bytes.from_text("say hello world!"))
+    set quoted to hexyl_core.hx_apply_command(state, "find \"hello world\"")
+    expect quoted.state.offset to be 4
+    expect quoted.state.search to be "hello world"
+    expect text.contains(quoted.state.message, "found 11 byte(s)") to be yes
+    set single to hexyl_core.hx_apply_command(state, "find 'hello world'")
+    expect single.state.offset to be 4
+    expect single.state.search to be "hello world"
+    set escaped to hexyl_core.hx_apply_command(state, "find hello\\ world")
+    expect escaped.state.offset to be 4
+    expect escaped.state.search to be "hello world"
+end
+test "hexyl: quoted interactive searches handle escapes and empty patterns"
+    import hexyl_core
+    set options to hexyl_core.hx_parse_args(["--width=8", "--rows=2", "f"])
+    set state to hexyl_core.hx_initial_state(options, bytes.from_text("a\nb"))
+    set newline to hexyl_core.hx_apply_command(state, "find a\\nb")
+    expect newline.state.offset to be 0
+    expect newline.state.search to be "a\nb"
+    expect text.contains(newline.state.message, "found 3 byte(s)") to be yes
+    set empty to hexyl_core.hx_apply_command(state, "find \"\"")
+    expect empty.state.offset to be 0
+    expect text.contains(empty.state.message, "invalid text pattern") to be yes
 end

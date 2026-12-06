@@ -15,31 +15,81 @@ module Hexyl
     constant GROUP_SIZE to 8
     constant HEX_DIGITS to "0123456789abcdef"
     // ---- Small shared helpers --------------------------------------------
+    to hx_utf8_codepoint(value)
+        if is_list(value) is no then
+            give back 0
+        end
+        set hx_utf8_codepoint__uc_count to length(value)
+        if hx_utf8_codepoint__uc_count <= 0 then
+            give back 0
+        end
+        set hx_utf8_codepoint__uc_first to value[0]
+        if hx_utf8_codepoint__uc_count is 1 then
+            give back hx_utf8_codepoint__uc_first
+        end
+        if hx_utf8_codepoint__uc_count is 2 then
+            give back hx_utf8_codepoint__uc_first % 32 * 64 + value[1] % 64
+        end
+        if hx_utf8_codepoint__uc_count is 3 then
+            give back hx_utf8_codepoint__uc_first % 16 * 4096 + value[1] % 64 * 64 + value[2] % 64
+        end
+        if hx_utf8_codepoint__uc_count is 4 then
+            give back hx_utf8_codepoint__uc_first % 8 * 262144 + value[1] % 64 * 4096 + value[2] % 64 * 64 + value[3] % 64
+        end
+        give back 0
+    end
+    to hx_is_unsafe_codepoint(value)
+        if is_number(value) is no then
+            give back yes
+        end
+        set hx_is_unsafe_codepoint__ic_code to math.floor(value)
+        if hx_is_unsafe_codepoint__ic_code < 32 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code is 127 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code >= 128 and hx_is_unsafe_codepoint__ic_code <= 159 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code is 173 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code is 1564 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code >= 8203 and hx_is_unsafe_codepoint__ic_code <= 8207 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code >= 8232 and hx_is_unsafe_codepoint__ic_code <= 8238 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code >= 8288 and hx_is_unsafe_codepoint__ic_code <= 8297 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code is 65279 then
+            give back yes
+        end
+        if hx_is_unsafe_codepoint__ic_code >= 65529 and hx_is_unsafe_codepoint__ic_code <= 65531 then
+            give back yes
+        end
+        give back no
+    end
     to hx_sanitize(value)
         set hx_sanitize__sn_text to to_text(value)
-        set hx_sanitize__sn_out to ""
+        set hx_sanitize__sn_parts to []
         set hx_sanitize__sn_index to 0
         while hx_sanitize__sn_index < length(hx_sanitize__sn_text)
             set hx_sanitize__sn_char to text.slice(hx_sanitize__sn_text, hx_sanitize__sn_index, 1)
-            set hx_sanitize__sn_safe to yes
-            set hx_sanitize__sn_bytes to bytes.from_text(hx_sanitize__sn_char)
-            if length(hx_sanitize__sn_bytes) is 1 then
-                set hx_sanitize__sn_byte to hx_sanitize__sn_bytes[0]
-                if hx_sanitize__sn_byte < 32 then
-                    set hx_sanitize__sn_safe to no
-                end
-                if hx_sanitize__sn_byte is 127 then
-                    set hx_sanitize__sn_safe to no
-                end
-            end
-            if hx_sanitize__sn_safe is yes then
-                set hx_sanitize__sn_out to hx_sanitize__sn_out + hx_sanitize__sn_char
+            set hx_sanitize__sn_code to hx_utf8_codepoint(bytes.from_text(hx_sanitize__sn_char))
+            if hx_is_unsafe_codepoint(hx_sanitize__sn_code) is yes then
+                set hx_sanitize__sn_parts to push(hx_sanitize__sn_parts, "?")
             else
-                set hx_sanitize__sn_out to hx_sanitize__sn_out + "?"
+                set hx_sanitize__sn_parts to push(hx_sanitize__sn_parts, hx_sanitize__sn_char)
             end
             set hx_sanitize__sn_index to hx_sanitize__sn_index + 1
         end
-        give back hx_sanitize__sn_out
+        give back text.join(hx_sanitize__sn_parts, "")
     end
     to hx_is_byte(value)
         if is_number(value) is no then
@@ -73,6 +123,64 @@ module Hexyl
             end
         end
         give back hx_split_words__sw_result
+    end
+    to hx_unescape_char(char)
+        if char is "n" then
+            give back "\n"
+        end
+        if char is "t" then
+            give back "\t"
+        end
+        if char is "r" then
+            give back "\r"
+        end
+        give back char
+    end
+    to hx_split_quoted(value)
+        set hx_split_quoted__sq_result to []
+        set hx_split_quoted__sq_parts to []
+        set hx_split_quoted__sq_quote to ""
+        set hx_split_quoted__sq_escaped to no
+        set hx_split_quoted__sq_started to no
+        set hx_split_quoted__sq_index to 0
+        while hx_split_quoted__sq_index < length(value)
+            set hx_split_quoted__sq_char to text.slice(value, hx_split_quoted__sq_index, 1)
+            if hx_split_quoted__sq_escaped is yes then
+                set hx_split_quoted__sq_parts to push(hx_split_quoted__sq_parts, hx_unescape_char(hx_split_quoted__sq_char))
+                set hx_split_quoted__sq_escaped to no
+                set hx_split_quoted__sq_started to yes
+            else if hx_split_quoted__sq_char is "\\" then
+                set hx_split_quoted__sq_escaped to yes
+                set hx_split_quoted__sq_started to yes
+            else if hx_split_quoted__sq_quote is not "" then
+                if hx_split_quoted__sq_char is hx_split_quoted__sq_quote then
+                    set hx_split_quoted__sq_quote to ""
+                else
+                    set hx_split_quoted__sq_parts to push(hx_split_quoted__sq_parts, hx_split_quoted__sq_char)
+                end
+            else if hx_split_quoted__sq_char is "\"" or hx_split_quoted__sq_char is "'" then
+                set hx_split_quoted__sq_quote to hx_split_quoted__sq_char
+                set hx_split_quoted__sq_started to yes
+            else if hx_split_quoted__sq_char is " " or hx_split_quoted__sq_char is "\t" or hx_split_quoted__sq_char is "\r" or hx_split_quoted__sq_char is "\n" then
+                if hx_split_quoted__sq_started is yes then
+                    set hx_split_quoted__sq_result to push(hx_split_quoted__sq_result, text.join(hx_split_quoted__sq_parts, ""))
+                    set hx_split_quoted__sq_parts to []
+                    set hx_split_quoted__sq_started to no
+                end
+            else
+                set hx_split_quoted__sq_parts to push(hx_split_quoted__sq_parts, hx_split_quoted__sq_char)
+                set hx_split_quoted__sq_started to yes
+            end
+            set hx_split_quoted__sq_index to hx_split_quoted__sq_index + 1
+        end
+        if hx_split_quoted__sq_escaped is yes then
+            set hx_split_quoted__sq_parts to push(hx_split_quoted__sq_parts, "\\")
+            set hx_split_quoted__sq_started to yes
+        end
+        if hx_split_quoted__sq_started is yes then
+            set hx_split_quoted__sq_result to push(hx_split_quoted__sq_result, text.join(hx_split_quoted__sq_parts, ""))
+        end
+        give back hx_split_quoted__sq_result
     end
     // ---- Byte classification and formatting ------------------------------
     to hx_byte_class(value)
@@ -190,6 +298,22 @@ module Hexyl
         end
         give back hx_hex_offset__ho_text
     end
+    to hx_json_escape_unsafe(value)
+        set hx_json_escape_unsafe__ju_text to to_text(value)
+        set hx_json_escape_unsafe__ju_parts to []
+        set hx_json_escape_unsafe__ju_index to 0
+        while hx_json_escape_unsafe__ju_index < length(hx_json_escape_unsafe__ju_text)
+            set hx_json_escape_unsafe__ju_char to text.slice(hx_json_escape_unsafe__ju_text, hx_json_escape_unsafe__ju_index, 1)
+            set hx_json_escape_unsafe__ju_code to hx_utf8_codepoint(bytes.from_text(hx_json_escape_unsafe__ju_char))
+            if hx_is_unsafe_codepoint(hx_json_escape_unsafe__ju_code) is yes then
+                set hx_json_escape_unsafe__ju_parts to push(hx_json_escape_unsafe__ju_parts, "\\u" + hx_hex_offset(hx_json_escape_unsafe__ju_code, 4))
+            else
+                set hx_json_escape_unsafe__ju_parts to push(hx_json_escape_unsafe__ju_parts, hx_json_escape_unsafe__ju_char)
+            end
+            set hx_json_escape_unsafe__ju_index to hx_json_escape_unsafe__ju_index + 1
+        end
+        give back text.join(hx_json_escape_unsafe__ju_parts, "")
+    end
     to hx_is_printable(value)
         if hx_is_byte(value) is no then
             give back no
@@ -240,7 +364,7 @@ module Hexyl
         if hx_parse_offset__po_clean is "" then
             give back nothing
         end
-        set hx_parse_offset__po_joined to ""
+        set hx_parse_offset__po_joined_parts to []
         set hx_parse_offset__po_seen_digit to no
         set hx_parse_offset__po_prev_underscore to no
         set hx_parse_offset__po_scan to 0
@@ -252,7 +376,7 @@ module Hexyl
                 end
                 set hx_parse_offset__po_prev_underscore to yes
             else
-                set hx_parse_offset__po_joined to hx_parse_offset__po_joined + hx_parse_offset__po_scan_char
+                set hx_parse_offset__po_joined_parts to push(hx_parse_offset__po_joined_parts, hx_parse_offset__po_scan_char)
                 set hx_parse_offset__po_seen_digit to yes
                 set hx_parse_offset__po_prev_underscore to no
             end
@@ -261,7 +385,7 @@ module Hexyl
         if hx_parse_offset__po_prev_underscore is yes then
             give back nothing
         end
-        set hx_parse_offset__po_clean to hx_parse_offset__po_joined
+        set hx_parse_offset__po_clean to text.join(hx_parse_offset__po_joined_parts, "")
         set hx_parse_offset__po_total to 0
         set hx_parse_offset__po_index to 0
         while hx_parse_offset__po_index < length(hx_parse_offset__po_clean)
@@ -497,7 +621,7 @@ module Hexyl
         end
         set hx_current_page__cp_bytes to hx_page_bytes(rows, width)
         if hx_current_page__cp_bytes <= 0 then
-            give back 1
+            give back 0
         end
         give back math.floor(hx_clamp_offset(offset, size) / hx_current_page__cp_bytes) + 1
     end
@@ -550,31 +674,58 @@ module Hexyl
         give back data[index]
     end
     to hx_render_line(data, offset, width, use_color, finish)
-        set hx_render_line__rl_cells to []
-        set hx_render_line__rl_ascii to []
-        set hx_render_line__rl_index to 0
-        while hx_render_line__rl_index < width
-            set hx_render_line__rl_value to hx_byte_or_nothing(data, offset + hx_render_line__rl_index, finish)
-            if hx_render_line__rl_value is nothing then
-                set hx_render_line__rl_cells to push(hx_render_line__rl_cells, "  ")
-                set hx_render_line__rl_ascii to push(hx_render_line__rl_ascii, " ")
-            else
-                set hx_render_line__rl_class to hx_byte_class(hx_render_line__rl_value)
-                set hx_render_line__rl_hex to hx_hex_byte(hx_render_line__rl_value)
-                set hx_render_line__rl_char to hx_printable(hx_render_line__rl_value)
-                if use_color is yes then
-                    set hx_render_line__rl_hex to hx_colorize(hx_render_line__rl_hex, hx_render_line__rl_class)
-                    set hx_render_line__rl_char to hx_colorize(hx_render_line__rl_char, hx_render_line__rl_class)
-                end
-                set hx_render_line__rl_cells to push(hx_render_line__rl_cells, hx_render_line__rl_hex)
-                set hx_render_line__rl_ascii to push(hx_render_line__rl_ascii, hx_render_line__rl_char)
-            end
-            if (hx_render_line__rl_index + 1) % GROUP_SIZE is 0 and hx_render_line__rl_index + 1 < width then
-                set hx_render_line__rl_cells to push(hx_render_line__rl_cells, "")
-            end
-            set hx_render_line__rl_index to hx_render_line__rl_index + 1
+        give back hx_render_line_range(data, offset, width, use_color, finish, nothing, 0)
+    end
+    to hx_cell_in_match(index, match, match_length)
+        if match is nothing then
+            give back no
         end
-        give back hx_hex_offset(offset, hx_offset_field_width(length(data))) + "  " + text.join(hx_render_line__rl_cells, " ") + "  |" + text.join(hx_render_line__rl_ascii, "") + "|"
+        if match_length <= 0 then
+            give back no
+        end
+        if index < match then
+            give back no
+        end
+        if index >= match + match_length then
+            give back no
+        end
+        give back yes
+    end
+    to hx_style_cell(value, class_name, use_color, highlighted)
+        if use_color is no then
+            give back value
+        end
+        set hx_style_cell__sc_styled to hx_colorize(value, class_name)
+        if highlighted is no then
+            give back hx_style_cell__sc_styled
+        end
+        give back hx_ansi(7) + hx_style_cell__sc_styled + hx_ansi(27)
+    end
+    to hx_render_line_range(data, offset, width, use_color, finish, match, match_length)
+        set hx_render_line_range__rl_cells to []
+        set hx_render_line_range__rl_ascii to []
+        set hx_render_line_range__rl_index to 0
+        while hx_render_line_range__rl_index < width
+            set hx_render_line_range__rl_value to hx_byte_or_nothing(data, offset + hx_render_line_range__rl_index, finish)
+            if hx_render_line_range__rl_value is nothing then
+                set hx_render_line_range__rl_cells to push(hx_render_line_range__rl_cells, "  ")
+                set hx_render_line_range__rl_ascii to push(hx_render_line_range__rl_ascii, " ")
+            else
+                set hx_render_line_range__rl_class to hx_byte_class(hx_render_line_range__rl_value)
+                set hx_render_line_range__rl_hex to hx_hex_byte(hx_render_line_range__rl_value)
+                set hx_render_line_range__rl_char to hx_printable(hx_render_line_range__rl_value)
+                set hx_render_line_range__rl_hit to hx_cell_in_match(offset + hx_render_line_range__rl_index, match, match_length)
+                set hx_render_line_range__rl_hex to hx_style_cell(hx_render_line_range__rl_hex, hx_render_line_range__rl_class, use_color, hx_render_line_range__rl_hit)
+                set hx_render_line_range__rl_char to hx_style_cell(hx_render_line_range__rl_char, hx_render_line_range__rl_class, use_color, hx_render_line_range__rl_hit)
+                set hx_render_line_range__rl_cells to push(hx_render_line_range__rl_cells, hx_render_line_range__rl_hex)
+                set hx_render_line_range__rl_ascii to push(hx_render_line_range__rl_ascii, hx_render_line_range__rl_char)
+            end
+            if (hx_render_line_range__rl_index + 1) % GROUP_SIZE is 0 and hx_render_line_range__rl_index + 1 < width then
+                set hx_render_line_range__rl_cells to push(hx_render_line_range__rl_cells, "")
+            end
+            set hx_render_line_range__rl_index to hx_render_line_range__rl_index + 1
+        end
+        give back hx_hex_offset(offset, hx_offset_field_width(length(data))) + "  " + text.join(hx_render_line_range__rl_cells, " ") + "  |" + text.join(hx_render_line_range__rl_ascii, "") + "|"
     end
     to hx_render_row(data, offset, width)
         give back hx_render_line(data, offset, width, no, length(data))
@@ -597,21 +748,24 @@ module Hexyl
     to hx_column_header(width)
         give back hx_column_header_sized(width, OFFSET_DIGITS)
     end
-    to hx_render_page_lines(data, offset, rows, width, use_color, finish)
-        set hx_render_page_lines__pl_lines to []
-        set hx_render_page_lines__pl_row to 0
-        while hx_render_page_lines__pl_row < rows
-            set hx_render_page_lines__pl_line_offset to offset + hx_render_page_lines__pl_row * width
-            if hx_render_page_lines__pl_line_offset >= length(data) then
+    to hx_page_slice(data, offset, rows, width, use_color, finish, match, match_length)
+        set hx_page_slice__ps_lines to []
+        set hx_page_slice__ps_row to 0
+        while hx_page_slice__ps_row < rows
+            set hx_page_slice__ps_line_offset to offset + hx_page_slice__ps_row * width
+            if hx_page_slice__ps_line_offset >= length(data) then
                 break
             end
-            if hx_render_page_lines__pl_line_offset >= finish then
+            if hx_page_slice__ps_line_offset >= finish then
                 break
             end
-            set hx_render_page_lines__pl_lines to push(hx_render_page_lines__pl_lines, hx_render_line(data, hx_render_page_lines__pl_line_offset, width, use_color, finish))
-            set hx_render_page_lines__pl_row to hx_render_page_lines__pl_row + 1
+            set hx_page_slice__ps_lines to push(hx_page_slice__ps_lines, hx_render_line_range(data, hx_page_slice__ps_line_offset, width, use_color, finish, match, match_length))
+            set hx_page_slice__ps_row to hx_page_slice__ps_row + 1
         end
-        give back hx_render_page_lines__pl_lines
+        give back hx_page_slice__ps_lines
+    end
+    to hx_render_page_lines(data, offset, rows, width, use_color, finish)
+        give back hx_page_slice(data, offset, rows, width, use_color, finish, nothing, 0)
     end
     to hx_render_page(data, offset, rows, width, use_color)
         give back text.join(hx_render_page_lines(data, offset, rows, width, use_color, length(data)), "\n")
@@ -739,7 +893,7 @@ module Hexyl
         set hx_render_screen__rs_lines to []
         set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_header(state))
         set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_column_header_sized(state.width, hx_offset_field_width(state.size)))
-        set hx_render_screen__rs_body to hx_render_page_lines(state.data, state.offset, state.rows, state.width, state.use_color, hx_visible_finish(state))
+        set hx_render_screen__rs_body to hx_page_slice(state.data, state.offset, state.rows, state.width, state.use_color, hx_visible_finish(state), state.search_match, state.search_length)
         if length(hx_render_screen__rs_body) is 0 then
             if state.size is 0 then
                 set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, "(empty file)")
@@ -899,7 +1053,7 @@ module Hexyl
             set hx_apply_command__ac_quit to yes
             give back {state: hx_apply_command__ac_state, output: hx_apply_command__ac_output, quit: hx_apply_command__ac_quit}
         end
-        set hx_apply_command__ac_words to hx_split_words(hx_apply_command__ac_trimmed)
+        set hx_apply_command__ac_words to hx_split_quoted(hx_apply_command__ac_trimmed)
         set hx_apply_command__ac_raw to hx_apply_command__ac_words[0]
         if text.starts_with(hx_apply_command__ac_raw, ":") then
             set hx_apply_command__ac_raw to text.slice(hx_apply_command__ac_raw, 1, length(hx_apply_command__ac_raw) - 1)
@@ -1327,7 +1481,7 @@ module Hexyl
         end
         set main_state to hx_initial_state(main_options, main_loaded.data)
         if main_options.json is yes then
-            say json.stringify(hx_render_json(main_state))
+            say hx_json_escape_unsafe(json.stringify(hx_render_json(main_state)))
             give back nothing
         end
         if main_options.interactive is no then

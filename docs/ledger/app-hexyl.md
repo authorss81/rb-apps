@@ -14,6 +14,8 @@ edited by this slice.
 
 Slice hardening did not require additional core features: the hex formatter,
 byte classifier, ANSI styling, ASCII panel, offset/page navigation, text and
-hex-pattern search with forward/backward wrapping, non-mutating command state,
-line-oriented command state machine, JSON renderer, and deterministic tests all
-use existing Redblue text, list, record, JSON, math, and file APIs.
+hex-pattern search with forward/backward wrapping, active-match highlighting,
+quoted command parsing with escapes, C1/bidi-safe diagnostic sanitization,
+terminal-safe JSON escaping, non-mutating command state, line-oriented command
+state machine, JSON renderer, and deterministic tests all use existing Redblue
+text, list, record, JSON, math, and file APIs.

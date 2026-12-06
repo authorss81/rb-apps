@@ -112,6 +112,19 @@ whole byte, so `4` selects `0x04`. Continuous searches wrap around the file,
 and JSON output reports `search_kind`, `search`, `search_hex`, `search_match`,
 and `search_length` so automation can inspect the current match.
 
+Interactive searches accept shell-style quoting so a pattern can contain
+spaces: `find "hello world"`, `find 'hello world'`, and `find hello\ world`
+all search for the same text. A backslash escapes the next character, and
+`\n`, `\t`, and `\r` insert a newline, tab, or carriage return. When color is
+enabled, the active match is drawn in reverse video in both the hex and ASCII
+panels.
+
+Human-readable headers, footers, and diagnostics replace control characters,
+C1 controls, bidi overrides, and other invisible format characters with `?`.
+`--json` escapes those characters as `\uXXXX`, so the serialized output stays
+valid JSON, preserves the original path for consumers, and is safe to render
+in a terminal.
+
 ## Development
 
 ```sh
