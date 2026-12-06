@@ -768,3 +768,314 @@ test "taxonomy pages respect nested directories custom layouts and sitemap"
         end
     end
 end
+
+test "taxonomy merges case variants and repeated values without duplicate pages"
+    import AppSsg
+    set page_one to AppSsg.map_new(nothing)
+    set page_one to AppSsg.map_put(page_one, "title", "One")
+    set page_one to AppSsg.map_put(page_one, "slug", "one")
+    set page_one to AppSsg.map_put(page_one, "url", "/one.html")
+    set page_one to AppSsg.map_put(page_one, "tags", ["Red", "Red", "red"])
+    set page_two to AppSsg.map_new(nothing)
+    set page_two to AppSsg.map_put(page_two, "title", "Two")
+    set page_two to AppSsg.map_put(page_two, "slug", "two")
+    set page_two to AppSsg.map_put(page_two, "url", "/two.html")
+    set page_two to AppSsg.map_put(page_two, "tags", ["red"])
+    set terms to AppSsg.collect_taxonomies([page_one, page_two], {taxonomies: "tags"})
+    expect length(terms) to be 1
+    expect terms[0].label to be "Red"
+    expect terms[0].slug to be "red"
+    expect length(terms[0].pages) to be 2
+    set built to AppSsg.build_taxonomy_pages([page_one, page_two], {taxonomy: "tags", taxonomy_flat: yes})
+    expect built.ok to be yes
+    expect length(built.pages) to be 2
+    expect length(built.outputs) to be 2
+    expect contains(built.outputs, "tags-index.html") to be yes
+    expect contains(built.outputs, "tags-red.html") to be yes
+end
+test "feed dedupes repeated links skips blank urls and respects the limit"
+    import AppSsg
+    set first to AppSsg.map_new(nothing)
+    set first to AppSsg.map_put(first, "title", "One")
+    set first to AppSsg.map_put(first, "url", "/one.html")
+    set first to AppSsg.map_put(first, "date", "2024-01-02")
+    set duplicate to AppSsg.map_new(nothing)
+    set duplicate to AppSsg.map_put(duplicate, "title", "Duplicate")
+    set duplicate to AppSsg.map_put(duplicate, "url", "/one.html")
+    set blank to AppSsg.map_new(nothing)
+    set blank to AppSsg.map_put(blank, "title", "Blank")
+    set blank to AppSsg.map_put(blank, "url", "")
+    set second to AppSsg.map_new(nothing)
+    set second to AppSsg.map_put(second, "title", "Two")
+    set second to AppSsg.map_put(second, "url", "/two.html")
+    set second to AppSsg.map_put(second, "date", "2024-03-04")
+    set feed to AppSsg.render_feed([blank, first, duplicate, second], {base_url: "https://example.com", feed_limit: 0})
+    expect feed.ok to be yes
+    expect feed.count to be 2
+    expect length(text.split(feed.output, "<item>")) - 1 to be 2
+    expect contains(feed.output, "https://example.com/one.html") to be yes
+    expect contains(feed.output, "https://example.com/two.html") to be yes
+    expect contains(feed.output, ">Blank<") to be no
+    set limited to AppSsg.render_feed([first, second], {base_url: "https://example.com", feed_limit: 1})
+    expect limited.count to be 1
+    expect contains(limited.output, "https://example.com/two.html") to be yes
+    expect contains(limited.output, "https://example.com/one.html") to be no
+end
+test "sitemap filters draft extra pages and dedupes repeated locations"
+    import AppSsg
+    set main to AppSsg.map_new(nothing)
+    set main to AppSsg.map_put(main, "url", "/main.html")
+    set main to AppSsg.map_put(main, "date", "2024-01-01")
+    set extra to AppSsg.map_new(nothing)
+    set extra to AppSsg.map_put(extra, "url", "/extra.html")
+    set draft_extra to AppSsg.map_new(nothing)
+    set draft_extra to AppSsg.map_put(draft_extra, "url", "/draft-extra.html")
+    set draft_extra to AppSsg.map_put(draft_extra, "draft", yes)
+    set map to AppSsg.render_sitemap([main], {base_url: "https://example.com", extra_pages: [extra, draft_extra, main]})
+    expect map.ok to be yes
+    expect map.count to be 2
+    expect contains(map.output, "https://example.com/extra.html") to be yes
+    expect contains(map.output, "draft-extra.html") to be no
+end
+test "cache loading drops malformed records instead of crashing"
+    import AppSsg
+    set path to "tests/fixtures/public/.hardened-cache.json"
+    set body to "{\"version\": 1, \"entries\": [{\"source\": \"a\", \"fingerprint\": \"f\", \"output_hash\": \"h\"}, 5, \"bad\", {\"source\": \"\", \"fingerprint\": \"f\", \"output_hash\": \"h\"}, {\"source\": \"b\"}], \"artifacts\": [{\"path\": \"p\", \"hash\": \"h\"}, 3, {}], \"sources\": [{\"path\": \"s\", \"hash\": \"h\", \"kind\": \"content\"}, 7]}"
+    files.write(path, body)
+    set loaded to AppSsg.cache_load(path)
+    expect loaded.ok to be yes
+    expect length(loaded.cache.entries) to be 1
+    expect length(loaded.cache.artifacts) to be 1
+    expect length(loaded.cache.sources) to be 1
+    expect contains(loaded.message, "invalid cache record") to be yes
+    expect AppSsg.cache_find(loaded.cache, "a").source to be "a"
+    expect AppSsg.cache_find(loaded.cache, "missing") to be nothing
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no, cache: yes, cache_path: path, feed: yes, sitemap: yes, base_url: "https://example.com"})
+    expect built.ok to be yes
+    expect length(built.pages) to be 2
+    files.delete(path)
+end
+test "watch ties site and config changes to every dependent source"
+    import AppSsg
+    set deps to AppSsg.page_dependencies("content/a.md", "layout.html", "<html></html>", AppSsg.map_new(nothing), AppSsg.map_new(nothing))
+    expect contains(deps, "@site") to be yes
+    expect contains(deps, "@config") to be yes
+    set config_changes to [{path: "@config", kind: "config", status: "modified"}]
+    set site_changes to [{path: "@site", kind: "config", status: "modified"}]
+    set dependencies to [{source: "content/a.md", deps: deps}, {source: "content/b.md", deps: deps}]
+    expect AppSsg.affected_sources(config_changes, dependencies) to be ["content/a.md", "content/b.md"]
+    expect AppSsg.affected_sources(site_changes, dependencies) to be ["content/a.md", "content/b.md"]
+    set partial_changes to [{path: "partial:header", kind: "partial", status: "modified"}]
+    set partial_deps to [{source: "content/a.md", deps: ["content/a.md", "partial:header"]}]
+    expect AppSsg.affected_sources(partial_changes, partial_deps) to be ["content/a.md"]
+end
+test "feed sitemap and taxonomy accept plain record pages"
+    import AppSsg
+    set one to {title: "One & Only", slug: "one", url: "/one.html", date: "2024-05-06", tags: ["News"], content: "<p>Body</p>"}
+    set two to {title: "Two", slug: "two", url: "/two.html", date: "2024-06-07", tags: ["news"], content: "<p>More</p>"}
+    set feed to AppSsg.render_feed([one, two], {base_url: "https://example.com", feed_limit: 0})
+    expect feed.ok to be yes
+    expect feed.count to be 2
+    expect contains(feed.output, "https://example.com/one.html") to be yes
+    expect contains(feed.output, "<category>News</category>") to be yes
+    set map to AppSsg.render_sitemap([one, two], {base_url: "https://example.com"})
+    expect map.ok to be yes
+    expect map.count to be 2
+    expect contains(map.output, "<lastmod>2024-06-07</lastmod>") to be yes
+    set terms to AppSsg.collect_taxonomies([one, two], {taxonomies: "tags"})
+    expect length(terms) to be 1
+    expect terms[0].label to be "News"
+    expect length(terms[0].pages) to be 2
+end
+test "incremental cache rebuilds when a recorded output is tampered with"
+    import AppSsg
+    set tlb to "{"
+    set trb to "}"
+    set output_dir to "tests/fixtures/public"
+    set cache_file to output_dir + "/.tamper-cache.json"
+    set temp_path to "tests/fixtures/content/tamper-temp.md"
+    set temp_output to output_dir + "/tamper-temp.html"
+    if files.exists(cache_file) then
+        files.delete(cache_file)
+    end
+    files.write(temp_path, "---\ntitle: Tamper Temp\n---\n# Original\n")
+    set layout_source to "<html>" + tlb + tlb + tlb + " content " + trb + trb + trb + "</html>"
+    set options to {content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: layout_source, write: yes, drafts: no, cache: yes, cache_path: cache_file}
+    set first to AppSsg.build_site(options)
+    expect first.ok to be yes
+    expect contains(first.rebuilt, temp_path) to be yes
+    files.write(temp_output, "tampered")
+    set second to AppSsg.build_site(options)
+    expect second.ok to be yes
+    expect contains(second.rebuilt, temp_path) to be yes
+    expect length(second.skipped) to be 2
+    expect contains(files.read(temp_output), "<h1>Original</h1>") to be yes
+    files.delete(temp_output)
+    set third to AppSsg.build_site(options)
+    expect third.ok to be yes
+    expect contains(third.rebuilt, temp_path) to be yes
+    expect files.exists(temp_output) to be yes
+    files.delete(temp_path)
+    set fourth to AppSsg.build_site(options)
+    expect fourth.ok to be yes
+    for each path in fourth.outputs
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    if files.exists(temp_output) then
+        files.delete(temp_output)
+    end
+    if files.exists(cache_file) then
+        files.delete(cache_file)
+    end
+end
+test "template renderer rejects unknown tags filters missing includes and duplicate else"
+    import AppSsg
+    set tlb to "{"
+    set trb to "}"
+    set context to AppSsg.map_new(nothing)
+    set context to AppSsg.map_put(context, "name", "demo")
+    set unknown_tag to AppSsg.render_template(tlb + "% foo %" + trb + "x", context, nothing)
+    expect unknown_tag.ok to be no
+    expect contains(unknown_tag.message, "Unknown tag") to be yes
+    set unknown_filter to AppSsg.render_template(tlb + tlb + " name | uppper " + trb + trb, context, nothing)
+    expect unknown_filter.ok to be no
+    expect contains(unknown_filter.message, "Unknown filter") to be yes
+    set hidden_filter to AppSsg.render_template(tlb + "% if no %" + trb + tlb + tlb + " name | misspeled " + trb + trb + tlb + "% endif %" + trb, context, nothing)
+    expect hidden_filter.ok to be no
+    expect contains(hidden_filter.message, "Unknown filter") to be yes
+    set missing_include to AppSsg.render_template(tlb + "% include \"nope\" %" + trb, context, nothing)
+    expect missing_include.ok to be no
+    expect contains(missing_include.message, "Missing include") to be yes
+    set duplicate_else to AppSsg.render_template(tlb + "% if yes %" + trb + "A" + tlb + "% else %" + trb + "B" + tlb + "% else %" + trb + "C" + tlb + "% endif %" + trb, context, nothing)
+    expect duplicate_else.ok to be no
+    expect contains(duplicate_else.message, "Unexpected else tag") to be yes
+    set partials to AppSsg.map_new(nothing)
+    set partials to AppSsg.map_put(partials, "loop", tlb + "% include \"loop\" %" + trb)
+    set depth to AppSsg.render_template(tlb + "% include \"loop\" %" + trb, context, partials)
+    expect depth.ok to be no
+    expect contains(depth.message, "Include depth") to be yes
+end
+test "incremental prune removes old output when page output changes"
+    import AppSsg
+    set tlb to "{"
+    set trb to "}"
+    set output_dir to "tests/fixtures/public"
+    set cache_file to output_dir + "/.output-change-cache.json"
+    set temp_path to "tests/fixtures/content/output-change-temp.md"
+    set old_output to output_dir + "/output-change-old.html"
+    set new_output to output_dir + "/output-change-new.html"
+    if files.exists(cache_file) then
+        files.delete(cache_file)
+    end
+    if files.exists(old_output) then
+        files.delete(old_output)
+    end
+    if files.exists(new_output) then
+        files.delete(new_output)
+    end
+    files.write(temp_path, "---\ntitle: Output Change\noutput: output-change-old.html\n---\n# Old\n")
+    set layout_source to "<html>" + tlb + tlb + tlb + " content " + trb + trb + trb + "</html>"
+    set options to {content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: layout_source, write: yes, drafts: no, cache: yes, cache_path: cache_file, prune: yes}
+    set first to AppSsg.build_site(options)
+    expect first.ok to be yes
+    expect files.exists(old_output) to be yes
+    files.write(temp_path, "---\ntitle: Output Change\noutput: output-change-new.html\n---\n# New\n")
+    set second to AppSsg.build_site(options)
+    expect second.ok to be yes
+    expect files.exists(old_output) to be no
+    expect files.exists(new_output) to be yes
+    expect contains(files.read(new_output), "<h1>New</h1>") to be yes
+    files.delete(temp_path)
+    set third to AppSsg.build_site(options)
+    expect third.ok to be yes
+    expect files.exists(new_output) to be no
+    for each path in third.outputs
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    if files.exists(new_output) then
+        files.delete(new_output)
+    end
+    if files.exists(cache_file) then
+        files.delete(cache_file)
+    end
+end
+test "feed and sitemap require an absolute base url"
+    import AppSsg
+    set page to AppSsg.map_new(nothing)
+    set page to AppSsg.map_put(page, "title", "One")
+    set page to AppSsg.map_put(page, "url", "/one.html")
+    set page to AppSsg.map_put(page, "date", "2024-01-02")
+    set feed_missing to AppSsg.render_feed([page], {})
+    expect feed_missing.ok to be no
+    expect contains(feed_missing.message, "base URL") to be yes
+    set sitemap_missing to AppSsg.render_sitemap([page], {})
+    expect sitemap_missing.ok to be no
+    expect contains(sitemap_missing.message, "base URL") to be yes
+    set feed_ok to AppSsg.render_feed([page], {base_url: "https://example.com"})
+    expect feed_ok.ok to be yes
+    expect contains(feed_ok.output, "<link>https://example.com/one.html</link>") to be yes
+    set sitemap_ok to AppSsg.render_sitemap([page], {site: {url: "https://example.com"}})
+    expect sitemap_ok.ok to be yes
+    expect contains(sitemap_ok.output, "<loc>https://example.com/one.html</loc>") to be yes
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no, feed: yes})
+    expect built.ok to be no
+    expect contains(join(built.errors, ","), "base URL") to be yes
+end
+test "fenced code requires a matching closing fence"
+    import AppSsg
+    set four_open to "````text\none\n```\ntwo\n````\n"
+    expect AppSsg.render_markdown(four_open) to be "<pre><code class=\"language-text\">one\n```\ntwo\n</code></pre>"
+    set three_open_four_close to "```\none\n````\n"
+    expect AppSsg.render_markdown(three_open_four_close) to be "<pre><code>one\n</code></pre>"
+    set tilde_short_close to "~~~~\none\n~~~\ntwo\n~~~~\n"
+    expect AppSsg.render_markdown(tilde_short_close) to be "<pre><code>one\n~~~\ntwo\n</code></pre>"
+    set tilde_long_close to "~~~\none\n~~~~\n"
+    expect AppSsg.render_markdown(tilde_long_close) to be "<pre><code>one\n</code></pre>"
+end
+test "parse frontmatter ignores a leading utf-8 bom"
+    import AppSsg
+    set parsed to AppSsg.parse_frontmatter("\uFEFF---\ntitle: Bom\n---\n# Body\n")
+    expect parsed.ok to be yes
+    expect parsed.has_frontmatter to be yes
+    expect AppSsg.map_get(parsed.data, "title").value to be "Bom"
+    expect parsed.body to be "# Body"
+    expect contains(parsed.body, "title:") to be no
+end
+test "slugify folds accents and keeps non-latin names distinct"
+    import AppSsg
+    expect AppSsg.slugify("\u00dcber Caf\u00e9") to be "uber-cafe"
+    set first to AppSsg.slugify("\u65e5\u672c\u8a9e\u306e\u30da\u30fc\u30b8")
+    set second to AppSsg.slugify("\u5225\u306e\u30da\u30fc\u30b8")
+    expect starts_with(first, "page-") to be yes
+    expect first to be AppSsg.slugify("\u65e5\u672c\u8a9e\u306e\u30da\u30fc\u30b8")
+    expect first is not second to be yes
+end
+test "build site applies per-page layout overrides"
+    import AppSsg
+    set tlb to "{"
+    set trb to "}"
+    set content_dir to "tests/fixtures/content"
+    set path to content_dir + "/page-layout-temp.md"
+    set layout_path to "tests/fixtures/page-layout-temp.html"
+    set output_dir to "tests/fixtures/public"
+    set output_path to output_dir + "/page-layout-temp.html"
+    files.write(path, "---\ntitle: Page Layout\noutput: page-layout-temp.html\nlayout: tests/fixtures/page-layout-temp.html\n---\n# Custom Body\n")
+    files.write(layout_path, "<custom>" + tlb + tlb + " page.title " + trb + trb + ":" + tlb + tlb + tlb + " content " + trb + trb + trb + "</custom>")
+    set built to AppSsg.build_site({content_dir: content_dir, output_dir: output_dir, layout: "tests/fixtures/layout.html", layout_source: "", write: yes, drafts: no})
+    expect built.ok to be yes
+    expect files.exists(output_path) to be yes
+    set html to files.read(output_path)
+    expect starts_with(html, "<custom>Page Layout:") to be yes
+    expect contains(html, "<h1>Custom Body</h1>") to be yes
+    files.delete(path)
+    files.delete(layout_path)
+    for each built_path in built.outputs
+        if files.exists(built_path) then
+            files.delete(built_path)
+        end
+    end
+end

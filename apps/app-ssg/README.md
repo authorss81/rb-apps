@@ -23,10 +23,14 @@ and wraps each page in a template.
   output.
 - Taxonomy pages for `tags` and `categories` (or custom frontmatter fields),
   with flat or nested output and safe fallbacks when directories are missing.
+  Terms that slugify to the same value are merged and each page is counted once.
 - RSS 2.0 feeds and XML sitemaps with absolute URLs, XML escaping, date
-  formatting, draft filtering and deterministic ordering.
+  formatting, draft filtering, repeated-location deduplication and deterministic
+  ordering. Feed items without a URL are skipped.
 - Incremental rebuilds backed by a JSON cache: unchanged pages are skipped,
-  changed pages are rebuilt, and deleted pages can be pruned from the output.
+  changed pages are rebuilt, deleted pages can be pruned from the output, and
+  tampered or missing outputs are rebuilt. Malformed cache records are ignored
+  instead of failing the build.
 - Dependency-tracked watch mode that hashes content, layouts, partials and site
   configuration, then reports changed files and affected sources.
 
@@ -59,9 +63,11 @@ options. Incremental options are `--cache`, `--cache-file FILE`,
 `--cache-path FILE` and `--incremental`. Artifact options are `--artifacts`,
 `--sitemap [FILE]`, `--feed [FILE]`, `--rss [FILE]`, `--taxonomy [NAMES]`,
 `--taxonomy-dir DIR`, `--taxonomy-flat`, `--base-url URL`, `--feed-title T` and
-`--feed-description D`. `watch` accepts the same build options plus `--once`,
-`--iterations N` and `--interval SECONDS`. `render` accepts a Markdown file and
-an optional `--layout FILE`.
+`--feed-description D`. Feed and sitemap output requires an absolute base URL
+from `--base-url` or a `site.url` value; the builder reports a configuration
+error instead of emitting relative URLs. `watch` accepts the same build options
+plus `--once`, `--iterations N` and `--interval SECONDS`. `render` accepts a
+Markdown file and an optional `--layout FILE`.
 
 The output directory must already exist because Redblue has no directory
 creation API; the builder reports a clear error instead of creating it.

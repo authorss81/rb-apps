@@ -351,8 +351,44 @@ module AppSsg
         give back map_put_impl(normalize_context_impl(cp_context), cp_name, cp_value)
     end
     // ---- Slugs and titles ------------------------------------------------
+    to accent_fold_impl(af_value)
+        set af_pairs to [
+            ["\u00e0", "a"], ["\u00e1", "a"], ["\u00e2", "a"], ["\u00e3", "a"], ["\u00e4", "a"], ["\u00e5", "a"],
+            ["\u0101", "a"], ["\u0103", "a"], ["\u0105", "a"],
+            ["\u00e7", "c"], ["\u0107", "c"], ["\u010d", "c"],
+            ["\u010f", "d"], ["\u0111", "d"],
+            ["\u00e8", "e"], ["\u00e9", "e"], ["\u00ea", "e"], ["\u00eb", "e"], ["\u0113", "e"], ["\u0117", "e"], ["\u0119", "e"], ["\u011b", "e"],
+            ["\u011f", "g"],
+            ["\u00ec", "i"], ["\u00ed", "i"], ["\u00ee", "i"], ["\u00ef", "i"], ["\u012b", "i"], ["\u012f", "i"], ["\u0131", "i"],
+            ["\u0142", "l"],
+            ["\u00f1", "n"], ["\u0144", "n"], ["\u0148", "n"],
+            ["\u00f2", "o"], ["\u00f3", "o"], ["\u00f4", "o"], ["\u00f5", "o"], ["\u00f6", "o"], ["\u00f8", "o"], ["\u014d", "o"], ["\u0151", "o"],
+            ["\u0159", "r"],
+            ["\u00df", "ss"], ["\u015b", "s"], ["\u0161", "s"],
+            ["\u0165", "t"], ["\u0163", "t"],
+            ["\u00f9", "u"], ["\u00fa", "u"], ["\u00fb", "u"], ["\u00fc", "u"], ["\u016b", "u"], ["\u016f", "u"], ["\u0171", "u"],
+            ["\u00fd", "y"], ["\u00ff", "y"],
+            ["\u017a", "z"], ["\u017c", "z"], ["\u017e", "z"],
+            ["\u00e6", "ae"], ["\u0153", "oe"]
+        ]
+        set af_out to af_value
+        for each af_pair in af_pairs
+            set af_out to text.replace(af_out, af_pair[0], af_pair[1])
+        end
+        give back af_out
+    end
+    to text_has_non_ascii_impl(tna_value)
+        for each tna_byte in bytes.from_text(tna_value)
+            if tna_byte > 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
     to slugify_impl(sg_value)
-        set sg_out to lowercase(to_text_value_impl(sg_value))
+        set sg_source to to_text_value_impl(sg_value)
+        set sg_out to lowercase(sg_source)
+        set sg_out to accent_fold_impl(sg_out)
         set sg_out to regex.replace(sg_out, "[^a-z0-9]+", "-")
         while starts_with(sg_out, "-")
             set sg_out to slice_safe(sg_out, 1, length(sg_out) - 1)
@@ -361,6 +397,9 @@ module AppSsg
             set sg_out to slice_safe(sg_out, 0, length(sg_out) - 1)
         end
         if sg_out is "" then
+            if text_has_non_ascii_impl(sg_source) is yes then
+                give back "page-" + slice_safe(hash_sha256(sg_source), 0, 10)
+            end
             give back "page"
         end
         give back sg_out
@@ -494,6 +533,10 @@ module AppSsg
         give back pv_text
     end
     to parse_frontmatter_impl(pf_source)
+        set pf_source to to_text_value_impl(pf_source)
+        if starts_with(pf_source, "\uFEFF") is yes then
+            set pf_source to slice_safe(pf_source, 1, length(pf_source) - 1)
+        end
         set pf_normalized to normalize_newlines_impl(pf_source)
         set pf_lines to text.split(pf_normalized, "\n")
         if length(pf_lines) > 0 and pf_lines[length(pf_lines) - 1] is "" then
@@ -622,13 +665,13 @@ module AppSsg
                 set mb_index to mb_index + 1
                 while mb_index < length(mb_lines)
                     set mb_close_line to trim(mb_lines[mb_index])
-                    if regex.is_match(mb_close_line, "^`{3,}[ ]*$") is yes and starts_with(mb_fence.fence, "`") is yes then
-                        set mb_index to mb_index + 1
-                        break
-                    end
-                    if regex.is_match(mb_close_line, "^~{3,}[ ]*$") is yes and starts_with(mb_fence.fence, "~") is yes then
-                        set mb_index to mb_index + 1
-                        break
+                    set mb_close_match to regex.match(mb_close_line, "^(`{3,}|~{3,})[ ]*$")
+                    if mb_close_match is not nothing then
+                        set mb_close_fence to mb_close_match.groups[1]
+                        if char_at_impl(mb_close_fence, 0) is char_at_impl(mb_fence.fence, 0) and length(mb_close_fence) >= length(mb_fence.fence) then
+                            set mb_index to mb_index + 1
+                            break
+                        end
                     end
                     set mb_code_lines to push(mb_code_lines, mb_lines[mb_index])
                     set mb_index to mb_index + 1
@@ -1358,6 +1401,10 @@ module AppSsg
         if tee_valid.ok is no then
             give back {ok: no, value: nothing, message: tee_valid.message}
         end
+        set tee_filters to validate_filters_impl(tee_parts)
+        if tee_filters.ok is no then
+            give back {ok: no, value: nothing, message: tee_filters.message}
+        end
         try
             give back {ok: yes, value: eval_expr_impl(tee_text, tee_context), message: ""}
         catch tee_error
@@ -1367,22 +1414,39 @@ module AppSsg
     to template_validate_impl(tv_tokens)
         set tv_stack to []
         for each tv_token in tv_tokens
-            if tv_token.kind is "tag" then
+            if tv_token.kind is "var" then
+                set tv_filters to validate_filters_impl(split_top_level_impl(trim(tv_token.expr), "|"))
+                if tv_filters.ok is no then
+                    give back tv_filters
+                end
+            else if tv_token.kind is "tag" then
+                set tv_filters to validate_filters_impl(split_top_level_impl(trim(tv_token.value), "|"))
+                if tv_filters.ok is no then
+                    give back tv_filters
+                end
                 set tv_name to first_word_impl(tv_token.value)
                 if tv_name is "if" or tv_name is "for" then
-                    set tv_stack to push(tv_stack, tv_name)
+                    set tv_stack to push(tv_stack, {name: tv_name, else_seen: no})
                 else if tv_name is "else" then
                     if length(tv_stack) is 0 then
                         give back {ok: no, message: "Unexpected else tag."}
                     end
-                    if tv_stack[length(tv_stack) - 1] is not "if" then
+                    set tv_top to tv_stack[length(tv_stack) - 1]
+                    if tv_top.name is not "if" then
                         give back {ok: no, message: "Unexpected else tag."}
                     end
+                    if tv_top.else_seen is yes then
+                        give back {ok: no, message: "Unexpected else tag: duplicate else inside if."}
+                    end
+                    set tv_top.else_seen to yes
+                    set tv_stack to list_drop_last_impl(tv_stack)
+                    set tv_stack to push(tv_stack, tv_top)
                 else if tv_name is "endif" then
                     if length(tv_stack) is 0 then
                         give back {ok: no, message: "Unexpected endif tag."}
                     end
-                    if tv_stack[length(tv_stack) - 1] is not "if" then
+                    set tv_top to tv_stack[length(tv_stack) - 1]
+                    if tv_top.name is not "if" then
                         give back {ok: no, message: "Unexpected endif tag."}
                     end
                     set tv_stack to list_drop_last_impl(tv_stack)
@@ -1390,15 +1454,18 @@ module AppSsg
                     if length(tv_stack) is 0 then
                         give back {ok: no, message: "Unexpected endfor tag."}
                     end
-                    if tv_stack[length(tv_stack) - 1] is not "for" then
+                    set tv_top to tv_stack[length(tv_stack) - 1]
+                    if tv_top.name is not "for" then
                         give back {ok: no, message: "Unexpected endfor tag."}
                     end
                     set tv_stack to list_drop_last_impl(tv_stack)
+                else if tv_name is not "include" then
+                    give back {ok: no, message: "Unknown tag '" + tv_name + "'."}
                 end
             end
         end
         if length(tv_stack) > 0 then
-            give back {ok: no, message: "Unclosed " + tv_stack[length(tv_stack) - 1] + " tag."}
+            give back {ok: no, message: "Unclosed " + tv_stack[length(tv_stack) - 1].name + " tag."}
         end
         give back {ok: yes, message: ""}
     end
@@ -1800,6 +1867,35 @@ module AppSsg
         end
         give back rpn_eval_impl(expr_to_rpn_impl(ec_source), ec_context)
     end
+    to filter_name_impl(fni_spec)
+        set fni_text to trim(fni_spec)
+        set fni_name to fni_text
+        set fni_open to text.index_of(fni_text, "(")
+        if fni_open is not nothing and ends_with(fni_text, ")") is yes then
+            set fni_name to trim(slice_safe(fni_text, 0, fni_open))
+        end
+        give back lowercase(fni_name)
+    end
+    to filter_known_impl(fkn_name)
+        set fkn_names to ["upper", "uppercase", "lower", "lowercase", "trim", "escape", "html", "length", "default", "join", "first", "last", "reverse"]
+        for each fkn_candidate in fkn_names
+            if fkn_name is fkn_candidate then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to validate_filters_impl(vf_parts)
+        set vf_index to 1
+        while vf_index < length(vf_parts)
+            set vf_name to filter_name_impl(vf_parts[vf_index])
+            if filter_known_impl(vf_name) is no then
+                give back {ok: no, message: "Unknown filter '" + vf_name + "'."}
+            end
+            set vf_index to vf_index + 1
+        end
+        give back {ok: yes, message: ""}
+    end
     to apply_filter_impl(af_value, af_spec, af_context)
         set af_spec to trim(af_spec)
         if af_spec is "" then
@@ -1871,7 +1967,7 @@ module AppSsg
             end
             give back af_value
         end
-        give back af_value
+        give back nothing
     end
     // ---- Template tokenizing, linking and rendering ----------------------
     to template_tokenize_impl(tt_source)
@@ -2143,6 +2239,12 @@ module AppSsg
                         end
                         set rt_include_name to to_text_value_impl(rt_include_eval.value)
                         set rt_include to map_get_impl(rt_partials, rt_include_name)
+                        if rt_include.found is no then
+                            give back {ok: no, output: "", message: "Missing include '" + rt_include_name + "'."}
+                        end
+                        if rt_frame.depth >= 20 then
+                            give back {ok: no, output: "", message: "Include depth exceeded while including '" + rt_include_name + "'."}
+                        end
                         if rt_include.found is yes and rt_frame.depth < 20 then
                             set rt_inc_tokens to template_tokenize_impl(to_text_value_impl(rt_include.value))
                             set rt_inc_structure to template_validate_impl(rt_inc_tokens)
@@ -2496,8 +2598,8 @@ module AppSsg
         give back 1
     end
     to page_sort_compare_impl(psc_left, psc_right)
-        set psc_left_date to date_iso_impl(map_get_impl(psc_left, "date").value)
-        set psc_right_date to date_iso_impl(map_get_impl(psc_right, "date").value)
+        set psc_left_date to date_iso_impl(page_field_get_impl(psc_left, "date").value)
+        set psc_right_date to date_iso_impl(page_field_get_impl(psc_right, "date").value)
         if psc_left_date is not psc_right_date then
             if psc_left_date is "" then
                 give back 1
@@ -2510,8 +2612,8 @@ module AppSsg
             end
             give back 1
         end
-        set psc_left_slug to to_text_value_impl(map_get_impl(psc_left, "slug").value)
-        set psc_right_slug to to_text_value_impl(map_get_impl(psc_right, "slug").value)
+        set psc_left_slug to to_text_value_impl(page_field_get_impl(psc_left, "slug").value)
+        set psc_right_slug to to_text_value_impl(page_field_get_impl(psc_right, "slug").value)
         give back compare_text_impl(psc_left_slug, psc_right_slug)
     end
     to sort_pages_recent_impl(spr_pages)
@@ -2592,7 +2694,7 @@ module AppSsg
         give back txn_out
     end
     to taxonomy_values_impl(txv_page, txv_name)
-        set txv_found to map_get_impl(txv_page, txv_name)
+        set txv_found to page_field_get_impl(txv_page, txv_name)
         if txv_found.found is no then
             give back []
         end
@@ -2622,13 +2724,45 @@ module AppSsg
         end
         give back txv_out
     end
+    to page_field_get_impl(pfg_page, pfg_name)
+        if is_map_impl(pfg_page) is yes then
+            give back map_get_impl(pfg_page, pfg_name)
+        end
+        give back field_get_impl(pfg_page, pfg_name)
+    end
+    to taxonomy_page_key_impl(tpk_page)
+        set tpk_source to page_field_get_impl(tpk_page, "source")
+        if tpk_source.found is yes and to_text_value_impl(tpk_source.value) is not "" then
+            give back "source:" + to_text_value_impl(tpk_source.value)
+        end
+        set tpk_output to page_field_get_impl(tpk_page, "output")
+        if tpk_output.found is yes and to_text_value_impl(tpk_output.value) is not "" then
+            give back "output:" + to_text_value_impl(tpk_output.value)
+        end
+        set tpk_url to page_field_get_impl(tpk_page, "url")
+        if tpk_url.found is yes and to_text_value_impl(tpk_url.value) is not "" then
+            give back "url:" + to_text_value_impl(tpk_url.value)
+        end
+        give back "title:" + to_text_value_impl(page_field_get_impl(tpk_page, "title").value)
+    end
+    to taxonomy_has_page_impl(thp_pages, thp_page)
+        set thp_key to taxonomy_page_key_impl(thp_page)
+        for each thp_item in thp_pages
+            if taxonomy_page_key_impl(thp_item) is thp_key then
+                give back yes
+            end
+        end
+        give back no
+    end
     to taxonomy_add_page_impl(tap_terms, tap_name, tap_label, tap_slug, tap_page)
         set tap_out to []
         set tap_found to no
         for each tap_term in tap_terms
             if tap_term.taxonomy is tap_name and tap_term.slug is tap_slug then
                 if tap_found is no then
-                    set tap_term.pages to push(tap_term.pages, tap_page)
+                    if taxonomy_has_page_impl(tap_term.pages, tap_page) is no then
+                        set tap_term.pages to push(tap_term.pages, tap_page)
+                    end
                     set tap_out to push(tap_out, tap_term)
                     set tap_found to yes
                 end
@@ -2783,6 +2917,7 @@ module AppSsg
             end
         end
         set pdp_deps to append_unique_impl(pdp_deps, "@site")
+        set pdp_deps to append_unique_impl(pdp_deps, "@config")
         give back pdp_deps
     end
     to taxonomy_layout_source_impl(tls_options)
@@ -2954,20 +3089,23 @@ module AppSsg
     end
     // ---- Feed and sitemap rendering --------------------------------------
     to feed_page_summary_impl(fps_page)
-        set fps_found to map_get_impl(fps_page, "summary")
+        set fps_found to page_field_get_impl(fps_page, "summary")
         if fps_found.found is no then
-            set fps_found to map_get_impl(fps_page, "description")
+            set fps_found to page_field_get_impl(fps_page, "description")
         end
         if fps_found.found is no then
-            set fps_found to map_get_impl(fps_page, "excerpt")
+            set fps_found to page_field_get_impl(fps_page, "excerpt")
         end
         if fps_found.found is yes and to_text_value_impl(fps_found.value) is not "" then
             give back truncate_text_impl(trim(to_text_value_impl(fps_found.value)), 400)
         end
-        give back truncate_text_impl(html_to_text_impl(map_get_impl(fps_page, "content").value), 280)
+        give back truncate_text_impl(html_to_text_impl(page_field_get_impl(fps_page, "content").value), 280)
     end
     to render_feed_impl(rfx_pages, rfx_options)
         set rfx_base to options_base_url_impl(rfx_options)
+        if rfx_base is "" then
+            give back {ok: no, output: "", count: 0, message: "Feed requires an absolute base URL; set base_url or site.url."}
+        end
         set rfx_site to normalize_context_impl(option_get_impl(rfx_options, "site", nothing))
         set rfx_title to trim(to_text_value_impl(option_get_impl(rfx_options, "feed_title", "")))
         if rfx_title is "" then
@@ -3002,28 +3140,32 @@ module AppSsg
         set rfx_lines to push(rfx_lines, "<language>" + xml_escape_impl(rfx_language) + "</language>")
         set rfx_lines to push(rfx_lines, "<generator>app-ssg</generator>")
         set rfx_count to 0
+        set rfx_seen to []
         for each rfx_page in rfx_sorted
-            set rfx_draft to map_get_impl(rfx_page, "draft")
+            set rfx_draft to page_field_get_impl(rfx_page, "draft")
             set rfx_is_draft to rfx_draft.found is yes and truthy_impl(rfx_draft.value) is yes
             if (rfx_limit <= 0 or rfx_count < rfx_limit) and rfx_is_draft is no then
-                set rfx_url to to_text_value_impl(map_get_impl(rfx_page, "url").value)
+                set rfx_url to trim(to_text_value_impl(page_field_get_impl(rfx_page, "url").value))
                 set rfx_link to url_absolute_impl(rfx_base, rfx_url)
-                set rfx_page_title to to_text_value_impl(map_get_impl(rfx_page, "title").value)
-                set rfx_lines to push(rfx_lines, "<item>")
-                set rfx_lines to push(rfx_lines, "<title>" + xml_escape_impl(rfx_page_title) + "</title>")
-                set rfx_lines to push(rfx_lines, "<link>" + xml_escape_impl(rfx_link) + "</link>")
-                set rfx_lines to push(rfx_lines, "<guid isPermaLink=\"true\">" + xml_escape_impl(rfx_link) + "</guid>")
-                set rfx_pub to date_rfc822_impl(map_get_impl(rfx_page, "date").value)
-                if rfx_pub is not "" then
-                    set rfx_lines to push(rfx_lines, "<pubDate>" + xml_escape_impl(rfx_pub) + "</pubDate>")
+                if rfx_url is not "" and contains(rfx_seen, rfx_link) is no then
+                    set rfx_seen to push(rfx_seen, rfx_link)
+                    set rfx_page_title to to_text_value_impl(page_field_get_impl(rfx_page, "title").value)
+                    set rfx_lines to push(rfx_lines, "<item>")
+                    set rfx_lines to push(rfx_lines, "<title>" + xml_escape_impl(rfx_page_title) + "</title>")
+                    set rfx_lines to push(rfx_lines, "<link>" + xml_escape_impl(rfx_link) + "</link>")
+                    set rfx_lines to push(rfx_lines, "<guid isPermaLink=\"true\">" + xml_escape_impl(rfx_link) + "</guid>")
+                    set rfx_pub to date_rfc822_impl(page_field_get_impl(rfx_page, "date").value)
+                    if rfx_pub is not "" then
+                        set rfx_lines to push(rfx_lines, "<pubDate>" + xml_escape_impl(rfx_pub) + "</pubDate>")
+                    end
+                    set rfx_lines to push(rfx_lines, "<description>" + xml_escape_impl(feed_page_summary_impl(rfx_page)) + "</description>")
+                    set rfx_tags to taxonomy_values_impl(rfx_page, "tags")
+                    for each rfx_tag in rfx_tags
+                        set rfx_lines to push(rfx_lines, "<category>" + xml_escape_impl(rfx_tag) + "</category>")
+                    end
+                    set rfx_lines to push(rfx_lines, "</item>")
+                    set rfx_count to rfx_count + 1
                 end
-                set rfx_lines to push(rfx_lines, "<description>" + xml_escape_impl(feed_page_summary_impl(rfx_page)) + "</description>")
-                set rfx_tags to taxonomy_values_impl(rfx_page, "tags")
-                for each rfx_tag in rfx_tags
-                    set rfx_lines to push(rfx_lines, "<category>" + xml_escape_impl(rfx_tag) + "</category>")
-                end
-                set rfx_lines to push(rfx_lines, "</item>")
-                set rfx_count to rfx_count + 1
             end
         end
         set rfx_lines to push(rfx_lines, "</channel>")
@@ -3032,9 +3174,12 @@ module AppSsg
     end
     to render_sitemap_impl(rsx_pages, rsx_options)
         set rsx_base to options_base_url_impl(rsx_options)
+        if rsx_base is "" then
+            give back {ok: no, output: "", count: 0, message: "Sitemap requires an absolute base URL; set base_url or site.url."}
+        end
         set rsx_all to []
         for each rsx_page in rsx_pages
-            set rsx_draft to map_get_impl(rsx_page, "draft")
+            set rsx_draft to page_field_get_impl(rsx_page, "draft")
             if rsx_draft.found is no or truthy_impl(rsx_draft.value) is no then
                 set rsx_all to push(rsx_all, rsx_page)
             end
@@ -3042,13 +3187,16 @@ module AppSsg
         set rsx_extra to option_get_impl(rsx_options, "extra_pages", [])
         if is_list(rsx_extra) then
             for each rsx_page in rsx_extra
-                set rsx_all to push(rsx_all, rsx_page)
+                set rsx_extra_draft to page_field_get_impl(rsx_page, "draft")
+                if rsx_extra_draft.found is no or truthy_impl(rsx_extra_draft.value) is no then
+                    set rsx_all to push(rsx_all, rsx_page)
+                end
             end
         end
         set rsx_wrapped to []
         set rsx_seen to []
         for each rsx_page in rsx_all
-            set rsx_loc to url_absolute_impl(rsx_base, to_text_value_impl(map_get_impl(rsx_page, "url").value))
+            set rsx_loc to url_absolute_impl(rsx_base, to_text_value_impl(page_field_get_impl(rsx_page, "url").value))
             if contains(rsx_seen, rsx_loc) is no then
                 set rsx_seen to push(rsx_seen, rsx_loc)
                 set rsx_wrapped to push(rsx_wrapped, {loc: rsx_loc, page: rsx_page})
@@ -3061,7 +3209,7 @@ module AppSsg
         for each rsx_item in rsx_wrapped
             set rsx_lines to push(rsx_lines, "<url>")
             set rsx_lines to push(rsx_lines, "<loc>" + xml_escape_impl(rsx_item.loc) + "</loc>")
-            set rsx_lastmod to date_iso_impl(map_get_impl(rsx_item.page, "date").value)
+            set rsx_lastmod to date_iso_impl(page_field_get_impl(rsx_item.page, "date").value)
             if rsx_lastmod is not "" then
                 set rsx_lines to push(rsx_lines, "<lastmod>" + xml_escape_impl(rsx_lastmod) + "</lastmod>")
             end
@@ -3114,6 +3262,88 @@ module AppSsg
         end
         give back cbp_path
     end
+    to cache_entry_valid_impl(cev_entry)
+        if is_record(cev_entry) is no then
+            give back no
+        end
+        set cev_source to field_get_impl(cev_entry, "source")
+        set cev_fingerprint to field_get_impl(cev_entry, "fingerprint")
+        set cev_output_hash to field_get_impl(cev_entry, "output_hash")
+        if cev_source.found is no or is_text(cev_source.value) is no or cev_source.value is "" then
+            give back no
+        end
+        if cev_fingerprint.found is no or is_text(cev_fingerprint.value) is no then
+            give back no
+        end
+        if cev_output_hash.found is no or is_text(cev_output_hash.value) is no then
+            give back no
+        end
+        give back yes
+    end
+    to cache_normalize_entries_impl(cne_entries)
+        set cne_out to []
+        if is_list(cne_entries) is no then
+            give back cne_out
+        end
+        for each cne_entry in cne_entries
+            if cache_entry_valid_impl(cne_entry) is yes then
+                set cne_out to cache_put_entry_impl(cne_out, cne_entry)
+            end
+        end
+        give back cne_out
+    end
+    to cache_artifact_valid_impl(cav_entry)
+        if is_record(cav_entry) is no then
+            give back no
+        end
+        set cav_path to field_get_impl(cav_entry, "path")
+        set cav_hash to field_get_impl(cav_entry, "hash")
+        if cav_path.found is no or is_text(cav_path.value) is no or cav_path.value is "" then
+            give back no
+        end
+        if cav_hash.found is no or is_text(cav_hash.value) is no then
+            give back no
+        end
+        give back yes
+    end
+    to cache_normalize_artifacts_impl(cna_artifacts)
+        set cna_out to []
+        if is_list(cna_artifacts) is no then
+            give back cna_out
+        end
+        for each cna_entry in cna_artifacts
+            if cache_artifact_valid_impl(cna_entry) is yes then
+                set cna_out to cache_artifact_put_impl(cna_out, to_text_value_impl(field_get_impl(cna_entry, "path").value), to_text_value_impl(field_get_impl(cna_entry, "hash").value))
+            end
+        end
+        give back cna_out
+    end
+    to cache_snapshot_valid_impl(csv_entry)
+        if is_record(csv_entry) is no then
+            give back no
+        end
+        set csv_path to field_get_impl(csv_entry, "path")
+        set csv_hash to field_get_impl(csv_entry, "hash")
+        if csv_path.found is no or is_text(csv_path.value) is no or csv_path.value is "" then
+            give back no
+        end
+        if csv_hash.found is no or is_text(csv_hash.value) is no then
+            give back no
+        end
+        give back yes
+    end
+    to cache_normalize_sources_impl(cns_sources)
+        set cns_out to []
+        if is_list(cns_sources) is no then
+            give back cns_out
+        end
+        for each cns_entry in cns_sources
+            if cache_snapshot_valid_impl(cns_entry) is yes then
+                set cns_out to snapshot_put_impl(cns_out, to_text_value_impl(field_get_impl(cns_entry, "path").value), to_text_value_impl(field_get_impl(cns_entry, "hash").value), to_text_value_impl(field_get_impl(cns_entry, "kind").value))
+            end
+        end
+        give back cns_out
+    end
     to cache_find_impl(caf_cache, caf_source)
         if caf_cache is nothing then
             give back nothing
@@ -3126,7 +3356,7 @@ module AppSsg
             give back nothing
         end
         for each caf_entry in caf_field.value
-            if caf_entry.source is caf_source then
+            if is_record(caf_entry) is yes and field_get_impl(caf_entry, "source").value is caf_source then
                 give back caf_entry
             end
         end
@@ -3161,7 +3391,7 @@ module AppSsg
     end
     to cache_artifact_find_impl(caa_artifacts, caa_path)
         for each caa_entry in caa_artifacts
-            if caa_entry.path is caa_path then
+            if is_record(caa_entry) is yes and field_get_impl(caa_entry, "path").value is caa_path then
                 give back caa_entry
             end
         end
@@ -3214,14 +3444,25 @@ module AppSsg
         set clp_artifacts to field_get_impl(clp_parsed, "artifacts")
         set clp_sources to field_get_impl(clp_parsed, "sources")
         set clp_cache to {version: CACHE_VERSION, entries: [], artifacts: [], sources: []}
+        set clp_raw_entries to []
+        set clp_raw_artifacts to []
+        set clp_raw_sources to []
         if clp_entries.found is yes and is_list(clp_entries.value) then
-            set clp_cache.entries to clp_entries.value
+            set clp_raw_entries to clp_entries.value
         end
         if clp_artifacts.found is yes and is_list(clp_artifacts.value) then
-            set clp_cache.artifacts to clp_artifacts.value
+            set clp_raw_artifacts to clp_artifacts.value
         end
         if clp_sources.found is yes and is_list(clp_sources.value) then
-            set clp_cache.sources to clp_sources.value
+            set clp_raw_sources to clp_sources.value
+        end
+        set clp_cache.entries to cache_normalize_entries_impl(clp_raw_entries)
+        set clp_cache.artifacts to cache_normalize_artifacts_impl(clp_raw_artifacts)
+        set clp_cache.sources to cache_normalize_sources_impl(clp_raw_sources)
+        set clp_raw_count to length(clp_raw_entries) + length(clp_raw_artifacts) + length(clp_raw_sources)
+        set clp_kept_count to length(clp_cache.entries) + length(clp_cache.artifacts) + length(clp_cache.sources)
+        if clp_raw_count > clp_kept_count then
+            give back {ok: yes, cache: clp_cache, message: "Ignored " + to_text(clp_raw_count - clp_kept_count) + " invalid cache record(s)."}
         end
         give back {ok: yes, cache: clp_cache, message: ""}
     end
@@ -3599,6 +3840,7 @@ module AppSsg
         end
         set bs_site to normalize_context_impl(option_get_impl(bs_options, "site", nothing))
         set bs_write to option_get_impl(bs_options, "write", yes)
+        set bs_prune to option_get_impl(bs_options, "prune", no)
         set bs_drafts to option_get_impl(bs_options, "drafts", no)
         if files.exists(bs_content_dir) is no then
             set bs_missing_message to "Content directory not found: " + bs_content_dir
@@ -3702,8 +3944,10 @@ module AppSsg
             set bs_layout_path to bs_layout
             if bs_page_layout is not "" then
                 set bs_layout_path to bs_page_layout
+                set bs_layout_source to read_layout_source_impl(map_new_impl(nothing), bs_layout_path)
+            else
+                set bs_layout_source to read_layout_source_impl(bs_options, bs_layout_path)
             end
-            set bs_layout_source to read_layout_source_impl(bs_options, bs_layout_path)
             if bs_layout_source.ok is no then
                 set bs_errors to push(bs_errors, bs_layout_source.message)
                 set bs_cache.entries to cache_remove_entry_impl(bs_cache.entries, bs_doc_source)
@@ -3777,6 +4021,20 @@ module AppSsg
                                 set bs_outputs to push(bs_outputs, bs_output_path)
                             end
                             set bs_rebuilt to push(bs_rebuilt, bs_doc_source)
+                            if bs_entry is not nothing then
+                                set bs_old_output_path to to_text_value_impl(field_get_impl(bs_entry, "output_path").value)
+                                if bs_old_output_path is not "" and bs_old_output_path is not bs_output_path then
+                                    if truthy_impl(bs_prune) is yes and truthy_impl(bs_write) is yes then
+                                        if files.exists(bs_old_output_path) is yes then
+                                            try
+                                                files.delete(bs_old_output_path)
+                                            catch bs_old_delete_error
+                                                set bs_old_delete_error to bs_old_delete_error
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                             set bs_new_entry to {source: bs_doc_source, fingerprint: bs_fingerprint, source_hash: bs_source_hash, layout: bs_layout_path, layout_hash: bs_layout_hash, output: bs_output, output_path: bs_output_path, output_hash: bs_output_hash, dependencies: bs_deps}
                             set bs_cache.entries to cache_put_entry_impl(bs_cache.entries, bs_new_entry)
                         end
@@ -3785,7 +4043,6 @@ module AppSsg
             end
             set bs_index to bs_index + 1
         end
-        set bs_prune to option_get_impl(bs_options, "prune", no)
         set bs_kept_entries to []
         for each bs_cache_entry in bs_cache.entries
             set bs_is_current to no
