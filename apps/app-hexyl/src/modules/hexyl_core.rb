@@ -1,0 +1,922 @@
+// app-hexyl core: a deterministic hex viewer with colored byte classes, an
+// ASCII panel, offset/page navigation, plain and JSON renderers, and a
+// line-oriented terminal interface. All rendering, classification, parsing,
+// and navigation helpers are pure functions so they can be tested without a
+// terminal or a real file.
+module Hexyl
+    constant APP_NAME to "app-hexyl"
+    constant APP_VERSION to "0.1.0"
+    constant DEFAULT_WIDTH to 16
+    constant DEFAULT_ROWS to 16
+    constant MAX_WIDTH to 64
+    constant MAX_ROWS to 200
+    constant OFFSET_DIGITS to 8
+    constant MAX_OFFSET to 9007199254740991
+    constant GROUP_SIZE to 8
+    constant HEX_DIGITS to "0123456789abcdef"
+    // ---- Small shared helpers --------------------------------------------
+    to hx_sanitize(value)
+        set hx_sanitize__sn_text to to_text(value)
+        set hx_sanitize__sn_out to ""
+        set hx_sanitize__sn_index to 0
+        while hx_sanitize__sn_index < length(hx_sanitize__sn_text)
+            set hx_sanitize__sn_char to text.slice(hx_sanitize__sn_text, hx_sanitize__sn_index, 1)
+            set hx_sanitize__sn_safe to yes
+            set hx_sanitize__sn_bytes to bytes.from_text(hx_sanitize__sn_char)
+            if length(hx_sanitize__sn_bytes) is 1 then
+                set hx_sanitize__sn_byte to hx_sanitize__sn_bytes[0]
+                if hx_sanitize__sn_byte < 32 then
+                    set hx_sanitize__sn_safe to no
+                end
+                if hx_sanitize__sn_byte is 127 then
+                    set hx_sanitize__sn_safe to no
+                end
+            end
+            if hx_sanitize__sn_safe is yes then
+                set hx_sanitize__sn_out to hx_sanitize__sn_out + hx_sanitize__sn_char
+            else
+                set hx_sanitize__sn_out to hx_sanitize__sn_out + "?"
+            end
+            set hx_sanitize__sn_index to hx_sanitize__sn_index + 1
+        end
+        give back hx_sanitize__sn_out
+    end
+    to hx_is_byte(value)
+        if is_number(value) is no then
+            give back no
+        end
+        if value < 0 then
+            give back no
+        end
+        if value > 255 then
+            give back no
+        end
+        give back yes
+    end
+    to hx_fit(value, width)
+        if width <= 0 then
+            give back ""
+        end
+        if length(value) >= width then
+            give back text.slice(value, 0, width)
+        end
+        give back text.align(value, width, "left")
+    end
+    to hx_split_words(value)
+        set hx_split_words__sw_normalized to text.replace(value, "\t", " ")
+        set hx_split_words__sw_normalized to text.replace(hx_split_words__sw_normalized, "\r", " ")
+        set hx_split_words__sw_normalized to text.replace(hx_split_words__sw_normalized, "\n", " ")
+        set hx_split_words__sw_result to []
+        for each hx_split_words__sw_part in text.split(hx_split_words__sw_normalized, " ")
+            if hx_split_words__sw_part is not "" then
+                set hx_split_words__sw_result to push(hx_split_words__sw_result, hx_split_words__sw_part)
+            end
+        end
+        give back hx_split_words__sw_result
+    end
+    // ---- Byte classification and formatting ------------------------------
+    to hx_byte_class(value)
+        if hx_is_byte(value) is no then
+            give back "invalid"
+        end
+        set hx_byte_class__bc_number to math.floor(value)
+        if hx_byte_class__bc_number is 0 then
+            give back "nul"
+        end
+        if hx_byte_class__bc_number is 9 or hx_byte_class__bc_number is 10 or hx_byte_class__bc_number is 13 or hx_byte_class__bc_number is 32 then
+            give back "whitespace"
+        end
+        if hx_byte_class__bc_number < 32 or hx_byte_class__bc_number is 127 then
+            give back "control"
+        end
+        if hx_byte_class__bc_number < 127 then
+            give back "printable"
+        end
+        give back "high"
+    end
+    to hx_class_code(class_name)
+        if class_name is "nul" then
+            give back "91"
+        end
+        if class_name is "control" then
+            give back "93"
+        end
+        if class_name is "whitespace" then
+            give back "94"
+        end
+        if class_name is "printable" then
+            give back "92"
+        end
+        if class_name is "high" then
+            give back "95"
+        end
+        give back "0"
+    end
+    to hx_class_label(class_name)
+        if class_name is "nul" then
+            give back "NUL"
+        end
+        if class_name is "control" then
+            give back "CTL"
+        end
+        if class_name is "whitespace" then
+            give back "WS"
+        end
+        if class_name is "printable" then
+            give back "TXT"
+        end
+        if class_name is "high" then
+            give back "HI"
+        end
+        give back "??"
+    end
+    to hx_ansi(code)
+        give back bytes.text([27]) + "[" + to_text(code) + "m"
+    end
+    to hx_colorize(value, class_name)
+        give back hx_ansi(hx_class_code(class_name)) + value + hx_ansi(0)
+    end
+    to hx_hex_byte(value)
+        if hx_is_byte(value) is no then
+            give back "??"
+        end
+        set hx_hex_byte__hb_number to math.floor(value)
+        set hx_hex_byte__hb_high to math.floor(hx_hex_byte__hb_number / 16)
+        set hx_hex_byte__hb_low to hx_hex_byte__hb_number - hx_hex_byte__hb_high * 16
+        give back text.slice(HEX_DIGITS, hx_hex_byte__hb_high, 1) + text.slice(HEX_DIGITS, hx_hex_byte__hb_low, 1)
+    end
+    to hx_hex_digit_count(value)
+        set hx_hex_digit_count__dc_number to math.floor(value)
+        if hx_hex_digit_count__dc_number < 0 then
+            set hx_hex_digit_count__dc_number to 0
+        end
+        set hx_hex_digit_count__dc_count to 1
+        while hx_hex_digit_count__dc_number >= 16
+            set hx_hex_digit_count__dc_number to math.floor(hx_hex_digit_count__dc_number / 16)
+            set hx_hex_digit_count__dc_count to hx_hex_digit_count__dc_count + 1
+        end
+        give back hx_hex_digit_count__dc_count
+    end
+    to hx_offset_field_width(size)
+        if size <= 0 then
+            give back OFFSET_DIGITS
+        end
+        set hx_offset_field_width__ofw_needed to hx_hex_digit_count(size)
+        if hx_offset_field_width__ofw_needed < OFFSET_DIGITS then
+            give back OFFSET_DIGITS
+        end
+        give back hx_offset_field_width__ofw_needed
+    end
+    to hx_hex_offset(value, width)
+        if width <= 0 then
+            give back ""
+        end
+        set hx_hex_offset__ho_number to value
+        if hx_hex_offset__ho_number < 0 then
+            set hx_hex_offset__ho_number to 0
+        end
+        set hx_hex_offset__ho_width to width
+        set hx_hex_offset__ho_needed to hx_hex_digit_count(hx_hex_offset__ho_number)
+        if hx_hex_offset__ho_needed > hx_hex_offset__ho_width then
+            set hx_hex_offset__ho_width to hx_hex_offset__ho_needed
+        end
+        set hx_hex_offset__ho_text to ""
+        set hx_hex_offset__ho_index to 0
+        while hx_hex_offset__ho_index < hx_hex_offset__ho_width
+            set hx_hex_offset__ho_digit to math.floor(hx_hex_offset__ho_number) % 16
+            set hx_hex_offset__ho_text to text.slice(HEX_DIGITS, hx_hex_offset__ho_digit, 1) + hx_hex_offset__ho_text
+            set hx_hex_offset__ho_number to math.floor(hx_hex_offset__ho_number / 16)
+            set hx_hex_offset__ho_index to hx_hex_offset__ho_index + 1
+        end
+        give back hx_hex_offset__ho_text
+    end
+    to hx_is_printable(value)
+        if hx_is_byte(value) is no then
+            give back no
+        end
+        set hx_is_printable__ip_number to math.floor(value)
+        if hx_is_printable__ip_number >= 32 and hx_is_printable__ip_number <= 126 then
+            give back yes
+        end
+        give back no
+    end
+    to hx_printable(value)
+        if hx_is_printable(value) is no then
+            give back "."
+        end
+        give back bytes.text([math.floor(value)])
+    end
+    // ---- Parsing ---------------------------------------------------------
+    to hx_parse_offset(value)
+        if is_text(value) is no then
+            give back nothing
+        end
+        set hx_parse_offset__po_clean to text.trim(value)
+        if hx_parse_offset__po_clean is "" then
+            give back nothing
+        end
+        set hx_parse_offset__po_negative to no
+        if text.starts_with(hx_parse_offset__po_clean, "-") then
+            set hx_parse_offset__po_negative to yes
+            set hx_parse_offset__po_clean to text.slice(hx_parse_offset__po_clean, 1, length(hx_parse_offset__po_clean) - 1)
+        end
+        set hx_parse_offset__po_base to 10
+        set hx_parse_offset__po_digits to "0123456789abcdef"
+        set hx_parse_offset__po_lower to text.lowercase(hx_parse_offset__po_clean)
+        if text.starts_with(hx_parse_offset__po_lower, "0x") then
+            set hx_parse_offset__po_base to 16
+            set hx_parse_offset__po_clean to text.slice(hx_parse_offset__po_clean, 2, length(hx_parse_offset__po_clean) - 2)
+        else if text.starts_with(hx_parse_offset__po_lower, "0b") then
+            set hx_parse_offset__po_base to 2
+            set hx_parse_offset__po_digits to "01"
+            set hx_parse_offset__po_clean to text.slice(hx_parse_offset__po_clean, 2, length(hx_parse_offset__po_clean) - 2)
+        else if text.starts_with(hx_parse_offset__po_lower, "0o") then
+            set hx_parse_offset__po_base to 8
+            set hx_parse_offset__po_digits to "01234567"
+            set hx_parse_offset__po_clean to text.slice(hx_parse_offset__po_clean, 2, length(hx_parse_offset__po_clean) - 2)
+        end
+        if hx_parse_offset__po_clean is "" then
+            give back nothing
+        end
+        set hx_parse_offset__po_total to 0
+        set hx_parse_offset__po_index to 0
+        while hx_parse_offset__po_index < length(hx_parse_offset__po_clean)
+            set hx_parse_offset__po_char to text.lowercase(text.slice(hx_parse_offset__po_clean, hx_parse_offset__po_index, 1))
+            set hx_parse_offset__po_digit to text.index_of(hx_parse_offset__po_digits, hx_parse_offset__po_char)
+            if hx_parse_offset__po_digit is nothing then
+                give back nothing
+            end
+            if hx_parse_offset__po_digit >= hx_parse_offset__po_base then
+                give back nothing
+            end
+            if hx_parse_offset__po_total > math.floor((MAX_OFFSET - hx_parse_offset__po_digit) / hx_parse_offset__po_base) then
+                give back nothing
+            end
+            set hx_parse_offset__po_total to hx_parse_offset__po_total * hx_parse_offset__po_base + hx_parse_offset__po_digit
+            set hx_parse_offset__po_index to hx_parse_offset__po_index + 1
+        end
+        if hx_parse_offset__po_negative is yes then
+            set hx_parse_offset__po_total to 0 - hx_parse_offset__po_total
+        end
+        give back hx_parse_offset__po_total
+    end
+    to hx_parse_bounded(value, low, high)
+        set hx_parse_bounded__pb_number to hx_parse_offset(value)
+        if hx_parse_bounded__pb_number is nothing then
+            give back nothing
+        end
+        set hx_parse_bounded__pb_number to math.floor(hx_parse_bounded__pb_number)
+        if hx_parse_bounded__pb_number < low then
+            give back nothing
+        end
+        if hx_parse_bounded__pb_number > high then
+            give back nothing
+        end
+        give back hx_parse_bounded__pb_number
+    end
+    // ---- Navigation ------------------------------------------------------
+    to hx_clamp_offset(value, size)
+        if size <= 0 then
+            give back 0
+        end
+        if value < 0 then
+            give back 0
+        end
+        if value >= size then
+            give back size - 1
+        end
+        give back math.floor(value)
+    end
+    to hx_page_bytes(rows, width)
+        if rows <= 0 then
+            give back 0
+        end
+        if width <= 0 then
+            give back 0
+        end
+        give back rows * width
+    end
+    to hx_page_count(size, rows, width)
+        if size <= 0 then
+            give back 0
+        end
+        set hx_page_count__pc_bytes to hx_page_bytes(rows, width)
+        if hx_page_count__pc_bytes <= 0 then
+            give back 0
+        end
+        give back math.ceil(size / hx_page_count__pc_bytes)
+    end
+    to hx_current_page(offset, size, rows, width)
+        if size <= 0 then
+            give back 0
+        end
+        set hx_current_page__cp_bytes to hx_page_bytes(rows, width)
+        if hx_current_page__cp_bytes <= 0 then
+            give back 1
+        end
+        give back math.floor(hx_clamp_offset(offset, size) / hx_current_page__cp_bytes) + 1
+    end
+    to hx_last_page_offset(size, rows, width)
+        if size <= 0 then
+            give back 0
+        end
+        set hx_last_page_offset__lp_bytes to hx_page_bytes(rows, width)
+        if hx_last_page_offset__lp_bytes <= 0 then
+            give back 0
+        end
+        give back math.floor((size - 1) / hx_last_page_offset__lp_bytes) * hx_last_page_offset__lp_bytes
+    end
+    to hx_next_page_offset(offset, size, rows, width)
+        set hx_next_page_offset__np_bytes to hx_page_bytes(rows, width)
+        if hx_next_page_offset__np_bytes <= 0 then
+            give back hx_clamp_offset(offset, size)
+        end
+        set hx_next_page_offset__np_target to offset + hx_next_page_offset__np_bytes
+        set hx_next_page_offset__np_last to hx_last_page_offset(size, rows, width)
+        if hx_next_page_offset__np_target >= size then
+            set hx_next_page_offset__np_target to hx_next_page_offset__np_last
+        end
+        if hx_next_page_offset__np_target > hx_next_page_offset__np_last then
+            set hx_next_page_offset__np_target to hx_next_page_offset__np_last
+        end
+        give back hx_clamp_offset(hx_next_page_offset__np_target, size)
+    end
+    to hx_prev_page_offset(offset, size, rows, width)
+        set hx_prev_page_offset__pp_bytes to hx_page_bytes(rows, width)
+        give back hx_clamp_offset(offset - hx_prev_page_offset__pp_bytes, size)
+    end
+    to hx_line_down_offset(offset, size, width)
+        give back hx_clamp_offset(offset + width, size)
+    end
+    to hx_line_up_offset(offset, size, width)
+        give back hx_clamp_offset(offset - width, size)
+    end
+    // ---- Row, page, and JSON rendering -----------------------------------
+    to hx_byte_or_nothing(data, index, finish)
+        if index < 0 then
+            give back nothing
+        end
+        if index >= length(data) then
+            give back nothing
+        end
+        if index >= finish then
+            give back nothing
+        end
+        give back data[index]
+    end
+    to hx_render_line(data, offset, width, use_color, finish)
+        set hx_render_line__rl_cells to []
+        set hx_render_line__rl_ascii to []
+        set hx_render_line__rl_index to 0
+        while hx_render_line__rl_index < width
+            set hx_render_line__rl_value to hx_byte_or_nothing(data, offset + hx_render_line__rl_index, finish)
+            if hx_render_line__rl_value is nothing then
+                set hx_render_line__rl_cells to push(hx_render_line__rl_cells, "  ")
+                set hx_render_line__rl_ascii to push(hx_render_line__rl_ascii, " ")
+            else
+                set hx_render_line__rl_class to hx_byte_class(hx_render_line__rl_value)
+                set hx_render_line__rl_hex to hx_hex_byte(hx_render_line__rl_value)
+                set hx_render_line__rl_char to hx_printable(hx_render_line__rl_value)
+                if use_color is yes then
+                    set hx_render_line__rl_hex to hx_colorize(hx_render_line__rl_hex, hx_render_line__rl_class)
+                    set hx_render_line__rl_char to hx_colorize(hx_render_line__rl_char, hx_render_line__rl_class)
+                end
+                set hx_render_line__rl_cells to push(hx_render_line__rl_cells, hx_render_line__rl_hex)
+                set hx_render_line__rl_ascii to push(hx_render_line__rl_ascii, hx_render_line__rl_char)
+            end
+            if (hx_render_line__rl_index + 1) % GROUP_SIZE is 0 and hx_render_line__rl_index + 1 < width then
+                set hx_render_line__rl_cells to push(hx_render_line__rl_cells, "")
+            end
+            set hx_render_line__rl_index to hx_render_line__rl_index + 1
+        end
+        give back hx_hex_offset(offset, hx_offset_field_width(finish)) + "  " + text.join(hx_render_line__rl_cells, " ") + "  |" + text.join(hx_render_line__rl_ascii, "") + "|"
+    end
+    to hx_render_row(data, offset, width)
+        give back hx_render_line(data, offset, width, no, length(data))
+    end
+    to hx_render_colored_row(data, offset, width)
+        give back hx_render_line(data, offset, width, yes, length(data))
+    end
+    to hx_column_header_sized(width, offset_width)
+        set hx_column_header_sized__chs_cells to []
+        set hx_column_header_sized__chs_index to 0
+        while hx_column_header_sized__chs_index < width
+            set hx_column_header_sized__chs_cells to push(hx_column_header_sized__chs_cells, hx_hex_byte(hx_column_header_sized__chs_index))
+            if (hx_column_header_sized__chs_index + 1) % GROUP_SIZE is 0 and hx_column_header_sized__chs_index + 1 < width then
+                set hx_column_header_sized__chs_cells to push(hx_column_header_sized__chs_cells, "")
+            end
+            set hx_column_header_sized__chs_index to hx_column_header_sized__chs_index + 1
+        end
+        give back hx_fit("Offset", offset_width) + "  " + text.join(hx_column_header_sized__chs_cells, " ") + "  |" + hx_fit("ASCII", width) + "|"
+    end
+    to hx_column_header(width)
+        give back hx_column_header_sized(width, OFFSET_DIGITS)
+    end
+    to hx_render_page_lines(data, offset, rows, width, use_color, finish)
+        set hx_render_page_lines__pl_lines to []
+        set hx_render_page_lines__pl_row to 0
+        while hx_render_page_lines__pl_row < rows
+            set hx_render_page_lines__pl_line_offset to offset + hx_render_page_lines__pl_row * width
+            if hx_render_page_lines__pl_line_offset >= length(data) then
+                break
+            end
+            if hx_render_page_lines__pl_line_offset >= finish then
+                break
+            end
+            set hx_render_page_lines__pl_lines to push(hx_render_page_lines__pl_lines, hx_render_line(data, hx_render_page_lines__pl_line_offset, width, use_color, finish))
+            set hx_render_page_lines__pl_row to hx_render_page_lines__pl_row + 1
+        end
+        give back hx_render_page_lines__pl_lines
+    end
+    to hx_render_page(data, offset, rows, width, use_color)
+        give back text.join(hx_render_page_lines(data, offset, rows, width, use_color, length(data)), "\n")
+    end
+    // ---- Viewer state ----------------------------------------------------
+    to hx_default_options()
+        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, errors: []}
+    end
+    to hx_visible_finish(state)
+        if state.limit is nothing then
+            give back state.size
+        end
+        set hx_visible_finish__vf_finish to state.offset + state.limit
+        if hx_visible_finish__vf_finish > state.size then
+            set hx_visible_finish__vf_finish to state.size
+        end
+        if hx_visible_finish__vf_finish < state.offset then
+            set hx_visible_finish__vf_finish to state.offset
+        end
+        give back hx_visible_finish__vf_finish
+    end
+    to hx_initial_state(options, data)
+        set hx_initial_state__is_use_color to no
+        if options.color is "always" then
+            set hx_initial_state__is_use_color to yes
+        end
+        give back {path: options.path, data: data, size: length(data), offset: hx_clamp_offset(options.offset, length(data)), width: options.width, rows: options.rows, use_color: hx_initial_state__is_use_color, color_mode: options.color, limit: options.length, message: "", running: yes, show_help: no}
+    end
+    to hx_header(state)
+        set hx_header__hd_path to "-"
+        if state.path is not nothing then
+            set hx_header__hd_path to hx_sanitize(to_text(state.path))
+        end
+        set hx_header__hd_page to hx_current_page(state.offset, state.size, state.rows, state.width)
+        set hx_header__hd_pages to hx_page_count(state.size, state.rows, state.width)
+        give back APP_NAME + " " + APP_VERSION + "  " + hx_header__hd_path + "  " + to_text(state.size) + " bytes  offset " + hx_hex_offset(state.offset, hx_offset_field_width(state.size)) + "  page " + to_text(hx_header__hd_page) + "/" + to_text(hx_header__hd_pages)
+    end
+    to hx_footer(state)
+        if state.size <= 0 then
+            if state.message is "" or state.message is "empty file" then
+                give back "empty file"
+            end
+            give back "empty file  " + hx_sanitize(to_text(state.message))
+        end
+        set hx_footer__ft_finish to hx_visible_finish(state)
+        set hx_footer__ft_last to hx_footer__ft_finish - 1
+        if hx_footer__ft_last < state.offset then
+            set hx_footer__ft_last to state.offset
+        end
+        set hx_footer__ft_hint to hx_sanitize(to_text(state.message))
+        if hx_footer__ft_hint is "" then
+            set hx_footer__ft_hint to "[n]ext [p]rev [g]oto [q]uit"
+        end
+        give back "bytes " + to_text(state.offset) + "-" + to_text(hx_footer__ft_last) + " of " + to_text(state.size) + "  " + hx_footer__ft_hint
+    end
+    to hx_help_lines()
+        give back ["Keys: n/next page down, p/prev page up, j/k scroll one line", "      g/home first, G/end last, g OFFSET or :OFFSET jump", "      width N, rows N, color on|off|auto, reload, refresh", "      h/? toggle help, q/blank line quit (each command needs Enter)"]
+    end
+    to hx_legend(use_color)
+        set hx_legend__lg_parts to []
+        for each hx_legend__lg_class in ["nul", "control", "whitespace", "printable", "high"]
+            set hx_legend__lg_label to hx_class_label(hx_legend__lg_class)
+            if use_color is yes then
+                set hx_legend__lg_label to hx_colorize(hx_legend__lg_label, hx_legend__lg_class)
+            end
+            set hx_legend__lg_parts to push(hx_legend__lg_parts, hx_legend__lg_label)
+        end
+        give back "classes: " + text.join(hx_legend__lg_parts, " ")
+    end
+    to hx_render_screen(state)
+        set hx_render_screen__rs_lines to []
+        set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_header(state))
+        set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_column_header_sized(state.width, hx_offset_field_width(state.size)))
+        set hx_render_screen__rs_body to hx_render_page_lines(state.data, state.offset, state.rows, state.width, state.use_color, hx_visible_finish(state))
+        if length(hx_render_screen__rs_body) is 0 then
+            if state.size is 0 then
+                set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, "(empty file)")
+            else
+                set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, "(no bytes in the selected range)")
+            end
+        else
+            for each hx_render_screen__rs_line in hx_render_screen__rs_body
+                set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_render_screen__rs_line)
+            end
+        end
+        set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, "")
+        if state.show_help is yes then
+            for each hx_render_screen__rs_help in hx_help_lines()
+                set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_render_screen__rs_help)
+            end
+            set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_legend(state.use_color))
+        end
+        set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_footer(state))
+        give back text.join(hx_render_screen__rs_lines, "\n")
+    end
+    to hx_render_json(state)
+        set hx_render_json__rj_lines to []
+        set hx_render_json__rj_finish to hx_visible_finish(state)
+        set hx_render_json__rj_row to 0
+        while hx_render_json__rj_row < state.rows
+            set hx_render_json__rj_line_offset to state.offset + hx_render_json__rj_row * state.width
+            if hx_render_json__rj_line_offset >= state.size then
+                break
+            end
+            if hx_render_json__rj_line_offset >= hx_render_json__rj_finish then
+                break
+            end
+            set hx_render_json__rj_cells to []
+            set hx_render_json__rj_classes to []
+            set hx_render_json__rj_ascii to ""
+            set hx_render_json__rj_index to 0
+            while hx_render_json__rj_index < state.width
+                set hx_render_json__rj_value to hx_byte_or_nothing(state.data, hx_render_json__rj_line_offset + hx_render_json__rj_index, hx_render_json__rj_finish)
+                if hx_render_json__rj_value is nothing then
+                    set hx_render_json__rj_cells to push(hx_render_json__rj_cells, "  ")
+                    set hx_render_json__rj_classes to push(hx_render_json__rj_classes, "padding")
+                    set hx_render_json__rj_ascii to hx_render_json__rj_ascii + " "
+                else
+                    set hx_render_json__rj_cells to push(hx_render_json__rj_cells, hx_hex_byte(hx_render_json__rj_value))
+                    set hx_render_json__rj_classes to push(hx_render_json__rj_classes, hx_byte_class(hx_render_json__rj_value))
+                    set hx_render_json__rj_ascii to hx_render_json__rj_ascii + hx_printable(hx_render_json__rj_value)
+                end
+                set hx_render_json__rj_index to hx_render_json__rj_index + 1
+            end
+            set hx_render_json__rj_lines to push(hx_render_json__rj_lines, {offset: hx_render_json__rj_line_offset, hex: text.join(hx_render_json__rj_cells, " "), ascii: hx_render_json__rj_ascii, classes: hx_render_json__rj_classes})
+            set hx_render_json__rj_row to hx_render_json__rj_row + 1
+        end
+        give back {path: state.path, size: state.size, offset: state.offset, width: state.width, rows: state.rows, limit: state.limit, page: hx_current_page(state.offset, state.size, state.rows, state.width), pages: hx_page_count(state.size, state.rows, state.width), lines: hx_render_json__rj_lines}
+    end
+    // ---- Command handling ------------------------------------------------
+    to hx_toggle(value)
+        if value is yes then
+            give back no
+        end
+        give back yes
+    end
+    // ---- File access -----------------------------------------------------
+    to hx_load_file(path)
+        set hx_load_file__lf_content to ""
+        if path is nothing then
+            give back {ok: no, path: path, data: [], size: 0, message: "no file path was provided"}
+        end
+        try
+            if path is "-" then
+                set hx_load_file__lf_content to files.read("/dev/stdin")
+            else
+                set hx_load_file__lf_content to files.read(path)
+            end
+        catch error of Error hx_load_file__lf_problem
+            give back {ok: no, path: path, data: [], size: 0, message: "cannot read " + hx_sanitize(to_text(path)) + ": " + hx_sanitize(to_text(hx_load_file__lf_problem.message))}
+        end
+        set hx_load_file__lf_data to bytes.from_text(hx_load_file__lf_content)
+        give back {ok: yes, path: path, data: hx_load_file__lf_data, size: length(hx_load_file__lf_data), message: ""}
+    end
+    to hx_page_message(state)
+        if state.size <= 0 then
+            give back "empty file"
+        end
+        give back "page " + to_text(hx_current_page(state.offset, state.size, state.rows, state.width)) + "/" + to_text(hx_page_count(state.size, state.rows, state.width)) + "  offset " + hx_hex_offset(state.offset, hx_offset_field_width(state.size))
+    end
+    to hx_apply_command(state, line)
+        set hx_apply_command__ac_state to state
+        set hx_apply_command__ac_output to nothing
+        set hx_apply_command__ac_quit to no
+        set hx_apply_command__ac_trimmed to text.trim(line)
+        if hx_apply_command__ac_trimmed is "" then
+            set hx_apply_command__ac_state.running to no
+            set hx_apply_command__ac_quit to yes
+            give back {state: hx_apply_command__ac_state, output: hx_apply_command__ac_output, quit: hx_apply_command__ac_quit}
+        end
+        set hx_apply_command__ac_words to hx_split_words(hx_apply_command__ac_trimmed)
+        set hx_apply_command__ac_raw to hx_apply_command__ac_words[0]
+        if text.starts_with(hx_apply_command__ac_raw, ":") then
+            set hx_apply_command__ac_raw to text.slice(hx_apply_command__ac_raw, 1, length(hx_apply_command__ac_raw) - 1)
+        end
+        set hx_apply_command__ac_command to text.lowercase(hx_apply_command__ac_raw)
+        if hx_apply_command__ac_raw is "G" then
+            set hx_apply_command__ac_command to "end"
+        end
+        set hx_apply_command__ac_value to nothing
+        if length(hx_apply_command__ac_words) > 1 then
+            set hx_apply_command__ac_value to hx_apply_command__ac_words[1]
+        end
+        if hx_apply_command__ac_command is "q" or hx_apply_command__ac_command is "quit" or hx_apply_command__ac_command is "exit" then
+            set hx_apply_command__ac_state.running to no
+            set hx_apply_command__ac_quit to yes
+        else if hx_apply_command__ac_command is "n" or hx_apply_command__ac_command is "next" or hx_apply_command__ac_command is "pgdn" or hx_apply_command__ac_command is "pagedown" or hx_apply_command__ac_command is "page-down" then
+            set hx_apply_command__ac_state.offset to hx_next_page_offset(state.offset, state.size, state.rows, state.width)
+            set hx_apply_command__ac_state.message to hx_page_message(hx_apply_command__ac_state)
+        else if hx_apply_command__ac_command is "p" or hx_apply_command__ac_command is "prev" or hx_apply_command__ac_command is "previous" or hx_apply_command__ac_command is "pgup" or hx_apply_command__ac_command is "pageup" or hx_apply_command__ac_command is "page-up" then
+            set hx_apply_command__ac_state.offset to hx_prev_page_offset(state.offset, state.size, state.rows, state.width)
+            set hx_apply_command__ac_state.message to hx_page_message(hx_apply_command__ac_state)
+        else if hx_apply_command__ac_command is "j" or hx_apply_command__ac_command is "down" or hx_apply_command__ac_command is "line-down" then
+            set hx_apply_command__ac_state.offset to hx_line_down_offset(state.offset, state.size, state.width)
+            set hx_apply_command__ac_state.message to hx_page_message(hx_apply_command__ac_state)
+        else if hx_apply_command__ac_command is "k" or hx_apply_command__ac_command is "up" or hx_apply_command__ac_command is "line-up" then
+            set hx_apply_command__ac_state.offset to hx_line_up_offset(state.offset, state.size, state.width)
+            set hx_apply_command__ac_state.message to hx_page_message(hx_apply_command__ac_state)
+        else if hx_apply_command__ac_command is "g" or hx_apply_command__ac_command is "goto" or hx_apply_command__ac_command is "offset" then
+            if hx_apply_command__ac_value is nothing then
+                set hx_apply_command__ac_state.offset to 0
+                set hx_apply_command__ac_state.message to "start of file"
+            else
+                set hx_apply_command__ac_parsed to hx_parse_offset(hx_apply_command__ac_value)
+                if hx_apply_command__ac_parsed is nothing then
+                    set hx_apply_command__ac_state.message to "invalid offset: " + hx_sanitize(to_text(hx_apply_command__ac_value))
+                else
+                    set hx_apply_command__ac_state.offset to hx_clamp_offset(hx_apply_command__ac_parsed, state.size)
+                    set hx_apply_command__ac_state.message to "offset " + hx_hex_offset(hx_apply_command__ac_state.offset, OFFSET_DIGITS)
+                end
+            end
+        else if hx_apply_command__ac_command is "home" or hx_apply_command__ac_command is "first" or hx_apply_command__ac_command is "top" or hx_apply_command__ac_command is "begin" then
+            set hx_apply_command__ac_state.offset to 0
+            set hx_apply_command__ac_state.message to "start of file"
+        else if hx_apply_command__ac_command is "end" or hx_apply_command__ac_command is "last" or hx_apply_command__ac_command is "bottom" then
+            set hx_apply_command__ac_state.offset to hx_last_page_offset(state.size, state.rows, state.width)
+            set hx_apply_command__ac_state.message to hx_page_message(hx_apply_command__ac_state)
+        else if hx_apply_command__ac_command is "width" then
+            set hx_apply_command__ac_parsed to hx_parse_bounded(hx_apply_command__ac_value, 1, MAX_WIDTH)
+            if hx_apply_command__ac_parsed is nothing then
+                set hx_apply_command__ac_state.message to "width must be 1-" + to_text(MAX_WIDTH)
+            else
+                set hx_apply_command__ac_state.width to hx_apply_command__ac_parsed
+                set hx_apply_command__ac_state.offset to hx_clamp_offset(state.offset, state.size)
+                set hx_apply_command__ac_state.message to "width " + to_text(hx_apply_command__ac_parsed)
+            end
+        else if hx_apply_command__ac_command is "rows" or hx_apply_command__ac_command is "height" then
+            set hx_apply_command__ac_parsed to hx_parse_bounded(hx_apply_command__ac_value, 1, MAX_ROWS)
+            if hx_apply_command__ac_parsed is nothing then
+                set hx_apply_command__ac_state.message to "rows must be 1-" + to_text(MAX_ROWS)
+            else
+                set hx_apply_command__ac_state.rows to hx_apply_command__ac_parsed
+                set hx_apply_command__ac_state.offset to hx_clamp_offset(state.offset, state.size)
+                set hx_apply_command__ac_state.message to "rows " + to_text(hx_apply_command__ac_parsed)
+            end
+        else if hx_apply_command__ac_command is "color" or hx_apply_command__ac_command is "colour" then
+            set hx_apply_command__ac_mode to "auto"
+            if hx_apply_command__ac_value is not nothing then
+                set hx_apply_command__ac_mode to text.lowercase(hx_apply_command__ac_value)
+            end
+            if hx_apply_command__ac_mode is "on" or hx_apply_command__ac_mode is "yes" or hx_apply_command__ac_mode is "always" then
+                set hx_apply_command__ac_state.use_color to yes
+                set hx_apply_command__ac_state.color_mode to "always"
+                set hx_apply_command__ac_state.message to "color on"
+            else if hx_apply_command__ac_mode is "off" or hx_apply_command__ac_mode is "no" or hx_apply_command__ac_mode is "never" then
+                set hx_apply_command__ac_state.use_color to no
+                set hx_apply_command__ac_state.color_mode to "never"
+                set hx_apply_command__ac_state.message to "color off"
+            else if hx_apply_command__ac_mode is "auto" then
+                set hx_apply_command__ac_state.use_color to no
+                set hx_apply_command__ac_state.color_mode to "auto"
+                set hx_apply_command__ac_state.message to "color auto (plain without tty detection)"
+            else
+                set hx_apply_command__ac_state.message to "color must be on, off, or auto"
+            end
+        else if hx_apply_command__ac_command is "reload" then
+            set hx_apply_command__ac_reloaded to hx_load_file(state.path)
+            if hx_apply_command__ac_reloaded.ok is no then
+                set hx_apply_command__ac_state.message to hx_apply_command__ac_reloaded.message
+            else
+                set hx_apply_command__ac_state.data to hx_apply_command__ac_reloaded.data
+                set hx_apply_command__ac_state.size to length(hx_apply_command__ac_reloaded.data)
+                set hx_apply_command__ac_state.offset to hx_clamp_offset(state.offset, hx_apply_command__ac_state.size)
+                set hx_apply_command__ac_state.message to "reloaded " + to_text(hx_apply_command__ac_state.size) + " bytes"
+            end
+        else if hx_apply_command__ac_command is "r" or hx_apply_command__ac_command is "refresh" then
+            set hx_apply_command__ac_state.message to "refreshed"
+        else if hx_apply_command__ac_command is "h" or hx_apply_command__ac_command is "help" or hx_apply_command__ac_command is "?" then
+            set hx_apply_command__ac_state.show_help to hx_toggle(state.show_help)
+            if hx_apply_command__ac_state.show_help is yes then
+                set hx_apply_command__ac_state.message to "help on"
+            else
+                set hx_apply_command__ac_state.message to "help off"
+            end
+        else
+            set hx_apply_command__ac_parsed to hx_parse_offset(hx_apply_command__ac_raw)
+            if hx_apply_command__ac_parsed is not nothing then
+                set hx_apply_command__ac_state.offset to hx_clamp_offset(hx_apply_command__ac_parsed, state.size)
+                set hx_apply_command__ac_state.message to "offset " + hx_hex_offset(hx_apply_command__ac_state.offset, OFFSET_DIGITS)
+            else
+                set hx_apply_command__ac_state.message to "unknown command: " + hx_sanitize(to_text(hx_apply_command__ac_raw))
+            end
+        end
+        give back {state: hx_apply_command__ac_state, output: hx_apply_command__ac_output, quit: hx_apply_command__ac_quit}
+    end
+    // ---- Argument parsing ------------------------------------------------
+    to hx_parse_args(arguments)
+        set hx_parse_args__pa_options to hx_default_options()
+        set hx_parse_args__pa_errors to []
+        set hx_parse_args__pa_positional to []
+        set hx_parse_args__pa_index to 0
+        set hx_parse_args__pa_stopped to no
+        while hx_parse_args__pa_index < length(arguments)
+            set hx_parse_args__pa_argument to arguments[hx_parse_args__pa_index]
+            if hx_parse_args__pa_stopped is yes then
+                set hx_parse_args__pa_positional to push(hx_parse_args__pa_positional, hx_parse_args__pa_argument)
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--" then
+                set hx_parse_args__pa_stopped to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--help" or hx_parse_args__pa_argument is "-h" then
+                set hx_parse_args__pa_options.help to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--version" or hx_parse_args__pa_argument is "-V" then
+                set hx_parse_args__pa_options.version to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--json" then
+                set hx_parse_args__pa_options.json to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--interactive" or hx_parse_args__pa_argument is "-i" or hx_parse_args__pa_argument is "--tui" then
+                set hx_parse_args__pa_options.interactive to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--no-color" or hx_parse_args__pa_argument is "--plain" then
+                set hx_parse_args__pa_options.color to "never"
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--color" then
+                set hx_parse_args__pa_options.color to "always"
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "--color=") then
+                set hx_parse_args__pa_mode to text.lowercase(text.trim(text.slice(hx_parse_args__pa_argument, 8, length(hx_parse_args__pa_argument) - 8)))
+                if hx_parse_args__pa_mode is "auto" or hx_parse_args__pa_mode is "always" or hx_parse_args__pa_mode is "never" then
+                    set hx_parse_args__pa_options.color to hx_parse_args__pa_mode
+                else
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "invalid color mode: " + hx_sanitize(to_text(hx_parse_args__pa_mode)) + " (expected auto, always, or never)")
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--offset" or hx_parse_args__pa_argument is "-o" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--offset needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_parsed to hx_parse_bounded(arguments[hx_parse_args__pa_index + 1], 0, MAX_OFFSET)
+                    if hx_parse_args__pa_parsed is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--offset needs a non-negative number")
+                    else
+                        set hx_parse_args__pa_options.offset to hx_parse_args__pa_parsed
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--offset=") then
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, 9, length(hx_parse_args__pa_argument) - 9), 0, MAX_OFFSET)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--offset needs a non-negative number")
+                else
+                    set hx_parse_args__pa_options.offset to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--length" or hx_parse_args__pa_argument is "-l" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--length needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_parsed to hx_parse_bounded(arguments[hx_parse_args__pa_index + 1], 1, MAX_OFFSET)
+                    if hx_parse_args__pa_parsed is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--length needs a positive number")
+                    else
+                        set hx_parse_args__pa_options.length to hx_parse_args__pa_parsed
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--length=") then
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, 9, length(hx_parse_args__pa_argument) - 9), 1, MAX_OFFSET)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--length needs a positive number")
+                else
+                    set hx_parse_args__pa_options.length to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--width" or hx_parse_args__pa_argument is "-w" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--width needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_parsed to hx_parse_bounded(arguments[hx_parse_args__pa_index + 1], 1, MAX_WIDTH)
+                    if hx_parse_args__pa_parsed is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--width must be 1-" + to_text(MAX_WIDTH))
+                    else
+                        set hx_parse_args__pa_options.width to hx_parse_args__pa_parsed
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--width=") then
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, 8, length(hx_parse_args__pa_argument) - 8), 1, MAX_WIDTH)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--width must be 1-" + to_text(MAX_WIDTH))
+                else
+                    set hx_parse_args__pa_options.width to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--rows" or hx_parse_args__pa_argument is "-r" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--rows needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_parsed to hx_parse_bounded(arguments[hx_parse_args__pa_index + 1], 1, MAX_ROWS)
+                    if hx_parse_args__pa_parsed is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--rows must be 1-" + to_text(MAX_ROWS))
+                    else
+                        set hx_parse_args__pa_options.rows to hx_parse_args__pa_parsed
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--rows=") then
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, 7, length(hx_parse_args__pa_argument) - 7), 1, MAX_ROWS)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--rows must be 1-" + to_text(MAX_ROWS))
+                else
+                    set hx_parse_args__pa_options.rows to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "-") and hx_parse_args__pa_argument is not "-" then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "unknown option: " + hx_sanitize(to_text(hx_parse_args__pa_argument)))
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else
+                set hx_parse_args__pa_positional to push(hx_parse_args__pa_positional, hx_parse_args__pa_argument)
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            end
+        end
+        if length(hx_parse_args__pa_positional) > 1 then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "expected a single file path, got " + to_text(length(hx_parse_args__pa_positional)))
+        end
+        if length(hx_parse_args__pa_positional) is 0 then
+            if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "missing FILE argument")
+            end
+        else
+            set hx_parse_args__pa_options.path to hx_parse_args__pa_positional[0]
+        end
+        set hx_parse_args__pa_options.errors to hx_parse_args__pa_errors
+        give back hx_parse_args__pa_options
+    end
+    // ---- Help and entry point --------------------------------------------
+    to hx_help_text()
+        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal or 0x hex)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
+    end
+    to hx_run_tui(state)
+        while state.running is yes
+            say hx_render_screen(state)
+            print "> "
+            set hx_run_tui__rt_line to ""
+            try
+                set hx_run_tui__rt_line to input()
+            catch error of Error hx_run_tui__rt_problem
+                set hx_run_tui__rt_line to "q"
+            end
+            set hx_run_tui__rt_outcome to hx_apply_command(state, hx_run_tui__rt_line)
+            set state to hx_run_tui__rt_outcome.state
+            if hx_run_tui__rt_outcome.output is not nothing then
+                say hx_run_tui__rt_outcome.output
+            end
+            if hx_run_tui__rt_outcome.quit is yes then
+                set state.running to no
+            end
+        end
+        say "Goodbye."
+        give back nothing
+    end
+    to main(main_arguments)
+        set main_options to hx_parse_args(main_arguments)
+        if main_options.help is yes then
+            say hx_help_text()
+            give back nothing
+        end
+        if main_options.version is yes then
+            say APP_NAME + " " + APP_VERSION
+            give back nothing
+        end
+        if length(main_options.errors) > 0 then
+            for each main_problem in main_options.errors
+                console.error("Error: " + main_problem)
+            end
+            console.error("Try '" + APP_NAME + " --help' for usage.")
+            give back nothing
+        end
+        set main_loaded to hx_load_file(main_options.path)
+        if main_loaded.ok is no then
+            console.error("Error: " + main_loaded.message)
+            give back nothing
+        end
+        set main_state to hx_initial_state(main_options, main_loaded.data)
+        if main_options.json is yes then
+            say json.stringify(hx_render_json(main_state))
+            give back nothing
+        end
+        if main_options.interactive is no then
+            say hx_render_screen(main_state)
+            give back nothing
+        end
+        hx_run_tui(main_state)
+        give back nothing
+    end
+    export all
+end

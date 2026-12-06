@@ -1,0 +1,4 @@
+[package]
+name = "app-hexyl"
+version = "0.1.0"
+description = "Hex viewer with colored byte classes, an ASCII panel, and offset navigation"
