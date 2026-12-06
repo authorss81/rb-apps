@@ -1,0 +1,4 @@
+[package]
+name = "app-hyperfine"
+version = "0.1.0"
+description = "Statistical command benchmark planner with warmup, parameter sweeps, and JSON/CSV export"
