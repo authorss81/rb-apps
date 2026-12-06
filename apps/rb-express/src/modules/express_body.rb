@@ -5,7 +5,8 @@ module ExpressBody
     constant DEFAULT_CHARSET to "utf-8"
     constant DEFAULT_PARAMETER_LIMIT to 1000
     constant MAX_PARAM_DEPTH to 32
-    constant MAX_CHUNK_LINE to 8192
+    constant MAX_ARRAY_INDEX to 10000
+    constant MAX_BODY_CHUNK_LINE to 8192
 
     to framing_tokens(ft_headers, ft_name, ft_distinct)
         import ExpressHttp
@@ -15,7 +16,11 @@ module ExpressBody
             set ft_parts to text.split(to_text(ft_value), ",")
             for each ft_part in ft_parts
                 set ft_part_text to trim(ft_part)
-                if ft_part_text is not "" then
+                if ft_part_text is "" then
+                    if ft_distinct is yes then
+                        set ft_result to push(ft_result, ft_part_text)
+                    end
+                else
                     if ft_distinct is no or contains(ft_result, ft_part_text) is no then
                         set ft_result to push(ft_result, ft_part_text)
                     end
@@ -59,6 +64,13 @@ module ExpressBody
         if no_parameter_limit < 0 then
             set no_parameter_limit to DEFAULT_PARAMETER_LIMIT
         end
+        set no_array_limit to MAX_ARRAY_INDEX
+        if is_number(no_source.array_limit) then
+            set no_array_limit to floor(no_source.array_limit)
+        end
+        if no_array_limit < 0 or no_array_limit > MAX_ARRAY_INDEX then
+            set no_array_limit to MAX_ARRAY_INDEX
+        end
         give back {
             limit: no_limit,
             strict: no_strict,
@@ -66,7 +78,8 @@ module ExpressBody
             type: no_type,
             charset: no_charset,
             verify: no_source.verify,
-            parameter_limit: no_parameter_limit
+            parameter_limit: no_parameter_limit,
+            array_limit: no_array_limit
         }
     end
 
@@ -263,6 +276,7 @@ module ExpressBody
             strict: bb_options.strict,
             extended: bb_options.extended,
             parameter_limit: bb_options.parameter_limit,
+            array_limit: bb_options.array_limit,
             verify: bb_options.verify,
             raw_fed: 0,
             body: "",
@@ -285,6 +299,15 @@ module ExpressBody
         set bb_transfer_tokens to framing_tokens(bb_request_value.headers, "transfer-encoding", no)
         set bb_length_tokens to framing_tokens(bb_request_value.headers, "content-length", yes)
         if length(bb_length_values) > 0 and length(bb_length_tokens) is 0 then
+            give back state_error(bb_state, 400, "invalid_content_length", "Invalid Content-Length header", {value: ""})
+        end
+        set bb_empty_length to no
+        for each bb_length_token in bb_length_tokens
+            if trim(bb_length_token) is "" then
+                set bb_empty_length to yes
+            end
+        end
+        if bb_empty_length is yes then
             give back state_error(bb_state, 400, "invalid_content_length", "Invalid Content-Length header", {value: ""})
         end
         if length(bb_length_tokens) > 1 then
@@ -401,7 +424,7 @@ module ExpressBody
         give back cs_result
     end
 
-    to expand_empty_path(ep_path, ep_counts)
+    to expand_empty_path(ep_path, ep_counts, ep_limit)
         set ep_result to []
         set ep_counts_result to ep_counts
         set ep_index to 0
@@ -410,6 +433,9 @@ module ExpressBody
             set ep_key to json.stringify(ep_result)
             if ep_segment is "" then
                 set ep_next to count_get(ep_counts_result, ep_key)
+                if ep_next > ep_limit then
+                    give back {path: ep_result, counts: ep_counts_result, ok: no, message: "array index exceeds limit"}
+                end
                 set ep_segment to to_text(ep_next)
                 set ep_counts_result to count_set(ep_counts_result, ep_key, ep_next + 1)
             else
@@ -421,6 +447,9 @@ module ExpressBody
                 end
                 if ep_numeric is not nothing then
                     if ep_numeric >= 0 and floor(ep_numeric) is ep_numeric then
+                        if ep_numeric > ep_limit then
+                            give back {path: ep_result, counts: ep_counts_result, ok: no, message: "array index exceeds limit"}
+                        end
                         set ep_current to count_get(ep_counts_result, ep_key)
                         if ep_numeric + 1 > ep_current then
                             set ep_counts_result to count_set(ep_counts_result, ep_key, ep_numeric + 1)
@@ -431,7 +460,7 @@ module ExpressBody
             set ep_result to push(ep_result, ep_segment)
             set ep_index to ep_index + 1
         end
-        give back {path: ep_result, counts: ep_counts_result}
+        give back {path: ep_result, counts: ep_counts_result, ok: yes, message: ""}
     end
 
     to trie_numeric_index(tni_segment)
@@ -453,6 +482,22 @@ module ExpressBody
         give back tni_number
     end
 
+    to trie_array_next(tan_children)
+        set tan_max to -1
+        for each tan_child in tan_children
+            set tan_number to trie_numeric_index(tan_child.segment)
+            if tan_number is not nothing then
+                if tan_number > tan_max then
+                    set tan_max to tan_number
+                end
+            end
+        end
+        if tan_max < 0 then
+            give back length(tan_children)
+        end
+        give back tan_max + 1
+    end
+
     to trie_is_array(tia_children)
         if length(tia_children) is 0 then
             give back no
@@ -464,6 +509,20 @@ module ExpressBody
             end
         end
         give back tia_all
+    end
+
+    to trie_find_path(tfp_children, tfp_path)
+        set tfp_current to tfp_children
+        set tfp_index to 0
+        while tfp_index < length(tfp_path)
+            set tfp_position to trie_index(tfp_current, tfp_path[tfp_index], 0)
+            if tfp_position < 0 then
+                give back nothing
+            end
+            set tfp_current to tfp_current[tfp_position].children
+            set tfp_index to tfp_index + 1
+        end
+        give back tfp_current
     end
 
     to trie_find_index_child(tfic_children, tfic_index)
@@ -508,7 +567,7 @@ module ExpressBody
         end
         if tw_node.has_value is yes then
             if trie_is_array(tw_children) is yes and length(tw_children) > 0 then
-                set tw_new_children to push(tw_children, {segment: to_text(length(tw_children)), children: [], value: tw_value, has_value: yes})
+                set tw_new_children to push(tw_children, {segment: to_text(trie_array_next(tw_children)), children: [], value: tw_value, has_value: yes})
                 give back {segment: tw_node.segment, children: tw_new_children, value: nothing, has_value: no}
             end
             set tw_new_children to [
@@ -518,13 +577,23 @@ module ExpressBody
             give back {segment: tw_node.segment, children: tw_new_children, value: nothing, has_value: no}
         end
         if trie_is_array(tw_children) is yes and length(tw_children) > 0 then
-            set tw_new_children to push(tw_children, {segment: to_text(length(tw_children)), children: [], value: tw_value, has_value: yes})
+            set tw_new_children to push(tw_children, {segment: to_text(trie_array_next(tw_children)), children: [], value: tw_value, has_value: yes})
             give back {segment: tw_node.segment, children: tw_new_children, value: nothing, has_value: no}
         end
         give back {segment: tw_node.segment, children: tw_children, value: tw_value, has_value: yes}
     end
 
     to trie_add(ta_children, ta_path, ta_index, ta_value)
+        set ta_guard to 0
+        while ta_guard < length(ta_path)
+            set ta_guard_number to trie_numeric_index(ta_path[ta_guard])
+            if ta_guard_number is not nothing then
+                if ta_guard_number > MAX_ARRAY_INDEX then
+                    give back ta_children
+                end
+            end
+            set ta_guard to ta_guard + 1
+        end
         set ta_frames to []
         set ta_current to ta_children
         set ta_level to ta_index
@@ -622,9 +691,15 @@ module ExpressBody
             set tro_max to -1
             for each tro_child in tro_children
                 set tro_number to trie_numeric_index(tro_child.segment)
-                if tro_number is not nothing and tro_number > tro_max then
-                    set tro_max to tro_number
+                if tro_number is not nothing then
+                    if tro_number > tro_max then
+                        set tro_max to tro_number
+                    end
                 end
+            end
+            if tro_max > MAX_ARRAY_INDEX then
+                set tro_parts to trie_render_list(tro_children, 0, no, [])
+                give back "{" + join(tro_parts, ",") + "}"
             end
             set tro_parts to []
             set tro_index to 0
@@ -682,6 +757,15 @@ module ExpressBody
         if pu_limit < 0 then
             set pu_limit to DEFAULT_PARAMETER_LIMIT
         end
+        set pu_array_limit to MAX_ARRAY_INDEX
+        if is_record(pu_options) then
+            if is_number(pu_options.array_limit) then
+                set pu_array_limit to floor(pu_options.array_limit)
+            end
+        end
+        if pu_array_limit < 0 or pu_array_limit > MAX_ARRAY_INDEX then
+            set pu_array_limit to MAX_ARRAY_INDEX
+        end
         if length(pu_pairs) > pu_limit then
             give back {ok: no, value: nothing, message: "too many parameters"}
         end
@@ -691,12 +775,53 @@ module ExpressBody
             set pu_path to [pu_pair.name]
             if pu_extended is yes then
                 set pu_path to split_bracket_key(pu_pair.name)
-                set pu_expanded to expand_empty_path(pu_path, pu_counts)
+                set pu_expanded to expand_empty_path(pu_path, pu_counts, pu_array_limit)
+                if pu_expanded.ok is no then
+                    give back {ok: no, value: nothing, message: pu_expanded.message}
+                end
                 set pu_path to pu_expanded.path
                 set pu_counts to pu_expanded.counts
             end
             if length(pu_path) > MAX_PARAM_DEPTH then
                 give back {ok: no, value: nothing, message: "parameter nesting too deep"}
+            end
+            if pu_extended is yes and length(pu_path) > 0 then
+                set pu_ancestor to pu_children
+                set pu_walk to 0
+                set pu_conflict to no
+                while pu_walk < length(pu_path) - 1
+                    set pu_position to trie_index(pu_ancestor, pu_path[pu_walk], 0)
+                    if pu_position < 0 then
+                        set pu_walk to length(pu_path)
+                    else
+                        set pu_ancestor_node to pu_ancestor[pu_position]
+                        if pu_ancestor_node.has_value is yes then
+                            set pu_conflict to yes
+                        end
+                        set pu_ancestor to pu_ancestor_node.children
+                        set pu_walk to pu_walk + 1
+                    end
+                end
+                if pu_conflict is yes then
+                    give back {ok: no, value: nothing, message: "object/array conflict"}
+                end
+                set pu_last_segment to to_text(pu_path[length(pu_path) - 1])
+                if trie_numeric_index(pu_last_segment) is nothing then
+                    set pu_target_children to trie_find_path(pu_children, pu_path)
+                    if pu_target_children is not nothing then
+                        if is_list(pu_target_children) then
+                            if length(pu_target_children) > 0 then
+                                if trie_is_array(pu_target_children) is yes then
+                                    if trie_array_next(pu_target_children) > pu_array_limit then
+                                        give back {ok: no, value: nothing, message: "array index exceeds limit"}
+                                    end
+                                else
+                                    give back {ok: no, value: nothing, message: "object/array conflict"}
+                                end
+                            end
+                        end
+                    end
+                end
             end
             set pu_children to trie_add(pu_children, pu_path, 0, json.stringify(pu_pair.value))
         end
@@ -796,6 +921,7 @@ module ExpressBody
         if fb_state.done is yes then
             if is_text(fb_chunk) then
                 set fb_state.leftover to fb_state.leftover + fb_chunk
+                set fb_state.raw_fed to fb_state.raw_fed + ExpressHttp.byte_length(fb_chunk)
             end
             give back {ok: yes, state: fb_state, complete: yes, need_more: no, error: nothing}
         end
@@ -817,7 +943,12 @@ module ExpressBody
             if ExpressHttp.byte_length(fb_chunk) < fb_take_count then
                 set fb_take_count to ExpressHttp.byte_length(fb_chunk)
             end
-            set fb_taken to ExpressHttp.take_bytes(fb_chunk, fb_take_count)
+            set fb_taken_result to ExpressHttp.take_bytes_checked(fb_chunk, fb_take_count)
+            if fb_taken_result.ok is no then
+                set fb_state to state_error(fb_state, 400, "invalid_content_length", "Invalid Content-Length header", {value: to_text(fb_take_count)})
+                give back {ok: no, state: fb_state, complete: yes, need_more: no, error: fb_state.error}
+            end
+            set fb_taken to fb_taken_result.text
             set fb_state.body to fb_state.body + fb_taken
             set fb_state.remaining to fb_state.remaining - fb_take_count
             set fb_leftover to ExpressHttp.slice_safe(fb_chunk, length(fb_taken), length(fb_chunk) - length(fb_taken))
@@ -842,7 +973,7 @@ module ExpressBody
                 if fb_state.chunk_phase is "size" then
                     set fb_newline to text.index_of(fb_state.pending, "\n")
                     if fb_newline is nothing then
-                        if length(fb_state.pending) > MAX_CHUNK_LINE then
+                        if length(fb_state.pending) > MAX_BODY_CHUNK_LINE then
                             set fb_state to state_error(fb_state, 400, "invalid_chunk_size", "Chunk size line is too long", nothing)
                         end
                         set fb_progress to no
@@ -859,8 +990,13 @@ module ExpressBody
                         else if fb_size is 0 then
                             set fb_state.chunk_phase to "trailer"
                         else
-                            set fb_state.chunk_remaining to fb_size
-                            set fb_state.chunk_phase to "data"
+                            set fb_remaining_budget to fb_state.limit - ExpressHttp.byte_length(fb_state.body)
+                            if fb_size > fb_remaining_budget then
+                                set fb_state to state_error(fb_state, 413, "payload_too_large", "Payload Too Large", {limit: fb_state.limit, size: ExpressHttp.byte_length(fb_state.body) + fb_size})
+                            else
+                                set fb_state.chunk_remaining to fb_size
+                                set fb_state.chunk_phase to "data"
+                            end
                         end
                     end
                 else if fb_state.chunk_phase is "data" then
@@ -869,17 +1005,27 @@ module ExpressBody
                     else
                         set fb_available to ExpressHttp.byte_length(fb_state.pending)
                         if fb_available < fb_state.chunk_remaining then
-                            set fb_state.body to fb_state.body + fb_state.pending
-                            set fb_state.chunk_remaining to fb_state.chunk_remaining - fb_available
-                            set fb_state.pending to ""
-                            set fb_progress to no
+                            set fb_data_budget to fb_state.limit - ExpressHttp.byte_length(fb_state.body)
+                            if fb_available > fb_data_budget then
+                                set fb_state to state_error(fb_state, 413, "payload_too_large", "Payload Too Large", {limit: fb_state.limit})
+                            else
+                                set fb_state.body to fb_state.body + fb_state.pending
+                                set fb_state.chunk_remaining to fb_state.chunk_remaining - fb_available
+                                set fb_state.pending to ""
+                                set fb_progress to no
+                            end
                         else
-                            set fb_chunk_text to ExpressHttp.take_bytes(fb_state.pending, fb_state.chunk_remaining)
-                            set fb_state.body to fb_state.body + fb_chunk_text
-                            set fb_consumed_length to length(fb_chunk_text)
-                            set fb_state.pending to ExpressHttp.slice_safe(fb_state.pending, fb_consumed_length, length(fb_state.pending) - fb_consumed_length)
-                            set fb_state.chunk_remaining to 0
-                            set fb_state.chunk_phase to "data_crlf"
+                            set fb_chunk_result to ExpressHttp.take_bytes_checked(fb_state.pending, fb_state.chunk_remaining)
+                            if fb_chunk_result.ok is no then
+                                set fb_state to state_error(fb_state, 400, "invalid_body_encoding", "Invalid body encoding", nothing)
+                            else
+                                set fb_chunk_text to fb_chunk_result.text
+                                set fb_state.body to fb_state.body + fb_chunk_text
+                                set fb_consumed_length to length(fb_chunk_text)
+                                set fb_state.pending to ExpressHttp.slice_safe(fb_state.pending, fb_consumed_length, length(fb_state.pending) - fb_consumed_length)
+                                set fb_state.chunk_remaining to 0
+                                set fb_state.chunk_phase to "data_crlf"
+                            end
                         end
                         if ExpressHttp.byte_length(fb_state.body) > fb_state.limit then
                             set fb_state to state_error(fb_state, 413, "payload_too_large", "Payload Too Large", {limit: fb_state.limit})
@@ -900,7 +1046,7 @@ module ExpressBody
                 else if fb_state.chunk_phase is "trailer" then
                     set fb_newline to text.index_of(fb_state.pending, "\n")
                     if fb_newline is nothing then
-                        if length(fb_state.pending) > MAX_CHUNK_LINE then
+                        if length(fb_state.pending) > MAX_BODY_CHUNK_LINE then
                             set fb_state to state_error(fb_state, 400, "invalid_chunk_trailer", "Chunk trailer line is too long", nothing)
                         end
                         set fb_progress to no
@@ -992,7 +1138,7 @@ module ExpressBody
         end
         if pb_state.error is nothing then
             for each pb_chunk in pb_chunk_list
-                if pb_state.error is nothing and pb_state.done is no then
+                if pb_state.error is nothing then
                     set pb_fed to feed_body(pb_state, pb_chunk)
                     set pb_state to pb_fed.state
                 end
@@ -1069,10 +1215,11 @@ module ExpressBody
                 message: "incomplete body"
             }
         end
+        set pb_body_consumed_text to ExpressHttp.take_bytes(pb_body_text, pb_result.consumed)
         give back {
             ok: yes,
             need_more: no,
-            consumed: pb_head_length + pb_result.consumed,
+            consumed: pb_head_length + length(pb_body_consumed_text),
             request: pb_result.request,
             response: nothing,
             output: "",
@@ -1085,6 +1232,7 @@ module ExpressBody
     end
 
     to middleware(bm_kind, bm_options)
+        import ExpressErrors
         set bm_parser to new_body_parser(bm_kind, bm_options)
         give back to(bm_req, bm_res, bm_next)
             set bm_chunks to []
@@ -1098,6 +1246,10 @@ module ExpressBody
             set bm_result to parse_body(bm_req, bm_chunks, bm_parser)
             if bm_result.error is not nothing then
                 give back {ok: no, error: bm_result.error, response: nothing, message: bm_result.error.message}
+            end
+            if bm_result.need_more is yes then
+                set bm_error to ExpressErrors.http_error(400, "Incomplete body", "incomplete_body", nothing)
+                give back {ok: no, error: bm_error, response: nothing, message: bm_error.message}
             end
             give back bm_next({
                 ok: yes,

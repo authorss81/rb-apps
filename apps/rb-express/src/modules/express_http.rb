@@ -104,9 +104,9 @@ module ExpressHttp
         give back length(bytes_from_text(eh_value))
     end
 
-    to take_bytes(eh_value, eh_count)
+    to take_bytes_checked(eh_value, eh_count)
         if not is_text(eh_value) then
-            give back ""
+            give back {ok: yes, text: ""}
         end
         set eh_bytes to bytes_from_text(eh_value)
         set eh_size to eh_count
@@ -116,7 +116,19 @@ module ExpressHttp
         if eh_size > length(eh_bytes) then
             set eh_size to length(eh_bytes)
         end
-        give back bytes_text(take(eh_bytes, eh_size))
+        set eh_result to {ok: yes, text: ""}
+        try
+            set eh_result.text to bytes_text(take(eh_bytes, eh_size))
+        catch error
+            set eh_result.ok to no
+            set eh_result.text to ""
+        end
+        give back eh_result
+    end
+
+    to take_bytes(eh_value, eh_count)
+        set eh_result to take_bytes_checked(eh_value, eh_count)
+        give back eh_result.text
     end
 
     to strip_cr(eh_line)
@@ -364,7 +376,11 @@ module ExpressHttp
                     set eft_start to eft_start + eft_comma + 1
                 end
                 set eft_part_text to trim(eft_segment)
-                if eft_part_text is not "" then
+                if eft_part_text is "" then
+                    if eft_distinct is yes then
+                        set eft_result to push(eft_result, eft_part_text)
+                    end
+                else
                     set eft_keep to yes
                     if eft_distinct is yes then
                         if contains(eft_result, eft_part_text) is yes then
@@ -442,12 +458,16 @@ module ExpressHttp
             set ar_start to ar_slash
         end
         if ar_question is not nothing then
-            if ar_start is nothing or ar_question < ar_start then
+            if ar_start is nothing then
+                set ar_start to ar_question
+            else if ar_question < ar_start then
                 set ar_start to ar_question
             end
         end
         if ar_fragment is not nothing then
-            if ar_start is nothing or ar_fragment < ar_start then
+            if ar_start is nothing then
+                set ar_start to ar_fragment
+            else if ar_fragment < ar_start then
                 set ar_start to ar_fragment
             end
         end
@@ -497,18 +517,30 @@ module ExpressHttp
             give back "Created"
         else if eh_status is 202 then
             give back "Accepted"
+        else if eh_status is 203 then
+            give back "Non-Authoritative Information"
         else if eh_status is 204 then
             give back "No Content"
+        else if eh_status is 205 then
+            give back "Reset Content"
         else if eh_status is 206 then
             give back "Partial Content"
+        else if eh_status is 207 then
+            give back "Multi-Status"
+        else if eh_status is 226 then
+            give back "IM Used"
         else if eh_status is 300 then
             give back "Multiple Choices"
         else if eh_status is 301 then
             give back "Moved Permanently"
         else if eh_status is 302 then
             give back "Found"
+        else if eh_status is 303 then
+            give back "See Other"
         else if eh_status is 304 then
             give back "Not Modified"
+        else if eh_status is 305 then
+            give back "Use Proxy"
         else if eh_status is 307 then
             give back "Temporary Redirect"
         else if eh_status is 308 then
@@ -517,6 +549,8 @@ module ExpressHttp
             give back "Bad Request"
         else if eh_status is 401 then
             give back "Unauthorized"
+        else if eh_status is 402 then
+            give back "Payment Required"
         else if eh_status is 403 then
             give back "Forbidden"
         else if eh_status is 404 then
@@ -533,16 +567,32 @@ module ExpressHttp
             give back "Gone"
         else if eh_status is 411 then
             give back "Length Required"
+        else if eh_status is 412 then
+            give back "Precondition Failed"
         else if eh_status is 413 then
             give back "Payload Too Large"
         else if eh_status is 414 then
             give back "URI Too Long"
         else if eh_status is 415 then
             give back "Unsupported Media Type"
+        else if eh_status is 416 then
+            give back "Range Not Satisfiable"
+        else if eh_status is 417 then
+            give back "Expectation Failed"
+        else if eh_status is 418 then
+            give back "I'm a Teapot"
         else if eh_status is 422 then
             give back "Unprocessable Entity"
+        else if eh_status is 426 then
+            give back "Upgrade Required"
+        else if eh_status is 428 then
+            give back "Precondition Required"
         else if eh_status is 429 then
             give back "Too Many Requests"
+        else if eh_status is 431 then
+            give back "Request Header Fields Too Large"
+        else if eh_status is 451 then
+            give back "Unavailable For Legal Reasons"
         else if eh_status is 500 then
             give back "Internal Server Error"
         else if eh_status is 501 then
@@ -553,6 +603,8 @@ module ExpressHttp
             give back "Service Unavailable"
         else if eh_status is 504 then
             give back "Gateway Timeout"
+        else if eh_status is 511 then
+            give back "Network Authentication Required"
         end
         give back "Unknown"
     end
@@ -629,23 +681,46 @@ module ExpressHttp
                 set eh_body to eh_response.body
             end
         end
+        set eh_clean_headers to []
+        for each eh_header in eh_headers
+            if is_record(eh_header) then
+                if is_text(eh_header.name) then
+                    if is_token_text(eh_header.name) then
+                        set eh_clean_headers to push(eh_clean_headers, eh_header)
+                    end
+                end
+            end
+        end
+        set eh_headers to eh_clean_headers
+        set eh_headers to header_remove(eh_headers, "Transfer-Encoding")
+        set eh_headers to header_remove(eh_headers, "Trailer")
+        set eh_headers to header_remove(eh_headers, "Connection")
+        set eh_headers to header_remove(eh_headers, "Keep-Alive")
+        set eh_headers to header_remove(eh_headers, "Proxy-Connection")
+        set eh_headers to header_remove(eh_headers, "Upgrade")
+        set eh_status_no_body to no
+        if eh_status is 204 or eh_status is 304 then
+            set eh_status_no_body to yes
+        end
+        if eh_status >= 100 and eh_status < 200 then
+            set eh_status_no_body to yes
+        end
+        if eh_status_no_body is yes then
+            set eh_headers to header_remove(eh_headers, "Content-Length")
+        else if eh_status is 205 then
+            set eh_headers to header_set(eh_headers, "Content-Length", "0")
+        else
+            set eh_headers to header_set(eh_headers, "Content-Length", to_text(byte_length(eh_body)))
+        end
         set eh_no_body to no
         if eh_method is "HEAD" then
             set eh_no_body to yes
         end
-        if eh_status is 204 or eh_status is 304 then
+        if eh_status_no_body is yes then
             set eh_no_body to yes
         end
-        if eh_status >= 100 and eh_status < 200 then
+        if eh_status is 205 then
             set eh_no_body to yes
-        end
-        if eh_status is 204 or eh_status is 304 or (eh_status >= 100 and eh_status < 200) then
-            set eh_headers to header_remove(eh_headers, "Content-Length")
-        end
-        if eh_status is not 204 and eh_status is not 304 then
-            if eh_status < 100 or eh_status >= 200 then
-                set eh_headers to header_set(eh_headers, "Content-Length", to_text(byte_length(eh_body)))
-            end
         end
         if header_get(eh_headers, "Server") is nothing then
             set eh_headers to header_set(eh_headers, "Server", SERVER_NAME + "/" + SERVER_VERSION)
@@ -707,7 +782,13 @@ module ExpressHttp
             give back {ok: no, message: "invalid method"}
         end
         set eh_version to eh_tokens[2]
+        if length(eh_version) is not 8 then
+            give back {ok: no, message: "unsupported HTTP version"}
+        end
         if not starts_with(eh_version, "HTTP/1.") then
+            give back {ok: no, message: "unsupported HTTP version"}
+        end
+        if is_digit_text(char_at(eh_version, 7)) is no then
             give back {ok: no, message: "unsupported HTTP version"}
         end
         give back {ok: yes, method: eh_method, target: eh_tokens[1], version: eh_version}
@@ -789,6 +870,18 @@ module ExpressHttp
                 set eh_headers to push(eh_headers, eh_header_result.header)
             end
             set eh_index to eh_index + 1
+        end
+        set eh_host_values to header_get_all(eh_headers, "host")
+        if length(eh_host_values) > 1 then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: "duplicate host header"}
+        end
+        if eh_line_result.version is "HTTP/1.1" then
+            if length(eh_host_values) is 0 then
+                give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: "missing host header"}
+            end
+            if trim(to_text(eh_host_values[0])) is "" then
+                give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: "invalid host header"}
+            end
         end
         set eh_target to parse_target(eh_line_result.target)
         set eh_request to {
@@ -873,7 +966,11 @@ module ExpressHttp
             if byte_length(eh_rest) < eh_size then
                 give back {ok: no, need_more: yes, body: eh_body, trailers: eh_trailers, consumed: eh_data_start, message: "incomplete chunk"}
             end
-            set eh_chunk to take_bytes(eh_rest, eh_size)
+            set eh_chunk_result to take_bytes_checked(eh_rest, eh_size)
+            if eh_chunk_result.ok is no then
+                give back {ok: no, need_more: no, body: eh_body, trailers: eh_trailers, consumed: eh_position, message: "invalid chunk data"}
+            end
+            set eh_chunk to eh_chunk_result.text
             set eh_body to eh_body + eh_chunk
             set eh_position to eh_data_start + length(eh_chunk)
             if slice_safe(eh_text, eh_position, 2) is "\r\n" then
@@ -903,6 +1000,15 @@ module ExpressHttp
         set eh_transfer_tokens to framing_tokens(eh_request.headers, "transfer-encoding", no)
         set eh_length_tokens to framing_tokens(eh_request.headers, "content-length", yes)
         if length(eh_length_values) > 0 and length(eh_length_tokens) is 0 then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "invalid content-length"}
+        end
+        set eh_empty_length to no
+        for each eh_length_token in eh_length_tokens
+            if trim(eh_length_token) is "" then
+                set eh_empty_length to yes
+            end
+        end
+        if eh_empty_length is yes then
             give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "invalid content-length"}
         end
         if length(eh_length_tokens) > 1 then
@@ -956,7 +1062,11 @@ module ExpressHttp
             if byte_length(eh_body_text) < eh_length then
                 give back {ok: no, need_more: yes, consumed: 0, request: nothing, head_length: eh_body_start, message: "incomplete body"}
             end
-            set eh_body to take_bytes(eh_body_text, eh_length)
+            set eh_taken to take_bytes_checked(eh_body_text, eh_length)
+            if eh_taken.ok is no then
+                give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "invalid content-length"}
+            end
+            set eh_body to eh_taken.text
             set eh_consumed to eh_body_start + length(eh_body)
         end
         set eh_request.body to eh_body

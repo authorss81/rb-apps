@@ -308,7 +308,7 @@ module RbExpress
                 try
                     set rc_result to rc_handler(rc_current, rc_base_response, rc_next)
                 catch error of Error rc_problem
-                    give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.from_message(rc_problem.message)}
+                    give back {handled: yes, response: nothing, request: rc_current, error: ExpressErrors.internal_error(rc_problem.message)}
                 end
                 if rc_advanced is yes then
                     if is_record(rc_signal) then
@@ -378,7 +378,7 @@ module RbExpress
                 try
                     set rec_result to rec_handler(rec_current, rec_request, rec_response, rec_next)
                 catch error of Error rec_problem
-                    give back {handled: yes, response: nothing, error: ExpressErrors.from_message(rec_problem.message)}
+                    give back {handled: yes, response: nothing, error: ExpressErrors.internal_error(rec_problem.message)}
                 end
                 if rec_advanced is yes then
                     if rec_signal is not nothing then
@@ -417,7 +417,7 @@ module RbExpress
         try
             set cr_result to cr_handler(cr_request, cr_params)
         catch error of Error cr_problem
-            give back {ok: no, response: nothing, error: ExpressErrors.from_message(cr_problem.message)}
+            give back {ok: no, response: nothing, error: ExpressErrors.internal_error(cr_problem.message)}
         end
         if cr_result is nothing then
             give back {ok: yes, response: cr_response, error: nothing}
@@ -464,6 +464,9 @@ module RbExpress
             set pb_chunks to [pb_request.raw_body]
         end
         set pb_result to ExpressBody.parse_body(pb_request, pb_chunks, pb_app.body_parser)
+        if pb_result.error is nothing and pb_result.need_more is yes then
+            give back {ok: no, request: pb_result.request, error: ExpressErrors.http_error(400, "Incomplete body", "incomplete_body", nothing)}
+        end
         give back {ok: pb_result.ok, request: pb_result.request, error: pb_result.error}
     end
 
@@ -655,6 +658,16 @@ module RbExpress
         }
     end
 
+    to read_stdin_text()
+        set rst_text to nothing
+        try
+            set rst_text to files.read("/dev/stdin")
+        catch error of Error rst_problem
+            set rst_text to nothing
+        end
+        give back rst_text
+    end
+
     to serve_text(se_raw, se_app)
         import ExpressHttp
         set se_output to ""
@@ -685,6 +698,20 @@ module RbExpress
             end
         end
         give back {output: se_output, count: se_count, errors: se_errors}
+    end
+
+    to serve_lines(sl_lines, sl_app)
+        set sl_input to ""
+        if is_list(sl_lines) then
+            for each sl_line in sl_lines
+                set sl_text to to_text(sl_line)
+                set sl_input to sl_input + sl_text
+                if ends_with(sl_text, "\n") is no then
+                    set sl_input to sl_input + "\n"
+                end
+            end
+        end
+        give back serve_text(sl_input, sl_app)
     end
 
     to handler_index(hi_request, hi_params)
@@ -802,39 +829,28 @@ module RbExpress
         end
         if rc_first is "--serve" or rc_first is "serve" then
             set rc_app to demo_app(0)
-            set rc_buffer to ""
-            set rc_running to yes
-            while rc_running is yes
-                set rc_line to ""
-                try
-                    set rc_line to input()
-                catch error
-                    set rc_running to no
-                end
-                if rc_running is yes then
-                    if rc_buffer is "" then
-                        set rc_buffer to rc_line
-                    else
-                        set rc_buffer to rc_buffer + "\n" + rc_line
+            set rc_raw to read_stdin_text()
+            set rc_served to nothing
+            if rc_raw is not nothing then
+                set rc_served to serve_text(rc_raw, rc_app)
+            else
+                set rc_lines to []
+                set rc_running to yes
+                while rc_running is yes
+                    set rc_line to ""
+                    try
+                        set rc_line to input()
+                    catch error
+                        set rc_running to no
                     end
-                    set rc_result to handle_raw(rc_app, rc_buffer)
-                    if rc_result.need_more is no then
-                        if rc_result.output is not "" then
-                            console.log(rc_result.output)
-                        end
-                        if rc_result.consumed > 0 then
-                            set rc_buffer to ExpressHttp.slice_safe(rc_buffer, rc_result.consumed, length(rc_buffer) - rc_result.consumed)
-                        else
-                            set rc_buffer to ""
-                        end
+                    if rc_running is yes then
+                        set rc_lines to push(rc_lines, rc_line)
                     end
                 end
+                set rc_served to serve_lines(rc_lines, rc_app)
             end
-            if trim(rc_buffer) is not "" then
-                set rc_final to handle_raw(rc_app, rc_buffer)
-                if rc_final.output is not "" then
-                    console.log(rc_final.output)
-                end
+            if rc_served.output is not "" then
+                console.log(rc_served.output)
             end
             give back {ok: yes, output: "", message: ""}
         end

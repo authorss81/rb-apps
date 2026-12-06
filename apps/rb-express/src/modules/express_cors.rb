@@ -310,6 +310,55 @@ module ExpressCors
         give back {ok: yes, preflight: no, allowed: ch_allowed, headers: ch_headers, response: nothing, error: nothing}
     end
 
+    to vary_add_token(va_tokens, va_token)
+        set va_value to trim(to_text(va_token))
+        if va_value is "" then
+            give back va_tokens
+        end
+        for each va_existing in va_tokens
+            if lowercase(va_existing) is lowercase(va_value) then
+                give back va_tokens
+            end
+        end
+        give back push(va_tokens, va_value)
+    end
+
+    to header_merge_cors(hm_headers, hm_extra)
+        import ExpressHttp
+        set hm_result to hm_headers
+        if not is_list(hm_result) then
+            set hm_result to []
+        end
+        set hm_tokens to []
+        for each hm_value in ExpressHttp.header_get_all(hm_result, "vary")
+            set hm_parts to text.split(to_text(hm_value), ",")
+            for each hm_part in hm_parts
+                set hm_tokens to vary_add_token(hm_tokens, hm_part)
+            end
+        end
+        set hm_result to ExpressHttp.header_remove(hm_result, "vary")
+        if is_list(hm_extra) then
+            for each hm_header in hm_extra
+                if is_record(hm_header) then
+                    if is_text(hm_header.name) then
+                        if lowercase(hm_header.name) is "vary" then
+                            set hm_parts to text.split(to_text(hm_header.value), ",")
+                            for each hm_part in hm_parts
+                                set hm_tokens to vary_add_token(hm_tokens, hm_part)
+                            end
+                        else
+                            set hm_result to ExpressHttp.header_set(hm_result, hm_header.name, hm_header.value)
+                        end
+                    end
+                end
+            end
+        end
+        if length(hm_tokens) > 0 then
+            set hm_result to ExpressHttp.header_add(hm_result, "Vary", join(hm_tokens, ", "))
+        end
+        give back hm_result
+    end
+
     to apply(ap_options, ap_request, ap_response)
         import ExpressHttp
         import ExpressErrors
@@ -330,7 +379,7 @@ module ExpressCors
         if not is_list(ap_final.headers) then
             set ap_final.headers to []
         end
-        set ap_final.headers to ExpressHttp.header_merge(ap_final.headers, ap_result.headers)
+        set ap_final.headers to header_merge_cors(ap_final.headers, ap_result.headers)
         give back ap_final
     end
 

@@ -1040,20 +1040,20 @@ end
 
 test "http parser validates header names and serialization strips line breaks"
     import ExpressHttp
-    set bad_header to ExpressHttp.parse_head("GET / HTTP/1.1\r\nBad Header: x\r\n\r\n")
+    set bad_header to ExpressHttp.parse_head("GET / HTTP/1.1\r\nHost: x\r\nBad Header: x\r\n\r\n")
     expect bad_header.ok to be no
     expect bad_header.message to be "invalid header name"
 
-    set good_header to ExpressHttp.parse_head("GET / HTTP/1.1\r\nX-Ok: value\r\n\r\n")
+    set good_header to ExpressHttp.parse_head("GET / HTTP/1.1\r\nHost: x\r\nX-Ok: value\r\n\r\n")
     expect good_header.ok to be yes
     expect ExpressHttp.header_get(good_header.request.headers, "x-ok") to be "value"
 
-    set many_headers to ExpressHttp.parse_head("GET / HTTP/1.1\r\nX-A: 1\r\nX-B: 2\r\nX-C: 3\r\n\r\n")
+    set many_headers to ExpressHttp.parse_head("GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nX-B: 2\r\nX-C: 3\r\n\r\n")
     expect many_headers.ok to be yes
-    expect length(many_headers.request.headers) to be 3
+    expect length(many_headers.request.headers) to be 4
     expect ExpressHttp.header_get(many_headers.request.headers, "x-c") to be "3"
 
-    set folded to ExpressHttp.parse_head("GET / HTTP/1.1\r\nX-Ok: value\r\n continued\r\n\r\n")
+    set folded to ExpressHttp.parse_head("GET / HTTP/1.1\r\nHost: x\r\nX-Ok: value\r\n continued\r\n\r\n")
     expect folded.ok to be no
     expect folded.message to be "obsolete line folding not allowed"
 
@@ -1134,7 +1134,7 @@ test "framing rejects signed decimal exponent lengths and whitespace before colo
         expect bad_result.ok to be no
         expect bad_result.error.code to be "invalid_content_length"
 
-        set bad_raw to "POST / HTTP/1.1\r\nContent-Length: " + bad_length + "\r\n\r\nhello"
+        set bad_raw to "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + bad_length + "\r\n\r\nhello"
         set bad_parsed to ExpressHttp.parse_request(bad_raw)
         expect bad_parsed.ok to be no
         expect bad_parsed.message to be "invalid content-length"
@@ -1146,15 +1146,15 @@ test "framing rejects signed decimal exponent lengths and whitespace before colo
     expect good_result.ok to be yes
     expect good_result.value to be "hello"
 
-    set space_header to ExpressHttp.parse_head("POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello")
+    set space_header to ExpressHttp.parse_head("POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello")
     expect space_header.ok to be no
     expect space_header.message to be "invalid header name"
 
-    set tab_header to ExpressHttp.parse_head("POST / HTTP/1.1\r\nContent-Length\t: 5\r\n\r\nhello")
+    set tab_header to ExpressHttp.parse_head("POST / HTTP/1.1\r\nHost: x\r\nContent-Length\t: 5\r\n\r\nhello")
     expect tab_header.ok to be no
     expect tab_header.message to be "invalid header name"
 
-    set space_raw to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello")
+    set space_raw to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello")
     expect space_raw.ok to be no
     expect space_raw.message to be "invalid header name"
 end
@@ -1195,7 +1195,7 @@ test "error normalization rejects invalid statuses and silent failures"
 
     set valid to ExpressErrors.normalize({status: 418, message: "tea"}, 500)
     expect valid.status to be 418
-    expect valid.status_text to be "Unknown"
+    expect valid.status_text to be "I'm a Teapot"
 
     set failing_handler to to(efail_request, efail_params)
         give back {ok: no}
@@ -1276,12 +1276,12 @@ test "public http parsing rejects malformed chunk terminators like streaming"
     expect incomplete_cr.ok to be no
     expect incomplete_cr.need_more to be yes
 
-    set raw_bad to "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r0\r\n\r\n"
+    set raw_bad to "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r0\r\n\r\n"
     set parsed_bad to ExpressHttp.parse_request(raw_bad)
     expect parsed_bad.ok to be no
     expect parsed_bad.message to be "invalid chunk terminator"
 
-    set raw_good to "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"
+    set raw_good to "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"
     set parsed_good to ExpressHttp.parse_request(raw_good)
     expect parsed_good.ok to be yes
     expect parsed_good.body to be "Wiki"
@@ -1366,31 +1366,31 @@ end
 
 test "public http parser rejects conflicting and duplicate framing"
     import ExpressHttp
-    set conflicting to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    set conflicting to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
     expect conflicting.ok to be no
     expect conflicting.message to be "conflicting framing"
 
-    set duplicate to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
+    set duplicate to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
     expect duplicate.ok to be no
     expect duplicate.message to be "invalid content-length"
 
-    set same to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+    set same to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
     expect same.ok to be yes
     expect same.body to be "hello"
 
-    set comma_same to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\nhello")
+    set comma_same to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\nhello")
     expect comma_same.ok to be yes
     expect comma_same.body to be "hello"
 
-    set unsupported to ExpressHttp.parse_request("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+    set unsupported to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n")
     expect unsupported.ok to be no
     expect unsupported.message to be "unsupported transfer-encoding"
 
-    set stacked to ExpressHttp.parse_request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n")
+    set stacked to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n")
     expect stacked.ok to be no
     expect stacked.message to be "invalid transfer-encoding"
 
-    set empty_length to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: \r\n\r\n")
+    set empty_length to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \r\n\r\n")
     expect empty_length.ok to be no
     expect empty_length.message to be "invalid content-length"
 end
@@ -1415,4 +1415,683 @@ test "parse_target preserves the original target while decoding the path"
     expect no_path_query.path to be "/"
     expect no_path_query.query to be "x=1&y=2"
     expect no_path_query.target to be "https://example.test?x=1&y=2"
+end
+
+test "parse_target handles authority targets with query and fragment before a path"
+    import ExpressHttp
+    set query_fragment to ExpressHttp.parse_target("https://example.test?x=1&y=2#frag")
+    expect query_fragment.path to be "/"
+    expect query_fragment.query to be "x=1&y=2"
+    expect query_fragment.query_params[0].name to be "x"
+    expect query_fragment.target to be "https://example.test?x=1&y=2#frag"
+
+    set fragment_only to ExpressHttp.parse_target("https://example.test#frag")
+    expect fragment_only.path to be "/"
+    expect fragment_only.query to be ""
+    expect fragment_only.target to be "https://example.test#frag"
+
+    set rooted to ExpressHttp.parse_target("http://example.test/a/b?x=1#frag")
+    expect rooted.path to be "/a/b"
+    expect rooted.query to be "x=1"
+    expect rooted.target to be "http://example.test/a/b?x=1#frag"
+end
+
+test "length framing counts bytes for multibyte bodies and keeps leftover"
+    import ExpressBody
+    set request to {
+        method: "POST",
+        headers: [
+            {name: "Content-Type", value: "text/plain; charset=utf-8"},
+            {name: "Content-Length", value: "3"}
+        ],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    }
+    set result to ExpressBody.parse_body(request, ["éxEXTRA"], ExpressBody.new_body_parser("auto", {}))
+    expect result.ok to be yes
+    expect result.complete to be yes
+    expect result.value to be "éx"
+    expect result.request.raw_body to be "éx"
+    expect result.leftover to be "EXTRA"
+    expect result.consumed to be 3
+end
+
+test "cors origin predicates combine with lower-case methods and zero max age"
+    import ExpressCors
+    import ExpressHttp
+    set predicate to to(cp_origin)
+        give back cp_origin is "https://ok.example"
+    end
+    set options to ExpressCors.normalize({
+        origin: predicate,
+        methods: "get, post",
+        max_age: 0,
+        enforce: yes
+    })
+    set allowed to ExpressCors.handle(options, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://ok.example"},
+            {name: "Access-Control-Request-Method", value: "POST"}
+        ]
+    })
+    expect allowed.ok to be yes
+    expect allowed.allowed to be yes
+    expect allowed.preflight to be yes
+    expect ExpressHttp.header_get(allowed.response.headers, "access-control-allow-origin") to be "https://ok.example"
+    expect ExpressHttp.header_get(allowed.response.headers, "access-control-allow-methods") to be "get, post"
+    expect ExpressHttp.header_get(allowed.response.headers, "access-control-max-age") to be "0"
+
+    set rejected to ExpressCors.handle(options, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://bad.example"},
+            {name: "Access-Control-Request-Method", value: "POST"}
+        ]
+    })
+    expect rejected.ok to be no
+    expect rejected.error.code to be "cors_origin_not_allowed"
+end
+
+test "urlencoded parser bounds numeric indexes and empty bracket arrays"
+    import ExpressBody
+    set request to {method: "POST", headers: [{name: "content-type", value: "application/x-www-form-urlencoded"}], body: nothing, raw_body: ""}
+    set limited to ExpressBody.new_body_parser("auto", {extended: yes, array_limit: 3})
+
+    set at_limit to ExpressBody.parse_body(request, ["items[3]=d"], limited)
+    expect at_limit.ok to be yes
+    expect length(at_limit.value.items) to be 4
+    expect at_limit.value.items[3] to be "d"
+
+    set over to ExpressBody.parse_body(request, ["items[4]=e"], limited)
+    expect over.ok to be no
+    expect over.error.status to be 400
+    expect over.error.code to be "invalid_urlencoded"
+    expect over.error.details.reason to be "array index exceeds limit"
+
+    set huge to ExpressBody.parse_body(request, ["items[100000]=x"], ExpressBody.new_body_parser("auto", {extended: yes}))
+    expect huge.ok to be no
+    expect huge.error.status to be 400
+    expect huge.error.code to be "invalid_urlencoded"
+    expect huge.error.details.reason to be "array index exceeds limit"
+
+    set empty_limited to ExpressBody.new_body_parser("auto", {extended: yes, array_limit: 1})
+    set empty_within to ExpressBody.parse_body(request, ["tags[]=a&tags[]=b"], empty_limited)
+    expect empty_within.ok to be yes
+    expect length(empty_within.value.tags) to be 2
+
+    set empty_over to ExpressBody.parse_body(request, ["tags[]=a&tags[]=b&tags[]=c"], empty_limited)
+    expect empty_over.ok to be no
+    expect empty_over.error.code to be "invalid_urlencoded"
+    expect empty_over.error.details.reason to be "array index exceeds limit"
+
+    set empty_after_sparse to ExpressBody.parse_body(request, ["items[1]=a&items[]=b"], empty_limited)
+    expect empty_after_sparse.ok to be no
+    expect empty_after_sparse.error.code to be "invalid_urlencoded"
+    expect empty_after_sparse.error.details.reason to be "array index exceeds limit"
+end
+
+test "urlencoded parser preserves sparse indexes with bare and duplicate keys"
+    import ExpressBody
+    set parser to ExpressBody.new_body_parser("auto", {extended: yes})
+    set request to {method: "POST", headers: [{name: "content-type", value: "application/x-www-form-urlencoded"}], body: nothing, raw_body: ""}
+
+    set sparse to ExpressBody.parse_body(request, ["items[0]=a&items[2]=c&items=z"], parser)
+    expect sparse.ok to be yes
+    expect json.stringify(sparse.value.items) to be "[\"a\", null, \"c\", \"z\"]"
+    expect sparse.value.items[3] to be "z"
+
+    set conflict to ExpressBody.parse_body(request, ["items=z&items[0]=a&items[2]=c"], parser)
+    expect conflict.ok to be no
+    expect conflict.error.status to be 400
+    expect conflict.error.code to be "invalid_urlencoded"
+    expect conflict.error.details.reason to be "object/array conflict"
+
+    set object_conflict to ExpressBody.parse_body(request, ["items[key]=a&items=z"], parser)
+    expect object_conflict.ok to be no
+    expect object_conflict.error.status to be 400
+    expect object_conflict.error.code to be "invalid_urlencoded"
+    expect object_conflict.error.details.reason to be "object/array conflict"
+
+    set duplicates to ExpressBody.parse_body(request, ["items[0]=a&items[0]=b"], parser)
+    expect duplicates.ok to be yes
+    set duplicate_json to json.stringify(duplicates.value)
+    expect contains(duplicate_json, "a") to be yes
+    expect contains(duplicate_json, "b") to be yes
+end
+
+test "raw pipelining keeps character offsets with multibyte length bodies"
+    import RbExpress
+    set app to RbExpress.demo_app(0)
+    set body_request to "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\né"
+    set health_request to "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    set combined to body_request + health_request
+
+    set result to RbExpress.handle_raw(app, combined)
+    expect result.ok to be yes
+    expect result.need_more to be no
+    expect result.consumed to be length(body_request)
+    expect starts_with(result.output, "HTTP/1.1 200 OK\r\n") to be yes
+
+    set served to RbExpress.serve_text(combined, app)
+    expect served.count to be 2
+    expect length(served.errors) to be 0
+    expect contains(served.output, "Method Not Allowed") to be no
+end
+
+test "raw pipelining keeps character offsets with multibyte chunked bodies"
+    import RbExpress
+    set app to RbExpress.demo_app(0)
+    set body_request to "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n2\r\né\r\n0\r\n\r\n"
+    set health_request to "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    set combined to body_request + health_request
+
+    set result to RbExpress.handle_raw(app, combined)
+    expect result.ok to be yes
+    expect result.need_more to be no
+    expect result.consumed to be length(body_request)
+
+    set served to RbExpress.serve_text(combined, app)
+    expect served.count to be 2
+    expect length(served.errors) to be 0
+    expect contains(served.output, "Method Not Allowed") to be no
+end
+
+test "incomplete bodies are rejected by run_app and body middleware"
+    import RbExpress
+    import ExpressBody
+    set app to RbExpress.new_app({})
+    set app to RbExpress.enable_body_parser(app, "auto", {})
+    set echo_handler to to(ic_request, ic_params)
+        give back {status: 200, headers: [], body: "ok"}
+    end
+    set app to RbExpress.post(app, "/echo", echo_handler)
+
+    set short to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "Content-Type", value: "text/plain"}, {name: "Content-Length", value: "5"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: ["ab"]
+    })
+    expect short.status to be 400
+    expect short.error.code to be "incomplete_body"
+
+    set missing to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "Content-Type", value: "text/plain"}, {name: "Content-Length", value: "5"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    })
+    expect missing.status to be 400
+    expect missing.error.code to be "incomplete_body"
+
+    set missing_chunk to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "Content-Type", value: "text/plain"}, {name: "Transfer-Encoding", value: "chunked"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: ["4\r\nWiki\r\n"]
+    })
+    expect missing_chunk.status to be 400
+    expect missing_chunk.error.code to be "incomplete_body"
+
+    set missing_trailer to RbExpress.run_app(app, {
+        method: "POST",
+        path: "/echo",
+        headers: [{name: "Content-Type", value: "text/plain"}, {name: "Transfer-Encoding", value: "chunked"}],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: ["4\r\nWiki\r\n0\r\n"]
+    })
+    expect missing_trailer.status to be 400
+    expect missing_trailer.error.code to be "incomplete_body"
+
+    set called to no
+    set next to to(ic_signal)
+        set called to yes
+        give back nothing
+    end
+    set middleware to ExpressBody.middleware("auto", {})
+    set middleware_result to middleware({
+        method: "POST",
+        headers: [{name: "Content-Type", value: "text/plain"}, {name: "Content-Length", value: "5"}],
+        body: nothing,
+        raw_body: "",
+        body_chunks: ["ab"]
+    }, nothing, next)
+    expect called to be no
+    expect middleware_result.ok to be no
+    expect middleware_result.error.status to be 400
+    expect middleware_result.error.code to be "incomplete_body"
+end
+
+test "chunked parser rejects declared chunk sizes over the remaining budget"
+    import ExpressBody
+    set request to {
+        method: "POST",
+        headers: [{name: "Transfer-Encoding", value: "chunked"}],
+        body: nothing,
+        raw_body: ""
+    }
+    set parser to ExpressBody.new_body_parser("auto", {limit: 10})
+    set state to ExpressBody.begin_body(parser, request)
+    set oversized to ExpressBody.feed_body(state, "ffffff\r\nabc")
+    expect oversized.ok to be no
+    expect oversized.state.error.status to be 413
+    expect oversized.state.error.code to be "payload_too_large"
+    expect length(oversized.state.body) to be 0
+
+    set growing to ExpressBody.begin_body(parser, request)
+    set over_budget to ExpressBody.feed_body(growing, "8\r\nabcdefgh\r\n3\r\nxyz\r\n0\r\n\r\n")
+    expect over_budget.ok to be no
+    expect over_budget.state.error.status to be 413
+    expect over_budget.state.error.code to be "payload_too_large"
+    expect length(over_budget.state.body) to be 8
+end
+
+test "cors apply preserves existing and multiple vary tokens"
+    import ExpressCors
+    import ExpressHttp
+    set response to ExpressHttp.make_response(200, ExpressHttp.header_add([], "Vary", "Accept-Encoding, Accept-Language"), "ok")
+    set options to ExpressCors.normalize({origin: ["https://good.example"], credentials: yes})
+    set applied to ExpressCors.apply(options, {
+        method: "GET",
+        path: "/",
+        headers: [{name: "Origin", value: "https://good.example"}]
+    }, response)
+    set vary_text to lowercase(join(ExpressHttp.header_get_all(applied.headers, "vary"), ","))
+    expect contains(vary_text, "accept-encoding") to be yes
+    expect contains(vary_text, "accept-language") to be yes
+    expect contains(vary_text, "origin") to be yes
+    expect ExpressHttp.header_get(applied.headers, "access-control-allow-origin") to be "https://good.example"
+    expect ExpressHttp.header_get(applied.headers, "access-control-allow-credentials") to be "true"
+
+    set preflight_options to ExpressCors.normalize({origin: ["https://good.example"], methods: "GET,POST", preflight_continue: yes})
+    set preflight_response to ExpressHttp.make_response(200, ExpressHttp.header_add([], "Vary", "Accept-Encoding"), "continued")
+    set continued to ExpressCors.apply(preflight_options, {
+        method: "OPTIONS",
+        path: "/items",
+        headers: [
+            {name: "Origin", value: "https://good.example"},
+            {name: "Access-Control-Request-Method", value: "POST"},
+            {name: "Access-Control-Request-Headers", value: "content-type"}
+        ]
+    }, preflight_response)
+    expect continued.status to be 200
+    expect continued.body to be "continued"
+    set continued_vary to lowercase(join(ExpressHttp.header_get_all(continued.headers, "vary"), ","))
+    expect contains(continued_vary, "accept-encoding") to be yes
+    expect contains(continued_vary, "origin") to be yes
+    expect contains(continued_vary, "access-control-request-method") to be yes
+    expect contains(continued_vary, "access-control-request-headers") to be yes
+end
+
+test "content-length rejects empty fields and empty comma tokens"
+    import ExpressBody
+    import ExpressHttp
+    set parser to ExpressBody.new_body_parser("auto", {})
+    set empty_pair to {
+        method: "POST",
+        headers: [
+            {name: "Content-Length", value: ""},
+            {name: "Content-Length", value: "5"}
+        ],
+        body: nothing,
+        raw_body: ""
+    }
+    set pair_result to ExpressBody.parse_body(empty_pair, ["hello"], parser)
+    expect pair_result.ok to be no
+    expect pair_result.error.code to be "invalid_content_length"
+
+    for each bad_value in ["5, ", ",5", "5,,5", " , 5"]
+        set bad_request to {
+            method: "POST",
+            headers: [{name: "Content-Length", value: bad_value}],
+            body: nothing,
+            raw_body: ""
+        }
+        set bad_result to ExpressBody.parse_body(bad_request, ["hello"], parser)
+        expect bad_result.ok to be no
+        expect bad_result.error.code to be "invalid_content_length"
+
+        set raw_request to "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + bad_value + "\r\n\r\nhello"
+        set raw_result to ExpressHttp.parse_request(raw_request)
+        expect raw_result.ok to be no
+        expect raw_result.message to be "invalid content-length"
+    end
+
+    set raw_empty_pair to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\r\nContent-Length: 5\r\n\r\nhello")
+    expect raw_empty_pair.ok to be no
+    expect raw_empty_pair.message to be "invalid content-length"
+
+    set body_empty_pair to ExpressBody.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\r\nContent-Length: 5\r\n\r\nhello", parser)
+    expect body_empty_pair.ok to be no
+    expect body_empty_pair.error.code to be "invalid_content_length"
+
+    set body_comma_empty to ExpressBody.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, \r\n\r\nhello", parser)
+    expect body_comma_empty.ok to be no
+    expect body_comma_empty.error.code to be "invalid_content_length"
+
+    set comma_same to ExpressBody.parse_body({
+        method: "POST",
+        headers: [{name: "Content-Length", value: "5, 5"}],
+        body: nothing,
+        raw_body: ""
+    }, ["hello"], parser)
+    expect comma_same.ok to be yes
+    expect comma_same.value to be "hello"
+
+    set duplicate_same to ExpressBody.parse_body({
+        method: "POST",
+        headers: [
+            {name: "Content-Length", value: "5"},
+            {name: "Content-Length", value: "5"}
+        ],
+        body: nothing,
+        raw_body: ""
+    }, ["hello"], parser)
+    expect duplicate_same.ok to be yes
+    expect duplicate_same.value to be "hello"
+end
+
+test "thrown handler and middleware exceptions are hidden internal errors"
+    import RbExpress
+    import ExpressHttp
+    set bad_json_handler to to(hex_request, hex_params)
+        set hex_value to json.parse("{bad")
+        give back ExpressHttp.json_response(200, {ok: yes}, [])
+    end
+    set route_app to RbExpress.new_app({})
+    set route_app to RbExpress.get(route_app, "/bad", bad_json_handler)
+    set route_response to RbExpress.run_app(route_app, {
+        method: "GET",
+        path: "/bad",
+        headers: [],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    })
+    expect route_response.status to be 500
+    expect route_response.error.code to be "internal_error"
+    expect route_response.error.expose to be no
+    set route_parsed to json.parse(route_response.body)
+    expect route_parsed.error.message to be "Internal Server Error"
+    expect contains(route_response.body, "RuntimeError") to be no
+    expect contains(route_response.body, "Invalid JSON") to be no
+
+    set bad_json_middleware to to(hxm_request, hxm_response, hxm_next)
+        set hxm_value to json.parse("{bad")
+        give back hxm_next(nothing)
+    end
+    set ok_handler to to(hxo_request, hxo_params)
+        give back ExpressHttp.json_response(200, {ok: yes}, [])
+    end
+    set middleware_app to RbExpress.new_app({})
+    set middleware_app to RbExpress.use(middleware_app, bad_json_middleware)
+    set middleware_app to RbExpress.get(middleware_app, "/", ok_handler)
+    set middleware_response to RbExpress.run_app(middleware_app, {
+        method: "GET",
+        path: "/",
+        headers: [],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    })
+    expect middleware_response.status to be 500
+    expect middleware_response.error.code to be "internal_error"
+    expect contains(middleware_response.body, "RuntimeError") to be no
+    expect contains(middleware_response.body, "Invalid JSON") to be no
+
+    set bad_json_error_middleware to to(hxe_error, hxe_request, hxe_response, hxe_next)
+        set hxe_value to json.parse("{bad")
+        give back hxe_next(hxe_error)
+    end
+    set error_app to RbExpress.new_app({})
+    set error_app to RbExpress.use_error(error_app, bad_json_error_middleware)
+    set error_response to RbExpress.run_app(error_app, {
+        method: "GET",
+        path: "/missing",
+        headers: [],
+        body: nothing,
+        raw_body: "",
+        params: [],
+        body_chunks: []
+    })
+    expect error_response.status to be 500
+    expect error_response.error.code to be "internal_error"
+    expect contains(error_response.body, "RuntimeError") to be no
+    expect contains(error_response.body, "Invalid JSON") to be no
+end
+
+test "serve_lines preserves raw CRLF bodies and documents line fallback"
+    import RbExpress
+    import ExpressHttp
+    set raw_handler to to(slh_request, slh_params)
+        give back ExpressHttp.make_response(200, [], slh_request.raw_body)
+    end
+    set app to RbExpress.new_app({})
+    set app to RbExpress.post(app, "/raw", raw_handler)
+
+    set crlf_lines to [
+        "POST /raw HTTP/1.1\r\n",
+        "Host: x\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Length: 4\r\n",
+        "\r\n",
+        "a\r\n",
+        "b\r\n"
+    ]
+    set crlf_served to RbExpress.serve_lines(crlf_lines, app)
+    expect crlf_served.count to be 1
+    expect length(crlf_served.errors) to be 0
+    expect contains(crlf_served.output, "a\r\nb") to be yes
+
+    set lf_lines to [
+        "POST /raw HTTP/1.1",
+        "Host: x",
+        "Content-Type: application/octet-stream",
+        "Content-Length: 4",
+        "",
+        "a",
+        "b"
+    ]
+    set lf_served to RbExpress.serve_lines(lf_lines, app)
+    expect lf_served.count to be 1
+    expect length(lf_served.errors) to be 0
+    expect contains(lf_served.output, "a\nb\n") to be yes
+    expect contains(lf_served.output, "a\r\nb") to be no
+end
+
+test "parsers reject byte lengths that split a multibyte character"
+    import ExpressBody
+    import ExpressHttp
+    set parser to ExpressBody.new_body_parser("auto", {})
+
+    set length_request to {
+        method: "POST",
+        headers: [{name: "Content-Length", value: "1"}],
+        body: nothing,
+        raw_body: ""
+    }
+    set length_result to ExpressBody.parse_body(length_request, ["é"], parser)
+    expect length_result.ok to be no
+    expect length_result.error.status to be 400
+    expect length_result.error.code to be "invalid_content_length"
+
+    set raw_length to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\né")
+    expect raw_length.ok to be no
+    expect raw_length.message to be "invalid content-length"
+
+    set raw_chunked to ExpressHttp.parse_request("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\né\r\n0\r\n\r\n")
+    expect raw_chunked.ok to be no
+    expect raw_chunked.message to be "invalid chunk data"
+
+    set chunked_request to {
+        method: "POST",
+        headers: [{name: "Transfer-Encoding", value: "chunked"}],
+        body: nothing,
+        raw_body: ""
+    }
+    set chunked_result to ExpressBody.parse_body(chunked_request, ["1\r\né\r\n0\r\n\r\n"], parser)
+    expect chunked_result.ok to be no
+    expect chunked_result.error.status to be 400
+    expect chunked_result.error.code to be "invalid_body_encoding"
+
+    expect ExpressHttp.take_bytes("é", 1) to be ""
+
+    set valid_length to ExpressBody.parse_body({
+        method: "POST",
+        headers: [{name: "Content-Length", value: "2"}],
+        body: nothing,
+        raw_body: ""
+    }, ["é"], parser)
+    expect valid_length.ok to be yes
+    expect valid_length.value to be "é"
+end
+
+test "response serialization strips conflicting framing and rejects invalid header names"
+    import ExpressHttp
+    set response to ExpressHttp.make_response(200, [
+        {name: "Transfer-Encoding", value: "chunked"},
+        {name: "Trailer", value: "X-Checksum"},
+        {name: "Connection", value: "close"},
+        {name: "Keep-Alive", value: "timeout=5"},
+        {name: "Bad Header", value: "ignored"},
+        {name: "X\r\nInjected", value: "ignored"}
+    ], "hello")
+    set output to ExpressHttp.serialize_response(response, "GET")
+    expect contains(output, "Transfer-Encoding") to be no
+    expect contains(output, "Trailer") to be no
+    expect contains(output, "Connection") to be no
+    expect contains(output, "Keep-Alive") to be no
+    expect contains(output, "Bad Header") to be no
+    expect contains(output, "Injected") to be no
+    expect contains(output, "Content-Length: 5") to be yes
+    expect ends_with(output, "hello") to be yes
+
+    set no_content to ExpressHttp.make_response(204, [{name: "Transfer-Encoding", value: "chunked"}], "ignored")
+    set no_content_output to ExpressHttp.serialize_response(no_content, "GET")
+    expect contains(no_content_output, "Transfer-Encoding") to be no
+    expect contains(no_content_output, "Content-Length") to be no
+    expect contains(no_content_output, "ignored") to be no
+
+    set not_modified to ExpressHttp.make_response(304, [{name: "Transfer-Encoding", value: "chunked"}], "ignored")
+    set not_modified_output to ExpressHttp.serialize_response(not_modified, "GET")
+    expect contains(not_modified_output, "Transfer-Encoding") to be no
+    expect contains(not_modified_output, "Content-Length") to be no
+    expect contains(not_modified_output, "ignored") to be no
+
+    set informational to ExpressHttp.make_response(103, [{name: "Transfer-Encoding", value: "chunked"}], "ignored")
+    set informational_output to ExpressHttp.serialize_response(informational, "GET")
+    expect contains(informational_output, "Transfer-Encoding") to be no
+    expect contains(informational_output, "Content-Length") to be no
+    expect contains(informational_output, "ignored") to be no
+end
+
+test "parse_body preserves pipelined bytes after body completion"
+    import ExpressBody
+    set length_request to {
+        method: "POST",
+        headers: [{name: "Content-Length", value: "5"}],
+        body: nothing,
+        raw_body: ""
+    }
+    set pipelined to "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
+    set length_result to ExpressBody.parse_body(length_request, ["hel", "lo" + pipelined], ExpressBody.new_body_parser("auto", {}))
+    expect length_result.ok to be yes
+    expect length_result.complete to be yes
+    expect length_result.request.raw_body to be "hello"
+    expect length_result.leftover to be pipelined
+    expect length_result.consumed to be 5
+
+    set chunked_request to {
+        method: "POST",
+        headers: [{name: "Transfer-Encoding", value: "chunked"}],
+        body: nothing,
+        raw_body: ""
+    }
+    set wire to "5\r\nhello\r\n0\r\n\r\n"
+    set chunked_result to ExpressBody.parse_body(chunked_request, [wire, pipelined], ExpressBody.new_body_parser("auto", {}))
+    expect chunked_result.ok to be yes
+    expect chunked_result.complete to be yes
+    expect chunked_result.value to be "hello"
+    expect chunked_result.leftover to be pipelined
+    expect chunked_result.consumed to be length(wire)
+
+    set empty_chunked to ExpressBody.parse_body(chunked_request, ["0\r\n\r\n", "EXTRA"], ExpressBody.new_body_parser("auto", {}))
+    expect empty_chunked.ok to be yes
+    expect empty_chunked.leftover to be "EXTRA"
+    expect empty_chunked.consumed to be 5
+end
+
+test "http parser rejects malformed versions and invalid host headers"
+    import ExpressHttp
+    expect ExpressHttp.parse_request_line("GET / HTTP/1.1x").ok to be no
+    expect ExpressHttp.parse_request_line("GET / HTTP/1.").ok to be no
+    expect ExpressHttp.parse_request_line("GET / HTTP/1.x").ok to be no
+    expect ExpressHttp.parse_request_line("GET / HTTP/1.10").ok to be no
+    expect ExpressHttp.parse_request_line("GET / HTTP/1.1").ok to be yes
+    expect ExpressHttp.parse_request_line("GET / HTTP/1.0").ok to be yes
+
+    set missing to ExpressHttp.parse_request("GET / HTTP/1.1\r\n\r\n")
+    expect missing.ok to be no
+    expect missing.status to be 400
+    expect missing.message to be "missing host header"
+
+    set duplicate to ExpressHttp.parse_request("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+    expect duplicate.ok to be no
+    expect duplicate.message to be "duplicate host header"
+
+    set empty_host to ExpressHttp.parse_request("GET / HTTP/1.1\r\nHost:   \r\n\r\n")
+    expect empty_host.ok to be no
+    expect empty_host.message to be "invalid host header"
+
+    set http10 to ExpressHttp.parse_request("GET / HTTP/1.0\r\n\r\n")
+    expect http10.ok to be yes
+    expect http10.request.version to be "HTTP/1.0"
+
+    set http10_duplicate to ExpressHttp.parse_request("GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n")
+    expect http10_duplicate.ok to be no
+    expect http10_duplicate.message to be "duplicate host header"
+
+    set valid to ExpressHttp.parse_request("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect valid.ok to be yes
+end
+
+test "extended reason phrases and 205 bodyless framing"
+    import ExpressHttp
+    for each code in [203, 205, 207, 226, 303, 305, 402, 412, 416, 417, 418, 426, 428, 431, 451, 511]
+        expect ExpressHttp.reason_phrase(code) is not "Unknown" to be yes
+    end
+
+    set reset to ExpressHttp.make_response(205, [{name: "Transfer-Encoding", value: "chunked"}], "ignored")
+    set reset_output to ExpressHttp.serialize_response(reset, "GET")
+    expect starts_with(reset_output, "HTTP/1.1 205 Reset Content\r\n") to be yes
+    expect contains(reset_output, "Transfer-Encoding") to be no
+    expect contains(reset_output, "Content-Length: 0") to be yes
+    expect contains(reset_output, "ignored") to be no
+    expect ends_with(reset_output, "\r\n\r\n") to be yes
+
+    set teapot to ExpressHttp.make_response(418, [], "")
+    set teapot_output to ExpressHttp.serialize_response(teapot, "GET")
+    expect starts_with(teapot_output, "HTTP/1.1 418 I'm a Teapot\r\n") to be yes
+
+    set too_large to ExpressHttp.make_response(431, [], "")
+    set too_large_output to ExpressHttp.serialize_response(too_large, "GET")
+    expect starts_with(too_large_output, "HTTP/1.1 431 Request Header Fields Too Large\r\n") to be yes
 end

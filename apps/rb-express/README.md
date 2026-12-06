@@ -22,17 +22,19 @@ out, so the framework can be tested and driven without a live network socket.
 - Request-smuggling defenses that reject conflicting `Content-Length` /
   `Transfer-Encoding` headers, duplicate or comma-joined disagreeing lengths,
   unsupported transfer codings, and repeatedly stacked chunked codings.
-- URL-encoded parameter-count and nesting-depth limits so hostile forms cannot
-  exhaust the parser.
+- URL-encoded parameter-count, nesting-depth, and array-index limits so hostile
+  forms cannot exhaust the parser.
 - CORS middleware with origin allow-lists, credentials, exposed headers,
   method/header validation, preflight responses, `Vary` handling,
   `Access-Control-Max-Age`, and `preflight_continue`.
 - Structured HTTP errors with stable status codes, machine-readable codes,
   request ids, details, `Allow` headers, and JSON error bodies. Responses hide
   messages and details for unexposed `5xx` errors and echo `X-Request-Id`.
-- HTTP/1.1 parsing and response serialization, including `HEAD`, `204`, `304`,
-  and `1xx` no-body handling, header-name token validation, and CRLF
-  sanitization to prevent response splitting.
+- HTTP/1.1 parsing and response serialization, including exact request-line
+  version grammar, mandatory single `Host` validation for HTTP/1.1, `HEAD`,
+  `204`, `205`, `304`, and `1xx` no-body handling, outgoing header-name token
+  validation, framing-header normalization, and CRLF sanitization to prevent
+  response splitting.
 - A demo app and CLI for replaying one raw request or reading pipelined
   requests from standard input.
 
@@ -138,12 +140,12 @@ Errors are structured HTTP errors and include codes such as
 `invalid_content_length`, `unsupported_transfer_encoding`,
 `invalid_chunk_size`, `invalid_chunk_terminator`, `payload_too_large`,
 `unsupported_charset`, and `invalid_json`. Newer hardening codes include
-`conflicting_framing`, `invalid_transfer_encoding`, `invalid_urlencoded`, and
-`verify_failed`. The `parameter_limit` option caps URL-encoded parameter
-counts, and bracket paths deeper than 32 segments are rejected. The `verify`
-option is called as `verify(request, raw_body)` before parsing and can veto a
-body by returning `no`, returning `{ok: no, message: ...}`, or raising an
-error.
+`conflicting_framing`, `invalid_transfer_encoding`, `invalid_urlencoded`,
+`invalid_body_encoding`, and `verify_failed`. The `parameter_limit` option caps
+URL-encoded parameter counts, `array_limit` caps sparse array indexes, and
+bracket paths deeper than 32 segments are rejected. The `verify` option is
+called as `verify(request, raw_body)` before parsing and can veto a body by
+returning `no`, returning `{ok: no, message: ...}`, or raising an error.
 
 ### `ExpressCors`
 
@@ -198,8 +200,11 @@ HTTP/1.1 request parsing, chunked decoding, and response serialization.
 Redblue currently exposes an HTTP client but no TCP listener or bind/accept
 API. `--serve` therefore reads requests from standard input instead of binding
 a port, and it cannot emit a response without the trailing newline that
-`console.log` adds. These limitations are recorded in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` under `RBX-001`, `RBX-002`, and `RBX-003`.
+`console.log` adds. Redblue also exposes no raw stdin reader, so `--serve` reads
+`/dev/stdin` directly where available to preserve CRLF bodies and falls back to
+line-oriented `input()`, which normalizes CRLF to LF. These limitations are
+recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` under `RBX-001`, `RBX-002`,
+`RBX-003`, and `RBX-004`.
 
 `ExpressHttp.parse_request` is a stateless, untrusted-input-unaware frame parser and
 does not accept a body-size limit; callers parsing untrusted payloads should use
