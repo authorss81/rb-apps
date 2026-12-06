@@ -2,6 +2,21 @@
 //
 // The live collectors read the Linux /proc filesystem. The parsers and view
 // helpers are pure so the test suite can feed them fixed snapshots.
+//
+// Slice 2 adds crash-safe history checkpoints, a single-instance lock,
+// degraded-mode collection, resumable CPU baselines, a wider CLI, and
+// deterministic recovery tests. Redblue has no threads, file locks, fsync, or
+// process-exit API, so those gaps are recorded in the findings ledger.
+constant SYSMON_NAME to "sysmon"
+constant SYSMON_VERSION to "0.2.0"
+constant HISTORY_VERSION to 1
+constant DEFAULT_HISTORY_CAPACITY to 60
+constant DEFAULT_PAGE_SIZE to 15
+constant DEFAULT_HISTORY_PATH to ".sysmon.ckpt"
+constant DEFAULT_LOCK_SUFFIX to ".lock"
+constant MAX_HISTORY_CAPACITY to 10000
+constant MAX_PAGE_SIZE to 500
+constant MAX_INTERVAL to 3600
 to is_not_empty(value)
     give back value is not ""
 end
@@ -26,9 +41,52 @@ to split_key_value(line)
     set value to text.trim(text.slice(line, separator + 1, length(line) - separator - 1))
     give back {key: key, value: value}
 end
+to number_or(value, fallback)
+    if is_number(value) then
+        give back value
+    end
+    if not is_text(value) then
+        give back fallback
+    end
+    set cleaned to text.trim(value)
+    if not regex.is_match(cleaned, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
+        give back fallback
+    end
+    set parsed to nothing
+    try
+        set parsed to to_number(cleaned)
+    catch error
+        set parsed to nothing
+    end
+    if parsed is nothing then
+        give back fallback
+    end
+    give back parsed
+end
+to nonnegative(value)
+    if value < 0 then
+        give back 0
+    end
+    give back value
+end
+to record_get(record, name, fallback)
+    if not is_record(record) then
+        give back fallback
+    end
+    for each key in keys(record)
+        if key is name then
+            set found to collections.field(record, key)
+            if found is not nothing then
+                give back found
+            end
+            give back fallback
+        end
+    end
+    give back fallback
+end
 to number_at(words, index)
     if index < length(words) then
-        give back to_number(words[index])
+        give back number_or(words[index], 0)
     end
     give back 0
 end
@@ -62,10 +120,13 @@ end
 // ---- /proc/stat and CPU usage -------------------------------------------
 to parse_cpu_line(line)
     set words to split_words(line)
-    set cpu to {name: text_at(words, 0, ""), user: number_at(words, 1), nice: number_at(words, 2), system: number_at(words, 3), idle: number_at(words, 4), iowait: number_at(words, 5), irq: number_at(words, 6), softirq: number_at(words, 7), steal: number_at(words, 8), guest: number_at(words, 9), guest_nice: number_at(words, 10), total: 0, busy: 0}
+    set cpu to {name: text_at(words, 0, ""), user: nonnegative(number_at(words, 1)), nice: nonnegative(number_at(words, 2)), system: nonnegative(number_at(words, 3)), idle: nonnegative(number_at(words, 4)), iowait: nonnegative(number_at(words, 5)), irq: nonnegative(number_at(words, 6)), softirq: nonnegative(number_at(words, 7)), steal: nonnegative(number_at(words, 8)), guest: nonnegative(number_at(words, 9)), guest_nice: nonnegative(number_at(words, 10)), total: 0, busy: 0}
     set cpu.total to cpu.user + cpu.nice + cpu.system + cpu.idle + cpu.iowait + cpu.irq + cpu.softirq + cpu.steal
     set cpu.busy to cpu.user + cpu.nice + cpu.system + cpu.irq + cpu.softirq + cpu.steal
     give back cpu
+end
+to zero_cpu()
+    give back {name: "cpu", user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0}
 end
 to cpu_usage(previous, current)
     set total_delta to current.total - previous.total
@@ -92,12 +153,16 @@ end
 // ---- /proc/meminfo -------------------------------------------------------
 to parse_meminfo(value)
     set memory to {total: 0, free: 0, available: 0, buffers: 0, cached: 0, swap_total: 0, swap_free: 0, used: 0, used_percent: 0, available_percent: 0}
+    set has_available to no
     for each line in split_lines(value)
         set pair to split_key_value(line)
         set key to pair.key
         set words to split_words(pair.value)
+        if key is "MemAvailable" then
+            set has_available to yes
+        end
         if length(words) > 0 then
-            set amount to to_number(words[0])
+            set amount to nonnegative(number_or(words[0], 0))
             if key is "MemTotal" then
                 set memory.total to amount
             else if key is "MemFree" then
@@ -115,7 +180,7 @@ to parse_meminfo(value)
             end
         end
     end
-    if memory.available <= 0 then
+    if has_available is no then
         set memory.available to memory.free
     end
     set memory.used to memory.total - memory.available
@@ -143,10 +208,10 @@ to parse_process_stat(pid, line)
         end
     end
     set fields to split_words(rest)
-    set utime to number_at(fields, 11)
-    set stime to number_at(fields, 12)
-    set rss_pages to number_at(fields, 21)
-    set process to {pid: to_number(pid), name: name, command: name, state: text_at(fields, 0, "?"), ppid: number_at(fields, 1), utime: utime, stime: stime, cpu_ticks: utime + stime, priority: number_at(fields, 15), nice: number_at(fields, 16), threads: number_at(fields, 17), starttime: number_at(fields, 19), rss_pages: rss_pages, rss_kb: rss_pages * 4, uid: -1, cpu: 0, mem_percent: 0}
+    set utime to nonnegative(number_at(fields, 11))
+    set stime to nonnegative(number_at(fields, 12))
+    set rss_pages to nonnegative(number_at(fields, 21))
+    set process to {pid: number_or(pid, 0), name: name, command: name, state: text_at(fields, 0, "?"), ppid: nonnegative(number_at(fields, 1)), utime: utime, stime: stime, cpu_ticks: utime + stime, priority: number_at(fields, 15), nice: number_at(fields, 16), threads: nonnegative(number_at(fields, 17)), starttime: nonnegative(number_at(fields, 19)), rss_pages: rss_pages, rss_kb: rss_pages * 4, uid: -1, cpu: 0, mem_percent: 0}
     give back process
 end
 to parse_process_status(value)
@@ -157,19 +222,19 @@ to parse_process_status(value)
         set words to split_words(pair.value)
         if key is "Uid" then
             if length(words) > 0 then
-                set status.uid to to_number(words[0])
+                set status.uid to number_or(words[0], -1)
             end
         else if key is "VmRSS" then
             if length(words) > 0 then
-                set status.rss_kb to to_number(words[0])
+                set status.rss_kb to nonnegative(number_or(words[0], 0))
             end
         else if key is "VmSize" then
             if length(words) > 0 then
-                set status.vm_size_kb to to_number(words[0])
+                set status.vm_size_kb to nonnegative(number_or(words[0], 0))
             end
         else if key is "Threads" then
             if length(words) > 0 then
-                set status.threads to to_number(words[0])
+                set status.threads to nonnegative(number_or(words[0], 0))
             end
         else if key is "Name" then
             set status.name to pair.value
@@ -182,12 +247,42 @@ to parse_cmdline(value)
     set cleaned to filter(parts, is_not_empty)
     give back text.join(cleaned, " ")
 end
-to read_process(pid)
-    set stat_text to files.read("/proc/" + pid + "/stat")
+to read_text_status(path)
+    set result to {ok: no, text: "", message: ""}
+    try
+        set text_value to files.read(path)
+        set result to {ok: yes, text: text_value, message: ""}
+    catch error of Error problem
+        set result to {ok: no, text: "", message: problem.message}
+    end
+    give back result
+end
+to proc_root_path(root)
+    set clean to "/proc"
+    if is_text(root) then
+        set clean to text.trim(root)
+        if clean is "" then
+            set clean to "/proc"
+        end
+    end
+    while length(clean) > 1 and text.ends_with(clean, "/")
+        set clean to text.slice(clean, 0, length(clean) - 1)
+    end
+    give back clean
+end
+to proc_file(root, name)
+    set base to proc_root_path(root)
+    if base is "/" then
+        give back "/" + name
+    end
+    give back base + "/" + name
+end
+to read_process_from(root, pid)
+    set stat_text to files.read(proc_file(root, pid + "/stat"))
     set process to parse_process_stat(pid, stat_text)
     set status_text to nothing
     try
-        set status_text to files.read("/proc/" + pid + "/status")
+        set status_text to files.read(proc_file(root, pid + "/status"))
     catch error
         set status_text to nothing
     end
@@ -208,7 +303,7 @@ to read_process(pid)
     end
     set cmdline_text to nothing
     try
-        set cmdline_text to files.read("/proc/" + pid + "/cmdline")
+        set cmdline_text to files.read(proc_file(root, pid + "/cmdline"))
     catch error
         set cmdline_text to nothing
     end
@@ -223,29 +318,94 @@ to read_process(pid)
     end
     give back process
 end
-to list_processes()
+to read_process(pid)
+    give back read_process_from("/proc", pid)
+end
+to list_processes_checked(root)
     set processes to []
-    for each name in path.list("/proc")
-        if is_digits(name) then
-            set process to nothing
+    set lpc_errors to []
+    set lpc_names to []
+    try
+        set lpc_names to path.list(proc_root_path(root))
+    catch error of Error problem
+        give back {ok: no, processes: processes, errors: ["cannot list " + proc_root_path(root) + ": " + problem.message]}
+    end
+    for each lpc_name in lpc_names
+        if is_digits(lpc_name) then
+            set lpc_process to nothing
             try
-                set process to read_process(name)
+                set lpc_process to read_process_from(root, lpc_name)
             catch error
-                set process to nothing
+                set lpc_process to nothing
             end
-            if process is not nothing then
-                set processes to push(processes, process)
+            if lpc_process is not nothing then
+                set processes to push(processes, lpc_process)
+            else
+                set lpc_errors to push(lpc_errors, "cannot read process " + lpc_name)
             end
         end
     end
-    give back processes
+    give back {ok: yes, processes: processes, errors: lpc_errors}
+end
+to list_processes_from(root)
+    give back list_processes_checked(root).processes
+end
+to list_processes()
+    give back list_processes_from("/proc")
 end
 // ---- Snapshots and views -------------------------------------------------
-to collect_snapshot()
-    set stat_lines to split_lines(files.read("/proc/stat"))
-    set cpu to parse_cpu_line(stat_lines[0])
+to collect_snapshot_from(root)
+    set base to proc_root_path(root)
+    set stat_read to read_text_status(proc_file(base, "stat"))
+    set mem_read to read_text_status(proc_file(base, "meminfo"))
+    set errors to []
+    set degraded to no
+    if stat_read.ok is no then
+        set errors to push(errors, "stat unavailable: " + stat_read.message)
+        set degraded to yes
+    end
+    if mem_read.ok is no then
+        set errors to push(errors, "meminfo unavailable: " + mem_read.message)
+        set degraded to yes
+    end
+    set stat_lines to split_lines(stat_read.text)
+    set cpu to zero_cpu()
+    if length(stat_lines) > 0 then
+        if text.trim(stat_lines[0]) is not "" then
+            set cpu to parse_cpu_line(stat_lines[0])
+        end
+    end
+    if stat_read.ok is yes and text.trim(stat_read.text) is "" then
+        set degraded to yes
+        set errors to push(errors, "stat is empty")
+    end
+    if cpu.total <= 0 then
+        if stat_read.ok is yes then
+            set degraded to yes
+            set errors to push(errors, "stat has no usable CPU counters")
+        end
+    end
+    set memory to parse_meminfo(mem_read.text)
+    if mem_read.ok is yes and text.trim(mem_read.text) is "" then
+        set degraded to yes
+        set errors to push(errors, "meminfo is empty")
+    end
+    if mem_read.ok is yes and memory.total <= 0 then
+        set degraded to yes
+        set errors to push(errors, "meminfo has no MemTotal")
+    end
+    set process_read to list_processes_checked(base)
+    if process_read.ok is no then
+        set degraded to yes
+    end
+    for each process_error in process_read.errors
+        set errors to push(errors, process_error)
+    end
     set now to time.now()
-    give back {cpu: cpu, cpu_count: larger(1, count_cpus(stat_lines)), memory: parse_meminfo(files.read("/proc/meminfo")), processes: list_processes(), time_text: time.format(now.seconds, "%H:%M:%S")}
+    give back {cpu: cpu, cpu_count: larger(1, count_cpus(stat_lines)), memory: memory, processes: process_read.processes, time_text: time.format(now.seconds, "%H:%M:%S"), epoch: now.seconds, proc_root: base, degraded: degraded, errors: errors}
+end
+to collect_snapshot()
+    give back collect_snapshot_from("/proc")
 end
 to find_process(processes, pid)
     for each process in processes
@@ -284,15 +444,413 @@ to build_view(previous, current)
         set decorated to decorate_process(process, previous.processes, elapsed_ticks, current.memory.total, current.cpu_count)
         set processes to push(processes, decorated)
     end
-    give back {cpu_usage: cpu_usage(previous.cpu, current.cpu), cpu_count: current.cpu_count, memory: current.memory, processes: processes, total_processes: length(processes), time_text: current.time_text, elapsed_ticks: elapsed_ticks}
+    set degraded to no
+    if record_get(current, "degraded", no) is yes then
+        set degraded to yes
+    end
+    give back {cpu_usage: cpu_usage(previous.cpu, current.cpu), cpu_count: current.cpu_count, memory: current.memory, processes: processes, total_processes: length(processes), time_text: current.time_text, elapsed_ticks: elapsed_ticks, epoch: record_get(current, "epoch", 0), proc_root: record_get(current, "proc_root", "/proc"), degraded: degraded, errors: record_get(current, "errors", [])}
 end
-to collect_view(interval)
-    set previous to collect_snapshot()
+// ---- Rolling history and persistence ------------------------------------
+to drop_first(values)
+    set df_out to []
+    set df_index to 0
+    for each value in values
+        if df_index >= 1 then
+            set df_out to push(df_out, value)
+        end
+        set df_index to df_index + 1
+    end
+    give back df_out
+end
+to initial_history(capacity)
+    set cap to number_or(capacity, DEFAULT_HISTORY_CAPACITY)
+    set cap to clamp(math.floor(cap), 1, MAX_HISTORY_CAPACITY)
+    give back {capacity: cap, samples: [], baseline: nothing, saves: 0, errors: 0, loads: 0, corruptions: 0, session: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+end
+to append_sample(values, value, capacity)
+    set as_cap to larger(1, capacity)
+    set as_out to values
+    if not is_list(as_out) then
+        set as_out to []
+    end
+    set as_out to push(as_out, value)
+    while length(as_out) > as_cap
+        set as_out to drop_first(as_out)
+    end
+    give back as_out
+end
+to history_sample(view)
+    set memory to record_get(view, "memory", {})
+    give back {epoch: record_get(view, "epoch", 0), time_text: record_get(view, "time_text", ""), cpu_usage: record_get(view, "cpu_usage", 0), mem_percent: record_get(memory, "used_percent", 0), used: record_get(memory, "used", 0), total: record_get(memory, "total", 0), processes: record_get(view, "total_processes", 0), degraded: record_get(view, "degraded", no)}
+end
+to update_history(history, view, snapshot)
+    set cap to number_or(record_get(history, "capacity", DEFAULT_HISTORY_CAPACITY), DEFAULT_HISTORY_CAPACITY)
+    set cap to clamp(math.floor(cap), 1, MAX_HISTORY_CAPACITY)
+    set samples to append_sample(record_get(history, "samples", []), history_sample(view), cap)
+    give back {capacity: cap, samples: samples, baseline: snapshot_payload(snapshot), saves: record_get(history, "saves", 0), errors: record_get(history, "errors", 0), loads: record_get(history, "loads", 0), corruptions: record_get(history, "corruptions", 0), session: record_get(history, "session", ""), started_at: record_get(history, "started_at", time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"))}
+end
+to snapshot_payload(snapshot)
+    set processes to []
+    if is_list(snapshot.processes) then
+        for each process in snapshot.processes
+            set processes to push(processes, {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: process.rss_kb, cpu_ticks: process.cpu_ticks})
+        end
+    end
+    give back {cpu: snapshot.cpu, cpu_count: snapshot.cpu_count, memory: snapshot.memory, processes: processes, time_text: snapshot.time_text, epoch: record_get(snapshot, "epoch", 0), proc_root: record_get(snapshot, "proc_root", "/proc"), degraded: record_get(snapshot, "degraded", no), errors: record_get(snapshot, "errors", [])}
+end
+to previous_snapshot_for(history, root)
+    if is_record(history) then
+        if is_record(history.baseline) then
+            give back history.baseline
+        end
+    end
+    give back collect_snapshot_from(root)
+end
+to collect_view_from(history, interval, root)
+    set cvf_previous to previous_snapshot_for(history, root)
     if interval > 0 then
         time.sleep(interval)
     end
-    set current to collect_snapshot()
-    give back build_view(previous, current)
+    set cvf_current to collect_snapshot_from(root)
+    set cvf_view to build_view(cvf_previous, cvf_current)
+    set cvf_view.snapshot to cvf_current
+    set cvf_view.history to update_history(history, cvf_view, cvf_current)
+    give back cvf_view
+end
+to collect_view(interval)
+    set history to initial_history(DEFAULT_HISTORY_CAPACITY)
+    set view to collect_view_from(history, interval, "/proc")
+    give back view
+end
+to history_payload(history)
+    give back {capacity: record_get(history, "capacity", DEFAULT_HISTORY_CAPACITY), samples: record_get(history, "samples", []), baseline: record_get(history, "baseline", nothing), session: record_get(history, "session", ""), started_at: record_get(history, "started_at", ""), stats: {saves: record_get(history, "saves", 0), errors: record_get(history, "errors", 0), loads: record_get(history, "loads", 0), corruptions: record_get(history, "corruptions", 0)}}
+end
+to checkpoint_payload(history, options)
+    give back {version: HISTORY_VERSION, app: SYSMON_NAME, app_version: SYSMON_VERSION, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), epoch: time.now().seconds, interval: record_get(options, "interval", 1), payload: history_payload(history), config: {sort_field: record_get(options, "sort_field", "cpu"), sort_desc: record_get(options, "sort_desc", yes), page_size: record_get(options, "page_size", DEFAULT_PAGE_SIZE)}}
+end
+to format_checkpoint(payload)
+    set body to json.stringify(payload)
+    give back hash_sha256(body) + " " + body + "\n"
+end
+to load_payload(line)
+    if not is_text(line) then
+        give back {ok: no, payload: nothing, message: "checkpoint is empty"}
+    end
+    if text.trim(line) is "" then
+        give back {ok: no, payload: nothing, message: "checkpoint is empty"}
+    end
+    set separator to text.index_of(line, " ")
+    if separator is nothing or separator is 0 then
+        give back {ok: no, payload: nothing, message: "checkpoint has no checksum"}
+    end
+    set checksum to text.slice(line, 0, separator)
+    set body to text.slice(line, separator + 1, length(line) - separator - 1)
+    if hash_sha256(body) is not checksum then
+        give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+    end
+    set payload to nothing
+    try
+        set payload to json.parse(body)
+    catch error
+        give back {ok: no, payload: nothing, message: "checkpoint is not valid JSON"}
+    end
+    if not is_record(payload) then
+        give back {ok: no, payload: nothing, message: "checkpoint payload is not an object"}
+    end
+    give back {ok: yes, payload: payload, message: ""}
+end
+to baseline_valid(baseline)
+    if not is_record(baseline) then
+        give back no
+    end
+    set cpu to record_get(baseline, "cpu", nothing)
+    if not is_record(cpu) then
+        give back no
+    end
+    for each field in ["total", "idle", "iowait"]
+        if not is_number(record_get(cpu, field, nothing)) then
+            give back no
+        end
+    end
+    set processes to record_get(baseline, "processes", nothing)
+    if not is_list(processes) then
+        give back no
+    end
+    for each process in processes
+        if not is_record(process) then
+            give back no
+        end
+        if not is_number(record_get(process, "pid", nothing)) then
+            give back no
+        end
+        if not is_number(record_get(process, "cpu_ticks", nothing)) then
+            give back no
+        end
+    end
+    give back yes
+end
+to checkpoint_valid(payload)
+    if not is_record(payload) then
+        give back no
+    end
+    if number_or(record_get(payload, "version", 0), 0) is not HISTORY_VERSION then
+        give back no
+    end
+    if record_get(payload, "app", "") is not SYSMON_NAME then
+        give back no
+    end
+    set inner to record_get(payload, "payload", nothing)
+    if not is_record(inner) then
+        give back no
+    end
+    if not is_list(record_get(inner, "samples", nothing)) then
+        give back no
+    end
+    set baseline to record_get(inner, "baseline", nothing)
+    if baseline is not nothing then
+        if baseline_valid(baseline) is no then
+            give back no
+        end
+    end
+    if not is_number(record_get(inner, "capacity", nothing)) then
+        give back no
+    end
+    give back yes
+end
+to history_from_payload(payload)
+    set inner to record_get(payload, "payload", {})
+    set history to initial_history(record_get(inner, "capacity", DEFAULT_HISTORY_CAPACITY))
+    set history.samples to record_get(inner, "samples", [])
+    set history.baseline to record_get(inner, "baseline", nothing)
+    set history.session to record_get(inner, "session", "")
+    set history.started_at to record_get(inner, "started_at", history.started_at)
+    set stats to record_get(inner, "stats", {})
+    set history.saves to number_or(record_get(stats, "saves", 0), 0)
+    set history.errors to number_or(record_get(stats, "errors", 0), 0)
+    set history.loads to number_or(record_get(stats, "loads", 0), 0)
+    set history.corruptions to number_or(record_get(stats, "corruptions", 0), 0)
+    set history.loads to history.loads + 1
+    give back history
+end
+to write_checkpoint(path, payload)
+    if not is_text(path) then
+        give back {ok: no, message: "no checkpoint path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, message: "no checkpoint path given"}
+    end
+    set temporary to path + ".tmp"
+    try
+        files.write(temporary, format_checkpoint(payload))
+        files.rename(temporary, path)
+    catch error of Error problem
+        give back {ok: no, message: "cannot write checkpoint " + path + ": " + problem.message}
+    end
+    give back {ok: yes, message: ""}
+end
+to save_checkpoint(path, history, options)
+    if not is_text(path) then
+        give back {ok: no, history: history, message: "no checkpoint path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, history: history, message: "no checkpoint path given"}
+    end
+    set saved to write_checkpoint(path, checkpoint_payload(history, options))
+    if saved.ok is no then
+        set failed to history
+        set failed.errors to record_get(history, "errors", 0) + 1
+        give back {ok: no, history: failed, message: saved.message}
+    end
+    set next to history
+    set next.saves to record_get(history, "saves", 0) + 1
+    give back {ok: yes, history: next, message: ""}
+end
+to read_checkpoint(path)
+    if not is_text(path) then
+        give back {ok: no, payload: nothing, history: nothing, message: "no checkpoint path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, payload: nothing, history: nothing, message: "no checkpoint path given"}
+    end
+    if files.exists(path) is no then
+        give back {ok: no, payload: nothing, history: nothing, message: "checkpoint not found: " + path}
+    end
+    set lines to []
+    try
+        set lines to files.lines(path)
+    catch error of Error problem
+        give back {ok: no, payload: nothing, history: nothing, message: "cannot read checkpoint: " + problem.message}
+    end
+    if length(lines) is 0 then
+        give back {ok: no, payload: nothing, history: nothing, message: "checkpoint is empty"}
+    end
+    set loaded to load_payload(lines[0])
+    if loaded.ok is no then
+        give back {ok: no, payload: nothing, history: nothing, message: loaded.message}
+    end
+    if checkpoint_valid(loaded.payload) is no then
+        give back {ok: no, payload: nothing, history: nothing, message: "checkpoint is not a valid sysmon state"}
+    end
+    give back {ok: yes, payload: loaded.payload, history: history_from_payload(loaded.payload), message: ""}
+end
+to load_checkpoint(path)
+    give back read_checkpoint(path)
+end
+to quarantine_checkpoint(path)
+    if not is_text(path) then
+        give back ""
+    end
+    if text.trim(path) is "" then
+        give back ""
+    end
+    if files.exists(path) is no then
+        give back ""
+    end
+    set backup to path + ".corrupt." + to_text(time.now().seconds)
+    try
+        files.rename(path, backup)
+    catch error
+        give back ""
+    end
+    give back backup
+end
+to load_or_recover_checkpoint(path, capacity)
+    if not is_text(path) then
+        give back {ok: no, history: initial_history(capacity), recovered: no, fresh: yes, backup: "", message: "no checkpoint path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, history: initial_history(capacity), recovered: no, fresh: yes, backup: "", message: "no checkpoint path given"}
+    end
+    if files.exists(path) is no then
+        give back {ok: yes, history: initial_history(capacity), recovered: no, fresh: yes, backup: "", message: ""}
+    end
+    set loaded to read_checkpoint(path)
+    if loaded.ok is yes then
+        give back {ok: yes, history: loaded.history, recovered: no, fresh: no, backup: "", message: ""}
+    end
+    set backup to quarantine_checkpoint(path)
+    set recovered to initial_history(capacity)
+    set recovered.corruptions to record_get(recovered, "corruptions", 0) + 1
+    give back {ok: yes, history: recovered, recovered: yes, fresh: yes, backup: backup, message: loaded.message}
+end
+// ---- Single-instance lock -----------------------------------------------
+to current_pid(root)
+    set read to read_text_status(proc_file(root, "self/stat"))
+    if read.ok is yes then
+        set words to split_words(read.text)
+        set pid to number_or(text_at(words, 0, "0"), 0)
+        if pid > 0 then
+            give back pid
+        end
+    end
+    give back 0
+end
+to lock_payload(pid, session)
+    give back {pid: pid, session: session, started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), app: SYSMON_NAME, version: SYSMON_VERSION}
+end
+to read_lock(path)
+    set read to read_text_status(path)
+    if read.ok is no then
+        give back {ok: no, owner: nothing, message: read.message}
+    end
+    set owner to nothing
+    try
+        set owner to json.parse(text.trim(read.text))
+    catch error
+        give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
+    end
+    if not is_record(owner) then
+        give back {ok: no, owner: nothing, message: "lock payload is not an object"}
+    end
+    give back {ok: yes, owner: owner, message: ""}
+end
+to pid_alive(pid, root)
+    set number to number_or(pid, 0)
+    if number <= 0 then
+        give back no
+    end
+    give back files.exists(proc_file(root, to_text(number)))
+end
+to lock_stale(path, root)
+    set current to read_lock(path)
+    if current.ok is no then
+        give back yes
+    end
+    set owner_pid to number_or(record_get(current.owner, "pid", 0), 0)
+    if owner_pid <= 0 then
+        give back yes
+    end
+    give back not pid_alive(owner_pid, root)
+end
+to acquire_lock(path, pid, session, root)
+    if not is_text(path) then
+        give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+    end
+    set stale to no
+    if files.exists(path) is yes then
+        set current to read_lock(path)
+        if current.ok is yes then
+            set owner_pid to number_or(record_get(current.owner, "pid", 0), 0)
+            if owner_pid > 0 and owner_pid is not pid then
+                if pid_alive(owner_pid, root) is yes then
+                    give back {ok: no, acquired: no, stale: no, owner: current.owner, message: "another sysmon is already running (pid " + to_text(owner_pid) + ")"}
+                end
+            end
+            if owner_pid is not pid then
+                set stale to yes
+            end
+        else
+            set stale to yes
+        end
+    end
+    set payload to lock_payload(pid, session)
+    set temporary to path + ".tmp"
+    try
+        files.write(temporary, json.stringify(payload) + "\n")
+        files.rename(temporary, path)
+    catch error of Error problem
+        give back {ok: no, acquired: no, stale: stale, owner: payload, message: "cannot write lock " + path + ": " + problem.message}
+    end
+    give back {ok: yes, acquired: yes, stale: stale, owner: payload, message: ""}
+end
+to release_lock(path, pid)
+    if not is_text(path) then
+        give back {ok: no, message: "no lock path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, message: "no lock path given"}
+    end
+    if files.exists(path) is no then
+        give back {ok: yes, message: ""}
+    end
+    set current to read_lock(path)
+    if current.ok is yes then
+        set owner_pid to number_or(record_get(current.owner, "pid", 0), 0)
+        if owner_pid is not pid then
+            give back {ok: no, message: "lock is owned by pid " + to_text(owner_pid)}
+        end
+    end
+    try
+        files.delete(path)
+    catch error of Error problem
+        give back {ok: no, message: "cannot remove lock " + path + ": " + problem.message}
+    end
+    give back {ok: yes, message: ""}
+end
+to default_lock_path(history_path)
+    if not is_text(history_path) then
+        give back ""
+    end
+    if text.trim(history_path) is "" then
+        give back ""
+    end
+    give back history_path + DEFAULT_LOCK_SUFFIX
+end
+to new_session(pid)
+    give back to_text(pid) + "-" + to_text(time.now().seconds)
 end
 // ---- Formatting ----------------------------------------------------------
 to format_decimal(value, places)
@@ -376,49 +934,49 @@ to cycle_sort(field)
     give back {field: "cpu", desc: yes}
 end
 to apply_key(state, key, count)
-    set command to text.lowercase(text.trim(key))
-    if command is "q" or command is "quit" or command is "exit" then
+    set aky_command to text.lowercase(text.trim(key))
+    if aky_command is "q" or aky_command is "quit" or aky_command is "exit" or aky_command is "" then
         set state.running to no
         give back state
     end
-    if command is "j" or command is "down" then
+    if aky_command is "j" or aky_command is "down" then
         set state.selected to state.selected + 1
         set state.message to ""
-    else if command is "k" or command is "up" then
+    else if aky_command is "k" or aky_command is "up" then
         set state.selected to state.selected - 1
         set state.message to ""
-    else if command is "home" or command is "g" then
+    else if aky_command is "home" or aky_command is "g" then
         set state.selected to 0
         set state.message to ""
-    else if command is "end" then
+    else if aky_command is "end" then
         set state.selected to count - 1
         set state.message to ""
-    else if command is "next" or command is "pagedown" or command is "pgdn" then
+    else if aky_command is "next" or aky_command is "pagedown" or aky_command is "pgdn" then
         set state.selected to state.selected + state.page_size
         set state.message to ""
-    else if command is "prev" or command is "pageup" or command is "pgup" then
+    else if aky_command is "prev" or aky_command is "pageup" or aky_command is "pgup" then
         set state.selected to state.selected - state.page_size
         set state.message to ""
-    else if command is "s" or command is "sort" then
-        set order to cycle_sort(state.sort_field)
-        set state.sort_field to order.field
-        set state.sort_desc to order.desc
+    else if aky_command is "s" or aky_command is "sort" then
+        set aky_order to cycle_sort(state.sort_field)
+        set state.sort_field to aky_order.field
+        set state.sort_desc to aky_order.desc
         set state.selected to 0
         set state.offset to 0
-        set state.message to "Sorted by " + order.field
-    else if command is "h" or command is "?" then
+        set state.message to "Sorted by " + aky_order.field
+    else if aky_command is "h" or aky_command is "?" then
         if state.show_help is yes then
             set state.show_help to no
         else
             set state.show_help to yes
         end
         set state.message to ""
-    else if command is "c" or command is "clear" then
+    else if aky_command is "c" or aky_command is "clear" then
         set state.message to ""
-    else if command is "" or command is "r" or command is "refresh" then
+    else if aky_command is "r" or aky_command is "refresh" then
         set state.message to "Refreshed"
     else
-        set state.message to "Unknown key: " + command
+        set state.message to "Unknown key: " + aky_command
     end
     give back keep_visible(state, count)
 end
@@ -430,24 +988,103 @@ to sort_processes(processes, field, descending)
     give back ordered
 end
 // ---- Rendering -----------------------------------------------------------
+to sanitize_display(value, max)
+    set sd_value to to_text(value)
+    set sd_out to ""
+    set sd_index to 0
+    while sd_index < length(sd_value)
+        set sd_char to text.slice(sd_value, sd_index, 1)
+        set sd_safe to yes
+        for each sd_byte in bytes.from_text(sd_char)
+            if sd_byte < 32 then
+                set sd_safe to no
+            end
+            if sd_byte is 127 then
+                set sd_safe to no
+            end
+        end
+        if sd_safe is yes then
+            set sd_out to sd_out + sd_char
+        else
+            set sd_out to sd_out + "?"
+        end
+        set sd_index to sd_index + 1
+    end
+    if max > 0 then
+        if length(sd_out) > max then
+            set sd_out to text.slice(sd_out, 0, max)
+        end
+    end
+    give back sd_out
+end
 to process_row(process, selected)
     set marker to " "
     if selected then
         set marker to ">"
     end
-    give back marker + " " + fit_right(to_text(process.pid), 7) + " " + fit_right(format_decimal(process.cpu, 1), 6) + " " + fit_right(format_decimal(process.mem_percent, 1), 6) + " " + fit_right(format_size(process.rss_kb), 10) + " " + fit(process.state, 2) + " " + fit(process.command, 40)
+    set pr_command to sanitize_display(process.command, 40)
+    if pr_command is "" then
+        set pr_command to sanitize_display(process.name, 40)
+    end
+    set pr_state to sanitize_display(process.state, 2)
+    give back marker + " " + fit_right(to_text(process.pid), 7) + " " + fit_right(format_decimal(process.cpu, 1), 6) + " " + fit_right(format_decimal(process.mem_percent, 1), 6) + " " + fit_right(format_size(process.rss_kb), 10) + " " + fit(pr_state, 2) + " " + fit(pr_command, 40)
 end
 to ansi_clear()
     set escape to bytes.text([27])
     give back escape + "[2J" + escape + "[H"
 end
+to spark_level(value)
+    set spark_levels to [".", ":", "-", "=", "+", "*", "#", "@"]
+    set spark_level_index to math.floor(clamp(value, 0, 100) / 100 * length(spark_levels))
+    give back spark_levels[clamp(spark_level_index, 0, length(spark_levels) - 1)]
+end
+to sparkline_values(values, width)
+    if width <= 0 then
+        give back ""
+    end
+    set spark_start to larger(0, length(values) - width)
+    set spark_out to ""
+    set spark_index to spark_start
+    while spark_index < length(values)
+        set spark_out to spark_out + spark_level(record_get(values[spark_index], "value", values[spark_index]))
+        set spark_index to spark_index + 1
+    end
+    while length(spark_out) < width
+        set spark_out to " " + spark_out
+    end
+    give back spark_out
+end
+to history_values(samples, field)
+    set hv_values to []
+    for each hv_sample in samples
+        set hv_values to push(hv_values, {value: record_get(hv_sample, field, 0)})
+    end
+    give back hv_values
+end
 to render_screen(view, state)
     set lines to []
-    set lines to push(lines, ansi_clear())
-    set lines to push(lines, "SYSMON  " + view.time_text + "  " + to_text(view.total_processes) + " processes  " + to_text(view.cpu_count) + " CPUs")
+    if record_get(state, "color", yes) is yes then
+        set lines to push(lines, ansi_clear())
+    end
+    set header to "SYSMON  " + sanitize_display(view.time_text, 32) + "  " + to_text(view.total_processes) + " processes  " + to_text(view.cpu_count) + " CPUs"
+    if record_get(view, "degraded", no) is yes then
+        set header to header + "  DEGRADED"
+    end
+    set lines to push(lines, header)
     set lines to push(lines, "CPU    " + fit_right(format_decimal(view.cpu_usage, 1) + "%", 6) + "  [" + bar(view.cpu_usage, 24) + "]")
     set lines to push(lines, "MEM    " + fit_right(format_decimal(view.memory.used_percent, 1) + "%", 6) + "  [" + bar(view.memory.used_percent, 24) + "]  " + format_size(view.memory.used) + " / " + format_size(view.memory.total))
+    set history to record_get(view, "history", nothing)
+    if is_record(history) then
+        set samples to record_get(history, "samples", [])
+        if is_list(samples) and length(samples) > 0 then
+            set lines to push(lines, "TREND  CPU [" + sparkline_values(history_values(samples, "cpu_usage"), 24) + "]  MEM [" + sparkline_values(history_values(samples, "mem_percent"), 24) + "]")
+        end
+    end
     set lines to push(lines, "SORT   " + state.sort_field + "  (s cycles)")
+    set errors to record_get(view, "errors", [])
+    if is_list(errors) and length(errors) > 0 then
+        set lines to push(lines, "WARN   " + to_text(length(errors)) + " collector issue(s): " + sanitize_display(text_at(errors, 0, ""), 120))
+    end
     set lines to push(lines, "")
     set lines to push(lines, "  " + fit_right("PID", 7) + " " + fit_right("CPU%", 6) + " " + fit_right("MEM%", 6) + " " + fit_right("RSS", 10) + " " + fit("S", 2) + " COMMAND")
     set ordered to sort_processes(view.processes, state.sort_field, state.sort_desc)
@@ -463,60 +1100,318 @@ to render_screen(view, state)
     if state.show_help is yes then
         set lines to push(lines, "Keys: j/down next, k/up previous, g/home first, end last")
         set lines to push(lines, "      next/pgdn page down, prev/pgup page up, s sort")
-        set lines to push(lines, "      h/? help, c clear message, r/Enter refresh, q quit")
+        set lines to push(lines, "      h/? help, c clear message, r refresh, q/blank quit")
     else
         set lines to push(lines, "Keys: j/k move  next/prev page  g/end ends  s sort  h help  q quit")
     end
-    set lines to push(lines, "Selected " + to_text(state.selected + 1) + " of " + to_text(length(ordered)) + "  " + state.message)
+    set lines to push(lines, "Selected " + to_text(state.selected + 1) + " of " + to_text(length(ordered)) + "  " + sanitize_display(state.message, 120))
     give back text.join(lines, "\n")
 end
 // ---- CLI -----------------------------------------------------------------
+to cli_after(argument, prefix)
+    give back text.slice(argument, length(prefix), length(argument) - length(prefix))
+end
+to sort_field_valid(field)
+    set value to text.lowercase(text.trim(field))
+    if value is "cpu" or value is "mem" or value is "pid" or value is "name" then
+        give back yes
+    end
+    give back no
+end
+to parse_number_option(options, name, value)
+    set parsed to number_or(value, nothing)
+    if parsed is nothing then
+        set options.errors to push(options.errors, "invalid value for --" + name + ": " + to_text(value))
+        give back options
+    end
+    if name is "interval" then
+        set options.interval to parsed
+    else if name is "page-size" then
+        set options.page_size to parsed
+    else if name is "capacity" then
+        set options.capacity to parsed
+    else if name is "max-refreshes" then
+        set options.max_refreshes to parsed
+    end
+    give back options
+end
 to parse_args(arguments)
-    set options to {once: no, json: no, help: no, interval: 1}
-    for each argument in arguments
+    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, errors: []}
+    set index to 0
+    while index < length(arguments)
+        set argument to arguments[index]
+        set next_value to ""
+        set has_next to index + 1 < length(arguments)
+        if has_next then
+            set next_value to arguments[index + 1]
+            if text.starts_with(next_value, "-") then
+                if number_or(next_value, nothing) is nothing then
+                    set has_next to no
+                end
+            end
+        end
         if argument is "--once" or argument is "-1" then
             set options.once to yes
         else if argument is "--json" then
             set options.json to yes
             set options.once to yes
-        else if argument is "--help" or argument is "-h" then
+        else if argument is "--help" or argument is "-h" or argument is "help" then
             set options.help to yes
+        else if argument is "--version" or argument is "-v" then
+            set options.version to yes
+        else if argument is "--no-color" or argument is "--mono" then
+            set options.no_color to yes
+        else if argument is "--no-history" then
+            set options.no_history to yes
+            set options.history to nothing
+        else if argument is "--reset-history" then
+            set options.reset_history to yes
+        else if argument is "--no-lock" then
+            set options.use_lock to no
+        else if argument is "--asc" then
+            set options.sort_desc to no
+        else if argument is "--desc" then
+            set options.sort_desc to yes
         else if text.starts_with(argument, "--interval=") then
-            set raw to text.slice(argument, 11, length(argument) - 11)
-            set options.interval to to_number(raw)
+            set options to parse_number_option(options, "interval", cli_after(argument, "--interval="))
+        else if argument is "--interval" or argument is "-i" then
+            if has_next then
+                set options to parse_number_option(options, "interval", next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--page-size=") then
+            set options to parse_number_option(options, "page-size", cli_after(argument, "--page-size="))
+        else if argument is "--page-size" or argument is "-p" then
+            if has_next then
+                set options to parse_number_option(options, "page-size", next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--capacity=") then
+            set options to parse_number_option(options, "capacity", cli_after(argument, "--capacity="))
+        else if argument is "--capacity" then
+            if has_next then
+                set options to parse_number_option(options, "capacity", next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--max-refreshes=") then
+            set options to parse_number_option(options, "max-refreshes", cli_after(argument, "--max-refreshes="))
+        else if argument is "--max-refreshes" then
+            if has_next then
+                set options to parse_number_option(options, "max-refreshes", next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--sort=") then
+            set options.sort_field to text.lowercase(cli_after(argument, "--sort="))
+        else if argument is "--sort" or argument is "-s" then
+            if has_next then
+                set options.sort_field to text.lowercase(next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--history=") then
+            set options.history to cli_after(argument, "--history=")
+        else if text.starts_with(argument, "--checkpoint=") then
+            set options.history to cli_after(argument, "--checkpoint=")
+        else if argument is "--history" or argument is "--checkpoint" or argument is "-H" then
+            if has_next then
+                set options.history to next_value
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if argument is "--persist" then
+            set options.history to DEFAULT_HISTORY_PATH
+        else if text.starts_with(argument, "--lock=") then
+            set options.lock_path to cli_after(argument, "--lock=")
+        else if argument is "--lock" or argument is "-L" then
+            if has_next then
+                set options.lock_path to next_value
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--proc-root=") then
+            set options.proc_root to cli_after(argument, "--proc-root=")
+        else if argument is "--proc-root" or argument is "-P" then
+            if has_next then
+                set options.proc_root to next_value
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else
+            set options.errors to push(options.errors, "unknown option: " + argument)
+        end
+        set index to index + 1
+    end
+    if options.no_history is yes then
+        set options.history to nothing
+    end
+    if is_text(options.history) then
+        set options.history to text.trim(options.history)
+        if options.history is "" then
+            set options.errors to push(options.errors, "--history must not be empty")
+            set options.history to nothing
+        end
+    end
+    if not sort_field_valid(options.sort_field) then
+        set options.errors to push(options.errors, "invalid --sort: " + options.sort_field + " (expected cpu, mem, pid, or name)")
+        set options.sort_field to "cpu"
+    else
+        set options.sort_field to text.lowercase(options.sort_field)
+    end
+    set options.interval to clamp(options.interval, 0, MAX_INTERVAL)
+    set options.page_size to clamp(math.floor(options.page_size), 1, MAX_PAGE_SIZE)
+    set options.capacity to clamp(math.floor(options.capacity), 1, MAX_HISTORY_CAPACITY)
+    set options.max_refreshes to larger(0, math.floor(number_or(options.max_refreshes, 0)))
+    set options.proc_root to proc_root_path(options.proc_root)
+    if options.use_lock is yes and options.history is not nothing then
+        if options.lock_path is nothing then
+            set options.lock_path to default_lock_path(options.history)
         end
     end
     give back options
 end
-to help_text()
-    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb            interactive monitor\n  rb run src/sysmon.rb --once     print one snapshot\n  rb run src/sysmon.rb --json     print one snapshot as JSON\n  rb run src/sysmon.rb --interval=2  seconds between samples\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  r/Enter         refresh\n  q               quit"
+to version_text()
+    give back SYSMON_NAME + " " + SYSMON_VERSION
 end
-to run_tui(interval)
-    set view to collect_view(interval)
-    set state to initial_state(15)
-    while state.running is yes
-        say render_screen(view, state)
+to help_text()
+    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         initial sort: cpu, mem, pid, name\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; a corrupt\ncheckpoint is quarantined and the monitor starts fresh. Redblue has no fsync,\nfile-lock, thread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+end
+to state_from_options(options)
+    set state to initial_state(options.page_size)
+    set state.sort_field to options.sort_field
+    set state.sort_desc to options.sort_desc
+    if options.no_color then
+        set state.color to no
+    else
+        set state.color to yes
+    end
+    give back state
+end
+to open_history(options)
+    set history to initial_history(options.capacity)
+    set loaded to load_or_recover_checkpoint(options.history, options.capacity)
+    if loaded.history is not nothing then
+        set history to loaded.history
+    end
+    set history.session to new_session(current_pid(options.proc_root))
+    give back {history: history, loaded: loaded}
+end
+to persist_view(options, view)
+    if options.history is nothing then
+        give back view
+    end
+    set saved to save_checkpoint(options.history, view.history, options)
+    set view.history to saved.history
+    if saved.ok is no then
+        set view.degraded to yes
+        set view.errors to push(view.errors, saved.message)
+    end
+    give back view
+end
+to tui_next(state, key, count, refreshes, max_refreshes)
+    set tui_command to text.lowercase(text.trim(key))
+    set tui_wants_refresh to no
+    if tui_command is "r" or tui_command is "refresh" then
+        set tui_wants_refresh to yes
+    end
+    set tui_state to apply_key(state, key, count)
+    set tui_decision to {state: tui_state, refresh: no}
+    if tui_state.running is no then
+        give back tui_decision
+    end
+    if tui_wants_refresh is no then
+        give back tui_decision
+    end
+    if max_refreshes > 0 and refreshes >= max_refreshes then
+        set tui_state.running to no
+        set tui_state.message to "Reached refresh limit"
+        set tui_decision.state to tui_state
+        give back tui_decision
+    end
+    set tui_decision.refresh to yes
+    give back tui_decision
+end
+to run_tui(options)
+    set tui_opened to open_history(options)
+    set tui_view to collect_view_from(tui_opened.history, options.interval, options.proc_root)
+    if tui_opened.loaded.recovered is yes then
+        set tui_view.degraded to yes
+        set tui_view.errors to push(tui_view.errors, "recovered corrupt checkpoint: " + tui_opened.loaded.message)
+    end
+    set tui_state to state_from_options(options)
+    set tui_refreshes to 0
+    while tui_state.running is yes
+        say render_screen(tui_view, tui_state)
         print "> "
-        set key to ""
+        set tui_key to ""
         try
-            set key to input()
+            set tui_key to input()
         catch error
-            set key to "q"
+            set tui_key to "q"
         end
-        set state to apply_key(state, key, length(view.processes))
-        if state.running is yes then
-            set view to collect_view(interval)
+        set tui_decision to tui_next(tui_state, tui_key, length(tui_view.processes), tui_refreshes, options.max_refreshes)
+        set tui_state to tui_decision.state
+        if tui_state.running is yes and tui_decision.refresh is yes then
+            set tui_view to collect_view_from(tui_view.history, options.interval, options.proc_root)
+            set tui_refreshes to tui_refreshes + 1
         end
     end
+    set tui_view to persist_view(options, tui_view)
     say "Goodbye."
+    give back {ok: yes, history: tui_view.history, refreshes: tui_refreshes}
 end
 to run_once(options)
-    set view to collect_view(options.interval)
+    set opened to open_history(options)
+    set history to opened.history
+    set view to collect_view_from(history, options.interval, options.proc_root)
+    if opened.loaded.recovered is yes then
+        set view.degraded to yes
+        set view.errors to push(view.errors, "recovered corrupt checkpoint: " + opened.loaded.message)
+    end
+    set view to persist_view(options, view)
     if options.json then
         say json.stringify(view)
     else
-        say render_screen(view, initial_state(20))
+        say render_screen(view, state_from_options(options))
     end
+    give back {ok: yes, view: view}
+end
+to maybe_reset_history(options, acquired)
+    if record_get(options, "reset_history", no) is no then
+        give back {ok: yes, deleted: no, message: ""}
+    end
+    if acquired is not nothing then
+        if record_get(acquired, "acquired", no) is no then
+            give back {ok: no, deleted: no, message: "cannot reset history without the instance lock"}
+        end
+    end
+    set mrh_path to record_get(options, "history", nothing)
+    if not is_text(mrh_path) then
+        give back {ok: yes, deleted: no, message: ""}
+    end
+    if text.trim(mrh_path) is "" then
+        give back {ok: yes, deleted: no, message: ""}
+    end
+    if files.exists(mrh_path) is no then
+        give back {ok: yes, deleted: no, message: ""}
+    end
+    try
+        files.delete(mrh_path)
+    catch error of Error problem
+        give back {ok: no, deleted: no, message: "cannot reset history " + mrh_path + ": " + problem.message}
+    end
+    give back {ok: yes, deleted: yes, message: ""}
 end
 to main()
     set options to parse_args(sys.argv())
@@ -524,9 +1419,49 @@ to main()
         say help_text()
         give back nothing
     end
-    if options.once then
-        run_once(options)
+    if options.version then
+        say version_text()
         give back nothing
     end
-    run_tui(options.interval)
+    if length(options.errors) > 0 then
+        say "Error: " + text.join(options.errors, "; ")
+        say "Run with --help for usage."
+        give back nothing
+    end
+    set pid to current_pid(options.proc_root)
+    set session to new_session(pid)
+    set acquired to nothing
+    if options.use_lock is yes and is_text(options.lock_path) then
+        if text.trim(options.lock_path) is not "" then
+            set acquired to acquire_lock(options.lock_path, pid, session, options.proc_root)
+            if acquired.ok is no then
+                say "Error: " + acquired.message
+                give back nothing
+            end
+        end
+    end
+    set reset to maybe_reset_history(options, acquired)
+    if reset.ok is no then
+        say "Error: " + reset.message
+        if acquired is not nothing then
+            if acquired.acquired is yes then
+                release_lock(options.lock_path, pid)
+            end
+        end
+        give back nothing
+    end
+    try
+        if options.once then
+            run_once(options)
+        else
+            run_tui(options)
+        end
+    catch error of Error problem
+        say "Error: " + problem.message
+    end
+    if acquired is not nothing then
+        if acquired.acquired is yes then
+            release_lock(options.lock_path, pid)
+        end
+    end
 end

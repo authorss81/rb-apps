@@ -14,8 +14,18 @@ terminal output.
   resident memory, thread count, UID, and the full command line.
 - Per-process CPU percentage from `/proc/<pid>/stat` tick deltas, scaled by the
   number of online CPUs.
-- Keyboard-driven navigation, paging, sorting, and help inside the terminal.
+- Keyboard-driven navigation, paging, sorting, and help inside the terminal;
+  only `r` takes a fresh sample, so navigation and help re-render cached data.
+- `/proc`-derived text is sanitized before rendering, so control bytes and
+  terminal escape sequences cannot break the table or inject ANSI/OSC output.
 - One-shot text and JSON output for scripts and health checks.
+- Rolling CPU/memory history persisted as a checksummed checkpoint, with a
+  resumable process baseline so per-process CPU is meaningful across runs.
+- Single-instance locking so two monitors cannot write the same checkpoint.
+- Degraded-mode collection: missing or malformed `/proc` files produce a
+  zeroed snapshot plus a warning instead of crashing the monitor.
+- Crash recovery: corrupt, tampered, or old checkpoints are quarantined and the
+  monitor starts fresh.
 
 ## Requirements
 
@@ -31,10 +41,35 @@ rb run src/sysmon.rb
 rb run src/sysmon.rb --once
 rb run src/sysmon.rb --json
 rb run src/sysmon.rb --interval=2
+rb run src/sysmon.rb --history state.ckpt
+rb run src/sysmon.rb --persist --sort=mem
 ```
 
 `--once` prints one snapshot. `--json` prints the same snapshot as JSON.
 `--interval=N` sets the seconds between samples (fractions are allowed).
+`--history FILE` (or `--checkpoint FILE`) persists rolling samples and the
+process baseline. `--persist` uses `.sysmon.ckpt`; `--no-history` disables
+persistence; `--reset-history` discards the saved file first. `--sort`,
+`--page-size`, `--capacity`, `--proc-root`, `--lock`, `--no-lock`, `--no-color`,
+`--max-refreshes`, `--version`, and `--help` are also available. Options accept
+both `--flag=value` and `--flag value` forms.
+
+## Persistence and concurrency
+
+When history is enabled, sysmon writes a single-line checkpoint containing the
+history window, the last collection baseline, and session counters. The file is
+`<sha256> <json>` and is written atomically through a temporary file and rename.
+On startup the checksum, version, app name, sample list, and baseline are
+validated. A corrupt or tampered checkpoint is renamed to
+`FILE.corrupt.<epoch>` and a fresh history is started, so corruption never
+blocks the monitor.
+
+A lock file (`FILE.lock` by default) records the owner PID, session, and start
+time. A live owner blocks a second monitor with a descriptive error; a stale
+lock whose PID is no longer present is reclaimed automatically. The lock is
+released on exit. Redblue has no atomic `O_EXCL`, advisory file lock, thread, or
+`fsync` API, so a narrow race remains and power-loss durability depends on the
+OS writeback policy; both are recorded in the findings ledger.
 
 ## Keys
 
@@ -49,20 +84,24 @@ rb run src/sysmon.rb --interval=2
 | `s` | cycle sorting: CPU, memory, PID, name |
 | `h` / `?` | toggle the help panel |
 | `c` | clear the status message |
-| `r` / `Enter` | take a fresh sample |
-| `q` | quit |
+| `r` | take a fresh sample |
+| `q` / blank line | quit (a blank line is also end-of-input) |
 
 The Redblue core exposes line-oriented `input()` rather than raw key events, so
-each key command is followed by `Enter`. The limitation is recorded in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+each key command is followed by `Enter`. EOF is only observable as an empty
+line, so a blank line quits instead of triggering an endless refresh loop; use
+`r` to take a fresh sample. The limitation is recorded in
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` (SYS-001).
 
 ## Layout
 
 - `src/sysmon.rb` — entry point; imports the core and starts the CLI.
 - `src/modules/sysmon_core.rb` — `/proc` parsers, collectors, view model,
-  navigation state, and renderer.
+  history/checkpoint and lock handling, navigation state, and renderer.
 - `tests/sysmon_test.rb` — fixed-fixture unit tests plus live `/proc`
   integration tests.
+- `tests/fixtures/proc/` — a deterministic `/proc` tree used by collector,
+  history, lock, and recovery tests.
 - `redblue.manifest` — project name, version, and language range used by `rb`.
 - `rb.toml` — package metadata for repository tooling.
 - `modules` and `tests/modules` — links to `src/modules` so the source entry and
@@ -78,12 +117,18 @@ rb test
 
 The suite covers CPU and memory parsing, process `stat`/`status`/`cmdline`
 parsing, percentage math, formatting, sorting, navigation bounds, rendering,
-argument parsing, and live `/proc` collection. It does not sleep or depend on
-specific live process values.
+argument parsing, and live `/proc` collection. Slice 2 adds malformed-token and
+negative-field hardening, fixture-root collection, degraded/missing-root
+handling, bounded history windows and resumable baselines, checkpoint round
+trips, checksum/tamper/version rejection, corrupt-checkpoint quarantine,
+single-instance lock conflicts and stale-lock recovery, expanded long/short CLI
+forms, option clamping and validation, and no-color trend rendering. It does not
+sleep or depend on specific live process values.
 
 ## Notes
 
 The collector intentionally reads `/proc` directly because the Redblue standard
 library does not expose a process or terminal-control API. This keeps the app
 dependency-free, but makes it Linux-specific. Raw single-key input, terminal
-size detection, and a portable process API are logged as upstream core gaps.
+size detection, a portable process API, `fsync`, file locking, threads, and a
+process-exit status API are logged as upstream core gaps.
