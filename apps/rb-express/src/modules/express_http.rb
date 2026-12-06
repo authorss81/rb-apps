@@ -8,6 +8,11 @@ module ExpressHttp
     constant SERVER_NAME to "rb-express"
     constant SERVER_VERSION to "0.2.0"
     constant TOKEN_CHARS to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"
+    constant MAX_REQUEST_LINE_BYTES to 8192
+    constant MAX_HEADER_LINE_BYTES to 8192
+    constant MAX_HEADER_BYTES to 65536
+    constant MAX_HEADER_COUNT to 100
+    constant MAX_CHUNK_LINE to 8192
 
     to is_token_text(eh_value)
         if not is_text(eh_value) or eh_value is "" then
@@ -248,14 +253,16 @@ module ExpressHttp
     end
 
     to header_get(eh_headers, eh_name)
-        if not is_list(eh_headers) then
+        if not is_list(eh_headers) or not is_text(eh_name) then
             give back nothing
         end
         set eh_want to lowercase(eh_name)
         for each eh_header in eh_headers
             if is_record(eh_header) then
-                if lowercase(eh_header.name) is eh_want then
-                    give back eh_header.value
+                if is_text(eh_header.name) then
+                    if lowercase(eh_header.name) is eh_want then
+                        give back eh_header.value
+                    end
                 end
             end
         end
@@ -264,14 +271,16 @@ module ExpressHttp
 
     to header_get_all(eh_headers, eh_name)
         set eh_result to []
-        if not is_list(eh_headers) then
+        if not is_list(eh_headers) or not is_text(eh_name) then
             give back eh_result
         end
         set eh_want to lowercase(eh_name)
         for each eh_header in eh_headers
             if is_record(eh_header) then
-                if lowercase(eh_header.name) is eh_want then
-                    set eh_result to push(eh_result, eh_header.value)
+                if is_text(eh_header.name) then
+                    if lowercase(eh_header.name) is eh_want then
+                        set eh_result to push(eh_result, eh_header.value)
+                    end
                 end
             end
         end
@@ -288,12 +297,19 @@ module ExpressHttp
 
     to header_set(eh_headers, eh_name, eh_value)
         set eh_result to []
-        set eh_want to lowercase(eh_name)
+        set eh_want to lowercase(to_text(eh_name))
         set eh_done to no
         if is_list(eh_headers) then
             for each eh_header in eh_headers
                 if is_record(eh_header) then
-                    if lowercase(eh_header.name) is eh_want then
+                    set eh_header_name to eh_header.name
+                    set eh_header_match to no
+                    if is_text(eh_header_name) then
+                        if lowercase(eh_header_name) is eh_want then
+                            set eh_header_match to yes
+                        end
+                    end
+                    if eh_header_match is yes then
                         if eh_done is no then
                             set eh_result to push(eh_result, {name: eh_name, value: to_text(eh_value)})
                             set eh_done to yes
@@ -315,15 +331,54 @@ module ExpressHttp
         if not is_list(eh_headers) then
             give back eh_result
         end
-        set eh_want to lowercase(eh_name)
+        set eh_want to lowercase(to_text(eh_name))
         for each eh_header in eh_headers
             if is_record(eh_header) then
-                if lowercase(eh_header.name) is not eh_want then
+                set eh_header_name to eh_header.name
+                if is_text(eh_header_name) is no then
+                    set eh_result to push(eh_result, eh_header)
+                else if lowercase(eh_header_name) is not eh_want then
                     set eh_result to push(eh_result, eh_header)
                 end
             end
         end
         give back eh_result
+    end
+
+    to framing_tokens(eft_headers, eft_name, eft_distinct)
+        set eft_result to []
+        set eft_values to header_get_all(eft_headers, eft_name)
+        set eft_value_index to 0
+        while eft_value_index < length(eft_values)
+            set eft_raw_value to to_text(eft_values[eft_value_index])
+            set eft_start to 0
+            while eft_start <= length(eft_raw_value)
+                set eft_remain to slice_safe(eft_raw_value, eft_start, length(eft_raw_value) - eft_start)
+                set eft_comma to text.index_of(eft_remain, ",")
+                set eft_segment to ""
+                if eft_comma is nothing then
+                    set eft_segment to eft_remain
+                    set eft_start to length(eft_raw_value) + 1
+                else
+                    set eft_segment to slice_safe(eft_raw_value, eft_start, eft_comma)
+                    set eft_start to eft_start + eft_comma + 1
+                end
+                set eft_part_text to trim(eft_segment)
+                if eft_part_text is not "" then
+                    set eft_keep to yes
+                    if eft_distinct is yes then
+                        if contains(eft_result, eft_part_text) is yes then
+                            set eft_keep to no
+                        end
+                    end
+                    if eft_keep is yes then
+                        set eft_result to push(eft_result, eft_part_text)
+                    end
+                end
+            end
+            set eft_value_index to eft_value_index + 1
+        end
+        give back eft_result
     end
 
     to header_merge(eh_headers, eh_extra)
@@ -334,7 +389,9 @@ module ExpressHttp
         if is_list(eh_extra) then
             for each eh_header in eh_extra
                 if is_record(eh_header) then
-                    set eh_result to header_set(eh_result, eh_header.name, eh_header.value)
+                    if is_text(eh_header.name) then
+                        set eh_result to header_set(eh_result, eh_header.name, eh_header.value)
+                    end
                 end
             end
         end
@@ -376,28 +433,45 @@ module ExpressHttp
         give back nothing
     end
 
+    to authority_relative_target(ar_target)
+        set ar_slash to text.index_of(ar_target, "/")
+        set ar_question to text.index_of(ar_target, "?")
+        set ar_fragment to text.index_of(ar_target, "#")
+        set ar_start to nothing
+        if ar_slash is not nothing then
+            set ar_start to ar_slash
+        end
+        if ar_question is not nothing then
+            if ar_start is nothing or ar_question < ar_start then
+                set ar_start to ar_question
+            end
+        end
+        if ar_fragment is not nothing then
+            if ar_start is nothing or ar_fragment < ar_start then
+                set ar_start to ar_fragment
+            end
+        end
+        if ar_start is nothing then
+            give back "/"
+        end
+        give back slice_safe(ar_target, ar_start, length(ar_target) - ar_start)
+    end
+
     to parse_target(eh_target)
         set eh_value to eh_target
         if not is_text(eh_value) then
             set eh_value to "/"
         end
+        set eh_original_target to eh_value
         set eh_lower to lowercase(eh_value)
         if starts_with(eh_lower, "http://") then
-            set eh_rest to slice_safe(eh_value, 7, length(eh_value) - 7)
-            set eh_slash to text.index_of(eh_rest, "/")
-            if eh_slash is nothing then
-                set eh_value to "/"
-            else
-                set eh_value to slice_safe(eh_rest, eh_slash, length(eh_rest) - eh_slash)
-            end
+            set eh_value to authority_relative_target(slice_safe(eh_value, 7, length(eh_value) - 7))
         else if starts_with(eh_lower, "https://") then
-            set eh_rest to slice_safe(eh_value, 8, length(eh_value) - 8)
-            set eh_slash to text.index_of(eh_rest, "/")
-            if eh_slash is nothing then
-                set eh_value to "/"
-            else
-                set eh_value to slice_safe(eh_rest, eh_slash, length(eh_rest) - eh_slash)
-            end
+            set eh_value to authority_relative_target(slice_safe(eh_value, 8, length(eh_value) - 8))
+        end
+        set eh_fragment to text.index_of(eh_value, "#")
+        if eh_fragment is not nothing then
+            set eh_value to slice_safe(eh_value, 0, eh_fragment)
         end
         set eh_question to text.index_of(eh_value, "?")
         set eh_raw_path to eh_value
@@ -407,7 +481,7 @@ module ExpressHttp
             set eh_query to slice_safe(eh_value, eh_question + 1, length(eh_value) - eh_question - 1)
         end
         set eh_path to normalize_path(percent_decode(eh_raw_path, no))
-        give back {path: eh_path, query: eh_query, query_params: parse_query(eh_query), target: eh_value}
+        give back {path: eh_path, query: eh_query, query_params: parse_query(eh_query), target: eh_original_target}
     end
 
     to reason_phrase(eh_status)
@@ -565,7 +639,7 @@ module ExpressHttp
         if eh_status >= 100 and eh_status < 200 then
             set eh_no_body to yes
         end
-        if eh_status is 204 or (eh_status >= 100 and eh_status < 200) then
+        if eh_status is 204 or eh_status is 304 or (eh_status >= 100 and eh_status < 200) then
             set eh_headers to header_remove(eh_headers, "Content-Length")
         end
         if eh_status is not 204 and eh_status is not 304 then
@@ -661,11 +735,17 @@ module ExpressHttp
 
     to parse_head(eh_raw)
         if not is_text(eh_raw) then
-            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, message: "request is not text"}
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: "request is not text"}
         end
         set eh_head to find_header_end(eh_raw)
         if eh_head.found is no then
-            give back {ok: no, need_more: yes, consumed: 0, request: nothing, head_length: 0, message: "incomplete headers"}
+            if byte_length(eh_raw) > MAX_HEADER_BYTES then
+                give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 431, code: "headers_too_large", message: "request headers too large"}
+            end
+            give back {ok: no, need_more: yes, consumed: 0, request: nothing, head_length: 0, status: 400, code: "incomplete_headers", message: "incomplete headers"}
+        end
+        if eh_head.index + eh_head.width > MAX_HEADER_BYTES then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 431, code: "headers_too_large", message: "request headers too large"}
         end
         set eh_header_text to slice_safe(eh_raw, 0, eh_head.index)
         set eh_lines to split_header_lines(eh_header_text)
@@ -677,23 +757,34 @@ module ExpressHttp
             set eh_first to eh_first + 1
         end
         if eh_first >= length(eh_lines) then
-            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, message: "missing request line"}
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: "missing request line"}
+        end
+        if byte_length(eh_lines[eh_first]) > MAX_REQUEST_LINE_BYTES then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "request_line_too_long", message: "request line too long"}
         end
         set eh_line_result to parse_request_line(eh_lines[eh_first])
         if eh_line_result.ok is no then
-            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, message: eh_line_result.message}
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: eh_line_result.message}
         end
         set eh_headers to []
+        set eh_header_count to 0
         set eh_index to eh_first + 1
         while eh_index < length(eh_lines)
             set eh_line to eh_lines[eh_index]
             if trim(eh_line) is not "" then
+                set eh_header_count to eh_header_count + 1
+                if eh_header_count > MAX_HEADER_COUNT then
+                    give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 431, code: "too_many_headers", message: "too many headers"}
+                end
+                if byte_length(eh_line) > MAX_HEADER_LINE_BYTES then
+                    give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 431, code: "header_line_too_long", message: "header line too long"}
+                end
                 if starts_with(eh_line, " ") or starts_with(eh_line, "\t") then
-                    give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, message: "obsolete line folding not allowed"}
+                    give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: "obsolete line folding not allowed"}
                 end
                 set eh_header_result to parse_header_line(eh_line)
                 if eh_header_result.ok is no then
-                    give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, message: eh_header_result.message}
+                    give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: 0, status: 400, code: "bad_request", message: eh_header_result.message}
                 end
                 set eh_headers to push(eh_headers, eh_header_result.header)
             end
@@ -733,10 +824,16 @@ module ExpressHttp
             set eh_remain to slice_safe(eh_text, eh_position, length(eh_text) - eh_position)
             set eh_newline to text.index_of(eh_remain, "\n")
             if eh_newline is nothing then
+                if byte_length(eh_remain) > MAX_CHUNK_LINE then
+                    give back {ok: no, need_more: no, body: eh_body, trailers: eh_trailers, consumed: eh_position, message: "chunk size line too long"}
+                end
                 give back {ok: no, need_more: yes, body: eh_body, trailers: eh_trailers, consumed: eh_position, message: "incomplete chunk size"}
             end
             set eh_line_end to eh_position + eh_newline
             set eh_line to strip_cr(slice_safe(eh_text, eh_position, eh_line_end - eh_position))
+            if byte_length(eh_line) > MAX_CHUNK_LINE then
+                give back {ok: no, need_more: no, body: eh_body, trailers: eh_trailers, consumed: eh_position, message: "chunk size line too long"}
+            end
             set eh_semi to text.index_of(eh_line, ";")
             if eh_semi is not nothing then
                 set eh_line to slice_safe(eh_line, 0, eh_semi)
@@ -760,9 +857,14 @@ module ExpressHttp
                     if trim(eh_trailer_line) is "" then
                         break
                     end
+                    if byte_length(eh_trailer_line) > MAX_CHUNK_LINE then
+                        give back {ok: no, need_more: no, body: eh_body, trailers: eh_trailers, consumed: eh_trailer_position, message: "invalid chunk trailer"}
+                    end
                     set eh_trailer_result to parse_header_line(eh_trailer_line)
                     if eh_trailer_result.ok is yes then
                         set eh_trailers to push(eh_trailers, eh_trailer_result.header)
+                    else
+                        give back {ok: no, need_more: no, body: eh_body, trailers: eh_trailers, consumed: eh_trailer_position, message: "invalid chunk trailer"}
                     end
                 end
                 give back {ok: yes, need_more: no, body: eh_body, trailers: eh_trailers, consumed: eh_trailer_position, message: ""}
@@ -796,15 +898,38 @@ module ExpressHttp
         set eh_body_start to eh_parsed.head_length
         set eh_body_text to slice_safe(eh_raw, eh_body_start, length(eh_raw) - eh_body_start)
         set eh_request to eh_parsed.request
-        set eh_length_header to header_get(eh_request.headers, "content-length")
-        set eh_transfer to header_get(eh_request.headers, "transfer-encoding")
+        set eh_transfer_values to header_get_all(eh_request.headers, "transfer-encoding")
+        set eh_length_values to header_get_all(eh_request.headers, "content-length")
+        set eh_transfer_tokens to framing_tokens(eh_request.headers, "transfer-encoding", no)
+        set eh_length_tokens to framing_tokens(eh_request.headers, "content-length", yes)
+        if length(eh_length_values) > 0 and length(eh_length_tokens) is 0 then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "invalid content-length"}
+        end
+        if length(eh_length_tokens) > 1 then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "invalid content-length"}
+        end
+        if length(eh_transfer_values) > 0 and length(eh_transfer_tokens) is 0 then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "unsupported transfer-encoding"}
+        end
         set eh_body to ""
         set eh_consumed to eh_body_start
         set eh_chunked to no
-        if eh_transfer is not nothing then
-            if contains(lowercase(eh_transfer), "chunked") then
-                set eh_chunked to yes
+        if length(eh_transfer_tokens) > 0 then
+            if length(eh_length_tokens) > 0 then
+                give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "conflicting framing"}
             end
+            set eh_chunked_count to 0
+            for each eh_transfer_token in eh_transfer_tokens
+                if lowercase(trim(eh_transfer_token)) is "chunked" then
+                    set eh_chunked_count to eh_chunked_count + 1
+                else
+                    give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "unsupported transfer-encoding"}
+                end
+            end
+            if eh_chunked_count > 1 then
+                give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "invalid transfer-encoding"}
+            end
+            set eh_chunked to yes
         end
         if eh_chunked is yes then
             set eh_decoded to decode_chunked_text(eh_body_text)
@@ -813,8 +938,8 @@ module ExpressHttp
             end
             set eh_body to eh_decoded.body
             set eh_consumed to eh_body_start + eh_decoded.consumed
-        else if eh_length_header is not nothing then
-            set eh_length_text to trim(eh_length_header)
+        else if length(eh_length_tokens) > 0 then
+            set eh_length_text to trim(eh_length_tokens[0])
             if is_digit_text(eh_length_text) is no then
                 give back {ok: no, need_more: no, consumed: 0, request: nothing, head_length: eh_body_start, message: "invalid content-length"}
             end

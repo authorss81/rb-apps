@@ -1291,3 +1291,128 @@ test "public http parsing rejects malformed chunk terminators like streaming"
     set fed to ExpressBody.feed_body(state, "4\r\nWiki\r0\r\n\r\n")
     expect fed.state.error.code to be "invalid_chunk_terminator"
 end
+
+test "run_app defaults missing methods and tolerates absent apps"
+    import RbExpress
+    set app to RbExpress.new_app({})
+    set app to RbExpress.get(app, "/", to(dm_request, dm_params)
+        give back {status: 200, headers: [], body: "ok"}
+    end)
+    set missing_method to RbExpress.run_app(app, {path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect missing_method.status to be 200
+    expect missing_method.body to be "ok"
+
+    set other_method to RbExpress.run_app(app, {method: 7, path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect other_method.status to be 200
+
+    set direct_match to RbExpress.match_route(app, nothing, "/")
+    expect direct_match.ok to be yes
+
+    set no_app to RbExpress.run_app(nothing, {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []})
+    expect no_app.status to be 404
+    expect no_app.error.code to be "not_found"
+end
+
+test "header helpers tolerate malformed header records"
+    import ExpressHttp
+    set headers to [{name: 5, value: "x"}, {value: "y"}, nothing, {name: "X-Ok", value: "1"}]
+    expect ExpressHttp.header_get(headers, "X-Ok") to be "1"
+    expect ExpressHttp.header_get(headers, 7) is nothing to be yes
+    expect length(ExpressHttp.header_get_all(headers, "X-Ok")) to be 1
+    expect length(ExpressHttp.header_get_all(headers, 7)) to be 0
+
+    set set_headers to ExpressHttp.header_set(headers, "X-New", "2")
+    expect ExpressHttp.header_get(set_headers, "X-New") to be "2"
+    expect ExpressHttp.header_get(set_headers, "X-Ok") to be "1"
+
+    set removed to ExpressHttp.header_remove(headers, "X-Ok")
+    expect ExpressHttp.header_get(removed, "X-Ok") is nothing to be yes
+
+    set merged to ExpressHttp.header_merge(headers, [{name: "X-Ok", value: "9"}])
+    expect ExpressHttp.header_get(merged, "X-Ok") to be "9"
+end
+
+test "chunked parser accepts extensions and lf-only framing"
+    import ExpressBody
+    set request to {method: "POST", headers: [{name: "transfer-encoding", value: "chunked"}], body: nothing, raw_body: ""}
+    set result to ExpressBody.parse_body(request, ["4;name=value\r\nWiki\n5\r\npedia\r\n0\r\n\r\n"], ExpressBody.new_body_parser("auto", {}))
+    expect result.ok to be yes
+    expect result.value to be "Wikipedia"
+
+    set lf to ExpressBody.parse_body(request, ["3\nabc\n0\n\n"], ExpressBody.new_body_parser("auto", {}))
+    expect lf.ok to be yes
+    expect lf.value to be "abc"
+end
+
+test "body parser selects raw and text modes"
+    import ExpressBody
+    set raw_request to {method: "POST", headers: [{name: "content-type", value: "application/octet-stream"}], body: nothing, raw_body: ""}
+    set raw to ExpressBody.parse_body(raw_request, ["A\r\nB"], ExpressBody.new_body_parser("auto", {}))
+    expect raw.ok to be yes
+    expect raw.request.body_mode to be "raw"
+    expect raw.value to be "A\r\nB"
+
+    set text_request to {method: "POST", headers: [{name: "content-type", value: "text/csv; charset=utf-8"}], body: nothing, raw_body: ""}
+    set text to ExpressBody.parse_body(text_request, ["a,b\n1,2"], ExpressBody.new_body_parser("auto", {}))
+    expect text.ok to be yes
+    expect text.request.body_mode to be "text"
+    expect text.value to be "a,b\n1,2"
+
+    set skipped to ExpressBody.parse_body(text_request, ["plain"], ExpressBody.new_body_parser("json", {}))
+    expect skipped.ok to be yes
+    expect skipped.request.body_mode to be "skip"
+    expect skipped.value to be "plain"
+end
+
+test "public http parser rejects conflicting and duplicate framing"
+    import ExpressHttp
+    set conflicting to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    expect conflicting.ok to be no
+    expect conflicting.message to be "conflicting framing"
+
+    set duplicate to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
+    expect duplicate.ok to be no
+    expect duplicate.message to be "invalid content-length"
+
+    set same to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+    expect same.ok to be yes
+    expect same.body to be "hello"
+
+    set comma_same to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\nhello")
+    expect comma_same.ok to be yes
+    expect comma_same.body to be "hello"
+
+    set unsupported to ExpressHttp.parse_request("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+    expect unsupported.ok to be no
+    expect unsupported.message to be "unsupported transfer-encoding"
+
+    set stacked to ExpressHttp.parse_request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n")
+    expect stacked.ok to be no
+    expect stacked.message to be "invalid transfer-encoding"
+
+    set empty_length to ExpressHttp.parse_request("POST / HTTP/1.1\r\nContent-Length: \r\n\r\n")
+    expect empty_length.ok to be no
+    expect empty_length.message to be "invalid content-length"
+end
+
+test "parse_target preserves the original target while decoding the path"
+    import ExpressHttp
+    set relative to ExpressHttp.parse_target("/a%20b?x=1&y=2")
+    expect relative.path to be "/a b"
+    expect relative.query to be "x=1&y=2"
+    expect relative.target to be "/a%20b?x=1&y=2"
+    expect ExpressHttp.query_value(relative.query_params, "y") to be "2"
+
+    set absolute to ExpressHttp.parse_target("https://api.example/users/../me?tab=1")
+    expect absolute.path to be "/me"
+    expect absolute.target to be "https://api.example/users/../me?tab=1"
+
+    set no_path to ExpressHttp.parse_target("http://example.test")
+    expect no_path.path to be "/"
+    expect no_path.target to be "http://example.test"
+
+    set no_path_query to ExpressHttp.parse_target("https://example.test?x=1&y=2")
+    expect no_path_query.path to be "/"
+    expect no_path_query.query to be "x=1&y=2"
+    expect no_path_query.target to be "https://example.test?x=1&y=2"
+end

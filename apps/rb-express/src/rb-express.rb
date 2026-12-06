@@ -223,7 +223,13 @@ module RbExpress
                 set mr_routes to mr_app.routes
             end
         end
-        set mr_method_up to uppercase(mr_method)
+        set mr_method_value to "GET"
+        if is_text(mr_method) then
+            if trim(mr_method) is not "" then
+                set mr_method_value to trim(mr_method)
+            end
+        end
+        set mr_method_up to uppercase(mr_method_value)
         set mr_allowed to []
         for each mr_route in mr_routes
             set mr_matched to match_pattern(mr_route.pattern, mr_path)
@@ -479,6 +485,10 @@ module RbExpress
     to run_app(ra_app, ra_request)
         import ExpressHttp
         import ExpressErrors
+        set ra_app_value to ra_app
+        if not is_record(ra_app_value) then
+            set ra_app_value to new_app(nothing)
+        end
         set ra_request_value to ra_request
         if not is_record(ra_request_value) then
             set ra_request_value to {method: "GET", path: "/", headers: [], body: nothing, raw_body: "", params: [], body_chunks: []}
@@ -486,10 +496,19 @@ module RbExpress
         if not is_text(ra_request_value.path) then
             set ra_request_value.path to "/"
         end
-        set ra_body to prepare_body(ra_app, ra_request_value)
+        set ra_method_ok to no
+        if is_text(ra_request_value.method) then
+            if trim(ra_request_value.method) is not "" then
+                set ra_method_ok to yes
+            end
+        end
+        if ra_method_ok is no then
+            set ra_request_value.method to "GET"
+        end
+        set ra_body to prepare_body(ra_app_value, ra_request_value)
         set ra_request_value to ra_body.request
         if ra_body.error is not nothing then
-            set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_body.error, ra_request_value, nothing)
+            set ra_error_result to run_error_chain(ra_app_value.error_middlewares, 0, ra_body.error, ra_request_value, nothing)
             if ra_error_result.response is nothing then
                 set ra_fallback_error to ra_body.error
                 if ra_error_result.error is not nothing then
@@ -499,28 +518,28 @@ module RbExpress
             else
                 set ra_error_response to ra_error_result.response
             end
-            give back finalize(ra_app, ra_request_value, ra_error_response)
+            give back finalize(ra_app_value, ra_request_value, ra_error_response)
         end
         set ra_base_response to {status: 200, reason: "OK", headers: [], body: ""}
-        set ra_chain to run_chain(ra_app.middlewares, 0, ra_request_value, ra_base_response)
+        set ra_chain to run_chain(ra_app_value.middlewares, 0, ra_request_value, ra_base_response)
         if is_record(ra_chain.request) then
             set ra_request_value to ra_chain.request
         end
         if ra_chain.error is not nothing then
-            set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_chain.error, ra_request_value, nothing)
+            set ra_error_result to run_error_chain(ra_app_value.error_middlewares, 0, ra_chain.error, ra_request_value, nothing)
             if ra_error_result.response is nothing then
                 set ra_fallback_error to ra_chain.error
                 if ra_error_result.error is not nothing then
                     set ra_fallback_error to ra_error_result.error
                 end
-                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
+                give back finalize(ra_app_value, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
             end
-            give back finalize(ra_app, ra_request_value, ra_error_result.response)
+            give back finalize(ra_app_value, ra_request_value, ra_error_result.response)
         end
         if ra_chain.handled is yes then
-            give back finalize(ra_app, ra_request_value, ra_chain.response)
+            give back finalize(ra_app_value, ra_request_value, ra_chain.response)
         end
-        set ra_match to match_route(ra_app, ra_request_value.method, ra_request_value.path)
+        set ra_match to match_route(ra_app_value, ra_request_value.method, ra_request_value.path)
         if ra_match.ok is no then
             if length(ra_match.allowed) > 0 then
                 set ra_missing to ExpressErrors.http_error(405, "Method Not Allowed", "method_not_allowed", {allowed: ra_match.allowed})
@@ -528,29 +547,29 @@ module RbExpress
             else
                 set ra_missing to ExpressErrors.http_error(404, "Not Found", "not_found", nothing)
             end
-            set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_missing, ra_request_value, nothing)
+            set ra_error_result to run_error_chain(ra_app_value.error_middlewares, 0, ra_missing, ra_request_value, nothing)
             if ra_error_result.response is nothing then
                 set ra_fallback_error to ra_missing
                 if ra_error_result.error is not nothing then
                     set ra_fallback_error to ra_error_result.error
                 end
-                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
+                give back finalize(ra_app_value, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
             end
-            give back finalize(ra_app, ra_request_value, ra_error_result.response)
+            give back finalize(ra_app_value, ra_request_value, ra_error_result.response)
         end
         set ra_called to call_route(ra_match.route, ra_request_value, ra_match.params)
         if ra_called.error is not nothing then
-            set ra_error_result to run_error_chain(ra_app.error_middlewares, 0, ra_called.error, ra_request_value, nothing)
+            set ra_error_result to run_error_chain(ra_app_value.error_middlewares, 0, ra_called.error, ra_request_value, nothing)
             if ra_error_result.response is nothing then
                 set ra_fallback_error to ra_called.error
                 if ra_error_result.error is not nothing then
                     set ra_fallback_error to ra_error_result.error
                 end
-                give back finalize(ra_app, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
+                give back finalize(ra_app_value, ra_request_value, ExpressErrors.error_response(ra_fallback_error, ra_request_value))
             end
-            give back finalize(ra_app, ra_request_value, ra_error_result.response)
+            give back finalize(ra_app_value, ra_request_value, ra_error_result.response)
         end
-        give back finalize(ra_app, ra_request_value, ra_called.response)
+        give back finalize(ra_app_value, ra_request_value, ra_called.response)
     end
 
     to handle(ha_app, ha_request)
@@ -574,7 +593,15 @@ module RbExpress
             end
             set hr_error to hr_parsed.error
             if hr_error is nothing then
-                set hr_error to ExpressErrors.http_error(400, hr_parsed.message, "bad_request", nothing)
+                set hr_status to 400
+                if is_number(hr_parsed.status) then
+                    set hr_status to hr_parsed.status
+                end
+                set hr_code to "bad_request"
+                if is_text(hr_parsed.code) then
+                    set hr_code to hr_parsed.code
+                end
+                set hr_error to ExpressErrors.http_error(hr_status, hr_parsed.message, hr_code, nothing)
             end
             set hr_response to ExpressErrors.error_response(hr_error, hr_parsed.request)
             set hr_response to finalize(hr_app, hr_parsed.request, hr_response)

@@ -151,8 +151,12 @@ module ExpressCors
         if uppercase(to_text(ip_request.method)) is not "OPTIONS" then
             give back no
         end
+        set ip_origin to ExpressHttp.header_get(ip_request.headers, "origin")
+        if ip_origin is nothing or trim(to_text(ip_origin)) is "" then
+            give back no
+        end
         set ip_method to ExpressHttp.header_get(ip_request.headers, "access-control-request-method")
-        if ip_method is nothing then
+        if ip_method is nothing or trim(to_text(ip_method)) is "" then
             give back no
         end
         give back yes

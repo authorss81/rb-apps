@@ -381,7 +381,13 @@ module ExpressBody
         set cs_found to no
         if is_list(cs_counts) then
             for each cs_entry in cs_counts
-                if is_record(cs_entry) and cs_entry.key is cs_key then
+                set cs_matches to no
+                if is_record(cs_entry) then
+                    if cs_entry.key is cs_key then
+                        set cs_matches to yes
+                    end
+                end
+                if cs_matches is yes then
                     set cs_result to push(cs_result, {key: cs_key, count: cs_value})
                     set cs_found to yes
                 else
@@ -663,6 +669,9 @@ module ExpressBody
 
     to parse_urlencoded(pu_text, pu_extended, pu_options)
         import ExpressHttp
+        if not is_text(pu_text) or trim(pu_text) is "" then
+            give back {ok: yes, value: {}, message: ""}
+        end
         set pu_pairs to ExpressHttp.parse_query(pu_text)
         set pu_limit to DEFAULT_PARAMETER_LIMIT
         if is_record(pu_options) then
@@ -1016,7 +1025,15 @@ module ExpressBody
         import ExpressHttp
         set pb_parsed to ExpressHttp.parse_head(pb_raw)
         if pb_parsed.ok is no then
-            give back {ok: no, need_more: pb_parsed.need_more, consumed: 0, request: nothing, response: nothing, output: "", error: nothing, message: pb_parsed.message}
+            set pb_status to 400
+            if is_number(pb_parsed.status) then
+                set pb_status to pb_parsed.status
+            end
+            set pb_code to "bad_request"
+            if is_text(pb_parsed.code) then
+                set pb_code to pb_parsed.code
+            end
+            give back {ok: no, need_more: pb_parsed.need_more, consumed: 0, request: nothing, response: nothing, output: "", error: nothing, status: pb_status, code: pb_code, message: pb_parsed.message}
         end
         set pb_head_length to pb_parsed.head_length
         set pb_body_text to ExpressHttp.slice_safe(pb_raw, pb_head_length, length(pb_raw) - pb_head_length)

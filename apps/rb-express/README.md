@@ -199,4 +199,8 @@ Redblue currently exposes an HTTP client but no TCP listener or bind/accept
 API. `--serve` therefore reads requests from standard input instead of binding
 a port, and it cannot emit a response without the trailing newline that
 `console.log` adds. These limitations are recorded in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` under `RBX-001` and `RBX-002`.
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` under `RBX-001`, `RBX-002`, and `RBX-003`.
+
+`ExpressHttp.parse_request` is a stateless, untrusted-input-unaware frame parser and
+does not accept a body-size limit; callers parsing untrusted payloads should use
+`ExpressBody.parse_request` with `new_body_parser(..., {limit: ...})` instead.
