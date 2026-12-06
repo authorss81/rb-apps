@@ -238,11 +238,23 @@ test "app-lazygit: work tree scan stages modifies and records deletions"
     set wt_root to "tests/fixtures/wt1"
     set wt_one to "tests/fixtures/wt1/one.txt"
     set wt_two to "tests/fixtures/wt1/sub-two.txt"
+    set wt_keep to "tests/fixtures/wt1/.keep"
+    set wt_space_one to "tests/fixtures/wt1/space-one.txt"
+    set wt_space_two to "tests/fixtures/wt1/space-two.txt"
+    if files.exists(wt_keep) then
+        files.delete(wt_keep)
+    end
     if files.exists(wt_one) then
         files.delete(wt_one)
     end
     if files.exists(wt_two) then
         files.delete(wt_two)
+    end
+    if files.exists(wt_space_one) then
+        files.delete(wt_space_one)
+    end
+    if files.exists(wt_space_two) then
+        files.delete(wt_space_two)
     end
     app_lazygit_core.remove_repo(wt_root)
     set wt_repo to app_lazygit_core.init_repo(wt_root).repo
@@ -292,6 +304,9 @@ test "app-lazygit: work tree scan stages modifies and records deletions"
     expect contains(wt_missing.message, "File not found") to be yes
     app_lazygit_core.remove_repo(wt_root)
     files.delete(wt_two)
+    if not files.exists(wt_keep) then
+        files.write(wt_keep, "")
+    end
 end
 test "app-lazygit: linear graph is newest first with branch and head labels"
     import app_lazygit_core
@@ -374,8 +389,9 @@ test "app-lazygit: branches create list sort and checkout"
     set br_repo to app_lazygit_core.ref_set(br_repo, "refs/heads/main", br_commit.id).repo
     set br_repo to app_lazygit_core.update_head(br_repo, br_commit.id).repo
     set br_main to app_lazygit_core.create_branch(br_repo, "main")
-    expect br_main.ok to be yes
-    set br_repo to br_main.repo
+    expect br_main.ok to be no
+    expect contains(br_main.message, "already exists") to be yes
+    expect app_lazygit_core.ref_get(br_repo, "refs/heads/main").id to be br_commit.id
     set br_feature to app_lazygit_core.create_branch(br_repo, "feature")
     expect br_feature.ok to be yes
     set br_repo to br_feature.repo
@@ -557,13 +573,22 @@ test "app-lazygit: rebase edit pauses then continue or abort restores the ref"
     expect ra_run.complete to be no
     expect ra_run.state.active to be yes
     set ra_repo to ra_run.repo
-    expect app_lazygit_core.head_commit(ra_repo).id to be ra_c.id
+    expect app_lazygit_core.head_commit(ra_repo).id to be ra_run.state.head
+    expect app_lazygit_core.head_commit(ra_repo).id is ra_c.id to be no
+    expect app_lazygit_core.first_line(app_lazygit_core.read_commit(ra_repo, ra_run.state.head).commit.message) to be "b"
+    set ra_pause_stage to app_lazygit_core.stage_blob(ra_repo, "pause.txt", "during edit\n", "100644")
+    set ra_repo to ra_pause_stage.repo
+    set ra_pause_commit to app_lazygit_core.commit_index(ra_repo, "commit during edit", "Ada", 4500)
+    expect ra_pause_commit.ok to be yes
+    expect ra_pause_commit.commit.parents[0] to be ra_run.state.head
+    set ra_repo to ra_pause_commit.repo
     set ra_continue to app_lazygit_core.rebase_continue(ra_repo)
     expect ra_continue.ok to be yes
     expect ra_continue.state.active to be no
     set ra_repo to ra_continue.repo
     expect app_lazygit_core.head_commit(ra_repo).id is ra_c.id to be no
-    expect length(app_lazygit_core.build_graph(ra_repo).nodes) to be 3
+    expect app_lazygit_core.is_ancestor(ra_repo, ra_pause_commit.id, app_lazygit_core.head_commit(ra_repo).id) to be yes
+    expect length(app_lazygit_core.build_graph(ra_repo).nodes) to be 4
     set ra_repo to app_lazygit_core.ref_set(ra_repo, "refs/heads/main", ra_c.id).repo
     set ra_repo to app_lazygit_core.update_head(ra_repo, ra_c.id).repo
     set ra_pause_todo to "edit " + app_lazygit_core.short_id(ra_c.id)
@@ -588,6 +613,10 @@ test "app-lazygit: TUI state panels and line commands drive the repository"
     import app_lazygit_core
     set tu_root to "tests/fixtures/wt2"
     set tu_file to "tests/fixtures/wt2/tui.txt"
+    set tu_keep to "tests/fixtures/wt2/.keep"
+    if files.exists(tu_keep) then
+        files.delete(tu_keep)
+    end
     if files.exists(tu_file) then
         files.delete(tu_file)
     end
@@ -691,12 +720,19 @@ test "app-lazygit: TUI state panels and line commands drive the repository"
     expect length(tu_same_diff) to be 0
     app_lazygit_core.remove_repo(tu_root)
     files.delete(tu_file)
+    if not files.exists(tu_keep) then
+        files.write(tu_keep, "")
+    end
 end
 test "app-lazygit: TUI keys navigate stage unstage commit and quit"
     import app_lazygit_core
     set tk_root to "tests/fixtures/wt3"
     set tk_one to "tests/fixtures/wt3/key-one.txt"
     set tk_two to "tests/fixtures/wt3/key-two.txt"
+    set tk_keep to "tests/fixtures/wt3/.keep"
+    if files.exists(tk_keep) then
+        files.delete(tk_keep)
+    end
     if files.exists(tk_one) then
         files.delete(tk_one)
     end
@@ -765,6 +801,9 @@ test "app-lazygit: TUI keys navigate stage unstage commit and quit"
     app_lazygit_core.remove_repo(tk_root)
     files.delete(tk_one)
     files.delete(tk_two)
+    if not files.exists(tk_keep) then
+        files.write(tk_keep, "")
+    end
 end
 test "app-lazygit: argument parsing and CLI commands persist repository state"
     import app_lazygit_core
@@ -950,9 +989,17 @@ test "app-lazygit: branch deletion protects HEAD and supports force"
     expect app_lazygit_core.delete_branch(bd_repo, "", no).ok to be no
     set bd_forced to app_lazygit_core.delete_branch(bd_repo, "main", yes)
     expect bd_forced.ok to be yes
-    expect app_lazygit_core.head_ref(bd_forced.repo) to be "HEAD"
+    expect app_lazygit_core.head_ref(bd_forced.repo) to be bd_commit.id
+    expect app_lazygit_core.head_commit(bd_forced.repo).id to be bd_commit.id
     expect length(app_lazygit_core.list_branches(bd_forced.repo)) to be 0
-    expect app_lazygit_core.fsck_repo(bd_forced.repo).ok to be yes
+    set bd_recreated to app_lazygit_core.create_branch(bd_forced.repo, "detached")
+    expect bd_recreated.ok to be yes
+    set bd_repo to bd_recreated.repo
+    set bd_repo to app_lazygit_core.stage_blob(bd_repo, "next.txt", "after detach\n", "100644").repo
+    set bd_next to app_lazygit_core.commit_index(bd_repo, "after detach", "Ada", 2000)
+    expect bd_next.ok to be yes
+    expect bd_next.commit.parents[0] to be bd_commit.id
+    expect app_lazygit_core.fsck_repo(bd_next.repo).ok to be yes
     app_lazygit_core.remove_repo(bd_root)
 end
 test "app-lazygit: amend rewrites the tip while preserving parents and index"
@@ -1073,11 +1120,23 @@ test "app-lazygit: space and named keys both stage through the TUI"
     set sp_root to "tests/fixtures/wt1"
     set sp_one to "tests/fixtures/wt1/space-one.txt"
     set sp_two to "tests/fixtures/wt1/space-two.txt"
+    set sp_keep to "tests/fixtures/wt1/.keep"
+    set sp_stale_one to "tests/fixtures/wt1/one.txt"
+    set sp_stale_two to "tests/fixtures/wt1/sub-two.txt"
+    if files.exists(sp_keep) then
+        files.delete(sp_keep)
+    end
     if files.exists(sp_one) then
         files.delete(sp_one)
     end
     if files.exists(sp_two) then
         files.delete(sp_two)
+    end
+    if files.exists(sp_stale_one) then
+        files.delete(sp_stale_one)
+    end
+    if files.exists(sp_stale_two) then
+        files.delete(sp_stale_two)
     end
     app_lazygit_core.remove_repo(sp_root)
     set sp_repo to app_lazygit_core.init_repo(sp_root).repo
@@ -1098,4 +1157,567 @@ test "app-lazygit: space and named keys both stage through the TUI"
     app_lazygit_core.remove_repo(sp_root)
     files.delete(sp_one)
     files.delete(sp_two)
+    if not files.exists(sp_keep) then
+        files.write(sp_keep, "")
+    end
+end
+test "app-lazygit: path and mode validation blocks traversal and unsupported modes"
+    import app_lazygit_core
+    set pv_ok to app_lazygit_core.safe_repo_path("  src/a.txt  ")
+    expect pv_ok.ok to be yes
+    expect pv_ok.path to be "src/a.txt"
+    expect app_lazygit_core.safe_repo_path("").ok to be no
+    expect app_lazygit_core.safe_repo_path(nothing).ok to be no
+    expect app_lazygit_core.safe_repo_path(5).ok to be no
+    expect app_lazygit_core.safe_repo_path("/abs").ok to be no
+    expect app_lazygit_core.safe_repo_path("dir/").ok to be no
+    expect contains(app_lazygit_core.safe_repo_path("../escape").message, "dot segments") to be yes
+    expect contains(app_lazygit_core.safe_repo_path("a/../b").message, "dot segments") to be yes
+    expect contains(app_lazygit_core.safe_repo_path("./a").message, "dot segments") to be yes
+    expect contains(app_lazygit_core.safe_repo_path("a//b").message, "empty segments") to be yes
+    expect contains(app_lazygit_core.safe_repo_path("a\\b").message, "forward slashes") to be yes
+    expect app_lazygit_core.mode_valid("100644") to be yes
+    expect app_lazygit_core.mode_valid("100755") to be yes
+    expect app_lazygit_core.mode_valid("120000") to be no
+    expect app_lazygit_core.mode_valid("040000") to be no
+    expect app_lazygit_core.mode_valid(100644) to be no
+    expect app_lazygit_core.tree_entry_valid({path: "a", mode: "120000", id: "abc"}).ok to be no
+    expect app_lazygit_core.normalize_tree_entry({path: "a", mode: "120000", id: "abc"}).ok to be no
+    set pv_root to "/tmp/app-lazygit-test-path"
+    app_lazygit_core.remove_repo(pv_root)
+    set pv_repo to app_lazygit_core.init_repo(pv_root).repo
+    expect app_lazygit_core.stage_blob(pv_repo, "../escape.txt", "x\n", "100644").ok to be no
+    expect app_lazygit_core.stage_blob(pv_repo, "a/../b.txt", "x\n", "100644").ok to be no
+    expect app_lazygit_core.stage_blob(pv_repo, "/abs.txt", "x\n", "100644").ok to be no
+    expect app_lazygit_core.stage_blob(pv_repo, "a//b.txt", "x\n", "100644").ok to be no
+    expect app_lazygit_core.stage_blob(pv_repo, "a.txt", "x\n", "120000").ok to be no
+    set pv_trimmed to app_lazygit_core.stage_blob(pv_repo, "  a.txt  ", "x\n", "100644")
+    expect pv_trimmed.ok to be yes
+    expect pv_trimmed.entry.path to be "a.txt"
+    set pv_repo to pv_trimmed.repo
+    set pv_exec to app_lazygit_core.stage_blob(pv_repo, "run.sh", "#!/bin/sh\n", "100755")
+    expect pv_exec.ok to be yes
+    expect pv_exec.entry.mode to be "100755"
+    set pv_escape to app_lazygit_core.stage_file(pv_repo, "../escape.txt")
+    expect pv_escape.ok to be no
+    expect contains(pv_escape.message, "dot segments") to be yes
+    set pv_evil_repo to app_lazygit_core.init_repo(pv_root).repo
+    set pv_evil_blob to app_lazygit_core.write_blob(pv_evil_repo, "evil\n")
+    set pv_evil_repo to pv_evil_blob.repo
+    set pv_evil_repo.index to [{path: "../evil.txt", mode: "100644", id: pv_evil_blob.id}]
+    set pv_evil_commit to app_lazygit_core.commit_index(pv_evil_repo, "evil", "Ada", 1)
+    expect pv_evil_commit.ok to be no
+    set pv_bad_mode_repo to app_lazygit_core.init_repo(pv_root).repo
+    set pv_bad_mode_blob to app_lazygit_core.write_blob(pv_bad_mode_repo, "mode\n")
+    set pv_bad_mode_repo to pv_bad_mode_blob.repo
+    set pv_bad_mode_repo.index to [{path: "m.txt", mode: "120000", id: pv_bad_mode_blob.id}]
+    expect app_lazygit_core.commit_index(pv_bad_mode_repo, "mode", "Ada", 2).ok to be no
+    app_lazygit_core.remove_repo(pv_root)
+end
+test "app-lazygit: branch names are validated and unmerged branches need force"
+    import app_lazygit_core
+    expect app_lazygit_core.valid_branch_name("feature/x-1.2").ok to be yes
+    expect app_lazygit_core.valid_branch_name("  main  ").name to be "main"
+    expect app_lazygit_core.valid_branch_name("").ok to be no
+    expect app_lazygit_core.valid_branch_name("bad name").ok to be no
+    expect app_lazygit_core.valid_branch_name("-bad").ok to be no
+    expect app_lazygit_core.valid_branch_name("/bad").ok to be no
+    expect app_lazygit_core.valid_branch_name("bad/").ok to be no
+    expect app_lazygit_core.valid_branch_name("a..b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a//b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a@{b").ok to be no
+    expect app_lazygit_core.valid_branch_name("topic.lock").ok to be no
+    expect app_lazygit_core.valid_branch_name("topic.").ok to be no
+    expect app_lazygit_core.valid_branch_name("a~b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a^b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a:b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a?b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a*b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a[b").ok to be no
+    expect app_lazygit_core.valid_branch_name("a\\b").ok to be no
+    set bn_root to "/tmp/app-lazygit-test-unmerged"
+    app_lazygit_core.remove_repo(bn_root)
+    set bn_repo to app_lazygit_core.init_repo(bn_root).repo
+    set bn_blob to app_lazygit_core.write_blob(bn_repo, "u\n")
+    set bn_repo to bn_blob.repo
+    set bn_tree to app_lazygit_core.write_tree(bn_repo, [{path: "u.txt", mode: "100644", id: bn_blob.id}])
+    set bn_repo to bn_tree.repo
+    set bn_a to app_lazygit_core.write_commit(bn_repo, bn_tree.id, [], "Ada", "a", 1000)
+    set bn_repo to bn_a.repo
+    set bn_repo to app_lazygit_core.ref_set(bn_repo, "refs/heads/main", bn_a.id).repo
+    set bn_repo to app_lazygit_core.update_head(bn_repo, bn_a.id).repo
+    expect app_lazygit_core.create_branch(bn_repo, "a..b").ok to be no
+    set bn_repo to app_lazygit_core.create_branch(bn_repo, "side").repo
+    set bn_b to app_lazygit_core.write_commit(bn_repo, bn_tree.id, [bn_a.id], "Ada", "b", 2000)
+    set bn_repo to bn_b.repo
+    set bn_repo to app_lazygit_core.ref_set(bn_repo, "refs/heads/main", bn_b.id).repo
+    set bn_repo to app_lazygit_core.update_head(bn_repo, bn_b.id).repo
+    set bn_c to app_lazygit_core.write_commit(bn_repo, bn_tree.id, [bn_a.id], "Ada", "c", 3000)
+    set bn_repo to bn_c.repo
+    set bn_repo to app_lazygit_core.ref_set(bn_repo, "refs/heads/side", bn_c.id).repo
+    set bn_unmerged to app_lazygit_core.delete_branch(bn_repo, "side", no)
+    expect bn_unmerged.ok to be no
+    expect contains(bn_unmerged.message, "not fully merged") to be yes
+    set bn_forced to app_lazygit_core.delete_branch(bn_repo, "side", yes)
+    expect bn_forced.ok to be yes
+    set bn_repo to bn_forced.repo
+    expect app_lazygit_core.ref_get(bn_repo, "refs/heads/side").id is nothing to be yes
+    set bn_repo to app_lazygit_core.ref_set(bn_repo, "refs/heads/side", bn_c.id).repo
+    set bn_merge to app_lazygit_core.write_commit(bn_repo, bn_tree.id, [bn_b.id, bn_c.id], "Ada", "merge", 4000)
+    set bn_repo to bn_merge.repo
+    set bn_repo to app_lazygit_core.ref_set(bn_repo, "refs/heads/main", bn_merge.id).repo
+    set bn_repo to app_lazygit_core.update_head(bn_repo, bn_merge.id).repo
+    expect app_lazygit_core.is_reachable(bn_repo, bn_c.id, bn_merge.id) to be yes
+    set bn_merged to app_lazygit_core.delete_branch(bn_repo, "side", no)
+    expect bn_merged.ok to be yes
+    app_lazygit_core.remove_repo(bn_root)
+end
+test "app-lazygit: rebase todo rejects duplicate commits and the base commit"
+    import app_lazygit_core
+    set rd_root to "/tmp/app-lazygit-test-todo-guard"
+    app_lazygit_core.remove_repo(rd_root)
+    set rd_repo to app_lazygit_core.init_repo(rd_root).repo
+    set rd_blob to app_lazygit_core.write_blob(rd_repo, "g\n")
+    set rd_repo to rd_blob.repo
+    set rd_tree to app_lazygit_core.write_tree(rd_repo, [{path: "g.txt", mode: "100644", id: rd_blob.id}])
+    set rd_repo to rd_tree.repo
+    set rd_a to app_lazygit_core.write_commit(rd_repo, rd_tree.id, [], "Ada", "a", 1000)
+    set rd_repo to rd_a.repo
+    set rd_b to app_lazygit_core.write_commit(rd_repo, rd_tree.id, [rd_a.id], "Ada", "b", 2000)
+    set rd_repo to rd_b.repo
+    set rd_c to app_lazygit_core.write_commit(rd_repo, rd_tree.id, [rd_b.id], "Ada", "c", 3000)
+    set rd_repo to rd_c.repo
+    set rd_repo to app_lazygit_core.ref_set(rd_repo, "refs/heads/main", rd_c.id).repo
+    set rd_repo to app_lazygit_core.update_head(rd_repo, rd_c.id).repo
+    set rd_dup to app_lazygit_core.plan_rebase(rd_repo, "", [{action: "pick", id: rd_a.id, message: "", hash: "", line: 1}, {action: "pick", id: rd_a.id, message: "", hash: "", line: 2}])
+    expect rd_dup.ok to be no
+    expect contains(rd_dup.message, "more than once") to be yes
+    set rd_base to app_lazygit_core.plan_rebase(rd_repo, app_lazygit_core.short_id(rd_a.id), [{action: "pick", id: rd_a.id, message: "", hash: "", line: 1}])
+    expect rd_base.ok to be no
+    expect contains(rd_base.message, "base commit") to be yes
+    set rd_good to app_lazygit_core.plan_rebase(rd_repo, "", [{action: "pick", id: rd_a.id, message: "", hash: "", line: 1}, {action: "pick", id: rd_b.id, message: "", hash: "", line: 2}])
+    expect rd_good.ok to be yes
+    expect length(rd_good.groups) to be 2
+    set rd_exec to app_lazygit_core.execute_rebase(rd_repo, "", "pick " + app_lazygit_core.short_id(rd_a.id) + "\npick " + app_lazygit_core.short_id(rd_a.id), "", "Ada", 9000)
+    expect rd_exec.ok to be no
+    expect contains(rd_exec.message, "more than once") to be yes
+    app_lazygit_core.remove_repo(rd_root)
+end
+test "app-lazygit: load rejects corrupt refs and index and normalizes rebase state"
+    import app_lazygit_core
+    set lc_root to "/tmp/app-lazygit-test-load-guard"
+    app_lazygit_core.remove_repo(lc_root)
+    set lc_repo to app_lazygit_core.init_repo(lc_root).repo
+    set lc_paths to lc_repo.paths
+    files.write(lc_paths.refs_path, "[5]")
+    set lc_bad_ref to app_lazygit_core.load_repo(lc_root)
+    expect lc_bad_ref.ok to be no
+    expect contains(lc_bad_ref.message, "Invalid refs file") to be yes
+    files.write(lc_paths.refs_path, "[{\"name\": \"refs/heads/main\", \"id\": \"abc\"}, {\"name\": \"refs/heads/main\", \"id\": \"def\"}]")
+    set lc_dup_ref to app_lazygit_core.load_repo(lc_root)
+    expect lc_dup_ref.ok to be no
+    expect contains(lc_dup_ref.message, "duplicate name") to be yes
+    files.write(lc_paths.refs_path, "[]")
+    files.write(lc_paths.index_path, "[{\"path\": \"a\", \"mode\": \"999999\", \"id\": \"abc\"}]")
+    set lc_bad_mode to app_lazygit_core.load_repo(lc_root)
+    expect lc_bad_mode.ok to be no
+    expect contains(lc_bad_mode.message, "Invalid index file") to be yes
+    files.write(lc_paths.index_path, "[{\"path\": \"a\", \"mode\": \"100644\", \"id\": \"abc\"}, {\"path\": \"a\", \"mode\": \"100644\", \"id\": \"def\"}]")
+    set lc_dup_index to app_lazygit_core.load_repo(lc_root)
+    expect lc_dup_index.ok to be no
+    expect contains(lc_dup_index.message, "duplicate path") to be yes
+    files.write(lc_paths.index_path, "[]")
+    files.write(lc_paths.rebase_path, "[1, 2]")
+    set lc_loaded to app_lazygit_core.load_repo(lc_root)
+    expect lc_loaded.ok to be yes
+    expect lc_loaded.repo.rebase.active to be no
+    expect lc_loaded.repo.rebase.paused to be no
+    set lc_default to app_lazygit_core.normalize_rebase_state(nothing)
+    expect lc_default.active to be no
+    expect length(lc_default.mapping) to be 0
+    expect length(lc_default.todo) to be 0
+    set lc_record to app_lazygit_core.normalize_rebase_state({active: yes, ref: "refs/heads/main", step: 2.9, todo: [], mapping: [], message: "paused"})
+    expect lc_record.active to be yes
+    expect lc_record.ref to be "refs/heads/main"
+    expect lc_record.step to be 2
+    expect lc_record.message to be "paused"
+    app_lazygit_core.remove_repo(lc_root)
+end
+test "app-lazygit: fsck flags malformed and duplicate refs and index entries"
+    import app_lazygit_core
+    set fg_root to "/tmp/app-lazygit-test-fsck-guard"
+    app_lazygit_core.remove_repo(fg_root)
+    set fg_repo to app_lazygit_core.init_repo(fg_root).repo
+    set fg_blob to app_lazygit_core.write_blob(fg_repo, "fg\n")
+    set fg_repo to fg_blob.repo
+    set fg_tree to app_lazygit_core.write_tree(fg_repo, [{path: "f.txt", mode: "100644", id: fg_blob.id}])
+    set fg_repo to fg_tree.repo
+    set fg_commit to app_lazygit_core.write_commit(fg_repo, fg_tree.id, [], "Ada", "base", 1000)
+    set fg_repo to fg_commit.repo
+    set fg_repo to app_lazygit_core.ref_set(fg_repo, "refs/heads/main", fg_commit.id).repo
+    set fg_repo to app_lazygit_core.update_head(fg_repo, fg_commit.id).repo
+    expect app_lazygit_core.fsck_repo(fg_repo).ok to be yes
+    set fg_dup_ref_repo to fg_repo
+    set fg_dup_ref_repo.refs to [{name: "refs/heads/main", id: fg_commit.id}, {name: "refs/heads/main", id: fg_commit.id}]
+    set fg_dup_ref to app_lazygit_core.fsck_repo(fg_dup_ref_repo)
+    expect fg_dup_ref.ok to be no
+    expect contains(join(fg_dup_ref.issues, "\n"), "Duplicate ref name") to be yes
+    set fg_bad_ref_repo to fg_repo
+    set fg_bad_ref_repo.refs to [{name: "refs/heads/main", id: fg_commit.id}, 5]
+    set fg_bad_ref to app_lazygit_core.fsck_repo(fg_bad_ref_repo)
+    expect fg_bad_ref.ok to be no
+    expect contains(join(fg_bad_ref.issues, "\n"), "Invalid ref entry") to be yes
+    set fg_dup_index_repo to fg_repo
+    set fg_dup_index_repo.index to [{path: "f.txt", mode: "100644", id: fg_blob.id}, {path: "f.txt", mode: "100644", id: fg_blob.id}]
+    set fg_dup_index to app_lazygit_core.fsck_repo(fg_dup_index_repo)
+    expect fg_dup_index.ok to be no
+    expect contains(join(fg_dup_index.issues, "\n"), "Duplicate index path") to be yes
+    set fg_bad_todo_repo to fg_repo
+    set fg_bad_todo_repo.rebase to {active: yes, ref: "refs/heads/main", original_head: fg_commit.id, base: "", head: fg_commit.id, paused: no, step: 1, mapping: [], todo: [5], message: ""}
+    set fg_bad_todo to app_lazygit_core.fsck_repo(fg_bad_todo_repo)
+    expect fg_bad_todo.ok to be no
+    expect contains(join(fg_bad_todo.issues, "\n"), "Rebase todo entry must be an object") to be yes
+    app_lazygit_core.remove_repo(fg_root)
+end
+test "app-lazygit: TUI windowing keeps the selection visible within page size"
+    import app_lazygit_core
+    set tw_far to app_lazygit_core.window_range(9, 10, 3)
+    expect tw_far.start to be 7
+    expect tw_far.finish to be 10
+    set tw_mid to app_lazygit_core.window_range(5, 10, 3)
+    expect tw_mid.start to be 3
+    expect tw_mid.finish to be 6
+    set tw_top to app_lazygit_core.window_range(0, 10, 3)
+    expect tw_top.start to be 0
+    expect tw_top.finish to be 3
+    set tw_small to app_lazygit_core.window_range(1, 2, 5)
+    expect tw_small.start to be 0
+    expect tw_small.finish to be 2
+    set tw_empty to app_lazygit_core.window_range(3, 0, 4)
+    expect tw_empty.start to be 0
+    expect tw_empty.finish to be 0
+    set tw_default to app_lazygit_core.window_range(4, 10, 0)
+    expect tw_default.start to be 0
+    expect tw_default.finish to be 10
+    set tw_root to "/tmp/app-lazygit-test-window"
+    app_lazygit_core.remove_repo(tw_root)
+    set tw_repo to app_lazygit_core.init_repo(tw_root).repo
+    set tw_blob to app_lazygit_core.write_blob(tw_repo, "w\n")
+    set tw_repo to tw_blob.repo
+    set tw_tree to app_lazygit_core.write_tree(tw_repo, [{path: "w.txt", mode: "100644", id: tw_blob.id}])
+    set tw_repo to tw_tree.repo
+    set tw_parent to nothing
+    set tw_subjects to ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+    set tw_time to 1000
+    set tw_last to nothing
+    for each tw_subject in tw_subjects
+        set tw_parents to []
+        if tw_parent is not nothing then
+            set tw_parents to [tw_parent]
+        end
+        set tw_written to app_lazygit_core.write_commit(tw_repo, tw_tree.id, tw_parents, "Ada", tw_subject, tw_time)
+        set tw_repo to tw_written.repo
+        set tw_parent to tw_written.id
+        set tw_last to tw_written.id
+        set tw_time to tw_time + 1000
+    end
+    set tw_repo to app_lazygit_core.ref_set(tw_repo, "refs/heads/main", tw_last).repo
+    set tw_repo to app_lazygit_core.update_head(tw_repo, tw_last).repo
+    set tw_state to app_lazygit_core.initial_state(2)
+    set tw_state to app_lazygit_core.set_selected(tw_state, "commits", 5)
+    set tw_panel to app_lazygit_core.render_commits_panel(tw_repo, tw_state)
+    set tw_panel_text to join(tw_panel, "\n")
+    expect contains(tw_panel_text, "bravo") to be yes
+    expect contains(tw_panel_text, "alpha") to be yes
+    expect contains(tw_panel_text, "foxtrot") to be no
+    expect contains(tw_panel_text, "charlie") to be no
+    set tw_screen to app_lazygit_core.render_screen(tw_repo, tw_state)
+    expect contains(tw_screen, "bravo") to be yes
+    expect contains(tw_screen, "foxtrot") to be no
+    set tw_g to app_lazygit_core.apply_key(tw_repo, tw_state, "g")
+    expect tw_g.state.commit_selected to be 0
+    set tw_g_panel to app_lazygit_core.render_commits_panel(tw_g.repo, tw_g.state)
+    expect contains(join(tw_g_panel, "\n"), "foxtrot") to be yes
+    expect contains(join(tw_g_panel, "\n"), "alpha") to be no
+    app_lazygit_core.remove_repo(tw_root)
+end
+test "app-lazygit: CLI enforces path safety and merge-aware branch deletion"
+    import app_lazygit_core
+    set cg_root to "tests/fixtures/wt1"
+    app_lazygit_core.remove_repo(cg_root)
+    set cg_repo to app_lazygit_core.init_repo(cg_root).repo
+    set cg_blob to app_lazygit_core.write_blob(cg_repo, "cg\n")
+    set cg_repo to cg_blob.repo
+    set cg_tree to app_lazygit_core.write_tree(cg_repo, [{path: "cg.txt", mode: "100644", id: cg_blob.id}])
+    set cg_repo to cg_tree.repo
+    set cg_a to app_lazygit_core.write_commit(cg_repo, cg_tree.id, [], "Ada", "a", 1000)
+    set cg_repo to cg_a.repo
+    set cg_repo to app_lazygit_core.ref_set(cg_repo, "refs/heads/main", cg_a.id).repo
+    set cg_repo to app_lazygit_core.update_head(cg_repo, cg_a.id).repo
+    set cg_repo to app_lazygit_core.create_branch(cg_repo, "side").repo
+    set cg_b to app_lazygit_core.write_commit(cg_repo, cg_tree.id, [cg_a.id], "Ada", "b", 2000)
+    set cg_repo to cg_b.repo
+    set cg_repo to app_lazygit_core.ref_set(cg_repo, "refs/heads/main", cg_b.id).repo
+    set cg_repo to app_lazygit_core.update_head(cg_repo, cg_b.id).repo
+    set cg_c to app_lazygit_core.write_commit(cg_repo, cg_tree.id, [cg_a.id], "Ada", "c", 3000)
+    set cg_repo to cg_c.repo
+    set cg_repo to app_lazygit_core.ref_set(cg_repo, "refs/heads/side", cg_c.id).repo
+    app_lazygit_core.save_repo(cg_repo)
+    set cg_traversal to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "stage", "../escape.txt"]))
+    expect cg_traversal.ok to be no
+    expect contains(cg_traversal.message, "dot segments") to be yes
+    set cg_unmerged to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "branch-delete", "side"]))
+    expect cg_unmerged.ok to be no
+    expect contains(cg_unmerged.message, "not fully merged") to be yes
+    set cg_forced to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "branch-delete", "side", "--force"]))
+    expect cg_forced.ok to be yes
+    expect contains(cg_forced.output, "Deleted branch side") to be yes
+    set cg_reloaded to app_lazygit_core.load_repo(cg_root).repo
+    expect app_lazygit_core.ref_get(cg_reloaded, "refs/heads/side").id is nothing to be yes
+    expect app_lazygit_core.fsck_repo(cg_reloaded).ok to be yes
+    app_lazygit_core.remove_repo(cg_root)
+end
+test "app-lazygit: hidden files and directories are tracked and stage-all includes them"
+    import app_lazygit_core
+    set hd_root to "tests/fixtures/hidden"
+    set hd_env to "tests/fixtures/hidden/.env"
+    set hd_ignore to "tests/fixtures/hidden/.gitignore"
+    set hd_inner to "tests/fixtures/hidden/.hidden-dir/inner.txt"
+    set hd_keep to "tests/fixtures/hidden/.hidden-dir/.keep"
+    if files.exists(hd_env) then
+        files.delete(hd_env)
+    end
+    if files.exists(hd_ignore) then
+        files.delete(hd_ignore)
+    end
+    if files.exists(hd_inner) then
+        files.delete(hd_inner)
+    end
+    app_lazygit_core.remove_repo(hd_root)
+    set hd_repo to app_lazygit_core.init_repo(hd_root).repo
+    files.write(hd_env, "SECRET=1\n")
+    files.write(hd_ignore, "*.tmp\n")
+    files.write(hd_inner, "hidden\n")
+    set hd_repo to app_lazygit_core.load_repo(hd_root).repo
+    set hd_status to app_lazygit_core.status(hd_repo)
+    expect contains(hd_status.untracked, ".env") to be yes
+    expect contains(hd_status.untracked, ".gitignore") to be yes
+    expect contains(hd_status.untracked, ".hidden-dir/inner.txt") to be yes
+    set hd_explicit to app_lazygit_core.stage_file(hd_repo, ".env")
+    expect hd_explicit.ok to be yes
+    app_lazygit_core.save_repo(hd_explicit.repo)
+    set hd_reloaded to app_lazygit_core.load_repo(hd_root).repo
+    set hd_reloaded_status to app_lazygit_core.status(hd_reloaded)
+    expect length(hd_reloaded_status.unstaged) to be 0
+    expect hd_reloaded_status.staged[0].path to be ".env"
+    set hd_all to app_lazygit_core.stage_all(hd_reloaded)
+    expect hd_all.ok to be yes
+    expect hd_all.count to be 4
+    expect app_lazygit_core.index_lookup(hd_all.repo, ".env").id is nothing to be no
+    set hd_commit to app_lazygit_core.commit_index(hd_all.repo, "hidden files", "Ada", 1000)
+    expect hd_commit.ok to be yes
+    app_lazygit_core.save_repo(hd_commit.repo)
+    set hd_after to app_lazygit_core.load_repo(hd_root).repo
+    expect app_lazygit_core.status(hd_after).clean to be yes
+    set hd_restage to app_lazygit_core.stage_all(hd_after)
+    expect hd_restage.count to be 4
+    expect app_lazygit_core.status(hd_restage.repo).clean to be yes
+    app_lazygit_core.remove_repo(hd_root)
+    files.delete(hd_env)
+    files.delete(hd_ignore)
+    files.delete(hd_inner)
+    if not files.exists(hd_keep) then
+        files.write(hd_keep, "")
+    end
+end
+test "app-lazygit: checkout rejects blobs and resolves short commit ids"
+    import app_lazygit_core
+    set co_root to "/tmp/app-lazygit-test-checkout-validation"
+    app_lazygit_core.remove_repo(co_root)
+    set co_repo to app_lazygit_core.init_repo(co_root).repo
+    set co_blob to app_lazygit_core.write_blob(co_repo, "checkout\n")
+    set co_repo to co_blob.repo
+    set co_tree to app_lazygit_core.write_tree(co_repo, [{path: "f.txt", mode: "100644", id: co_blob.id}])
+    set co_repo to co_tree.repo
+    set co_commit to app_lazygit_core.write_commit(co_repo, co_tree.id, [], "Ada", "checkout base", 1000)
+    set co_repo to co_commit.repo
+    set co_repo to app_lazygit_core.ref_set(co_repo, "refs/heads/main", co_commit.id).repo
+    set co_repo to app_lazygit_core.update_head(co_repo, co_commit.id).repo
+    set co_bad_blob to app_lazygit_core.checkout_ref(co_repo, co_blob.id)
+    expect co_bad_blob.ok to be no
+    expect contains(co_bad_blob.message, "not a commit") to be yes
+    expect app_lazygit_core.head_ref(co_repo) to be "refs/heads/main"
+    expect app_lazygit_core.fsck_repo(co_repo).ok to be yes
+    set co_bad_tree to app_lazygit_core.checkout_ref(co_repo, co_tree.id)
+    expect co_bad_tree.ok to be no
+    expect app_lazygit_core.fsck_repo(co_repo).ok to be yes
+    set co_short to app_lazygit_core.checkout_ref(co_repo, app_lazygit_core.short_id(co_commit.id))
+    expect co_short.ok to be yes
+    expect app_lazygit_core.head_commit(co_short.repo).id to be co_commit.id
+    expect app_lazygit_core.head_ref(co_short.repo) to be co_commit.id
+    expect app_lazygit_core.fsck_repo(co_short.repo).ok to be yes
+    app_lazygit_core.remove_repo(co_root)
+end
+test "app-lazygit: recreating an existing branch keeps the original tip"
+    import app_lazygit_core
+    set rb_root to "/tmp/app-lazygit-test-recreate-branch"
+    app_lazygit_core.remove_repo(rb_root)
+    set rb_repo to app_lazygit_core.init_repo(rb_root).repo
+    set rb_blob to app_lazygit_core.write_blob(rb_repo, "rb\n")
+    set rb_repo to rb_blob.repo
+    set rb_tree to app_lazygit_core.write_tree(rb_repo, [{path: "rb.txt", mode: "100644", id: rb_blob.id}])
+    set rb_repo to rb_tree.repo
+    set rb_a to app_lazygit_core.write_commit(rb_repo, rb_tree.id, [], "Ada", "a", 1000)
+    set rb_repo to rb_a.repo
+    set rb_b to app_lazygit_core.write_commit(rb_repo, rb_tree.id, [rb_a.id], "Ada", "b", 2000)
+    set rb_repo to rb_b.repo
+    set rb_repo to app_lazygit_core.ref_set(rb_repo, "refs/heads/main", rb_b.id).repo
+    set rb_repo to app_lazygit_core.update_head(rb_repo, rb_b.id).repo
+    set rb_feature to app_lazygit_core.create_branch(rb_repo, "feature")
+    expect rb_feature.ok to be yes
+    set rb_repo to rb_feature.repo
+    set rb_repo to app_lazygit_core.update_head(rb_repo, rb_a.id).repo
+    set rb_again to app_lazygit_core.create_branch(rb_repo, "feature")
+    expect rb_again.ok to be no
+    expect contains(rb_again.message, "already exists") to be yes
+    expect app_lazygit_core.ref_get(rb_again.repo, "refs/heads/feature").id to be rb_b.id
+    expect app_lazygit_core.fsck_repo(rb_again.repo).ok to be yes
+    app_lazygit_core.remove_repo(rb_root)
+end
+test "app-lazygit: metadata read and init write failures return structured errors"
+    import app_lazygit_core
+    set mi_root to "tests/fixtures/meta-io"
+    set mi_loaded to app_lazygit_core.load_repo(mi_root)
+    expect mi_loaded.ok to be no
+    expect contains(mi_loaded.message, "Cannot read head file") to be yes
+    set mi_blocker to "tests/fixtures/meta-io/blocker"
+    if files.exists(mi_blocker) then
+        files.delete(mi_blocker)
+    end
+    files.write(mi_blocker, "not a directory\n")
+    set mi_bad_root to "tests/fixtures/meta-io/blocker/repo"
+    set mi_init to app_lazygit_core.init_repo(mi_bad_root)
+    expect mi_init.ok to be no
+    expect contains(mi_init.message, "Cannot initialize repository") to be yes
+    files.delete(mi_blocker)
+end
+test "app-lazygit: TUI restages disk edits and refresh reloads the work tree"
+    import app_lazygit_core
+    set sr_root to "tests/fixtures/wt1"
+    set sr_file to "tests/fixtures/wt1/rescan.txt"
+    set sr_keep to "tests/fixtures/wt1/.keep"
+    set sr_extra_one to "tests/fixtures/wt1/one.txt"
+    set sr_extra_two to "tests/fixtures/wt1/sub-two.txt"
+    set sr_space_one to "tests/fixtures/wt1/space-one.txt"
+    set sr_space_two to "tests/fixtures/wt1/space-two.txt"
+    if files.exists(sr_keep) then
+        files.delete(sr_keep)
+    end
+    if files.exists(sr_file) then
+        files.delete(sr_file)
+    end
+    if files.exists(sr_extra_one) then
+        files.delete(sr_extra_one)
+    end
+    if files.exists(sr_extra_two) then
+        files.delete(sr_extra_two)
+    end
+    if files.exists(sr_space_one) then
+        files.delete(sr_space_one)
+    end
+    if files.exists(sr_space_two) then
+        files.delete(sr_space_two)
+    end
+    app_lazygit_core.remove_repo(sr_root)
+    set sr_repo to app_lazygit_core.init_repo(sr_root).repo
+    files.write(sr_file, "one\n")
+    set sr_repo to app_lazygit_core.load_repo(sr_root).repo
+    set sr_repo to app_lazygit_core.stage_file(sr_repo, "rescan.txt").repo
+    set sr_commit to app_lazygit_core.commit_index(sr_repo, "rescan base", "Ada", 1000)
+    set sr_repo to sr_commit.repo
+    app_lazygit_core.save_repo(sr_repo)
+    set sr_repo to app_lazygit_core.load_repo(sr_root).repo
+    files.write(sr_file, "two\n")
+    set sr_state to app_lazygit_core.initial_state(5)
+    set sr_stage to app_lazygit_core.apply_key(sr_repo, sr_state, " ")
+    expect sr_stage.changed to be yes
+    expect app_lazygit_core.index_lookup(sr_stage.repo, "rescan.txt").id to be app_lazygit_core.blob_id_for("two\n")
+    app_lazygit_core.save_repo(sr_stage.repo)
+    set sr_refresh to app_lazygit_core.apply_key(sr_stage.repo, sr_stage.state, "r")
+    expect contains(sr_refresh.state.message, "Refreshed") to be yes
+    expect app_lazygit_core.index_lookup(sr_refresh.repo, "rescan.txt").id to be app_lazygit_core.blob_id_for("two\n")
+    expect length(app_lazygit_core.status(sr_refresh.repo).unstaged) to be 0
+    expect app_lazygit_core.status_rows(sr_refresh.repo)[0].kind to be "staged"
+    files.write(sr_file, "three\n")
+    set sr_refresh_two to app_lazygit_core.apply_key(sr_refresh.repo, sr_refresh.state, "r")
+    expect app_lazygit_core.status(sr_refresh_two.repo).unstaged[0].change to be "modified"
+    expect app_lazygit_core.index_lookup(sr_refresh_two.repo, "rescan.txt").id to be app_lazygit_core.blob_id_for("two\n")
+    app_lazygit_core.remove_repo(sr_root)
+    files.delete(sr_file)
+    if not files.exists(sr_keep) then
+        files.write(sr_keep, "")
+    end
+end
+test "app-lazygit: diff scrolling is wired and bare stage commands show usage"
+    import app_lazygit_core
+    set df_root to "tests/fixtures/diff"
+    set df_file to "tests/fixtures/diff/big.txt"
+    set df_keep to "tests/fixtures/diff/.keep"
+    if files.exists(df_keep) then
+        files.delete(df_keep)
+    end
+    if files.exists(df_file) then
+        files.delete(df_file)
+    end
+    set df_old to []
+    set df_new to []
+    set df_idx to 1
+    while df_idx <= 20
+        set df_number to to_text(df_idx)
+        if df_idx < 10 then
+            set df_number to "0" + df_number
+        end
+        set df_old to push(df_old, "old-line-" + df_number)
+        set df_new to push(df_new, "new-line-" + df_number)
+        set df_idx to df_idx + 1
+    end
+    app_lazygit_core.remove_repo(df_root)
+    set df_repo to app_lazygit_core.init_repo(df_root).repo
+    files.write(df_file, join(df_old, "\n") + "\n")
+    set df_repo to app_lazygit_core.load_repo(df_root).repo
+    set df_stage to app_lazygit_core.stage_file(df_repo, "big.txt")
+    set df_repo to df_stage.repo
+    set df_commit to app_lazygit_core.commit_index(df_repo, "diff base", "Ada", 1000)
+    set df_repo to df_commit.repo
+    app_lazygit_core.save_repo(df_repo)
+    set df_repo to app_lazygit_core.load_repo(df_root).repo
+    files.write(df_file, join(df_new, "\n") + "\n")
+    set df_repo to app_lazygit_core.load_repo(df_root).repo
+    set df_diff to app_lazygit_core.diff_for_path(df_repo, "big.txt")
+    expect length(df_diff) to be 40
+    set df_state to app_lazygit_core.initial_state(10)
+    set df_view to app_lazygit_core.render_status_panel(df_repo, df_state)
+    set df_view_text to join(df_view, "\n")
+    expect contains(df_view_text, "+ new-line-05") to be yes
+    set df_scrolled to app_lazygit_core.initial_state(10)
+    set df_scrolled.diff_scroll to 20
+    set df_scroll_view to app_lazygit_core.render_status_panel(df_repo, df_scrolled)
+    set df_scroll_text to join(df_scroll_view, "\n")
+    expect contains(df_scroll_text, "+ new-line-11") to be yes
+    expect contains(df_scroll_text, "+ new-line-05") to be no
+    set df_key_down to app_lazygit_core.apply_key(df_repo, df_state, "]")
+    expect df_key_down.state.diff_scroll to be 10
+    set df_key_up to app_lazygit_core.apply_key(df_key_down.repo, df_key_down.state, "[")
+    expect df_key_up.state.diff_scroll to be 0
+    set df_bare_stage to app_lazygit_core.apply_line(df_repo, df_state, "stage")
+    expect df_bare_stage.changed to be no
+    expect contains(df_bare_stage.state.message, "Stage needs a path") to be yes
+    set df_bare_unstage to app_lazygit_core.apply_line(df_repo, df_state, "unstage")
+    expect df_bare_unstage.changed to be no
+    expect contains(df_bare_unstage.state.message, "Unstage needs a path") to be yes
+    app_lazygit_core.remove_repo(df_root)
+    files.delete(df_file)
+    if not files.exists(df_keep) then
+        files.write(df_keep, "")
+    end
 end

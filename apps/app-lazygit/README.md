@@ -17,14 +17,25 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 - Stage/unstage by path, stage everything, unstage to HEAD, and commit.
 - Amend the tip commit while preserving its parents.
 - Branch creation, checkout, deletion, HEAD protection, and `--force` detach.
+- Git-style branch-name validation; deletion refuses branches whose tip is not
+  reachable from HEAD unless `--force` is supplied, and merge parents count as
+  merged.
+- Path containment: absolute paths, `..`/`.` segments, empty segments, and
+  backslashes are rejected before a path is joined to the work tree, and only
+  regular/executable file modes (`100644`/`100755`) are accepted.
 - Commit graph with lane prefixes, branch labels, merge parents, and JSON output.
 - Interactive rebase planner with `pick`, `reword`, `edit`, `squash`, `fixup`,
   and `drop`; paused `edit` steps support `continue` and `abort`.
-- Rebase rejects a base that is not on the first-parent history of HEAD.
+- Rebase rejects a base that is not on the first-parent history of HEAD, a todo
+  that repeats a commit, and a todo that includes the base commit itself.
 - Repository integrity checking (`fsck`) for objects, refs, HEAD, index, and
-  paused rebase state.
+  paused rebase state, including duplicate ref names/index paths and malformed
+  entries.
+- Metadata loading rejects corrupt or duplicate refs and index entries with a
+  descriptive error, and normalizes missing rebase fields to an inactive state.
 - Atomic metadata saves through temporary files and renames.
-- Line-oriented TUI panels for status, commits, branches, and rebase.
+- Line-oriented TUI panels for status, commits, branches, and rebase, with
+  page-sized windows that keep the selected row visible.
 - CLI commands for init, status, log/graph, stage, unstage, commit, amend,
   branches, checkout, todo, rebase, fsck, and a one-frame TUI.
 

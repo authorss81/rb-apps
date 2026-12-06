@@ -22,6 +22,9 @@ module LazyGit
 
     constant MODE_FILE to "100644"
     constant MODE_EXEC to "100755"
+    constant MODES to [MODE_FILE, MODE_EXEC]
+
+    constant APP_METADATA_NAMES to [".app-lazygit-objects", ".app-lazygit-refs", ".app-lazygit-head", ".app-lazygit-index", ".app-lazygit-rebase"]
 
     constant PANELS to ["status", "commits", "branches", "rebase"]
     constant REBASE_ACTIONS to ["pick", "reword", "edit", "squash", "fixup", "drop"]
@@ -337,24 +340,56 @@ module LazyGit
         give back hash_sha256(object_payload(object_id__obj))
     end
 
+    to mode_valid(mode_valid__mode)
+        if not is_text(mode_valid__mode) then
+            give back no
+        end
+        give back mode_valid__mode is in MODES
+    end
+
+    // Reject absolute paths, empty segments, dot segments, and backslashes so a
+    // repository path can never escape the work tree when it is joined to root.
+    to safe_repo_path(safe_repo_path__value)
+        if not is_text(safe_repo_path__value) then
+            give back {ok: no, path: "", message: "Path must be text."}
+        end
+        set safe_repo_path__clean to trim(safe_repo_path__value)
+        if safe_repo_path__clean is "" then
+            give back {ok: no, path: "", message: "Path must not be empty."}
+        end
+        if starts_with(safe_repo_path__clean, "/") or ends_with(safe_repo_path__clean, "/") then
+            give back {ok: no, path: safe_repo_path__clean, message: "Path must be relative and file-like: " + safe_repo_path__clean}
+        end
+        if contains(safe_repo_path__clean, "\\") then
+            give back {ok: no, path: safe_repo_path__clean, message: "Path must use forward slashes: " + safe_repo_path__clean}
+        end
+        for each safe_repo_path__part in text.split(safe_repo_path__clean, "/")
+            if safe_repo_path__part is "" then
+                give back {ok: no, path: safe_repo_path__clean, message: "Path must not contain empty segments: " + safe_repo_path__clean}
+            end
+            if safe_repo_path__part is "." or safe_repo_path__part is ".." then
+                give back {ok: no, path: safe_repo_path__clean, message: "Path must not contain dot segments: " + safe_repo_path__clean}
+            end
+        end
+        give back {ok: yes, path: safe_repo_path__clean, message: ""}
+    end
+
     to tree_entry_valid(tree_entry_valid__entry)
         if not is_record(tree_entry_valid__entry) then
             give back {ok: no, message: "Tree entry must be an object."}
         end
-        if is_blank_text(tree_entry_valid__entry.path) then
-            give back {ok: no, message: "Tree entry needs a non-empty path."}
-        end
-        if starts_with(tree_entry_valid__entry.path, "/") or ends_with(tree_entry_valid__entry.path, "/") then
-            give back {ok: no, message: "Tree entry path must not start or end with a slash: " + tree_entry_valid__entry.path}
-        end
-        if contains(tree_entry_valid__entry.path, "..") then
-            give back {ok: no, message: "Tree entry path must not contain dot segments: " + tree_entry_valid__entry.path}
+        set tree_entry_valid__path to safe_repo_path(tree_entry_valid__entry.path)
+        if tree_entry_valid__path.ok is no then
+            give back {ok: no, message: tree_entry_valid__path.message}
         end
         if is_blank_text(tree_entry_valid__entry.id) then
             give back {ok: no, message: "Tree entry needs an object id: " + tree_entry_valid__entry.path}
         end
         if is_blank_text(tree_entry_valid__entry.mode) then
             give back {ok: no, message: "Tree entry needs a mode: " + tree_entry_valid__entry.path}
+        end
+        if not mode_valid(tree_entry_valid__entry.mode) then
+            give back {ok: no, message: "Tree entry has an unsupported mode: " + tree_entry_valid__entry.mode}
         end
         give back {ok: yes, message: ""}
     end
@@ -731,11 +766,19 @@ module LazyGit
 
     // ---- work tree and index -----------------------------------------------
 
-    to should_ignore(should_ignore__name)
+    // Ignore only the repository metadata files at the work-tree root. Hidden
+    // user files such as .gitignore, .env, and .github/ are normal content.
+    to should_ignore(should_ignore__name, should_ignore__prefix)
         if not is_text(should_ignore__name) then
             give back yes
         end
-        if starts_with(should_ignore__name, ".") then
+        if should_ignore__prefix is not "" then
+            give back no
+        end
+        if should_ignore__name is in APP_METADATA_NAMES then
+            give back yes
+        end
+        if starts_with(should_ignore__name, ".app-lazygit") and ends_with(should_ignore__name, ".tmp") then
             give back yes
         end
         give back no
@@ -754,7 +797,7 @@ module LazyGit
                 give back {ok: no, files: scan_directory__result, message: "Cannot list directory " + scan_directory__item.dir + ": " + scan_directory__problem.message}
             end
             for each scan_directory__name in sort(scan_directory__names)
-                if should_ignore(scan_directory__name) is no then
+                if should_ignore(scan_directory__name, scan_directory__item.prefix) is no then
                     set scan_directory__full to join_path(scan_directory__item.dir, scan_directory__name)
                     if is_directory(scan_directory__full) then
                         set scan_directory__stack to push(scan_directory__stack, {dir: scan_directory__full, prefix: scan_directory__item.prefix + scan_directory__name + "/"})
@@ -778,6 +821,16 @@ module LazyGit
             give back {ok: no, files: [], message: "Work tree directory does not exist: " + load_worktree__root}
         end
         give back scan_directory(load_worktree__root, "", [])
+    end
+
+    to refresh_worktree(refresh_worktree__repo)
+        if is_directory(refresh_worktree__repo.root) then
+            set refresh_worktree__scanned to load_worktree(refresh_worktree__repo.root)
+            if refresh_worktree__scanned.ok is yes then
+                set refresh_worktree__repo.worktree to refresh_worktree__scanned.files
+            end
+        end
+        give back refresh_worktree__repo
     end
 
     to worktree_lookup(worktree_lookup__repo, worktree_lookup__path)
@@ -884,6 +937,7 @@ module LazyGit
     end
 
     to status(status__repo)
+        set status__repo to refresh_worktree(status__repo)
         set status__head_map to head_id_map(status__repo)
         set status__index_map to index_id_map(status__repo)
         set status__work_map to work_id_map(status__repo)
@@ -934,12 +988,13 @@ module LazyGit
     // ---- staging ------------------------------------------------------------
 
     to stage_blob(stage_blob__repo, stage_blob__path, stage_blob__content, stage_blob__mode)
-        if is_blank_text(stage_blob__path) then
-            give back {ok: no, repo: stage_blob__repo, id: "", entry: nothing, message: "Stage path must be non-empty text."}
+        set stage_blob__path_checked to safe_repo_path(stage_blob__path)
+        if stage_blob__path_checked.ok is no then
+            give back {ok: no, repo: stage_blob__repo, id: "", entry: nothing, message: stage_blob__path_checked.message}
         end
-        set stage_blob__clean_path to trim(stage_blob__path)
-        if starts_with(stage_blob__clean_path, "/") or ends_with(stage_blob__clean_path, "/") then
-            give back {ok: no, repo: stage_blob__repo, id: "", entry: nothing, message: "Stage path must be relative and file-like: " + stage_blob__path}
+        set stage_blob__clean_path to stage_blob__path_checked.path
+        if not is_blank_text(stage_blob__mode) and not mode_valid(stage_blob__mode) then
+            give back {ok: no, repo: stage_blob__repo, id: "", entry: nothing, message: "Unsupported file mode: " + stage_blob__mode}
         end
         set stage_blob__blob to write_blob(stage_blob__repo, stage_blob__content)
         if stage_blob__blob.ok is no then
@@ -956,11 +1011,20 @@ module LazyGit
     end
 
     to stage_delete(stage_delete__repo, stage_delete__path)
-        set stage_delete__repo.index to remove_entry(stage_delete__repo.index, stage_delete__path)
+        set stage_delete__path_checked to safe_repo_path(stage_delete__path)
+        if stage_delete__path_checked.ok is no then
+            give back {ok: no, repo: stage_delete__repo, id: "", entry: nothing, message: stage_delete__path_checked.message}
+        end
+        set stage_delete__repo.index to remove_entry(stage_delete__repo.index, stage_delete__path_checked.path)
         give back {ok: yes, repo: stage_delete__repo, id: "", entry: nothing, message: ""}
     end
 
     to stage_file(stage_file__repo, stage_file__path)
+        set stage_file__path_checked to safe_repo_path(stage_file__path)
+        if stage_file__path_checked.ok is no then
+            give back {ok: no, repo: stage_file__repo, id: "", entry: nothing, message: stage_file__path_checked.message}
+        end
+        set stage_file__path to stage_file__path_checked.path
         set stage_file__full to join_path(stage_file__repo.root, stage_file__path)
         if not files.exists(stage_file__full) then
             set stage_file__tracked to index_lookup(stage_file__repo, stage_file__path) is not nothing
@@ -988,6 +1052,7 @@ module LazyGit
         if not is_directory(stage_all__repo.root) then
             give back {ok: no, repo: stage_all__repo, count: 0, message: "Work tree directory does not exist: " + stage_all__repo.root}
         end
+        set stage_all__repo to refresh_worktree(stage_all__repo)
         set stage_all__entries to []
         set stage_all__count to 0
         for each stage_all__file in stage_all__repo.worktree
@@ -1106,6 +1171,93 @@ module LazyGit
 
     // ---- persistence --------------------------------------------------------
 
+    to valid_ref_entry(valid_ref_entry__entry)
+        if not is_record(valid_ref_entry__entry) then
+            give back {ok: no, message: "Ref entry must be an object."}
+        end
+        if not is_text(valid_ref_entry__entry.name) or trim(valid_ref_entry__entry.name) is "" then
+            give back {ok: no, message: "Ref entry needs a non-empty name."}
+        end
+        if not is_text(valid_ref_entry__entry.id) or trim(valid_ref_entry__entry.id) is "" then
+            give back {ok: no, message: "Ref entry needs a non-empty id: " + valid_ref_entry__entry.name}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to validate_refs(validate_refs__refs)
+        if not is_list(validate_refs__refs) then
+            give back {ok: no, message: "Refs file must hold a list."}
+        end
+        set validate_refs__names to []
+        for each validate_refs__ref in validate_refs__refs
+            set validate_refs__checked to valid_ref_entry(validate_refs__ref)
+            if validate_refs__checked.ok is no then
+                give back {ok: no, message: validate_refs__checked.message}
+            end
+            if validate_refs__ref.name is in validate_refs__names then
+                give back {ok: no, message: "Refs file lists a duplicate name: " + validate_refs__ref.name}
+            end
+            set validate_refs__names to push(validate_refs__names, validate_refs__ref.name)
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to validate_index(validate_index__index)
+        if not is_list(validate_index__index) then
+            give back {ok: no, message: "Index file must hold a list."}
+        end
+        set validate_index__paths to []
+        for each validate_index__entry in validate_index__index
+            set validate_index__checked to tree_entry_valid(validate_index__entry)
+            if validate_index__checked.ok is no then
+                give back {ok: no, message: "Invalid index entry: " + validate_index__checked.message}
+            end
+            if validate_index__entry.path is in validate_index__paths then
+                give back {ok: no, message: "Index file lists a duplicate path: " + validate_index__entry.path}
+            end
+            set validate_index__paths to push(validate_index__paths, validate_index__entry.path)
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to normalize_rebase_state(normalize_rebase_state__raw)
+        set normalize_rebase_state__out to inactive_rebase()
+        if not is_record(normalize_rebase_state__raw) then
+            give back normalize_rebase_state__out
+        end
+        if normalize_rebase_state__raw.active is yes then
+            set normalize_rebase_state__out.active to yes
+        end
+        if is_text(normalize_rebase_state__raw.ref) then
+            set normalize_rebase_state__out.ref to normalize_rebase_state__raw.ref
+        end
+        if is_text(normalize_rebase_state__raw.original_head) then
+            set normalize_rebase_state__out.original_head to normalize_rebase_state__raw.original_head
+        end
+        if is_text(normalize_rebase_state__raw.base) then
+            set normalize_rebase_state__out.base to normalize_rebase_state__raw.base
+        end
+        if is_text(normalize_rebase_state__raw.head) then
+            set normalize_rebase_state__out.head to normalize_rebase_state__raw.head
+        end
+        if normalize_rebase_state__raw.paused is yes then
+            set normalize_rebase_state__out.paused to yes
+        end
+        if is_number(normalize_rebase_state__raw.step) then
+            set normalize_rebase_state__out.step to floor(normalize_rebase_state__raw.step)
+        end
+        if is_list(normalize_rebase_state__raw.mapping) then
+            set normalize_rebase_state__out.mapping to normalize_rebase_state__raw.mapping
+        end
+        if is_list(normalize_rebase_state__raw.todo) then
+            set normalize_rebase_state__out.todo to normalize_rebase_state__raw.todo
+        end
+        if is_text(normalize_rebase_state__raw.message) then
+            set normalize_rebase_state__out.message to normalize_rebase_state__raw.message
+        end
+        give back normalize_rebase_state__out
+    end
+
     to serialize_objects(serialize_objects__repo)
         set serialize_objects__lines to []
         for each serialize_objects__item in serialize_objects__repo.objects
@@ -1164,22 +1316,33 @@ module LazyGit
         set load_repo__repo.objects to load_repo__objects
         set load_repo__refs to []
         if files.exists(load_repo__paths.refs_path) then
-            set load_repo__ref_text to trim(files.read(load_repo__paths.refs_path))
+            set load_repo__ref_text to ""
+            try
+                set load_repo__ref_text to trim(files.read(load_repo__paths.refs_path))
+            catch error of Error load_repo__ref_problem
+                give back {ok: no, repo: nothing, message: "Cannot read refs file: " + load_repo__ref_problem.message}
+            end
             if load_repo__ref_text is not "" then
                 try
                     set load_repo__refs to json.parse(load_repo__ref_text)
                 catch error
                     give back {ok: no, repo: nothing, message: "Refs file is not valid JSON."}
                 end
-                if not is_list(load_repo__refs) then
-                    give back {ok: no, repo: nothing, message: "Refs file must hold a list."}
+                set load_repo__refs_checked to validate_refs(load_repo__refs)
+                if load_repo__refs_checked.ok is no then
+                    give back {ok: no, repo: nothing, message: "Invalid refs file: " + load_repo__refs_checked.message}
                 end
             end
         end
         set load_repo__repo.refs to load_repo__refs
         set load_repo__head to DEFAULT_HEAD
         if files.exists(load_repo__paths.head_path) then
-            set load_repo__head_text to trim(files.read(load_repo__paths.head_path))
+            set load_repo__head_text to ""
+            try
+                set load_repo__head_text to trim(files.read(load_repo__paths.head_path))
+            catch error of Error load_repo__head_problem
+                give back {ok: no, repo: nothing, message: "Cannot read head file: " + load_repo__head_problem.message}
+            end
             if load_repo__head_text is not "" then
                 set load_repo__head to load_repo__head_text
             end
@@ -1187,22 +1350,33 @@ module LazyGit
         set load_repo__repo.head to load_repo__head
         set load_repo__index to []
         if files.exists(load_repo__paths.index_path) then
-            set load_repo__index_text to trim(files.read(load_repo__paths.index_path))
+            set load_repo__index_text to ""
+            try
+                set load_repo__index_text to trim(files.read(load_repo__paths.index_path))
+            catch error of Error load_repo__index_problem
+                give back {ok: no, repo: nothing, message: "Cannot read index file: " + load_repo__index_problem.message}
+            end
             if load_repo__index_text is not "" then
                 try
                     set load_repo__index to json.parse(load_repo__index_text)
                 catch error
                     give back {ok: no, repo: nothing, message: "Index file is not valid JSON."}
                 end
-                if not is_list(load_repo__index) then
-                    give back {ok: no, repo: nothing, message: "Index file must hold a list."}
+                set load_repo__index_checked to validate_index(load_repo__index)
+                if load_repo__index_checked.ok is no then
+                    give back {ok: no, repo: nothing, message: "Invalid index file: " + load_repo__index_checked.message}
                 end
             end
         end
         set load_repo__repo.index to load_repo__index
         set load_repo__rebase to inactive_rebase()
         if files.exists(load_repo__paths.rebase_path) then
-            set load_repo__rebase_text to trim(files.read(load_repo__paths.rebase_path))
+            set load_repo__rebase_text to ""
+            try
+                set load_repo__rebase_text to trim(files.read(load_repo__paths.rebase_path))
+            catch error of Error load_repo__rebase_problem
+                give back {ok: no, repo: nothing, message: "Cannot read rebase file: " + load_repo__rebase_problem.message}
+            end
             if load_repo__rebase_text is not "" then
                 try
                     set load_repo__rebase to json.parse(load_repo__rebase_text)
@@ -1211,7 +1385,7 @@ module LazyGit
                 end
             end
         end
-        set load_repo__repo.rebase to load_repo__rebase
+        set load_repo__repo.rebase to normalize_rebase_state(load_repo__rebase)
         set load_repo__worktree to []
         if is_directory(load_repo__root) then
             set load_repo__scanned to load_worktree(load_repo__root)
@@ -1229,25 +1403,29 @@ module LazyGit
         end
         set init_repo__paths to store_paths(init_repo__root)
         set init_repo__created to no
-        if not files.exists(init_repo__paths.objects_path) then
-            files.write(init_repo__paths.objects_path, "")
-            set init_repo__created to yes
-        end
-        if not files.exists(init_repo__paths.refs_path) then
-            files.write(init_repo__paths.refs_path, "[]")
-            set init_repo__created to yes
-        end
-        if not files.exists(init_repo__paths.head_path) then
-            files.write(init_repo__paths.head_path, DEFAULT_HEAD)
-            set init_repo__created to yes
-        end
-        if not files.exists(init_repo__paths.index_path) then
-            files.write(init_repo__paths.index_path, "[]")
-            set init_repo__created to yes
-        end
-        if not files.exists(init_repo__paths.rebase_path) then
-            files.write(init_repo__paths.rebase_path, json.stringify(inactive_rebase()))
-            set init_repo__created to yes
+        try
+            if not files.exists(init_repo__paths.objects_path) then
+                files.write(init_repo__paths.objects_path, "")
+                set init_repo__created to yes
+            end
+            if not files.exists(init_repo__paths.refs_path) then
+                files.write(init_repo__paths.refs_path, "[]")
+                set init_repo__created to yes
+            end
+            if not files.exists(init_repo__paths.head_path) then
+                files.write(init_repo__paths.head_path, DEFAULT_HEAD)
+                set init_repo__created to yes
+            end
+            if not files.exists(init_repo__paths.index_path) then
+                files.write(init_repo__paths.index_path, "[]")
+                set init_repo__created to yes
+            end
+            if not files.exists(init_repo__paths.rebase_path) then
+                files.write(init_repo__paths.rebase_path, json.stringify(inactive_rebase()))
+                set init_repo__created to yes
+            end
+        catch error of Error init_repo__problem
+            give back {ok: no, repo: nothing, created: init_repo__created, message: "Cannot initialize repository at " + init_repo__root + ": " + init_repo__problem.message}
         end
         set init_repo__loaded to load_repo(init_repo__root)
         if init_repo__loaded.ok is no then
@@ -1320,9 +1498,19 @@ module LazyGit
                 end
             end
         end
+        set fsck_repo__ref_names to []
         for each fsck_repo__ref in fsck_repo__repo.refs
-            if not object_is_type(fsck_repo__repo, fsck_repo__ref.id, OBJ_COMMIT) then
-                set fsck_repo__issues to push(fsck_repo__issues, "Ref " + fsck_repo__ref.name + " points to a missing commit: " + short_id(fsck_repo__ref.id))
+            set fsck_repo__ref_checked to valid_ref_entry(fsck_repo__ref)
+            if fsck_repo__ref_checked.ok is no then
+                set fsck_repo__issues to push(fsck_repo__issues, "Invalid ref entry: " + fsck_repo__ref_checked.message)
+            else
+                if fsck_repo__ref.name is in fsck_repo__ref_names then
+                    set fsck_repo__issues to push(fsck_repo__issues, "Duplicate ref name: " + fsck_repo__ref.name)
+                end
+                set fsck_repo__ref_names to push(fsck_repo__ref_names, fsck_repo__ref.name)
+                if not object_is_type(fsck_repo__repo, fsck_repo__ref.id, OBJ_COMMIT) then
+                    set fsck_repo__issues to push(fsck_repo__issues, "Ref " + fsck_repo__ref.name + " points to a missing commit: " + short_id(fsck_repo__ref.id))
+                end
             end
         end
         set fsck_repo__target to head_ref(fsck_repo__repo)
@@ -1344,12 +1532,19 @@ module LazyGit
                 set fsck_repo__issues to push(fsck_repo__issues, "HEAD points to a missing commit: " + short_id(fsck_repo__target))
             end
         end
+        set fsck_repo__index_paths to []
         for each fsck_repo__entry in fsck_repo__repo.index
             set fsck_repo__entry_checked to tree_entry_valid(fsck_repo__entry)
             if fsck_repo__entry_checked.ok is no then
                 set fsck_repo__issues to push(fsck_repo__issues, "Invalid index entry: " + fsck_repo__entry_checked.message)
-            else if not object_is_type(fsck_repo__repo, fsck_repo__entry.id, OBJ_BLOB) then
-                set fsck_repo__issues to push(fsck_repo__issues, "Index references a missing blob: " + fsck_repo__entry.path)
+            else
+                if fsck_repo__entry.path is in fsck_repo__index_paths then
+                    set fsck_repo__issues to push(fsck_repo__issues, "Duplicate index path: " + fsck_repo__entry.path)
+                end
+                set fsck_repo__index_paths to push(fsck_repo__index_paths, fsck_repo__entry.path)
+                if not object_is_type(fsck_repo__repo, fsck_repo__entry.id, OBJ_BLOB) then
+                    set fsck_repo__issues to push(fsck_repo__issues, "Index references a missing blob: " + fsck_repo__entry.path)
+                end
             end
         end
         if is_record(fsck_repo__repo.rebase) then
@@ -1364,9 +1559,13 @@ module LazyGit
                         set fsck_repo__issues to push(fsck_repo__issues, "Rebase base references a missing commit.")
                     end
                 end
-                for each fsck_repo__command in fsck_repo__repo.rebase.todo
-                    if not object_is_type(fsck_repo__repo, fsck_repo__command.id, OBJ_COMMIT) then
-                        set fsck_repo__issues to push(fsck_repo__issues, "Rebase todo references a missing commit: " + short_id(fsck_repo__command.id))
+                if is_list(fsck_repo__repo.rebase.todo) then
+                    for each fsck_repo__command in fsck_repo__repo.rebase.todo
+                        if not is_record(fsck_repo__command) then
+                            set fsck_repo__issues to push(fsck_repo__issues, "Rebase todo entry must be an object.")
+                        else if not object_is_type(fsck_repo__repo, fsck_repo__command.id, OBJ_COMMIT) then
+                            set fsck_repo__issues to push(fsck_repo__issues, "Rebase todo references a missing commit: " + short_id(fsck_repo__command.id))
+                        end
                     end
                 end
             end
@@ -1693,66 +1892,108 @@ module LazyGit
     end
 
 
-    to create_branch(create_branch__repo, create_branch__name)
-        if is_blank_text(create_branch__name) then
-            give back {ok: no, repo: create_branch__repo, ref: "", message: "Branch name must be non-empty text."}
+    to valid_branch_name(valid_branch_name__value)
+        if not is_text(valid_branch_name__value) then
+            give back {ok: no, name: "", message: "Branch name must be non-empty text."}
         end
-        set create_branch__clean to trim(create_branch__name)
-        if contains(create_branch__clean, " ") or starts_with(create_branch__clean, "-") then
-            give back {ok: no, repo: create_branch__repo, ref: "", message: "Invalid branch name: " + create_branch__name}
+        set valid_branch_name__clean to trim(valid_branch_name__value)
+        if valid_branch_name__clean is "" then
+            give back {ok: no, name: "", message: "Branch name must be non-empty text."}
+        end
+        if starts_with(valid_branch_name__clean, "-") or starts_with(valid_branch_name__clean, "/") or ends_with(valid_branch_name__clean, "/") then
+            give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
+        end
+        if ends_with(valid_branch_name__clean, ".") or ends_with(valid_branch_name__clean, ".lock") then
+            give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
+        end
+        if contains(valid_branch_name__clean, "..") or contains(valid_branch_name__clean, "//") or contains(valid_branch_name__clean, "@{") then
+            give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
+        end
+        for each valid_branch_name__bad in [" ", "\t", "~", "^", ":", "?", "*", "[", "\\"]
+            if contains(valid_branch_name__clean, valid_branch_name__bad) then
+                give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
+            end
+        end
+        give back {ok: yes, name: valid_branch_name__clean, message: ""}
+    end
+
+    // Walk every parent (not just the first) so merge-merged branches count as
+    // reachable when deciding whether deletion is safe without --force.
+    to is_reachable(is_reachable__repo, is_reachable__target, is_reachable__start)
+        if is_blank_text(is_reachable__target) or is_blank_text(is_reachable__start) then
+            give back no
+        end
+        set is_reachable__stack to [is_reachable__start]
+        set is_reachable__seen to []
+        while length(is_reachable__stack) > 0
+            set is_reachable__current to is_reachable__stack[length(is_reachable__stack) - 1]
+            set is_reachable__stack to take(is_reachable__stack, length(is_reachable__stack) - 1)
+            if is_reachable__current is is_reachable__target then
+                give back yes
+            end
+            if not (is_reachable__current is in is_reachable__seen) then
+                set is_reachable__seen to push(is_reachable__seen, is_reachable__current)
+                set is_reachable__read to read_commit(is_reachable__repo, is_reachable__current)
+                if is_reachable__read.ok is yes then
+                    for each is_reachable__parent in is_reachable__read.commit.parents
+                        if not (is_reachable__parent is in is_reachable__seen) then
+                            set is_reachable__stack to push(is_reachable__stack, is_reachable__parent)
+                        end
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    to create_branch(create_branch__repo, create_branch__name)
+        set create_branch__checked to valid_branch_name(create_branch__name)
+        if create_branch__checked.ok is no then
+            give back {ok: no, repo: create_branch__repo, ref: "", message: create_branch__checked.message}
+        end
+        set create_branch__clean to create_branch__checked.name
+        set create_branch__ref to "refs/heads/" + create_branch__clean
+        set create_branch__existing to ref_get(create_branch__repo, create_branch__ref)
+        if create_branch__existing.id is not nothing then
+            give back {ok: no, repo: create_branch__repo, ref: create_branch__ref, message: "Branch already exists: " + create_branch__clean}
         end
         set create_branch__head to head_commit(create_branch__repo)
         if create_branch__head.id is nothing then
             give back {ok: no, repo: create_branch__repo, ref: "", message: "Cannot create a branch before the first commit."}
         end
-        set create_branch__saved to ref_set(create_branch__repo, "refs/heads/" + create_branch__clean, create_branch__head.id)
-        give back {ok: create_branch__saved.ok, repo: create_branch__saved.repo, ref: "refs/heads/" + create_branch__clean, message: create_branch__saved.message}
+        set create_branch__saved to ref_set(create_branch__repo, create_branch__ref, create_branch__head.id)
+        give back {ok: create_branch__saved.ok, repo: create_branch__saved.repo, ref: create_branch__ref, message: create_branch__saved.message}
     end
 
     to delete_branch(delete_branch__repo, delete_branch__name, delete_branch__force)
-        if is_blank_text(delete_branch__name) then
-            give back {ok: no, repo: delete_branch__repo, ref: "", deleted: no, message: "Branch name must be non-empty text."}
+        set delete_branch__checked to valid_branch_name(delete_branch__name)
+        if delete_branch__checked.ok is no then
+            give back {ok: no, repo: delete_branch__repo, ref: "", deleted: no, message: delete_branch__checked.message}
         end
-        set delete_branch__clean to trim(delete_branch__name)
+        set delete_branch__clean to delete_branch__checked.name
         set delete_branch__ref to "refs/heads/" + delete_branch__clean
         set delete_branch__found to ref_get(delete_branch__repo, delete_branch__ref)
         if delete_branch__found.id is nothing then
             give back {ok: no, repo: delete_branch__repo, ref: delete_branch__ref, deleted: no, message: "Branch not found: " + delete_branch__clean}
         end
-            if head_ref(delete_branch__repo) is delete_branch__ref then
-                if delete_branch__force is not yes then
-                    give back {ok: no, repo: delete_branch__repo, ref: delete_branch__ref, deleted: no, message: "Cannot delete the checked out branch: " + delete_branch__clean}
-                end
-                set delete_branch__repo to set_head(delete_branch__repo, "HEAD").repo
+        if head_ref(delete_branch__repo) is delete_branch__ref then
+            if delete_branch__force is not yes then
+                give back {ok: no, repo: delete_branch__repo, ref: delete_branch__ref, deleted: no, message: "Cannot delete the checked out branch: " + delete_branch__clean}
             end
+            set delete_branch__repo to set_head(delete_branch__repo, delete_branch__found.id).repo
+        end
+        if delete_branch__force is not yes then
+            set delete_branch__head to head_commit(delete_branch__repo)
+            if delete_branch__head.id is nothing then
+                give back {ok: no, repo: delete_branch__repo, ref: delete_branch__ref, deleted: no, message: "Branch is not fully merged: " + delete_branch__clean + " (use --force)"}
+            end
+            if not is_reachable(delete_branch__repo, delete_branch__found.id, delete_branch__head.id) then
+                give back {ok: no, repo: delete_branch__repo, ref: delete_branch__ref, deleted: no, message: "Branch is not fully merged: " + delete_branch__clean + " (use --force)"}
+            end
+        end
         set delete_branch__removed to ref_delete(delete_branch__repo, delete_branch__ref)
         give back {ok: yes, repo: delete_branch__removed.repo, ref: delete_branch__ref, deleted: yes, message: ""}
     end
-
-    to checkout_ref(checkout_ref__repo, checkout_ref__name)
-        set checkout_ref__resolved to resolve_ref(checkout_ref__repo, checkout_ref__name)
-        if checkout_ref__resolved.id is nothing then
-            give back {ok: no, repo: checkout_ref__repo, head: "", message: checkout_ref__resolved.message}
-        end
-        set checkout_ref__target to checkout_ref__resolved.id
-        if not starts_with(checkout_ref__resolved.name, "refs/") then
-            set checkout_ref__candidate to ref_get(checkout_ref__repo, "refs/heads/" + trim(checkout_ref__name))
-            if checkout_ref__candidate.id is not nothing then
-                set checkout_ref__target to "refs/heads/" + trim(checkout_ref__name)
-            end
-        else
-            set checkout_ref__target to checkout_ref__resolved.name
-        end
-        set checkout_ref__moved to set_head(checkout_ref__repo, checkout_ref__target)
-        if checkout_ref__moved.ok is no then
-            give back {ok: no, repo: checkout_ref__moved.repo, head: "", message: checkout_ref__moved.message}
-        end
-        set checkout_ref__repo to checkout_ref__moved.repo
-        set checkout_ref__repo.index to head_entries(checkout_ref__repo)
-        give back {ok: yes, repo: checkout_ref__repo, head: checkout_ref__target, message: ""}
-    end
-
-    // ---- history helpers ----------------------------------------------------
 
     to resolve_prefix(resolve_prefix__repo, resolve_prefix__prefix)
         if is_blank_text(resolve_prefix__prefix) then
@@ -1775,6 +2016,44 @@ module LazyGit
         end
         give back {ok: yes, id: resolve_prefix__matches[0], matches: resolve_prefix__matches, message: ""}
     end
+
+    to checkout_ref(checkout_ref__repo, checkout_ref__name)
+        if is_blank_text(checkout_ref__name) then
+            give back {ok: no, repo: checkout_ref__repo, head: "", message: "Checkout target must be non-empty text."}
+        end
+        set checkout_ref__resolved to resolve_ref(checkout_ref__repo, checkout_ref__name)
+        set checkout_ref__target_id to checkout_ref__resolved.id
+        set checkout_ref__via_prefix to no
+        if checkout_ref__target_id is nothing then
+            set checkout_ref__prefixed to resolve_prefix(checkout_ref__repo, checkout_ref__name)
+            if checkout_ref__prefixed.ok is no then
+                give back {ok: no, repo: checkout_ref__repo, head: "", message: checkout_ref__resolved.message}
+            end
+            set checkout_ref__target_id to checkout_ref__prefixed.id
+            set checkout_ref__via_prefix to yes
+        end
+        if not object_is_type(checkout_ref__repo, checkout_ref__target_id, OBJ_COMMIT) then
+            give back {ok: no, repo: checkout_ref__repo, head: "", message: "Checkout target is not a commit: " + short_id(checkout_ref__target_id)}
+        end
+        set checkout_ref__target to checkout_ref__target_id
+        if starts_with(checkout_ref__resolved.name, "refs/") then
+            set checkout_ref__target to checkout_ref__resolved.name
+        else if checkout_ref__via_prefix is no then
+            set checkout_ref__candidate to ref_get(checkout_ref__repo, "refs/heads/" + trim(checkout_ref__name))
+            if checkout_ref__candidate.id is not nothing then
+                set checkout_ref__target to "refs/heads/" + trim(checkout_ref__name)
+            end
+        end
+        set checkout_ref__moved to set_head(checkout_ref__repo, checkout_ref__target)
+        if checkout_ref__moved.ok is no then
+            give back {ok: no, repo: checkout_ref__moved.repo, head: "", message: checkout_ref__moved.message}
+        end
+        set checkout_ref__repo to checkout_ref__moved.repo
+        set checkout_ref__repo.index to head_entries(checkout_ref__repo)
+        give back {ok: yes, repo: checkout_ref__repo, head: checkout_ref__target, message: ""}
+    end
+
+    // ---- history helpers ----------------------------------------------------
 
     to commits_between(commits_between__repo, commits_between__base, commits_between__head)
         if not is_blank_text(commits_between__base) then
@@ -1933,6 +2212,16 @@ module LazyGit
                 end
             end
         end
+        set plan_rebase__seen_ids to []
+        for each plan_rebase__command in plan_rebase__commands
+            if plan_rebase__command.id is in plan_rebase__seen_ids then
+                give back {ok: no, groups: [], dropped: [], pauses: 0, message: "Rebase todo lists commit more than once: " + short_id(plan_rebase__command.id)}
+            end
+            if is_not_blank(plan_rebase__base) and plan_rebase__command.id is plan_rebase__base then
+                give back {ok: no, groups: [], dropped: [], pauses: 0, message: "Rebase todo must not include the base commit: " + short_id(plan_rebase__base)}
+            end
+            set plan_rebase__seen_ids to push(plan_rebase__seen_ids, plan_rebase__command.id)
+        end
         set plan_rebase__groups to []
         set plan_rebase__dropped to []
         set plan_rebase__pauses to 0
@@ -1993,6 +2282,73 @@ module LazyGit
         give back {ok: yes, repo: apply_rebase_head__repo, message: ""}
     end
 
+    to rebase_apply_groups(rebase_apply_groups__repo, rebase_apply_groups__state, rebase_apply_groups__groups, rebase_apply_groups__start, rebase_apply_groups__parent, rebase_apply_groups__mapping, rebase_apply_groups__author, rebase_apply_groups__timestamp)
+        set rebase_apply_groups__current to rebase_apply_groups__parent
+        set rebase_apply_groups__latest to head_commit(rebase_apply_groups__repo).id
+        set rebase_apply_groups__idx to rebase_apply_groups__start
+        while rebase_apply_groups__idx < length(rebase_apply_groups__groups)
+            set rebase_apply_groups__group to rebase_apply_groups__groups[rebase_apply_groups__idx]
+            set rebase_apply_groups__parents to []
+            if rebase_apply_groups__current is not nothing then
+                set rebase_apply_groups__parents to [rebase_apply_groups__current]
+            end
+            set rebase_apply_groups__source_read to read_commit(rebase_apply_groups__repo, rebase_apply_groups__group.source)
+            set rebase_apply_groups__commit_author to rebase_apply_groups__author
+            if rebase_apply_groups__commit_author is nothing then
+                if rebase_apply_groups__source_read.ok is yes then
+                    set rebase_apply_groups__commit_author to rebase_apply_groups__source_read.commit.author
+                end
+            end
+            set rebase_apply_groups__written to write_commit(rebase_apply_groups__repo, rebase_apply_groups__group.tree, rebase_apply_groups__parents, rebase_apply_groups__commit_author, rebase_apply_groups__group.message, rebase_apply_groups__timestamp)
+            if rebase_apply_groups__written.ok is no then
+                set rebase_apply_groups__state.message to rebase_apply_groups__written.message
+                set rebase_apply_groups__failed_repo to rebase_apply_groups__written.repo
+                set rebase_apply_groups__failed_repo.rebase to rebase_apply_groups__state
+                give back {ok: no, repo: rebase_apply_groups__failed_repo, state: rebase_apply_groups__state, head: rebase_apply_groups__latest, mapping: rebase_apply_groups__mapping, complete: no, paused: rebase_apply_groups__state.paused, message: rebase_apply_groups__written.message}
+            end
+            set rebase_apply_groups__repo to rebase_apply_groups__written.repo
+            set rebase_apply_groups__latest to rebase_apply_groups__written.id
+            set rebase_apply_groups__current to rebase_apply_groups__written.id
+            set rebase_apply_groups__idx to rebase_apply_groups__idx + 1
+            for each rebase_apply_groups__source in rebase_apply_groups__group.sources
+                set rebase_apply_groups__mapping to map_put(rebase_apply_groups__mapping, rebase_apply_groups__source, rebase_apply_groups__written.id)
+            end
+            if rebase_apply_groups__group.pause is yes then
+                set rebase_apply_groups__state.head to rebase_apply_groups__latest
+                set rebase_apply_groups__state.mapping to rebase_apply_groups__mapping
+                set rebase_apply_groups__state.step to rebase_apply_groups__idx
+                set rebase_apply_groups__state.paused to yes
+                set rebase_apply_groups__state.message to "Rebase stopped after an edit step."
+                set rebase_apply_groups__applied to apply_rebase_head(rebase_apply_groups__repo, rebase_apply_groups__state)
+                if rebase_apply_groups__applied.ok is no then
+                    set rebase_apply_groups__state.message to rebase_apply_groups__applied.message
+                    set rebase_apply_groups__failed_pause_repo to rebase_apply_groups__applied.repo
+                    set rebase_apply_groups__failed_pause_repo.rebase to rebase_apply_groups__state
+                    give back {ok: no, repo: rebase_apply_groups__failed_pause_repo, state: rebase_apply_groups__state, head: rebase_apply_groups__latest, mapping: rebase_apply_groups__mapping, complete: no, paused: yes, message: rebase_apply_groups__applied.message}
+                end
+                set rebase_apply_groups__repo to rebase_apply_groups__applied.repo
+                set rebase_apply_groups__repo.rebase to rebase_apply_groups__state
+                give back {ok: yes, repo: rebase_apply_groups__repo, state: rebase_apply_groups__state, head: rebase_apply_groups__latest, mapping: rebase_apply_groups__mapping, complete: no, paused: yes, message: rebase_apply_groups__state.message}
+            end
+        end
+        set rebase_apply_groups__state.head to rebase_apply_groups__latest
+        set rebase_apply_groups__state.mapping to rebase_apply_groups__mapping
+        set rebase_apply_groups__state.step to rebase_apply_groups__idx
+        set rebase_apply_groups__state.paused to no
+        set rebase_apply_groups__applied to apply_rebase_head(rebase_apply_groups__repo, rebase_apply_groups__state)
+        if rebase_apply_groups__applied.ok is no then
+            set rebase_apply_groups__state.message to rebase_apply_groups__applied.message
+            set rebase_apply_groups__failed_finish_repo to rebase_apply_groups__applied.repo
+            set rebase_apply_groups__failed_finish_repo.rebase to rebase_apply_groups__state
+            give back {ok: no, repo: rebase_apply_groups__failed_finish_repo, state: rebase_apply_groups__state, head: rebase_apply_groups__latest, mapping: rebase_apply_groups__mapping, complete: no, paused: no, message: rebase_apply_groups__applied.message}
+        end
+        set rebase_apply_groups__repo to rebase_apply_groups__applied.repo
+        set rebase_apply_groups__state.active to no
+        set rebase_apply_groups__state.message to "Rebase complete."
+        set rebase_apply_groups__repo.rebase to rebase_apply_groups__state
+        give back {ok: yes, repo: rebase_apply_groups__repo, state: rebase_apply_groups__state, head: rebase_apply_groups__latest, mapping: rebase_apply_groups__mapping, complete: yes, paused: no, message: rebase_apply_groups__state.message}
+    end
+
     to execute_rebase(execute_rebase__repo, execute_rebase__base, execute_rebase__todo_text, execute_rebase__ref_name, execute_rebase__author, execute_rebase__timestamp)
         if not is_blank_text(execute_rebase__base) then
             set execute_rebase__base_resolved to resolve_prefix(execute_rebase__repo, execute_rebase__base)
@@ -2021,61 +2377,11 @@ module LazyGit
         end
         set execute_rebase__original to head_commit(execute_rebase__repo).id
         set execute_rebase__state to {active: yes, ref: execute_rebase__ref, original_head: execute_rebase__original, base: execute_rebase__base, head: nothing, paused: no, step: 0, mapping: [], todo: execute_rebase__parsed.commands, message: ""}
-        set execute_rebase__mapping to []
         set execute_rebase__parent to nothing
         if execute_rebase__base is not "" then
             set execute_rebase__parent to execute_rebase__base
         end
-        set execute_rebase__latest to nothing
-        set execute_rebase__paused_any to no
-        set execute_rebase__step to 0
-        for each execute_rebase__group in execute_rebase__planned.groups
-            set execute_rebase__parents to []
-            if execute_rebase__parent is not nothing then
-                set execute_rebase__parents to [execute_rebase__parent]
-            end
-            set execute_rebase__source_read to read_commit(execute_rebase__repo, execute_rebase__group.source)
-            set execute_rebase__commit_author to execute_rebase__author
-            if execute_rebase__commit_author is nothing then
-                if execute_rebase__source_read.ok is yes then
-                    set execute_rebase__commit_author to execute_rebase__source_read.commit.author
-                end
-            end
-            set execute_rebase__written to write_commit(execute_rebase__repo, execute_rebase__group.tree, execute_rebase__parents, execute_rebase__commit_author, execute_rebase__group.message, execute_rebase__timestamp)
-            if execute_rebase__written.ok is no then
-                give back {ok: no, repo: execute_rebase__written.repo, state: execute_rebase__state, head: nothing, mapping: execute_rebase__mapping, complete: no, paused: execute_rebase__paused_any, message: execute_rebase__written.message}
-            end
-            set execute_rebase__repo to execute_rebase__written.repo
-            set execute_rebase__latest to execute_rebase__written.id
-            set execute_rebase__parent to execute_rebase__written.id
-            set execute_rebase__step to execute_rebase__step + 1
-            for each execute_rebase__source in execute_rebase__group.sources
-                set execute_rebase__mapping to map_put(execute_rebase__mapping, execute_rebase__source, execute_rebase__written.id)
-            end
-            if execute_rebase__group.pause is yes then
-                set execute_rebase__paused_any to yes
-            end
-        end
-        set execute_rebase__state.head to execute_rebase__latest
-        set execute_rebase__state.mapping to execute_rebase__mapping
-        set execute_rebase__state.paused to execute_rebase__paused_any
-        set execute_rebase__state.step to execute_rebase__step
-        if execute_rebase__paused_any is yes then
-            set execute_rebase__state.message to "Rebase stopped after an edit step."
-            set execute_rebase__repo.rebase to execute_rebase__state
-            give back {ok: yes, repo: execute_rebase__repo, state: execute_rebase__state, head: execute_rebase__latest, mapping: execute_rebase__mapping, complete: no, paused: yes, message: execute_rebase__state.message}
-        end
-        set execute_rebase__applied to apply_rebase_head(execute_rebase__repo, execute_rebase__state)
-        if execute_rebase__applied.ok is no then
-            set execute_rebase__state.message to execute_rebase__applied.message
-            set execute_rebase__repo.rebase to execute_rebase__state
-            give back {ok: no, repo: execute_rebase__applied.repo, state: execute_rebase__state, head: execute_rebase__latest, mapping: execute_rebase__mapping, complete: no, paused: no, message: execute_rebase__applied.message}
-        end
-        set execute_rebase__repo to execute_rebase__applied.repo
-        set execute_rebase__state.active to no
-        set execute_rebase__state.message to "Rebase complete."
-        set execute_rebase__repo.rebase to execute_rebase__state
-        give back {ok: yes, repo: execute_rebase__repo, state: execute_rebase__state, head: execute_rebase__latest, mapping: execute_rebase__mapping, complete: yes, paused: no, message: execute_rebase__state.message}
+        give back rebase_apply_groups(execute_rebase__repo, execute_rebase__state, execute_rebase__planned.groups, 0, execute_rebase__parent, [], execute_rebase__author, execute_rebase__timestamp)
     end
 
     to rebase_continue(rebase_continue__repo)
@@ -2091,16 +2397,14 @@ module LazyGit
             set rebase_continue__repo.rebase to rebase_continue__state
             give back {ok: yes, repo: rebase_continue__repo, state: rebase_continue__state, message: "Rebase already finished."}
         end
-        set rebase_continue__applied to apply_rebase_head(rebase_continue__repo, rebase_continue__state)
-        if rebase_continue__applied.ok is no then
-            give back {ok: no, repo: rebase_continue__applied.repo, state: rebase_continue__state, message: rebase_continue__applied.message}
+        set rebase_continue__planned to plan_rebase(rebase_continue__repo, rebase_continue__state.base, rebase_continue__state.todo)
+        if rebase_continue__planned.ok is no then
+            set rebase_continue__state.message to rebase_continue__planned.message
+            set rebase_continue__repo.rebase to rebase_continue__state
+            give back {ok: no, repo: rebase_continue__repo, state: rebase_continue__state, message: rebase_continue__planned.message}
         end
-        set rebase_continue__repo to rebase_continue__applied.repo
-        set rebase_continue__state.active to no
-        set rebase_continue__state.paused to no
-        set rebase_continue__state.message to "Rebase complete."
-        set rebase_continue__repo.rebase to rebase_continue__state
-        give back {ok: yes, repo: rebase_continue__repo, state: rebase_continue__state, message: rebase_continue__state.message}
+        set rebase_continue__parent to head_commit(rebase_continue__repo).id
+        give back rebase_apply_groups(rebase_continue__repo, rebase_continue__state, rebase_continue__planned.groups, rebase_continue__state.step, rebase_continue__parent, rebase_continue__state.mapping, nothing, time.now().seconds)
     end
 
     to rebase_abort(rebase_abort__repo)
@@ -2150,7 +2454,7 @@ module LazyGit
                 set initial_state__size to floor(initial_state__page_size)
             end
         end
-        give back {page_size: initial_state__size, width: DEFAULT_WIDTH, panel: "status", status_selected: 0, commit_selected: 0, branch_selected: 0, rebase_selected: 0, offset: 0, show_help: no, running: yes, mode: "normal", pending_commit: "", pending_rebase_base: "", pending_rebase_todo: [], message: "", diff_scroll: 0}
+        give back {page_size: initial_state__size, width: DEFAULT_WIDTH, panel: "status", status_selected: 0, commit_selected: 0, branch_selected: 0, rebase_selected: 0, show_help: no, running: yes, mode: "normal", pending_rebase_base: "", pending_rebase_todo: [], message: "", diff_scroll: 0}
     end
 
     to selected_for(selected_for__state, selected_for__panel)
@@ -2251,6 +2555,29 @@ module LazyGit
         give back clamp_index__index
     end
 
+    // Return the half-open [start, finish) slice of rows visible for the current
+    // selection, keeping the selected row on screen within the page size.
+    to window_range(window_range__selected, window_range__count, window_range__page_size)
+        set window_range__size to DEFAULT_PAGE_SIZE
+        if is_number(window_range__page_size) then
+            if window_range__page_size >= 1 then
+                set window_range__size to floor(window_range__page_size)
+            end
+        end
+        if window_range__count <= window_range__size then
+            give back {start: 0, finish: window_range__count}
+        end
+        set window_range__start to window_range__selected - window_range__size + 1
+        if window_range__start < 0 then
+            set window_range__start to 0
+        end
+        set window_range__maximum to window_range__count - window_range__size
+        if window_range__start > window_range__maximum then
+            set window_range__start to window_range__maximum
+        end
+        give back {start: window_range__start, finish: window_range__start + window_range__size}
+    end
+
     to move_selection(move_selection__repo, move_selection__state, move_selection__delta)
         set move_selection__count to panel_count(move_selection__repo, move_selection__state, move_selection__state.panel)
         set move_selection__current to selected_for(move_selection__state, move_selection__state.panel)
@@ -2275,7 +2602,7 @@ module LazyGit
             set next_panel__next to 0
         end
         set next_panel__state.panel to PANELS[next_panel__next]
-        set next_panel__state.offset to 0
+        set next_panel__state.diff_scroll to 0
         give back next_panel__state
     end
 
@@ -2289,6 +2616,7 @@ module LazyGit
     end
 
     to stage_selected(stage_selected__repo, stage_selected__state)
+        set stage_selected__repo to refresh_worktree(stage_selected__repo)
         set stage_selected__rows to status_rows(stage_selected__repo)
         if length(stage_selected__rows) is 0 then
             set stage_selected__state.message to "Nothing to stage."
@@ -2300,22 +2628,22 @@ module LazyGit
             set stage_selected__result to unstage_path(stage_selected__repo, stage_selected__row.path)
             set stage_selected__state.message to "Unstaged " + stage_selected__row.path
         else
-            set stage_selected__file to worktree_lookup(stage_selected__repo, stage_selected__row.path)
-            if stage_selected__file is nothing then
-                set stage_selected__result to stage_delete(stage_selected__repo, stage_selected__row.path)
+            set stage_selected__result to stage_file(stage_selected__repo, stage_selected__row.path)
+            if stage_selected__row.change is "deleted" then
                 set stage_selected__state.message to "Staged deletion of " + stage_selected__row.path
             else
-                set stage_selected__result to stage_blob(stage_selected__repo, stage_selected__row.path, stage_selected__file.content, stage_selected__file.mode)
                 set stage_selected__state.message to "Staged " + stage_selected__row.path
             end
         end
         if stage_selected__result.ok is no then
             set stage_selected__state.message to stage_selected__result.message
         end
-        give back {repo: stage_selected__result.repo, state: stage_selected__state, changed: stage_selected__result.ok}
+        set stage_selected__repo to refresh_worktree(stage_selected__result.repo)
+        give back {repo: stage_selected__repo, state: stage_selected__state, changed: stage_selected__result.ok}
     end
 
     to unstage_selected(unstage_selected__repo, unstage_selected__state)
+        set unstage_selected__repo to refresh_worktree(unstage_selected__repo)
         set unstage_selected__rows to status_rows(unstage_selected__repo)
         if length(unstage_selected__rows) is 0 then
             set unstage_selected__state.message to "Nothing to unstage."
@@ -2328,7 +2656,8 @@ module LazyGit
         if unstage_selected__result.ok is no then
             set unstage_selected__state.message to unstage_selected__result.message
         end
-        give back {repo: unstage_selected__result.repo, state: unstage_selected__state, changed: unstage_selected__result.ok}
+        set unstage_selected__repo to refresh_worktree(unstage_selected__result.repo)
+        give back {repo: unstage_selected__repo, state: unstage_selected__state, changed: unstage_selected__result.ok}
     end
 
 
@@ -2471,9 +2800,35 @@ module LazyGit
             set apply_normal_key__state.message to ""
             give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
         end
-        if apply_normal_key__key is "r" then
-            set apply_normal_key__state.message to "Refreshed."
+        if apply_normal_key__key is "]" or apply_normal_key__key is "[" then
+            set apply_normal_key__direction to 1
+            if apply_normal_key__key is "[" then
+                set apply_normal_key__direction to -1
+            end
+            set apply_normal_key__repo to refresh_worktree(apply_normal_key__repo)
+            set apply_normal_key__next_scroll to apply_normal_key__state.diff_scroll + apply_normal_key__direction * apply_normal_key__state.page_size
+            if apply_normal_key__next_scroll < 0 then
+                set apply_normal_key__next_scroll to 0
+            end
+            set apply_normal_key__state.diff_scroll to apply_normal_key__next_scroll
+            set apply_normal_key__state.message to "Diff scrolled."
             give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "r" then
+            set apply_normal_key__loaded to load_repo(apply_normal_key__repo.root)
+            if apply_normal_key__loaded.ok is no then
+                set apply_normal_key__state.message to apply_normal_key__loaded.message
+                give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+            end
+            set apply_normal_key__next_state to initial_state(apply_normal_key__state.page_size)
+            set apply_normal_key__next_state.panel to apply_normal_key__state.panel
+            set apply_normal_key__next_state.show_help to apply_normal_key__state.show_help
+            set apply_normal_key__next_state.status_selected to apply_normal_key__state.status_selected
+            set apply_normal_key__next_state.commit_selected to apply_normal_key__state.commit_selected
+            set apply_normal_key__next_state.branch_selected to apply_normal_key__state.branch_selected
+            set apply_normal_key__next_state.rebase_selected to apply_normal_key__state.rebase_selected
+            set apply_normal_key__next_state.message to "Refreshed."
+            give back {repo: apply_normal_key__loaded.repo, state: apply_normal_key__next_state, changed: no}
         end
         set apply_normal_key__state.message to "Unknown key: " + apply_normal_key__key
         give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
@@ -2541,6 +2896,14 @@ module LazyGit
                 set apply_line__state.message to apply_line__result.message
             end
             give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if apply_line__line is "stage" then
+            set apply_line__state.message to "Stage needs a path: stage PATH"
+            give back {repo: apply_line__repo, state: apply_line__state, changed: no}
+        end
+        if apply_line__line is "unstage" then
+            set apply_line__state.message to "Unstage needs a path: unstage PATH"
+            give back {repo: apply_line__repo, state: apply_line__state, changed: no}
         end
         if starts_with(apply_line__line, "unstage ") then
             set apply_line__path to after_first_space(apply_line__line)
@@ -2680,6 +3043,7 @@ module LazyGit
     // ---- TUI rendering ------------------------------------------------------
 
     to render_status_panel(render_status_panel__repo, render_status_panel__state)
+        set render_status_panel__repo to refresh_worktree(render_status_panel__repo)
         set render_status_panel__rows to status_rows(render_status_panel__repo)
         set render_status_panel__lines to []
         if length(render_status_panel__rows) is 0 then
@@ -2687,13 +3051,16 @@ module LazyGit
             give back render_status_panel__lines
         end
         set render_status_panel__selected to clamp_index(render_status_panel__state.status_selected, length(render_status_panel__rows))
+        set render_status_panel__window to window_range(render_status_panel__selected, length(render_status_panel__rows), render_status_panel__state.page_size)
         set render_status_panel__idx to 0
         for each render_status_panel__row in render_status_panel__rows
-            set render_status_panel__marker to "  "
-            if render_status_panel__idx is render_status_panel__selected then
-                set render_status_panel__marker to "> "
+            if render_status_panel__idx >= render_status_panel__window.start and render_status_panel__idx < render_status_panel__window.finish then
+                set render_status_panel__marker to "  "
+                if render_status_panel__idx is render_status_panel__selected then
+                    set render_status_panel__marker to "> "
+                end
+                set render_status_panel__lines to push(render_status_panel__lines, render_status_panel__marker + render_status_panel__row.label)
             end
-            set render_status_panel__lines to push(render_status_panel__lines, render_status_panel__marker + render_status_panel__row.label)
             set render_status_panel__idx to render_status_panel__idx + 1
         end
         set render_status_panel__current to render_status_panel__rows[render_status_panel__selected]
@@ -2703,12 +3070,13 @@ module LazyGit
         if length(render_status_panel__diff) is 0 then
             set render_status_panel__lines to push(render_status_panel__lines, "  (no textual changes)")
         else
+            set render_status_panel__diff_window to window_range(render_status_panel__state.diff_scroll, length(render_status_panel__diff), render_status_panel__state.page_size)
             set render_status_panel__shown to 0
             for each render_status_panel__diff_line in render_status_panel__diff
-                if render_status_panel__shown < 8 then
+                if render_status_panel__shown >= render_status_panel__diff_window.start and render_status_panel__shown < render_status_panel__diff_window.finish then
                     set render_status_panel__lines to push(render_status_panel__lines, "  " + render_status_panel__diff_line)
-                    set render_status_panel__shown to render_status_panel__shown + 1
                 end
+                set render_status_panel__shown to render_status_panel__shown + 1
             end
         end
         give back render_status_panel__lines
@@ -2722,20 +3090,23 @@ module LazyGit
             give back render_commits_panel__lines
         end
         set render_commits_panel__selected to clamp_index(render_commits_panel__state.commit_selected, length(render_commits_panel__graph.nodes))
+        set render_commits_panel__window to window_range(render_commits_panel__selected, length(render_commits_panel__graph.nodes), render_commits_panel__state.page_size)
         set render_commits_panel__idx to 0
         for each render_commits_panel__node in render_commits_panel__graph.nodes
-            set render_commits_panel__marker to "  "
-            if render_commits_panel__idx is render_commits_panel__selected then
-                set render_commits_panel__marker to "> "
+            if render_commits_panel__idx >= render_commits_panel__window.start and render_commits_panel__idx < render_commits_panel__window.finish then
+                set render_commits_panel__marker to "  "
+                if render_commits_panel__idx is render_commits_panel__selected then
+                    set render_commits_panel__marker to "> "
+                end
+                set render_commits_panel__tail to render_commits_panel__node.short
+                if length(render_commits_panel__node.branches) > 0 then
+                    set render_commits_panel__tail to render_commits_panel__tail + " (" + join(render_commits_panel__node.branches, ", ") + ")"
+                end
+                if render_commits_panel__node.head is yes and length(render_commits_panel__node.branches) is 0 then
+                    set render_commits_panel__tail to render_commits_panel__tail + " (HEAD)"
+                end
+                set render_commits_panel__lines to push(render_commits_panel__lines, render_commits_panel__marker + render_commits_panel__node.graph + render_commits_panel__tail + " " + render_commits_panel__node.subject)
             end
-            set render_commits_panel__tail to render_commits_panel__node.short
-            if length(render_commits_panel__node.branches) > 0 then
-                set render_commits_panel__tail to render_commits_panel__tail + " (" + join(render_commits_panel__node.branches, ", ") + ")"
-            end
-            if render_commits_panel__node.head is yes and length(render_commits_panel__node.branches) is 0 then
-                set render_commits_panel__tail to render_commits_panel__tail + " (HEAD)"
-            end
-            set render_commits_panel__lines to push(render_commits_panel__lines, render_commits_panel__marker + render_commits_panel__node.graph + render_commits_panel__tail + " " + render_commits_panel__node.subject)
             set render_commits_panel__idx to render_commits_panel__idx + 1
         end
         set render_commits_panel__current to render_commits_panel__graph.nodes[render_commits_panel__selected]
@@ -2755,17 +3126,20 @@ module LazyGit
             give back render_branches_panel__lines
         end
         set render_branches_panel__selected to clamp_index(render_branches_panel__state.branch_selected, length(render_branches_panel__branches))
+        set render_branches_panel__window to window_range(render_branches_panel__selected, length(render_branches_panel__branches), render_branches_panel__state.page_size)
         set render_branches_panel__idx to 0
         for each render_branches_panel__branch in render_branches_panel__branches
-            set render_branches_panel__marker to "  "
-            if render_branches_panel__idx is render_branches_panel__selected then
-                set render_branches_panel__marker to "> "
+            if render_branches_panel__idx >= render_branches_panel__window.start and render_branches_panel__idx < render_branches_panel__window.finish then
+                set render_branches_panel__marker to "  "
+                if render_branches_panel__idx is render_branches_panel__selected then
+                    set render_branches_panel__marker to "> "
+                end
+                set render_branches_panel__current_mark to " "
+                if render_branches_panel__branch.head is yes then
+                    set render_branches_panel__current_mark to "*"
+                end
+                set render_branches_panel__lines to push(render_branches_panel__lines, render_branches_panel__marker + render_branches_panel__current_mark + " " + render_branches_panel__branch.name + "  " + render_branches_panel__branch.short)
             end
-            set render_branches_panel__current_mark to " "
-            if render_branches_panel__branch.head is yes then
-                set render_branches_panel__current_mark to "*"
-            end
-            set render_branches_panel__lines to push(render_branches_panel__lines, render_branches_panel__marker + render_branches_panel__current_mark + " " + render_branches_panel__branch.name + "  " + render_branches_panel__branch.short)
             set render_branches_panel__idx to render_branches_panel__idx + 1
         end
         give back render_branches_panel__lines
@@ -2797,13 +3171,17 @@ module LazyGit
         if length(render_rebase_panel__todo_lines) is 0 then
             set render_rebase_panel__lines to push(render_rebase_panel__lines, "  (no commits in range)")
         else
+            set render_rebase_panel__selected to clamp_index(render_rebase_panel__state.rebase_selected, length(render_rebase_panel__todo_lines))
+            set render_rebase_panel__window to window_range(render_rebase_panel__selected, length(render_rebase_panel__todo_lines), render_rebase_panel__state.page_size)
             set render_rebase_panel__idx to 0
             for each render_rebase_panel__todo_line in render_rebase_panel__todo_lines
-                set render_rebase_panel__marker to "  "
-                if render_rebase_panel__state.mode is "rebase" and render_rebase_panel__idx is clamp_index(render_rebase_panel__state.rebase_selected, length(render_rebase_panel__todo_lines)) then
-                    set render_rebase_panel__marker to "> "
+                if render_rebase_panel__idx >= render_rebase_panel__window.start and render_rebase_panel__idx < render_rebase_panel__window.finish then
+                    set render_rebase_panel__marker to "  "
+                    if render_rebase_panel__state.mode is "rebase" and render_rebase_panel__idx is render_rebase_panel__selected then
+                        set render_rebase_panel__marker to "> "
+                    end
+                    set render_rebase_panel__lines to push(render_rebase_panel__lines, render_rebase_panel__marker + render_rebase_panel__todo_line)
                 end
-                set render_rebase_panel__lines to push(render_rebase_panel__lines, render_rebase_panel__marker + render_rebase_panel__todo_line)
                 set render_rebase_panel__idx to render_rebase_panel__idx + 1
             end
         end
