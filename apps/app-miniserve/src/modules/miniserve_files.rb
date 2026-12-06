@@ -3,6 +3,34 @@ import MiniServeHttp
 module MiniServeFiles
     constant MSF_DEFAULT_INDEX to "index.html"
     constant MSF_MAX_MULTIPART_PARTS to 128
+    constant MSF_MAX_LISTING_SIZE_ENTRIES to 128
+
+    to path_has_control(pc_text)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(pc_text) then
+            give back yes
+        end
+        for each pc_byte in bytes_from_text(pc_text)
+            if pc_byte < 32 or pc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to options_response(or_options)
+        import MiniServeText
+        import MiniServeHttp
+        set or_allow to "GET, HEAD, OPTIONS"
+        if is_record(or_options) then
+            if or_options.uploads is yes then
+                set or_allow to "GET, HEAD, PUT, POST, DELETE, OPTIONS"
+            end
+        end
+        set or_headers to MiniServeHttp.header_add([], "Allow", or_allow)
+        give back MiniServeHttp.make_response(204, or_headers, "")
+    end
 
     to mime_type(mt_path)
         import MiniServeText
@@ -27,11 +55,32 @@ module MiniServeFiles
         if mt_ext is "txt" or mt_ext is "log" or mt_ext is "md" then
             give back MST_TEXT_TYPE
         end
+        if mt_ext is "csv" then
+            give back "text/csv; charset=utf-8"
+        end
         if mt_ext is "xml" then
             give back "application/xml; charset=utf-8"
         end
+        if mt_ext is "yaml" or mt_ext is "yml" then
+            give back "application/yaml; charset=utf-8"
+        end
+        if mt_ext is "toml" then
+            give back "application/toml; charset=utf-8"
+        end
+        if mt_ext is "map" then
+            give back "application/json; charset=utf-8"
+        end
+        if mt_ext is "webmanifest" then
+            give back "application/manifest+json; charset=utf-8"
+        end
         if mt_ext is "svg" then
             give back "image/svg+xml"
+        end
+        if mt_ext is "avif" then
+            give back "image/avif"
+        end
+        if mt_ext is "apng" then
+            give back "image/apng"
         end
         if mt_ext is "png" then
             give back "image/png"
@@ -66,8 +115,20 @@ module MiniServeFiles
         if mt_ext is "woff2" then
             give back "font/woff2"
         end
+        if mt_ext is "otf" then
+            give back "font/otf"
+        end
         if mt_ext is "ttf" then
             give back "font/ttf"
+        end
+        if mt_ext is "tar" then
+            give back "application/x-tar"
+        end
+        if mt_ext is "7z" then
+            give back "application/x-7z-compressed"
+        end
+        if mt_ext is "br" then
+            give back "application/octet-stream"
         end
         if mt_ext is "mp4" then
             give back "video/mp4"
@@ -215,6 +276,9 @@ module MiniServeFiles
         if not is_text(rs_path) then
             give back {ok: no, status: 400, path: nothing, content_type: "", is_directory: no}
         end
+        if path_has_control(rs_path) is yes then
+            give back {ok: no, status: 400, path: nothing, content_type: "", is_directory: no}
+        end
         if MiniServeText.has_parent_segment(rs_path) is yes then
             give back {ok: no, status: 403, path: nothing, content_type: "", is_directory: no}
         end
@@ -289,10 +353,21 @@ module MiniServeFiles
             give back {ok: no, entries: [], message: "cannot list directory"}
         end
         set le_show_hidden to no
+        set le_size_limit to MSF_MAX_LISTING_SIZE_ENTRIES
         if is_record(le_options) then
             if le_options.show_hidden is yes then
                 set le_show_hidden to yes
             end
+            if is_number(le_options.listing_size_limit) then
+                set le_size_limit to floor(le_options.listing_size_limit)
+            end
+        end
+        if le_size_limit < 0 then
+            set le_size_limit to 0
+        end
+        set le_compute_sizes to no
+        if length(le_names) <= le_size_limit then
+            set le_compute_sizes to yes
         end
         set le_dirs to []
         set le_files to []
@@ -305,7 +380,11 @@ module MiniServeFiles
                 if le_visible is yes then
                     set le_entry_path to to_text(path.join(le_full, le_name))
                     set le_entry_dir to is_directory(le_entry_path)
-                    set le_entry to {name: le_name, is_directory: le_entry_dir, size: file_size(le_entry_path)}
+                    set le_entry_size to -1
+                    if le_compute_sizes is yes and le_entry_dir is no then
+                        set le_entry_size to file_size(le_entry_path)
+                    end
+                    set le_entry to {name: le_name, is_directory: le_entry_dir, size: le_entry_size}
                     if le_entry_dir is yes then
                         set le_dirs to push(le_dirs, le_entry)
                     else
@@ -314,30 +393,9 @@ module MiniServeFiles
                 end
             end
         end
-        set le_dir_names to []
-        for each le_entry in le_dirs
-            set le_dir_names to push(le_dir_names, le_entry.name)
-        end
-        set le_file_names to []
-        for each le_entry in le_files
-            set le_file_names to push(le_file_names, le_entry.name)
-        end
-        set le_dir_names to sort(le_dir_names)
-        set le_file_names to sort(le_file_names)
-        set le_sorted to []
-        for each le_name in le_dir_names
-            for each le_entry in le_dirs
-                if le_entry.name is le_name then
-                    set le_sorted to push(le_sorted, le_entry)
-                end
-            end
-        end
-        for each le_name in le_file_names
-            for each le_entry in le_files
-                if le_entry.name is le_name then
-                    set le_sorted to push(le_sorted, le_entry)
-                end
-            end
+        set le_sorted to sort(le_dirs, "name")
+        for each le_entry in sort(le_files, "name")
+            set le_sorted to push(le_sorted, le_entry)
         end
         give back {ok: yes, entries: le_sorted, path: le_full, message: ""}
     end
@@ -346,6 +404,9 @@ module MiniServeFiles
         import MiniServeText
         import MiniServeHttp
         set dl_request_path to decode_request_path(dl_request)
+        if path_has_control(dl_request_path) is yes then
+            give back MiniServeHttp.text_response(400, "Bad Request\n", MST_TEXT_TYPE)
+        end
         if MiniServeText.has_parent_segment(dl_request_path) is yes then
             give back MiniServeHttp.text_response(403, "Forbidden\n", MST_TEXT_TYPE)
         end
@@ -389,9 +450,21 @@ module MiniServeFiles
         end
         set dl_lines to push(dl_lines, "<p><code>" + MSH_SERVER_NAME + "/" + MSH_SERVER_VERSION + "</code></p>")
         set dl_lines to push(dl_lines, "</body></html>")
+        set dl_body to join(dl_lines, "\n")
+        set dl_etag to "\"" + hash.sha256(dl_body) + "\""
         set dl_headers to MiniServeHttp.header_add([], "Cache-Control", "no-cache")
         set dl_headers to MiniServeHttp.header_add(dl_headers, "X-Content-Type-Options", "nosniff")
-        give back MiniServeHttp.make_response(200, dl_headers, join(dl_lines, "\n"))
+        set dl_headers to MiniServeHttp.header_add(dl_headers, "ETag", dl_etag)
+        set dl_cond to MiniServeHttp.evaluate_conditionals(dl_request, dl_etag, dl_request.method)
+        if dl_cond.handled is yes then
+            set dl_cond_headers to dl_cond.response.headers
+            set dl_cond_headers to MiniServeHttp.header_set(dl_cond_headers, "ETag", dl_etag)
+            if dl_cond.response.status is 304 then
+                set dl_cond_headers to MiniServeHttp.header_set(dl_cond_headers, "Cache-Control", "no-cache")
+            end
+            give back MiniServeHttp.make_response(dl_cond.response.status, dl_cond_headers, dl_cond.response.body)
+        end
+        give back MiniServeHttp.make_response(200, dl_headers, dl_body)
     end
 
     to serve_static(ss_request, ss_root, ss_options)
@@ -416,7 +489,11 @@ module MiniServeFiles
         if ss_resolved.is_directory is yes then
             set ss_clean to MiniServeText.normalize_path(ss_path)
             if ends_with(ss_clean, "/") is no then
-                give back MiniServeHttp.redirect_response(301, ss_clean + "/")
+                set ss_location to MiniServeText.url_escape_path(ss_clean) + "/"
+                if is_text(ss_request.query) and ss_request.query is not "" then
+                    set ss_location to ss_location + "?" + ss_request.query
+                end
+                give back MiniServeHttp.redirect_response(301, ss_location)
             end
             set ss_listing to no
             if is_record(ss_options) then
@@ -450,7 +527,11 @@ module MiniServeFiles
             end
             give back MiniServeHttp.make_response(ss_cond.response.status, ss_cond_headers, ss_cond.response.body)
         end
-        set ss_range to MiniServeHttp.range_response(ss_request, ss_body, ss_resolved.content_type, ss_etag)
+        set ss_head to no
+        if ss_request.method is "HEAD" then
+            set ss_head to yes
+        end
+        set ss_range to MiniServeHttp.range_response(ss_request, ss_body, ss_resolved.content_type, ss_etag, ss_head)
         if ss_range is not nothing then
             give back ss_range
         end
@@ -462,6 +543,9 @@ module MiniServeFiles
         import MiniServeHttp
         if not is_text(ut_raw_path) then
             give back {ok: no, status: 400, path: nothing, rel: "", message: "path is not text"}
+        end
+        if path_has_control(ut_raw_path) is yes then
+            give back {ok: no, status: 400, path: nothing, rel: "", message: "path has control characters"}
         end
         if MiniServeText.has_parent_segment(ut_raw_path) is yes then
             give back {ok: no, status: 403, path: nothing, rel: "", message: "parent segment"}
@@ -491,6 +575,12 @@ module MiniServeFiles
     to upload_directory(ud_root, ud_raw_path)
         import MiniServeText
         import MiniServeHttp
+        if not is_text(ud_raw_path) then
+            give back {ok: no, status: 400, path: nothing, rel: "", message: "path is not text"}
+        end
+        if path_has_control(ud_raw_path) is yes then
+            give back {ok: no, status: 400, path: nothing, rel: "", message: "path has control characters"}
+        end
         if MiniServeText.has_parent_segment(ud_raw_path) is yes then
             give back {ok: no, status: 403, path: nothing, rel: "", message: "parent segment"}
         end
@@ -746,6 +836,15 @@ module MiniServeFiles
     to post_raw_upload(pr_request, pr_root, pr_options)
         import MiniServeText
         import MiniServeHttp
+        set pr_limit to MSH_DEFAULT_MAX_BODY_BYTES
+        if is_record(pr_options) then
+            if is_number(pr_options.max_upload) then
+                set pr_limit to pr_options.max_upload
+            end
+        end
+        if MiniServeText.byte_length(pr_request.body) > pr_limit then
+            give back MiniServeHttp.make_response(413, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Payload Too Large\n")
+        end
         set pr_target to upload_target(pr_root, decode_request_path(pr_request))
         if pr_target.ok is no then
             give back MiniServeHttp.make_response(pr_target.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(pr_target.status) + ": " + pr_target.message + "\n")
@@ -787,7 +886,13 @@ module MiniServeFiles
         set mu_planned to []
         set mu_names to []
         for each mu_part in mu_parsed.parts
-            if is_text(mu_part.filename) and trim(mu_part.filename) is not "" then
+            set mu_has_filename to no
+            if is_text(mu_part.filename) then
+                if trim(mu_part.filename) is not "" then
+                    set mu_has_filename to yes
+                end
+            end
+            if mu_has_filename is yes then
                 set mu_name to sanitize_filename(mu_part.filename)
                 if mu_name is "" then
                     give back MiniServeHttp.make_response(400, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Bad Request: invalid upload file name\n")
@@ -822,6 +927,9 @@ module MiniServeFiles
         import MiniServeText
         import MiniServeHttp
         set du_raw to decode_request_path(du_request)
+        if path_has_control(du_raw) is yes then
+            give back MiniServeHttp.make_response(400, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Bad Request\n")
+        end
         if MiniServeText.has_parent_segment(du_raw) is yes then
             give back MiniServeHttp.make_response(403, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Forbidden\n")
         end
@@ -867,7 +975,13 @@ module MiniServeFiles
         end
         if hu_request.method is "POST" then
             set hu_content_type to MiniServeHttp.header_get(hu_request.headers, "content-type")
-            if is_text(hu_content_type) and starts_with(lowercase(hu_content_type), "multipart/form-data") then
+            set hu_is_multipart to no
+            if is_text(hu_content_type) then
+                if starts_with(lowercase(hu_content_type), "multipart/form-data") then
+                    set hu_is_multipart to yes
+                end
+            end
+            if hu_is_multipart is yes then
                 give back multipart_upload(hu_request, hu_root, hu_options)
             end
             give back post_raw_upload(hu_request, hu_root, hu_options)

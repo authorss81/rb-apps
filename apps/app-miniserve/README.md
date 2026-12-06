@@ -19,15 +19,27 @@ performs TLS termination.
 - Request-smuggling defenses against conflicting `Content-Length` /
   `Transfer-Encoding`, duplicate lengths, folded headers, invalid names, and
   control characters.
-- Configurable header and body limits. Oversized headers produce `431`,
-  oversized bodies produce `413`, and incomplete requests are reported
-  without consuming partial input.
+- Configurable header, body, target, and request limits. Oversized headers
+  produce `431`, oversized bodies produce `413`, oversized request targets
+  produce `414`, and incomplete requests are reported without consuming
+  partial input.
+- `Expect: 100-continue` is accepted; unsupported or duplicate expectations
+  produce `417` and close the connection. Successful responses set
+  `Connection: close` or `Connection: keep-alive` from the request policy.
+- Baseline security headers (`X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`) are added to every serialized response unless explicitly
+  overridden.
+- `OPTIONS` reports the allowed methods whether or not uploads are enabled.
 - Static file serving with index-file resolution, extension fallback
   (`/about` -> `about.html`), MIME types, `ETag` conditional requests,
   `Cache-Control: no-cache`, and `Accept-Ranges`.
-- Directory listings with escaped names, directories-first sorting, human
-  sizes, parent links, hidden-file filtering, and an upload form only when
-  uploads are enabled.
+- Directory listings with escaped names, one-pass directories-first sorting,
+  human sizes, parent links, hidden-file filtering, content `ETag` conditional
+  requests, capped size lookups on large directories, and an upload form only
+  when uploads are enabled.
+- Directory redirects preserve the query string and URL-escape the path.
+- Decoded request paths reject control bytes, and encoded traversal segments
+  are treated as `403`.
 - Traversal and symlinked-directory rejection using lexical normalization and
   the core path APIs. Final-component file symlinks cannot be detected; reads
   follow them and writes go through them (see MS-004).
@@ -38,18 +50,24 @@ performs TLS termination.
   bound.
 - Byte ranges for `start-end`, `start-`, and suffix forms, including
   multipart `206 Partial Content` responses and `416 Range Not Satisfiable`
-  responses.
+  responses. Overlapping ranges are coalesced, total range bytes are capped,
+  `HEAD` computes range metadata without building a body, and multipart
+  boundaries use a bounded uniqueness probe.
 - Uploads through `PUT`, raw `POST`, `multipart/form-data` `POST`, and
   `DELETE`, with size limits, filename sanitization, incremental multipart
   parsing with a part cap, and lexical document-root containment checks.
 - TLS configuration validation for PEM framing/base64, certificate DER
   structure, private-key parsing, certificate/key public-key matching, and
-  certificate validity dates, plus minimum/maximum version policy,
-  ClientHello parsing with SNI and supported-version extraction, and `308`
-  redirects to HTTPS. Certificate-chain trust is not evaluated and no TLS
-  handshake is performed.
+  certificate validity dates (including ASN.1 UTC offsets), plus a
+  minimum/maximum version policy limited to TLS 1.2/1.3, ClientHello parsing
+  with SNI and supported-version extraction, and `308` redirects to HTTPS.
+  Redirects require a configured canonical `--public-host`, reject unknown or
+  unsafe host values, and URL-escape the redirect path. Certificate-chain trust
+  is not evaluated and no TLS handshake is performed.
 - CLI modes for replaying one request, serving stdin, listing a directory,
-  validating TLS material, and parsing a captured ClientHello.
+  validating TLS material, and parsing a captured ClientHello, with flags for
+  body/header/request limits, canonical public host, and HTTPS redirect
+  control.
 
 ## Layout
 
@@ -76,6 +94,7 @@ From `apps/app-miniserve`:
 rb run src/app-miniserve.rb --help
 rb run src/app-miniserve.rb --request request.txt --root tests/fixtures/public
 rb run src/app-miniserve.rb --serve --root public --uploads
+rb run src/app-miniserve.rb --request request.txt --redirect-tls --public-host example.test
 rb run src/app-miniserve.rb --list public
 rb run src/app-miniserve.rb --tls-check --tls-cert cert.pem --tls-key key.pem
 rb run src/app-miniserve.rb --client-hello hello.bin
@@ -85,7 +104,9 @@ rb run src/app-miniserve.rb --client-hello hello.bin
 standard input and writes responses to standard output. `--uploads` enables
 uploads (they are disabled by default) and `--no-uploads` disables them
 explicitly. `--redirect-tls` turns plain HTTP replay or stdin requests into
-`308` redirects. `--list DIR` prints the generated listing HTML. `--tls-check`
+`308` redirects when `--public-host HOST` names the canonical HTTPS host; an
+unset or mismatched host is rejected. `--list DIR` prints the generated
+listing HTML. `--tls-check`
 validates certificate/key structure, matching keys, validity dates, and the
 version window. `--client-hello FILE` prints parsed SNI metadata from a
 captured TLS record.
@@ -109,7 +130,10 @@ defenses, limits, response serialization, conditionals, ranges, static
 resolution, directory listings, traversal and symlink rejection, uploads,
 multipart forms, TLS configuration, ClientHello parsing, redirects, options,
 and every CLI mode, including strict unsigned `Content-Length`, request caps,
-multipart part caps, TLS negative cases, upload opt-in, HTTPS redirects, and
+multipart part caps, TLS negative cases, upload opt-in, HTTPS redirects, baseline security headers, `OPTIONS`,
+`Expect` handling, connection policy, decoded-path control/traversal
+rejection, query-preserving directory redirects, listing conditionals,
+request-target limits, CLI limit flags, unsafe TLS redirect hosts, and
 documented final-component symlink read/write behavior.
 
 ## Module API
@@ -131,10 +155,15 @@ say result.output
 | `directory_listing(request, root)` | listing response record |
 | `upload(request, root)` | upload response record |
 | `tls_config(options)` | validated TLS configuration |
-| `tls_redirect_response(host, path)` | `308` redirect response |
+| `tls_redirect_response(host, path)` | `308` redirect response without canonical-host enforcement |
+| `tls_redirect_response_allowed(host, path, allowed_host)` | `308` only when `host` matches the canonical host |
 | `parse_client_hello(data)` | parsed ClientHello metadata |
 | `looks_like_tls(data)` | `yes` or `no` |
 | `error_response(status, message)` | text error response |
+| `options_response(options)` | `204` OPTIONS response with `Allow` |
+| `path_has_control(text)` | `yes` when a decoded path has control bytes |
+| `expect_is_acceptable(headers)` | `yes` for absent or single `100-continue` |
+| `host_is_safe(host)` | `yes` for redirect-safe host values |
 | `process_request(raw, options)` | one parsed and served request |
 | `drain_buffer(raw, options)` | batch of complete requests plus leftover bytes |
 | `serve_text(raw, options)` | pipelined request summary; stops at `max_requests` |

@@ -235,13 +235,13 @@ test "conditional ETags and ranges produce deterministic responses"
     expect unsat.unsatisfiable to be yes
     set body to "0123456789012345678901"
     set request to {method: "GET", path: "/assets/app.css", raw_path: "/assets/app.css", headers: [{name: "Range", value: "bytes=0-1,4-5"}], body: "", params: []}
-    set response to MiniServeHttp.range_response(request, body, "text/css; charset=utf-8", "\"etag\"")
+    set response to MiniServeHttp.range_response(request, body, "text/css; charset=utf-8", "\"etag\"", no)
     expect response.status to be 206
     expect MiniServeHttp.header_get(response.headers, "Content-Type") to be "multipart/byteranges; boundary=app-miniserve-range-boundary"
     expect contains(response.body, "Content-Range: bytes 0-1/22") to be yes
     expect contains(response.body, "Content-Range: bytes 4-5/22") to be yes
     set stale to {method: "GET", path: "/assets/app.css", raw_path: "/assets/app.css", headers: [{name: "Range", value: "bytes=0-1"}, {name: "If-Range", value: "\"stale\""}], body: "", params: []}
-    expect MiniServeHttp.range_response(stale, body, "text/css", "\"etag\"") to be nothing
+    expect MiniServeHttp.range_response(stale, body, "text/css", "\"etag\"", no) to be nothing
 end
 
 test "static resolution serves indexes extension fallbacks and mime types"
@@ -458,6 +458,9 @@ test "POST raw uploads report JSON and respect upload limits"
     set too_big to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/post-big.txt", raw_path: "/uploads/post-big.txt", headers: [], body: "12345", params: []}, root, MiniServe.new_options({uploads: yes, max_upload: 3}))
     expect too_big.status to be 413
     expect files.exists(root + "/uploads/post-big.txt") to be no
+    set raw_big to MiniServeFiles.handle_upload({method: "POST", path: "/uploads/post-raw-big.txt", raw_path: "/uploads/post-raw-big.txt", headers: [{name: "Content-Type", value: "text/plain"}], body: "12345", params: []}, root, MiniServe.new_options({uploads: yes, max_upload: 3}))
+    expect raw_big.status to be 413
+    expect files.exists(root + "/uploads/post-raw-big.txt") to be no
 end
 
 test "multipart uploads sanitize file names and create multiple files"
@@ -547,7 +550,9 @@ test "TLS redirect responses point plain HTTP at HTTPS"
     import MiniServeHttp
     set response to MiniServeTls.tls_redirect_response("example.test:8443", "/a b?x=1")
     expect response.status to be 308
-    expect MiniServeHttp.header_get(response.headers, "Location") to be "https://example.test:8443/a b?x=1"
+    expect MiniServeHttp.header_get(response.headers, "Location") to be "https://example.test:8443/a%20b?x=1"
+    set unicode to MiniServeTls.tls_redirect_response("example.test", "/café?q=1")
+    expect MiniServeHttp.header_get(unicode.headers, "Location") to be "https://example.test/caf%C3%A9?q=1"
     set bare to MiniServeTls.tls_redirect_response("example.test", "path")
     expect MiniServeHttp.header_get(bare.headers, "Location") to be "https://example.test/path"
 end
@@ -585,7 +590,7 @@ test "CLI replays requests lists directories and checks TLS"
     expect contains(replayed.output, "HTTP/1.1 200 OK") to be yes
     expect contains(replayed.output, "About MiniServe") to be yes
     files.write(request_path, "GET /about.html?a=1 HTTP/1.1\r\nHost: example.test:8080\r\n\r\n")
-    set redirected to MiniServe.run_command(["--request", request_path, "--redirect-tls"])
+    set redirected to MiniServe.run_command(["--request", request_path, "--redirect-tls", "--public-host", "example.test:8080"])
     expect redirected.ok to be yes
     expect starts_with(redirected.output, "HTTP/1.1 308 Permanent Redirect\r\n") to be yes
     expect contains(redirected.output, "Location: https://example.test:8080/about.html?a=1") to be yes
@@ -643,6 +648,7 @@ end
 
 test "main module re-exports common helper APIs"
     import MiniServe
+    import MiniServeText
     set parsed to MiniServe.parse_request("GET /a%20b?q=1 HTTP/1.1\r\nHost: x\r\n\r\n")
     expect parsed.ok to be yes
     expect parsed.request.path to be "/a b"
@@ -654,4 +660,316 @@ test "main module re-exports common helper APIs"
     expect MiniServe.parse_int("42") to be 42
     expect MiniServe.parse_uint("42") to be 42
     expect MiniServe.parse_uint("-1") to be nothing
+    expect MiniServe.expect_is_acceptable([]) to be yes
+    expect MiniServe.path_has_control("ok") to be no
+    expect MiniServe.path_has_control(MiniServeText.percent_decode("bad%00", no)) to be yes
+    expect MiniServe.host_is_safe("example.test:8443") to be yes
+    expect MiniServe.host_is_safe("evil.test@attacker.test") to be no
+    expect MiniServe.options_response(MiniServe.new_options(nothing)).status to be 204
+end
+
+test "responses always include baseline security headers"
+    import MiniServeHttp
+    set wire to MiniServeHttp.serialize_response(MiniServeHttp.text_response(200, "ok", "text/plain; charset=utf-8"), "GET")
+    expect contains(wire, "X-Content-Type-Options: nosniff\r\n") to be yes
+    expect contains(wire, "X-Frame-Options: DENY\r\n") to be yes
+    expect contains(wire, "Referrer-Policy: no-referrer\r\n") to be yes
+    set custom to MiniServeHttp.make_response(200, [{name: "X-Frame-Options", value: "SAMEORIGIN"}], "body")
+    set custom_wire to MiniServeHttp.serialize_response(custom, "GET")
+    expect contains(custom_wire, "X-Frame-Options: SAMEORIGIN\r\n") to be yes
+    expect contains(custom_wire, "X-Frame-Options: DENY") to be no
+    set listing_wire to MiniServeHttp.serialize_response(MiniServeHttp.html_response(200, "<h1>x</h1>"), "GET")
+    expect contains(listing_wire, "X-Content-Type-Options: nosniff\r\n") to be yes
+end
+
+test "decoded targets reject control bytes and encoded traversal"
+    import MiniServe
+    import MiniServeFiles
+    import MiniServeText
+    set options to {root: "tests/fixtures/public"}
+    set nul to MiniServe.process_request("GET /bad%00name HTTP/1.1\r\nHost: x\r\n\r\n", options)
+    expect nul.response.status to be 400
+    expect contains(nul.output, "HTTP/1.1 400 Bad Request") to be yes
+    set traversal to MiniServe.process_request("GET /%2e%2e/outside/secret.txt HTTP/1.1\r\nHost: x\r\n\r\n", options)
+    expect traversal.response.status to be 403
+    set upload to MiniServeFiles.upload_target("tests/fixtures/public", MiniServeText.percent_decode("/bad%00.txt", no))
+    expect upload.ok to be no
+    expect upload.status to be 400
+    set directory to MiniServeFiles.upload_directory("tests/fixtures/public", MiniServeText.percent_decode("/up%00loads", no))
+    expect directory.ok to be no
+    expect directory.status to be 400
+end
+
+test "OPTIONS advertises supported methods with and without uploads"
+    import MiniServe
+    import MiniServeHttp
+    set request to {method: "OPTIONS", path: "*", raw_path: "*", headers: [], body: "", params: []}
+    set plain to MiniServe.serve_request(request, MiniServe.new_options(nothing))
+    expect plain.status to be 204
+    expect MiniServeHttp.header_get(plain.headers, "Allow") to be "GET, HEAD, OPTIONS"
+    set enabled to MiniServe.serve_request(request, MiniServe.new_options({uploads: yes}))
+    expect enabled.status to be 204
+    expect MiniServeHttp.header_get(enabled.headers, "Allow") to be "GET, HEAD, PUT, POST, DELETE, OPTIONS"
+    set parsed to MiniServe.process_request("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n", {root: "tests/fixtures/public"})
+    expect parsed.response.status to be 204
+    expect contains(parsed.output, "Allow: GET, HEAD, OPTIONS\r\n") to be yes
+end
+
+test "directory redirects preserve queries and escape paths"
+    import MiniServeFiles
+    import MiniServeHttp
+    import MiniServe
+    set request to {method: "GET", path: "/listme", raw_path: "/listme", query: "a=1&b=two", headers: [], body: "", params: []}
+    set redirect to MiniServeFiles.serve_static(request, "tests/fixtures/public", MiniServe.new_options(nothing))
+    expect redirect.status to be 301
+    expect MiniServeHttp.header_get(redirect.headers, "Location") to be "/listme/?a=1&b=two"
+    set plain to MiniServeFiles.serve_static({method: "GET", path: "/listme", raw_path: "/listme", headers: [], body: "", params: []}, "tests/fixtures/public", MiniServe.new_options(nothing))
+    expect MiniServeHttp.header_get(plain.headers, "Location") to be "/listme/"
+end
+
+test "directory listings support ETag conditional requests"
+    import MiniServeFiles
+    import MiniServeHttp
+    import MiniServe
+    set options to MiniServe.new_options(nothing)
+    set request to {method: "GET", path: "/listme/", raw_path: "/listme/", headers: [], body: "", params: []}
+    set listing to MiniServeFiles.directory_listing_html(request, "tests/fixtures/public", options)
+    set etag to MiniServeHttp.header_get(listing.headers, "ETag")
+    expect is_text(etag) to be yes
+    expect starts_with(etag, "\"") to be yes
+    set cached_request to {method: "GET", path: "/listme/", raw_path: "/listme/", headers: [{name: "If-None-Match", value: etag}], body: "", params: []}
+    set cached to MiniServeFiles.directory_listing_html(cached_request, "tests/fixtures/public", options)
+    expect cached.status to be 304
+    expect cached.body to be ""
+    expect MiniServeHttp.header_get(cached.headers, "ETag") to be etag
+end
+
+test "Expect headers are accepted or rejected deterministically"
+    import MiniServe
+    set options to {root: "tests/fixtures/public"}
+    set accepted to MiniServe.process_request("GET /about.html HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n", options)
+    expect accepted.ok to be yes
+    expect accepted.response.status to be 200
+    set rejected to MiniServe.process_request("POST /uploads/x HTTP/1.1\r\nHost: x\r\nExpect: something-else\r\nContent-Length: 1\r\n\r\nx", options)
+    expect rejected.ok to be no
+    expect rejected.response.status to be 417
+    expect contains(rejected.output, "Connection: close\r\n") to be yes
+    set duplicate to MiniServe.process_request("GET /about.html HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nExpect: 100-continue\r\n\r\n", options)
+    expect duplicate.response.status to be 417
+end
+
+test "connection headers reflect keep-alive policy"
+    import MiniServe
+    set options to {root: "tests/fixtures/public"}
+    set http10 to MiniServe.process_request("GET /about.html HTTP/1.0\r\nHost: x\r\n\r\n", options)
+    expect contains(http10.output, "Connection: close\r\n") to be yes
+    set keep10 to MiniServe.process_request("GET /about.html HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n", options)
+    expect contains(keep10.output, "Connection: keep-alive\r\n") to be yes
+    set close11 to MiniServe.process_request("GET /about.html HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", options)
+    expect contains(close11.output, "Connection: close\r\n") to be yes
+    set normal to MiniServe.process_request("GET /about.html HTTP/1.1\r\nHost: x\r\n\r\n", options)
+    expect contains(normal.output, "Connection: close\r\n") to be no
+end
+
+test "oversized request targets return URI too long"
+    import MiniServe
+    set target to "/"
+    set index to 0
+    while index < 9000
+        set target to target + "a"
+        set index to index + 1
+    end
+    set served to MiniServe.process_request("GET " + target + " HTTP/1.1\r\nHost: x\r\n\r\n", {root: "tests/fixtures/public", max_header: 20000})
+    expect served.ok to be no
+    expect served.response.status to be 414
+    expect served.message to be "request target too large"
+end
+
+test "CLI exposes request and upload limit flags"
+    import MiniServe
+    set listed to MiniServe.run_command(["--list", "tests/fixtures/public/listme", "--max-body", "1024", "--max-header", "2048", "--max-requests", "5", "--no-redirect-tls"])
+    expect listed.ok to be yes
+    expect contains(listed.output, "one.txt") to be yes
+    set bad_body to MiniServe.run_command(["--list", "tests/fixtures/public/listme", "--max-body", "nope"])
+    expect bad_body.ok to be no
+    expect contains(bad_body.message, "--max-body") to be yes
+    set negative to MiniServe.run_command(["--list", "tests/fixtures/public/listme", "--max-header", "-1"])
+    expect negative.ok to be no
+    expect contains(negative.message, "--max-header") to be yes
+    set bad_requests to MiniServe.run_command(["--list", "tests/fixtures/public/listme", "--max-requests", "nope"])
+    expect bad_requests.ok to be no
+    expect contains(bad_requests.message, "--max-requests") to be yes
+end
+
+test "TLS redirects reject unsafe host values"
+    import MiniServeTls
+    import MiniServeHttp
+    set at_host to MiniServeTls.tls_redirect_response("evil.test@attacker.test", "/x")
+    expect at_host.status to be 400
+    set slash_host to MiniServeTls.tls_redirect_response("evil.test/x", "/x")
+    expect slash_host.status to be 400
+    set space_host to MiniServeTls.tls_redirect_response("example.test :8080", "/x")
+    expect space_host.status to be 400
+    set ipv6 to MiniServeTls.tls_redirect_response("[::1]:8443", "/x")
+    expect ipv6.status to be 308
+    expect MiniServeHttp.header_get(ipv6.headers, "Location") to be "https://[::1]:8443/x"
+end
+
+test "MIME types cover additional modern assets"
+    import MiniServeFiles
+    expect MiniServeFiles.mime_type("app.webmanifest") to be "application/manifest+json; charset=utf-8"
+    expect MiniServeFiles.mime_type("bundle.map") to be "application/json; charset=utf-8"
+    expect MiniServeFiles.mime_type("photo.avif") to be "image/avif"
+    expect MiniServeFiles.mime_type("font.otf") to be "font/otf"
+    expect MiniServeFiles.mime_type("data.csv") to be "text/csv; charset=utf-8"
+    expect MiniServeFiles.mime_type("config.toml") to be "application/toml; charset=utf-8"
+end
+
+test "overlapping ranges coalesce and HEAD avoids range body amplification"
+    import MiniServeHttp
+    import MiniServeText
+    set body to ""
+    set index to 0
+    while index < 4096
+        set body to body + "a"
+        set index to index + 1
+    end
+    set range_header to "bytes="
+    set index to 0
+    while index < 64
+        if index > 0 then
+            set range_header to range_header + ","
+        end
+        set range_header to range_header + "0-"
+        set index to index + 1
+    end
+    set request to {method: "GET", path: "/big.txt", raw_path: "/big.txt", headers: [{name: "Range", value: range_header}], body: "", params: []}
+    set response to MiniServeHttp.range_response(request, body, "text/plain", "\"etag\"", no)
+    expect response.status to be 206
+    expect response.body to be body
+    expect length(MiniServeHttp.header_values(response.headers, "Content-Range")) to be 1
+    set head_request to {method: "HEAD", path: "/big.txt", raw_path: "/big.txt", headers: [{name: "Range", value: "bytes=0-9,20-29"}], body: "", params: []}
+    set head_response to MiniServeHttp.range_response(head_request, body, "text/plain", "\"etag\"", yes)
+    expect head_response.status to be 206
+    expect head_response.body to be ""
+    set head_length to MiniServeHttp.header_get(head_response.headers, "Content-Length")
+    expect is_text(head_length) to be yes
+    expect MiniServeText.parse_uint(head_length) > 0 to be yes
+    set head_wire to MiniServeHttp.serialize_response(head_response, "HEAD")
+    expect contains(head_wire, "Content-Length: " + head_length + "\r\n") to be yes
+    expect contains(head_wire, "Range Not Satisfiable") to be no
+    set tricky to "app-miniserve-range-boundary"
+    set index to 0
+    while index < 1000
+        set tricky to tricky + "x"
+        set index to index + 1
+    end
+    set tricky_request to {method: "GET", path: "/tricky.txt", raw_path: "/tricky.txt", headers: [{name: "Range", value: "bytes=0-4,10-14"}], body: "", params: []}
+    set tricky_response to MiniServeHttp.range_response(tricky_request, tricky, "text/plain", "\"etag\"", no)
+    expect tricky_response.status to be 206
+    expect starts_with(MiniServeHttp.header_get(tricky_response.headers, "Content-Type"), "multipart/byteranges; boundary=") to be yes
+end
+
+test "large directory listings sort linearly and cap size reads"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public/uploads"
+    set created to []
+    set index to 0
+    while index < 140
+        set target to root + "/bulk-" + to_text(index) + ".txt"
+        files.write(target, "x")
+        set created to push(created, target)
+        set index to index + 1
+    end
+    set listing to MiniServeFiles.listing_entries(root, "", MiniServe.new_options(nothing))
+    expect listing.ok to be yes
+    set names to []
+    set sized to 0
+    for each entry in listing.entries
+        if starts_with(entry.name, "bulk-") then
+            set names to push(names, entry.name)
+            if entry.size >= 0 then
+                set sized to sized + 1
+            end
+        end
+    end
+    expect length(names) to be 140
+    expect names to be sort(names)
+    expect sized to be 0
+    set capped to MiniServeFiles.listing_entries(root, "", MiniServe.new_options({listing_size_limit: 0}))
+    set capped_names to []
+    for each entry in capped.entries
+        if starts_with(entry.name, "bulk-") then
+            set capped_names to push(capped_names, entry.name)
+        end
+    end
+    expect length(capped_names) to be 140
+    for each target in created
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "HTTPS redirects require and enforce a canonical public host"
+    import MiniServe
+    import MiniServeTls
+    import MiniServeHttp
+    set rejected to MiniServeTls.tls_redirect_response_allowed("attacker.example", "/", "example.test")
+    expect rejected.status to be 400
+    set accepted to MiniServeTls.tls_redirect_response_allowed("example.test", "/x y", "example.test")
+    expect accepted.status to be 308
+    expect MiniServeHttp.header_get(accepted.headers, "Location") to be "https://example.test/x%20y"
+    set port_ok to MiniServeTls.tls_redirect_response_allowed("example.test:443", "/", "example.test")
+    expect port_ok.status to be 308
+    set request to {method: "GET", path: "/", raw_path: "/", query: "", headers: [{name: "Host", value: "attacker.example"}], body: "", params: [], version: "HTTP/1.1"}
+    set served to MiniServe.serve_request(request, {redirect_tls: yes, public_host: "example.test"})
+    expect served.status to be 400
+    expect MiniServeHttp.header_get(served.headers, "Location") to be nothing
+    set unconfigured to MiniServe.serve_request(request, {redirect_tls: yes})
+    expect unconfigured.status to be 400
+    set good_request to {method: "GET", path: "/", raw_path: "/", query: "", headers: [{name: "Host", value: "example.test"}], body: "", params: [], version: "HTTP/1.1"}
+    set good to MiniServe.serve_request(good_request, {redirect_tls: yes, public_host: "example.test"})
+    expect good.status to be 308
+    expect MiniServeHttp.header_get(good.headers, "Location") to be "https://example.test/"
+end
+
+test "TLS versions ASN1 offsets headers and unbounded parser are hardened"
+    import MiniServeTls
+    import MiniServeHttp
+    import MiniServeText
+    expect MiniServeTls.tls_version_rank("1.0") to be -1
+    expect MiniServeTls.tls_version_rank("1.1") to be -1
+    expect MiniServeTls.tls_version_rank("1.2") to be 12
+    expect MiniServeTls.tls_version_rank("1.3") to be 13
+    set cert to "tests/fixtures/tls/cert.pem"
+    set key to "tests/fixtures/tls/key.pem"
+    expect MiniServeTls.tls_config({cert: cert, key: key, min_version: "1.0"}).ok to be no
+    expect MiniServeTls.tls_config({cert: cert, key: key, min_version: "1.1"}).ok to be no
+    set plus to MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000+0530"))
+    expect plus.ok to be yes
+    expect plus.text to be "1999-12-31 18:30:00"
+    set minus to MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000-0500"))
+    expect minus.ok to be yes
+    expect minus.text to be "2000-01-01 05:00:00"
+    expect MiniServeTls.msl_asn1_time_text(42).ok to be no
+    expect MiniServeTls.msl_asn1_time_text(bytes_from_text("20000101000000+9999")).ok to be no
+    expect MiniServeHttp.header_get([{name: 42, value: "x"}, {name: "ok", value: "v"}, {value: "z"}], "ok") to be "v"
+    expect MiniServeHttp.header_get([], nothing) to be nothing
+    expect MiniServeHttp.header_values([{name: nothing, value: "x"}, {name: "X", value: "y"}], "x") to be ["y"]
+    set parsed to MiniServeHttp.parse_request_bounded("GET / HTTP/1.1\r\nHost: x\r\n\r\n", nothing, nothing)
+    expect parsed.ok to be yes
+end
+
+test "raw POST uploads are bounded end to end"
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set target to root + "/uploads/raw-e2e-big.txt"
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
+    set served to MiniServe.process_request("POST /uploads/raw-e2e-big.txt HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n12345", {root: root, uploads: yes, max_upload: 1})
+    expect served.response.status to be 413
+    expect files.exists(target) to be no
 end

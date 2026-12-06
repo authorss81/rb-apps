@@ -12,6 +12,13 @@ module MiniServeHttp
     constant MSH_DEFAULT_MAX_BODY_BYTES to 16777216
     constant MSH_DEFAULT_MAX_REQUESTS to 100
     constant MSH_MAX_RANGES to 64
+    constant MSH_MAX_RANGE_BYTES to 16777216
+    constant MSH_MAX_TARGET_BYTES to 8192
+    constant MSH_SECURITY_HEADERS to [
+        {name: "X-Content-Type-Options", value: "nosniff"},
+        {name: "X-Frame-Options", value: "DENY"},
+        {name: "Referrer-Policy", value: "no-referrer"}
+    ]
 
     to absolute_target_tail(hat_rest)
         import MiniServeText
@@ -112,14 +119,16 @@ module MiniServeHttp
 
     to header_get(hg_headers, hg_name)
         import MiniServeText
-        if not is_list(hg_headers) then
+        if not is_list(hg_headers) or not is_text(hg_name) then
             give back nothing
         end
         set hg_want to lowercase(hg_name)
         for each hg_header in hg_headers
             if is_record(hg_header) then
-                if lowercase(hg_header.name) is hg_want then
-                    give back hg_header.value
+                if is_text(hg_header.name) then
+                    if lowercase(hg_header.name) is hg_want then
+                        give back hg_header.value
+                    end
                 end
             end
         end
@@ -138,12 +147,24 @@ module MiniServeHttp
     to header_set(hs_headers, hs_name, hs_value)
         import MiniServeText
         set hs_result to []
+        if not is_text(hs_name) then
+            if is_list(hs_headers) then
+                give back hs_headers
+            end
+            give back hs_result
+        end
         set hs_want to lowercase(hs_name)
         set hs_done to no
         if is_list(hs_headers) then
             for each hs_header in hs_headers
                 if is_record(hs_header) then
-                    if lowercase(hs_header.name) is hs_want then
+                    set hs_is_want to no
+                    if is_text(hs_header.name) then
+                        if lowercase(hs_header.name) is hs_want then
+                            set hs_is_want to yes
+                        end
+                    end
+                    if hs_is_want is yes then
                         if hs_done is no then
                             set hs_result to push(hs_result, {name: hs_name, value: hs_value})
                             set hs_done to yes
@@ -166,10 +187,19 @@ module MiniServeHttp
         if not is_list(hr_headers) then
             give back hr_result
         end
+        if not is_text(hr_name) then
+            give back hr_headers
+        end
         set hr_want to lowercase(hr_name)
         for each hr_header in hr_headers
             if is_record(hr_header) then
-                if lowercase(hr_header.name) is not hr_want then
+                set hr_keep to yes
+                if is_text(hr_header.name) then
+                    if lowercase(hr_header.name) is hr_want then
+                        set hr_keep to no
+                    end
+                end
+                if hr_keep is yes then
                     set hr_result to push(hr_result, hr_header)
                 end
             end
@@ -180,14 +210,16 @@ module MiniServeHttp
     to header_values(hv_headers, hv_name)
         import MiniServeText
         set hv_result to []
-        if not is_list(hv_headers) then
+        if not is_list(hv_headers) or not is_text(hv_name) then
             give back hv_result
         end
         set hv_want to lowercase(hv_name)
         for each hv_header in hv_headers
             if is_record(hv_header) then
-                if lowercase(hv_header.name) is hv_want then
-                    set hv_result to push(hv_result, hv_header.value)
+                if is_text(hv_header.name) then
+                    if lowercase(hv_header.name) is hv_want then
+                        set hv_result to push(hv_result, hv_header.value)
+                    end
                 end
             end
         end
@@ -222,6 +254,22 @@ module MiniServeHttp
             if hht_value is hht_want then
                 give back yes
             end
+        end
+        give back no
+    end
+
+    to expect_is_acceptable(ex_headers)
+        import MiniServeText
+        set ex_values to header_values(ex_headers, "expect")
+        if length(ex_values) is 0 then
+            give back yes
+        end
+        if length(ex_values) is not 1 then
+            give back no
+        end
+        set ex_value to trim(ex_values[0])
+        if lowercase(ex_value) is "100-continue" then
+            give back yes
         end
         give back no
     end
@@ -543,13 +591,17 @@ module MiniServeHttp
         end
         set pr_head to find_header_end(pr_raw)
         if pr_head.found is no then
-            if MiniServeText.byte_length(pr_raw) > pr_max_header then
-                give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+            if is_number(pr_max_header) then
+                if MiniServeText.byte_length(pr_raw) > pr_max_header then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+                end
             end
             give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete headers", fatal: no}
         end
-        if MiniServeText.byte_length(MiniServeText.slice_safe(pr_raw, 0, pr_head.index + pr_head.width)) > pr_max_header then
-            give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+        if is_number(pr_max_header) then
+            if MiniServeText.byte_length(MiniServeText.slice_safe(pr_raw, 0, pr_head.index + pr_head.width)) > pr_max_header then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+            end
         end
         set pr_header_text to MiniServeText.slice_safe(pr_raw, 0, pr_head.index)
         set pr_lines to split_header_lines(pr_header_text)
@@ -559,6 +611,9 @@ module MiniServeHttp
         set pr_line_result to parse_request_line(pr_lines[0])
         if pr_line_result.ok is no then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: pr_line_result.message, fatal: yes}
+        end
+        if MiniServeText.byte_length(pr_line_result.target) > MSH_MAX_TARGET_BYTES then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "request target too large", fatal: yes}
         end
         set pr_headers to []
         set pr_i to 1
@@ -906,6 +961,11 @@ module MiniServeHttp
             end
         end
         set sr_headers to sr_clean_headers
+        for each sr_secure in MSH_SECURITY_HEADERS
+            if header_get(sr_headers, sr_secure.name) is nothing then
+                set sr_headers to header_set(sr_headers, sr_secure.name, sr_secure.value)
+            end
+        end
         if sr_status is 204 then
             set sr_headers to header_remove(sr_headers, "Content-Length")
             set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
@@ -921,7 +981,9 @@ module MiniServeHttp
             set sr_headers to header_set(sr_headers, "Content-Length", "0")
         else if sr_status is not 204 and sr_status is not 304 then
             if sr_status < 100 or sr_status >= 200 then
-                set sr_headers to header_set(sr_headers, "Content-Length", to_text(MiniServeText.byte_length(sr_body)))
+                if sr_method is not "HEAD" or header_get(sr_headers, "Content-Length") is nothing then
+                    set sr_headers to header_set(sr_headers, "Content-Length", to_text(MiniServeText.byte_length(sr_body)))
+                end
             end
         end
         if header_get(sr_headers, "Server") is nothing then
@@ -1172,31 +1234,105 @@ module MiniServeHttp
         give back "bytes=" + crhs_body
     end
 
-    to multipart_range_response(mpr_body, mpr_type, mpr_ranges, mpr_etag)
+    to coalesce_ranges(cr_ranges)
         import MiniServeText
-        set mpr_boundary to "app-miniserve-range-boundary"
-        while contains(mpr_body, mpr_boundary)
-            set mpr_boundary to mpr_boundary + "x"
+        set cr_sorted to sort(cr_ranges, "start")
+        set cr_result to []
+        set cr_has to no
+        set cr_start to 0
+        set cr_finish to 0
+        for each cr_range in cr_sorted
+            if cr_has is no then
+                set cr_start to cr_range.start
+                set cr_finish to cr_range.finish
+                set cr_has to yes
+            else if cr_range.start <= cr_finish + 1 then
+                if cr_range.finish > cr_finish then
+                    set cr_finish to cr_range.finish
+                end
+            else
+                set cr_result to push(cr_result, {start: cr_start, finish: cr_finish})
+                set cr_start to cr_range.start
+                set cr_finish to cr_range.finish
+            end
         end
+        if cr_has is yes then
+            set cr_result to push(cr_result, {start: cr_start, finish: cr_finish})
+        end
+        give back cr_result
+    end
+
+    to range_total_bytes(rtb_ranges)
+        import MiniServeText
+        set rtb_total to 0
+        for each rtb_range in rtb_ranges
+            if rtb_range.finish >= rtb_range.start then
+                set rtb_total to rtb_total + rtb_range.finish - rtb_range.start + 1
+            end
+        end
+        give back rtb_total
+    end
+
+    to multipart_range_boundary(mrb_body)
+        import MiniServeText
+        set mrb_base to "app-miniserve-range-boundary"
+        set mrb_boundary to mrb_base
+        set mrb_guard to 0
+        while contains(mrb_body, mrb_boundary) and mrb_guard < 8
+            set mrb_boundary to mrb_boundary + "x"
+            set mrb_guard to mrb_guard + 1
+        end
+        if contains(mrb_body, mrb_boundary) then
+            set mrb_boundary to mrb_base + "-" + hash.sha256(mrb_body)
+        end
+        give back mrb_boundary
+    end
+
+    to multipart_range_response(mpr_body, mpr_type, mpr_ranges, mpr_etag, mpr_head)
+        import MiniServeText
+        set mpr_boundary to multipart_range_boundary(mpr_body)
         set mpr_total to MiniServeText.byte_length(mpr_body)
-        set mpr_parts to []
-        for each mpr_range in mpr_ranges
-            set mpr_piece to byte_slice_text(mpr_body, mpr_range.start, mpr_range.finish)
-            set mpr_head to "--" + mpr_boundary + MSH_CRLF
-            set mpr_head to mpr_head + "Content-Type: " + mpr_type + MSH_CRLF
-            set mpr_head to mpr_head + "Content-Range: " + content_range_header(mpr_range.start, mpr_range.finish, mpr_total) + MSH_CRLF + MSH_CRLF
-            set mpr_parts to push(mpr_parts, mpr_head + mpr_piece + MSH_CRLF)
-        end
-        set mpr_out to join(mpr_parts, "")
-        set mpr_out to mpr_out + "--" + mpr_boundary + "--" + MSH_CRLF
         set mpr_headers to header_add([], "Content-Type", "multipart/byteranges; boundary=" + mpr_boundary)
         set mpr_headers to header_add(mpr_headers, "ETag", mpr_etag)
         set mpr_headers to header_add(mpr_headers, "Accept-Ranges", "bytes")
         set mpr_headers to header_add(mpr_headers, "Cache-Control", "no-cache")
+        if mpr_head is yes then
+            set mpr_length to MiniServeText.byte_length("--" + mpr_boundary + "--" + MSH_CRLF)
+            for each mpr_range in mpr_ranges
+                set mpr_from to floor(mpr_range.start)
+                set mpr_to to floor(mpr_range.finish)
+                if mpr_from < 0 then
+                    set mpr_from to 0
+                end
+                if mpr_to >= mpr_total then
+                    set mpr_to to mpr_total - 1
+                end
+                set mpr_piece_length to 0
+                if mpr_to >= mpr_from then
+                    set mpr_piece_length to mpr_to - mpr_from + 1
+                end
+                set mpr_head_text to "--" + mpr_boundary + MSH_CRLF
+                set mpr_head_text to mpr_head_text + "Content-Type: " + mpr_type + MSH_CRLF
+                set mpr_head_text to mpr_head_text + "Content-Range: " + content_range_header(mpr_range.start, mpr_range.finish, mpr_total) + MSH_CRLF + MSH_CRLF
+                set mpr_length to mpr_length + MiniServeText.byte_length(mpr_head_text) + mpr_piece_length + 2
+            end
+            set mpr_headers to header_add(mpr_headers, "Content-Length", to_text(mpr_length))
+            give back make_response(206, mpr_headers, "")
+        end
+        set mpr_parts to []
+        for each mpr_range in mpr_ranges
+            set mpr_piece to byte_slice_text(mpr_body, mpr_range.start, mpr_range.finish)
+            set mpr_part_head to "--" + mpr_boundary + MSH_CRLF
+            set mpr_part_head to mpr_part_head + "Content-Type: " + mpr_type + MSH_CRLF
+            set mpr_part_head to mpr_part_head + "Content-Range: " + content_range_header(mpr_range.start, mpr_range.finish, mpr_total) + MSH_CRLF + MSH_CRLF
+            set mpr_parts to push(mpr_parts, mpr_part_head + mpr_piece + MSH_CRLF)
+        end
+        set mpr_out to join(mpr_parts, "")
+        set mpr_out to mpr_out + "--" + mpr_boundary + "--" + MSH_CRLF
         give back make_response(206, mpr_headers, mpr_out)
     end
 
-    to range_response(rrs_request, rrs_body, rrs_type, rrs_etag)
+    to range_response(rrs_request, rrs_body, rrs_type, rrs_etag, rrs_head)
         import MiniServeText
         set rrs_header to combined_range_header(rrs_request.headers)
         if rrs_header is nothing then
@@ -1226,17 +1362,47 @@ module MiniServeHttp
             set rrs_headers to header_add(rrs_headers, "Content-Type", MSH_TEXT_TYPE)
             give back make_response(416, rrs_headers, "Range Not Satisfiable\n")
         end
-        if length(rrs_parsed.ranges) is 1 then
-            set rrs_range to rrs_parsed.ranges[0]
-            set rrs_piece to byte_slice_text(rrs_body, rrs_range.start, rrs_range.finish)
+        set rrs_ranges to coalesce_ranges(rrs_parsed.ranges)
+        if length(rrs_ranges) is 0 then
+            give back nothing
+        end
+        if length(rrs_ranges) > MSH_MAX_RANGES then
+            give back nothing
+        end
+        if range_total_bytes(rrs_ranges) > MSH_MAX_RANGE_BYTES then
+            give back nothing
+        end
+        if length(rrs_ranges) is 1 then
+            set rrs_range to rrs_ranges[0]
             set rrs_headers to header_add([], "Content-Type", rrs_type)
             set rrs_headers to header_add(rrs_headers, "Content-Range", content_range_header(rrs_range.start, rrs_range.finish, rrs_total))
             set rrs_headers to header_add(rrs_headers, "Accept-Ranges", "bytes")
             set rrs_headers to header_add(rrs_headers, "ETag", rrs_etag)
             set rrs_headers to header_add(rrs_headers, "Cache-Control", "no-cache")
+            if rrs_head is yes then
+                set rrs_from to floor(rrs_range.start)
+                set rrs_to to floor(rrs_range.finish)
+                if rrs_from < 0 then
+                    set rrs_from to 0
+                end
+                if rrs_to >= rrs_total then
+                    set rrs_to to rrs_total - 1
+                end
+                set rrs_length to 0
+                if rrs_to >= rrs_from then
+                    set rrs_length to rrs_to - rrs_from + 1
+                end
+                set rrs_headers to header_add(rrs_headers, "Content-Length", to_text(rrs_length))
+                give back make_response(206, rrs_headers, "")
+            end
+            set rrs_piece to byte_slice_text(rrs_body, rrs_range.start, rrs_range.finish)
             give back make_response(206, rrs_headers, rrs_piece)
         end
-        give back multipart_range_response(rrs_body, rrs_type, rrs_parsed.ranges, rrs_etag)
+        set rrs_multipart_head to no
+        if rrs_head is yes then
+            set rrs_multipart_head to yes
+        end
+        give back multipart_range_response(rrs_body, rrs_type, rrs_ranges, rrs_etag, rrs_multipart_head)
     end
 
     to request_keep_alive(rka_request)

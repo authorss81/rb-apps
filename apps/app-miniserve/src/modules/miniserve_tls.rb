@@ -26,11 +26,7 @@ module MiniServeTls
     to tls_version_rank(tv_version)
         import MiniServeText
         import MiniServeHttp
-        if tv_version is "1.0" then
-            give back 10
-        else if tv_version is "1.1" then
-            give back 11
-        else if tv_version is "1.2" then
+        if tv_version is "1.2" then
             give back 12
         else if tv_version is "1.3" then
             give back 13
@@ -529,6 +525,27 @@ module MiniServeTls
         give back {ok: no, label: "", der: [], pub: nothing, message: kt_last}
     end
 
+    to msl_constant_time_list_equal(ctle_left, ctle_right)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_list(ctle_left) or not is_list(ctle_right) then
+            give back no
+        end
+        if length(ctle_left) is not length(ctle_right) then
+            give back no
+        end
+        set ctle_diff to 0
+        set ctle_i to 0
+        while ctle_i < length(ctle_left)
+            set ctle_diff to ctle_diff + abs(ctle_left[ctle_i] - ctle_right[ctle_i])
+            set ctle_i to ctle_i + 1
+        end
+        if ctle_diff is 0 then
+            give back yes
+        end
+        give back no
+    end
+
     to msl_public_keys_match(cert_pub, key_pub)
         import MiniServeText
         import MiniServeHttp
@@ -539,12 +556,12 @@ module MiniServeTls
             give back no
         end
         if cert_pub.kind is "rsa" then
-            if cert_pub.modulus is key_pub.modulus and cert_pub.exponent is key_pub.exponent then
+            if msl_constant_time_list_equal(cert_pub.modulus, key_pub.modulus) is yes and msl_constant_time_list_equal(cert_pub.exponent, key_pub.exponent) is yes then
                 give back yes
             end
             give back no
         end
-        if cert_pub.point is key_pub.point then
+        if msl_constant_time_list_equal(cert_pub.point, key_pub.point) is yes then
             give back yes
         end
         give back no
@@ -562,18 +579,59 @@ module MiniServeTls
     to msl_asn1_time_text(at_bytes)
         import MiniServeText
         import MiniServeHttp
-        set at_raw to bytes_text(at_bytes)
+        set at_raw to ""
+        try
+            set at_raw to bytes_text(at_bytes)
+        catch error
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if not is_text(at_raw) then
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        set at_cut to length(at_raw)
+        set at_sign to ""
+        set at_plus to text.index_of(at_raw, "+")
+        set at_minus to text.index_of(at_raw, "-")
+        if at_plus is not nothing then
+            if at_plus < at_cut then
+                set at_cut to at_plus
+                set at_sign to "+"
+            end
+        end
+        if at_minus is not nothing then
+            if at_minus < at_cut then
+                set at_cut to at_minus
+                set at_sign to "-"
+            end
+        end
+        set at_core to MiniServeText.slice_safe(at_raw, 0, at_cut)
         set at_clean to ""
         set at_i to 0
-        while at_i < length(at_raw)
-            set at_ch to MiniServeText.char_at(at_raw, at_i)
-            if at_ch is not "Z" and at_ch is not "z" and at_ch is not "+" and at_ch is not "-" then
+        while at_i < length(at_core)
+            set at_ch to MiniServeText.char_at(at_core, at_i)
+            if at_ch is not "Z" and at_ch is not "z" then
                 set at_clean to at_clean + at_ch
             end
             set at_i to at_i + 1
         end
         if length(at_clean) < 12 then
             give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        set at_offset_minutes to 0
+        if at_sign is not "" then
+            set at_offset_text to MiniServeText.slice_safe(at_raw, at_cut + 1, 4)
+            if length(at_offset_text) < 4 then
+                give back {ok: no, text: "", message: "invalid certificate time"}
+            end
+            set at_offset_hour to MiniServeText.parse_uint(MiniServeText.slice_safe(at_offset_text, 0, 2))
+            set at_offset_min to MiniServeText.parse_uint(MiniServeText.slice_safe(at_offset_text, 2, 2))
+            if at_offset_hour is nothing or at_offset_min is nothing then
+                give back {ok: no, text: "", message: "invalid certificate time"}
+            end
+            if at_offset_hour > 23 or at_offset_min > 59 then
+                give back {ok: no, text: "", message: "invalid certificate time"}
+            end
+            set at_offset_minutes to at_offset_hour * 60 + at_offset_min
         end
         set at_year to 0
         set at_cursor to 0
@@ -597,7 +655,19 @@ module MiniServeTls
         if at_year is nothing or at_month is nothing or at_day is nothing or at_hour is nothing or at_min is nothing or at_sec is nothing then
             give back {ok: no, text: "", message: "invalid certificate time"}
         end
-        set at_text to to_text(at_year) + "-" + msl_two_digit(at_month) + "-" + msl_two_digit(at_day) + " " + msl_two_digit(at_hour) + ":" + msl_two_digit(at_min) + ":" + msl_two_digit(at_sec)
+        set at_base to to_text(at_year) + "-" + msl_two_digit(at_month) + "-" + msl_two_digit(at_day) + " " + msl_two_digit(at_hour) + ":" + msl_two_digit(at_min) + ":" + msl_two_digit(at_sec)
+        set at_epoch to nothing
+        try
+            set at_epoch to time.unix(time.parse(at_base, "%Y-%m-%d %H:%M:%S"))
+        catch error
+            give back {ok: no, text: "", message: "invalid certificate time"}
+        end
+        if at_sign is "+" then
+            set at_epoch to at_epoch - at_offset_minutes * 60
+        else if at_sign is "-" then
+            set at_epoch to at_epoch + at_offset_minutes * 60
+        end
+        set at_text to time.format(at_epoch, "%Y-%m-%d %H:%M:%S")
         give back {ok: yes, text: at_text, message: ""}
     end
 
@@ -740,22 +810,104 @@ module MiniServeTls
         give back {ok: yes, enabled: yes, cert: tc_cert, key: tc_key, min_version: tc_min, max_version: tc_max, cert_pem: tc_cert_read.text, key_pem: tc_key_read.text, message: "TLS configuration loaded", not_before: tc_validity.before, not_after: tc_validity.after, key_type: tc_cert_pub.kind}
     end
 
+    to host_is_safe(hs_host)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(hs_host) then
+            give back no
+        end
+        set hs_text to trim(hs_host)
+        if hs_text is "" then
+            give back yes
+        end
+        set hs_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]_"
+        set hs_i to 0
+        while hs_i < length(hs_text)
+            if text.index_of(hs_allowed, MiniServeText.char_at(hs_text, hs_i)) is nothing then
+                give back no
+            end
+            set hs_i to hs_i + 1
+        end
+        give back yes
+    end
+
+    to host_allowed(ha_host, ha_allowed)
+        import MiniServeText
+        import MiniServeHttp
+        if not is_text(ha_allowed) then
+            give back yes
+        end
+        set ha_want to lowercase(trim(ha_allowed))
+        if ha_want is "" then
+            give back no
+        end
+        if not is_text(ha_host) then
+            give back no
+        end
+        set ha_have to lowercase(trim(ha_host))
+        if ha_have is ha_want then
+            give back yes
+        end
+        if text.index_of(ha_want, ":") is nothing then
+            if ha_have is ha_want + ":443" or ha_have is ha_want + ":80" then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to tls_redirect_target(trt_path)
+        import MiniServeText
+        import MiniServeHttp
+        set trt_value to "/"
+        if is_text(trt_path) and trt_path is not "" then
+            set trt_value to trt_path
+        end
+        set trt_query to ""
+        set trt_question to text.index_of(trt_value, "?")
+        set trt_path_only to trt_value
+        if trt_question is not nothing then
+            set trt_path_only to MiniServeText.slice_safe(trt_value, 0, trt_question)
+            set trt_query to MiniServeText.slice_safe(trt_value, trt_question + 1, length(trt_value) - trt_question - 1)
+        end
+        if starts_with(trt_path_only, "/") is no then
+            set trt_path_only to "/" + trt_path_only
+        end
+        set trt_target to MiniServeText.url_escape_path(trt_path_only)
+        if trt_query is not "" then
+            set trt_target to trt_target + "?" + trt_query
+        end
+        give back trt_target
+    end
+
+    to tls_redirect_response_allowed(tr_host, tr_path, tr_allowed)
+        import MiniServeText
+        import MiniServeHttp
+        if host_is_safe(tr_host) is no or MiniServeHttp.has_control_char(tr_path) is yes then
+            give back MiniServeHttp.text_response(400, "Bad Request\n", "text/plain; charset=utf-8")
+        end
+        if is_text(tr_allowed) then
+            if host_is_safe(tr_allowed) is no then
+                give back MiniServeHttp.text_response(400, "Bad Request\n", "text/plain; charset=utf-8")
+            end
+        end
+        if tr_allowed is not nothing and host_allowed(tr_host, tr_allowed) is no then
+            give back MiniServeHttp.text_response(400, "Bad Request\n", "text/plain; charset=utf-8")
+        end
+        set tr_location_host to ""
+        if is_text(tr_allowed) then
+            set tr_location_host to trim(tr_allowed)
+        else if is_text(tr_host) then
+            set tr_location_host to trim(tr_host)
+        end
+        set tr_location to "https://" + tr_location_host + tls_redirect_target(tr_path)
+        give back MiniServeHttp.redirect_response(308, tr_location)
+    end
+
     to tls_redirect_response(tr_host, tr_path)
         import MiniServeText
         import MiniServeHttp
-        set tr_location to "https://"
-        if is_text(tr_host) and trim(tr_host) is not "" then
-            set tr_location to tr_location + trim(tr_host)
-        end
-        set tr_target to "/"
-        if is_text(tr_path) and tr_path is not "" then
-            set tr_target to tr_path
-        end
-        if starts_with(tr_target, "/") is no then
-            set tr_target to "/" + tr_target
-        end
-        set tr_location to tr_location + tr_target
-        give back MiniServeHttp.redirect_response(308, tr_location)
+        give back tls_redirect_response_allowed(tr_host, tr_path, nothing)
     end
 
     export all

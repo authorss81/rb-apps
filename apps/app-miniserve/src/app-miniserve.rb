@@ -23,10 +23,12 @@ module MiniServe
             uploads: no,
             show_hidden: no,
             redirect_tls: no,
+            public_host: "",
             max_upload: MS_DEFAULT_MAX_BODY_BYTES,
             max_body: MS_DEFAULT_MAX_BODY_BYTES,
             max_header: MS_DEFAULT_MAX_HEADER_BYTES,
             max_requests: MSH_DEFAULT_MAX_REQUESTS,
+            listing_size_limit: MSF_MAX_LISTING_SIZE_ENTRIES,
             tls: {cert: "", key: "", min_version: "1.2", max_version: "1.3"}
         }
     end
@@ -65,6 +67,12 @@ module MiniServe
             set no_result.redirect_tls to yes
         else if no_options.redirect_tls is no then
             set no_result.redirect_tls to no
+        end
+        if is_text(no_options.public_host) then
+            set no_result.public_host to trim(no_options.public_host)
+        end
+        if is_number(no_options.listing_size_limit) then
+            set no_result.listing_size_limit to floor(no_options.listing_size_limit)
         end
         if is_number(no_options.max_upload) then
             set no_result.max_upload to floor(no_options.max_upload)
@@ -117,7 +125,10 @@ module MiniServe
                     set sr_target to sr_target + "?" + sr_request.query
                 end
             end
-            give back MiniServeTls.tls_redirect_response(sr_host, sr_target)
+            give back MiniServeTls.tls_redirect_response_allowed(sr_host, sr_target, sr_config.public_host)
+        end
+        if sr_request.method is "OPTIONS" then
+            give back MiniServeFiles.options_response(sr_config)
         end
         if sr_request.method is "GET" or sr_request.method is "HEAD" then
             give back MiniServeFiles.serve_static(sr_request, sr_config.root, sr_config)
@@ -179,6 +190,14 @@ module MiniServe
         give back MiniServeTls.tls_redirect_response(tr_host, tr_path)
     end
 
+    to tls_redirect_response_allowed(tr_host, tr_path, tr_allowed)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        give back MiniServeTls.tls_redirect_response_allowed(tr_host, tr_path, tr_allowed)
+    end
+
     to parse_client_hello(pc_data)
         import MiniServeText
         import MiniServeHttp
@@ -221,12 +240,25 @@ module MiniServe
                 set pr_status to 413
             else if pr_parsed.message is "forbidden target" then
                 set pr_status to 403
+            else if pr_parsed.message is "request target too large" then
+                set pr_status to 414
             end
             set pr_response to error_response(pr_status, MiniServeHttp.reason_phrase(pr_status))
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
             give back {ok: no, need_more: no, consumed: 0, request: nothing, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, "GET"), message: pr_parsed.message}
         end
+        if MiniServeHttp.expect_is_acceptable(pr_parsed.request.headers) is no then
+            set pr_response to error_response(417, MiniServeHttp.reason_phrase(417))
+            set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
+            give back {ok: no, need_more: no, consumed: 0, request: pr_parsed.request, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method), message: "unsupported expectation"}
+        end
         set pr_response to serve_request(pr_parsed.request, pr_config)
+        set pr_keep_alive to MiniServeHttp.request_keep_alive(pr_parsed.request)
+        if pr_keep_alive is no then
+            set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
+        else if pr_parsed.request.version is "HTTP/1.0" then
+            set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "keep-alive")
+        end
         set pr_output to MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method)
         give back {ok: yes, need_more: no, consumed: pr_parsed.consumed, request: pr_parsed.request, response: pr_response, output: pr_output, message: ""}
     end
@@ -416,6 +448,11 @@ module MiniServe
             "  --no-uploads        explicitly disable uploads (the default)",
             "  --show-hidden       include dot files in listings",
             "  --max-upload N      maximum upload body in bytes",
+            "  --max-body N        maximum request body in bytes",
+            "  --max-header N      maximum request header block in bytes",
+            "  --max-requests N    maximum pipelined requests per connection",
+            "  --no-redirect-tls   disable HTTPS redirects",
+            "  --public-host HOST  canonical host required for HTTPS redirects",
             "  --tls-cert FILE     PEM certificate for TLS policy validation",
             "  --tls-key FILE      PEM private key for TLS policy validation",
             "  --tls-min VERSION   minimum TLS version: 1.2 or 1.3",
@@ -548,6 +585,15 @@ module MiniServe
             else if rc_arg is "--redirect-tls" then
                 set rc_config.redirect_tls to yes
                 set rc_i to rc_i + 1
+            else if rc_arg is "--no-redirect-tls" then
+                set rc_config.redirect_tls to no
+                set rc_i to rc_i + 1
+            else if rc_arg is "--public-host" or rc_arg is "--canonical-host" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: rc_arg + " needs a host name."}
+                end
+                set rc_config.public_host to rc_arguments[rc_i + 1]
+                set rc_i to rc_i + 2
             else if rc_arg is "--max-upload" then
                 if rc_i + 1 >= length(rc_arguments) then
                     give back {ok: no, output: "", message: "--max-upload needs a number."}
@@ -560,6 +606,45 @@ module MiniServe
                     give back {ok: no, output: "", message: "--max-upload needs a non-negative number."}
                 end
                 set rc_config.max_upload to rc_number
+                set rc_i to rc_i + 2
+            else if rc_arg is "--max-body" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--max-body needs a number."}
+                end
+                set rc_number to MiniServeText.parse_int(rc_arguments[rc_i + 1])
+                if rc_number is nothing then
+                    give back {ok: no, output: "", message: "--max-body needs a non-negative number."}
+                end
+                if rc_number < 0 then
+                    give back {ok: no, output: "", message: "--max-body needs a non-negative number."}
+                end
+                set rc_config.max_body to rc_number
+                set rc_i to rc_i + 2
+            else if rc_arg is "--max-header" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--max-header needs a number."}
+                end
+                set rc_number to MiniServeText.parse_int(rc_arguments[rc_i + 1])
+                if rc_number is nothing then
+                    give back {ok: no, output: "", message: "--max-header needs a non-negative number."}
+                end
+                if rc_number < 0 then
+                    give back {ok: no, output: "", message: "--max-header needs a non-negative number."}
+                end
+                set rc_config.max_header to rc_number
+                set rc_i to rc_i + 2
+            else if rc_arg is "--max-requests" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--max-requests needs a number."}
+                end
+                set rc_number to MiniServeText.parse_int(rc_arguments[rc_i + 1])
+                if rc_number is nothing then
+                    give back {ok: no, output: "", message: "--max-requests needs a non-negative number."}
+                end
+                if rc_number < 0 then
+                    give back {ok: no, output: "", message: "--max-requests needs a non-negative number."}
+                end
+                set rc_config.max_requests to rc_number
                 set rc_i to rc_i + 2
             else if rc_arg is "--tls-cert" then
                 if rc_i + 1 >= length(rc_arguments) then
@@ -1178,20 +1263,20 @@ module MiniServe
         give back MiniServeHttp.combined_range_header(crhs_headers)
     end
 
-    to multipart_range_response(mpr_body, mpr_type, mpr_ranges, mpr_etag)
+    to multipart_range_response(mpr_body, mpr_type, mpr_ranges, mpr_etag, mpr_head)
         import MiniServeText
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
-        give back MiniServeHttp.multipart_range_response(mpr_body, mpr_type, mpr_ranges, mpr_etag)
+        give back MiniServeHttp.multipart_range_response(mpr_body, mpr_type, mpr_ranges, mpr_etag, mpr_head)
     end
 
-    to range_response(rrs_request, rrs_body, rrs_type, rrs_etag)
+    to range_response(rrs_request, rrs_body, rrs_type, rrs_etag, rrs_head)
         import MiniServeText
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
-        give back MiniServeHttp.range_response(rrs_request, rrs_body, rrs_type, rrs_etag)
+        give back MiniServeHttp.range_response(rrs_request, rrs_body, rrs_type, rrs_etag, rrs_head)
     end
 
     to request_keep_alive(rka_request)
@@ -1440,6 +1525,38 @@ module MiniServe
         import MiniServeFiles
         import MiniServeTls
         give back MiniServeTls.read_text_file(rt_path)
+    end
+
+    to expect_is_acceptable(ei_headers)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        give back MiniServeHttp.expect_is_acceptable(ei_headers)
+    end
+
+    to path_has_control(ph_text)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        give back MiniServeFiles.path_has_control(ph_text)
+    end
+
+    to options_response(op_options)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        give back MiniServeFiles.options_response(op_options)
+    end
+
+    to host_is_safe(hi_host)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        give back MiniServeTls.host_is_safe(hi_host)
     end
 
     export all
