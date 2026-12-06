@@ -1,0 +1,4 @@
+[package]
+name = "app-bore"
+version = "0.2.0"
+description = "TCP tunnel server/client exposing local ports through a public relay"

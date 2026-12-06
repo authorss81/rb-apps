@@ -1,0 +1,1 @@
+bore_text.rb
