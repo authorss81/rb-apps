@@ -2,7 +2,9 @@
 
 A small, readable task manager for the terminal. Tasks are stored as JSON, can be
 tagged, and may have deadlines. Slice 2 adds crash-safe persistence, a cooperative
-single-writer lock, corrupt-store recovery, search/sort/limit, and JSON output.
+single-writer lock, corrupt-store recovery, search/sort/limit, JSON output,
+strict version and numeric validation, end-of-options parsing, and idempotent
+no-op handling for repeated mutations.
 
 ## Run
 
@@ -64,6 +66,13 @@ Global options:
 - `--quiet` / `-q` suppresses normal output.
 - `--no-lock` skips the cooperative lock for an intentional read-only or
   recovery operation.
+- `--` ends option parsing, so titles, tags, and searches may begin with `-`.
+  For example: `add -- --looks-like-a-flag`, `edit 1 -- -new title`, or
+  `search -- -needle`.
+
+Repeated mutations are idempotent: marking an already-pending task as undone,
+adding tags a task already has, or removing a tag it does not have reports the
+no-op without rewriting the store.
 
 Dates use `YYYY-MM-DD`. Datetimes such as `2026-12-10 09:30:00` are also accepted.
 A deadline is overdue once its day has passed; tasks due within the next 24 hours
@@ -93,15 +102,19 @@ The store is a single JSON object:
 
 Timestamps are Unix seconds. Missing or malformed fields are repaired when a
 store is loaded; out-of-range timestamps are discarded, and duplicate task IDs
-are reassigned. A missing or empty store is treated as an empty task list. A
-store whose `tasks` field is present but is not a list is treated as corrupt.
-Stored titles and tags are sanitized for terminal control, C1, and bidi
-characters before they are printed.
+are reassigned. A missing or empty store is treated as an empty task list, and a
+leading UTF-8 byte order mark is tolerated. A store whose `tasks` field is
+present but is not a list is treated as corrupt.
+Stores declaring a version newer than 1 are rejected and left untouched instead
+of being silently downgraded. Stored titles and tags are sanitized for terminal
+control, C1, and bidi characters before they are printed, while ordinary
+multibyte Unicode text is preserved.
 
-Writes go to a temporary sibling file and are moved into place with an atomic
-rename, so an interrupted command leaves the previous store intact. Each command
-takes a cooperative lock at `<store>.lock` while it reads, modifies, and saves
-the store; stale locks from dead processes and corrupt lock files are reclaimed.
+Writes go to a unique temporary sibling file and are moved into place with an
+atomic rename, so an interrupted command leaves the previous store intact and
+concurrent writers never share the same temporary path. Each command takes a
+cooperative lock at `<store>.lock` while it reads, modifies, and saves the
+store; stale locks from dead processes and corrupt lock files are reclaimed.
 A corrupt store is moved to `<store>.corrupt.<timestamp>` and reported as a
 warning instead of being overwritten. Read failures such as permission errors or
 a directory path are reported without renaming the path. Because Redblue exposes

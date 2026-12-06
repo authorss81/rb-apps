@@ -13,7 +13,10 @@ edited by the todo_cli slice.
 | TODO-005 | [BLOCKED_BY_CORE] | todo_cli / stdlib files | No `stat` or modification-time API exists. Lock staleness therefore uses the recorded epoch and PID liveness instead of lock-file mtime, and a machine without a readable `/proc` cannot distinguish a live unknown owner from a dead one until the stale timeout expires. |
 
 Slice 2 hardening did not require new core features: atomic temp-file renames,
-checksum-free JSON schema validation, corrupt-store quarantine, cooperative
-locking, search, stable sorting, limits, JSON output, export, control-character
-sanitization, and edge-case tests are all implemented with existing Redblue
-text, record, JSON, time, regular-expression, and file APIs.
+unique temporary siblings, checksum-free JSON schema validation, unsupported
+store-version refusal, UTF-8 BOM tolerance, corrupt-store quarantine,
+cooperative locking, search, stable sorting, limits, JSON output, export,
+end-of-options parsing, Unicode-preserving control-character sanitization,
+safe task-id wraparound, idempotent no-op mutations, and edge-case tests are all
+implemented with existing Redblue text, record, JSON, time,
+regular-expression, and file APIs.

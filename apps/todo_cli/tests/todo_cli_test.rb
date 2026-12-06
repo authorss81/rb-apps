@@ -596,17 +596,28 @@ end
 test "save_store writes atomically and cleans its temporary file"
     import TodoCli
     set path to "tests/.todo_cli_atomic.json"
+    set prefix to ".todo_cli_atomic.json.tmp."
     if files.exists(path) then
         files.delete(path)
     end
-    if files.exists(path + ".tmp") then
-        files.delete(path + ".tmp")
+    set names_before to path.list("tests")
+    for each name_before in names_before
+        if starts_with(name_before, prefix) then
+            files.delete("tests/" + name_before)
+        end
     end
     set store to TodoCli.add_task(TodoCli.empty_store(), "Atomic", ["safe"], nothing, 10)
     set saved to TodoCli.save_store(path, store)
     expect saved.ok to be yes
     expect files.exists(path) to be yes
-    expect files.exists(path + ".tmp") to be no
+    set names_after to path.list("tests")
+    set leftovers to 0
+    for each name_after in names_after
+        if starts_with(name_after, prefix) then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
     set loaded to TodoCli.load_store(path)
     expect loaded.ok to be yes
     expect loaded.store.tasks[0].title to be "Atomic"
@@ -1073,13 +1084,24 @@ test "parse_positive_id rejects decimal and exponent spellings"
 end
 test "save_store cleans its temporary file when the final rename fails"
     import TodoCli
-    if files.exists("tests.tmp") then
-        files.delete("tests.tmp")
+    set prefix to "tests.tmp."
+    set names_before to path.list(".")
+    for each name_before in names_before
+        if starts_with(name_before, prefix) then
+            files.delete(name_before)
+        end
     end
     set saved to TodoCli.save_store("tests", TodoCli.empty_store())
     expect saved.ok to be no
     expect contains(saved.message, "cannot write task store") to be yes
-    expect files.exists("tests.tmp") to be no
+    set names_after to path.list(".")
+    set leftovers to 0
+    for each name_after in names_after
+        if starts_with(name_after, prefix) then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
     expect files.exists("tests") to be yes
 end
 test "far-future unknown-owner lock epochs are treated as stale"
@@ -1096,4 +1118,431 @@ test "far-future unknown-owner lock epochs are treated as stale"
     expect blocked.ok to be no
     expect contains(blocked.message, "unknown process") to be yes
     files.delete(path)
+end
+test "sanitize_display preserves multibyte unicode while removing controls"
+    import TodoCli
+    set unicode to "ĀĐ中éΩ"
+    expect TodoCli.sanitize_display(unicode) to be unicode
+    set c1 to bytes.text([194, 128])
+    set bidi to bytes.text([226, 128, 174])
+    set hostile to "Ā" + c1 + "Đ" + bidi + "中"
+    expect TodoCli.sanitize_display(hostile) to be "ĀĐ中"
+    set line to TodoCli.format_task({id: 1, title: unicode, done: no, tags: ["ĀĐ"], created: 1, deadline: nothing, completed: nothing}, 1800000000)
+    expect contains(line, unicode) to be yes
+    expect contains(line, "tags: ĀĐ") to be yes
+end
+test "numeric parsers reject values beyond the safe task id range"
+    import TodoCli
+    set huge_id to TodoCli.parse_positive_id("9007199254740992")
+    expect huge_id.ok to be no
+    expect contains(huge_id.message, "too large") to be yes
+    set max_id to TodoCli.parse_positive_id("9007199254740991")
+    expect max_id.ok to be yes
+    expect max_id.value to be 9007199254740991
+    set huge_limit to TodoCli.parse_limit("9007199254740992")
+    expect huge_limit.ok to be no
+    expect contains(huge_limit.message, "too large") to be yes
+    set zero_limit to TodoCli.parse_limit("0")
+    expect zero_limit.ok to be yes
+    expect zero_limit.value to be 0
+end
+test "add_task wraps safely at the maximum task id and repairs a bad next id"
+    import TodoCli
+    set max_id to 9007199254740991
+    set store to {version: 1, next_id: max_id, tasks: [{id: max_id, title: "Max", done: no, tags: [], created: 1, deadline: nothing, completed: nothing}]}
+    set store to TodoCli.add_task(store, "Wrap", [], nothing, 2)
+    expect store.tasks[1].id to be 1
+    expect store.next_id to be 2
+    expect store.next_id is not store.tasks[1].id to be yes
+    set broken to {version: 1, next_id: "bad", tasks: [{id: 1, title: "One", done: no, tags: [], created: 1, deadline: nothing, completed: nothing}]}
+    set broken to TodoCli.add_task(broken, "Fallback", [], nothing, 2)
+    expect broken.tasks[1].id to be 2
+    expect broken.next_id to be 3
+end
+test "load_store rejects unsupported store versions without quarantining"
+    import TodoCli
+    set path to "tests/.todo_cli_version.json"
+    files.write(path, json.stringify({version: 2, tasks: []}))
+    set loaded to TodoCli.load_store(path)
+    expect loaded.ok to be no
+    expect loaded.kind to be "version"
+    expect contains(loaded.message, "unsupported store version 2") to be yes
+    set recovered to TodoCli.load_or_recover_store(path)
+    expect recovered.ok to be no
+    expect recovered.recovered to be no
+    expect files.exists(path) to be yes
+    expect contains(recovered.message, "left untouched") to be yes
+    files.write(path, json.stringify({version: "one", tasks: []}))
+    set malformed to TodoCli.load_store(path)
+    expect malformed.ok to be yes
+    expect malformed.store.version to be 1
+    expect malformed.store.tasks to be []
+    files.write(path, json.stringify({version: 0, tasks: []}))
+    set legacy to TodoCli.load_store(path)
+    expect legacy.ok to be yes
+    expect legacy.store.tasks to be []
+    files.write(path, json.stringify({version: -3, tasks: []}))
+    set negative to TodoCli.load_store(path)
+    expect negative.ok to be yes
+    files.delete(path)
+end
+test "end-of-options marker allows dash-prefixed titles tags and searches"
+    import TodoCli
+    set path to "tests/.todo_cli_end_of_options.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set now to 1800000000
+    set added to TodoCli.run_command(path, ["add", "--", "--help", "-v"], now)
+    expect added.ok to be yes
+    expect added.output to be "Added #1: --help -v"
+    set edited to TodoCli.run_command(path, ["edit", "1", "--", "-new", "title"], now)
+    expect edited.ok to be yes
+    expect edited.output to be "Renamed #1: -new title"
+    set tagged to TodoCli.run_command(path, ["tag", "1", "--", "-odd"], now)
+    expect tagged.ok to be yes
+    expect tagged.output to be "Tagged #1: -odd"
+    set found to TodoCli.run_command(path, ["search", "--", "-new"], now)
+    expect found.ok to be yes
+    expect contains(found.output, "-new title") to be yes
+    set literal_file to TodoCli.run_command(path, ["add", "--", "--file", "literal.json"], now)
+    expect literal_file.ok to be yes
+    expect literal_file.output to be "Added #2: --file literal.json"
+    expect files.exists("literal.json") to be no
+    set bad_list to TodoCli.run_command(path, ["list", "--", "--all"], now)
+    expect bad_list.ok to be no
+    expect contains(bad_list.message, "Unexpected argument") to be yes
+    set plain_list to TodoCli.run_command(path, ["list", "--"], now)
+    expect plain_list.ok to be yes
+    set parsed_default to TodoCli.parse_list_args(["--"])
+    expect parsed_default.ok to be yes
+    expect parsed_default.status to be "pending"
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "idempotent mutations report no-op without rewriting the store"
+    import TodoCli
+    set path to "tests/.todo_cli_idempotent.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set now to 1800000000
+    TodoCli.run_command(path, ["add", "Task", "--tag", "home"], now)
+    set undo to TodoCli.run_command(path, ["undo", "1"], now)
+    expect undo.ok to be yes
+    expect undo.changed to be no
+    expect undo.output to be "Task #1 is already pending."
+    set tag_again to TodoCli.run_command(path, ["tag", "1", "HOME"], now)
+    expect tag_again.ok to be yes
+    expect tag_again.changed to be no
+    expect contains(tag_again.output, "already has tag") to be yes
+    set untag_missing to TodoCli.run_command(path, ["untag", "1", "work"], now)
+    expect untag_missing.ok to be yes
+    expect untag_missing.changed to be no
+    expect contains(untag_missing.output, "does not have tag") to be yes
+    set untag_blank to TodoCli.run_command(path, ["untag", "1", ""], now)
+    expect untag_blank.ok to be no
+    expect contains(untag_blank.message, "non-empty tag") to be yes
+    set loaded to TodoCli.load_store(path)
+    expect loaded.store.tasks[0].tags to be ["home"]
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "stats json exposes both the tag list and the tag count"
+    import TodoCli
+    set path to "tests/.todo_cli_stats_tags.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    TodoCli.run_command(path, ["add", "One", "--tag", "work", "--tag", "home"], 1800000000)
+    set stats to TodoCli.run_command(path, ["stats", "--json"], 1800000000)
+    set data to json.parse(stats.output)
+    expect data.tag_count to be 2
+    expect data.tags to be ["home", "work"]
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "save_store uses unique temporary siblings and leaves none behind"
+    import TodoCli
+    set path to "tests/.todo_cli_unique_temp.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set prefix to ".todo_cli_unique_temp.json.tmp."
+    set names_before to path.list("tests")
+    for each name_before in names_before
+        if starts_with(name_before, prefix) then
+            files.delete("tests/" + name_before)
+        end
+    end
+    TodoCli.save_store(path, TodoCli.add_task(TodoCli.empty_store(), "One", [], nothing, 1))
+    TodoCli.save_store(path, TodoCli.add_task(TodoCli.empty_store(), "Two", [], nothing, 2))
+    set names_after to path.list("tests")
+    set leftover to 0
+    for each name_after in names_after
+        if starts_with(name_after, prefix) then
+            set leftover to leftover + 1
+        end
+    end
+    expect leftover to be 0
+    expect TodoCli.load_store(path).store.tasks[0].title to be "Two"
+    files.delete(path)
+end
+test "failed store reads and writes still release the cooperative lock"
+    import TodoCli
+    set lock_path to "tests.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set read_error to TodoCli.run_command("tests", ["add", "Nope"], 1800000000)
+    expect read_error.ok to be no
+    expect contains(read_error.message, "directory") to be yes
+    expect files.exists(lock_path) to be no
+    set write_path to "tests/.todo_cli_write_error.json"
+    if files.exists(write_path) then
+        files.delete(write_path)
+    end
+    if files.exists(write_path + ".lock") then
+        files.delete(write_path + ".lock")
+    end
+    TodoCli.run_command(write_path, ["add", "Keep"], 1800000000)
+    set write_error to TodoCli.run_command(write_path, ["export", "tests"], 1800000000)
+    expect write_error.ok to be no
+    expect contains(write_error.message, "cannot write task store") to be yes
+    expect files.exists(write_path + ".lock") to be no
+    expect length(TodoCli.load_store(write_path).store.tasks) to be 1
+    files.delete(write_path)
+end
+test "locks with valid JSON but malformed owner fields are reclaimed"
+    import TodoCli
+    set path to "tests/.todo_cli_lock_shapes.lock"
+    set pid to TodoCli.current_pid()
+    files.write(path, "{}")
+    set empty_owner to TodoCli.acquire_lock(path, pid, "new", "/proc")
+    expect empty_owner.ok to be yes
+    expect empty_owner.stale to be yes
+    TodoCli.release_lock(path, pid)
+    files.write(path, json.stringify({pid: "nope", session: "x", epoch: "later", owner: {}}))
+    set bad_types to TodoCli.acquire_lock(path, pid, "new", "/proc")
+    expect bad_types.ok to be yes
+    expect bad_types.stale to be yes
+    TodoCli.release_lock(path, pid)
+    files.write(path, "[1, 2, 3]")
+    set list_payload to TodoCli.acquire_lock(path, pid, "new", "/proc")
+    expect list_payload.ok to be yes
+    expect list_payload.stale to be yes
+    TodoCli.release_lock(path, pid)
+end
+test "load_store accepts a UTF-8 byte order mark before the JSON object"
+    import TodoCli
+    set path to "tests/.todo_cli_bom.json"
+    set bom to bytes.text([239, 187, 191])
+    set payload to json.stringify({version: 1, next_id: 2, tasks: [{id: 1, title: "Bom", done: no, tags: [], created: 1, deadline: nothing, completed: nothing}]})
+    files.write(path, bom + payload)
+    set loaded to TodoCli.load_store(path)
+    expect loaded.ok to be yes
+    expect loaded.store.tasks[0].title to be "Bom"
+    files.delete(path)
+end
+test "add wraps safely when next_id is at the maximum"
+    import TodoCli
+    set path to "tests/.todo_cli_max_id.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, json.stringify({version: 1, next_id: 9007199254740991, tasks: []}))
+    set result to TodoCli.run_command(path, ["add", "Last"], 1800000000)
+    expect result.ok to be yes
+    expect result.output to be "Added #9007199254740991: Last"
+    set loaded to TodoCli.load_store(path)
+    expect loaded.store.tasks[0].id to be 9007199254740991
+    expect loaded.store.next_id to be 1
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "json export escapes terminal control characters"
+    import TodoCli
+    set path to "tests/.todo_cli_json_controls.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set esc to bytes.text([27])
+    set c1 to bytes.text([194, 128])
+    set bidi to bytes.text([226, 128, 174])
+    set title to "Evil" + esc + "[31m" + c1 + bidi + "Task"
+    TodoCli.run_command(path, ["add", title], 1800000000)
+    set plain to TodoCli.run_command(path, ["export"], 1800000000)
+    expect plain.ok to be yes
+    expect contains(plain.output, esc) to be no
+    expect contains(plain.output, c1) to be no
+    expect contains(plain.output, bidi) to be no
+    set encoded to TodoCli.run_command(path, ["--json", "export"], 1800000000)
+    expect encoded.ok to be yes
+    expect contains(encoded.output, esc) to be no
+    expect contains(encoded.output, c1) to be no
+    expect contains(encoded.output, bidi) to be no
+    set data to json.parse(encoded.output)
+    expect data.tasks[0].title to be title
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "unknown commands and options sanitize pasted controls"
+    import TodoCli
+    set esc to bytes.text([27])
+    set bidi to bytes.text([226, 128, 174])
+    set unknown to TodoCli.run_command("tests/.todo_cli_sanitize_unknown.json", ["wat" + esc + bidi], 1800000000)
+    expect unknown.ok to be no
+    expect contains(unknown.message, esc) to be no
+    expect contains(unknown.message, bidi) to be no
+    set bad_option to TodoCli.run_command("tests/.todo_cli_sanitize_unknown.json", ["add", "Task", "--bad" + esc + bidi], 1800000000)
+    expect bad_option.ok to be no
+    expect contains(bad_option.message, esc) to be no
+    expect contains(bad_option.message, bidi) to be no
+    if files.exists("tests/.todo_cli_sanitize_unknown.json") then
+        files.delete("tests/.todo_cli_sanitize_unknown.json")
+    end
+    if files.exists("tests/.todo_cli_sanitize_unknown.json.lock") then
+        files.delete("tests/.todo_cli_sanitize_unknown.json.lock")
+    end
+end
+test "parse_deadline rejects dates outside the supported range"
+    import TodoCli
+    set low to TodoCli.parse_deadline("0000-01-01")
+    expect low.ok to be no
+    expect contains(low.message, "out of range") to be yes
+    set high to TodoCli.parse_deadline("10000-01-01")
+    expect high.ok to be no
+    expect TodoCli.parse_deadline("9999-12-31").ok to be yes
+end
+test "global end-of-options marker before the command is stripped"
+    import TodoCli
+    set path to "tests/.todo_cli_global_marker.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set result to TodoCli.run_command(path, ["--", "version"], 1800000000)
+    expect result.ok to be yes
+    expect contains(result.output, "0.2.0") to be yes
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "json search honors end-of-options for dash-prefixed needles"
+    import TodoCli
+    set path to "tests/.todo_cli_json_search_dash.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    TodoCli.run_command(path, ["add", "--", "-needle"], 1800000000)
+    set found to TodoCli.run_command(path, ["--json", "search", "--", "-needle"], 1800000000)
+    expect found.ok to be yes
+    set data to json.parse(found.output)
+    expect data.count to be 1
+    expect data.tasks[0].title to be "-needle"
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "commands reject unexpected trailing arguments"
+    import TodoCli
+    set path to "tests/.todo_cli_extra_args.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    TodoCli.run_command(path, ["add", "Task"], 1800000000)
+    set shown to TodoCli.run_command(path, ["show", "1", "junk"], 1800000000)
+    expect shown.ok to be no
+    expect contains(shown.message, "exactly one") to be yes
+    set cleared to TodoCli.run_command(path, ["clear", "junk"], 1800000000)
+    expect cleared.ok to be no
+    set exported to TodoCli.run_command(path, ["export", "tests/.a.json", "tests/.b.json"], 1800000000)
+    expect exported.ok to be no
+    expect files.exists("tests/.a.json") to be no
+    expect files.exists("tests/.b.json") to be no
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "clear with nothing completed reports no change and leaves the file alone"
+    import TodoCli
+    set path to "tests/.todo_cli_clear_noop.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    TodoCli.run_command(path, ["add", "Pending"], 1800000000)
+    set original_text to files.read(path)
+    set cleared to TodoCli.run_command(path, ["clear"], 1800000000)
+    expect cleared.ok to be yes
+    expect cleared.changed to be no
+    expect cleared.output to be "Removed 0 completed task(s)."
+    expect files.read(path) to be original_text
+    files.delete(path)
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+end
+test "BOM-only stores load as empty without quarantine"
+    import TodoCli
+    set path to "tests/.todo_cli_bom_only.json"
+    set bom to bytes.text([239, 187, 191])
+    files.write(path, bom)
+    set loaded to TodoCli.load_store(path)
+    expect loaded.ok to be yes
+    expect loaded.store.tasks to be []
+    expect loaded.store.next_id to be 1
+    set recovered to TodoCli.load_or_recover_store(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be no
+    expect files.read(path) to be bom
+    files.delete(path)
+end
+test "sanitize_display preserves zero-width joiners and spaces"
+    import TodoCli
+    set zwsp to bytes.text([226, 128, 139])
+    set zwnj to bytes.text([226, 128, 140])
+    set zwj to bytes.text([226, 128, 141])
+    set value to "a" + zwsp + "b" + zwnj + "c" + zwj + "d"
+    expect TodoCli.sanitize_display(value) to be value
+end
+test "normalize_store assigns unique ids for many duplicate ids"
+    import TodoCli
+    set tasks to []
+    set index to 0
+    while index < 300
+        set tasks to push(tasks, {id: 7, title: "duplicate " + to_text(index), done: no, tags: [], created: 1, deadline: nothing, completed: nothing})
+        set index to index + 1
+    end
+    set normalized to TodoCli.normalize_store({version: 1, next_id: 7, tasks: tasks})
+    expect length(normalized.tasks) to be 300
+    set ids to []
+    for each task in normalized.tasks
+        set ids to push(ids, task.id)
+    end
+    set sorted_ids to sort(ids)
+    set unique to yes
+    set previous to nothing
+    set first to yes
+    for each id in sorted_ids
+        if first is no and id is previous then
+            set unique to no
+        end
+        set previous to id
+        set first to no
+    end
+    expect unique to be yes
+    expect normalized.tasks[0].id to be 7
+    expect normalized.tasks[299].id to be 306
+    expect normalized.next_id to be 307
 end
