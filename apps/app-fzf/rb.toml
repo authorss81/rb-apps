@@ -1,0 +1,4 @@
+[package]
+name = "app-fzf"
+version = "0.1.0"
+description = "Interactive fuzzy finder TUI with preview pane, multi-select and shell key bindings"
