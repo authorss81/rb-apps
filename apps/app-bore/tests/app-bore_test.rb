@@ -861,3 +861,254 @@ test "relay buffer accounting resets after take and enforces exact byte bounds"
     expect rb_over.ok to be no
     expect text.contains(rb_over.message, "relay buffer overflow") to be yes
 end
+test "server enforces a global relay buffer budget across connections"
+    import BoreServer
+    import BoreProtocol
+    set g1_server to BoreServer.new_server({min_port: 46000, max_port: 46000, deterministic: yes, max_buffer: 100, max_buffer_total: 5})
+    set g1_open to BoreServer.open_control(g1_server, "a")
+    set g1_server to g1_open.server
+    set g1_server to BoreServer.feed_session(g1_server, g1_open.session.id, BoreProtocol.encode_frame(BoreProtocol.hello_message(46000)).wire).server
+    set g1_pub_one to BoreServer.public_connect(g1_server, 46000, "r1")
+    set g1_server to g1_pub_one.server
+    set g1_acc_one to BoreServer.open_accept(g1_server, "a1")
+    set g1_server to g1_acc_one.server
+    set g1_server to BoreServer.feed_session(g1_server, g1_acc_one.session.id, BoreProtocol.encode_frame(BoreProtocol.accept_message(g1_pub_one.id)).wire).server
+    set g1_pub_two to BoreServer.public_connect(g1_server, 46000, "r2")
+    set g1_server to g1_pub_two.server
+    set g1_acc_two to BoreServer.open_accept(g1_server, "a2")
+    set g1_server to g1_acc_two.server
+    set g1_server to BoreServer.feed_session(g1_server, g1_acc_two.session.id, BoreProtocol.encode_frame(BoreProtocol.accept_message(g1_pub_two.id)).wire).server
+    set g1_first to BoreServer.connection_feed(g1_server, g1_pub_one.id, "public", "abc")
+    expect g1_first.ok to be yes
+    set g1_server to g1_first.server
+    expect BoreServer.buffered_bytes(g1_server) to be 3
+    set g1_second to BoreServer.connection_feed(g1_server, g1_pub_two.id, "public", "def")
+    expect g1_second.ok to be no
+    expect text.contains(g1_second.message, "global relay buffer overflow") to be yes
+    set g1_server to g1_second.server
+    expect g1_server.stats.buffer_overflows to be 1
+    expect BoreServer.find_connection(g1_server, g1_pub_two.id) to be nothing
+    expect length(g1_server.connections) to be 1
+    expect BoreServer.buffered_bytes(g1_server) to be 3
+end
+test "server expires idle and overlong relay connections"
+    import BoreServer
+    import BoreProtocol
+    set h2_server to BoreServer.new_server({min_port: 46100, max_port: 46100, deterministic: yes, connection_idle_timeout: 5})
+    set h2_open to BoreServer.open_control(h2_server, "a")
+    set h2_server to h2_open.server
+    set h2_server to BoreServer.feed_session(h2_server, h2_open.session.id, BoreProtocol.encode_frame(BoreProtocol.hello_message(46100)).wire).server
+    set h2_pub to BoreServer.public_connect(h2_server, 46100, "r")
+    set h2_server to h2_pub.server
+    set h2_acc to BoreServer.open_accept(h2_server, "a")
+    set h2_server to h2_acc.server
+    set h2_server to BoreServer.feed_session(h2_server, h2_acc.session.id, BoreProtocol.encode_frame(BoreProtocol.accept_message(h2_pub.id)).wire).server
+    set h2_feed to BoreServer.connection_feed(h2_server, h2_pub.id, "public", "x")
+    set h2_server to h2_feed.server
+    set h2_tick_four to BoreServer.tick(h2_server, 4)
+    set h2_server to h2_tick_four.server
+    expect BoreServer.find_connection(h2_server, h2_pub.id) is not nothing to be yes
+    expect h2_server.stats.connections_expired to be 0
+    set h2_tick_six to BoreServer.tick(h2_server, 2)
+    set h2_server to h2_tick_six.server
+    expect BoreServer.find_connection(h2_server, h2_pub.id) to be nothing
+    expect h2_server.stats.connections_expired to be 1
+    expect h2_server.stats.connections_closed to be 1
+    expect BoreServer.find_session(h2_server, h2_acc.session.id).closed to be yes
+    expect BoreServer.find_session(h2_server, h2_acc.session.id).close_reason to be "connection idle timeout"
+    set h2_long to BoreServer.new_server({min_port: 46101, max_port: 46101, deterministic: yes, connection_idle_timeout: 0, max_connection_lifetime: 5})
+    set h2_long_open to BoreServer.open_control(h2_long, "a")
+    set h2_long to h2_long_open.server
+    set h2_long to BoreServer.feed_session(h2_long, h2_long_open.session.id, BoreProtocol.encode_frame(BoreProtocol.hello_message(46101)).wire).server
+    set h2_long_pub to BoreServer.public_connect(h2_long, 46101, "r")
+    set h2_long to h2_long_pub.server
+    set h2_long_acc to BoreServer.open_accept(h2_long, "a")
+    set h2_long to h2_long_acc.server
+    set h2_long to BoreServer.feed_session(h2_long, h2_long_acc.session.id, BoreProtocol.encode_frame(BoreProtocol.accept_message(h2_long_pub.id)).wire).server
+    set h2_long_tick to BoreServer.tick(h2_long, 4)
+    set h2_long to h2_long_tick.server
+    expect BoreServer.find_connection(h2_long, h2_long_pub.id) is not nothing to be yes
+    set h2_long_done to BoreServer.tick(h2_long, 2)
+    set h2_long to h2_long_done.server
+    expect BoreServer.find_connection(h2_long, h2_long_pub.id) to be nothing
+    expect BoreServer.find_session(h2_long, h2_long_acc.session.id).close_reason to be "connection lifetime exceeded"
+    expect h2_long.stats.connections_expired to be 1
+end
+test "server shutdown drains every tunnel connection and frees ports"
+    import BoreServer
+    import BoreProtocol
+    set h4_server to BoreServer.new_server({min_port: 46200, max_port: 46200, deterministic: yes})
+    set h4_open to BoreServer.open_control(h4_server, "a")
+    set h4_server to h4_open.server
+    set h4_server to BoreServer.feed_session(h4_server, h4_open.session.id, BoreProtocol.encode_frame(BoreProtocol.hello_message(46200)).wire).server
+    set h4_pub_one to BoreServer.public_connect(h4_server, 46200, "r1")
+    set h4_server to h4_pub_one.server
+    set h4_acc to BoreServer.open_accept(h4_server, "a")
+    set h4_server to h4_acc.server
+    set h4_server to BoreServer.feed_session(h4_server, h4_acc.session.id, BoreProtocol.encode_frame(BoreProtocol.accept_message(h4_pub_one.id)).wire).server
+    set h4_pub_two to BoreServer.public_connect(h4_server, 46200, "r2")
+    set h4_server to h4_pub_two.server
+    expect length(h4_server.tunnels) to be 1
+    expect length(h4_server.connections) to be 2
+    set h4_shutdown to BoreServer.shutdown(h4_server, "bye\nnow")
+    expect h4_shutdown.ok to be yes
+    expect h4_shutdown.message to be "bye now"
+    expect h4_shutdown.closed_tunnels to be 1
+    expect h4_shutdown.closed_connections >= 1 to be yes
+    set h4_server to h4_shutdown.server
+    expect length(h4_server.tunnels) to be 0
+    expect length(h4_server.connections) to be 0
+    expect BoreServer.live_session_count(h4_server) to be 0
+    set h4_reopen to BoreServer.open_control(h4_server, "again")
+    set h4_server to h4_reopen.server
+    set h4_reuse to BoreServer.feed_session(h4_server, h4_reopen.session.id, BoreProtocol.encode_frame(BoreProtocol.hello_message(46200)).wire)
+    expect h4_reuse.ok to be yes
+    expect BoreProtocol.parse_frame(h4_reuse.output, 256).frame.port to be 46200
+end
+test "server status reports live relay accounting and auth requirements"
+    import BoreServer
+    import BoreProtocol
+    set h5_server to BoreServer.new_server({min_port: 46300, max_port: 46300, deterministic: yes})
+    set h5_open to BoreServer.open_control(h5_server, "a")
+    set h5_server to h5_open.server
+    set h5_server to BoreServer.feed_session(h5_server, h5_open.session.id, BoreProtocol.encode_frame(BoreProtocol.hello_message(46300)).wire).server
+    set h5_status to BoreServer.server_status(h5_server)
+    expect h5_status.tunnels to be 1
+    expect h5_status.live_sessions to be 1
+    expect h5_status.pending_connections to be 0
+    expect h5_status.open_connections to be 0
+    expect h5_status.buffered_bytes to be 0
+    expect h5_status.require_auth to be no
+    set h5_pub to BoreServer.public_connect(h5_server, 46300, "r")
+    set h5_server to h5_pub.server
+    set h5_pending to BoreServer.server_status(h5_server)
+    expect h5_pending.pending_connections to be 1
+    expect h5_pending.open_connections to be 0
+    set h5_feed to BoreServer.connection_feed(h5_server, h5_pub.id, "public", "abc")
+    set h5_server to h5_feed.server
+    expect BoreServer.server_status(h5_server).buffered_bytes to be 3
+    set h5_take to BoreServer.connection_take(h5_server, h5_pub.id, "client")
+    set h5_server to h5_take.server
+    expect BoreServer.server_status(h5_server).buffered_bytes to be 0
+    set h5_auth to BoreServer.new_server({min_port: 46301, max_port: 46301, secret: "s", deterministic: yes})
+    expect BoreServer.server_status(h5_auth).require_auth to be yes
+end
+test "server rejects malformed public connection requests"
+    import BoreServer
+    import BoreProtocol
+    set h6_server to BoreServer.new_server({min_port: 46400, max_port: 46400, deterministic: yes})
+    set h6_open to BoreServer.open_control(h6_server, "a")
+    set h6_server to h6_open.server
+    set h6_server to BoreServer.feed_session(h6_server, h6_open.session.id, BoreProtocol.encode_frame(BoreProtocol.hello_message(46400)).wire).server
+    expect BoreServer.public_connect(h6_server, "46400", "r").ok to be no
+    expect BoreServer.public_connect(h6_server, "46400", "r").message to be "invalid public port"
+    expect BoreServer.public_connect(h6_server, 46400.5, "r").ok to be no
+    expect BoreServer.public_connect(h6_server, 70000, "r").ok to be no
+    expect BoreServer.public_connect(h6_server, -1, "r").ok to be no
+    set h6_bad_remote to BoreServer.public_connect(h6_server, 46400, 42)
+    expect h6_bad_remote.ok to be no
+    expect h6_bad_remote.message to be "remote address must be text"
+    expect length(h6_server.connections) to be 0
+end
+test "client enforces a global relay buffer budget across accept sessions"
+    import BoreClient
+    import BoreProtocol
+    set g7_client to BoreClient.new_client({local_port: 8080, max_buffer: 100, max_buffer_total: 5}).client
+    set g7_start to BoreClient.start(g7_client, "relay")
+    set g7_client to g7_start.client
+    set g7_client to BoreClient.feed_control(g7_client, BoreProtocol.encode_frame(BoreProtocol.hello_message(46500)).wire).client
+    set g7_id_one to "123e4567-e89b-12d3-a456-426614174010"
+    set g7_id_two to "123e4567-e89b-12d3-a456-426614174011"
+    set g7_client to BoreClient.feed_control(g7_client, BoreProtocol.encode_frame(BoreProtocol.connection_message(g7_id_one)).wire).client
+    set g7_client to BoreClient.feed_control(g7_client, BoreProtocol.encode_frame(BoreProtocol.connection_message(g7_id_two)).wire).client
+    set g7_open_one to BoreClient.open_accept(g7_client, g7_id_one)
+    set g7_client to g7_open_one.client
+    set g7_open_two to BoreClient.open_accept(g7_client, g7_id_two)
+    set g7_client to g7_open_two.client
+    set g7_first to BoreClient.accept_reply(g7_client, g7_open_one.session.id, "abc")
+    expect g7_first.ok to be yes
+    set g7_client to g7_first.client
+    expect BoreClient.buffered_bytes(g7_client) to be 3
+    set g7_second to BoreClient.accept_reply(g7_client, g7_open_two.session.id, "def")
+    expect g7_second.ok to be no
+    expect text.contains(g7_second.message, "global server buffer overflow") to be yes
+    set g7_client to g7_second.client
+    expect g7_client.stats.buffer_overflows to be 1
+    expect BoreClient.find_session(g7_client, g7_open_two.session.id).closed to be yes
+    expect BoreClient.buffered_bytes(g7_client) to be 3
+end
+test "client expires idle accept sessions without closing the control link"
+    import BoreClient
+    import BoreProtocol
+    set h8_client to BoreClient.new_client({local_port: 8080, accept_idle_timeout: 5, heartbeat_timeout: 0}).client
+    set h8_start to BoreClient.start(h8_client, "relay")
+    set h8_client to h8_start.client
+    set h8_client to BoreClient.feed_control(h8_client, BoreProtocol.encode_frame(BoreProtocol.hello_message(46600)).wire).client
+    set h8_id to "123e4567-e89b-12d3-a456-426614174020"
+    set h8_client to BoreClient.feed_control(h8_client, BoreProtocol.encode_frame(BoreProtocol.connection_message(h8_id)).wire).client
+    set h8_open to BoreClient.open_accept(h8_client, h8_id)
+    set h8_client to h8_open.client
+    set h8_reply to BoreClient.accept_reply(h8_client, h8_open.session.id, "x")
+    set h8_client to h8_reply.client
+    set h8_tick_four to BoreClient.tick(h8_client, 4)
+    set h8_client to h8_tick_four.client
+    expect BoreClient.find_session(h8_client, h8_open.session.id).closed to be no
+    set h8_tick_six to BoreClient.tick(h8_client, 2)
+    set h8_client to h8_tick_six.client
+    expect BoreClient.find_session(h8_client, h8_open.session.id) to be nothing
+    expect h8_client.state to be "active"
+    expect h8_client.stats.accept_expired to be 1
+    expect length(h8_tick_six.expired) >= 1 to be yes
+    expect BoreClient.live_session_count(h8_client) to be 1
+end
+test "client status reports relay accounting and facade helpers expose it"
+    import BoreClient
+    import Bore
+    import BoreProtocol
+    set h9_client to BoreClient.new_client({local_port: 8080, remote_port: 46700}).client
+    set h9_new to BoreClient.client_status(h9_client)
+    expect h9_new.state to be "new"
+    expect h9_new.remote_port to be nothing
+    set h9_start to BoreClient.start(h9_client, "relay")
+    set h9_client to h9_start.client
+    set h9_client to BoreClient.feed_control(h9_client, BoreProtocol.encode_frame(BoreProtocol.hello_message(46700)).wire).client
+    set h9_active to BoreClient.client_status(h9_client)
+    expect h9_active.state to be "active"
+    expect h9_active.remote_port to be 46700
+    expect h9_active.live_sessions to be 1
+    expect h9_active.pending_connections to be 0
+    set h9_id to "123e4567-e89b-12d3-a456-426614174030"
+    set h9_client to BoreClient.feed_control(h9_client, BoreProtocol.encode_frame(BoreProtocol.connection_message(h9_id)).wire).client
+    set h9_open to BoreClient.open_accept(h9_client, h9_id)
+    set h9_client to h9_open.client
+    set h9_reply to BoreClient.accept_reply(h9_client, h9_open.session.id, "abc")
+    set h9_client to h9_reply.client
+    set h9_buffered to BoreClient.client_status(h9_client)
+    expect h9_buffered.live_sessions to be 2
+    expect h9_buffered.buffered_bytes to be 3
+    expect h9_buffered.stats.bytes_to_server to be 3
+    set h9_take to BoreClient.accept_take(h9_client, h9_open.session.id, "server")
+    set h9_client to h9_take.client
+    expect h9_take.text to be "abc"
+    expect BoreClient.client_status(h9_client).buffered_bytes to be 0
+    expect Bore.client_status(h9_client).state to be "active"
+    expect is_record(Bore.server_status(Bore.new_server({min_port: 46701, max_port: 46701}))) to be yes
+    set h9_shutdown to Bore.shutdown(Bore.new_server({min_port: 46702, max_port: 46702}), "done")
+    expect h9_shutdown.ok to be yes
+end
+test "new hardening limits normalize and clamp configuration safely"
+    import BoreServer
+    import BoreClient
+    set h10_server to BoreServer.new_server({min_port: 46800, max_port: 46800, max_buffer_total: 123, connection_idle_timeout: -5, max_connection_lifetime: 7})
+    expect h10_server.config.max_buffer_total to be 123
+    expect h10_server.config.connection_idle_timeout to be 0
+    expect h10_server.config.max_connection_lifetime to be 7
+    set h10_default to BoreServer.new_server({max_buffer_total: 0, connection_idle_timeout: 0})
+    expect h10_default.config.max_buffer_total to be 67108864
+    expect h10_default.config.connection_idle_timeout to be 0
+    set h10_client to BoreClient.new_client({local_port: 8080, max_buffer_total: 234, accept_idle_timeout: -2}).client
+    expect h10_client.config.max_buffer_total to be 234
+    expect h10_client.config.accept_idle_timeout to be 0
+    set h10_client_default to BoreClient.new_client({local_port: 8080, max_buffer_total: 0}).client
+    expect h10_client_default.config.max_buffer_total to be 67108864
+end

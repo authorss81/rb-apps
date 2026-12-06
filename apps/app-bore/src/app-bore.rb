@@ -53,6 +53,33 @@ module Bore
         import BoreSim
         give back BoreSim.run_scenario(options)
     end
+    to server_status(hsv_server)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        import BoreServer
+        import BoreClient
+        import BoreSim
+        give back BoreServer.server_status(hsv_server)
+    end
+    to client_status(hcl_client)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        import BoreServer
+        import BoreClient
+        import BoreSim
+        give back BoreClient.client_status(hcl_client)
+    end
+    to shutdown(hsd_server, hsd_reason)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        import BoreServer
+        import BoreClient
+        import BoreSim
+        give back BoreServer.shutdown(hsd_server, hsd_reason)
+    end
     to authenticate(secret)
         import BoreText
         import BoreProtocol

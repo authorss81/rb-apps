@@ -114,9 +114,16 @@ the challenge so a leaked control stream does not authorize data streams.
   emits `Connection` to the tunnel client.
 - `connection_feed` / `connection_take` move raw public and client bytes.
 - `tick(server, seconds)` expires pending connections and handshakes, emits
-  heartbeats, and closes stale sessions.
+  heartbeats, closes stale sessions, and reaps idle or overlong relay
+  connections (`connection_idle_timeout`, `max_connection_lifetime`).
 - Port requests are checked against `min_port`/`max_port`; `0` allocates a
   free port deterministically and falls back to a full scan when necessary.
+- `buffered_bytes` and `server_status` expose aggregate relay memory, live
+  sessions, pending/open connections, counters, and auth state. Total queued
+  bytes are capped by `max_buffer_total` in addition to the per-connection
+  `max_buffer` limit.
+- `shutdown(server, reason)` drains control/accept sessions and relay
+  connections so ports can be reused by a fresh relay instance.
 
 ### `BoreClient`
 
@@ -127,7 +134,12 @@ the challenge so a leaked control stream does not authorize data streams.
 - `open_accept(client, connection_id)` binds a new accept stream and sends
   `Accept` after any required authentication.
 - `feed_accept` moves raw local-service bytes into the public relay buffer.
-- `tick` expires unanswered connection notices and stale control sessions.
+- `accept_reply` queues local-service replies with per-session and aggregate
+  buffer limits; `buffered_bytes` and `client_status` report that accounting.
+- `tick` expires unanswered connection notices, stale control sessions, and
+  idle accept streams (`accept_idle_timeout`).
+- `max_buffer_total` bounds total queued local/server bytes across all accept
+  sessions; overflows are counted in `stats.buffer_overflows`.
 
 ### `BoreSim`
 

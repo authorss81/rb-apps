@@ -22,6 +22,9 @@ module BoreServer
     constant BS_DEFAULT_IDLE_TIMEOUT to 60
     constant BS_DEFAULT_HEARTBEAT to 0.5
     constant BS_DEFAULT_MAX_BUFFER to 1048576
+    constant BS_DEFAULT_MAX_BUFFER_TOTAL to 67108864
+    constant BS_DEFAULT_CONNECTION_IDLE to 300
+    constant BS_DEFAULT_MAX_CONNECTION_LIFETIME to 0
     to clamp_port(cp_value, cp_fallback)
         import BoreText
         import BoreProtocol
@@ -42,7 +45,7 @@ module BoreServer
         import BoreText
         import BoreProtocol
         import BoreAuth
-        give back {min_port: BS_DEFAULT_MIN_PORT, max_port: BS_DEFAULT_MAX_PORT, max_tunnels: BS_DEFAULT_MAX_TUNNELS, max_sessions: BS_DEFAULT_MAX_SESSIONS, max_pending_per_tunnel: BS_DEFAULT_MAX_PENDING, max_pending_total: 4096, max_connections_per_tunnel: BS_DEFAULT_MAX_CONNECTIONS, max_connections_total: 8192, pending_timeout: BS_DEFAULT_PENDING_TIMEOUT, handshake_timeout: BS_DEFAULT_HANDSHAKE_TIMEOUT, idle_timeout: BS_DEFAULT_IDLE_TIMEOUT, heartbeat_interval: BS_DEFAULT_HEARTBEAT, max_frame: BS_DEFAULT_MAX_FRAME, max_input: BS_DEFAULT_MAX_INPUT, max_buffer: BS_DEFAULT_MAX_BUFFER}
+        give back {min_port: BS_DEFAULT_MIN_PORT, max_port: BS_DEFAULT_MAX_PORT, max_tunnels: BS_DEFAULT_MAX_TUNNELS, max_sessions: BS_DEFAULT_MAX_SESSIONS, max_pending_per_tunnel: BS_DEFAULT_MAX_PENDING, max_pending_total: 4096, max_connections_per_tunnel: BS_DEFAULT_MAX_CONNECTIONS, max_connections_total: 8192, pending_timeout: BS_DEFAULT_PENDING_TIMEOUT, handshake_timeout: BS_DEFAULT_HANDSHAKE_TIMEOUT, idle_timeout: BS_DEFAULT_IDLE_TIMEOUT, heartbeat_interval: BS_DEFAULT_HEARTBEAT, max_frame: BS_DEFAULT_MAX_FRAME, max_input: BS_DEFAULT_MAX_INPUT, max_buffer: BS_DEFAULT_MAX_BUFFER, max_buffer_total: BS_DEFAULT_MAX_BUFFER_TOTAL, connection_idle_timeout: BS_DEFAULT_CONNECTION_IDLE, max_connection_lifetime: BS_DEFAULT_MAX_CONNECTION_LIFETIME}
     end
     to normalize_config(nc_options)
         import BoreText
@@ -98,6 +101,15 @@ module BoreServer
             if is_number(nc_options.max_buffer) then
                 set nc_config.max_buffer to BoreText.positive_count(nc_options.max_buffer, BS_DEFAULT_MAX_BUFFER)
             end
+            if is_number(nc_options.max_buffer_total) then
+                set nc_config.max_buffer_total to BoreText.positive_count(nc_options.max_buffer_total, BS_DEFAULT_MAX_BUFFER_TOTAL)
+            end
+            if is_number(nc_options.connection_idle_timeout) then
+                set nc_config.connection_idle_timeout to BoreText.non_negative(nc_options.connection_idle_timeout, BS_DEFAULT_CONNECTION_IDLE)
+            end
+            if is_number(nc_options.max_connection_lifetime) then
+                set nc_config.max_connection_lifetime to BoreText.non_negative(nc_options.max_connection_lifetime, BS_DEFAULT_MAX_CONNECTION_LIFETIME)
+            end
         end
         if nc_config.heartbeat_interval <= 0 then
             set nc_config.heartbeat_interval to BS_DEFAULT_HEARTBEAT
@@ -111,7 +123,7 @@ module BoreServer
         import BoreText
         import BoreProtocol
         import BoreAuth
-        give back {tunnels_opened: 0, tunnels_closed: 0, connections_pending: 0, connections_accepted: 0, connections_closed: 0, connections_rejected: 0, pending_expired: 0, sessions_opened: 0, sessions_closed: 0, heartbeats: 0, bytes_public: 0, bytes_client: 0, auth_failures: 0}
+        give back {tunnels_opened: 0, tunnels_closed: 0, connections_pending: 0, connections_accepted: 0, connections_closed: 0, connections_rejected: 0, connections_expired: 0, pending_expired: 0, sessions_opened: 0, sessions_closed: 0, heartbeats: 0, bytes_public: 0, bytes_client: 0, buffer_overflows: 0, auth_failures: 0}
     end
     to bump_stat(bs_server, bs_key, bs_amount)
         import BoreText
@@ -130,6 +142,8 @@ module BoreServer
             set bs_stats.connections_closed to bs_stats.connections_closed + bs_amount
         else if bs_key is "connections_rejected" then
             set bs_stats.connections_rejected to bs_stats.connections_rejected + bs_amount
+        else if bs_key is "connections_expired" then
+            set bs_stats.connections_expired to bs_stats.connections_expired + bs_amount
         else if bs_key is "pending_expired" then
             set bs_stats.pending_expired to bs_stats.pending_expired + bs_amount
         else if bs_key is "sessions_opened" then
@@ -142,6 +156,8 @@ module BoreServer
             set bs_stats.bytes_public to bs_stats.bytes_public + bs_amount
         else if bs_key is "bytes_client" then
             set bs_stats.bytes_client to bs_stats.bytes_client + bs_amount
+        else if bs_key is "buffer_overflows" then
+            set bs_stats.buffer_overflows to bs_stats.buffer_overflows + bs_amount
         else if bs_key is "auth_failures" then
             set bs_stats.auth_failures to bs_stats.auth_failures + bs_amount
         end
@@ -159,6 +175,41 @@ module BoreServer
             end
         end
         give back lsc_count
+    end
+    to buffered_bytes(bb_server)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        set bb_total to 0
+        for each bb_connection in bb_server.connections
+            if is_number(bb_connection.to_public_bytes) then
+                set bb_total to bb_total + bb_connection.to_public_bytes
+            end
+            if is_number(bb_connection.to_client_bytes) then
+                set bb_total to bb_total + bb_connection.to_client_bytes
+            end
+        end
+        give back bb_total
+    end
+    to pending_connection_count(hpc_server)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        set hpc_count to 0
+        for each hpc_connection in hpc_server.connections
+            if hpc_connection.state is "pending" then
+                set hpc_count to hpc_count + 1
+            end
+        end
+        give back hpc_count
+    end
+    to server_status(hs_server)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        set hs_pending to pending_connection_count(hs_server)
+        set hs_open to length(hs_server.connections) - hs_pending
+        give back {clock: hs_server.clock, live_sessions: live_session_count(hs_server), sessions: length(hs_server.sessions), tunnels: length(hs_server.tunnels), pending_connections: hs_pending, open_connections: hs_open, buffered_bytes: buffered_bytes(hs_server), next_heartbeat: hs_server.next_heartbeat, require_auth: hs_server.require_auth, stats: hs_server.stats, last_error: hs_server.last_error}
     end
     to prune_closed_sessions(pcs_server, pcs_keep)
         import BoreText
@@ -684,6 +735,7 @@ module BoreServer
             set pcm_connection.state to "open"
             set pcm_connection.session_id to pcm_session.id
             set pcm_connection.accepted_at to pcm_server.clock
+            set pcm_connection.last_activity to pcm_server.clock
             set pcm_server to replace_connection(pcm_server, pcm_connection)
             set pcm_session.connection_id to pcm_connection.id
             set pcm_session.tunnel_id to pcm_connection.tunnel_id
@@ -727,8 +779,17 @@ module BoreServer
         end
         set cf_side_ok to lowercase(cf_side)
         set cf_data_bytes to BoreText.byte_length(cf_data)
+        if cf_side_ok is "public" or cf_side_ok is "client" then
+            set cf_global_projected to buffered_bytes(cf_server) + cf_data_bytes
+            if cf_global_projected > cf_server.config.max_buffer_total then
+                set cf_server to bump_stat(cf_server, "buffer_overflows", 1)
+                set cf_closed to close_connection(cf_server, cf_id, "global relay buffer overflow")
+                give back {ok: no, server: cf_closed.server, connection: cf_connection, message: "global relay buffer overflow"}
+            end
+        end
         if cf_side_ok is "public" then
             if cf_connection.to_client_bytes + cf_data_bytes > cf_server.config.max_buffer then
+                set cf_server to bump_stat(cf_server, "buffer_overflows", 1)
                 set cf_closed to close_connection(cf_server, cf_id, "relay buffer overflow")
                 give back {ok: no, server: cf_closed.server, connection: cf_connection, message: "relay buffer overflow"}
             end
@@ -738,6 +799,7 @@ module BoreServer
             set cf_server to bump_stat(cf_server, "bytes_public", cf_data_bytes)
         else if cf_side_ok is "client" then
             if cf_connection.to_public_bytes + cf_data_bytes > cf_server.config.max_buffer then
+                set cf_server to bump_stat(cf_server, "buffer_overflows", 1)
                 set cf_closed to close_connection(cf_server, cf_id, "relay buffer overflow")
                 give back {ok: no, server: cf_closed.server, connection: cf_connection, message: "relay buffer overflow"}
             end
@@ -748,6 +810,7 @@ module BoreServer
         else
             give back {ok: no, server: cf_server, connection: cf_connection, message: "side must be public or client"}
         end
+        set cf_connection.last_activity to cf_server.clock
         set cf_server to replace_connection(cf_server, cf_connection)
         give back {ok: yes, server: cf_server, connection: cf_connection, message: ""}
     end
@@ -838,6 +901,18 @@ module BoreServer
         import BoreText
         import BoreProtocol
         import BoreAuth
+        if not is_number(pc_port) then
+            set pc_server to bump_stat(pc_server, "connections_rejected", 1)
+            give back {ok: no, server: pc_server, id: nothing, output: "", message: "invalid public port"}
+        end
+        if floor(pc_port) is not pc_port or pc_port < 0 or pc_port > 65535 then
+            set pc_server to bump_stat(pc_server, "connections_rejected", 1)
+            give back {ok: no, server: pc_server, id: nothing, output: "", message: "invalid public port"}
+        end
+        if not is_text(pc_remote) then
+            set pc_server to bump_stat(pc_server, "connections_rejected", 1)
+            give back {ok: no, server: pc_server, id: nothing, output: "", message: "remote address must be text"}
+        end
         set pc_tunnel to find_tunnel_on_port(pc_server, pc_port)
         if pc_tunnel is nothing then
             set pc_server to bump_stat(pc_server, "connections_rejected", 1)
@@ -879,7 +954,7 @@ module BoreServer
         if pc_taken.uuid is "" then
             give back {ok: no, server: pc_server, id: nothing, output: "", message: pc_taken.message}
         end
-        set pc_connection to {id: pc_taken.uuid, tunnel_id: pc_tunnel.id, port: pc_tunnel.port, remote_addr: pc_remote, state: "pending", created: pc_server.clock, accepted_at: nothing, session_id: nothing, to_public: [], to_client: [], to_public_bytes: 0, to_client_bytes: 0, bytes_public: 0, bytes_client: 0, close_reason: ""}
+        set pc_connection to {id: pc_taken.uuid, tunnel_id: pc_tunnel.id, port: pc_tunnel.port, remote_addr: pc_remote, state: "pending", created: pc_server.clock, last_activity: pc_server.clock, accepted_at: nothing, session_id: nothing, to_public: [], to_client: [], to_public_bytes: 0, to_client_bytes: 0, bytes_public: 0, bytes_client: 0, close_reason: ""}
         set pc_server.connections to push(pc_server.connections, pc_connection)
         set pc_server to bump_stat(pc_server, "connections_pending", 1)
         set pc_control to find_session(pc_server, pc_tunnel.control_session)
@@ -925,6 +1000,46 @@ module BoreServer
         import BoreProtocol
         import BoreAuth
         give back close_connection(cc_server, cc_id, cc_reason)
+    end
+    to shutdown(sh_server, sh_reason)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        set sh_safe to BoreText.safe_message(sh_reason, 200)
+        if sh_safe is "" then
+            set sh_safe to "server shutdown"
+        end
+        set sh_tunnel_before to length(sh_server.tunnels)
+        set sh_connection_before to length(sh_server.connections)
+        set sh_ids to []
+        for each sh_session in sh_server.sessions
+            if sh_session.closed is no and sh_session.role is "control" then
+                set sh_ids to push(sh_ids, sh_session.id)
+            end
+        end
+        for each sh_id in sh_ids
+            set sh_closed to close_session(sh_server, sh_id, sh_safe)
+            set sh_server to sh_closed.server
+        end
+        set sh_accept_ids to []
+        for each sh_session in sh_server.sessions
+            if sh_session.closed is no then
+                set sh_accept_ids to push(sh_accept_ids, sh_session.id)
+            end
+        end
+        for each sh_id in sh_accept_ids
+            set sh_closed_accept to close_session(sh_server, sh_id, sh_safe)
+            set sh_server to sh_closed_accept.server
+        end
+        set sh_connection_ids to []
+        for each sh_connection in sh_server.connections
+            set sh_connection_ids to push(sh_connection_ids, sh_connection.id)
+        end
+        for each sh_id in sh_connection_ids
+            set sh_closed_connection to close_connection(sh_server, sh_id, sh_safe)
+            set sh_server to sh_closed_connection.server
+        end
+        give back {ok: yes, server: sh_server, closed_tunnels: sh_tunnel_before - length(sh_server.tunnels), closed_connections: sh_connection_before - length(sh_server.connections), message: sh_safe}
     end
     to tick(tk_server, tk_seconds)
         import BoreText
@@ -993,6 +1108,26 @@ module BoreServer
             set tk_closed_session to close_session(tk_server, tk_stale_id, "heartbeat timeout")
             set tk_server to tk_closed_session.server
             set tk_expired to push(tk_expired, tk_stale_id)
+        end
+        set tk_reap to []
+        for each tk_open in tk_server.connections
+            if tk_open.state is not "pending" then
+                set tk_reap_reason to ""
+                if tk_server.config.connection_idle_timeout > 0 and tk_server.clock - tk_open.last_activity >= tk_server.config.connection_idle_timeout then
+                    set tk_reap_reason to "connection idle timeout"
+                else if tk_server.config.max_connection_lifetime > 0 and tk_server.clock - tk_open.created >= tk_server.config.max_connection_lifetime then
+                    set tk_reap_reason to "connection lifetime exceeded"
+                end
+                if tk_reap_reason is not "" then
+                    set tk_reap to push(tk_reap, {id: tk_open.id, reason: tk_reap_reason})
+                end
+            end
+        end
+        for each tk_reap_item in tk_reap
+            set tk_reaped to close_connection(tk_server, tk_reap_item.id, tk_reap_item.reason)
+            set tk_server to tk_reaped.server
+            set tk_server to bump_stat(tk_server, "connections_expired", 1)
+            set tk_expired to push(tk_expired, tk_reap_item.id)
         end
         set tk_server to prune_closed_sessions(tk_server, tk_server.config.max_sessions)
         give back {server: tk_server, outputs: tk_outputs, expired: tk_expired, errors: tk_errors}

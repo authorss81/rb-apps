@@ -17,12 +17,14 @@ module BoreClient
     constant BC_DEFAULT_HEARTBEAT_TIMEOUT to 15
     constant BC_DEFAULT_HANDSHAKE_TIMEOUT to 10
     constant BC_DEFAULT_MAX_BUFFER to 1048576
+    constant BC_DEFAULT_MAX_BUFFER_TOTAL to 67108864
+    constant BC_DEFAULT_ACCEPT_IDLE to 300
     constant BC_DEFAULT_MAX_SESSIONS to 4096
     to new_stats(ns_marker)
         import BoreText
         import BoreProtocol
         import BoreAuth
-        give back {control_connected: 0, hello_received: 0, heartbeats: 0, connections_notified: 0, connections_accepted: 0, connections_ignored: 0, pending_expired: 0, handshake_failures: 0, stale_closes: 0, bytes_to_server: 0, bytes_to_local: 0}
+        give back {control_connected: 0, hello_received: 0, heartbeats: 0, connections_notified: 0, connections_accepted: 0, connections_ignored: 0, pending_expired: 0, accept_expired: 0, handshake_failures: 0, stale_closes: 0, bytes_to_server: 0, bytes_to_local: 0, buffer_overflows: 0}
     end
     to normalize_config(nc_options)
         import BoreText
@@ -57,6 +59,8 @@ module BoreClient
         set nc_max_frame to BC_DEFAULT_MAX_FRAME
         set nc_max_input to BC_DEFAULT_MAX_INPUT
         set nc_max_buffer to BC_DEFAULT_MAX_BUFFER
+        set nc_max_buffer_total to BC_DEFAULT_MAX_BUFFER_TOTAL
+        set nc_accept_idle to BC_DEFAULT_ACCEPT_IDLE
         set nc_max_sessions to BC_DEFAULT_MAX_SESSIONS
         if is_record(nc_options) then
             if is_number(nc_options.max_pending) then
@@ -80,6 +84,12 @@ module BoreClient
             if is_number(nc_options.max_buffer) then
                 set nc_max_buffer to BoreText.positive_count(nc_options.max_buffer, BC_DEFAULT_MAX_BUFFER)
             end
+            if is_number(nc_options.max_buffer_total) then
+                set nc_max_buffer_total to BoreText.positive_count(nc_options.max_buffer_total, BC_DEFAULT_MAX_BUFFER_TOTAL)
+            end
+            if is_number(nc_options.accept_idle_timeout) then
+                set nc_accept_idle to BoreText.non_negative(nc_options.accept_idle_timeout, BC_DEFAULT_ACCEPT_IDLE)
+            end
             if is_number(nc_options.max_sessions) then
                 set nc_max_sessions to BoreText.positive_count(nc_options.max_sessions, BC_DEFAULT_MAX_SESSIONS)
             end
@@ -87,7 +97,7 @@ module BoreClient
         if nc_max_frame > nc_max_input then
             set nc_max_input to nc_max_frame
         end
-        give back {local_host: nc_local_host, local_port: nc_local_port, remote_port: nc_remote_port, server_addr: nc_to, max_pending: nc_max_pending, pending_timeout: nc_pending_timeout, heartbeat_timeout: nc_heartbeat_timeout, handshake_timeout: nc_handshake_timeout, max_frame: nc_max_frame, max_input: nc_max_input, max_buffer: nc_max_buffer, max_sessions: nc_max_sessions}
+        give back {local_host: nc_local_host, local_port: nc_local_port, remote_port: nc_remote_port, server_addr: nc_to, max_pending: nc_max_pending, pending_timeout: nc_pending_timeout, heartbeat_timeout: nc_heartbeat_timeout, handshake_timeout: nc_handshake_timeout, max_frame: nc_max_frame, max_input: nc_max_input, max_buffer: nc_max_buffer, max_buffer_total: nc_max_buffer_total, accept_idle_timeout: nc_accept_idle, max_sessions: nc_max_sessions}
     end
     to new_client(nc_options)
         import BoreText
@@ -129,6 +139,27 @@ module BoreClient
         end
         give back lsc_count
     end
+    to buffered_bytes(hbb_client)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        set hbb_total to 0
+        for each hbb_session in hbb_client.sessions
+            if is_number(hbb_session.to_local_bytes) then
+                set hbb_total to hbb_total + hbb_session.to_local_bytes
+            end
+            if is_number(hbb_session.to_server_bytes) then
+                set hbb_total to hbb_total + hbb_session.to_server_bytes
+            end
+        end
+        give back hbb_total
+    end
+    to client_status(hcs_client)
+        import BoreText
+        import BoreProtocol
+        import BoreAuth
+        give back {clock: hcs_client.clock, state: hcs_client.state, remote_port: hcs_client.remote_port, live_sessions: live_session_count(hcs_client), sessions: length(hcs_client.sessions), pending_connections: length(hcs_client.pending), buffered_bytes: buffered_bytes(hcs_client), last_heartbeat: hcs_client.last_heartbeat, require_auth: hcs_client.require_auth, stats: hcs_client.stats, closed_reason: hcs_client.closed_reason}
+    end
     to prune_closed_accepts(pca_client)
         import BoreText
         import BoreProtocol
@@ -161,6 +192,8 @@ module BoreClient
             set bs_stats.connections_ignored to bs_stats.connections_ignored + bs_amount
         else if bs_key is "pending_expired" then
             set bs_stats.pending_expired to bs_stats.pending_expired + bs_amount
+        else if bs_key is "accept_expired" then
+            set bs_stats.accept_expired to bs_stats.accept_expired + bs_amount
         else if bs_key is "handshake_failures" then
             set bs_stats.handshake_failures to bs_stats.handshake_failures + bs_amount
         else if bs_key is "stale_closes" then
@@ -169,6 +202,8 @@ module BoreClient
             set bs_stats.bytes_to_server to bs_stats.bytes_to_server + bs_amount
         else if bs_key is "bytes_to_local" then
             set bs_stats.bytes_to_local to bs_stats.bytes_to_local + bs_amount
+        else if bs_key is "buffer_overflows" then
+            set bs_stats.buffer_overflows to bs_stats.buffer_overflows + bs_amount
         end
         set bs_client.stats to bs_stats
         give back bs_client
@@ -242,7 +277,7 @@ module BoreClient
                 set ns_state to "proxying"
             end
         end
-        set ns_session to {id: ns_id, role: ns_role, state: ns_state, connection_id: ns_connection_id, challenge: nothing, created: ns_client.clock, last_seen: ns_client.clock, buffer: "", to_send: [], to_local: [], to_server: [], to_local_bytes: 0, to_server_bytes: 0, bytes_to_local: 0, bytes_to_server: 0, errors: [], closed: no, close_reason: ""}
+        set ns_session to {id: ns_id, role: ns_role, state: ns_state, connection_id: ns_connection_id, challenge: nothing, created: ns_client.clock, last_seen: ns_client.clock, last_activity: ns_client.clock, buffer: "", to_send: [], to_local: [], to_server: [], to_local_bytes: 0, to_server_bytes: 0, bytes_to_local: 0, bytes_to_server: 0, errors: [], closed: no, close_reason: ""}
         set ns_client.sessions to push(ns_client.sessions, ns_session)
         give back {client: ns_client, session: ns_session}
     end
@@ -575,13 +610,21 @@ module BoreClient
         if fa_session.state is "proxying" then
             if is_text(fa_chunk) then
                 set fa_chunk_bytes to BoreText.byte_length(fa_chunk)
+                set fa_projected to buffered_bytes(fa_client) + fa_chunk_bytes
+                if fa_projected > fa_client.config.max_buffer_total then
+                    set fa_client to bump_stat(fa_client, "buffer_overflows", 1)
+                    set fa_closed to close_accept(fa_client, fa_id, "global local buffer overflow")
+                    give back {ok: no, client: fa_closed.client, session: fa_closed.session, messages: [], output: "", local_data: "", errors: ["global local buffer overflow"], closed: yes, message: "global local buffer overflow"}
+                end
                 if fa_session.to_local_bytes + fa_chunk_bytes > fa_client.config.max_buffer then
+                    set fa_client to bump_stat(fa_client, "buffer_overflows", 1)
                     set fa_closed to close_accept(fa_client, fa_id, "local buffer overflow")
                     give back {ok: no, client: fa_closed.client, session: fa_closed.session, messages: [], output: "", local_data: "", errors: ["local buffer overflow"], closed: yes, message: "local buffer overflow"}
                 end
                 set fa_session.to_local to push(fa_session.to_local, fa_chunk)
                 set fa_session.to_local_bytes to fa_session.to_local_bytes + fa_chunk_bytes
                 set fa_session.bytes_to_local to fa_session.bytes_to_local + fa_chunk_bytes
+                set fa_session.last_activity to fa_client.clock
                 set fa_client to bump_stat(fa_client, "bytes_to_local", fa_chunk_bytes)
             end
             set fa_client to replace_session(fa_client, fa_session)
@@ -631,11 +674,21 @@ module BoreClient
                         else if fa_session.state is "proxying" then
                             if fa_session.buffer is not "" then
                                 set fa_left_bytes to BoreText.byte_length(fa_session.buffer)
-                                set fa_session.to_local to push(fa_session.to_local, fa_session.buffer)
-                                set fa_session.to_local_bytes to fa_session.to_local_bytes + fa_left_bytes
-                                set fa_session.bytes_to_local to fa_session.bytes_to_local + fa_left_bytes
-                                set fa_client to bump_stat(fa_client, "bytes_to_local", fa_left_bytes)
-                                set fa_session.buffer to ""
+                                set fa_left_projected to buffered_bytes(fa_client) + fa_left_bytes
+                                if fa_left_projected > fa_client.config.max_buffer_total or fa_session.to_local_bytes + fa_left_bytes > fa_client.config.max_buffer then
+                                    set fa_client to bump_stat(fa_client, "buffer_overflows", 1)
+                                    set fa_errors to push(fa_errors, "local buffer overflow")
+                                    set fa_closed to yes
+                                    set fa_reason to "local buffer overflow"
+                                    set fa_running to no
+                                else
+                                    set fa_session.to_local to push(fa_session.to_local, fa_session.buffer)
+                                    set fa_session.to_local_bytes to fa_session.to_local_bytes + fa_left_bytes
+                                    set fa_session.bytes_to_local to fa_session.bytes_to_local + fa_left_bytes
+                                    set fa_session.last_activity to fa_client.clock
+                                    set fa_client to bump_stat(fa_client, "bytes_to_local", fa_left_bytes)
+                                    set fa_session.buffer to ""
+                                end
                             end
                             set fa_running to no
                         end
@@ -671,13 +724,21 @@ module BoreClient
             give back {ok: no, client: ar_client, session: ar_session, message: "relay data must be text"}
         end
         set ar_data_bytes to BoreText.byte_length(ar_data)
+        set ar_projected to buffered_bytes(ar_client) + ar_data_bytes
+        if ar_projected > ar_client.config.max_buffer_total then
+            set ar_client to bump_stat(ar_client, "buffer_overflows", 1)
+            set ar_closed to close_accept(ar_client, ar_id, "global server buffer overflow")
+            give back {ok: no, client: ar_closed.client, session: ar_closed.session, message: "global server buffer overflow"}
+        end
         if ar_session.to_server_bytes + ar_data_bytes > ar_client.config.max_buffer then
+            set ar_client to bump_stat(ar_client, "buffer_overflows", 1)
             set ar_closed to close_accept(ar_client, ar_id, "server buffer overflow")
             give back {ok: no, client: ar_closed.client, session: ar_closed.session, message: "server buffer overflow"}
         end
         set ar_session.to_server to push(ar_session.to_server, ar_data)
         set ar_session.to_server_bytes to ar_session.to_server_bytes + ar_data_bytes
         set ar_session.bytes_to_server to ar_session.bytes_to_server + ar_data_bytes
+        set ar_session.last_activity to ar_client.clock
         set ar_client to bump_stat(ar_client, "bytes_to_server", ar_data_bytes)
         set ar_client to replace_session(ar_client, ar_session)
         give back {ok: yes, client: ar_client, session: ar_session, message: ""}
@@ -762,6 +823,22 @@ module BoreClient
             set tk_sessions to push(tk_sessions, tk_session)
         end
         set tk_client.sessions to tk_sessions
+        set tk_idle_accepts to []
+        if tk_client.config.accept_idle_timeout > 0 then
+            for each tk_live_session in tk_client.sessions
+                if tk_live_session.closed is no and tk_live_session.role is "accept" then
+                    if tk_client.clock - tk_live_session.last_activity >= tk_client.config.accept_idle_timeout then
+                        set tk_idle_accepts to push(tk_idle_accepts, tk_live_session.id)
+                    end
+                end
+            end
+        end
+        for each tk_idle_id in tk_idle_accepts
+            set tk_idle_closed to close_accept(tk_client, tk_idle_id, "accept idle timeout")
+            set tk_client to tk_idle_closed.client
+            set tk_client to bump_stat(tk_client, "accept_expired", 1)
+            set tk_expired to push(tk_expired, tk_idle_id)
+        end
         set tk_client to prune_closed_accepts(tk_client)
         give back {client: tk_client, outputs: [], expired: tk_expired, errors: tk_errors}
     end
