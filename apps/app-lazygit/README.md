@@ -1,0 +1,121 @@
+# app-lazygit
+
+A terminal Git-style TUI for staging, commit graphs, branches, and interactive
+rebase, written in pure Redblue. It combines a content-addressed object store
+with a line-oriented TUI and a scriptable CLI.
+
+Redblue does not expose SHA-1, zlib, raw key events, or terminal-size queries,
+so app-lazygit uses SHA-256 object ids, an uncompressed JSON-lines object
+database, and a line-oriented interface. Repositories are self-contained and
+deterministic but are not byte-compatible with standard Git. The limitations
+are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+
+## Features
+
+- Content-addressed blobs, trees, and commits with SHA-256 ids and deduplication.
+- Index/work-tree status with staged, unstaged, and untracked paths.
+- Stage/unstage by path, stage everything, unstage to HEAD, and commit.
+- Amend the tip commit while preserving its parents.
+- Branch creation, checkout, deletion, HEAD protection, and `--force` detach.
+- Commit graph with lane prefixes, branch labels, merge parents, and JSON output.
+- Interactive rebase planner with `pick`, `reword`, `edit`, `squash`, `fixup`,
+  and `drop`; paused `edit` steps support `continue` and `abort`.
+- Rebase rejects a base that is not on the first-parent history of HEAD.
+- Repository integrity checking (`fsck`) for objects, refs, HEAD, index, and
+  paused rebase state.
+- Atomic metadata saves through temporary files and renames.
+- Line-oriented TUI panels for status, commits, branches, and rebase.
+- CLI commands for init, status, log/graph, stage, unstage, commit, amend,
+  branches, checkout, todo, rebase, fsck, and a one-frame TUI.
+
+## Layout
+
+- `src/app-lazygit.rb` - entry point that imports and runs the core module.
+- `src/modules/app_lazygit_core.rb` - object store, index, status, graph,
+  branches, rebase, TUI, and CLI.
+- `modules -> src/modules` - import link used by tests and the CLI.
+- `tests/app-lazygit_test.rb` - deterministic unit and integration tests.
+- `rb.toml` / `redblue.manifest` - project metadata.
+
+## Run
+
+From `apps/app-lazygit`:
+
+```sh
+rb run src/app-lazygit.rb init .
+rb run src/app-lazygit.rb stage README.md
+rb run src/app-lazygit.rb commit -m "Add README"
+rb run src/app-lazygit.rb status
+rb run src/app-lazygit.rb log
+rb run src/app-lazygit.rb branches
+rb run src/app-lazygit.rb branch feature
+rb run src/app-lazygit.rb checkout feature
+rb run src/app-lazygit.rb todo --base <commit>
+rb run src/app-lazygit.rb rebase --base <commit>
+rb run src/app-lazygit.rb fsck
+rb run src/app-lazygit.rb --once
+```
+
+Use `--repo DIR` or `-C DIR` to choose the repository root. When the root is an
+existing directory, metadata is stored as `.app-lazygit-objects`,
+`.app-lazygit-refs`, `.app-lazygit-head`, `.app-lazygit-index`, and
+`.app-lazygit-rebase`. When the root does not exist, the same names are used as
+a path prefix.
+
+Run the tests with:
+
+```sh
+rb test
+```
+
+## TUI commands
+
+The interactive TUI reads one line at a time because Redblue exposes
+line-oriented input. Press Enter after each key or command.
+
+| Input | Action |
+| --- | --- |
+| `tab` / `backtab` | Next or previous panel. |
+| `j` / `k`, `g` / `G` | Move selection; first/last row. |
+| `space` / `s` / `u` | Stage or unstage the selected status row. |
+| `a` / `U` | Stage all / unstage all. |
+| `C` | Enter commit mode; the next line is the commit message. |
+| `R` | Enter rebase mode; add todo lines, then `run`. |
+| `commit MSG`, `amend MSG` | Commit or amend directly. |
+| `rebase BASE`, `run`, `abort`, `cancel` | Drive interactive rebase. |
+| `stage PATH`, `unstage PATH` | Stage or unstage one path. |
+| `branch NAME`, `branch-delete NAME`, `checkout NAME` | Manage branches. |
+| `fsck`, `continue`, `abort` | Verify integrity or resume/abort a rebase. |
+| `r`, `c`, `h` / `?`, `q` | Refresh, clear message, help, quit. |
+
+## CLI commands
+
+| Command | Description |
+| --- | --- |
+| `init [DIR]` | Create repository metadata. |
+| `status [--json]` | Show staged, unstaged, and untracked paths. |
+| `log` / `graph [--json]` | Render the commit graph. |
+| `stage PATH...` | Stage paths from the work tree. |
+| `unstage PATH...` | Reset paths back to HEAD. |
+| `stage-all` / `unstage-all` | Stage or reset the whole index. |
+| `commit -m MESSAGE [--author WHO]` | Commit the staged snapshot. |
+| `commit --amend -m MESSAGE` | Replace the tip commit and move HEAD. |
+| `branches` | List branches. |
+| `branch NAME` | Create a branch at HEAD. |
+| `branch-delete NAME [--force]` | Delete a branch, protecting the checked-out one. |
+| `checkout NAME` | Move HEAD to a branch or commit. |
+| `todo [--base ID]` | Print a default rebase todo. |
+| `rebase --base ID [--todo FILE]` | Run an interactive rebase. |
+| `continue` / `abort` | Resume or abort a paused rebase. |
+| `fsck` | Verify object, ref, index, and rebase integrity. |
+| `tui` | Start the terminal interface (default). |
+| `help` | Show usage. |
+
+## Module API
+
+The core module exports all functions. Common entry points include
+`init_repo`, `load_repo`, `save_repo`, `stage_file`, `stage_all`,
+`unstage_path`, `commit_index`, `amend_index`, `build_graph`, `create_branch`,
+`delete_branch`, `checkout_ref`, `default_todo`, `execute_rebase`,
+`rebase_continue`, `rebase_abort`, `fsck_repo`, `initial_state`, `apply_key`,
+`apply_line`, `render_screen`, `parse_args`, and `run_cli`.

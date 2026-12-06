@@ -1,0 +1,3296 @@
+// app-lazygit core: a pure-Redblue terminal Git client with a staging area,
+// a content-addressed commit store, an ASCII commit graph, and an interactive
+// rebase planner/executor.
+//
+// Redblue text and files are UTF-8 only and the language exposes no SHA-1,
+// zlib, or directory-creation API, so app-lazygit uses SHA-256 object ids and
+// a flat path-indexed tree format. It is a self-contained rewrite rather than a
+// byte-compatible Git implementation. The core limitations are recorded in
+// docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-001 .. LAZYGIT-004.
+module LazyGit
+
+    constant APP_NAME to "app-lazygit"
+    constant APP_VERSION to "0.1.0"
+    constant DEFAULT_HEAD to "refs/heads/main"
+    constant DEFAULT_PAGE_SIZE to 12
+    constant DEFAULT_WIDTH to 100
+    constant DEFAULT_AUTHOR to "Redblue <redblue@example.invalid>"
+
+    constant OBJ_BLOB to "blob"
+    constant OBJ_TREE to "tree"
+    constant OBJ_COMMIT to "commit"
+
+    constant MODE_FILE to "100644"
+    constant MODE_EXEC to "100755"
+
+    constant PANELS to ["status", "commits", "branches", "rebase"]
+    constant REBASE_ACTIONS to ["pick", "reword", "edit", "squash", "fixup", "drop"]
+
+    // ---- small helpers ------------------------------------------------------
+
+    to text_value(text_value__value)
+        if text_value__value is nothing then
+            give back ""
+        end
+        give back to_text(text_value__value)
+    end
+
+    to is_not_blank(is_not_blank__value)
+        if not is_text(is_not_blank__value) then
+            give back no
+        end
+        give back trim(is_not_blank__value) is not ""
+    end
+
+    to is_blank_text(is_blank_text__value)
+        if not is_text(is_blank_text__value) then
+            give back yes
+        end
+        give back trim(is_blank_text__value) is ""
+    end
+
+    to first_line(first_line__value)
+        if not is_text(first_line__value) then
+            give back ""
+        end
+        set first_line__idx to text.index_of(first_line__value, "\n")
+        if first_line__idx is nothing then
+            give back trim(first_line__value)
+        end
+        give back trim(text.slice(first_line__value, 0, first_line__idx))
+    end
+
+    to after_first_space(after_first_space__value)
+        set after_first_space__idx to text.index_of(after_first_space__value, " ")
+        if after_first_space__idx is nothing then
+            give back ""
+        end
+        give back trim(text.slice(after_first_space__value, after_first_space__idx + 1, length(after_first_space__value) - after_first_space__idx - 1))
+    end
+
+    to words(words__value)
+        set words__parts to text.split(trim(words__value), " ")
+        set words__out to []
+        for each words__part in words__parts
+            if words__part is not "" then
+                set words__out to push(words__out, words__part)
+            end
+        end
+        give back words__out
+    end
+
+    to slice_safe(slice_safe__value, slice_safe__start, slice_safe__count)
+        if not is_text(slice_safe__value) then
+            give back ""
+        end
+        set slice_safe__origin to slice_safe__start
+        if slice_safe__origin < 0 then
+            set slice_safe__origin to 0
+        end
+        if slice_safe__origin > length(slice_safe__value) then
+            set slice_safe__origin to length(slice_safe__value)
+        end
+        set slice_safe__size to slice_safe__count
+        if slice_safe__size < 0 then
+            set slice_safe__size to 0
+        end
+        set slice_safe__finish to slice_safe__origin + slice_safe__size
+        if slice_safe__finish > length(slice_safe__value) then
+            set slice_safe__finish to length(slice_safe__value)
+        end
+        give back text.slice(slice_safe__value, slice_safe__origin, slice_safe__finish - slice_safe__origin)
+    end
+
+    to clamp(clamp__value, clamp__low, clamp__high)
+        if clamp__value < clamp__low then
+            give back clamp__low
+        end
+        if clamp__value > clamp__high then
+            give back clamp__high
+        end
+        give back clamp__value
+    end
+
+    to sort_ascending(sort_ascending__values)
+        give back sort(sort_ascending__values)
+    end
+
+    to join_path(join_path__left, join_path__right)
+        if join_path__left is "" then
+            give back join_path__right
+        end
+        if ends_with(join_path__left, "/") then
+            give back join_path__left + join_path__right
+        end
+        give back join_path__left + "/" + join_path__right
+    end
+
+    to is_directory(is_directory__candidate)
+        if not is_text(is_directory__candidate) then
+            give back no
+        end
+        if not files.exists(is_directory__candidate) then
+            give back no
+        end
+        try
+            path.list(is_directory__candidate)
+            give back yes
+        catch error
+            give back no
+        end
+    end
+
+    to fit(fit__value, fit__width)
+        if not is_text(fit__value) then
+            set fit__value to text_value(fit__value)
+        end
+        if length(fit__value) >= fit__width then
+            give back text.slice(fit__value, 0, fit__width)
+        end
+        set fit__out to fit__value
+        while length(fit__out) < fit__width
+            set fit__out to fit__out + " "
+        end
+        give back fit__out
+    end
+
+    to fit_right(fit_right__value, fit_right__width)
+        if not is_text(fit_right__value) then
+            set fit_right__value to text_value(fit_right__value)
+        end
+        if length(fit_right__value) >= fit_right__width then
+            give back text.slice(fit_right__value, length(fit_right__value) - fit_right__width, fit_right__width)
+        end
+        set fit_right__out to fit_right__value
+        while length(fit_right__out) < fit_right__width
+            set fit_right__out to " " + fit_right__out
+        end
+        give back fit_right__out
+    end
+
+    to short_id(short_id__value)
+        if not is_text(short_id__value) then
+            give back ""
+        end
+        if length(short_id__value) <= 7 then
+            give back short_id__value
+        end
+        give back text.slice(short_id__value, 0, 7)
+    end
+
+    // ---- simple key/value maps ---------------------------------------------
+
+    to map_get(map_get__mapping, map_get__key)
+        for each map_get__item in map_get__mapping
+            if map_get__item.key is map_get__key then
+                give back map_get__item.value
+            end
+        end
+        give back nothing
+    end
+
+    to map_has(map_has__mapping, map_has__key)
+        for each map_has__item in map_has__mapping
+            if map_has__item.key is map_has__key then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to map_put(map_put__mapping, map_put__key, map_put__value)
+        set map_put__out to []
+        set map_put__found to no
+        for each map_put__item in map_put__mapping
+            if map_put__item.key is map_put__key then
+                set map_put__out to push(map_put__out, {key: map_put__key, value: map_put__value})
+                set map_put__found to yes
+            else
+                set map_put__out to push(map_put__out, map_put__item)
+            end
+        end
+        if map_put__found is no then
+            set map_put__out to push(map_put__out, {key: map_put__key, value: map_put__value})
+        end
+        give back map_put__out
+    end
+
+    // ---- repository paths ---------------------------------------------------
+
+    to store_paths(store_paths__root)
+        set store_paths__base to store_paths__root
+        if is_directory(store_paths__root) then
+            set store_paths__base to join_path(store_paths__root, ".app-lazygit")
+        else
+            set store_paths__base to store_paths__root + ".app-lazygit"
+        end
+        give back {root: store_paths__root, base: store_paths__base, objects_path: store_paths__base + "-objects", refs_path: store_paths__base + "-refs", head_path: store_paths__base + "-head", index_path: store_paths__base + "-index", rebase_path: store_paths__base + "-rebase"}
+    end
+
+    to inactive_rebase()
+        give back {active: no, ref: "", original_head: nothing, base: "", head: nothing, paused: no, step: 0, mapping: [], todo: [], message: ""}
+    end
+
+    to new_repo(new_repo__root)
+        give back {root: new_repo__root, paths: store_paths(new_repo__root), objects: [], refs: [], head: DEFAULT_HEAD, index: [], worktree: [], rebase: inactive_rebase()}
+    end
+
+    // ---- identity -----------------------------------------------------------
+
+    to normalize_author(normalize_author__author, normalize_author__timestamp)
+        set normalize_author__name to "Redblue"
+        set normalize_author__email to "redblue@example.invalid"
+        set normalize_author__when to 0
+        if is_number(normalize_author__timestamp) then
+            set normalize_author__when to floor(normalize_author__timestamp)
+        end
+        if is_text(normalize_author__author) then
+            set normalize_author__clean to trim(normalize_author__author)
+            if normalize_author__clean is not "" then
+                set normalize_author__open to text.index_of(normalize_author__clean, "<")
+                set normalize_author__close to text.index_of(normalize_author__clean, ">")
+                set normalize_author__name to normalize_author__clean
+                if normalize_author__open is not nothing then
+                    if normalize_author__close is not nothing then
+                        if normalize_author__open < normalize_author__close then
+                            set normalize_author__name to trim(text.slice(normalize_author__clean, 0, normalize_author__open))
+                            set normalize_author__email to trim(text.slice(normalize_author__clean, normalize_author__open + 1, normalize_author__close - normalize_author__open - 1))
+                        end
+                    end
+                end
+            end
+        else if is_record(normalize_author__author) then
+            if is_text(normalize_author__author.name) then
+                set normalize_author__name to normalize_author__author.name
+            end
+            if is_text(normalize_author__author.email) then
+                set normalize_author__email to normalize_author__author.email
+            end
+            if is_number(normalize_author__author.time) then
+                set normalize_author__when to floor(normalize_author__author.time)
+            end
+        end
+        give back {name: normalize_author__name, email: normalize_author__email, time: normalize_author__when}
+    end
+
+    to format_identity(format_identity__identity)
+        if not is_record(format_identity__identity) then
+            give back "Redblue <redblue@example.invalid> 0 +0000"
+        end
+        set format_identity__name to "Redblue"
+        set format_identity__email to "redblue@example.invalid"
+        set format_identity__when to 0
+        if is_text(format_identity__identity.name) then
+            set format_identity__name to format_identity__identity.name
+        end
+        if is_text(format_identity__identity.email) then
+            set format_identity__email to format_identity__identity.email
+        end
+        if is_number(format_identity__identity.time) then
+            set format_identity__when to floor(format_identity__identity.time)
+        end
+        give back format_identity__name + " <" + format_identity__email + "> " + to_text(format_identity__when) + " +0000"
+    end
+
+    // ---- object serialization ----------------------------------------------
+
+    to tree_body(tree_body__entries)
+        set tree_body__out to ""
+        for each tree_body__entry in sort(tree_body__entries, "path")
+            set tree_body__out to tree_body__out + tree_body__entry.mode + " " + tree_body__entry.path + " " + tree_body__entry.id + "\n"
+        end
+        give back tree_body__out
+    end
+
+    to commit_body(commit_body__commit)
+        set commit_body__out to "tree " + commit_body__commit.tree + "\n"
+        for each commit_body__parent in commit_body__commit.parents
+            set commit_body__out to commit_body__out + "parent " + commit_body__parent + "\n"
+        end
+        set commit_body__out to commit_body__out + "author " + format_identity(commit_body__commit.author) + "\n"
+        set commit_body__out to commit_body__out + "committer " + format_identity(commit_body__commit.committer) + "\n\n"
+        give back commit_body__out + commit_body__commit.message
+    end
+
+    to object_body(object_body__obj)
+        if not is_record(object_body__obj) then
+            give back ""
+        end
+        if object_body__obj.type is OBJ_BLOB then
+            give back object_body__obj.content
+        end
+        if object_body__obj.type is OBJ_TREE then
+            give back tree_body(object_body__obj.entries)
+        end
+        if object_body__obj.type is OBJ_COMMIT then
+            give back commit_body(object_body__obj)
+        end
+        give back ""
+    end
+
+    to object_payload(object_payload__obj)
+        set object_payload__body to object_body(object_payload__obj)
+        give back object_payload__obj.type + " " + to_text(length(bytes_from_text(object_payload__body))) + "\n" + object_payload__body
+    end
+
+    to object_id(object_id__obj)
+        give back hash_sha256(object_payload(object_id__obj))
+    end
+
+    to tree_entry_valid(tree_entry_valid__entry)
+        if not is_record(tree_entry_valid__entry) then
+            give back {ok: no, message: "Tree entry must be an object."}
+        end
+        if is_blank_text(tree_entry_valid__entry.path) then
+            give back {ok: no, message: "Tree entry needs a non-empty path."}
+        end
+        if starts_with(tree_entry_valid__entry.path, "/") or ends_with(tree_entry_valid__entry.path, "/") then
+            give back {ok: no, message: "Tree entry path must not start or end with a slash: " + tree_entry_valid__entry.path}
+        end
+        if contains(tree_entry_valid__entry.path, "..") then
+            give back {ok: no, message: "Tree entry path must not contain dot segments: " + tree_entry_valid__entry.path}
+        end
+        if is_blank_text(tree_entry_valid__entry.id) then
+            give back {ok: no, message: "Tree entry needs an object id: " + tree_entry_valid__entry.path}
+        end
+        if is_blank_text(tree_entry_valid__entry.mode) then
+            give back {ok: no, message: "Tree entry needs a mode: " + tree_entry_valid__entry.path}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to object_valid(object_valid__obj)
+        if not is_record(object_valid__obj) then
+            give back {ok: no, message: "Object must be an object."}
+        end
+        if not is_text(object_valid__obj.type) then
+            give back {ok: no, message: "Object has no type."}
+        end
+        if object_valid__obj.type is OBJ_BLOB then
+            if not is_text(object_valid__obj.content) then
+                give back {ok: no, message: "Blob content must be text."}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if object_valid__obj.type is OBJ_TREE then
+            if not is_list(object_valid__obj.entries) then
+                give back {ok: no, message: "Tree entries must be a list."}
+            end
+            set object_valid__seen to []
+            for each object_valid__entry in object_valid__obj.entries
+                set object_valid__checked to tree_entry_valid(object_valid__entry)
+                if object_valid__checked.ok is no then
+                    give back object_valid__checked
+                end
+                if object_valid__entry.path is in object_valid__seen then
+                    give back {ok: no, message: "Tree has a duplicate path: " + object_valid__entry.path}
+                end
+                set object_valid__seen to push(object_valid__seen, object_valid__entry.path)
+            end
+            give back {ok: yes, message: ""}
+        end
+        if object_valid__obj.type is OBJ_COMMIT then
+            if is_blank_text(object_valid__obj.tree) then
+                give back {ok: no, message: "Commit has no tree."}
+            end
+            if not is_list(object_valid__obj.parents) then
+                give back {ok: no, message: "Commit parents must be a list."}
+            end
+            for each object_valid__parent in object_valid__obj.parents
+                if is_blank_text(object_valid__parent) then
+                    give back {ok: no, message: "Commit parent must be a non-empty id."}
+                end
+            end
+            if not is_record(object_valid__obj.author) then
+                give back {ok: no, message: "Commit has no author."}
+            end
+            if not is_record(object_valid__obj.committer) then
+                give back {ok: no, message: "Commit has no committer."}
+            end
+            if not is_text(object_valid__obj.message) then
+                give back {ok: no, message: "Commit message must be text."}
+            end
+            give back {ok: yes, message: ""}
+        end
+        give back {ok: no, message: "Unknown object type: " + text_value(object_valid__obj.type)}
+    end
+
+    to parse_object_line(parse_object_line__line)
+        if trim(parse_object_line__line) is "" then
+            give back {ok: no, id: "", obj: nothing, message: "blank object line"}
+        end
+        set parse_object_line__separator to text.index_of(parse_object_line__line, " ")
+        if parse_object_line__separator is nothing or parse_object_line__separator is 0 then
+            give back {ok: no, id: "", obj: nothing, message: "object line has no id separator"}
+        end
+        set parse_object_line__id to text.slice(parse_object_line__line, 0, parse_object_line__separator)
+        set parse_object_line__payload to text.slice(parse_object_line__line, parse_object_line__separator + 1, length(parse_object_line__line) - parse_object_line__separator - 1)
+        set parse_object_line__obj to nothing
+        try
+            set parse_object_line__obj to json.parse(parse_object_line__payload)
+        catch error
+            give back {ok: no, id: "", obj: nothing, message: "object line is not valid JSON"}
+        end
+        set parse_object_line__checked to object_valid(parse_object_line__obj)
+        if parse_object_line__checked.ok is no then
+            give back {ok: no, id: "", obj: nothing, message: parse_object_line__checked.message}
+        end
+        if object_id(parse_object_line__obj) is not parse_object_line__id then
+            give back {ok: no, id: "", obj: nothing, message: "object id does not match its content"}
+        end
+        give back {ok: yes, id: parse_object_line__id, obj: parse_object_line__obj, message: ""}
+    end
+
+    // ---- object store -------------------------------------------------------
+
+    to find_object(find_object__repo, find_object__id)
+        for each find_object__item in find_object__repo.objects
+            if find_object__item.id is find_object__id then
+                give back find_object__item.obj
+            end
+        end
+        give back nothing
+    end
+
+    to object_exists(object_exists__repo, object_exists__id)
+        if is_blank_text(object_exists__id) then
+            give back no
+        end
+        give back find_object(object_exists__repo, object_exists__id) is not nothing
+    end
+
+    to write_object(write_object__repo, write_object__obj)
+        set write_object__checked to object_valid(write_object__obj)
+        if write_object__checked.ok is no then
+            give back {ok: no, repo: write_object__repo, id: "", obj: write_object__obj, created: no, message: write_object__checked.message}
+        end
+        set write_object__id to object_id(write_object__obj)
+        if object_exists(write_object__repo, write_object__id) then
+            give back {ok: yes, repo: write_object__repo, id: write_object__id, obj: write_object__obj, created: no, message: ""}
+        end
+        set write_object__repo.objects to push(write_object__repo.objects, {id: write_object__id, obj: write_object__obj})
+        give back {ok: yes, repo: write_object__repo, id: write_object__id, obj: write_object__obj, created: yes, message: ""}
+    end
+
+    to read_object(read_object__repo, read_object__id)
+        if is_blank_text(read_object__id) then
+            give back {ok: no, id: "", obj: nothing, message: "Object id must be non-empty text."}
+        end
+        set read_object__obj to find_object(read_object__repo, read_object__id)
+        if read_object__obj is nothing then
+            give back {ok: no, id: read_object__id, obj: nothing, message: "Object not found: " + read_object__id}
+        end
+        give back {ok: yes, id: read_object__id, obj: read_object__obj, message: ""}
+    end
+
+    to list_objects(list_objects__repo)
+        set list_objects__ids to []
+        for each list_objects__item in list_objects__repo.objects
+            set list_objects__ids to push(list_objects__ids, list_objects__item.id)
+        end
+        give back {ok: yes, ids: sort(list_objects__ids), message: ""}
+    end
+
+    // ---- blobs, trees and commits ------------------------------------------
+
+    to write_blob(write_blob__repo, write_blob__content)
+        if not is_text(write_blob__content) then
+            give back {ok: no, repo: write_blob__repo, id: "", size: 0, created: no, message: "Blob content must be text."}
+        end
+        set write_blob__written to write_object(write_blob__repo, {type: OBJ_BLOB, content: write_blob__content})
+        give back {ok: write_blob__written.ok, repo: write_blob__written.repo, id: write_blob__written.id, size: length(bytes_from_text(write_blob__content)), created: write_blob__written.created, message: write_blob__written.message}
+    end
+
+    to read_blob(read_blob__repo, read_blob__id)
+        set read_blob__read to read_object(read_blob__repo, read_blob__id)
+        if read_blob__read.ok is no then
+            give back {ok: no, id: read_blob__id, content: "", message: read_blob__read.message}
+        end
+        if read_blob__read.obj.type is not OBJ_BLOB then
+            give back {ok: no, id: read_blob__id, content: "", message: "Object is not a blob: " + read_blob__id}
+        end
+        give back {ok: yes, id: read_blob__id, content: read_blob__read.obj.content, message: ""}
+    end
+
+    to normalize_tree_entry(normalize_tree_entry__entry)
+        if not is_record(normalize_tree_entry__entry) then
+            give back {ok: no, entry: nothing, message: "Tree entry must be an object."}
+        end
+        set normalize_tree_entry__mode to MODE_FILE
+        if is_text(normalize_tree_entry__entry.mode) then
+            set normalize_tree_entry__mode to normalize_tree_entry__entry.mode
+        end
+        set normalize_tree_entry__normalized to {path: normalize_tree_entry__entry.path, mode: normalize_tree_entry__mode, id: normalize_tree_entry__entry.id}
+        set normalize_tree_entry__checked to tree_entry_valid(normalize_tree_entry__normalized)
+        if normalize_tree_entry__checked.ok is no then
+            give back {ok: no, entry: nothing, message: normalize_tree_entry__checked.message}
+        end
+        give back {ok: yes, entry: normalize_tree_entry__normalized, message: ""}
+    end
+
+    to write_tree(write_tree__repo, write_tree__entries)
+        if not is_list(write_tree__entries) then
+            give back {ok: no, repo: write_tree__repo, id: "", entries: [], created: no, message: "Tree entries must be a list."}
+        end
+        set write_tree__normalized to []
+        set write_tree__seen to []
+        for each write_tree__entry in write_tree__entries
+            set write_tree__result to normalize_tree_entry(write_tree__entry)
+            if write_tree__result.ok is no then
+                give back {ok: no, repo: write_tree__repo, id: "", entries: [], created: no, message: write_tree__result.message}
+            end
+            if write_tree__result.entry.path is in write_tree__seen then
+                give back {ok: no, repo: write_tree__repo, id: "", entries: [], created: no, message: "Tree has a duplicate path: " + write_tree__result.entry.path}
+            end
+            if not object_exists(write_tree__repo, write_tree__result.entry.id) then
+                give back {ok: no, repo: write_tree__repo, id: "", entries: [], created: no, message: "Tree entry references a missing object: " + write_tree__result.entry.path}
+            end
+            set write_tree__seen to push(write_tree__seen, write_tree__result.entry.path)
+            set write_tree__normalized to push(write_tree__normalized, write_tree__result.entry)
+        end
+        set write_tree__sorted to sort(write_tree__normalized, "path")
+        set write_tree__written to write_object(write_tree__repo, {type: OBJ_TREE, entries: write_tree__sorted})
+        give back {ok: write_tree__written.ok, repo: write_tree__written.repo, id: write_tree__written.id, entries: write_tree__sorted, created: write_tree__written.created, message: write_tree__written.message}
+    end
+
+    to read_tree(read_tree__repo, read_tree__id)
+        set read_tree__read to read_object(read_tree__repo, read_tree__id)
+        if read_tree__read.ok is no then
+            give back {ok: no, id: read_tree__id, entries: [], message: read_tree__read.message}
+        end
+        if read_tree__read.obj.type is not OBJ_TREE then
+            give back {ok: no, id: read_tree__id, entries: [], message: "Object is not a tree: " + read_tree__id}
+        end
+        give back {ok: yes, id: read_tree__id, entries: read_tree__read.obj.entries, message: ""}
+    end
+
+    to flatten_tree(flatten_tree__repo, flatten_tree__id)
+        set flatten_tree__read to read_tree(flatten_tree__repo, flatten_tree__id)
+        if flatten_tree__read.ok is no then
+            give back {ok: no, id: flatten_tree__id, entries: [], message: flatten_tree__read.message}
+        end
+        give back {ok: yes, id: flatten_tree__id, entries: sort(flatten_tree__read.entries, "path"), message: ""}
+    end
+
+    to write_commit(write_commit__repo, write_commit__tree, write_commit__parents, write_commit__author, write_commit__message, write_commit__timestamp)
+        if is_blank_text(write_commit__tree) then
+            give back {ok: no, repo: write_commit__repo, id: "", commit: nothing, created: no, message: "Commit tree id must be non-empty text."}
+        end
+        set write_commit__tree_read to read_tree(write_commit__repo, write_commit__tree)
+        if write_commit__tree_read.ok is no then
+            give back {ok: no, repo: write_commit__repo, id: "", commit: nothing, created: no, message: "Cannot read commit tree: " + write_commit__tree_read.message}
+        end
+        if not is_list(write_commit__parents) then
+            give back {ok: no, repo: write_commit__repo, id: "", commit: nothing, created: no, message: "Commit parents must be a list."}
+        end
+        for each write_commit__parent in write_commit__parents
+            set write_commit__parent_read to read_object(write_commit__repo, write_commit__parent)
+            if write_commit__parent_read.ok is no then
+                give back {ok: no, repo: write_commit__repo, id: "", commit: nothing, created: no, message: "Cannot read commit parent: " + write_commit__parent_read.message}
+            end
+            if write_commit__parent_read.obj.type is not OBJ_COMMIT then
+                give back {ok: no, repo: write_commit__repo, id: "", commit: nothing, created: no, message: "Parent is not a commit: " + write_commit__parent}
+            end
+        end
+        if not is_text(write_commit__message) then
+            give back {ok: no, repo: write_commit__repo, id: "", commit: nothing, created: no, message: "Commit message must be text."}
+        end
+        set write_commit__identity to normalize_author(write_commit__author, write_commit__timestamp)
+        set write_commit__obj to {type: OBJ_COMMIT, tree: write_commit__tree, parents: write_commit__parents, author: write_commit__identity, committer: write_commit__identity, message: write_commit__message}
+        set write_commit__written to write_object(write_commit__repo, write_commit__obj)
+        give back {ok: write_commit__written.ok, repo: write_commit__written.repo, id: write_commit__written.id, commit: write_commit__obj, created: write_commit__written.created, message: write_commit__written.message}
+    end
+
+    to read_commit(read_commit__repo, read_commit__id)
+        set read_commit__read to read_object(read_commit__repo, read_commit__id)
+        if read_commit__read.ok is no then
+            give back {ok: no, id: read_commit__id, commit: nothing, message: read_commit__read.message}
+        end
+        if read_commit__read.obj.type is not OBJ_COMMIT then
+            give back {ok: no, id: read_commit__id, commit: nothing, message: "Object is not a commit: " + read_commit__id}
+        end
+        give back {ok: yes, id: read_commit__id, commit: read_commit__read.obj, message: ""}
+    end
+
+    // ---- refs and HEAD ------------------------------------------------------
+
+    to ref_get(ref_get__repo, ref_get__name)
+        for each ref_get__ref in ref_get__repo.refs
+            if ref_get__ref.name is ref_get__name then
+                give back {ok: yes, name: ref_get__name, id: ref_get__ref.id, message: ""}
+            end
+        end
+        give back {ok: yes, name: ref_get__name, id: nothing, message: ""}
+    end
+
+    to ref_set(ref_set__repo, ref_set__name, ref_set__id)
+        if is_blank_text(ref_set__name) then
+            give back {ok: no, repo: ref_set__repo, refs: ref_set__repo.refs, message: "Ref name must be non-empty text."}
+        end
+        if is_blank_text(ref_set__id) then
+            give back {ok: no, repo: ref_set__repo, refs: ref_set__repo.refs, message: "Ref id must be non-empty text."}
+        end
+        set ref_set__out to []
+        set ref_set__found to no
+        for each ref_set__ref in ref_set__repo.refs
+            if ref_set__ref.name is ref_set__name then
+                set ref_set__out to push(ref_set__out, {name: ref_set__name, id: ref_set__id})
+                set ref_set__found to yes
+            else
+                set ref_set__out to push(ref_set__out, ref_set__ref)
+            end
+        end
+        if ref_set__found is no then
+            set ref_set__out to push(ref_set__out, {name: ref_set__name, id: ref_set__id})
+        end
+        set ref_set__repo.refs to sort(ref_set__out, "name")
+        give back {ok: yes, repo: ref_set__repo, refs: ref_set__repo.refs, message: ""}
+    end
+
+    to ref_delete(ref_delete__repo, ref_delete__name)
+        set ref_delete__out to []
+        set ref_delete__found to no
+        for each ref_delete__ref in ref_delete__repo.refs
+            if ref_delete__ref.name is ref_delete__name then
+                set ref_delete__found to yes
+            else
+                set ref_delete__out to push(ref_delete__out, ref_delete__ref)
+            end
+        end
+        set ref_delete__repo.refs to ref_delete__out
+        give back {ok: yes, repo: ref_delete__repo, refs: ref_delete__repo.refs, found: ref_delete__found, message: ""}
+    end
+
+    to list_refs(list_refs__repo)
+        give back {ok: yes, refs: sort(list_refs__repo.refs, "name"), head: list_refs__repo.head, message: ""}
+    end
+
+    to head_ref(head_ref__repo)
+        if is_blank_text(head_ref__repo.head) then
+            give back DEFAULT_HEAD
+        end
+        give back trim(head_ref__repo.head)
+    end
+
+    to set_head(set_head__repo, set_head__target)
+        if is_blank_text(set_head__target) then
+            give back {ok: no, repo: set_head__repo, head: "", message: "HEAD target must be non-empty text."}
+        end
+        set set_head__repo.head to trim(set_head__target)
+        give back {ok: yes, repo: set_head__repo, head: set_head__repo.head, message: ""}
+    end
+
+    to head_commit(head_commit__repo)
+        set head_commit__target to head_ref(head_commit__repo)
+        if starts_with(head_commit__target, "refs/") then
+            set head_commit__found to ref_get(head_commit__repo, head_commit__target)
+            give back {ok: yes, name: head_commit__target, id: head_commit__found.id, message: ""}
+        end
+        if object_exists(head_commit__repo, head_commit__target) then
+            give back {ok: yes, name: "HEAD", id: head_commit__target, message: ""}
+        end
+        give back {ok: yes, name: "HEAD", id: nothing, message: ""}
+    end
+
+    to resolve_ref(resolve_ref__repo, resolve_ref__name)
+        if is_blank_text(resolve_ref__name) then
+            give back {ok: no, name: resolve_ref__name, id: nothing, message: "Ref name must be non-empty text."}
+        end
+        set resolve_ref__clean to trim(resolve_ref__name)
+        if resolve_ref__clean is "HEAD" then
+            give back head_commit(resolve_ref__repo)
+        end
+        set resolve_ref__found to ref_get(resolve_ref__repo, resolve_ref__clean)
+        if resolve_ref__found.id is not nothing then
+            give back {ok: yes, name: resolve_ref__clean, id: resolve_ref__found.id, message: ""}
+        end
+        if not starts_with(resolve_ref__clean, "refs/") then
+            set resolve_ref__branch to ref_get(resolve_ref__repo, "refs/heads/" + resolve_ref__clean)
+            if resolve_ref__branch.id is not nothing then
+                give back {ok: yes, name: "refs/heads/" + resolve_ref__clean, id: resolve_ref__branch.id, message: ""}
+            end
+        end
+        if object_exists(resolve_ref__repo, resolve_ref__clean) then
+            give back {ok: yes, name: resolve_ref__clean, id: resolve_ref__clean, message: ""}
+        end
+        give back {ok: no, name: resolve_ref__clean, id: nothing, message: "Ref not found: " + resolve_ref__clean}
+    end
+
+    to update_head(update_head__repo, update_head__id)
+        if is_blank_text(update_head__id) then
+            give back {ok: no, repo: update_head__repo, id: update_head__id, ref: "", message: "Commit id must be non-empty text."}
+        end
+        set update_head__target to head_ref(update_head__repo)
+        if starts_with(update_head__target, "refs/") then
+            set update_head__saved to ref_set(update_head__repo, update_head__target, update_head__id)
+            give back {ok: update_head__saved.ok, repo: update_head__saved.repo, id: update_head__id, ref: update_head__target, message: update_head__saved.message}
+        end
+        set update_head__saved to set_head(update_head__repo, update_head__id)
+        give back {ok: update_head__saved.ok, repo: update_head__saved.repo, id: update_head__id, ref: "HEAD", message: update_head__saved.message}
+    end
+
+    // ---- work tree and index -----------------------------------------------
+
+    to should_ignore(should_ignore__name)
+        if not is_text(should_ignore__name) then
+            give back yes
+        end
+        if starts_with(should_ignore__name, ".") then
+            give back yes
+        end
+        give back no
+    end
+
+    to scan_directory(scan_directory__directory, scan_directory__prefix, scan_directory__collected)
+        set scan_directory__stack to [{dir: scan_directory__directory, prefix: scan_directory__prefix}]
+        set scan_directory__result to scan_directory__collected
+        while length(scan_directory__stack) > 0
+            set scan_directory__item to scan_directory__stack[length(scan_directory__stack) - 1]
+            set scan_directory__stack to take(scan_directory__stack, length(scan_directory__stack) - 1)
+            set scan_directory__names to []
+            try
+                set scan_directory__names to path.list(scan_directory__item.dir)
+            catch error of Error scan_directory__problem
+                give back {ok: no, files: scan_directory__result, message: "Cannot list directory " + scan_directory__item.dir + ": " + scan_directory__problem.message}
+            end
+            for each scan_directory__name in sort(scan_directory__names)
+                if should_ignore(scan_directory__name) is no then
+                    set scan_directory__full to join_path(scan_directory__item.dir, scan_directory__name)
+                    if is_directory(scan_directory__full) then
+                        set scan_directory__stack to push(scan_directory__stack, {dir: scan_directory__full, prefix: scan_directory__item.prefix + scan_directory__name + "/"})
+                    else
+                        set scan_directory__content to ""
+                        try
+                            set scan_directory__content to files.read(scan_directory__full)
+                        catch error of Error scan_directory__read_problem
+                            give back {ok: no, files: scan_directory__result, message: "Cannot read file " + scan_directory__full + ": " + scan_directory__read_problem.message}
+                        end
+                        set scan_directory__result to push(scan_directory__result, {path: scan_directory__item.prefix + scan_directory__name, content: scan_directory__content, mode: MODE_FILE})
+                    end
+                end
+            end
+        end
+        give back {ok: yes, files: sort(scan_directory__result, "path"), message: ""}
+    end
+
+    to load_worktree(load_worktree__root)
+        if not is_directory(load_worktree__root) then
+            give back {ok: no, files: [], message: "Work tree directory does not exist: " + load_worktree__root}
+        end
+        give back scan_directory(load_worktree__root, "", [])
+    end
+
+    to worktree_lookup(worktree_lookup__repo, worktree_lookup__path)
+        for each worktree_lookup__file in worktree_lookup__repo.worktree
+            if worktree_lookup__file.path is worktree_lookup__path then
+                give back worktree_lookup__file
+            end
+        end
+        give back nothing
+    end
+
+    to blob_id_for(blob_id_for__content)
+        give back object_id({type: OBJ_BLOB, content: blob_id_for__content})
+    end
+
+    to head_entries(head_entries__repo)
+        set head_entries__head to head_commit(head_entries__repo)
+        if head_entries__head.id is nothing then
+            give back []
+        end
+        set head_entries__read to read_commit(head_entries__repo, head_entries__head.id)
+        if head_entries__read.ok is no then
+            give back []
+        end
+        set head_entries__flat to flatten_tree(head_entries__repo, head_entries__read.commit.tree)
+        if head_entries__flat.ok is no then
+            give back []
+        end
+        give back head_entries__flat.entries
+    end
+
+    to head_tree_id(head_tree_id__repo)
+        set head_tree_id__head to head_commit(head_tree_id__repo)
+        if head_tree_id__head.id is nothing then
+            give back nothing
+        end
+        set head_tree_id__read to read_commit(head_tree_id__repo, head_tree_id__head.id)
+        if head_tree_id__read.ok is no then
+            give back nothing
+        end
+        give back head_tree_id__read.commit.tree
+    end
+
+    to index_lookup(index_lookup__repo, index_lookup__path)
+        for each index_lookup__entry in index_lookup__repo.index
+            if index_lookup__entry.path is index_lookup__path then
+                give back index_lookup__entry
+            end
+        end
+        give back nothing
+    end
+
+    to remove_entry(remove_entry__entries, remove_entry__path)
+        set remove_entry__out to []
+        for each remove_entry__entry in remove_entry__entries
+            if remove_entry__entry.path is not remove_entry__path then
+                set remove_entry__out to push(remove_entry__out, remove_entry__entry)
+            end
+        end
+        give back remove_entry__out
+    end
+
+    to upsert_entry(upsert_entry__entries, upsert_entry__entry)
+        set upsert_entry__out to []
+        set upsert_entry__found to no
+        for each upsert_entry__item in upsert_entry__entries
+            if upsert_entry__item.path is upsert_entry__entry.path then
+                set upsert_entry__out to push(upsert_entry__out, upsert_entry__entry)
+                set upsert_entry__found to yes
+            else
+                set upsert_entry__out to push(upsert_entry__out, upsert_entry__item)
+            end
+        end
+        if upsert_entry__found is no then
+            set upsert_entry__out to push(upsert_entry__out, upsert_entry__entry)
+        end
+        give back sort(upsert_entry__out, "path")
+    end
+
+    // ---- status -------------------------------------------------------------
+
+    to head_id_map(head_id_map__repo)
+        set head_id_map__mapping to []
+        for each head_id_map__entry in head_entries(head_id_map__repo)
+            set head_id_map__mapping to map_put(head_id_map__mapping, head_id_map__entry.path, head_id_map__entry.id)
+        end
+        give back head_id_map__mapping
+    end
+
+    to index_id_map(index_id_map__repo)
+        set index_id_map__mapping to []
+        for each index_id_map__entry in index_id_map__repo.index
+            set index_id_map__mapping to map_put(index_id_map__mapping, index_id_map__entry.path, index_id_map__entry.id)
+        end
+        give back index_id_map__mapping
+    end
+
+    to work_id_map(work_id_map__repo)
+        set work_id_map__mapping to []
+        for each work_id_map__file in work_id_map__repo.worktree
+            set work_id_map__mapping to map_put(work_id_map__mapping, work_id_map__file.path, blob_id_for(work_id_map__file.content))
+        end
+        give back work_id_map__mapping
+    end
+
+    to status(status__repo)
+        set status__head_map to head_id_map(status__repo)
+        set status__index_map to index_id_map(status__repo)
+        set status__work_map to work_id_map(status__repo)
+        set status__staged to []
+        for each status__entry in status__repo.index
+            set status__head_id to map_get(status__head_map, status__entry.path)
+            if status__head_id is nothing then
+                set status__staged to push(status__staged, {path: status__entry.path, change: "added"})
+            else if status__head_id is not status__entry.id then
+                set status__staged to push(status__staged, {path: status__entry.path, change: "modified"})
+            end
+        end
+        for each status__entry in head_entries(status__repo)
+            if not map_has(status__index_map, status__entry.path) then
+                set status__staged to push(status__staged, {path: status__entry.path, change: "deleted"})
+            end
+        end
+        set status__unstaged to []
+        set status__untracked to []
+        if is_directory(status__repo.root) then
+            for each status__file in status__repo.worktree
+                set status__work_id to blob_id_for(status__file.content)
+                set status__index_id to map_get(status__index_map, status__file.path)
+                set status__head_id to map_get(status__head_map, status__file.path)
+                if status__index_id is nothing then
+                    if status__head_id is nothing then
+                        set status__untracked to push(status__untracked, status__file.path)
+                    else
+                        set status__unstaged to push(status__unstaged, {path: status__file.path, change: "modified"})
+                    end
+                else if status__index_id is not status__work_id then
+                    set status__unstaged to push(status__unstaged, {path: status__file.path, change: "modified"})
+                end
+            end
+            for each status__entry in status__repo.index
+                if worktree_lookup(status__repo, status__entry.path) is nothing then
+                    set status__unstaged to push(status__unstaged, {path: status__entry.path, change: "deleted"})
+                end
+            end
+        end
+        set status__clean to no
+        if length(status__staged) is 0 and length(status__unstaged) is 0 and length(status__untracked) is 0 then
+            set status__clean to yes
+        end
+        give back {ok: yes, head: head_commit(status__repo).id, branch: head_ref(status__repo), staged: sort(status__staged, "path"), unstaged: sort(status__unstaged, "path"), untracked: sort(status__untracked), clean: status__clean, message: ""}
+    end
+
+    // ---- staging ------------------------------------------------------------
+
+    to stage_blob(stage_blob__repo, stage_blob__path, stage_blob__content, stage_blob__mode)
+        if is_blank_text(stage_blob__path) then
+            give back {ok: no, repo: stage_blob__repo, id: "", entry: nothing, message: "Stage path must be non-empty text."}
+        end
+        set stage_blob__clean_path to trim(stage_blob__path)
+        if starts_with(stage_blob__clean_path, "/") or ends_with(stage_blob__clean_path, "/") then
+            give back {ok: no, repo: stage_blob__repo, id: "", entry: nothing, message: "Stage path must be relative and file-like: " + stage_blob__path}
+        end
+        set stage_blob__blob to write_blob(stage_blob__repo, stage_blob__content)
+        if stage_blob__blob.ok is no then
+            give back {ok: no, repo: stage_blob__blob.repo, id: "", entry: nothing, message: stage_blob__blob.message}
+        end
+        set stage_blob__entry_mode to MODE_FILE
+        if not is_blank_text(stage_blob__mode) then
+            set stage_blob__entry_mode to stage_blob__mode
+        end
+        set stage_blob__entry to {path: stage_blob__clean_path, mode: stage_blob__entry_mode, id: stage_blob__blob.id}
+        set stage_blob__repo to stage_blob__blob.repo
+        set stage_blob__repo.index to upsert_entry(stage_blob__repo.index, stage_blob__entry)
+        give back {ok: yes, repo: stage_blob__repo, id: stage_blob__blob.id, entry: stage_blob__entry, message: ""}
+    end
+
+    to stage_delete(stage_delete__repo, stage_delete__path)
+        set stage_delete__repo.index to remove_entry(stage_delete__repo.index, stage_delete__path)
+        give back {ok: yes, repo: stage_delete__repo, id: "", entry: nothing, message: ""}
+    end
+
+    to stage_file(stage_file__repo, stage_file__path)
+        set stage_file__full to join_path(stage_file__repo.root, stage_file__path)
+        if not files.exists(stage_file__full) then
+            set stage_file__tracked to index_lookup(stage_file__repo, stage_file__path) is not nothing
+            for each stage_file__head_entry in head_entries(stage_file__repo)
+                if stage_file__head_entry.path is stage_file__path then
+                    set stage_file__tracked to yes
+                end
+            end
+            if stage_file__tracked is yes then
+                give back stage_delete(stage_file__repo, stage_file__path)
+            end
+            give back {ok: no, repo: stage_file__repo, id: "", entry: nothing, message: "File not found: " + stage_file__full}
+        end
+        set stage_file__content to ""
+        try
+            set stage_file__content to files.read(stage_file__full)
+        catch error of Error stage_file__problem
+            give back {ok: no, repo: stage_file__repo, id: "", entry: nothing, message: "Cannot read " + stage_file__full + ": " + stage_file__problem.message}
+        end
+        give back stage_blob(stage_file__repo, stage_file__path, stage_file__content, MODE_FILE)
+    end
+
+
+    to stage_all(stage_all__repo)
+        if not is_directory(stage_all__repo.root) then
+            give back {ok: no, repo: stage_all__repo, count: 0, message: "Work tree directory does not exist: " + stage_all__repo.root}
+        end
+        set stage_all__entries to []
+        set stage_all__count to 0
+        for each stage_all__file in stage_all__repo.worktree
+            set stage_all__blob to write_blob(stage_all__repo, stage_all__file.content)
+            if stage_all__blob.ok is no then
+                give back {ok: no, repo: stage_all__blob.repo, count: stage_all__count, message: stage_all__blob.message}
+            end
+            set stage_all__repo to stage_all__blob.repo
+            set stage_all__mode to MODE_FILE
+            if is_text(stage_all__file.mode) then
+                set stage_all__mode to stage_all__file.mode
+            end
+            set stage_all__entries to push(stage_all__entries, {path: stage_all__file.path, mode: stage_all__mode, id: stage_all__blob.id})
+            set stage_all__count to stage_all__count + 1
+        end
+        set stage_all__repo.index to sort(stage_all__entries, "path")
+        give back {ok: yes, repo: stage_all__repo, count: stage_all__count, message: ""}
+    end
+
+    to unstage_path(unstage_path__repo, unstage_path__path)
+        set unstage_path__head_entry to nothing
+        for each unstage_path__entry in head_entries(unstage_path__repo)
+            if unstage_path__entry.path is unstage_path__path then
+                set unstage_path__head_entry to unstage_path__entry
+            end
+        end
+        if unstage_path__head_entry is nothing then
+            set unstage_path__repo.index to remove_entry(unstage_path__repo.index, unstage_path__path)
+        else
+            set unstage_path__repo.index to upsert_entry(unstage_path__repo.index, unstage_path__head_entry)
+        end
+        give back {ok: yes, repo: unstage_path__repo, message: ""}
+    end
+
+    to unstage_all(unstage_all__repo)
+        set unstage_all__repo.index to head_entries(unstage_all__repo)
+        give back {ok: yes, repo: unstage_all__repo, count: length(unstage_all__repo.index), message: ""}
+    end
+
+    to read_index(read_index__repo)
+        give back {ok: yes, entries: sort(read_index__repo.index, "path"), message: ""}
+    end
+
+    to index_paths(index_paths__repo)
+        set index_paths__paths to []
+        for each index_paths__entry in index_paths__repo.index
+            set index_paths__paths to push(index_paths__paths, index_paths__entry.path)
+        end
+        give back sort(index_paths__paths)
+    end
+
+    // ---- commit -------------------------------------------------------------
+
+    to commit_index(commit_index__repo, commit_index__message, commit_index__author, commit_index__timestamp)
+        if is_blank_text(commit_index__message) then
+            give back {ok: no, repo: commit_index__repo, id: "", tree: "", commit: nothing, message: "Commit message must not be empty."}
+        end
+        set commit_index__current_status to status(commit_index__repo)
+        if length(commit_index__current_status.staged) is 0 then
+            give back {ok: no, repo: commit_index__repo, id: "", tree: "", commit: nothing, message: "No staged changes to commit."}
+        end
+        set commit_index__tree to write_tree(commit_index__repo, commit_index__repo.index)
+        if commit_index__tree.ok is no then
+            give back {ok: no, repo: commit_index__tree.repo, id: "", tree: "", commit: nothing, message: commit_index__tree.message}
+        end
+        set commit_index__repo to commit_index__tree.repo
+        set commit_index__parents to []
+        set commit_index__head to head_commit(commit_index__repo)
+        if commit_index__head.id is not nothing then
+            set commit_index__parents to [commit_index__head.id]
+        end
+        set commit_index__written to write_commit(commit_index__repo, commit_index__tree.id, commit_index__parents, commit_index__author, commit_index__message, commit_index__timestamp)
+        if commit_index__written.ok is no then
+            give back {ok: no, repo: commit_index__written.repo, id: "", tree: commit_index__tree.id, commit: nothing, message: commit_index__written.message}
+        end
+        set commit_index__repo to commit_index__written.repo
+        set commit_index__updated to update_head(commit_index__repo, commit_index__written.id)
+        if commit_index__updated.ok is no then
+            give back {ok: no, repo: commit_index__updated.repo, id: commit_index__written.id, tree: commit_index__tree.id, commit: commit_index__written.commit, message: commit_index__updated.message}
+        end
+        set commit_index__repo to commit_index__updated.repo
+        set commit_index__repo.index to sort(commit_index__tree.entries, "path")
+        give back {ok: yes, repo: commit_index__repo, id: commit_index__written.id, tree: commit_index__tree.id, commit: commit_index__written.commit, message: ""}
+    end
+
+    to amend_index(amend_index__repo, amend_index__message, amend_index__author, amend_index__timestamp)
+        if is_blank_text(amend_index__message) then
+            give back {ok: no, repo: amend_index__repo, id: "", tree: "", commit: nothing, replaced: nothing, message: "Amend message must not be empty."}
+        end
+        set amend_index__head to head_commit(amend_index__repo)
+        if amend_index__head.id is nothing then
+            give back {ok: no, repo: amend_index__repo, id: "", tree: "", commit: nothing, replaced: nothing, message: "Cannot amend before the first commit."}
+        end
+        set amend_index__previous to read_commit(amend_index__repo, amend_index__head.id)
+        if amend_index__previous.ok is no then
+            give back {ok: no, repo: amend_index__repo, id: "", tree: "", commit: nothing, replaced: nothing, message: amend_index__previous.message}
+        end
+        set amend_index__tree to write_tree(amend_index__repo, amend_index__repo.index)
+        if amend_index__tree.ok is no then
+            give back {ok: no, repo: amend_index__tree.repo, id: "", tree: "", commit: nothing, replaced: nothing, message: amend_index__tree.message}
+        end
+        set amend_index__repo to amend_index__tree.repo
+        set amend_index__written to write_commit(amend_index__repo, amend_index__tree.id, amend_index__previous.commit.parents, amend_index__author, amend_index__message, amend_index__timestamp)
+        if amend_index__written.ok is no then
+            give back {ok: no, repo: amend_index__written.repo, id: "", tree: amend_index__tree.id, commit: nothing, replaced: amend_index__head.id, message: amend_index__written.message}
+        end
+        set amend_index__repo to amend_index__written.repo
+        set amend_index__updated to update_head(amend_index__repo, amend_index__written.id)
+        if amend_index__updated.ok is no then
+            give back {ok: no, repo: amend_index__updated.repo, id: amend_index__written.id, tree: amend_index__tree.id, commit: amend_index__written.commit, replaced: amend_index__head.id, message: amend_index__updated.message}
+        end
+        set amend_index__repo to amend_index__updated.repo
+        set amend_index__repo.index to sort(amend_index__tree.entries, "path")
+        give back {ok: yes, repo: amend_index__repo, id: amend_index__written.id, tree: amend_index__tree.id, commit: amend_index__written.commit, replaced: amend_index__head.id, message: ""}
+    end
+
+    // ---- persistence --------------------------------------------------------
+
+    to serialize_objects(serialize_objects__repo)
+        set serialize_objects__lines to []
+        for each serialize_objects__item in serialize_objects__repo.objects
+            set serialize_objects__lines to push(serialize_objects__lines, serialize_objects__item.id + " " + json.stringify(serialize_objects__item.obj))
+        end
+        if length(serialize_objects__lines) is 0 then
+            give back ""
+        end
+        give back join(serialize_objects__lines, "\n")
+    end
+
+    to write_atomic(write_atomic__path, write_atomic__data)
+        set write_atomic__temporary to write_atomic__path + ".tmp"
+        files.write(write_atomic__temporary, write_atomic__data)
+        files.rename(write_atomic__temporary, write_atomic__path)
+    end
+
+    to save_repo(save_repo__repo)
+        set save_repo__paths to save_repo__repo.paths
+        try
+            write_atomic(save_repo__paths.objects_path, serialize_objects(save_repo__repo))
+            write_atomic(save_repo__paths.refs_path, json.stringify(save_repo__repo.refs))
+            write_atomic(save_repo__paths.head_path, head_ref(save_repo__repo))
+            write_atomic(save_repo__paths.index_path, json.stringify(save_repo__repo.index))
+            write_atomic(save_repo__paths.rebase_path, json.stringify(save_repo__repo.rebase))
+        catch error of Error save_repo__problem
+            give back {ok: no, message: "Cannot save repository: " + save_repo__problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to load_repo(load_repo__root)
+        set load_repo__paths to store_paths(load_repo__root)
+        if not files.exists(load_repo__paths.objects_path) then
+            give back {ok: no, repo: nothing, message: "Not an app-lazygit repository: " + load_repo__root}
+        end
+        set load_repo__repo to new_repo(load_repo__root)
+        set load_repo__object_text to ""
+        try
+            set load_repo__object_text to files.read(load_repo__paths.objects_path)
+        catch error of Error load_repo__problem
+            give back {ok: no, repo: nothing, message: "Cannot read object database: " + load_repo__problem.message}
+        end
+        set load_repo__objects to []
+        if trim(load_repo__object_text) is not "" then
+            for each load_repo__line in files.lines(load_repo__paths.objects_path)
+                if trim(load_repo__line) is not "" then
+                    set load_repo__parsed to parse_object_line(load_repo__line)
+                    if load_repo__parsed.ok is no then
+                        give back {ok: no, repo: nothing, message: "Corrupt object database: " + load_repo__parsed.message}
+                    end
+                    set load_repo__objects to push(load_repo__objects, {id: load_repo__parsed.id, obj: load_repo__parsed.obj})
+                end
+            end
+        end
+        set load_repo__repo.objects to load_repo__objects
+        set load_repo__refs to []
+        if files.exists(load_repo__paths.refs_path) then
+            set load_repo__ref_text to trim(files.read(load_repo__paths.refs_path))
+            if load_repo__ref_text is not "" then
+                try
+                    set load_repo__refs to json.parse(load_repo__ref_text)
+                catch error
+                    give back {ok: no, repo: nothing, message: "Refs file is not valid JSON."}
+                end
+                if not is_list(load_repo__refs) then
+                    give back {ok: no, repo: nothing, message: "Refs file must hold a list."}
+                end
+            end
+        end
+        set load_repo__repo.refs to load_repo__refs
+        set load_repo__head to DEFAULT_HEAD
+        if files.exists(load_repo__paths.head_path) then
+            set load_repo__head_text to trim(files.read(load_repo__paths.head_path))
+            if load_repo__head_text is not "" then
+                set load_repo__head to load_repo__head_text
+            end
+        end
+        set load_repo__repo.head to load_repo__head
+        set load_repo__index to []
+        if files.exists(load_repo__paths.index_path) then
+            set load_repo__index_text to trim(files.read(load_repo__paths.index_path))
+            if load_repo__index_text is not "" then
+                try
+                    set load_repo__index to json.parse(load_repo__index_text)
+                catch error
+                    give back {ok: no, repo: nothing, message: "Index file is not valid JSON."}
+                end
+                if not is_list(load_repo__index) then
+                    give back {ok: no, repo: nothing, message: "Index file must hold a list."}
+                end
+            end
+        end
+        set load_repo__repo.index to load_repo__index
+        set load_repo__rebase to inactive_rebase()
+        if files.exists(load_repo__paths.rebase_path) then
+            set load_repo__rebase_text to trim(files.read(load_repo__paths.rebase_path))
+            if load_repo__rebase_text is not "" then
+                try
+                    set load_repo__rebase to json.parse(load_repo__rebase_text)
+                catch error
+                    set load_repo__rebase to inactive_rebase()
+                end
+            end
+        end
+        set load_repo__repo.rebase to load_repo__rebase
+        set load_repo__worktree to []
+        if is_directory(load_repo__root) then
+            set load_repo__scanned to load_worktree(load_repo__root)
+            if load_repo__scanned.ok is yes then
+                set load_repo__worktree to load_repo__scanned.files
+            end
+        end
+        set load_repo__repo.worktree to load_repo__worktree
+        give back {ok: yes, repo: load_repo__repo, message: ""}
+    end
+
+    to init_repo(init_repo__root)
+        if is_blank_text(init_repo__root) then
+            give back {ok: no, repo: nothing, created: no, message: "Repository root must be non-empty text."}
+        end
+        set init_repo__paths to store_paths(init_repo__root)
+        set init_repo__created to no
+        if not files.exists(init_repo__paths.objects_path) then
+            files.write(init_repo__paths.objects_path, "")
+            set init_repo__created to yes
+        end
+        if not files.exists(init_repo__paths.refs_path) then
+            files.write(init_repo__paths.refs_path, "[]")
+            set init_repo__created to yes
+        end
+        if not files.exists(init_repo__paths.head_path) then
+            files.write(init_repo__paths.head_path, DEFAULT_HEAD)
+            set init_repo__created to yes
+        end
+        if not files.exists(init_repo__paths.index_path) then
+            files.write(init_repo__paths.index_path, "[]")
+            set init_repo__created to yes
+        end
+        if not files.exists(init_repo__paths.rebase_path) then
+            files.write(init_repo__paths.rebase_path, json.stringify(inactive_rebase()))
+            set init_repo__created to yes
+        end
+        set init_repo__loaded to load_repo(init_repo__root)
+        if init_repo__loaded.ok is no then
+            give back {ok: no, repo: nothing, created: init_repo__created, message: init_repo__loaded.message}
+        end
+        give back {ok: yes, repo: init_repo__loaded.repo, created: init_repo__created, message: ""}
+    end
+
+    to repo_exists(repo_exists__root)
+        if not is_text(repo_exists__root) then
+            give back no
+        end
+        give back files.exists(store_paths(repo_exists__root).objects_path)
+    end
+
+    to remove_repo(remove_repo__root)
+        set remove_repo__paths to store_paths(remove_repo__root)
+        for each remove_repo__target in [remove_repo__paths.objects_path, remove_repo__paths.refs_path, remove_repo__paths.head_path, remove_repo__paths.index_path, remove_repo__paths.rebase_path]
+            if files.exists(remove_repo__target) then
+                try
+                    files.delete(remove_repo__target)
+                catch error
+                    set remove_repo__ignored to yes
+                end
+            end
+        end
+        give back {ok: yes, root: remove_repo__root, message: ""}
+    end
+
+    // ---- integrity checking -------------------------------------------------
+
+    to object_is_type(object_is_type__repo, object_is_type__id, object_is_type__type)
+        if is_blank_text(object_is_type__id) then
+            give back no
+        end
+        set object_is_type__obj to find_object(object_is_type__repo, object_is_type__id)
+        if object_is_type__obj is nothing then
+            give back no
+        end
+        give back object_is_type__obj.type is object_is_type__type
+    end
+
+    to fsck_repo(fsck_repo__repo)
+        set fsck_repo__issues to []
+        set fsck_repo__seen to []
+        for each fsck_repo__item in fsck_repo__repo.objects
+            if fsck_repo__item.id is in fsck_repo__seen then
+                set fsck_repo__issues to push(fsck_repo__issues, "Duplicate object id: " + short_id(fsck_repo__item.id))
+            end
+            set fsck_repo__seen to push(fsck_repo__seen, fsck_repo__item.id)
+            set fsck_repo__checked to object_valid(fsck_repo__item.obj)
+            if fsck_repo__checked.ok is no then
+                set fsck_repo__issues to push(fsck_repo__issues, "Invalid object " + short_id(fsck_repo__item.id) + ": " + fsck_repo__checked.message)
+            else if object_id(fsck_repo__item.obj) is not fsck_repo__item.id then
+                set fsck_repo__issues to push(fsck_repo__issues, "Object id mismatch: " + short_id(fsck_repo__item.id))
+            else if fsck_repo__item.obj.type is OBJ_TREE then
+                for each fsck_repo__entry in fsck_repo__item.obj.entries
+                    if not object_is_type(fsck_repo__repo, fsck_repo__entry.id, OBJ_BLOB) then
+                        set fsck_repo__issues to push(fsck_repo__issues, "Tree " + short_id(fsck_repo__item.id) + " references missing blob: " + fsck_repo__entry.path)
+                    end
+                end
+            else if fsck_repo__item.obj.type is OBJ_COMMIT then
+                if not object_is_type(fsck_repo__repo, fsck_repo__item.obj.tree, OBJ_TREE) then
+                    set fsck_repo__issues to push(fsck_repo__issues, "Commit " + short_id(fsck_repo__item.id) + " references missing tree.")
+                end
+                for each fsck_repo__parent in fsck_repo__item.obj.parents
+                    if not object_is_type(fsck_repo__repo, fsck_repo__parent, OBJ_COMMIT) then
+                        set fsck_repo__issues to push(fsck_repo__issues, "Commit " + short_id(fsck_repo__item.id) + " references missing parent: " + short_id(fsck_repo__parent))
+                    end
+                end
+            end
+        end
+        for each fsck_repo__ref in fsck_repo__repo.refs
+            if not object_is_type(fsck_repo__repo, fsck_repo__ref.id, OBJ_COMMIT) then
+                set fsck_repo__issues to push(fsck_repo__issues, "Ref " + fsck_repo__ref.name + " points to a missing commit: " + short_id(fsck_repo__ref.id))
+            end
+        end
+        set fsck_repo__target to head_ref(fsck_repo__repo)
+        if starts_with(fsck_repo__target, "refs/") then
+            set fsck_repo__head_ref to ref_get(fsck_repo__repo, fsck_repo__target)
+            if fsck_repo__head_ref.id is nothing then
+                set fsck_repo__has_commit to no
+                for each fsck_repo__item in fsck_repo__repo.objects
+                    if fsck_repo__item.obj.type is OBJ_COMMIT then
+                        set fsck_repo__has_commit to yes
+                    end
+                end
+                if fsck_repo__has_commit is yes then
+                    set fsck_repo__issues to push(fsck_repo__issues, "HEAD points to a missing ref: " + fsck_repo__target)
+                end
+            end
+        else if fsck_repo__target is not DEFAULT_HEAD and fsck_repo__target is not "HEAD" then
+            if not object_is_type(fsck_repo__repo, fsck_repo__target, OBJ_COMMIT) then
+                set fsck_repo__issues to push(fsck_repo__issues, "HEAD points to a missing commit: " + short_id(fsck_repo__target))
+            end
+        end
+        for each fsck_repo__entry in fsck_repo__repo.index
+            set fsck_repo__entry_checked to tree_entry_valid(fsck_repo__entry)
+            if fsck_repo__entry_checked.ok is no then
+                set fsck_repo__issues to push(fsck_repo__issues, "Invalid index entry: " + fsck_repo__entry_checked.message)
+            else if not object_is_type(fsck_repo__repo, fsck_repo__entry.id, OBJ_BLOB) then
+                set fsck_repo__issues to push(fsck_repo__issues, "Index references a missing blob: " + fsck_repo__entry.path)
+            end
+        end
+        if is_record(fsck_repo__repo.rebase) then
+            if fsck_repo__repo.rebase.active is yes then
+                if fsck_repo__repo.rebase.head is not nothing then
+                    if not object_is_type(fsck_repo__repo, fsck_repo__repo.rebase.head, OBJ_COMMIT) then
+                        set fsck_repo__issues to push(fsck_repo__issues, "Rebase head references a missing commit.")
+                    end
+                end
+                if is_not_blank(fsck_repo__repo.rebase.base) then
+                    if not object_is_type(fsck_repo__repo, fsck_repo__repo.rebase.base, OBJ_COMMIT) then
+                        set fsck_repo__issues to push(fsck_repo__issues, "Rebase base references a missing commit.")
+                    end
+                end
+                for each fsck_repo__command in fsck_repo__repo.rebase.todo
+                    if not object_is_type(fsck_repo__repo, fsck_repo__command.id, OBJ_COMMIT) then
+                        set fsck_repo__issues to push(fsck_repo__issues, "Rebase todo references a missing commit: " + short_id(fsck_repo__command.id))
+                    end
+                end
+            end
+        end
+        set fsck_repo__message to ""
+        if length(fsck_repo__issues) > 0 then
+            set fsck_repo__message to fsck_repo__issues[0]
+        end
+        give back {ok: length(fsck_repo__issues) is 0, issues: fsck_repo__issues, objects: length(fsck_repo__repo.objects), refs: length(fsck_repo__repo.refs), index: length(fsck_repo__repo.index), message: fsck_repo__message}
+    end
+
+    // ---- commit graph -------------------------------------------------------
+
+    to collect_commits(collect_commits__repo, collect_commits__starts)
+        set collect_commits__stack to []
+        for each collect_commits__start in collect_commits__starts
+            if is_text(collect_commits__start) and collect_commits__start is not "" then
+                set collect_commits__stack to push(collect_commits__stack, collect_commits__start)
+            end
+        end
+        set collect_commits__seen to []
+        set collect_commits__commits to []
+        set collect_commits__missing to []
+        while length(collect_commits__stack) > 0
+            set collect_commits__current to collect_commits__stack[length(collect_commits__stack) - 1]
+            set collect_commits__stack to take(collect_commits__stack, length(collect_commits__stack) - 1)
+            if not (collect_commits__current is in collect_commits__seen) then
+                set collect_commits__seen to push(collect_commits__seen, collect_commits__current)
+                set collect_commits__read to read_commit(collect_commits__repo, collect_commits__current)
+                if collect_commits__read.ok is no then
+                    set collect_commits__missing to push(collect_commits__missing, collect_commits__current)
+                else
+                    set collect_commits__commit to {id: collect_commits__current, tree: collect_commits__read.commit.tree, parents: collect_commits__read.commit.parents, author: collect_commits__read.commit.author, committer: collect_commits__read.commit.committer, message: collect_commits__read.commit.message}
+                    set collect_commits__commits to push(collect_commits__commits, collect_commits__commit)
+                    for each collect_commits__parent in collect_commits__commit.parents
+                        if not (collect_commits__parent is in collect_commits__seen) then
+                            set collect_commits__stack to push(collect_commits__stack, collect_commits__parent)
+                        end
+                    end
+                end
+            end
+        end
+        give back {ok: yes, commits: collect_commits__commits, missing: collect_commits__missing, message: ""}
+    end
+
+    to graph_starts(graph_starts__repo)
+        set graph_starts__starts to []
+        set graph_starts__head to head_commit(graph_starts__repo)
+        if graph_starts__head.id is not nothing then
+            set graph_starts__starts to push(graph_starts__starts, graph_starts__head.id)
+        end
+        for each graph_starts__ref in graph_starts__repo.refs
+            if not (graph_starts__ref.id is in graph_starts__starts) then
+                set graph_starts__starts to push(graph_starts__starts, graph_starts__ref.id)
+            end
+        end
+        give back graph_starts__starts
+    end
+
+    to rank_map(rank_map__commits)
+        set rank_map__ids to []
+        for each rank_map__commit in rank_map__commits
+            set rank_map__ids to push(rank_map__ids, rank_map__commit.id)
+        end
+        set rank_map__sorted to sort(rank_map__ids)
+        set rank_map__mapping to []
+        set rank_map__idx to 0
+        for each rank_map__id in rank_map__sorted
+            set rank_map__mapping to push(rank_map__mapping, {key: rank_map__id, value: rank_map__idx})
+            set rank_map__idx to rank_map__idx + 1
+        end
+        give back rank_map__mapping
+    end
+
+    to commit_time(commit_time__commit)
+        if is_record(commit_time__commit.author) then
+            if is_number(commit_time__commit.author.time) then
+                give back commit_time__commit.author.time
+            end
+        end
+        give back 0
+    end
+
+    to rank_of(rank_of__ranks, rank_of__id)
+        set rank_of__found to map_get(rank_of__ranks, rank_of__id)
+        if rank_of__found is nothing then
+            give back 1000000
+        end
+        give back rank_of__found
+    end
+
+    to newer_than(newer_than__commits, newer_than__ranks, newer_than__left, newer_than__right)
+        set newer_than__lc to map_get(newer_than__commits, newer_than__left)
+        set newer_than__rc to map_get(newer_than__commits, newer_than__right)
+        if newer_than__lc is nothing then
+            give back no
+        end
+        if newer_than__rc is nothing then
+            give back yes
+        end
+        set newer_than__lt to commit_time(newer_than__lc)
+        set newer_than__rt to commit_time(newer_than__rc)
+        if newer_than__lt > newer_than__rt then
+            give back yes
+        end
+        if newer_than__lt < newer_than__rt then
+            give back no
+        end
+        give back rank_of(newer_than__ranks, newer_than__left) < rank_of(newer_than__ranks, newer_than__right)
+    end
+
+    to insert_ready(insert_ready__ready, insert_ready__id, insert_ready__commits, insert_ready__ranks)
+        set insert_ready__out to []
+        set insert_ready__placed to no
+        for each insert_ready__existing in insert_ready__ready
+            if insert_ready__placed is no and newer_than(insert_ready__commits, insert_ready__ranks, insert_ready__id, insert_ready__existing) then
+                set insert_ready__out to push(insert_ready__out, insert_ready__id)
+                set insert_ready__placed to yes
+            end
+            set insert_ready__out to push(insert_ready__out, insert_ready__existing)
+        end
+        if insert_ready__placed is no then
+            set insert_ready__out to push(insert_ready__out, insert_ready__id)
+        end
+        give back insert_ready__out
+    end
+
+    to topo_commits(topo_commits__commits)
+        set topo_commits__commit_map to []
+        for each topo_commits__commit in topo_commits__commits
+            set topo_commits__commit_map to map_put(topo_commits__commit_map, topo_commits__commit.id, topo_commits__commit)
+        end
+        set topo_commits__ranks to rank_map(topo_commits__commits)
+        set topo_commits__counts to []
+        for each topo_commits__commit in topo_commits__commits
+            set topo_commits__counts to map_put(topo_commits__counts, topo_commits__commit.id, 0)
+        end
+        for each topo_commits__commit in topo_commits__commits
+            for each topo_commits__parent in topo_commits__commit.parents
+                if map_has(topo_commits__counts, topo_commits__parent) then
+                    set topo_commits__counts to map_put(topo_commits__counts, topo_commits__parent, map_get(topo_commits__counts, topo_commits__parent) + 1)
+                end
+            end
+        end
+        set topo_commits__ready to []
+        for each topo_commits__commit in topo_commits__commits
+            if map_get(topo_commits__counts, topo_commits__commit.id) is 0 then
+                set topo_commits__ready to insert_ready(topo_commits__ready, topo_commits__commit.id, topo_commits__commit_map, topo_commits__ranks)
+            end
+        end
+        set topo_commits__order to []
+        set topo_commits__ordered_ids to []
+        while length(topo_commits__ready) > 0
+            set topo_commits__current to topo_commits__ready[0]
+            set topo_commits__ready to skip(topo_commits__ready, 1)
+            set topo_commits__commit to map_get(topo_commits__commit_map, topo_commits__current)
+            if topo_commits__commit is not nothing then
+                set topo_commits__order to push(topo_commits__order, topo_commits__commit)
+                set topo_commits__ordered_ids to push(topo_commits__ordered_ids, topo_commits__current)
+                for each topo_commits__parent in topo_commits__commit.parents
+                    if map_has(topo_commits__counts, topo_commits__parent) then
+                        set topo_commits__next_count to map_get(topo_commits__counts, topo_commits__parent) - 1
+                        set topo_commits__counts to map_put(topo_commits__counts, topo_commits__parent, topo_commits__next_count)
+                        if topo_commits__next_count is 0 then
+                            set topo_commits__ready to insert_ready(topo_commits__ready, topo_commits__parent, topo_commits__commit_map, topo_commits__ranks)
+                        end
+                    end
+                end
+            end
+        end
+        for each topo_commits__commit in topo_commits__commits
+            if not (topo_commits__commit.id is in topo_commits__ordered_ids) then
+                set topo_commits__order to push(topo_commits__order, topo_commits__commit)
+            end
+        end
+        give back topo_commits__order
+    end
+
+    to lane_index(lane_index__lanes, lane_index__id)
+        set lane_index__idx to 0
+        while lane_index__idx < length(lane_index__lanes)
+            if lane_index__lanes[lane_index__idx] is lane_index__id then
+                give back lane_index__idx
+            end
+            set lane_index__idx to lane_index__idx + 1
+        end
+        give back nothing
+    end
+
+    to rebuild_lanes(rebuild_lanes__lanes, rebuild_lanes__column, rebuild_lanes__first_parent, rebuild_lanes__extra_parents)
+        set rebuild_lanes__out to []
+        set rebuild_lanes__idx to 0
+        while rebuild_lanes__idx < length(rebuild_lanes__lanes)
+            if rebuild_lanes__idx is rebuild_lanes__column then
+                if rebuild_lanes__first_parent is nothing then
+                    set rebuild_lanes__out to push(rebuild_lanes__out, "")
+                else
+                    set rebuild_lanes__out to push(rebuild_lanes__out, rebuild_lanes__first_parent)
+                end
+            else
+                set rebuild_lanes__out to push(rebuild_lanes__out, rebuild_lanes__lanes[rebuild_lanes__idx])
+            end
+            set rebuild_lanes__idx to rebuild_lanes__idx + 1
+        end
+        for each rebuild_lanes__parent in rebuild_lanes__extra_parents
+            if rebuild_lanes__parent is not nothing and not (rebuild_lanes__parent is in rebuild_lanes__out) then
+                set rebuild_lanes__out to push(rebuild_lanes__out, rebuild_lanes__parent)
+            end
+        end
+        give back rebuild_lanes__out
+    end
+
+    to graph_prefix(graph_prefix__lanes, graph_prefix__column)
+        set graph_prefix__out to ""
+        set graph_prefix__idx to 0
+        while graph_prefix__idx < length(graph_prefix__lanes)
+            if graph_prefix__idx is graph_prefix__column then
+                set graph_prefix__out to graph_prefix__out + "* "
+            else if graph_prefix__lanes[graph_prefix__idx] is not "" then
+                set graph_prefix__out to graph_prefix__out + "| "
+            else
+                set graph_prefix__out to graph_prefix__out + "  "
+            end
+            set graph_prefix__idx to graph_prefix__idx + 1
+        end
+        give back graph_prefix__out
+    end
+
+    to branch_labels(branch_labels__repo)
+        set branch_labels__labels to []
+        set branch_labels__head to head_commit(branch_labels__repo)
+        for each branch_labels__ref in branch_labels__repo.refs
+            if starts_with(branch_labels__ref.name, "refs/heads/") then
+                set branch_labels__name to text.slice(branch_labels__ref.name, length("refs/heads/"), length(branch_labels__ref.name) - length("refs/heads/"))
+                set branch_labels__label to branch_labels__name
+                if branch_labels__head.id is not nothing and branch_labels__ref.id is branch_labels__head.id and head_ref(branch_labels__repo) is branch_labels__ref.name then
+                    set branch_labels__label to branch_labels__name + " (HEAD)"
+                end
+                set branch_labels__labels to push(branch_labels__labels, {key: branch_labels__ref.id, value: branch_labels__label})
+            end
+        end
+        give back branch_labels__labels
+    end
+
+    to labels_for(labels_for__labels, labels_for__id)
+        set labels_for__out to []
+        for each labels_for__item in labels_for__labels
+            if labels_for__item.key is labels_for__id then
+                set labels_for__out to push(labels_for__out, labels_for__item.value)
+            end
+        end
+        give back labels_for__out
+    end
+
+    to list_branches(list_branches__repo)
+        set list_branches__head to head_commit(list_branches__repo)
+        set list_branches__branches to []
+        for each list_branches__ref in list_branches__repo.refs
+            if starts_with(list_branches__ref.name, "refs/heads/") then
+                set list_branches__name to text.slice(list_branches__ref.name, length("refs/heads/"), length(list_branches__ref.name) - length("refs/heads/"))
+                set list_branches__branches to push(list_branches__branches, {name: list_branches__name, ref: list_branches__ref.name, id: list_branches__ref.id, short: short_id(list_branches__ref.id), head: list_branches__head.id is list_branches__ref.id and head_ref(list_branches__repo) is list_branches__ref.name})
+            end
+        end
+        give back sort(list_branches__branches, "name")
+    end
+
+    to build_graph(build_graph__repo)
+        set build_graph__collected to collect_commits(build_graph__repo, graph_starts(build_graph__repo))
+        set build_graph__ordered to topo_commits(build_graph__collected.commits)
+        set build_graph__labels to branch_labels(build_graph__repo)
+        set build_graph__head to head_commit(build_graph__repo)
+        set build_graph__lanes to []
+        set build_graph__nodes to []
+        set build_graph__idx to 0
+        for each build_graph__commit in build_graph__ordered
+            set build_graph__column to lane_index(build_graph__lanes, build_graph__commit.id)
+            if build_graph__column is nothing then
+                set build_graph__column to length(build_graph__lanes)
+                set build_graph__lanes to push(build_graph__lanes, build_graph__commit.id)
+            end
+            set build_graph__prefix to graph_prefix(build_graph__lanes, build_graph__column)
+            set build_graph__first_parent to nothing
+            set build_graph__extras to []
+            set build_graph__pidx to 0
+            for each build_graph__parent in build_graph__commit.parents
+                if build_graph__pidx is 0 then
+                    set build_graph__first_parent to build_graph__parent
+                else
+                    set build_graph__extras to push(build_graph__extras, build_graph__parent)
+                end
+                set build_graph__pidx to build_graph__pidx + 1
+            end
+            set build_graph__lanes to rebuild_lanes(build_graph__lanes, build_graph__column, build_graph__first_parent, build_graph__extras)
+            set build_graph__node to {id: build_graph__commit.id, short: short_id(build_graph__commit.id), lane: build_graph__column, graph: build_graph__prefix, subject: first_line(build_graph__commit.message), message: build_graph__commit.message, parents: build_graph__commit.parents, author: build_graph__commit.author, time: commit_time(build_graph__commit), tree: build_graph__commit.tree, branches: labels_for(build_graph__labels, build_graph__commit.id), head: build_graph__head.id is build_graph__commit.id}
+            set build_graph__nodes to push(build_graph__nodes, build_graph__node)
+            set build_graph__idx to build_graph__idx + 1
+        end
+        set build_graph__summary to {commits: length(build_graph__nodes), branches: length(list_branches(build_graph__repo)), missing: length(build_graph__collected.missing), head: short_id(head_commit(build_graph__repo).id)}
+        give back {ok: yes, nodes: build_graph__nodes, commits: build_graph__ordered, missing: build_graph__collected.missing, summary: build_graph__summary, message: ""}
+    end
+
+    to graph_lines(graph_lines__repo)
+        set graph_lines__graph to build_graph(graph_lines__repo)
+        set graph_lines__lines to []
+        for each graph_lines__node in graph_lines__graph.nodes
+            set graph_lines__tail to graph_lines__node.short
+            if length(graph_lines__node.branches) > 0 then
+                set graph_lines__tail to graph_lines__tail + " (" + join(graph_lines__node.branches, ", ") + ")"
+            end
+            if graph_lines__node.head is yes and length(graph_lines__node.branches) is 0 then
+                set graph_lines__tail to graph_lines__tail + " (HEAD)"
+            end
+            set graph_lines__lines to push(graph_lines__lines, graph_lines__node.graph + graph_lines__tail + " " + graph_lines__node.subject)
+        end
+        if length(graph_lines__lines) is 0 then
+            set graph_lines__lines to push(graph_lines__lines, "(no commits)")
+        end
+        give back {ok: yes, lines: graph_lines__lines, graph: graph_lines__graph, message: ""}
+    end
+
+    to graph_text(graph_text__repo)
+        set graph_text__rendered to graph_lines(graph_text__repo)
+        give back join(graph_text__rendered.lines, "\n")
+    end
+
+
+    to create_branch(create_branch__repo, create_branch__name)
+        if is_blank_text(create_branch__name) then
+            give back {ok: no, repo: create_branch__repo, ref: "", message: "Branch name must be non-empty text."}
+        end
+        set create_branch__clean to trim(create_branch__name)
+        if contains(create_branch__clean, " ") or starts_with(create_branch__clean, "-") then
+            give back {ok: no, repo: create_branch__repo, ref: "", message: "Invalid branch name: " + create_branch__name}
+        end
+        set create_branch__head to head_commit(create_branch__repo)
+        if create_branch__head.id is nothing then
+            give back {ok: no, repo: create_branch__repo, ref: "", message: "Cannot create a branch before the first commit."}
+        end
+        set create_branch__saved to ref_set(create_branch__repo, "refs/heads/" + create_branch__clean, create_branch__head.id)
+        give back {ok: create_branch__saved.ok, repo: create_branch__saved.repo, ref: "refs/heads/" + create_branch__clean, message: create_branch__saved.message}
+    end
+
+    to delete_branch(delete_branch__repo, delete_branch__name, delete_branch__force)
+        if is_blank_text(delete_branch__name) then
+            give back {ok: no, repo: delete_branch__repo, ref: "", deleted: no, message: "Branch name must be non-empty text."}
+        end
+        set delete_branch__clean to trim(delete_branch__name)
+        set delete_branch__ref to "refs/heads/" + delete_branch__clean
+        set delete_branch__found to ref_get(delete_branch__repo, delete_branch__ref)
+        if delete_branch__found.id is nothing then
+            give back {ok: no, repo: delete_branch__repo, ref: delete_branch__ref, deleted: no, message: "Branch not found: " + delete_branch__clean}
+        end
+            if head_ref(delete_branch__repo) is delete_branch__ref then
+                if delete_branch__force is not yes then
+                    give back {ok: no, repo: delete_branch__repo, ref: delete_branch__ref, deleted: no, message: "Cannot delete the checked out branch: " + delete_branch__clean}
+                end
+                set delete_branch__repo to set_head(delete_branch__repo, "HEAD").repo
+            end
+        set delete_branch__removed to ref_delete(delete_branch__repo, delete_branch__ref)
+        give back {ok: yes, repo: delete_branch__removed.repo, ref: delete_branch__ref, deleted: yes, message: ""}
+    end
+
+    to checkout_ref(checkout_ref__repo, checkout_ref__name)
+        set checkout_ref__resolved to resolve_ref(checkout_ref__repo, checkout_ref__name)
+        if checkout_ref__resolved.id is nothing then
+            give back {ok: no, repo: checkout_ref__repo, head: "", message: checkout_ref__resolved.message}
+        end
+        set checkout_ref__target to checkout_ref__resolved.id
+        if not starts_with(checkout_ref__resolved.name, "refs/") then
+            set checkout_ref__candidate to ref_get(checkout_ref__repo, "refs/heads/" + trim(checkout_ref__name))
+            if checkout_ref__candidate.id is not nothing then
+                set checkout_ref__target to "refs/heads/" + trim(checkout_ref__name)
+            end
+        else
+            set checkout_ref__target to checkout_ref__resolved.name
+        end
+        set checkout_ref__moved to set_head(checkout_ref__repo, checkout_ref__target)
+        if checkout_ref__moved.ok is no then
+            give back {ok: no, repo: checkout_ref__moved.repo, head: "", message: checkout_ref__moved.message}
+        end
+        set checkout_ref__repo to checkout_ref__moved.repo
+        set checkout_ref__repo.index to head_entries(checkout_ref__repo)
+        give back {ok: yes, repo: checkout_ref__repo, head: checkout_ref__target, message: ""}
+    end
+
+    // ---- history helpers ----------------------------------------------------
+
+    to resolve_prefix(resolve_prefix__repo, resolve_prefix__prefix)
+        if is_blank_text(resolve_prefix__prefix) then
+            give back {ok: no, id: nothing, matches: [], message: "Commit prefix must be non-empty text."}
+        end
+        set resolve_prefix__clean to trim(resolve_prefix__prefix)
+        set resolve_prefix__matches to []
+        for each resolve_prefix__item in resolve_prefix__repo.objects
+            if resolve_prefix__item.obj.type is OBJ_COMMIT then
+                if starts_with(resolve_prefix__item.id, resolve_prefix__clean) then
+                    set resolve_prefix__matches to push(resolve_prefix__matches, resolve_prefix__item.id)
+                end
+            end
+        end
+        if length(resolve_prefix__matches) is 0 then
+            give back {ok: no, id: nothing, matches: [], message: "Unknown commit: " + resolve_prefix__clean}
+        end
+        if length(resolve_prefix__matches) > 1 then
+            give back {ok: no, id: nothing, matches: sort(resolve_prefix__matches), message: "Ambiguous commit prefix: " + resolve_prefix__clean}
+        end
+        give back {ok: yes, id: resolve_prefix__matches[0], matches: resolve_prefix__matches, message: ""}
+    end
+
+    to commits_between(commits_between__repo, commits_between__base, commits_between__head)
+        if not is_blank_text(commits_between__base) then
+            set commits_between__resolved_base to resolve_prefix(commits_between__repo, commits_between__base)
+            if commits_between__resolved_base.ok is no then
+                give back {ok: no, commits: [], message: commits_between__resolved_base.message}
+            end
+            set commits_between__base to commits_between__resolved_base.id
+        end
+        if commits_between__head is nothing then
+            give back {ok: yes, commits: [], message: ""}
+        end
+        set commits_between__current to commits_between__head
+        set commits_between__collected to []
+        while commits_between__current is not nothing
+            if commits_between__current is commits_between__base then
+                set commits_between__current to nothing
+            else
+                set commits_between__read to read_commit(commits_between__repo, commits_between__current)
+                if commits_between__read.ok is no then
+                    give back {ok: no, commits: [], message: commits_between__read.message}
+                end
+                set commits_between__collected to push(commits_between__collected, {id: commits_between__current, tree: commits_between__read.commit.tree, parents: commits_between__read.commit.parents, author: commits_between__read.commit.author, message: commits_between__read.commit.message})
+                if length(commits_between__read.commit.parents) > 0 then
+                    set commits_between__current to commits_between__read.commit.parents[0]
+                else
+                    set commits_between__current to nothing
+                end
+            end
+        end
+        set commits_between__reversed to []
+        set commits_between__idx to length(commits_between__collected) - 1
+        while commits_between__idx >= 0
+            set commits_between__reversed to push(commits_between__reversed, commits_between__collected[commits_between__idx])
+            set commits_between__idx to commits_between__idx - 1
+        end
+        give back {ok: yes, commits: commits_between__reversed, message: ""}
+    end
+
+    to is_ancestor(is_ancestor__repo, is_ancestor__ancestor, is_ancestor__descendant)
+        if is_blank_text(is_ancestor__ancestor) or is_blank_text(is_ancestor__descendant) then
+            give back no
+        end
+        set is_ancestor__current to is_ancestor__descendant
+        set is_ancestor__seen to []
+        while is_ancestor__current is not nothing
+            if is_ancestor__current is is_ancestor__ancestor then
+                give back yes
+            end
+            if is_ancestor__current is in is_ancestor__seen then
+                give back no
+            end
+            set is_ancestor__seen to push(is_ancestor__seen, is_ancestor__current)
+            set is_ancestor__read to read_commit(is_ancestor__repo, is_ancestor__current)
+            if is_ancestor__read.ok is no then
+                give back no
+            end
+            if length(is_ancestor__read.commit.parents) is 0 then
+                set is_ancestor__current to nothing
+            else
+                set is_ancestor__current to is_ancestor__read.commit.parents[0]
+            end
+        end
+        give back no
+    end
+
+    // ---- interactive rebase -------------------------------------------------
+
+
+    to parse_rebase_todo(parse_rebase_todo__repo, parse_rebase_todo__todo_text)
+        if not is_text(parse_rebase_todo__todo_text) then
+            give back {ok: no, repo: parse_rebase_todo__repo, commands: [], message: "Rebase todo must be text."}
+        end
+        set parse_rebase_todo__commands to []
+        set parse_rebase_todo__line_number to 0
+        for each parse_rebase_todo__raw in text.split(parse_rebase_todo__todo_text, "\n")
+            set parse_rebase_todo__line_number to parse_rebase_todo__line_number + 1
+            set parse_rebase_todo__line to trim(parse_rebase_todo__raw)
+            if parse_rebase_todo__line is not "" and not starts_with(parse_rebase_todo__line, "#") then
+                set parse_rebase_todo__tokens to words(parse_rebase_todo__line)
+                set parse_rebase_todo__action to "pick"
+                set parse_rebase_todo__hash to ""
+                set parse_rebase_todo__message to ""
+                if length(parse_rebase_todo__tokens) > 0 then
+                    set parse_rebase_todo__first to lowercase(parse_rebase_todo__tokens[0])
+                    if parse_rebase_todo__first is in REBASE_ACTIONS then
+                        set parse_rebase_todo__action to parse_rebase_todo__first
+                        if length(parse_rebase_todo__tokens) > 1 then
+                            set parse_rebase_todo__hash to parse_rebase_todo__tokens[1]
+                        end
+                        if length(parse_rebase_todo__tokens) > 2 then
+                            set parse_rebase_todo__message to join(skip(parse_rebase_todo__tokens, 2), " ")
+                        end
+                    else
+                        set parse_rebase_todo__hash to parse_rebase_todo__tokens[0]
+                        if length(parse_rebase_todo__tokens) > 1 then
+                            set parse_rebase_todo__message to join(skip(parse_rebase_todo__tokens, 1), " ")
+                        end
+                    end
+                end
+                if parse_rebase_todo__hash is "" then
+                    give back {ok: no, repo: parse_rebase_todo__repo, commands: [], message: "Line " + to_text(parse_rebase_todo__line_number) + " has no commit."}
+                end
+                set parse_rebase_todo__resolved to resolve_prefix(parse_rebase_todo__repo, parse_rebase_todo__hash)
+                if parse_rebase_todo__resolved.ok is no then
+                    give back {ok: no, repo: parse_rebase_todo__repo, commands: [], message: "Line " + to_text(parse_rebase_todo__line_number) + ": " + parse_rebase_todo__resolved.message}
+                end
+                set parse_rebase_todo__commands to push(parse_rebase_todo__commands, {action: parse_rebase_todo__action, id: parse_rebase_todo__resolved.id, hash: parse_rebase_todo__hash, message: parse_rebase_todo__message, line: parse_rebase_todo__line_number})
+            end
+        end
+        if length(parse_rebase_todo__commands) is 0 then
+            give back {ok: no, repo: parse_rebase_todo__repo, commands: [], message: "Rebase todo is empty."}
+        end
+        give back {ok: yes, repo: parse_rebase_todo__repo, commands: parse_rebase_todo__commands, message: ""}
+    end
+
+    to default_todo(default_todo__repo, default_todo__base)
+        set default_todo__head to head_commit(default_todo__repo)
+        set default_todo__between to commits_between(default_todo__repo, default_todo__base, default_todo__head.id)
+        set default_todo__lines to []
+        for each default_todo__commit in default_todo__between.commits
+            set default_todo__lines to push(default_todo__lines, "pick " + short_id(default_todo__commit.id) + " " + first_line(default_todo__commit.message))
+        end
+        give back join(default_todo__lines, "\n")
+    end
+
+    to replace_last(replace_last__items, replace_last__replacement)
+        set replace_last__out to []
+        set replace_last__idx to 0
+        while replace_last__idx < length(replace_last__items)
+            if replace_last__idx is length(replace_last__items) - 1 then
+                set replace_last__out to push(replace_last__out, replace_last__replacement)
+            else
+                set replace_last__out to push(replace_last__out, replace_last__items[replace_last__idx])
+            end
+            set replace_last__idx to replace_last__idx + 1
+        end
+        give back replace_last__out
+    end
+
+    to plan_rebase(plan_rebase__repo, plan_rebase__base, plan_rebase__commands)
+        if not is_blank_text(plan_rebase__base) then
+            set plan_rebase__base_resolved to resolve_prefix(plan_rebase__repo, plan_rebase__base)
+            if plan_rebase__base_resolved.ok is no then
+                give back {ok: no, groups: [], dropped: [], pauses: 0, message: plan_rebase__base_resolved.message}
+            end
+            set plan_rebase__base to plan_rebase__base_resolved.id
+            set plan_rebase__base_read to read_commit(plan_rebase__repo, plan_rebase__base)
+            if plan_rebase__base_read.ok is no then
+                give back {ok: no, groups: [], dropped: [], pauses: 0, message: "Unknown rebase base: " + plan_rebase__base}
+            end
+            set plan_rebase__head to head_commit(plan_rebase__repo)
+            if plan_rebase__head.id is not nothing then
+                if not is_ancestor(plan_rebase__repo, plan_rebase__base, plan_rebase__head.id) then
+                    give back {ok: no, groups: [], dropped: [], pauses: 0, message: "Rebase base is not an ancestor of HEAD: " + short_id(plan_rebase__base)}
+                end
+            end
+        end
+        set plan_rebase__groups to []
+        set plan_rebase__dropped to []
+        set plan_rebase__pauses to 0
+        for each plan_rebase__command in plan_rebase__commands
+            if plan_rebase__command.action is "drop" then
+                set plan_rebase__dropped to push(plan_rebase__dropped, plan_rebase__command.id)
+            else if plan_rebase__command.action is "squash" or plan_rebase__command.action is "fixup" then
+                if length(plan_rebase__groups) is 0 then
+                    give back {ok: no, groups: [], dropped: plan_rebase__dropped, pauses: plan_rebase__pauses, message: "Cannot " + plan_rebase__command.action + " the first rebased commit."}
+                end
+                set plan_rebase__source to read_commit(plan_rebase__repo, plan_rebase__command.id)
+                if plan_rebase__source.ok is no then
+                    give back {ok: no, groups: [], dropped: plan_rebase__dropped, pauses: plan_rebase__pauses, message: plan_rebase__source.message}
+                end
+                set plan_rebase__previous to plan_rebase__groups[length(plan_rebase__groups) - 1]
+                set plan_rebase__merged_message to plan_rebase__previous.message
+                if plan_rebase__command.action is "squash" then
+                    set plan_rebase__merged_message to plan_rebase__previous.message + "\n\n" + plan_rebase__source.commit.message
+                end
+                set plan_rebase__merged_sources to plan_rebase__previous.sources
+                set plan_rebase__merged_sources to push(plan_rebase__merged_sources, plan_rebase__command.id)
+                set plan_rebase__replacement to {source: plan_rebase__previous.source, tree: plan_rebase__source.commit.tree, message: plan_rebase__merged_message, action: plan_rebase__previous.action, sources: plan_rebase__merged_sources, pause: plan_rebase__previous.pause}
+                set plan_rebase__groups to replace_last(plan_rebase__groups, plan_rebase__replacement)
+            else
+                set plan_rebase__source to read_commit(plan_rebase__repo, plan_rebase__command.id)
+                if plan_rebase__source.ok is no then
+                    give back {ok: no, groups: [], dropped: plan_rebase__dropped, pauses: plan_rebase__pauses, message: plan_rebase__source.message}
+                end
+                set plan_rebase__message to plan_rebase__source.commit.message
+                if plan_rebase__command.action is "reword" and trim(plan_rebase__command.message) is not "" then
+                    set plan_rebase__message to plan_rebase__command.message
+                end
+                set plan_rebase__pause to no
+                if plan_rebase__command.action is "edit" then
+                    set plan_rebase__pause to yes
+                    set plan_rebase__pauses to plan_rebase__pauses + 1
+                end
+                set plan_rebase__groups to push(plan_rebase__groups, {source: plan_rebase__command.id, tree: plan_rebase__source.commit.tree, message: plan_rebase__message, action: plan_rebase__command.action, sources: [plan_rebase__command.id], pause: plan_rebase__pause})
+            end
+        end
+        if length(plan_rebase__groups) is 0 then
+            give back {ok: no, groups: [], dropped: plan_rebase__dropped, pauses: plan_rebase__pauses, message: "Rebase would drop every commit."}
+        end
+        give back {ok: yes, groups: plan_rebase__groups, dropped: plan_rebase__dropped, pauses: plan_rebase__pauses, message: ""}
+    end
+
+    to apply_rebase_head(apply_rebase_head__repo, apply_rebase_head__state)
+        if starts_with(apply_rebase_head__state.ref, "refs/") then
+            set apply_rebase_head__saved to ref_set(apply_rebase_head__repo, apply_rebase_head__state.ref, apply_rebase_head__state.head)
+        else
+            set apply_rebase_head__saved to set_head(apply_rebase_head__repo, apply_rebase_head__state.head)
+        end
+        if apply_rebase_head__saved.ok is no then
+            give back {ok: no, repo: apply_rebase_head__saved.repo, message: apply_rebase_head__saved.message}
+        end
+        set apply_rebase_head__repo to apply_rebase_head__saved.repo
+        set apply_rebase_head__repo.index to head_entries(apply_rebase_head__repo)
+        give back {ok: yes, repo: apply_rebase_head__repo, message: ""}
+    end
+
+    to execute_rebase(execute_rebase__repo, execute_rebase__base, execute_rebase__todo_text, execute_rebase__ref_name, execute_rebase__author, execute_rebase__timestamp)
+        if not is_blank_text(execute_rebase__base) then
+            set execute_rebase__base_resolved to resolve_prefix(execute_rebase__repo, execute_rebase__base)
+            if execute_rebase__base_resolved.ok is no then
+                give back {ok: no, repo: execute_rebase__repo, state: execute_rebase__repo.rebase, head: nothing, mapping: [], complete: no, paused: no, message: execute_rebase__base_resolved.message}
+            end
+            set execute_rebase__base to execute_rebase__base_resolved.id
+            set execute_rebase__head to head_commit(execute_rebase__repo)
+            if execute_rebase__head.id is not nothing then
+                if not is_ancestor(execute_rebase__repo, execute_rebase__base, execute_rebase__head.id) then
+                    give back {ok: no, repo: execute_rebase__repo, state: execute_rebase__repo.rebase, head: nothing, mapping: [], complete: no, paused: no, message: "Rebase base is not an ancestor of HEAD: " + short_id(execute_rebase__base)}
+                end
+            end
+        end
+        set execute_rebase__parsed to parse_rebase_todo(execute_rebase__repo, execute_rebase__todo_text)
+        if execute_rebase__parsed.ok is no then
+            give back {ok: no, repo: execute_rebase__repo, state: execute_rebase__repo.rebase, head: nothing, mapping: [], complete: no, paused: no, message: execute_rebase__parsed.message}
+        end
+        set execute_rebase__planned to plan_rebase(execute_rebase__repo, execute_rebase__base, execute_rebase__parsed.commands)
+        if execute_rebase__planned.ok is no then
+            give back {ok: no, repo: execute_rebase__repo, state: execute_rebase__repo.rebase, head: nothing, mapping: [], complete: no, paused: no, message: execute_rebase__planned.message}
+        end
+        set execute_rebase__ref to execute_rebase__ref_name
+        if is_blank_text(execute_rebase__ref) then
+            set execute_rebase__ref to head_ref(execute_rebase__repo)
+        end
+        set execute_rebase__original to head_commit(execute_rebase__repo).id
+        set execute_rebase__state to {active: yes, ref: execute_rebase__ref, original_head: execute_rebase__original, base: execute_rebase__base, head: nothing, paused: no, step: 0, mapping: [], todo: execute_rebase__parsed.commands, message: ""}
+        set execute_rebase__mapping to []
+        set execute_rebase__parent to nothing
+        if execute_rebase__base is not "" then
+            set execute_rebase__parent to execute_rebase__base
+        end
+        set execute_rebase__latest to nothing
+        set execute_rebase__paused_any to no
+        set execute_rebase__step to 0
+        for each execute_rebase__group in execute_rebase__planned.groups
+            set execute_rebase__parents to []
+            if execute_rebase__parent is not nothing then
+                set execute_rebase__parents to [execute_rebase__parent]
+            end
+            set execute_rebase__source_read to read_commit(execute_rebase__repo, execute_rebase__group.source)
+            set execute_rebase__commit_author to execute_rebase__author
+            if execute_rebase__commit_author is nothing then
+                if execute_rebase__source_read.ok is yes then
+                    set execute_rebase__commit_author to execute_rebase__source_read.commit.author
+                end
+            end
+            set execute_rebase__written to write_commit(execute_rebase__repo, execute_rebase__group.tree, execute_rebase__parents, execute_rebase__commit_author, execute_rebase__group.message, execute_rebase__timestamp)
+            if execute_rebase__written.ok is no then
+                give back {ok: no, repo: execute_rebase__written.repo, state: execute_rebase__state, head: nothing, mapping: execute_rebase__mapping, complete: no, paused: execute_rebase__paused_any, message: execute_rebase__written.message}
+            end
+            set execute_rebase__repo to execute_rebase__written.repo
+            set execute_rebase__latest to execute_rebase__written.id
+            set execute_rebase__parent to execute_rebase__written.id
+            set execute_rebase__step to execute_rebase__step + 1
+            for each execute_rebase__source in execute_rebase__group.sources
+                set execute_rebase__mapping to map_put(execute_rebase__mapping, execute_rebase__source, execute_rebase__written.id)
+            end
+            if execute_rebase__group.pause is yes then
+                set execute_rebase__paused_any to yes
+            end
+        end
+        set execute_rebase__state.head to execute_rebase__latest
+        set execute_rebase__state.mapping to execute_rebase__mapping
+        set execute_rebase__state.paused to execute_rebase__paused_any
+        set execute_rebase__state.step to execute_rebase__step
+        if execute_rebase__paused_any is yes then
+            set execute_rebase__state.message to "Rebase stopped after an edit step."
+            set execute_rebase__repo.rebase to execute_rebase__state
+            give back {ok: yes, repo: execute_rebase__repo, state: execute_rebase__state, head: execute_rebase__latest, mapping: execute_rebase__mapping, complete: no, paused: yes, message: execute_rebase__state.message}
+        end
+        set execute_rebase__applied to apply_rebase_head(execute_rebase__repo, execute_rebase__state)
+        if execute_rebase__applied.ok is no then
+            set execute_rebase__state.message to execute_rebase__applied.message
+            set execute_rebase__repo.rebase to execute_rebase__state
+            give back {ok: no, repo: execute_rebase__applied.repo, state: execute_rebase__state, head: execute_rebase__latest, mapping: execute_rebase__mapping, complete: no, paused: no, message: execute_rebase__applied.message}
+        end
+        set execute_rebase__repo to execute_rebase__applied.repo
+        set execute_rebase__state.active to no
+        set execute_rebase__state.message to "Rebase complete."
+        set execute_rebase__repo.rebase to execute_rebase__state
+        give back {ok: yes, repo: execute_rebase__repo, state: execute_rebase__state, head: execute_rebase__latest, mapping: execute_rebase__mapping, complete: yes, paused: no, message: execute_rebase__state.message}
+    end
+
+    to rebase_continue(rebase_continue__repo)
+        set rebase_continue__state to rebase_continue__repo.rebase
+        if not is_record(rebase_continue__state) then
+            give back {ok: no, repo: rebase_continue__repo, state: rebase_continue__state, message: "No rebase in progress."}
+        end
+        if rebase_continue__state.active is not yes then
+            give back {ok: no, repo: rebase_continue__repo, state: rebase_continue__state, message: "No rebase in progress."}
+        end
+        if rebase_continue__state.paused is not yes then
+            set rebase_continue__state.active to no
+            set rebase_continue__repo.rebase to rebase_continue__state
+            give back {ok: yes, repo: rebase_continue__repo, state: rebase_continue__state, message: "Rebase already finished."}
+        end
+        set rebase_continue__applied to apply_rebase_head(rebase_continue__repo, rebase_continue__state)
+        if rebase_continue__applied.ok is no then
+            give back {ok: no, repo: rebase_continue__applied.repo, state: rebase_continue__state, message: rebase_continue__applied.message}
+        end
+        set rebase_continue__repo to rebase_continue__applied.repo
+        set rebase_continue__state.active to no
+        set rebase_continue__state.paused to no
+        set rebase_continue__state.message to "Rebase complete."
+        set rebase_continue__repo.rebase to rebase_continue__state
+        give back {ok: yes, repo: rebase_continue__repo, state: rebase_continue__state, message: rebase_continue__state.message}
+    end
+
+    to rebase_abort(rebase_abort__repo)
+        set rebase_abort__state to rebase_abort__repo.rebase
+        if not is_record(rebase_abort__state) then
+            give back {ok: no, repo: rebase_abort__repo, state: rebase_abort__state, message: "No rebase in progress."}
+        end
+        if rebase_abort__state.active is not yes then
+            give back {ok: no, repo: rebase_abort__repo, state: rebase_abort__state, message: "No rebase in progress."}
+        end
+        if starts_with(rebase_abort__state.ref, "refs/") then
+            if rebase_abort__state.original_head is nothing then
+                set rebase_abort__saved to ref_delete(rebase_abort__repo, rebase_abort__state.ref)
+            else
+                set rebase_abort__saved to ref_set(rebase_abort__repo, rebase_abort__state.ref, rebase_abort__state.original_head)
+            end
+        else
+            if rebase_abort__state.original_head is nothing then
+                set rebase_abort__saved to set_head(rebase_abort__repo, DEFAULT_HEAD)
+            else
+                set rebase_abort__saved to set_head(rebase_abort__repo, rebase_abort__state.original_head)
+            end
+        end
+        set rebase_abort__repo to rebase_abort__saved.repo
+        set rebase_abort__repo.index to head_entries(rebase_abort__repo)
+        set rebase_abort__state.active to no
+        set rebase_abort__state.paused to no
+        set rebase_abort__state.message to "Rebase aborted."
+        set rebase_abort__repo.rebase to rebase_abort__state
+        give back {ok: yes, repo: rebase_abort__repo, state: rebase_abort__state, message: rebase_abort__state.message}
+    end
+
+    to rebase_mapping_text(rebase_mapping_text__mapping)
+        set rebase_mapping_text__lines to []
+        for each rebase_mapping_text__item in rebase_mapping_text__mapping
+            set rebase_mapping_text__lines to push(rebase_mapping_text__lines, short_id(rebase_mapping_text__item.key) + " -> " + short_id(rebase_mapping_text__item.value))
+        end
+        give back join(rebase_mapping_text__lines, "\n")
+    end
+
+    // ---- TUI state ----------------------------------------------------------
+
+    to initial_state(initial_state__page_size)
+        set initial_state__size to DEFAULT_PAGE_SIZE
+        if is_number(initial_state__page_size) then
+            if initial_state__page_size > 0 then
+                set initial_state__size to floor(initial_state__page_size)
+            end
+        end
+        give back {page_size: initial_state__size, width: DEFAULT_WIDTH, panel: "status", status_selected: 0, commit_selected: 0, branch_selected: 0, rebase_selected: 0, offset: 0, show_help: no, running: yes, mode: "normal", pending_commit: "", pending_rebase_base: "", pending_rebase_todo: [], message: "", diff_scroll: 0}
+    end
+
+    to selected_for(selected_for__state, selected_for__panel)
+        if selected_for__panel is "status" then
+            give back selected_for__state.status_selected
+        end
+        if selected_for__panel is "commits" then
+            give back selected_for__state.commit_selected
+        end
+        if selected_for__panel is "branches" then
+            give back selected_for__state.branch_selected
+        end
+        give back selected_for__state.rebase_selected
+    end
+
+    to set_selected(set_selected__state, set_selected__panel, set_selected__value)
+        if set_selected__panel is "status" then
+            set set_selected__state.status_selected to set_selected__value
+        else if set_selected__panel is "commits" then
+            set set_selected__state.commit_selected to set_selected__value
+            set set_selected__state.panel to "commits"
+        else if set_selected__panel is "branches" then
+            set set_selected__state.branch_selected to set_selected__value
+        else
+            set set_selected__state.rebase_selected to set_selected__value
+        end
+        give back set_selected__state
+    end
+
+    to status_rows(status_rows__repo)
+        set status_rows__current to status(status_rows__repo)
+        set status_rows__rows to []
+        for each status_rows__item in status_rows__current.staged
+            set status_rows__rows to push(status_rows__rows, {kind: "staged", change: status_rows__item.change, path: status_rows__item.path, label: "staged    " + status_rows__item.change + "  " + status_rows__item.path})
+        end
+        for each status_rows__item in status_rows__current.unstaged
+            set status_rows__rows to push(status_rows__rows, {kind: "unstaged", change: status_rows__item.change, path: status_rows__item.path, label: "unstaged  " + status_rows__item.change + "  " + status_rows__item.path})
+        end
+        for each status_rows__path in status_rows__current.untracked
+            set status_rows__rows to push(status_rows__rows, {kind: "untracked", change: "added", path: status_rows__path, label: "untracked " + status_rows__path})
+        end
+        give back status_rows__rows
+    end
+
+    to rebase_lines_for(rebase_lines_for__repo, rebase_lines_for__state)
+        if rebase_lines_for__state.mode is "rebase" then
+            if length(rebase_lines_for__state.pending_rebase_todo) > 0 then
+                give back rebase_lines_for__state.pending_rebase_todo
+            end
+            set rebase_lines_for__generated to default_todo(rebase_lines_for__repo, rebase_lines_for__state.pending_rebase_base)
+            if trim(rebase_lines_for__generated) is "" then
+                give back []
+            end
+            give back text.split(rebase_lines_for__generated, "\n")
+        end
+        if is_record(rebase_lines_for__repo.rebase) then
+            if rebase_lines_for__repo.rebase.active is yes then
+                set rebase_lines_for__lines to []
+                for each rebase_lines_for__command in rebase_lines_for__repo.rebase.todo
+                    set rebase_lines_for__lines to push(rebase_lines_for__lines, rebase_lines_for__command.action + " " + short_id(rebase_lines_for__command.id) + " " + rebase_lines_for__command.message)
+                end
+                if length(rebase_lines_for__lines) is 0 then
+                    set rebase_lines_for__lines to push(rebase_lines_for__lines, "(rebase in progress)")
+                end
+                give back rebase_lines_for__lines
+            end
+        end
+        set rebase_lines_for__generated to default_todo(rebase_lines_for__repo, "")
+        if trim(rebase_lines_for__generated) is "" then
+            give back []
+        end
+        give back text.split(rebase_lines_for__generated, "\n")
+    end
+
+    to panel_count(panel_count__repo, panel_count__state, panel_count__panel)
+        if panel_count__panel is "status" then
+            give back length(status_rows(panel_count__repo))
+        end
+        if panel_count__panel is "commits" then
+            give back length(build_graph(panel_count__repo).nodes)
+        end
+        if panel_count__panel is "branches" then
+            give back length(list_branches(panel_count__repo))
+        end
+        give back length(rebase_lines_for(panel_count__repo, panel_count__state))
+    end
+
+    to clamp_index(clamp_index__index, clamp_index__count)
+        if clamp_index__count <= 0 then
+            give back 0
+        end
+        if clamp_index__index < 0 then
+            give back 0
+        end
+        if clamp_index__index >= clamp_index__count then
+            give back clamp_index__count - 1
+        end
+        give back clamp_index__index
+    end
+
+    to move_selection(move_selection__repo, move_selection__state, move_selection__delta)
+        set move_selection__count to panel_count(move_selection__repo, move_selection__state, move_selection__state.panel)
+        set move_selection__current to selected_for(move_selection__state, move_selection__state.panel)
+        set move_selection__state to set_selected(move_selection__state, move_selection__state.panel, clamp_index(move_selection__current + move_selection__delta, move_selection__count))
+        give back move_selection__state
+    end
+
+    to next_panel(next_panel__state, next_panel__direction)
+        set next_panel__current to 0
+        set next_panel__idx to 0
+        while next_panel__idx < length(PANELS)
+            if PANELS[next_panel__idx] is next_panel__state.panel then
+                set next_panel__current to next_panel__idx
+            end
+            set next_panel__idx to next_panel__idx + 1
+        end
+        set next_panel__next to next_panel__current + next_panel__direction
+        if next_panel__next < 0 then
+            set next_panel__next to length(PANELS) - 1
+        end
+        if next_panel__next >= length(PANELS) then
+            set next_panel__next to 0
+        end
+        set next_panel__state.panel to PANELS[next_panel__next]
+        set next_panel__state.offset to 0
+        give back next_panel__state
+    end
+
+    to toggle_help(toggle_help__state)
+        if toggle_help__state.show_help is yes then
+            set toggle_help__state.show_help to no
+        else
+            set toggle_help__state.show_help to yes
+        end
+        give back toggle_help__state
+    end
+
+    to stage_selected(stage_selected__repo, stage_selected__state)
+        set stage_selected__rows to status_rows(stage_selected__repo)
+        if length(stage_selected__rows) is 0 then
+            set stage_selected__state.message to "Nothing to stage."
+            give back {repo: stage_selected__repo, state: stage_selected__state, changed: no}
+        end
+        set stage_selected__idx to clamp_index(stage_selected__state.status_selected, length(stage_selected__rows))
+        set stage_selected__row to stage_selected__rows[stage_selected__idx]
+        if stage_selected__row.kind is "staged" then
+            set stage_selected__result to unstage_path(stage_selected__repo, stage_selected__row.path)
+            set stage_selected__state.message to "Unstaged " + stage_selected__row.path
+        else
+            set stage_selected__file to worktree_lookup(stage_selected__repo, stage_selected__row.path)
+            if stage_selected__file is nothing then
+                set stage_selected__result to stage_delete(stage_selected__repo, stage_selected__row.path)
+                set stage_selected__state.message to "Staged deletion of " + stage_selected__row.path
+            else
+                set stage_selected__result to stage_blob(stage_selected__repo, stage_selected__row.path, stage_selected__file.content, stage_selected__file.mode)
+                set stage_selected__state.message to "Staged " + stage_selected__row.path
+            end
+        end
+        if stage_selected__result.ok is no then
+            set stage_selected__state.message to stage_selected__result.message
+        end
+        give back {repo: stage_selected__result.repo, state: stage_selected__state, changed: stage_selected__result.ok}
+    end
+
+    to unstage_selected(unstage_selected__repo, unstage_selected__state)
+        set unstage_selected__rows to status_rows(unstage_selected__repo)
+        if length(unstage_selected__rows) is 0 then
+            set unstage_selected__state.message to "Nothing to unstage."
+            give back {repo: unstage_selected__repo, state: unstage_selected__state, changed: no}
+        end
+        set unstage_selected__idx to clamp_index(unstage_selected__state.status_selected, length(unstage_selected__rows))
+        set unstage_selected__row to unstage_selected__rows[unstage_selected__idx]
+        set unstage_selected__result to unstage_path(unstage_selected__repo, unstage_selected__row.path)
+        set unstage_selected__state.message to "Unstaged " + unstage_selected__row.path
+        if unstage_selected__result.ok is no then
+            set unstage_selected__state.message to unstage_selected__result.message
+        end
+        give back {repo: unstage_selected__result.repo, state: unstage_selected__state, changed: unstage_selected__result.ok}
+    end
+
+
+    to commit_from_line(commit_from_line__repo, commit_from_line__state, commit_from_line__message)
+        set commit_from_line__result to commit_index(commit_from_line__repo, commit_from_line__message, DEFAULT_AUTHOR, time.now().seconds)
+        if commit_from_line__result.ok is no then
+            set commit_from_line__state.message to commit_from_line__result.message
+            give back {repo: commit_from_line__result.repo, state: commit_from_line__state, changed: no}
+        end
+        set commit_from_line__state.mode to "normal"
+        set commit_from_line__state.message to "Committed " + short_id(commit_from_line__result.id) + "."
+        give back {repo: commit_from_line__result.repo, state: commit_from_line__state, changed: yes}
+    end
+
+    to amend_from_line(amend_from_line__repo, amend_from_line__state, amend_from_line__message)
+        set amend_from_line__result to amend_index(amend_from_line__repo, amend_from_line__message, DEFAULT_AUTHOR, time.now().seconds)
+        if amend_from_line__result.ok is no then
+            set amend_from_line__state.message to amend_from_line__result.message
+            give back {repo: amend_from_line__result.repo, state: amend_from_line__state, changed: no}
+        end
+        set amend_from_line__state.message to "Amended " + short_id(amend_from_line__result.replaced) + " as " + short_id(amend_from_line__result.id) + "."
+        give back {repo: amend_from_line__result.repo, state: amend_from_line__state, changed: yes}
+    end
+
+    to start_rebase_mode(start_rebase_mode__repo, start_rebase_mode__state, start_rebase_mode__base)
+        set start_rebase_mode__state.mode to "rebase"
+        set start_rebase_mode__state.pending_rebase_base to trim(start_rebase_mode__base)
+        set start_rebase_mode__state.pending_rebase_todo to []
+        set start_rebase_mode__state.message to "Rebase todo for base '" + start_rebase_mode__state.pending_rebase_base + "'. Type run to execute."
+        give back {repo: start_rebase_mode__repo, state: start_rebase_mode__state, changed: no}
+    end
+
+    to run_pending_rebase(run_pending_rebase__repo, run_pending_rebase__state)
+        set run_pending_rebase__todo to join(run_pending_rebase__state.pending_rebase_todo, "\n")
+        if trim(run_pending_rebase__todo) is "" then
+            set run_pending_rebase__todo to default_todo(run_pending_rebase__repo, run_pending_rebase__state.pending_rebase_base)
+        end
+        if trim(run_pending_rebase__todo) is "" then
+            set run_pending_rebase__state.message to "No commits to rebase."
+            give back {repo: run_pending_rebase__repo, state: run_pending_rebase__state, changed: no}
+        end
+        set run_pending_rebase__result to execute_rebase(run_pending_rebase__repo, run_pending_rebase__state.pending_rebase_base, run_pending_rebase__todo, "", DEFAULT_AUTHOR, time.now().seconds)
+        set run_pending_rebase__state.mode to "normal"
+        set run_pending_rebase__state.pending_rebase_todo to []
+        set run_pending_rebase__state.message to run_pending_rebase__result.message
+        give back {repo: run_pending_rebase__result.repo, state: run_pending_rebase__state, changed: run_pending_rebase__result.ok}
+    end
+
+    to normalize_key(normalize_key__raw)
+        if not is_text(normalize_key__raw) then
+            give back ""
+        end
+        if normalize_key__raw is " " then
+            give back "space"
+        end
+        give back trim(normalize_key__raw)
+    end
+
+    to apply_normal_key(apply_normal_key__repo, apply_normal_key__state, apply_normal_key__raw_key)
+        set apply_normal_key__key to normalize_key(apply_normal_key__raw_key)
+        if apply_normal_key__key is "" or apply_normal_key__key is "q" then
+            set apply_normal_key__state.running to no
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "?" or apply_normal_key__key is "h" then
+            set apply_normal_key__state to toggle_help(apply_normal_key__state)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "tab" then
+            set apply_normal_key__state to next_panel(apply_normal_key__state, 1)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "backtab" or apply_normal_key__key is "shift-tab" then
+            set apply_normal_key__state to next_panel(apply_normal_key__state, -1)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "j" or apply_normal_key__key is "down" then
+            set apply_normal_key__state to move_selection(apply_normal_key__repo, apply_normal_key__state, 1)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "k" or apply_normal_key__key is "up" then
+            set apply_normal_key__state to move_selection(apply_normal_key__repo, apply_normal_key__state, -1)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "g" or apply_normal_key__key is "home" then
+            set apply_normal_key__state to set_selected(apply_normal_key__state, apply_normal_key__state.panel, 0)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "G" or apply_normal_key__key is "end" then
+            set apply_normal_key__count to panel_count(apply_normal_key__repo, apply_normal_key__state, apply_normal_key__state.panel)
+            set apply_normal_key__state to set_selected(apply_normal_key__state, apply_normal_key__state.panel, clamp_index(apply_normal_key__count - 1, apply_normal_key__count))
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "next" or apply_normal_key__key is "pagedown" or apply_normal_key__key is "pgdn" then
+            set apply_normal_key__state to move_selection(apply_normal_key__repo, apply_normal_key__state, apply_normal_key__state.page_size)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "prev" or apply_normal_key__key is "pageup" or apply_normal_key__key is "pgup" then
+            set apply_normal_key__state to move_selection(apply_normal_key__repo, apply_normal_key__state, 0 - apply_normal_key__state.page_size)
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is " " or apply_normal_key__key is "space" or apply_normal_key__key is "s" then
+            if apply_normal_key__state.panel is "status" then
+                give back stage_selected(apply_normal_key__repo, apply_normal_key__state)
+            end
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "u" then
+            if apply_normal_key__state.panel is "status" then
+                give back unstage_selected(apply_normal_key__repo, apply_normal_key__state)
+            end
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "a" then
+            set apply_normal_key__result to stage_all(apply_normal_key__repo)
+            set apply_normal_key__state.message to "Staged " + to_text(apply_normal_key__result.count) + " files."
+            if apply_normal_key__result.ok is no then
+                set apply_normal_key__state.message to apply_normal_key__result.message
+            end
+            give back {repo: apply_normal_key__result.repo, state: apply_normal_key__state, changed: apply_normal_key__result.ok}
+        end
+        if apply_normal_key__key is "U" then
+            set apply_normal_key__result to unstage_all(apply_normal_key__repo)
+            set apply_normal_key__state.message to "Unstaged all files."
+            give back {repo: apply_normal_key__result.repo, state: apply_normal_key__state, changed: apply_normal_key__result.ok}
+        end
+        if apply_normal_key__key is "C" then
+            set apply_normal_key__state.mode to "commit"
+            set apply_normal_key__state.message to "Commit mode: type a message and press enter."
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "R" then
+            set apply_normal_key__state.mode to "rebase"
+            set apply_normal_key__state.pending_rebase_base to ""
+            set apply_normal_key__state.pending_rebase_todo to []
+            set apply_normal_key__state.message to "Rebase mode: add pick/reword/edit/squash/fixup/drop lines, then run."
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "c" then
+            set apply_normal_key__state.message to ""
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        if apply_normal_key__key is "r" then
+            set apply_normal_key__state.message to "Refreshed."
+            give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+        end
+        set apply_normal_key__state.message to "Unknown key: " + apply_normal_key__key
+        give back {repo: apply_normal_key__repo, state: apply_normal_key__state, changed: no}
+    end
+
+    to apply_line(apply_line__repo, apply_line__state, apply_line__raw_line)
+        set apply_line__line to trim(apply_line__raw_line)
+        if apply_line__state.mode is "commit" then
+            if apply_line__line is "" or apply_line__line is "cancel" then
+                set apply_line__state.mode to "normal"
+                set apply_line__state.message to "Commit cancelled."
+                give back {repo: apply_line__repo, state: apply_line__state, changed: no}
+            end
+            give back commit_from_line(apply_line__repo, apply_line__state, apply_line__line)
+        end
+        if apply_line__state.mode is "rebase" then
+            if apply_line__line is "run" then
+                give back run_pending_rebase(apply_line__repo, apply_line__state)
+            end
+            if apply_line__line is "abort" then
+                set apply_line__result to rebase_abort(apply_line__repo)
+                set apply_line__state.mode to "normal"
+                set apply_line__state.pending_rebase_todo to []
+                set apply_line__state.message to apply_line__result.message
+                give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+            end
+            if apply_line__line is "cancel" then
+                set apply_line__state.mode to "normal"
+                set apply_line__state.pending_rebase_todo to []
+                set apply_line__state.message to "Rebase cancelled."
+                give back {repo: apply_line__repo, state: apply_line__state, changed: no}
+            end
+            if apply_line__line is not "" then
+                set apply_line__state.pending_rebase_todo to push(apply_line__state.pending_rebase_todo, apply_line__line)
+                set apply_line__state.message to "Added rebase line (" + to_text(length(apply_line__state.pending_rebase_todo)) + ")."
+            end
+            give back {repo: apply_line__repo, state: apply_line__state, changed: no}
+        end
+        if starts_with(apply_line__line, "commit ") then
+            give back commit_from_line(apply_line__repo, apply_line__state, after_first_space(apply_line__line))
+        end
+        if apply_line__line is "commit" then
+            set apply_line__state.mode to "commit"
+            set apply_line__state.message to "Commit mode: type a message and press enter."
+            give back {repo: apply_line__repo, state: apply_line__state, changed: no}
+        end
+        if starts_with(apply_line__line, "amend ") then
+            give back amend_from_line(apply_line__repo, apply_line__state, after_first_space(apply_line__line))
+        end
+        if apply_line__line is "amend" then
+            set apply_line__state.message to "Amend needs a message: amend MESSAGE"
+            give back {repo: apply_line__repo, state: apply_line__state, changed: no}
+        end
+        if starts_with(apply_line__line, "rebase ") then
+            give back start_rebase_mode(apply_line__repo, apply_line__state, after_first_space(apply_line__line))
+        end
+        if apply_line__line is "rebase" then
+            give back start_rebase_mode(apply_line__repo, apply_line__state, "")
+        end
+        if starts_with(apply_line__line, "stage ") then
+            set apply_line__path to after_first_space(apply_line__line)
+            set apply_line__result to stage_file(apply_line__repo, apply_line__path)
+            set apply_line__state.message to "Staged " + apply_line__path
+            if apply_line__result.ok is no then
+                set apply_line__state.message to apply_line__result.message
+            end
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if starts_with(apply_line__line, "unstage ") then
+            set apply_line__path to after_first_space(apply_line__line)
+            set apply_line__result to unstage_path(apply_line__repo, apply_line__path)
+            set apply_line__state.message to "Unstaged " + apply_line__path
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if apply_line__line is "stage-all" then
+            set apply_line__result to stage_all(apply_line__repo)
+            set apply_line__state.message to "Staged " + to_text(apply_line__result.count) + " files."
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if apply_line__line is "unstage-all" then
+            set apply_line__result to unstage_all(apply_line__repo)
+            set apply_line__state.message to "Unstaged all files."
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if starts_with(apply_line__line, "branch ") then
+            set apply_line__result to create_branch(apply_line__repo, after_first_space(apply_line__line))
+            set apply_line__state.message to "Created branch " + after_first_space(apply_line__line)
+            if apply_line__result.ok is no then
+                set apply_line__state.message to apply_line__result.message
+            end
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if apply_line__line is "branch-delete" then
+            set apply_line__state.message to "Branch delete needs a name: branch-delete NAME"
+            give back {repo: apply_line__repo, state: apply_line__state, changed: no}
+        end
+        if starts_with(apply_line__line, "branch-delete ") then
+            set apply_line__result to delete_branch(apply_line__repo, after_first_space(apply_line__line), no)
+            set apply_line__state.message to "Deleted branch " + after_first_space(apply_line__line)
+            if apply_line__result.ok is no then
+                set apply_line__state.message to apply_line__result.message
+            end
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if starts_with(apply_line__line, "checkout ") then
+            set apply_line__result to checkout_ref(apply_line__repo, after_first_space(apply_line__line))
+            set apply_line__state.message to "Checked out " + after_first_space(apply_line__line)
+            if apply_line__result.ok is no then
+                set apply_line__state.message to apply_line__result.message
+            end
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if apply_line__line is "continue" then
+            set apply_line__result to rebase_continue(apply_line__repo)
+            set apply_line__state.message to apply_line__result.message
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        if apply_line__line is "abort" then
+            set apply_line__result to rebase_abort(apply_line__repo)
+            set apply_line__state.message to apply_line__result.message
+            give back {repo: apply_line__result.repo, state: apply_line__state, changed: apply_line__result.ok}
+        end
+        give back apply_normal_key(apply_line__repo, apply_line__state, apply_line__raw_line)
+    end
+
+    to apply_key(apply_key__repo, apply_key__state, apply_key__raw_key)
+        if apply_key__state.mode is "commit" or apply_key__state.mode is "rebase" then
+            give back apply_line(apply_key__repo, apply_key__state, apply_key__raw_key)
+        end
+        give back apply_normal_key(apply_key__repo, apply_key__state, apply_key__raw_key)
+    end
+
+
+    // ---- diff preview -------------------------------------------------------
+
+    to line_diff(line_diff__old_text, line_diff__new_text)
+        set line_diff__old_lines to []
+        if line_diff__old_text is not "" then
+            set line_diff__old_lines to text.split(line_diff__old_text, "\n")
+        end
+        set line_diff__new_lines to []
+        if line_diff__new_text is not "" then
+            set line_diff__new_lines to text.split(line_diff__new_text, "\n")
+        end
+        set line_diff__lines to []
+        set line_diff__idx to 0
+        while line_diff__idx < length(line_diff__old_lines) or line_diff__idx < length(line_diff__new_lines)
+            set line_diff__old_line to ""
+            if line_diff__idx < length(line_diff__old_lines) then
+                set line_diff__old_line to line_diff__old_lines[line_diff__idx]
+            end
+            set line_diff__new_line to ""
+            if line_diff__idx < length(line_diff__new_lines) then
+                set line_diff__new_line to line_diff__new_lines[line_diff__idx]
+            end
+            if line_diff__old_line is not line_diff__new_line then
+                if line_diff__idx < length(line_diff__old_lines) then
+                    set line_diff__lines to push(line_diff__lines, "- " + line_diff__old_line)
+                end
+                if line_diff__idx < length(line_diff__new_lines) then
+                    set line_diff__lines to push(line_diff__lines, "+ " + line_diff__new_line)
+                end
+            end
+            set line_diff__idx to line_diff__idx + 1
+        end
+        give back line_diff__lines
+    end
+
+    to diff_for_path(diff_for_path__repo, diff_for_path__path)
+        set diff_for_path__old_text to ""
+        set diff_for_path__new_text to ""
+        set diff_for_path__head to head_commit(diff_for_path__repo)
+        if diff_for_path__head.id is not nothing then
+            set diff_for_path__read to read_commit(diff_for_path__repo, diff_for_path__head.id)
+            if diff_for_path__read.ok is yes then
+                set diff_for_path__flat to flatten_tree(diff_for_path__repo, diff_for_path__read.commit.tree)
+                if diff_for_path__flat.ok is yes then
+                    for each diff_for_path__entry in diff_for_path__flat.entries
+                        if diff_for_path__entry.path is diff_for_path__path then
+                            set diff_for_path__blob to read_blob(diff_for_path__repo, diff_for_path__entry.id)
+                            if diff_for_path__blob.ok is yes then
+                                set diff_for_path__old_text to diff_for_path__blob.content
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        set diff_for_path__file to worktree_lookup(diff_for_path__repo, diff_for_path__path)
+        if diff_for_path__file is not nothing then
+            set diff_for_path__new_text to diff_for_path__file.content
+        else
+            set diff_for_path__index_entry to index_lookup(diff_for_path__repo, diff_for_path__path)
+            if diff_for_path__index_entry is not nothing then
+                set diff_for_path__blob to read_blob(diff_for_path__repo, diff_for_path__index_entry.id)
+                if diff_for_path__blob.ok is yes then
+                    set diff_for_path__new_text to diff_for_path__blob.content
+                end
+            end
+        end
+        give back line_diff(diff_for_path__old_text, diff_for_path__new_text)
+    end
+
+    // ---- TUI rendering ------------------------------------------------------
+
+    to render_status_panel(render_status_panel__repo, render_status_panel__state)
+        set render_status_panel__rows to status_rows(render_status_panel__repo)
+        set render_status_panel__lines to []
+        if length(render_status_panel__rows) is 0 then
+            set render_status_panel__lines to push(render_status_panel__lines, "  (clean) nothing to stage")
+            give back render_status_panel__lines
+        end
+        set render_status_panel__selected to clamp_index(render_status_panel__state.status_selected, length(render_status_panel__rows))
+        set render_status_panel__idx to 0
+        for each render_status_panel__row in render_status_panel__rows
+            set render_status_panel__marker to "  "
+            if render_status_panel__idx is render_status_panel__selected then
+                set render_status_panel__marker to "> "
+            end
+            set render_status_panel__lines to push(render_status_panel__lines, render_status_panel__marker + render_status_panel__row.label)
+            set render_status_panel__idx to render_status_panel__idx + 1
+        end
+        set render_status_panel__current to render_status_panel__rows[render_status_panel__selected]
+        set render_status_panel__diff to diff_for_path(render_status_panel__repo, render_status_panel__current.path)
+        set render_status_panel__lines to push(render_status_panel__lines, "")
+        set render_status_panel__lines to push(render_status_panel__lines, "--- diff: " + render_status_panel__current.path + " ---")
+        if length(render_status_panel__diff) is 0 then
+            set render_status_panel__lines to push(render_status_panel__lines, "  (no textual changes)")
+        else
+            set render_status_panel__shown to 0
+            for each render_status_panel__diff_line in render_status_panel__diff
+                if render_status_panel__shown < 8 then
+                    set render_status_panel__lines to push(render_status_panel__lines, "  " + render_status_panel__diff_line)
+                    set render_status_panel__shown to render_status_panel__shown + 1
+                end
+            end
+        end
+        give back render_status_panel__lines
+    end
+
+    to render_commits_panel(render_commits_panel__repo, render_commits_panel__state)
+        set render_commits_panel__graph to build_graph(render_commits_panel__repo)
+        set render_commits_panel__lines to []
+        if length(render_commits_panel__graph.nodes) is 0 then
+            set render_commits_panel__lines to push(render_commits_panel__lines, "  (no commits)")
+            give back render_commits_panel__lines
+        end
+        set render_commits_panel__selected to clamp_index(render_commits_panel__state.commit_selected, length(render_commits_panel__graph.nodes))
+        set render_commits_panel__idx to 0
+        for each render_commits_panel__node in render_commits_panel__graph.nodes
+            set render_commits_panel__marker to "  "
+            if render_commits_panel__idx is render_commits_panel__selected then
+                set render_commits_panel__marker to "> "
+            end
+            set render_commits_panel__tail to render_commits_panel__node.short
+            if length(render_commits_panel__node.branches) > 0 then
+                set render_commits_panel__tail to render_commits_panel__tail + " (" + join(render_commits_panel__node.branches, ", ") + ")"
+            end
+            if render_commits_panel__node.head is yes and length(render_commits_panel__node.branches) is 0 then
+                set render_commits_panel__tail to render_commits_panel__tail + " (HEAD)"
+            end
+            set render_commits_panel__lines to push(render_commits_panel__lines, render_commits_panel__marker + render_commits_panel__node.graph + render_commits_panel__tail + " " + render_commits_panel__node.subject)
+            set render_commits_panel__idx to render_commits_panel__idx + 1
+        end
+        set render_commits_panel__current to render_commits_panel__graph.nodes[render_commits_panel__selected]
+        set render_commits_panel__lines to push(render_commits_panel__lines, "")
+        set render_commits_panel__lines to push(render_commits_panel__lines, "--- commit " + render_commits_panel__current.short + " ---")
+        set render_commits_panel__lines to push(render_commits_panel__lines, "  parents: " + join(render_commits_panel__current.parents, " "))
+        set render_commits_panel__lines to push(render_commits_panel__lines, "  tree:    " + short_id(render_commits_panel__current.tree))
+        set render_commits_panel__lines to push(render_commits_panel__lines, "  subject: " + render_commits_panel__current.subject)
+        give back render_commits_panel__lines
+    end
+
+    to render_branches_panel(render_branches_panel__repo, render_branches_panel__state)
+        set render_branches_panel__branches to list_branches(render_branches_panel__repo)
+        set render_branches_panel__lines to []
+        if length(render_branches_panel__branches) is 0 then
+            set render_branches_panel__lines to push(render_branches_panel__lines, "  (no branches)")
+            give back render_branches_panel__lines
+        end
+        set render_branches_panel__selected to clamp_index(render_branches_panel__state.branch_selected, length(render_branches_panel__branches))
+        set render_branches_panel__idx to 0
+        for each render_branches_panel__branch in render_branches_panel__branches
+            set render_branches_panel__marker to "  "
+            if render_branches_panel__idx is render_branches_panel__selected then
+                set render_branches_panel__marker to "> "
+            end
+            set render_branches_panel__current_mark to " "
+            if render_branches_panel__branch.head is yes then
+                set render_branches_panel__current_mark to "*"
+            end
+            set render_branches_panel__lines to push(render_branches_panel__lines, render_branches_panel__marker + render_branches_panel__current_mark + " " + render_branches_panel__branch.name + "  " + render_branches_panel__branch.short)
+            set render_branches_panel__idx to render_branches_panel__idx + 1
+        end
+        give back render_branches_panel__lines
+    end
+
+    to render_rebase_panel(render_rebase_panel__repo, render_rebase_panel__state)
+        set render_rebase_panel__lines to []
+        set render_rebase_panel__state_info to render_rebase_panel__repo.rebase
+        if is_record(render_rebase_panel__state_info) then
+            if render_rebase_panel__state_info.active is yes then
+                set render_rebase_panel__lines to push(render_rebase_panel__lines, "  rebase in progress on " + render_rebase_panel__state_info.ref)
+                set render_rebase_panel__lines to push(render_rebase_panel__lines, "  base   " + short_id(render_rebase_panel__state_info.base))
+                set render_rebase_panel__lines to push(render_rebase_panel__lines, "  head   " + short_id(render_rebase_panel__state_info.head))
+                if render_rebase_panel__state_info.paused is yes then
+                    set render_rebase_panel__lines to push(render_rebase_panel__lines, "  paused after edit; type continue or abort")
+                end
+                for each render_rebase_panel__command in render_rebase_panel__state_info.todo
+                    set render_rebase_panel__lines to push(render_rebase_panel__lines, "    " + render_rebase_panel__command.action + " " + short_id(render_rebase_panel__command.id) + " " + render_rebase_panel__command.message)
+                end
+                give back render_rebase_panel__lines
+            end
+        end
+        set render_rebase_panel__base to ""
+        if render_rebase_panel__state.mode is "rebase" then
+            set render_rebase_panel__base to render_rebase_panel__state.pending_rebase_base
+        end
+        set render_rebase_panel__lines to push(render_rebase_panel__lines, "  base: '" + render_rebase_panel__base + "'  (type 'rebase BASE' to change)")
+        set render_rebase_panel__todo_lines to rebase_lines_for(render_rebase_panel__repo, render_rebase_panel__state)
+        if length(render_rebase_panel__todo_lines) is 0 then
+            set render_rebase_panel__lines to push(render_rebase_panel__lines, "  (no commits in range)")
+        else
+            set render_rebase_panel__idx to 0
+            for each render_rebase_panel__todo_line in render_rebase_panel__todo_lines
+                set render_rebase_panel__marker to "  "
+                if render_rebase_panel__state.mode is "rebase" and render_rebase_panel__idx is clamp_index(render_rebase_panel__state.rebase_selected, length(render_rebase_panel__todo_lines)) then
+                    set render_rebase_panel__marker to "> "
+                end
+                set render_rebase_panel__lines to push(render_rebase_panel__lines, render_rebase_panel__marker + render_rebase_panel__todo_line)
+                set render_rebase_panel__idx to render_rebase_panel__idx + 1
+            end
+        end
+        set render_rebase_panel__lines to push(render_rebase_panel__lines, "  actions: pick reword edit squash fixup drop | run | abort")
+        give back render_rebase_panel__lines
+    end
+
+    to help_lines()
+        give back ["Keys: tab panel, j/k move, g/end first/last, space stage, u unstage", "      a stage all, U unstage all, C commit, R rebase, r refresh", "      h/? help, c clear message, q quit. Commands: commit MSG, amend MSG, rebase BASE, run, abort", "      stage PATH, unstage PATH, branch NAME, branch-delete NAME, checkout NAME, fsck, continue"]
+    end
+
+    to panel_tabs(panel_tabs__state)
+        set panel_tabs__parts to []
+        for each panel_tabs__panel in PANELS
+            if panel_tabs__panel is panel_tabs__state.panel then
+                set panel_tabs__parts to push(panel_tabs__parts, "[" + panel_tabs__panel + "]")
+            else
+                set panel_tabs__parts to push(panel_tabs__parts, " " + panel_tabs__panel + " ")
+            end
+        end
+        give back join(panel_tabs__parts, " ")
+    end
+
+    to render_screen(render_screen__repo, render_screen__state)
+        set render_screen__current to status(render_screen__repo)
+        set render_screen__graph to build_graph(render_screen__repo)
+        set render_screen__lines to []
+        set render_screen__header to APP_NAME + " v" + APP_VERSION + "  " + head_ref(render_screen__repo) + "  " + short_id(render_screen__current.head)
+        set render_screen__header to render_screen__header + "  staged=" + to_text(length(render_screen__current.staged))
+        set render_screen__header to render_screen__header + " unstaged=" + to_text(length(render_screen__current.unstaged))
+        set render_screen__header to render_screen__header + " untracked=" + to_text(length(render_screen__current.untracked))
+        set render_screen__lines to push(render_screen__lines, fit(render_screen__header, render_screen__state.width))
+        set render_screen__lines to push(render_screen__lines, fit(panel_tabs(render_screen__state) + "  commits=" + to_text(length(render_screen__graph.nodes)), render_screen__state.width))
+        if render_screen__state.panel is "status" then
+            for each render_screen__line in render_status_panel(render_screen__repo, render_screen__state)
+                set render_screen__lines to push(render_screen__lines, fit(render_screen__line, render_screen__state.width))
+            end
+        else if render_screen__state.panel is "commits" then
+            for each render_screen__line in render_commits_panel(render_screen__repo, render_screen__state)
+                set render_screen__lines to push(render_screen__lines, fit(render_screen__line, render_screen__state.width))
+            end
+        else if render_screen__state.panel is "branches" then
+            for each render_screen__line in render_branches_panel(render_screen__repo, render_screen__state)
+                set render_screen__lines to push(render_screen__lines, fit(render_screen__line, render_screen__state.width))
+            end
+        else
+            for each render_screen__line in render_rebase_panel(render_screen__repo, render_screen__state)
+                set render_screen__lines to push(render_screen__lines, fit(render_screen__line, render_screen__state.width))
+            end
+        end
+        if render_screen__state.show_help is yes then
+            set render_screen__lines to push(render_screen__lines, fit("", render_screen__state.width))
+            for each render_screen__help_line in help_lines()
+                set render_screen__lines to push(render_screen__lines, fit(render_screen__help_line, render_screen__state.width))
+            end
+        end
+        set render_screen__status_text to render_screen__state.message
+        if render_screen__state.mode is "commit" then
+            set render_screen__status_text to "COMMIT> " + render_screen__state.message
+        else if render_screen__state.mode is "rebase" then
+            set render_screen__status_text to "REBASE> " + render_screen__state.message
+        end
+        set render_screen__lines to push(render_screen__lines, fit("  " + render_screen__status_text, render_screen__state.width))
+        give back join(render_screen__lines, "\n")
+    end
+
+    // ---- formatting for the CLI ---------------------------------------------
+
+    to format_status(format_status__repo)
+        set format_status__current to status(format_status__repo)
+        set format_status__lines to []
+        for each format_status__item in format_status__current.staged
+            set format_status__lines to push(format_status__lines, "staged    " + format_status__item.change + "  " + format_status__item.path)
+        end
+        for each format_status__item in format_status__current.unstaged
+            set format_status__lines to push(format_status__lines, "unstaged  " + format_status__item.change + "  " + format_status__item.path)
+        end
+        for each format_status__path in format_status__current.untracked
+            set format_status__lines to push(format_status__lines, "untracked " + format_status__path)
+        end
+        if length(format_status__lines) is 0 then
+            set format_status__lines to push(format_status__lines, "working tree clean")
+        end
+        give back join(format_status__lines, "\n")
+    end
+
+    to format_branches(format_branches__repo)
+        set format_branches__branches to list_branches(format_branches__repo)
+        set format_branches__lines to []
+        for each format_branches__branch in format_branches__branches
+            set format_branches__marker to "  "
+            if format_branches__branch.head is yes then
+                set format_branches__marker to "* "
+            end
+            set format_branches__lines to push(format_branches__lines, format_branches__marker + format_branches__branch.name + "  " + format_branches__branch.short)
+        end
+        if length(format_branches__lines) is 0 then
+            set format_branches__lines to push(format_branches__lines, "(no branches)")
+        end
+        give back join(format_branches__lines, "\n")
+    end
+
+    to status_json(status_json__repo)
+        set status_json__current to status(status_json__repo)
+        give back json.stringify({head: status_json__current.head, branch: status_json__current.branch, staged: status_json__current.staged, unstaged: status_json__current.unstaged, untracked: status_json__current.untracked, clean: status_json__current.clean})
+    end
+
+    to graph_json(graph_json__repo)
+        set graph_json__graph to build_graph(graph_json__repo)
+        set graph_json__nodes to []
+        for each graph_json__node in graph_json__graph.nodes
+            set graph_json__nodes to push(graph_json__nodes, {id: graph_json__node.id, short: graph_json__node.short, subject: graph_json__node.subject, parents: graph_json__node.parents, branches: graph_json__node.branches, head: graph_json__node.head})
+        end
+        give back json.stringify({nodes: graph_json__nodes, summary: graph_json__graph.summary, missing: graph_json__graph.missing})
+    end
+
+    // ---- CLI ----------------------------------------------------------------
+
+    to usage()
+        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph                      Render the commit graph\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch-delete NAME [--force]     Delete a branch\n  checkout NAME                    Move HEAD to a branch or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit status or graph JSON\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+    end
+
+    to default_options()
+        give back {command: "tui", has_command: no, repo: ".", once: no, json: no, help: no, version: no, amend: no, force: no, message: "", author: DEFAULT_AUTHOR, base: "", todo_file: "", ref: "", page_size: DEFAULT_PAGE_SIZE, positional: [], unknown: [], errors: []}
+    end
+
+    to parse_value_option(parse_value_option__options, parse_value_option__name, parse_value_option__value)
+        if parse_value_option__name is "repo" then
+            set parse_value_option__options.repo to parse_value_option__value
+        else if parse_value_option__name is "message" then
+            set parse_value_option__options.message to parse_value_option__value
+        else if parse_value_option__name is "author" then
+            set parse_value_option__options.author to parse_value_option__value
+        else if parse_value_option__name is "base" then
+            set parse_value_option__options.base to parse_value_option__value
+        else if parse_value_option__name is "todo" then
+            set parse_value_option__options.todo_file to parse_value_option__value
+        else if parse_value_option__name is "ref" then
+            set parse_value_option__options.ref to parse_value_option__value
+        else if parse_value_option__name is "page-size" then
+            set parse_value_option__parsed to 0
+            try
+                set parse_value_option__parsed to to_number(parse_value_option__value)
+            catch error
+                set parse_value_option__parsed to 0
+            end
+            if parse_value_option__parsed <= 0 then
+                set parse_value_option__options.errors to push(parse_value_option__options.errors, "invalid value for --page-size: " + parse_value_option__value)
+            else
+                set parse_value_option__options.page_size to floor(parse_value_option__parsed)
+            end
+        else
+            set parse_value_option__options.unknown to push(parse_value_option__options.unknown, "--" + parse_value_option__name)
+        end
+        give back parse_value_option__options
+    end
+
+    to parse_args(parse_args__arguments)
+        set parse_args__options to default_options()
+        set parse_args__idx to 0
+        while parse_args__idx < length(parse_args__arguments)
+            set parse_args__token to parse_args__arguments[parse_args__idx]
+            if parse_args__token is "--help" or parse_args__token is "-h" then
+                set parse_args__options.help to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--version" then
+                set parse_args__options.version to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--once" then
+                set parse_args__options.once to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--json" then
+                set parse_args__options.json to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--amend" then
+                set parse_args__options.amend to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--force" or parse_args__token is "-f" then
+                set parse_args__options.force to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--repo" or parse_args__token is "-C" or parse_args__token is "--message" or parse_args__token is "-m" or parse_args__token is "--author" or parse_args__token is "--base" or parse_args__token is "--todo" or parse_args__token is "--ref" or parse_args__token is "--page-size" then
+                if parse_args__idx + 1 >= length(parse_args__arguments) then
+                    set parse_args__options.errors to push(parse_args__options.errors, parse_args__token + " needs a value")
+                    set parse_args__idx to parse_args__idx + 1
+                else
+                    set parse_args__name to text.slice(parse_args__token, 2, length(parse_args__token) - 2)
+                    if parse_args__token is "-C" then
+                        set parse_args__name to "repo"
+                    else if parse_args__token is "-m" then
+                        set parse_args__name to "message"
+                    end
+                    set parse_args__options to parse_value_option(parse_args__options, parse_args__name, parse_args__arguments[parse_args__idx + 1])
+                    set parse_args__idx to parse_args__idx + 2
+                end
+            else if starts_with(parse_args__token, "--") and text.contains(parse_args__token, "=") then
+                set parse_args__separator to text.index_of(parse_args__token, "=")
+                set parse_args__name to text.slice(parse_args__token, 2, parse_args__separator - 2)
+                set parse_args__value to text.slice(parse_args__token, parse_args__separator + 1, length(parse_args__token) - parse_args__separator - 1)
+                set parse_args__options to parse_value_option(parse_args__options, parse_args__name, parse_args__value)
+                set parse_args__idx to parse_args__idx + 1
+            else if starts_with(parse_args__token, "-") then
+                set parse_args__options.unknown to push(parse_args__options.unknown, parse_args__token)
+                set parse_args__idx to parse_args__idx + 1
+            else
+                if parse_args__options.has_command is no then
+                    set parse_args__options.command to lowercase(parse_args__token)
+                    set parse_args__options.has_command to yes
+                else
+                    set parse_args__options.positional to push(parse_args__options.positional, parse_args__token)
+                end
+                set parse_args__idx to parse_args__idx + 1
+            end
+        end
+        give back parse_args__options
+    end
+
+    to read_text_file(read_text_file__path)
+        if not files.exists(read_text_file__path) then
+            give back {ok: no, text: "", message: "File not found: " + read_text_file__path}
+        end
+        try
+            give back {ok: yes, text: files.read(read_text_file__path), message: ""}
+        catch error of Error read_text_file__problem
+            give back {ok: no, text: "", message: "Cannot read " + read_text_file__path + ": " + read_text_file__problem.message}
+        end
+    end
+
+    to run_cli(run_cli__options)
+        if run_cli__options.help is yes then
+            give back {ok: yes, output: usage(), changed: no, message: ""}
+        end
+        if run_cli__options.version is yes then
+            give back {ok: yes, output: APP_NAME + " " + APP_VERSION, changed: no, message: ""}
+        end
+        if length(run_cli__options.errors) > 0 then
+            give back {ok: no, output: "", changed: no, message: run_cli__options.errors[0]}
+        end
+        if length(run_cli__options.unknown) > 0 then
+            give back {ok: no, output: "", changed: no, message: "Unknown option: " + run_cli__options.unknown[0]}
+        end
+        if run_cli__options.command is "init" then
+            set run_cli__target to run_cli__options.repo
+            if length(run_cli__options.positional) > 0 then
+                set run_cli__target to run_cli__options.positional[0]
+            end
+            set run_cli__created to init_repo(run_cli__target)
+            if run_cli__created.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__created.message}
+            end
+            if run_cli__created.created is yes then
+                set run_cli__saved to save_repo(run_cli__created.repo)
+                give back {ok: run_cli__saved.ok, output: "Initialized app-lazygit repository at " + run_cli__target + ".", changed: yes, message: run_cli__saved.message}
+            end
+            give back {ok: yes, output: "Repository already exists at " + run_cli__target + ".", changed: no, message: ""}
+        end
+        set run_cli__loaded to load_repo(run_cli__options.repo)
+        if run_cli__loaded.ok is no then
+            give back {ok: no, output: "", changed: no, message: run_cli__loaded.message}
+        end
+        set run_cli__repo to run_cli__loaded.repo
+        set run_cli__command to run_cli__options.command
+        if run_cli__command is "status" then
+            if run_cli__options.json is yes then
+                give back {ok: yes, output: status_json(run_cli__repo), changed: no, message: ""}
+            end
+            give back {ok: yes, output: format_status(run_cli__repo), changed: no, message: ""}
+        end
+        if run_cli__command is "log" or run_cli__command is "graph" then
+            if run_cli__options.json is yes then
+                give back {ok: yes, output: graph_json(run_cli__repo), changed: no, message: ""}
+            end
+            give back {ok: yes, output: graph_text(run_cli__repo), changed: no, message: ""}
+        end
+        if run_cli__command is "stage" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "stage needs at least one path"}
+            end
+            set run_cli__last to nothing
+            for each run_cli__path in run_cli__options.positional
+                set run_cli__last to stage_file(run_cli__repo, run_cli__path)
+                if run_cli__last.ok is no then
+                    give back {ok: no, output: "", changed: no, message: run_cli__last.message}
+                end
+                set run_cli__repo to run_cli__last.repo
+            end
+            set run_cli__saved to save_repo(run_cli__repo)
+            give back {ok: run_cli__saved.ok, output: "Staged " + to_text(length(run_cli__options.positional)) + " paths.", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "unstage" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "unstage needs at least one path"}
+            end
+            for each run_cli__path in run_cli__options.positional
+                set run_cli__repo to unstage_path(run_cli__repo, run_cli__path).repo
+            end
+            set run_cli__saved to save_repo(run_cli__repo)
+            give back {ok: run_cli__saved.ok, output: "Unstaged " + to_text(length(run_cli__options.positional)) + " paths.", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "stage-all" then
+            set run_cli__result to stage_all(run_cli__repo)
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "Staged " + to_text(run_cli__result.count) + " files.", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "unstage-all" then
+            set run_cli__result to unstage_all(run_cli__repo)
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "Unstaged all files.", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "commit" then
+            if trim(run_cli__options.message) is "" then
+                give back {ok: no, output: "", changed: no, message: "commit needs -m MESSAGE"}
+            end
+            if run_cli__options.amend is yes then
+                set run_cli__result to amend_index(run_cli__repo, run_cli__options.message, run_cli__options.author, time.now().seconds)
+            else
+                set run_cli__result to commit_index(run_cli__repo, run_cli__options.message, run_cli__options.author, time.now().seconds)
+            end
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "[" + head_ref(run_cli__result.repo) + " " + short_id(run_cli__result.id) + "] " + first_line(run_cli__options.message), changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "branches" then
+            give back {ok: yes, output: format_branches(run_cli__repo), changed: no, message: ""}
+        end
+        if run_cli__command is "branch" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "branch needs a name"}
+            end
+            set run_cli__result to create_branch(run_cli__repo, run_cli__options.positional[0])
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "Created branch " + run_cli__options.positional[0] + ".", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "branch-delete" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "branch-delete needs a name"}
+            end
+            set run_cli__result to delete_branch(run_cli__repo, run_cli__options.positional[0], run_cli__options.force)
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "Deleted branch " + run_cli__options.positional[0] + ".", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "checkout" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "checkout needs a branch or commit"}
+            end
+            set run_cli__result to checkout_ref(run_cli__repo, run_cli__options.positional[0])
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "Checked out " + run_cli__result.head + ".", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "todo" then
+            if not is_blank_text(run_cli__options.base) then
+                set run_cli__base_resolved to resolve_prefix(run_cli__repo, run_cli__options.base)
+                if run_cli__base_resolved.ok is no then
+                    give back {ok: no, output: "", changed: no, message: run_cli__base_resolved.message}
+                end
+            end
+            set run_cli__generated to default_todo(run_cli__repo, run_cli__options.base)
+            give back {ok: yes, output: run_cli__generated, changed: no, message: ""}
+        end
+        if run_cli__command is "rebase" then
+            set run_cli__todo to ""
+            if run_cli__options.todo_file is not "" then
+                set run_cli__read_todo to read_text_file(run_cli__options.todo_file)
+                if run_cli__read_todo.ok is no then
+                    give back {ok: no, output: "", changed: no, message: run_cli__read_todo.message}
+                end
+                set run_cli__todo to run_cli__read_todo.text
+            else
+                set run_cli__todo to default_todo(run_cli__repo, run_cli__options.base)
+            end
+            set run_cli__result to execute_rebase(run_cli__repo, run_cli__options.base, run_cli__todo, run_cli__options.ref, run_cli__options.author, time.now().seconds)
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: run_cli__result.message, changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "continue" then
+            set run_cli__result to rebase_continue(run_cli__repo)
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__result.ok and run_cli__saved.ok, output: run_cli__result.message, changed: run_cli__result.ok, message: run_cli__saved.message}
+        end
+        if run_cli__command is "abort" then
+            set run_cli__result to rebase_abort(run_cli__repo)
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__result.ok and run_cli__saved.ok, output: run_cli__result.message, changed: run_cli__result.ok, message: run_cli__saved.message}
+        end
+        if run_cli__command is "fsck" then
+            set run_cli__checked to fsck_repo(run_cli__repo)
+            if run_cli__checked.ok is no then
+                give back {ok: no, output: join(run_cli__checked.issues, "\n"), changed: no, message: run_cli__checked.message}
+            end
+            give back {ok: yes, output: "Repository OK: " + to_text(run_cli__checked.objects) + " objects, " + to_text(run_cli__checked.refs) + " refs, " + to_text(run_cli__checked.index) + " index entries.", changed: no, message: ""}
+        end
+        if run_cli__command is "help" then
+            give back {ok: yes, output: usage(), changed: no, message: ""}
+        end
+        give back {ok: no, output: "", changed: no, message: "Unknown command '" + run_cli__command + "'. Try 'help'."}
+    end
+
+    to run_once(run_once__repo, run_once__options)
+        set run_once__state to initial_state(run_once__options.page_size)
+        if run_once__options.json is yes then
+            give back {ok: yes, output: json.stringify({status: json.parse(status_json(run_once__repo)), graph: json.parse(graph_json(run_once__repo))}), changed: no, message: ""}
+        end
+        give back {ok: yes, output: render_screen(run_once__repo, run_once__state), changed: no, message: ""}
+    end
+
+    to run_tui(run_tui__repo, run_tui__options)
+        set run_tui__state to initial_state(run_tui__options.page_size)
+        set run_tui__escape to bytes.text([27])
+        while run_tui__state.running is yes
+            say run_tui__escape + "[2J" + run_tui__escape + "[H" + render_screen(run_tui__repo, run_tui__state)
+            set run_tui__line to input()
+            set run_tui__result to apply_line(run_tui__repo, run_tui__state, run_tui__line)
+            set run_tui__repo to run_tui__result.repo
+            set run_tui__state to run_tui__result.state
+            if run_tui__result.changed is yes then
+                set run_tui__saved to save_repo(run_tui__repo)
+                if run_tui__saved.ok is no then
+                    set run_tui__state.message to run_tui__saved.message
+                end
+            end
+        end
+        give back {ok: yes, output: "Bye.", changed: no, message: ""}
+    end
+
+    to main(main__arguments)
+        set main__options to parse_args(main__arguments)
+        if main__options.help is yes then
+            say usage()
+            give back nothing
+        end
+        if main__options.version is yes then
+            say APP_NAME + " " + APP_VERSION
+            give back nothing
+        end
+        if length(main__options.errors) > 0 then
+            console.error("Error: " + main__options.errors[0])
+            give back nothing
+        end
+        if length(main__options.unknown) > 0 then
+            console.error("Unknown option: " + main__options.unknown[0])
+            console.error("Run with --help for usage.")
+            give back nothing
+        end
+        if main__options.command is "tui" then
+            set main__loaded to load_repo(main__options.repo)
+            if main__loaded.ok is no then
+                console.error("Error: " + main__loaded.message)
+                give back nothing
+            end
+            if main__options.once is yes or main__options.json is yes then
+                set main__rendered to run_once(main__loaded.repo, main__options)
+                if main__rendered.ok is yes then
+                    say main__rendered.output
+                else
+                    console.error("Error: " + main__rendered.message)
+                end
+                give back nothing
+            end
+            set main__ran to run_tui(main__loaded.repo, main__options)
+            say main__ran.output
+            give back nothing
+        end
+        set main__result to run_cli(main__options)
+        if main__result.ok is yes then
+            if trim(main__result.output) is not "" then
+                say main__result.output
+            end
+        else
+            console.error("Error: " + main__result.message)
+        end
+    end
+
+    export all
+end

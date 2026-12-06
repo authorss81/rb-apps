@@ -1,0 +1,4 @@
+[package]
+name = "app-lazygit"
+version = "0.1.0"
+description = "Terminal Git TUI with staging, commit graph and interactive rebase"
