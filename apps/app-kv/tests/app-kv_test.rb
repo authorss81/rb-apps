@@ -39,6 +39,18 @@ test "open_store treats a missing file as an empty store"
     expect opened.repaired to be no
     expect files.exists(path) to be no
 end
+test "open_store rejects non-text empty and whitespace-only paths"
+    import AppKv
+    set bad_type to AppKv.open_store(5)
+    expect bad_type.ok to be no
+    expect bad_type.message to be "Store path must be text."
+    set empty_path to AppKv.open_store("")
+    expect empty_path.ok to be no
+    expect empty_path.message to be "Store path must not be empty."
+    set blank_path to AppKv.open_store("   ")
+    expect blank_path.ok to be no
+    expect blank_path.message to be "Store path must not be empty."
+end
 test "put get has delete and overwrite persist across reopen"
     import AppKv
     set path to "tests/.app_kv_basic.wal"
@@ -100,6 +112,9 @@ test "keys entries and scan are sorted by key"
     expect found[0].key to be "a"
     expect found[1].key to be "aa"
     expect AppKv.scan(state, "z") to be []
+    expect AppKv.scan(state, 5) to be []
+    expect AppKv.scan(state, nothing) to be []
+    expect AppKv.scan(state, ["a"]) to be []
     files.delete(path)
 end
 test "values with newlines tabs and unicode survive a reopen"
@@ -115,6 +130,52 @@ test "values with newlines tabs and unicode survive a reopen"
     set reopened to AppKv.open_store(path)
     expect reopened.ok to be yes
     expect AppKv.get(reopened.state, "greeting").value to be value
+    files.delete(path)
+end
+test "empty values round trip through put get delete and reopen"
+    import AppKv
+    set path to "tests/.app_kv_empty_value.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    set stored to AppKv.put(state, "empty", "")
+    expect stored.ok to be yes
+    set state to stored.state
+    set found to AppKv.get(state, "empty")
+    expect found.ok to be yes
+    expect found.found to be yes
+    expect found.value to be ""
+    expect AppKv.key_exists(state, "empty") to be yes
+    set scanned to AppKv.scan(state, "")
+    expect length(scanned) to be 1
+    expect scanned[0].value to be ""
+    set reopened to AppKv.open_store(path)
+    expect reopened.ok to be yes
+    expect AppKv.get(reopened.state, "empty").found to be yes
+    expect AppKv.get(reopened.state, "empty").value to be ""
+    set deleted to AppKv.delete(reopened.state, "empty")
+    expect deleted.ok to be yes
+    expect deleted.existed to be yes
+    expect AppKv.get(AppKv.open_store(path).state, "empty").found to be no
+    files.delete(path)
+end
+test "the CLI stores reads and deletes empty values"
+    import AppKv
+    set path to "tests/.app_kv_cli_empty.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set stored to AppKv.run_command(path, ["put", "empty", ""])
+    expect stored.ok to be yes
+    expect stored.output to be "Stored empty."
+    set got to AppKv.run_command(path, ["get", "empty"])
+    expect got.ok to be yes
+    expect got.output to be ""
+    expect AppKv.run_command(path, ["has", "empty"]).output to be "yes"
+    expect AppKv.run_command(path, ["list"]).output to be "empty = "
+    expect AppKv.run_command(path, ["delete", "empty"]).output to be "Deleted empty."
+    expect AppKv.run_command(path, ["get", "empty"]).ok to be no
     files.delete(path)
 end
 test "transaction commit applies every operation atomically"
@@ -203,6 +264,53 @@ test "a torn tail is dropped and repaired so later appends survive"
     expect AppKv.get(reopened.state, "b").value to be "2"
     files.delete(path)
 end
+test "a WAL missing its final newline is repaired before the next append"
+    import AppKv
+    set path to "tests/.app_kv_no_final_newline.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set line to AppKv.format_record({v: 1, op: "put", seq: 1, key: "a", value: "1", gen: 0})
+    files.write(path, text.slice(line, 0, length(line) - 1))
+    expect ends_with(files.read(path), "\n") to be no
+    set opened to AppKv.open_store(path)
+    expect opened.ok to be yes
+    expect opened.repaired to be yes
+    expect opened.records to be 1
+    expect AppKv.get(opened.state, "a").value to be "1"
+    expect files.read(path) to be line
+    expect ends_with(files.read(path), "\n") to be yes
+    set state to AppKv.put(opened.state, "b", "2").state
+    expect state.next_seq to be 3
+    set reopened to AppKv.open_store(path)
+    expect reopened.repaired to be no
+    expect reopened.records to be 2
+    expect AppKv.get(reopened.state, "a").value to be "1"
+    expect AppKv.get(reopened.state, "b").value to be "2"
+    files.delete(path)
+end
+test "a whitespace-only WAL tail without a newline is normalized"
+    import AppKv
+    set path to "tests/.app_kv_trailing_space.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set line to AppKv.format_record({v: 1, op: "put", seq: 1, key: "a", value: "1", gen: 0})
+    files.write(path, line + "   ")
+    expect ends_with(files.read(path), "\n") to be no
+    set opened to AppKv.open_store(path)
+    expect opened.ok to be yes
+    expect opened.repaired to be yes
+    expect opened.records to be 1
+    expect AppKv.get(opened.state, "a").value to be "1"
+    expect files.read(path) to be line
+    set state to AppKv.put(opened.state, "b", "2").state
+    set reopened to AppKv.open_store(path)
+    expect reopened.repaired to be no
+    expect AppKv.get(reopened.state, "a").value to be "1"
+    expect AppKv.get(reopened.state, "b").value to be "2"
+    files.delete(path)
+end
 test "a corrupt middle record stops replay and preserves the valid prefix"
     import AppKv
     set path to "tests/.app_kv_corrupt_middle.wal"
@@ -239,6 +347,26 @@ test "a sequence gap is treated as a corrupt tail"
     expect AppKv.get(opened.state, "a").value to be "1"
     expect AppKv.key_exists(opened.state, "c") to be no
     expect files.read(path) to be first
+    files.delete(path)
+end
+test "a WAL whose first record does not start at sequence one is repaired"
+    import AppKv
+    set path to "tests/.app_kv_seq_start.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set second to AppKv.format_record({v: 1, op: "put", seq: 2, key: "b", value: "2"})
+    files.write(path, second)
+    set opened to AppKv.open_store(path)
+    expect opened.ok to be yes
+    expect opened.repaired to be yes
+    expect opened.dropped to be 1
+    expect opened.state.next_seq to be 1
+    expect AppKv.key_exists(opened.state, "b") to be no
+    expect files.read(path) to be ""
+    set state to AppKv.put(opened.state, "c", "3").state
+    set reopened to AppKv.open_store(path)
+    expect AppKv.get(reopened.state, "c").value to be "3"
     files.delete(path)
 end
 test "compaction keeps live values and collapses the log"
@@ -285,6 +413,37 @@ test "compacting an empty store writes an empty log"
     expect files.read(path) to be ""
     set reopened to AppKv.open_store(path)
     expect length(reopened.state.entries.entries) to be 0
+    files.delete(path)
+end
+test "compacting a store emptied by deletes preserves the epoch marker"
+    import AppKv
+    set path to "tests/.app_kv_compact_deleted.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    set state to AppKv.put(state, "a", "1").state
+    set state to AppKv.delete(state, "a").state
+    expect state.records to be 2
+    expect length(state.entries.entries) to be 0
+    set compacted to AppKv.compact(state)
+    expect compacted.ok to be yes
+    expect compacted.before_records to be 2
+    expect compacted.after_records to be 1
+    expect compacted.state.epoch to be 1
+    expect compacted.state.next_seq to be 2
+    expect length(compacted.state.entries.entries) to be 0
+    expect length(files.lines(path)) to be 1
+    set reopened to AppKv.open_store(path)
+    expect reopened.repaired to be no
+    expect reopened.state.epoch to be 1
+    expect length(reopened.state.entries.entries) to be 0
+    set state to AppKv.put(reopened.state, "b", "2").state
+    expect state.epoch to be 1
+    set final to AppKv.open_store(path)
+    expect final.state.epoch to be 1
+    expect AppKv.key_exists(final.state, "a") to be no
+    expect AppKv.get(final.state, "b").value to be "2"
     files.delete(path)
 end
 test "stats reports keys records sequence and recovery state"
@@ -349,19 +508,98 @@ test "run_command supports the full command line surface"
     expect AppKv.run_command(path, ["list"]).output to be "alpha = one\nbeta = two words"
     expect AppKv.run_command(path, ["scan", "al"]).output to be "alpha = one"
     expect contains(AppKv.run_command(path, ["stats"]).output, "keys: 2") to be yes
+    expect contains(AppKv.run_command(path, ["stats"]).output, "epoch: 0") to be yes
     set txn to AppKv.run_command(path, ["txn", "--put", "gamma", "3", "--delete", "alpha"])
     expect txn.ok to be yes
     expect txn.output to be "Committed 2 operation(s)."
+    expect txn.changed to be yes
+    set empty_txn to AppKv.run_command(path, ["txn"])
+    expect empty_txn.ok to be yes
+    expect empty_txn.output to be "Committed 0 operation(s)."
+    expect empty_txn.changed to be no
     expect AppKv.run_command(path, ["get", "alpha"]).ok to be no
     expect AppKv.run_command(path, ["get", "gamma"]).output to be "3"
     set compacted to AppKv.run_command(path, ["compact"])
     expect compacted.ok to be yes
     expect compacted.output to be "Compacted 3 records to 1."
+    expect contains(AppKv.run_command(path, ["stats"]).output, "epoch: 1") to be yes
     expect contains(AppKv.run_command(path, ["recover"]).output, "records: 1") to be yes
     expect contains(AppKv.run_command(path, ["help"]).output, "app-kv") to be yes
     expect AppKv.run_command(path, ["wat"]).ok to be no
     expect AppKv.run_command(path, ["put", "only-key"]).ok to be no
     files.delete(path)
+end
+test "commands that do not need the live store never repair or truncate it"
+    import AppKv
+    set path to "tests/.app_kv_cli_no_touch.wal"
+    set source_path to "tests/.app_kv_cli_no_touch_source.wal"
+    set backup_path to "tests/.app_kv_cli_no_touch.bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(source_path) then
+        files.delete(source_path)
+    end
+    if files.exists(backup_path) then
+        files.delete(backup_path)
+    end
+    set source to AppKv.open_store(source_path).state
+    set source to AppKv.put(source, "a", "1").state
+    expect AppKv.backup(source, backup_path).ok to be yes
+    files.write(path, "garbage record without a checksum\n")
+    set corrupt to files.read(path)
+    set help to AppKv.run_command(path, ["help"])
+    expect help.ok to be yes
+    expect contains(help.output, "app-kv") to be yes
+    expect files.read(path) to be corrupt
+    set info to AppKv.run_command(path, ["backup-info", backup_path])
+    expect info.ok to be yes
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["wat"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["put", "only-key"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["get"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["has"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["scan"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["backup"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["backup-info"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["restore"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["txn", "--bogus"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["getat", "a"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["getat", "a", "abc"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command(path, ["getat", "a", "1.5"]).ok to be no
+    expect files.read(path) to be corrupt
+    expect AppKv.run_command("tests", ["help"]).ok to be yes
+    files.delete(path)
+    files.delete(source_path)
+    files.delete(backup_path)
+end
+test "the CLI requires a value for --db and -f"
+    import AppKv
+    set missing to AppKv.parse_store_args(["--db"])
+    expect missing.ok to be no
+    expect missing.message to be "--db needs a path."
+    set missing_short to AppKv.parse_store_args(["-f"])
+    expect missing_short.ok to be no
+    expect missing_short.message to be "--db needs a path."
+    set parsed to AppKv.parse_store_args(["--db", "custom.wal", "put", "a", "1"])
+    expect parsed.ok to be yes
+    expect parsed.path to be "custom.wal"
+    expect parsed.args to be ["put", "a", "1"]
+    set defaults to AppKv.parse_store_args(["get", "a"])
+    expect defaults.ok to be yes
+    expect defaults.path to be AppKv.default_path()
+    expect defaults.args to be ["get", "a"]
 end
 test "a complete CLI session survives reopening the process"
     import AppKv

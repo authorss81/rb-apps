@@ -1,4 +1,4 @@
 [package]
 name = "app_kv"
 version = "0.1.0"
-description = "Embedded ACID key-value store with an append-only write-ahead log and crash recovery"
+description = "Embedded ACID key-value store with an append-only WAL, MVCC snapshot isolation, compaction, and online backup/restore"
