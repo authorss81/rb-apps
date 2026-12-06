@@ -22,6 +22,7 @@ module AppHttpd
     constant DEFAULT_IDLE_TIMEOUT to 75
     constant DEFAULT_REQUEST_TIMEOUT to 30
     constant DEFAULT_MAX_REQUESTS to 100
+    constant MAX_RANGES to 64
 
     // ---- small text helpers -------------------------------------------------
 
@@ -77,6 +78,24 @@ module AppHttpd
             set tb_size to length(tb_bytes)
         end
         give back bytes_text(take(tb_bytes, tb_size))
+    end
+
+    to take_bytes_checked(tbc_value, tbc_count)
+        set tbc_bytes to bytes_from_text(tbc_value)
+        set tbc_size to tbc_count
+        if tbc_size < 0 then
+            set tbc_size to 0
+        end
+        if tbc_size > length(tbc_bytes) then
+            set tbc_size to length(tbc_bytes)
+        end
+        set tbc_text to ""
+        try
+            set tbc_text to bytes_text(take(tbc_bytes, tbc_size))
+        catch error
+            give back {ok: no, text: "", message: "invalid body encoding"}
+        end
+        give back {ok: yes, text: tbc_text, message: ""}
     end
 
     to strip_cr(sc_line)
@@ -222,8 +241,12 @@ module AppHttpd
         set att_cut to att_slash
         if att_cut is nothing then
             set att_cut to att_question
-        else if att_question is not nothing and att_question < att_cut then
-            set att_cut to att_question
+        else
+            if att_question is not nothing then
+                if att_question < att_cut then
+                    set att_cut to att_question
+                end
+            end
         end
         if att_cut is nothing then
             give back "/"
@@ -249,6 +272,10 @@ module AppHttpd
         else if starts_with(pt_lower, "https://") then
             set pt_rest to slice_safe(pt_value, 8, length(pt_value) - 8)
             set pt_value to absolute_target_tail(pt_rest)
+        end
+        set pt_fragment to text.index_of(pt_value, "#")
+        if pt_fragment is not nothing then
+            set pt_value to slice_safe(pt_value, 0, pt_fragment)
         end
         set pt_question to text.index_of(pt_value, "?")
         set pt_raw_path to pt_value
@@ -397,6 +424,38 @@ module AppHttpd
         give back hv_result
     end
 
+    to header_join_values(hj_headers, hj_name)
+        give back join(header_values(hj_headers, hj_name), ", ")
+    end
+
+    to combined_range_header(crhs_headers)
+        set crhs_values to header_values(crhs_headers, "range")
+        if length(crhs_values) is 0 then
+            give back nothing
+        end
+        set crhs_first to trim(crhs_values[0])
+        if starts_with(lowercase(crhs_first), "bytes=") is no then
+            give back crhs_first
+        end
+        set crhs_body to slice_safe(crhs_first, 6, length(crhs_first) - 6)
+        set crhs_i to 1
+        while crhs_i < length(crhs_values)
+            set crhs_next to trim(crhs_values[crhs_i])
+            if starts_with(lowercase(crhs_next), "bytes=") then
+                set crhs_next to slice_safe(crhs_next, 6, length(crhs_next) - 6)
+            end
+            if crhs_next is not "" then
+                if crhs_body is "" then
+                    set crhs_body to crhs_next
+                else
+                    set crhs_body to crhs_body + "," + crhs_next
+                end
+            end
+            set crhs_i to crhs_i + 1
+        end
+        give back "bytes=" + crhs_body
+    end
+
     to header_tokens(ht_headers, ht_name)
         set ht_result to []
         for each ht_value in header_values(ht_headers, ht_name)
@@ -448,6 +507,22 @@ module AppHttpd
             if hcc_byte is 127 then
                 give back yes
             end
+        end
+        give back no
+    end
+
+    to has_bare_lf(hbl_value)
+        if not is_text(hbl_value) then
+            give back no
+        end
+        set hbl_i to 0
+        while hbl_i < length(hbl_value)
+            if char_at(hbl_value, hbl_i) is "\n" then
+                if hbl_i is 0 or char_at(hbl_value, hbl_i - 1) is not "\r" then
+                    give back yes
+                end
+            end
+            set hbl_i to hbl_i + 1
         end
         give back no
     end
@@ -571,7 +646,7 @@ module AppHttpd
             give back {ok: no, message: "invalid control character in request target"}
         end
         set pr_version to pr_tokens[2]
-        if not starts_with(pr_version, "HTTP/1.") then
+        if pr_version is not "HTTP/1.0" and pr_version is not "HTTP/1.1" then
             give back {ok: no, message: "unsupported HTTP version"}
         end
         give back {ok: yes, method: pr_method, target: pr_target, version: pr_version}
@@ -639,80 +714,172 @@ module AppHttpd
         give back hdl_result
     end
 
-    to decode_chunked(dc_text, dc_max)
+    to decode_chunked_limited(dc_text, dc_max, dc_max_header, dc_framing)
         set dc_pos to 0
         set dc_body to ""
         while yes
             set dc_remain to slice_safe(dc_text, dc_pos, length(dc_text) - dc_pos)
             set dc_newline to text.index_of(dc_remain, "\n")
             if dc_newline is nothing then
-                give back {ok: no, need_more: yes, oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk size"}
+                if is_number(dc_max_header) then
+                    if byte_length(dc_remain) > dc_max_header then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_pos, message: "chunk size line too large"}
+                    end
+                end
+                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk size"}
             end
             set dc_line_end to dc_pos + dc_newline
-            set dc_line to strip_cr(slice_safe(dc_text, dc_pos, dc_line_end - dc_pos))
+            if is_number(dc_max_header) then
+                if byte_length(slice_safe(dc_text, dc_pos, dc_line_end - dc_pos)) > dc_max_header then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_pos, message: "chunk size line too large"}
+                end
+            end
+            set dc_line_raw to slice_safe(dc_text, dc_pos, dc_line_end - dc_pos)
+            set dc_line_cr to ends_with(dc_line_raw, "\r")
+            if dc_framing is 4 then
+                if dc_line_cr is no then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "mixed line endings"}
+                end
+            else if dc_line_cr is yes then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "mixed line endings"}
+            end
+            set dc_line to strip_cr(dc_line_raw)
             set dc_semi to text.index_of(dc_line, ";")
             if dc_semi is not nothing then
                 set dc_line to slice_safe(dc_line, 0, dc_semi)
             end
             set dc_size to hex_to_number(trim(dc_line))
             if dc_size is nothing then
-                give back {ok: no, need_more: no, oversized: no, body: dc_body, consumed: dc_pos, message: "invalid chunk size"}
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "invalid chunk size"}
             end
             if is_number(dc_max) then
                 if byte_length(dc_body) + dc_size > dc_max then
-                    give back {ok: no, need_more: no, oversized: yes, body: dc_body, consumed: dc_pos, message: "payload too large"}
+                    give back {ok: no, need_more: no, oversized: yes, header_oversized: no, body: dc_body, consumed: dc_pos, message: "payload too large"}
                 end
             end
             set dc_data_start to dc_line_end + 1
             if dc_size is 0 then
                 set dc_trailer_pos to dc_data_start
+                set dc_trailer_start to dc_data_start
                 while yes
                     set dc_trailer_remain to slice_safe(dc_text, dc_trailer_pos, length(dc_text) - dc_trailer_pos)
                     set dc_trailer_newline to text.index_of(dc_trailer_remain, "\n")
                     if dc_trailer_newline is nothing then
-                        give back {ok: no, need_more: yes, oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "incomplete trailer"}
+                        if is_number(dc_max_header) then
+                            if byte_length(dc_trailer_remain) > dc_max_header then
+                                give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_trailer_pos, message: "trailer too large"}
+                            end
+                        end
+                        give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "incomplete trailer"}
                     end
                     set dc_trailer_end to dc_trailer_pos + dc_trailer_newline
-                    set dc_trailer_line to strip_cr(slice_safe(dc_text, dc_trailer_pos, dc_trailer_end - dc_trailer_pos))
+                    set dc_trailer_raw to slice_safe(dc_text, dc_trailer_pos, dc_trailer_end - dc_trailer_pos)
+                    set dc_trailer_cr to ends_with(dc_trailer_raw, "\r")
+                    if dc_framing is 4 then
+                        if dc_trailer_cr is no then
+                            give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "mixed line endings"}
+                        end
+                    else if dc_trailer_cr is yes then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "mixed line endings"}
+                    end
+                    set dc_trailer_line to strip_cr(dc_trailer_raw)
                     set dc_trailer_pos to dc_trailer_end + 1
+                    if is_number(dc_max_header) then
+                        if byte_length(slice_safe(dc_text, dc_trailer_start, dc_trailer_pos - dc_trailer_start)) > dc_max_header then
+                            give back {ok: no, need_more: no, oversized: no, header_oversized: yes, body: dc_body, consumed: dc_trailer_pos, message: "trailer too large"}
+                        end
+                    end
                     if trim(dc_trailer_line) is "" then
                         break
                     end
+                    set dc_trailer_first to char_at(dc_trailer_line, 0)
+                    if dc_trailer_first is " " or dc_trailer_first is "\t" then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "obsolete line folding in trailer"}
+                    end
+                    set dc_trailer_header to parse_header_line(dc_trailer_line)
+                    if dc_trailer_header.ok is no then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "invalid trailer header"}
+                    end
+                    set dc_trailer_name to lowercase(dc_trailer_header.header.name)
+                    if dc_trailer_name is "content-length" or dc_trailer_name is "transfer-encoding" or dc_trailer_name is "host" or dc_trailer_name is "connection" or dc_trailer_name is "trailer" then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos, message: "forbidden trailer header"}
+                    end
                 end
-                give back {ok: yes, need_more: no, oversized: no, body: dc_body, consumed: dc_trailer_pos}
+                give back {ok: yes, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_trailer_pos}
             end
             set dc_rest to slice_safe(dc_text, dc_data_start, length(dc_text) - dc_data_start)
             if byte_length(dc_rest) < dc_size then
-                give back {ok: no, need_more: yes, oversized: no, body: dc_body, consumed: dc_data_start, message: "incomplete chunk"}
+                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_data_start, message: "incomplete chunk"}
             end
-            set dc_chunk to take_bytes(dc_rest, dc_size)
+            set dc_chunk_result to take_bytes_checked(dc_rest, dc_size)
+            if dc_chunk_result.ok is no then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: dc_chunk_result.message}
+            end
+            set dc_chunk to dc_chunk_result.text
             set dc_body to dc_body + dc_chunk
             set dc_pos to dc_data_start + length(dc_chunk)
             if is_number(dc_max) then
                 if byte_length(dc_body) > dc_max then
-                    give back {ok: no, need_more: no, oversized: yes, body: dc_body, consumed: dc_pos, message: "payload too large"}
+                    give back {ok: no, need_more: no, oversized: yes, header_oversized: no, body: dc_body, consumed: dc_pos, message: "payload too large"}
                 end
             end
-            if slice_safe(dc_text, dc_pos, 2) is "\r\n" then
+            set dc_after to slice_safe(dc_text, dc_pos, length(dc_text) - dc_pos)
+            if dc_framing is 4 then
+                if length(dc_after) is 0 then
+                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk terminator"}
+                end
+                if length(dc_after) < 2 and char_at(dc_after, 0) is "\r" then
+                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk terminator"}
+                end
+                if slice_safe(dc_text, dc_pos, 2) is not "\r\n" then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "invalid chunk terminator"}
+                end
                 set dc_pos to dc_pos + 2
-            else if char_at(dc_text, dc_pos) is "\n" then
+            else
+                if length(dc_after) is 0 then
+                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "incomplete chunk terminator"}
+                end
+                if char_at(dc_text, dc_pos) is not "\n" then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dc_body, consumed: dc_pos, message: "invalid chunk terminator"}
+                end
                 set dc_pos to dc_pos + 1
             end
         end
     end
 
-    to parse_request_limited(pr_raw, pr_max_body)
+    to decode_chunked(dcw_text, dcw_max)
+        give back decode_chunked_limited(dcw_text, dcw_max, DEFAULT_MAX_HEADER_BYTES, 4)
+    end
+
+    to parse_request_bounded(pr_raw, pr_max_body, pr_max_header)
         if not is_text(pr_raw) then
-            give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "request is not text", fatal: yes}
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "request is not text", fatal: yes}
         end
         set pr_head to find_header_end(pr_raw)
         if pr_head.found is no then
-            give back {ok: no, need_more: yes, oversized: no, consumed: 0, request: nothing, message: "incomplete headers", fatal: no}
+            give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete headers", fatal: no}
+        end
+        if is_number(pr_max_header) then
+            set pr_header_block to slice_safe(pr_raw, 0, pr_head.index + pr_head.width)
+            if byte_length(pr_header_block) > pr_max_header then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+            end
         end
         set pr_header_text to slice_safe(pr_raw, 0, pr_head.index)
         set pr_bare_cr to text.replace(pr_header_text, "\r\n", "")
         if contains(pr_bare_cr, "\r") then
-            give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "bare carriage return", fatal: yes}
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "bare carriage return", fatal: yes}
+        end
+        set pr_mixed to no
+        if pr_head.width is 2 then
+            if contains(pr_header_text, "\r\n") then
+                set pr_mixed to yes
+            end
+        else if has_bare_lf(pr_header_text) is yes then
+            set pr_mixed to yes
+        end
+        if pr_mixed is yes then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "mixed line endings", fatal: yes}
         end
         set pr_lines to split_header_lines(pr_header_text)
         set pr_first to 0
@@ -720,11 +887,11 @@ module AppHttpd
             set pr_first to pr_first + 1
         end
         if pr_first >= length(pr_lines) then
-            give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "missing request line", fatal: yes}
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "missing request line", fatal: yes}
         end
         set pr_line_result to parse_request_line(pr_lines[pr_first])
         if pr_line_result.ok is no then
-            give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: pr_line_result.message, fatal: yes}
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: pr_line_result.message, fatal: yes}
         end
         set pr_headers to []
         set pr_i to pr_first + 1
@@ -733,11 +900,11 @@ module AppHttpd
             if trim(pr_line) is not "" then
                 set pr_first_char to char_at(pr_line, 0)
                 if pr_first_char is " " or pr_first_char is "\t" then
-                    give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "obsolete line folding", fatal: yes}
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "obsolete line folding", fatal: yes}
                 end
                 set pr_header_result to parse_header_line(pr_line)
                 if pr_header_result.ok is no then
-                    give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: pr_header_result.message, fatal: yes}
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: pr_header_result.message, fatal: yes}
                 end
                 set pr_headers to push(pr_headers, pr_header_result.header)
             end
@@ -754,10 +921,10 @@ module AppHttpd
                 for each pr_length_part in text.split(pr_length_header, ",")
                     set pr_length_number to parse_int(pr_length_part)
                     if pr_length_number is nothing then
-                        give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "invalid content-length", fatal: yes}
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid content-length", fatal: yes}
                     end
                     if pr_length_number < 0 then
-                        give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "invalid content-length", fatal: yes}
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid content-length", fatal: yes}
                     end
                     if pr_has_length is no then
                         set pr_length to pr_length_number
@@ -770,7 +937,7 @@ module AppHttpd
         if pr_has_length is yes then
             for each pr_length_number in pr_length_numbers
                 if pr_length_number is not pr_length then
-                    give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "conflicting content-length", fatal: yes}
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "conflicting content-length", fatal: yes}
                 end
             end
         end
@@ -787,38 +954,47 @@ module AppHttpd
             end
         end
         if length(pr_transfer_headers) > 0 and length(pr_transfer_tokens) is 0 then
-            give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
         end
         set pr_chunked to no
         if length(pr_transfer_tokens) > 0 then
             if pr_has_length is yes then
-                give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "conflicting content-length and transfer-encoding", fatal: yes}
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "conflicting content-length and transfer-encoding", fatal: yes}
             end
             set pr_chunked_count to 0
             for each pr_transfer_token in pr_transfer_tokens
                 if pr_transfer_token is not "chunked" then
-                    give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
                 end
                 set pr_chunked_count to pr_chunked_count + 1
             end
             if pr_chunked_count is not 1 then
-                give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
             end
             set pr_chunked to yes
         end
         if pr_chunked is yes then
-            set pr_decoded to decode_chunked(slice_safe(pr_raw, pr_body_start, length(pr_raw) - pr_body_start), pr_max_body)
+            set pr_decoded to decode_chunked_limited(slice_safe(pr_raw, pr_body_start, length(pr_raw) - pr_body_start), pr_max_body, pr_max_header, pr_head.width)
             if pr_decoded.ok is no then
-                give back {ok: no, need_more: pr_decoded.need_more, oversized: pr_decoded.oversized, consumed: 0, request: nothing, message: pr_decoded.message, fatal: pr_decoded.need_more is no}
+                give back {ok: no, need_more: pr_decoded.need_more, oversized: pr_decoded.oversized, header_oversized: pr_decoded.header_oversized, consumed: 0, request: nothing, message: pr_decoded.message, fatal: pr_decoded.need_more is no}
             end
             set pr_body to pr_decoded.body
             set pr_consumed to pr_body_start + pr_decoded.consumed
         else
+            if is_number(pr_max_body) and pr_has_length is yes then
+                if pr_length > pr_max_body then
+                    give back {ok: no, need_more: no, oversized: yes, header_oversized: no, consumed: 0, request: nothing, message: "payload too large", fatal: yes}
+                end
+            end
             set pr_remainder to slice_safe(pr_raw, pr_body_start, length(pr_raw) - pr_body_start)
             if byte_length(pr_remainder) < pr_length then
-                give back {ok: no, need_more: yes, oversized: no, consumed: 0, request: nothing, message: "incomplete body", fatal: no}
+                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete body", fatal: no}
             end
-            set pr_body to take_bytes(pr_remainder, pr_length)
+            set pr_body_result to take_bytes_checked(pr_remainder, pr_length)
+            if pr_body_result.ok is no then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: pr_body_result.message, fatal: yes}
+            end
+            set pr_body to pr_body_result.text
             set pr_consumed to pr_body_start + length(pr_body)
         end
         set pr_bad_host to no
@@ -832,18 +1008,22 @@ module AppHttpd
         end
         if pr_bad_host is yes then
             if target_has_parent(pr_line_result.target) is yes then
-                give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "forbidden target", fatal: yes}
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "forbidden target", fatal: yes}
             end
-            give back {ok: no, need_more: no, oversized: no, consumed: 0, request: nothing, message: "invalid host", fatal: yes}
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid host", fatal: yes}
         end
         set pr_target to parse_target(pr_line_result.target)
         set pr_query_params to parse_query(pr_target.query)
         set pr_request to {method: pr_line_result.method, target: pr_target.target, path: pr_target.path, raw_path: pr_target.raw_path, query: pr_target.query, query_params: pr_query_params, version: pr_line_result.version, headers: pr_headers, body: pr_body, params: []}
-        give back {ok: yes, need_more: no, oversized: no, consumed: pr_consumed, request: pr_request, message: "", fatal: no}
+        give back {ok: yes, need_more: no, oversized: no, header_oversized: no, consumed: pr_consumed, request: pr_request, message: "", fatal: no}
     end
 
-    to parse_request(pr_raw)
-        give back parse_request_limited(pr_raw, nothing)
+    to parse_request_limited(pq_raw, pq_max_body)
+        give back parse_request_bounded(pq_raw, pq_max_body, DEFAULT_MAX_HEADER_BYTES)
+    end
+
+    to parse_request(pq_raw)
+        give back parse_request_bounded(pq_raw, nothing, DEFAULT_MAX_HEADER_BYTES)
     end
 
     to parse_requests(prs_raw)
@@ -1010,14 +1190,16 @@ module AppHttpd
     end
 
     to evaluate_conditionals(ecn_request, ecn_etag, ecn_method)
-        set ecn_match to header_get(ecn_request.headers, "if-match")
-        if ecn_match is not nothing then
+        set ecn_match_values to header_values(ecn_request.headers, "if-match")
+        if length(ecn_match_values) > 0 then
+            set ecn_match to join(ecn_match_values, ", ")
             if etag_strong_matches(ecn_match, ecn_etag) is no then
                 give back {handled: yes, response: make_response(412, header_add([], "Content-Type", TEXT_TYPE), "Precondition Failed\n")}
             end
         end
-        set ecn_none to header_get(ecn_request.headers, "if-none-match")
-        if ecn_none is not nothing then
+        set ecn_none_values to header_values(ecn_request.headers, "if-none-match")
+        if length(ecn_none_values) > 0 then
+            set ecn_none to join(ecn_none_values, ", ")
             if etag_matches(ecn_none, ecn_etag) is yes then
                 if ecn_method is "GET" or ecn_method is "HEAD" then
                     set ecn_headers to header_add([], "ETag", ecn_etag)
@@ -1061,19 +1243,46 @@ module AppHttpd
         if sr_method is "HEAD" then
             set sr_no_body to yes
         end
-        if sr_status is 204 or sr_status is 304 then
+        if sr_status is 204 or sr_status is 205 or sr_status is 304 then
             set sr_no_body to yes
         end
         if sr_status >= 100 and sr_status < 200 then
             set sr_no_body to yes
         end
-        if sr_status is not 204 and sr_status is not 304 then
+        set sr_clean_headers to []
+        for each sr_header in sr_headers
+            if is_record(sr_header) then
+                if is_text(sr_header.name) and is_text(sr_header.value) then
+                    if is_header_token(sr_header.name) is yes and has_control_char(sr_header.value) is no then
+                        set sr_clean_headers to push(sr_clean_headers, {name: sr_header.name, value: sr_header.value})
+                    end
+                end
+            end
+        end
+        set sr_headers to sr_clean_headers
+        if sr_status is 204 then
+            set sr_headers to header_remove(sr_headers, "Content-Length")
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        else if sr_status is 304 then
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        else if sr_status is 205 then
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        else if sr_status >= 100 and sr_status < 200 then
+            set sr_headers to header_remove(sr_headers, "Content-Length")
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        end
+        if sr_status is 205 then
+            set sr_headers to header_set(sr_headers, "Content-Length", "0")
+        else if sr_status is not 204 and sr_status is not 304 then
             if sr_status < 100 or sr_status >= 200 then
                 set sr_headers to header_set(sr_headers, "Content-Length", to_text(byte_length(sr_body)))
             end
         end
         if header_get(sr_headers, "Server") is nothing then
             set sr_headers to header_set(sr_headers, "Server", SERVER_NAME + "/" + SERVER_VERSION)
+        end
+        if header_get(sr_headers, "Date") is nothing then
+            set sr_headers to header_set(sr_headers, "Date", time.format(time.now().seconds, "%a, %d %b %Y %H:%M:%S GMT"))
         end
         set sr_output to "HTTP/1.1 " + to_text(sr_status) + " " + sr_reason + CRLF
         for each sr_header in sr_headers
@@ -1103,44 +1312,51 @@ module AppHttpd
         give back {routes: push(ar_routes, ar_route)}
     end
 
+    to match_segments(ms_parts, ms_actual, ms_pi, ms_ai, ms_params)
+        if ms_pi >= length(ms_parts) then
+            if ms_ai is length(ms_actual) then
+                give back {matched: yes, params: ms_params}
+            end
+            give back {matched: no, params: []}
+        end
+        set ms_part to ms_parts[ms_pi]
+        if starts_with(ms_part, "*") then
+            set ms_name to slice_safe(ms_part, 1, length(ms_part) - 1)
+            set ms_j to ms_ai
+            while ms_j <= length(ms_actual)
+                set ms_rest_parts to []
+                set ms_k to ms_ai
+                while ms_k < ms_j
+                    set ms_rest_parts to push(ms_rest_parts, ms_actual[ms_k])
+                    set ms_k to ms_k + 1
+                end
+                set ms_next_params to push(ms_params, {name: ms_name, value: join(ms_rest_parts, "/")})
+                set ms_result to match_segments(ms_parts, ms_actual, ms_pi + 1, ms_j, ms_next_params)
+                if ms_result.matched is yes then
+                    give back ms_result
+                end
+                set ms_j to ms_j + 1
+            end
+            give back {matched: no, params: []}
+        end
+        if ms_ai >= length(ms_actual) then
+            give back {matched: no, params: []}
+        end
+        if starts_with(ms_part, ":") then
+            set ms_name to slice_safe(ms_part, 1, length(ms_part) - 1)
+            set ms_params to push(ms_params, {name: ms_name, value: ms_actual[ms_ai]})
+            give back match_segments(ms_parts, ms_actual, ms_pi + 1, ms_ai + 1, ms_params)
+        end
+        if ms_actual[ms_ai] is not ms_part then
+            give back {matched: no, params: []}
+        end
+        give back match_segments(ms_parts, ms_actual, ms_pi + 1, ms_ai + 1, ms_params)
+    end
+
     to match_pattern(mp_pattern, mp_path)
         set mp_parts to pattern_segments(mp_pattern)
         set mp_actual to pattern_segments(mp_path)
-        set mp_params to []
-        set mp_i to 0
-        while mp_i < length(mp_parts)
-            set mp_part to mp_parts[mp_i]
-            if starts_with(mp_part, "*") then
-                set mp_name to slice_safe(mp_part, 1, length(mp_part) - 1)
-                set mp_rest_parts to []
-                set mp_j to mp_i
-                while mp_j < length(mp_actual)
-                    set mp_rest_parts to push(mp_rest_parts, mp_actual[mp_j])
-                    set mp_j to mp_j + 1
-                end
-                set mp_params to push(mp_params, {name: mp_name, value: join(mp_rest_parts, "/")})
-                give back {matched: yes, params: mp_params}
-            else if starts_with(mp_part, ":") then
-                if mp_i >= length(mp_actual) then
-                    give back {matched: no, params: []}
-                end
-                set mp_name to slice_safe(mp_part, 1, length(mp_part) - 1)
-                set mp_params to push(mp_params, {name: mp_name, value: mp_actual[mp_i]})
-                set mp_i to mp_i + 1
-            else
-                if mp_i >= length(mp_actual) then
-                    give back {matched: no, params: []}
-                end
-                if mp_actual[mp_i] is not mp_part then
-                    give back {matched: no, params: []}
-                end
-                set mp_i to mp_i + 1
-            end
-        end
-        if length(mp_actual) is not length(mp_parts) then
-            give back {matched: no, params: []}
-        end
-        give back {matched: yes, params: mp_params}
+        give back match_segments(mp_parts, mp_actual, 0, 0, [])
     end
 
     to route_match(rm_router, rm_method, rm_path)
@@ -1165,6 +1381,9 @@ module AppHttpd
                 if contains(rm_allowed, rm_route_method) is no then
                     set rm_allowed to push(rm_allowed, rm_route_method)
                 end
+                if rm_route_method is "GET" and contains(rm_allowed, "HEAD") is no then
+                    set rm_allowed to push(rm_allowed, "HEAD")
+                end
             end
         end
         give back {ok: no, route: nothing, params: [], allowed: rm_allowed}
@@ -1175,6 +1394,7 @@ module AppHttpd
         if ds_match.ok is no then
             if length(ds_match.allowed) > 0 then
                 set ds_headers to header_add([], "Allow", join(ds_match.allowed, ", "))
+                set ds_headers to header_add(ds_headers, "Content-Type", TEXT_TYPE)
                 give back make_response(405, ds_headers, "Method Not Allowed\n")
             end
             give back make_response(404, header_add([], "Content-Type", TEXT_TYPE), "Not Found\n")
@@ -1390,13 +1610,16 @@ module AppHttpd
     end
 
     to range_response(rrs_request, rrs_body, rrs_type, rrs_etag)
-        set rrs_header to header_get(rrs_request.headers, "range")
+        set rrs_header to combined_range_header(rrs_request.headers)
         if rrs_header is nothing then
             give back nothing
         end
-        set rrs_if_range to header_get(rrs_request.headers, "if-range")
-        if rrs_if_range is not nothing then
-            if etag_strong_matches(rrs_if_range, rrs_etag) is no then
+        set rrs_if_ranges to header_values(rrs_request.headers, "if-range")
+        if length(rrs_if_ranges) > 1 then
+            give back nothing
+        end
+        if length(rrs_if_ranges) is 1 then
+            if etag_strong_matches(trim(rrs_if_ranges[0]), rrs_etag) is no then
                 give back nothing
             end
         end
@@ -1405,10 +1628,14 @@ module AppHttpd
         if rrs_parsed.ok is no then
             give back nothing
         end
+        if length(rrs_parsed.ranges) > MAX_RANGES then
+            give back nothing
+        end
         if rrs_parsed.unsatisfiable is yes then
             set rrs_headers to header_add([], "Content-Range", "bytes */" + to_text(rrs_total))
             set rrs_headers to header_add(rrs_headers, "Accept-Ranges", "bytes")
             set rrs_headers to header_add(rrs_headers, "ETag", rrs_etag)
+            set rrs_headers to header_add(rrs_headers, "Content-Type", TEXT_TYPE)
             give back make_response(416, rrs_headers, "Range Not Satisfiable\n")
         end
         if length(rrs_parsed.ranges) is 1 then
@@ -1422,6 +1649,72 @@ module AppHttpd
             give back make_response(206, rrs_headers, rrs_piece)
         end
         give back multipart_range_response(rrs_body, rrs_type, rrs_parsed.ranges, rrs_etag)
+    end
+
+    to path_appears_directory_link(pdl_path)
+        set pdl_text to to_text(pdl_path)
+        set pdl_name to path.filename(pdl_text)
+        if pdl_name is nothing then
+            give back no
+        end
+        set pdl_parent to path.parent(pdl_text)
+        if pdl_parent is nothing then
+            give back no
+        end
+        if files.exists(pdl_text) is no then
+            give back no
+        end
+        set pdl_link_parent to pdl_text + "/.."
+        set pdl_link_list to ""
+        set pdl_real_list to ""
+        try
+            set pdl_link_list to join(path.list(pdl_link_parent), "\n")
+            set pdl_real_list to join(path.list(to_text(pdl_parent)), "\n")
+        catch error
+            set pdl_link_list to "?"
+            set pdl_real_list to "!"
+        end
+        if pdl_link_list is pdl_real_list then
+            set pdl_probe to pdl_text + "/../" + pdl_name
+            if files.exists(pdl_probe) is yes then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to static_path_confined(sc_root, sc_candidate)
+        set sc_root_text to to_text(sc_root)
+        set sc_candidate_text to to_text(sc_candidate)
+        set sc_root_resolved to to_text(path.resolve(sc_root_text))
+        set sc_candidate_resolved to to_text(path.resolve(sc_candidate_text))
+        set sc_prefix to sc_root_resolved
+        if ends_with(sc_prefix, "/") is no then
+            set sc_prefix to sc_prefix + "/"
+        end
+        if sc_candidate_resolved is not sc_root_resolved and starts_with(sc_candidate_resolved, sc_prefix) is no then
+            give back no
+        end
+        if path_appears_directory_link(sc_root_text) is yes then
+            give back no
+        end
+        set sc_rel to ""
+        if starts_with(sc_candidate_resolved, sc_prefix) then
+            set sc_rel to slice_safe(sc_candidate_resolved, length(sc_prefix), length(sc_candidate_resolved) - length(sc_prefix))
+        end
+        if sc_rel is not "" then
+            set sc_parts to text.split(sc_rel, "/")
+            set sc_current to sc_root_text
+            set sc_i to 0
+            while sc_i < length(sc_parts) - 1
+                set sc_current to to_text(path.join(sc_current, sc_parts[sc_i]))
+                if path_appears_directory_link(sc_current) is yes then
+                    give back no
+                end
+                set sc_i to sc_i + 1
+            end
+        end
+        give back yes
     end
 
     to resolve_static(rs_root, rs_path)
@@ -1442,8 +1735,22 @@ module AppHttpd
             set rs_rel to rs_rel + DEFAULT_INDEX
         end
         set rs_full to to_text(path.join(rs_root, rs_rel))
+        set rs_is_dir to no
+        if files.exists(rs_full) is yes then
+            try
+                set rs_probe to path.list(rs_full)
+                if is_list(rs_probe) then
+                    set rs_is_dir to yes
+                end
+            catch error of Error rs_problem
+                set rs_is_dir to no
+            end
+        end
+        if rs_is_dir is yes then
+            set rs_full to to_text(path.join(rs_full, DEFAULT_INDEX))
+        end
         set rs_candidates to [rs_full]
-        if files.exists(rs_full) is no and ends_with(rs_clean, "/") is no then
+        if files.exists(rs_full) is no and ends_with(rs_clean, "/") is no and rs_is_dir is no then
             set rs_candidates to push(rs_candidates, to_text(path.join(rs_full, DEFAULT_INDEX)))
             if path.extension(rs_full) is nothing then
                 set rs_candidates to push(rs_candidates, rs_full + ".html")
@@ -1458,12 +1765,17 @@ module AppHttpd
         if rs_chosen is nothing then
             give back {ok: no, status: 404, path: nothing, content_type: ""}
         end
+        if static_path_confined(rs_root, rs_chosen) is no then
+            give back {ok: no, status: 403, path: nothing, content_type: ""}
+        end
         give back {ok: yes, status: 200, path: rs_chosen, content_type: mime_type(rs_chosen)}
     end
 
     to serve_static(ss_request, ss_root)
         if ss_request.method is not "GET" and ss_request.method is not "HEAD" then
-            give back make_response(405, header_add([], "Allow", "GET, HEAD"), "Method Not Allowed\n")
+            set ss_wrong_headers to header_add([], "Allow", "GET, HEAD")
+            set ss_wrong_headers to header_add(ss_wrong_headers, "Content-Type", TEXT_TYPE)
+            give back make_response(405, ss_wrong_headers, "Method Not Allowed\n")
         end
         set ss_path to ss_request.path
         if is_text(ss_request.raw_path) then
@@ -1559,17 +1871,33 @@ module AppHttpd
             end
             give back hr_response
         end
-        if hr_root is not nothing and (hr_request.method is "GET" or hr_request.method is "HEAD") then
-            set hr_static to serve_static(hr_request, hr_root)
-            if hr_static.status is not 404 then
-                give back hr_static
-            end
-            if length(hr_match.allowed) is 0 then
-                give back hr_static
+        if hr_root is not nothing then
+            if hr_request.method is "GET" or hr_request.method is "HEAD" then
+                set hr_static to serve_static(hr_request, hr_root)
+                if hr_static.status is not 404 then
+                    give back hr_static
+                end
+                if length(hr_match.allowed) is 0 then
+                    give back hr_static
+                end
+            else
+                set hr_probe to resolve_static(hr_root, hr_check_path)
+                if hr_probe.ok is yes then
+                    set hr_wrong_headers to header_add([], "Allow", "GET, HEAD")
+                    set hr_wrong_headers to header_add(hr_wrong_headers, "Content-Type", TEXT_TYPE)
+                    give back make_response(405, hr_wrong_headers, "Method Not Allowed\n")
+                end
+                if hr_probe.status is 403 then
+                    give back make_response(403, header_add([], "Content-Type", TEXT_TYPE), "Forbidden\n")
+                end
+                if hr_probe.status is 400 then
+                    give back make_response(400, header_add([], "Content-Type", TEXT_TYPE), "Bad Request\n")
+                end
             end
         end
         if length(hr_match.allowed) > 0 then
             set hr_headers to header_add([], "Allow", join(hr_match.allowed, ", "))
+            set hr_headers to header_add(hr_headers, "Content-Type", TEXT_TYPE)
             give back make_response(405, hr_headers, "Method Not Allowed\n")
         end
         give back make_response(404, header_add([], "Content-Type", TEXT_TYPE), "Not Found\n")
@@ -1580,6 +1908,12 @@ module AppHttpd
         if prc_parsed.ok is no then
             if prc_parsed.need_more is yes then
                 give back {ok: no, need_more: yes, consumed: 0, request: nothing, response: nothing, output: "", message: prc_parsed.message}
+            end
+            if prc_parsed.header_oversized is yes then
+                set prc_headers to header_add([], "Content-Type", TEXT_TYPE)
+                set prc_headers to header_set(prc_headers, "Connection", "close")
+                set prc_response to make_response(431, prc_headers, "Request Header Fields Too Large\n")
+                give back {ok: no, need_more: no, consumed: 0, request: nothing, response: prc_response, output: serialize_response(prc_response, "GET"), message: prc_parsed.message}
             end
             if prc_parsed.message is "forbidden target" then
                 set prc_response to make_response(403, header_add([], "Content-Type", TEXT_TYPE), "Forbidden\n")
@@ -1668,6 +2002,58 @@ module AppHttpd
         give back nothing
     end
 
+    to line_stream_feed(lsf_buffer, lsf_line, lsf_router, lsf_root)
+        set lsf_next to lsf_buffer
+        if not is_text(lsf_next) then
+            set lsf_next to ""
+        end
+        if is_text(lsf_line) then
+            set lsf_next to lsf_next + lsf_line + "\n"
+        end
+        set lsf_output to ""
+        set lsf_count to 0
+        set lsf_running to yes
+        while lsf_running is yes
+            if trim(lsf_next) is "" then
+                set lsf_next to ""
+                set lsf_running to no
+            else
+                set lsf_result to process_request(lsf_next, lsf_router, lsf_root)
+                if lsf_result.need_more is yes then
+                    set lsf_running to no
+                else
+                    set lsf_output to lsf_output + lsf_result.output
+                    set lsf_count to lsf_count + 1
+                    if lsf_result.consumed <= 0 then
+                        set lsf_next to ""
+                        set lsf_running to no
+                    else
+                        set lsf_next to slice_safe(lsf_next, lsf_result.consumed, length(lsf_next) - lsf_result.consumed)
+                    end
+                end
+            end
+        end
+        give back {buffer: lsf_next, output: lsf_output, count: lsf_count}
+    end
+
+    to serve_line_stream(sls_lines, sls_router, sls_root)
+        set sls_buffer to ""
+        set sls_output to ""
+        set sls_count to 0
+        for each sls_line in sls_lines
+            set sls_feed to line_stream_feed(sls_buffer, sls_line, sls_router, sls_root)
+            set sls_buffer to sls_feed.buffer
+            set sls_output to sls_output + sls_feed.output
+            set sls_count to sls_count + sls_feed.count
+        end
+        if trim(sls_buffer) is not "" then
+            set sls_final to process_request(sls_buffer, sls_router, sls_root)
+            set sls_output to sls_output + sls_final.output
+            set sls_count to sls_count + 1
+        end
+        give back {output: sls_output, count: sls_count}
+    end
+
     to serve_stdio(ssi_router, ssi_root)
         set ssi_buffer to ""
         set ssi_running to yes
@@ -1679,23 +2065,13 @@ module AppHttpd
                 set ssi_running to no
             end
             if ssi_running is yes then
-                if ssi_line is "" and trim(ssi_buffer) is "" then
-                    set ssi_running to no
-                else if ssi_buffer is "" then
-                    set ssi_buffer to ssi_line
-                else
-                    set ssi_buffer to ssi_buffer + "\n" + ssi_line
+                set ssi_feed to line_stream_feed(ssi_buffer, ssi_line, ssi_router, ssi_root)
+                set ssi_buffer to ssi_feed.buffer
+                if ssi_feed.output is not "" then
+                    console.log(ssi_feed.output)
                 end
-                set ssi_result to process_request(ssi_buffer, ssi_router, ssi_root)
-                if ssi_result.need_more is no then
-                    if ssi_result.output is not "" then
-                        console.log(ssi_result.output)
-                    end
-                    if ssi_result.consumed > 0 then
-                        set ssi_buffer to slice_safe(ssi_buffer, ssi_result.consumed, length(ssi_buffer) - ssi_result.consumed)
-                    else
-                        set ssi_buffer to ""
-                    end
+                if ssi_line is "" and trim(ssi_buffer) is "" and ssi_feed.count is 0 then
+                    set ssi_running to no
                 end
             end
         end
@@ -1912,8 +2288,20 @@ module AppHttpd
                         set cf_conn.buffer to ""
                         set cf_running to no
                     else
-                        set cf_parsed to parse_request_limited(cf_conn.buffer, cf_conn.max_body_bytes)
+                        set cf_parsed to parse_request_bounded(cf_conn.buffer, cf_conn.max_body_bytes, cf_conn.max_header_bytes)
                         if cf_parsed.need_more is yes then
+                            set cf_running to no
+                        else if cf_parsed.header_oversized is yes then
+                            set cf_response to connection_close_response(431, "Request Header Fields Too Large")
+                            set cf_out to serialize_response(cf_response, "GET")
+                            set cf_output to cf_output + cf_out
+                            set cf_responses to push(cf_responses, cf_response)
+                            set cf_errors to push(cf_errors, cf_parsed.message)
+                            set cf_conn.output to cf_conn.output + cf_out
+                            set cf_conn.errors to push(cf_conn.errors, cf_parsed.message)
+                            set cf_conn.closed to yes
+                            set cf_conn.keep_alive to no
+                            set cf_conn.buffer to ""
                             set cf_running to no
                         else if cf_parsed.oversized is yes then
                             set cf_response to connection_close_response(413, "Payload Too Large")
@@ -2053,7 +2441,7 @@ module AppHttpd
     // ---- command line -------------------------------------------------------
 
     to usage(us_marker)
-        set us_lines to ["app-httpd - HTTP/1.1 micro web router, static asset server and JSON handler", "", "Usage:", "  rb run src/app-httpd.rb --request FILE [--root DIR]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive] [--max-requests N] [--idle-timeout SECONDS]", "  rb run src/app-httpd.rb --help", "", "Options:", "  --request FILE      parse one raw HTTP request file and print the response", "  --root DIR          serve unmatched GET/HEAD requests from DIR", "  --serve             read HTTP requests from standard input and write responses", "  --keep-alive        use the persistent-connection pipeline for --serve", "  --max-requests N    close after N requests in --keep-alive mode (0 disables)", "  --idle-timeout SEC  idle timeout for --keep-alive mode (0 disables)", "  --help              show this help", "", "The demo router exposes /, /health, /hello/:name and POST /echo.", "Redblue has no TCP listener API, so --serve reads a request stream from stdin;", "see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the core limitation."]
+        set us_lines to ["app-httpd - HTTP/1.1 micro web router, static asset server and JSON handler", "", "Usage:", "  rb run src/app-httpd.rb --request FILE [--root DIR]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive] [--max-requests N]", "  rb run src/app-httpd.rb --help", "", "Options:", "  --request FILE      parse one raw HTTP request file and print the response", "  --root DIR          serve unmatched GET/HEAD requests from DIR", "  --serve             read HTTP requests from standard input and write responses", "  --keep-alive        use the persistent-connection pipeline for --serve", "  --max-requests N    close after N requests in --keep-alive mode (0 disables)", "  --idle-timeout SEC  rejected by --serve; only connection_advance uses an explicit clock", "  --help              show this help", "", "The demo router exposes /, /health, /hello/:name and POST /echo.", "Redblue has no TCP listener API, so --serve reads a request stream from stdin;", "see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the core limitation."]
         give back join(us_lines, "\n")
     end
 
@@ -2148,8 +2536,7 @@ module AppHttpd
                     if rc_timeout < 0 then
                         give back {ok: no, output: "", message: "--idle-timeout must be non-negative."}
                     end
-                    set rc_options.idle_timeout to floor(rc_timeout)
-                    set rc_i to rc_i + 2
+                    give back {ok: no, output: "", message: "--idle-timeout is not applied by --serve; use connection_advance with an explicit clock."}
                 else
                     give back {ok: no, output: "", message: "unknown option: " + rc_arguments[rc_i]}
                 end

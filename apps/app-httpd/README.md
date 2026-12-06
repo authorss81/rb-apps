@@ -8,7 +8,8 @@ root, and serialize a response without needing a live network listener.
 ## Features
 
 - HTTP/1.1 request parser for the request line, headers, query string, and
-  body.
+  body. Only `HTTP/1.0` and `HTTP/1.1` are accepted, and URL fragments are
+  stripped before routing.
 - `Content-Length` and `Transfer-Encoding: chunked` request bodies, including
   chunk extensions and trailers.
 - Percent-decoding for paths and query strings, plus absolute-form request
@@ -16,21 +17,39 @@ root, and serialize a response without needing a live network listener.
 - Router with static segments, `:name` parameters, `*name` wildcards,
   `ANY`/`*` method routes, and automatic `HEAD` to `GET` fallback.
 - `405 Method Not Allowed` responses with an `Allow` header when a path exists
-  for another method.
-- Static asset server with index-file resolution, extension fallback, MIME
-  types, `ETag` conditional requests, byte-range responses, and
-  directory-traversal rejection.
+  for another method, including the implicit `HEAD` that accompanies a `GET`
+  route and `POST`/`PUT` against an existing static file. `405` and `416`
+  responses always carry a text `Content-Type`.
+- Static asset server with index-file resolution (including directory paths
+  without a trailing slash), extension fallback, MIME types, `ETag`
+  conditional requests, byte-range responses,
+  directory-traversal rejection, and lexical containment of resolved paths.
+  Symlinked document roots and directory components are rejected when the core
+  path APIs make the link observable; see the core limitations below for the
+  final-file case.
 - Conditional requests using `If-Match`, `If-None-Match` lists, the `*` wildcard,
-  weak validators, and `If-Range`.
+  weak validators, and `If-Range`. Repeated list-valued conditional header
+  lines are combined before evaluation.
 - Byte ranges for `start-end`, `start-`, and suffix forms, including multipart
   `206 Partial Content` responses and `416 Range Not Satisfiable` responses.
+  Repeated `Range` lines are combined, ambiguous multi-value `If-Range`
+  validators fall back to the full response, and oversized range sets are
+  ignored to prevent range-amplification abuse.
 - Keep-alive connections and ordered HTTP pipelining with a deterministic
   connection state machine, per-connection request limits, and clock-driven idle
-  and partial-request timeouts.
+  and partial-request timeouts. The `--serve` CLI rejects `--idle-timeout`
+  because its blocking stdin loop cannot advance an injected clock.
 - Request-smuggling defenses: conflicting `Content-Length` values, simultaneous
   `Content-Length` and `Transfer-Encoding`, unsupported or repeated chunked
   codings, obsolete line folding, whitespace before a header colon, invalid
   header names, and control characters in header values are rejected.
+  Chunked trailers are parsed and validated, and framing, routing, and
+  connection headers such as `Content-Length`, `Transfer-Encoding`, `Host`, and
+  `Connection` are forbidden in trailers. Chunk-size lines and decoded trailers
+  obey `max_header_bytes`. Mixed CRLF/LF framing is rejected, while consistently
+  LF-only input remains supported for the stdin adapter. A declared body length
+  or chunk size that splits a multibyte UTF-8 character is reported as a fatal
+  `invalid body encoding` parse error instead of raising from the byte decoder.
 - JSON helpers that parse request bodies and build JSON responses with the
   correct content type.
 - A demo router with `/`, `/health`, `/hello/:name`, and `POST /echo`.
@@ -60,15 +79,17 @@ rb run src/app-httpd.rb --help
 rb run src/app-httpd.rb --request tests/fixtures/request.txt
 rb run src/app-httpd.rb --request tests/fixtures/request.txt --root tests/fixtures/public
 rb run src/app-httpd.rb --serve --root tests/fixtures/public
-rb run src/app-httpd.rb --serve --keep-alive --max-requests 100 --idle-timeout 75
+rb run src/app-httpd.rb --serve --keep-alive --max-requests 100
 ```
 
 `--request FILE` parses one raw HTTP request and prints the serialized response.
 `--serve` reads a stream of HTTP requests from standard input and writes the
 responses. With `--keep-alive` it uses the persistent-connection pipeline and
-accepts `--max-requests N` and `--idle-timeout SECONDS`; without that flag it
-keeps the original line-oriented replay behaviour. The demo router is used by
-both commands.
+accepts `--max-requests N`; without that flag it keeps the original
+line-oriented replay behaviour. The demo router is used by both commands. The
+CLI rejects `--idle-timeout` in either mode because the blocking stdin adapter
+has no nonblocking read or background timer; library callers advance time
+deterministically with `connection_advance`.
 
 Example request file:
 
@@ -85,6 +106,7 @@ HTTP/1.1 200 OK
 Content-Type: application/json; charset=utf-8
 Content-Length: 25
 Server: app-httpd/0.1.0
+Date: Sun, 06 Dec 2026 00:00:00 GMT
 
 {"message":"Hello, Ada!"}
 ```
@@ -106,7 +128,9 @@ Important functions:
 
 | Function | Result |
 | --- | --- |
-| `parse_request(raw)` | `{ok, need_more, oversized, consumed, request, message}` |
+| `parse_request(raw)` | `{ok, need_more, oversized, header_oversized, consumed, request, message}` |
+| `parse_request_bounded(raw, max_body, max_header)` | parser with explicit `Content-Length`/chunked body and header limits |
+| `parse_request_limited(raw, max_body)` | bounded parser using the default header limit |
 | `parse_requests(raw)` | list of parse results for concatenated requests |
 | `serialize_response(response, method)` | HTTP/1.1 wire text |
 | `make_response(status, headers, body)` | response record |
@@ -117,6 +141,7 @@ Important functions:
 | `redirect_response(status, location)` | redirect response record |
 | `header_get(headers, name)` | value or `nothing`, case-insensitive |
 | `header_values(headers, name)` | all values for a header name |
+| `header_join_values(headers, name)` | comma-joined values for a list-valued header |
 | `header_tokens(headers, name)` | unique lowercase comma-separated tokens |
 | `header_has_token(headers, name, token)` | `yes` or `no` |
 | `header_add(headers, name, value)` | new header list |
@@ -134,6 +159,7 @@ Important functions:
 | `mime_type(path)` | content type |
 | `resolve_static(root, path)` | `{ok, status, path, content_type}` |
 | `serve_static(request, root)` | static response record, including conditionals and ranges |
+| `combined_range_header(headers)` | combined `Range` value across repeated lines |
 | `parse_ranges(value, total)` | `{ok, ranges, unsatisfiable}` |
 | `range_response(request, body, type, etag)` | range response record or `nothing` |
 | `content_range_header(start, finish, total)` | `Content-Range` value |
@@ -148,6 +174,8 @@ Important functions:
 | `json_body(request)` | `{ok, value, message}` |
 | `process_request(raw, router, root)` | `{ok, need_more, consumed, request, response, output, message}` |
 | `serve_text(raw, router, root)` | `{output, count, errors}` |
+| `line_stream_feed(buffer, line, router, root)` | `{buffer, output, count}` for one LF-delimited line |
+| `serve_line_stream(lines, router, root)` | `{output, count}` over a list of LF-delimited lines |
 | `serve_stdio(router, root)` | reads requests from standard input |
 | `demo_router(marker)` | router for the built-in demo endpoints |
 | `run_command(arguments)` | `{ok, output, message}` |
@@ -182,9 +210,12 @@ A response is:
 }
 ```
 
-`serialize_response` always adds `Content-Length` and a `Server` header. It
-omits the body for `HEAD`, `204`, `304`, and `1xx` responses while keeping the
-declared content length.
+`serialize_response` drops headers with invalid names or control characters in
+their values, and it strips framing headers that are illegal on bodyless
+responses (`Content-Length` and `Transfer-Encoding` for `1xx`/`204`, and
+`Transfer-Encoding` for `304`/`205`). It adds `Content-Length`, `Server`, and
+`Date` headers where they apply. It omits the body for `HEAD`, `204`, `205`,
+`304`, and `1xx` responses. `205 Reset Content` declares `Content-Length: 0`.
 
 ## Router example
 
@@ -218,8 +249,10 @@ set response to AppHttpd.serve_static(
 
 The resolver serves `index.html` for directory URLs, tries `path/index.html`
 and `path.html` when a file is missing, chooses a MIME type from the extension,
-and rejects any path containing a `..` segment with `403 Forbidden`. Responses
-carry a SHA-256 `ETag` and `Accept-Ranges: bytes`.
+and rejects any path containing a `..` segment with `403 Forbidden`. Resolved
+paths must remain lexically inside the configured root, and symlinked roots or
+directory components are rejected instead of being followed. Responses carry a
+SHA-256 `ETag` and `Accept-Ranges: bytes`.
 
 Conditional requests support `If-Match` (412 when it fails) and `If-None-Match`
 with comma-separated tags, weak `W/` tags, and `*` (304 for `GET`/`HEAD`, 412
@@ -256,7 +289,8 @@ time so pipelines are deterministic and testable:
 
 - `idle_timeout` closes a connection with no buffered bytes.
 - `request_timeout` returns `408 Request Timeout` for an incomplete request.
-- `max_header_bytes` and `max_body_bytes` produce `431` and `413` and close.
+- `max_header_bytes` bounds request headers plus chunk-size lines and trailers
+  and produces `431`; `max_body_bytes` produces `413`; both close.
 - Any request-smuggling parse failure produces `400`, closes the connection,
   and does not process the remaining ambiguous bytes.
 
@@ -273,6 +307,8 @@ The request parser treats framing ambiguities as fatal. It rejects:
 - `Transfer-Encoding` values other than exactly one `chunked` coding;
 - obsolete line folding, whitespace before a header colon, invalid header-name
   tokens, and control characters in header values;
+- malformed, folded, or framing/routing/connection trailers in chunked bodies;
+- mixed CRLF and bare-LF line endings inside one request;
 - missing, empty, or duplicate `Host` headers on HTTP/1.1 requests;
 - control characters in the request target, and non-token request methods.
 
@@ -312,10 +348,14 @@ detection; query and percent decoding; header helpers; response serialization;
 `HEAD`/`204`/`304` body suppression; router matching, parameters, wildcards,
 `HEAD` fallback, `405` and `404` handling; handler errors; static index,
 extension, MIME, traversal, `ETag`, conditional, single-range, multipart-range,
-`416`, and `If-Range` behavior; JSON request handling; pipelined streams;
-smuggling rejection; connection keep-alive, `Connection` tokens, request
-limits, header/body limits, and injected-clock timeouts; the demo router end to
-end; and the CLI request replay.
+`416`, and `If-Range` behavior; repeated conditional and range header lines;
+range-amplification limits; HTTP-version and fragment handling;
+non-terminal wildcard matching; static `405` responses; JSON request handling;
+pipelined streams; smuggling rejection; chunk size-line and trailer limits;
+symlinked-directory rejection; `205` and `Date` serialization; connection
+keep-alive, `Connection` tokens, request limits, header/body limits, and
+injected-clock timeouts; the demo router end to end; CLI request replay; and
+the rejected `--idle-timeout` CLI option.
 
 ## Core limitations
 
@@ -328,6 +368,10 @@ server uses content hashes for conditional requests instead of
 `Last-Modified`/`If-Modified-Since`. There is also no selectable readiness or
 timer API, so live connections cannot be reaped by a background timer; the
 connection state machine enforces idle and request timeouts against an injected
-clock. Arbitrary binary byte ranges are limited by the text-only file API.
-These gaps are recorded as `HTTPD-001` through `HTTPD-005` in
+clock. Arbitrary binary byte ranges are limited by the text-only file API, and
+a full-file read of a non-UTF-8 asset returns `500` because `files.read` is
+UTF-8-only. The files API exposes no `lstat`, `readlink`, or `realpath`, so
+final-component file symlinks cannot be distinguished from regular files;
+directory-component and root links are rejected when observable. The CLI also cannot return a non-zero
+process status. These gaps are recorded as `HTTPD-001` through `HTTPD-008` in
 `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.

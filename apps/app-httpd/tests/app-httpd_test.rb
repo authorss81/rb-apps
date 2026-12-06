@@ -83,6 +83,28 @@ test "parse decodes chunked request bodies with extensions and trailers"
     expect bad_size.need_more to be no
 end
 
+test "chunk framing requires consistent CRLF or LF line endings"
+    import AppHttpd
+    set missing to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello0\r\n\r\n")
+    expect missing.ok to be no
+    expect missing.need_more to be no
+    expect missing.fatal to be yes
+    set crlf_lf to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\n0\n\n")
+    expect crlf_lf.ok to be no
+    expect crlf_lf.fatal to be yes
+    set lf_only to AppHttpd.parse_request("POST /echo HTTP/1.1\nHost: x\nTransfer-Encoding: chunked\n\n5\nhello\n0\n\n")
+    expect lf_only.ok to be yes
+    expect lf_only.request.body to be "hello"
+    set lf_crlf to AppHttpd.parse_request("POST /echo HTTP/1.1\nHost: x\nTransfer-Encoding: chunked\n\n5\r\nhello\r\n0\r\n\r\n")
+    expect lf_crlf.ok to be no
+    expect lf_crlf.fatal to be yes
+    set served to AppHttpd.serve_connection("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello0\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\n\r\n", AppHttpd.demo_router(0), nothing, {max_requests: 10})
+    expect served.count to be 1
+    expect served.closed to be yes
+    expect contains(served.output, "HTTP/1.1 400 Bad Request") to be yes
+    expect contains(served.output, "HTTP/1.1 200 OK") to be no
+end
+
 test "parse handles absolute-form targets and percent decoding"
     import AppHttpd
     set absolute to AppHttpd.parse_request("GET http://example.test/a%20b?q=one%20two HTTP/1.1\r\nHost: example.test\r\n\r\n")
@@ -283,6 +305,27 @@ test "static server resolves index files extensions and mime types"
     expect docs.status to be 200
     expect contains(docs.body, "Docs") to be yes
     expect AppHttpd.mime_type("x.unknown") to be "application/octet-stream"
+end
+
+test "static directories without a trailing slash resolve to their index"
+    import AppHttpd
+    set root to "tests/fixtures/public"
+    set resolved to AppHttpd.resolve_static(root, "/docs")
+    expect resolved.ok to be yes
+    expect resolved.status to be 200
+    expect ends_with(resolved.path, "/docs/index.html") to be yes
+    set get_docs to AppHttpd.serve_static({method: "GET", path: "/docs", headers: [], body: "", params: []}, root)
+    expect get_docs.status to be 200
+    expect contains(get_docs.body, "Docs") to be yes
+    set query_docs to AppHttpd.process_request("GET /docs?x=1 HTTP/1.1\r\nHost: x\r\n\r\n", AppHttpd.demo_router(0), root)
+    expect query_docs.response.status to be 200
+    set assets to AppHttpd.serve_static({method: "GET", path: "/assets", headers: [], body: "", params: []}, root)
+    expect assets.status to be 404
+    set head_docs to AppHttpd.serve_static({method: "HEAD", path: "/docs", headers: [], body: "", params: []}, root)
+    expect head_docs.status to be 200
+    set head_wire to AppHttpd.serialize_response(head_docs, "HEAD")
+    expect contains(head_wire, "Content-Length: " + to_text(AppHttpd.byte_length(head_docs.body))) to be yes
+    expect contains(head_wire, "Hello from app-httpd") to be no
 end
 
 test "static server rejects traversal and reports missing assets"
@@ -833,4 +876,416 @@ test "CLI advertises and validates keep-alive options"
     expect idle_bad.ok to be no
     set idle_negative to AppHttpd.run_command(["--serve", "--idle-timeout", "-5"])
     expect idle_negative.ok to be no
+end
+
+test "conditional headers combine repeated list-valued header lines"
+    import AppHttpd
+    set root to "tests/fixtures/public"
+    set base to {method: "GET", path: "/assets/app.css", headers: [], body: "", params: []}
+    set etag to AppHttpd.header_get(AppHttpd.serve_static(base, root).headers, "ETag")
+    expect AppHttpd.header_join_values([{name: "If-None-Match", value: "\"a\""}, {name: "If-None-Match", value: etag}], "if-none-match") to be "\"a\", " + etag
+    set separate_none to {method: "GET", path: "/assets/app.css", headers: [{name: "If-None-Match", value: "\"nope\""}, {name: "If-None-Match", value: etag}], body: "", params: []}
+    expect AppHttpd.serve_static(separate_none, root).status to be 304
+    set separate_match to {method: "GET", path: "/assets/app.css", headers: [{name: "If-Match", value: "\"nope\""}, {name: "If-Match", value: etag}], body: "", params: []}
+    expect AppHttpd.serve_static(separate_match, root).status to be 200
+    set failed_match to {method: "GET", path: "/assets/app.css", headers: [{name: "If-Match", value: "\"one\""}, {name: "If-Match", value: "\"two\""}], body: "", params: []}
+    expect AppHttpd.serve_static(failed_match, root).status to be 412
+end
+
+test "range headers combine repeated lines and reject ambiguous if-range"
+    import AppHttpd
+    set headers to [{name: "Range", value: "bytes=0-1"}, {name: "Range", value: "bytes=2-3"}]
+    expect AppHttpd.combined_range_header(headers) to be "bytes=0-1,2-3"
+    set body to "0123456789"
+    set combined_request to {method: "GET", headers: headers, body: "", params: []}
+    set combined to AppHttpd.range_response(combined_request, body, "text/plain", "\"tag\"")
+    expect combined.status to be 206
+    expect contains(AppHttpd.header_get(combined.headers, "Content-Type"), "multipart/byteranges") to be yes
+    expect contains(combined.body, "Content-Range: bytes 0-1/10") to be yes
+    expect contains(combined.body, "Content-Range: bytes 2-3/10") to be yes
+    set odd_unit to [{name: "Range", value: "bytes=0-1"}, {name: "Range", value: "items=2-3"}]
+    expect AppHttpd.combined_range_header(odd_unit) to be "bytes=0-1,items=2-3"
+    set double_if_range to {method: "GET", headers: [{name: "Range", value: "bytes=0-1"}, {name: "If-Range", value: "\"tag\""}, {name: "If-Range", value: "\"other\""}], body: "", params: []}
+    expect AppHttpd.range_response(double_if_range, body, "text/plain", "\"tag\"") to be nothing
+end
+
+test "too many ranges are ignored to prevent amplification"
+    import AppHttpd
+    set many_parts to []
+    set many_i to 0
+    while many_i < 65
+        set many_parts to push(many_parts, to_text(many_i) + "-" + to_text(many_i))
+        set many_i to many_i + 1
+    end
+    set many_header to "bytes=" + join(many_parts, ",")
+    set parsed to AppHttpd.parse_ranges(many_header, 100)
+    expect parsed.ok to be yes
+    expect length(parsed.ranges) to be 65
+    set long_body to ""
+    set long_i to 0
+    while long_i < 100
+        set long_body to long_body + "x"
+        set long_i to long_i + 1
+    end
+    set request to {method: "GET", headers: [{name: "Range", value: many_header}], body: "", params: []}
+    expect AppHttpd.range_response(request, long_body, "text/plain", "\"tag\"") to be nothing
+end
+
+test "chunked trailers are validated and cannot smuggle framing headers"
+    import AppHttpd
+    set valid to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Trailer: done\r\n\r\n")
+    expect valid.ok to be yes
+    expect valid.request.body to be "a"
+    set folded to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n X-Folded: y\r\n\r\n")
+    expect folded.ok to be no
+    expect folded.fatal to be yes
+    expect folded.message to be "obsolete line folding in trailer"
+    set broken to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNo-Colon\r\n\r\n")
+    expect broken.ok to be no
+    expect broken.fatal to be yes
+    expect broken.message to be "invalid trailer header"
+    set content_length to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\n")
+    expect content_length.ok to be no
+    expect content_length.fatal to be yes
+    expect content_length.message to be "forbidden trailer header"
+    set transfer_encoding to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n")
+    expect transfer_encoding.ok to be no
+    expect transfer_encoding.message to be "forbidden trailer header"
+    set host to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: evil.test\r\n\r\n")
+    expect host.ok to be no
+    expect host.message to be "forbidden trailer header"
+    set connection to AppHttpd.parse_request("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nConnection: close\r\n\r\n")
+    expect connection.ok to be no
+    expect connection.message to be "forbidden trailer header"
+    set served to AppHttpd.serve_connection("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\n\r\n", AppHttpd.demo_router(0), nothing, {max_requests: 10})
+    expect served.count to be 1
+    expect served.closed to be yes
+    expect contains(served.output, "HTTP/1.1 400 Bad Request") to be yes
+    expect contains(served.output, "Connection: close") to be yes
+end
+
+test "mixed line endings are rejected without breaking LF-only streams"
+    import AppHttpd
+    set lf_only to AppHttpd.parse_request("GET /health HTTP/1.1\nHost: x\n\n")
+    expect lf_only.ok to be yes
+    expect lf_only.request.path to be "/health"
+    set mixed_body to AppHttpd.parse_request("GET / HTTP/1.1\r\nHost: x\nX-Inject: y\r\n\r\n")
+    expect mixed_body.ok to be no
+    expect mixed_body.fatal to be yes
+    expect mixed_body.message to be "mixed line endings"
+    set mixed_delimiter to AppHttpd.parse_request("GET / HTTP/1.1\r\nHost: x\n\n")
+    expect mixed_delimiter.ok to be no
+    expect mixed_delimiter.fatal to be yes
+    expect mixed_delimiter.message to be "mixed line endings"
+    set lf_header_crlf_delimiter to AppHttpd.parse_request("GET / HTTP/1.1\nHost: x\r\n\r\n")
+    expect lf_header_crlf_delimiter.ok to be no
+    expect lf_header_crlf_delimiter.message to be "mixed line endings"
+end
+
+test "empty if-match is a failed precondition but absent conditions pass"
+    import AppHttpd
+    set empty_match to {method: "GET", path: "/assets/app.css", headers: [{name: "If-Match", value: ""}], body: "", params: []}
+    expect AppHttpd.serve_static(empty_match, "tests/fixtures/public").status to be 412
+    set empty_none to {method: "GET", path: "/assets/app.css", headers: [{name: "If-None-Match", value: ""}], body: "", params: []}
+    expect AppHttpd.serve_static(empty_none, "tests/fixtures/public").status to be 200
+end
+
+test "rejects unsupported HTTP version spellings including missing host variants"
+    import AppHttpd
+    set versions to ["HTTP/1.9", "HTTP/1.", "HTTP/1.1x", "HTTP/1.10"]
+    for each version in versions
+        set with_host to AppHttpd.parse_request("GET / " + version + "\r\nHost: x\r\n\r\n")
+        expect with_host.ok to be no
+        expect with_host.fatal to be yes
+        expect with_host.message to be "unsupported HTTP version"
+        set without_host to AppHttpd.parse_request("GET / " + version + "\r\n\r\n")
+        expect without_host.ok to be no
+        expect without_host.fatal to be yes
+        expect without_host.message to be "unsupported HTTP version"
+    end
+    expect AppHttpd.parse_request("GET / HTTP/1.0\r\n\r\n").ok to be yes
+    expect AppHttpd.parse_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n").ok to be yes
+end
+
+test "request targets ignore fragments and keep query and path resolution"
+    import AppHttpd
+    set fragment to AppHttpd.parse_request("GET /hello/Ada#frag HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect fragment.ok to be yes
+    expect fragment.request.path to be "/hello/Ada"
+    expect fragment.request.query to be ""
+    expect fragment.request.target to be "/hello/Ada"
+    set fragment_query to AppHttpd.parse_request("GET /hello/Ada#frag?name=Grace HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect fragment_query.request.path to be "/hello/Ada"
+    expect fragment_query.request.query to be ""
+    set query_fragment to AppHttpd.parse_request("GET /hello/Ada?name=Grace#frag HTTP/1.1\r\nHost: x\r\n\r\n")
+    expect query_fragment.request.path to be "/hello/Ada"
+    expect query_fragment.request.query to be "name=Grace"
+    expect AppHttpd.query_value(query_fragment.request.query_params, "name") to be "Grace"
+    set absolute_fragment to AppHttpd.parse_request("GET http://example.test/a#frag HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect absolute_fragment.request.path to be "/a"
+    expect absolute_fragment.request.query to be ""
+end
+
+test "non-terminal wildcard patterns require their suffix"
+    import AppHttpd
+    set wildcard_ok to to(wild_req, wild_params)
+        give back AppHttpd.json_response(200, {ok: yes}, [])
+    end
+    set router to AppHttpd.new_router(0)
+    set router to AppHttpd.add_route(router, "GET", "/a/*rest/b", wildcard_ok)
+    set exact_suffix to AppHttpd.route_match(router, "GET", "/a/x/b")
+    expect exact_suffix.ok to be yes
+    expect exact_suffix.params[0].value to be "x"
+    set deep_suffix to AppHttpd.route_match(router, "GET", "/a/x/y/b")
+    expect deep_suffix.ok to be yes
+    expect deep_suffix.params[0].value to be "x/y"
+    set empty_wild to AppHttpd.route_match(router, "GET", "/a/b")
+    expect empty_wild.ok to be yes
+    expect empty_wild.params[0].value to be ""
+    expect AppHttpd.route_match(router, "GET", "/a/x").ok to be no
+    expect AppHttpd.route_match(router, "GET", "/a/x/c").ok to be no
+    expect AppHttpd.route_match(router, "GET", "/a/x/b/extra").ok to be no
+    set router2 to AppHttpd.add_route(AppHttpd.new_router(0), "GET", "/a/*rest/:tail", wildcard_ok)
+    set tail_match to AppHttpd.route_match(router2, "GET", "/a/x/y/z")
+    expect tail_match.ok to be yes
+    expect tail_match.params[0].value to be "x/y"
+    expect tail_match.params[1].value to be "z"
+end
+
+test "POST and PUT against an existing static file return 405"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set root to "tests/fixtures/public"
+    set post_handle to AppHttpd.handle_request(router, {method: "POST", path: "/about.html", headers: [], body: "", params: []}, root)
+    expect post_handle.status to be 405
+    expect AppHttpd.header_get(post_handle.headers, "Allow") to be "GET, HEAD"
+    set put_handle to AppHttpd.handle_request(router, {method: "PUT", path: "/about.html", headers: [], body: "", params: []}, root)
+    expect put_handle.status to be 405
+    expect AppHttpd.header_get(put_handle.headers, "Allow") to be "GET, HEAD"
+    set post_pipeline to AppHttpd.process_request("POST /about.html HTTP/1.1\r\nHost: x\r\n\r\n", router, root)
+    expect post_pipeline.response.status to be 405
+    expect AppHttpd.header_get(post_pipeline.response.headers, "Allow") to be "GET, HEAD"
+    set put_pipeline to AppHttpd.process_request("PUT /about.html HTTP/1.1\r\nHost: x\r\n\r\n", router, root)
+    expect put_pipeline.response.status to be 405
+    set missing_post to AppHttpd.handle_request(router, {method: "POST", path: "/no-such-file.txt", headers: [], body: "", params: []}, root)
+    expect missing_post.status to be 404
+    set missing_put to AppHttpd.process_request("PUT /no-such-file.txt HTTP/1.1\r\nHost: x\r\n\r\n", router, root)
+    expect missing_put.response.status to be 404
+end
+
+test "content-length bodies enforce the parser body limit before buffering"
+    import AppHttpd
+    set over_full to AppHttpd.parse_request_limited("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n0123456789", 3)
+    expect over_full.ok to be no
+    expect over_full.oversized to be yes
+    expect over_full.need_more to be no
+    expect over_full.fatal to be yes
+    expect over_full.message to be "payload too large"
+    set over_partial to AppHttpd.parse_request_limited("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n012", 3)
+    expect over_partial.ok to be no
+    expect over_partial.oversized to be yes
+    expect over_partial.need_more to be no
+    set boundary to AppHttpd.parse_request_limited("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc", 3)
+    expect boundary.ok to be yes
+    expect boundary.request.body to be "abc"
+    set bounded_boundary to AppHttpd.parse_request_bounded("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc", 3, 65536)
+    expect bounded_boundary.ok to be yes
+    expect bounded_boundary.request.body to be "abc"
+    set bounded_over to AppHttpd.parse_request_bounded("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd", 3, 65536)
+    expect bounded_over.ok to be no
+    expect bounded_over.oversized to be yes
+end
+
+test "chunk size lines and trailers obey the header byte limit"
+    import AppHttpd
+    set long_size to ""
+    set size_i to 0
+    while size_i < 120
+        set long_size to long_size + "1"
+        set size_i to size_i + 1
+    end
+    set size_raw to "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + long_size + "\r\n"
+    set size_parsed to AppHttpd.parse_request_bounded(size_raw, 1024, 64)
+    expect size_parsed.ok to be no
+    expect size_parsed.need_more to be no
+    expect size_parsed.header_oversized to be yes
+    expect size_parsed.oversized to be no
+    expect size_parsed.message to be "chunk size line too large"
+    set long_trailer to ""
+    set trailer_i to 0
+    while trailer_i < 80
+        set long_trailer to long_trailer + "x"
+        set trailer_i to trailer_i + 1
+    end
+    set trailer_raw to "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: " + long_trailer + "\r\n\r\n"
+    set trailer_parsed to AppHttpd.parse_request_bounded(trailer_raw, 1024, 64)
+    expect trailer_parsed.ok to be no
+    expect trailer_parsed.need_more to be no
+    expect trailer_parsed.header_oversized to be yes
+    expect trailer_parsed.message to be "trailer too large"
+    set trailer_conn to AppHttpd.new_connection({max_header_bytes: 80, max_body_bytes: 1024})
+    set trailer_feed to AppHttpd.connection_feed(trailer_conn, trailer_raw, AppHttpd.demo_router(0), nothing)
+    expect trailer_feed.connection.closed to be yes
+    expect starts_with(trailer_feed.output, "HTTP/1.1 431 Request Header Fields Too Large\r\n") to be yes
+    expect contains(trailer_feed.output, "Connection: close") to be yes
+    set size_conn to AppHttpd.new_connection({max_header_bytes: 80, max_body_bytes: 1024})
+    set size_feed to AppHttpd.connection_feed(size_conn, size_raw, AppHttpd.demo_router(0), nothing)
+    expect size_feed.connection.closed to be yes
+    expect starts_with(size_feed.output, "HTTP/1.1 431 Request Header Fields Too Large\r\n") to be yes
+end
+
+test "method-not-allowed and range responses include HEAD and content types"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set health to AppHttpd.dispatch(router, {method: "POST", path: "/health", headers: [], body: "", params: []})
+    expect health.status to be 405
+    set health_allow to AppHttpd.header_get(health.headers, "Allow")
+    expect contains(health_allow, "GET") to be yes
+    expect contains(health_allow, "HEAD") to be yes
+    expect AppHttpd.header_get(health.headers, "Content-Type") to be "text/plain; charset=utf-8"
+    set handled to AppHttpd.handle_request(router, {method: "POST", path: "/health", headers: [], body: "", params: []}, nothing)
+    expect handled.status to be 405
+    expect AppHttpd.header_get(handled.headers, "Content-Type") to be "text/plain; charset=utf-8"
+    set root to "tests/fixtures/public"
+    set static_post to AppHttpd.serve_static({method: "POST", path: "/assets/app.css", headers: [], body: "", params: []}, root)
+    expect static_post.status to be 405
+    expect AppHttpd.header_get(static_post.headers, "Content-Type") to be "text/plain; charset=utf-8"
+    set range_request to {method: "GET", path: "/assets/app.css", headers: [{name: "Range", value: "bytes=9999-10000"}], body: "", params: []}
+    set unsatisfiable to AppHttpd.serve_static(range_request, root)
+    expect unsatisfiable.status to be 416
+    expect AppHttpd.header_get(unsatisfiable.headers, "Content-Type") to be "text/plain; charset=utf-8"
+end
+
+test "static root rejects symlinked directory components without reading the target"
+    import AppHttpd
+    set root to "tests/fixtures/public"
+    expect files.exists(root + "/leakdir") to be yes
+    expect files.exists("tests/fixtures/outside/secret.txt") to be yes
+    expect contains(files.read("tests/fixtures/outside/secret.txt"), "SYMLINK-SECRET") to be yes
+    set request to {method: "GET", path: "/leakdir/secret.txt", headers: [], body: "", params: []}
+    set response to AppHttpd.serve_static(request, root)
+    expect response.status to be 403
+    expect contains(response.body, "SYMLINK-SECRET") to be no
+    set resolved to AppHttpd.resolve_static(root, "/leakdir/secret.txt")
+    expect resolved.ok to be no
+    expect resolved.status to be 403
+    set docs to AppHttpd.serve_static({method: "GET", path: "/docs/", headers: [], body: "", params: []}, root)
+    expect docs.status to be 200
+end
+
+test "205 responses suppress the body and declare zero length"
+    import AppHttpd
+    set response to AppHttpd.make_response(205, [], "ignored body")
+    set wire to AppHttpd.serialize_response(response, "GET")
+    expect starts_with(wire, "HTTP/1.1 205 Reset Content\r\n") to be yes
+    expect contains(wire, "Content-Length: 0\r\n") to be yes
+    expect ends_with(wire, "\r\n\r\n") to be yes
+    expect contains(wire, "ignored body") to be no
+    set datetime_wire to AppHttpd.serialize_response(AppHttpd.text_response(200, "hello", "text/plain"), "GET")
+    expect contains(datetime_wire, "Date: ") to be yes
+end
+
+test "CLI rejects idle timeout in the stdin adapter"
+    import AppHttpd
+    set idle_serve to AppHttpd.run_command(["--serve", "--keep-alive", "--idle-timeout", "5"])
+    expect idle_serve.ok to be no
+    expect contains(idle_serve.message, "--idle-timeout") to be yes
+    set plain_idle to AppHttpd.run_command(["--serve", "--idle-timeout", "5"])
+    expect plain_idle.ok to be no
+    expect contains(plain_idle.message, "connection_advance") to be yes
+end
+
+test "multibyte body boundaries are fatal parse errors instead of exceptions"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set content_raw to "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\né"
+    set content_parsed to AppHttpd.parse_request(content_raw)
+    expect content_parsed.ok to be no
+    expect content_parsed.need_more to be no
+    expect content_parsed.fatal to be yes
+    expect content_parsed.message to be "invalid body encoding"
+    set content_served to AppHttpd.serve_connection(content_raw, router, nothing, {max_requests: 10})
+    expect content_served.count to be 1
+    expect content_served.closed to be yes
+    expect starts_with(content_served.output, "HTTP/1.1 400 Bad Request\r\n") to be yes
+    expect contains(content_served.output, "Connection: close") to be yes
+    set chunk_raw to "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\né\r\n0\r\n\r\n"
+    set chunk_parsed to AppHttpd.parse_request(chunk_raw)
+    expect chunk_parsed.ok to be no
+    expect chunk_parsed.need_more to be no
+    expect chunk_parsed.fatal to be yes
+    expect chunk_parsed.message to be "invalid body encoding"
+    set chunk_served to AppHttpd.serve_connection(chunk_raw, router, nothing, {max_requests: 10})
+    expect chunk_served.count to be 1
+    expect chunk_served.closed to be yes
+    expect starts_with(chunk_served.output, "HTTP/1.1 400 Bad Request\r\n") to be yes
+    expect contains(chunk_served.output, "Connection: close") to be yes
+end
+
+test "request header byte limits cover the complete header block"
+    import AppHttpd
+    set long_value to ""
+    set long_i to 0
+    while long_i < 200
+        set long_value to long_value + "x"
+        set long_i to long_i + 1
+    end
+    set raw to "GET / HTTP/1.1\r\nHost: x\r\nX-Long: " + long_value + "\r\n\r\n"
+    set bounded to AppHttpd.parse_request_bounded(raw, 1024, 32)
+    expect bounded.ok to be no
+    expect bounded.need_more to be no
+    expect bounded.header_oversized to be yes
+    expect bounded.fatal to be yes
+    set huge_value to ""
+    set huge_i to 0
+    while huge_i < 70000
+        set huge_value to huge_value + "y"
+        set huge_i to huge_i + 1
+    end
+    set huge_raw to "GET / HTTP/1.1\r\nHost: x\r\nX-Huge: " + huge_value + "\r\n\r\n"
+    set huge_parsed to AppHttpd.parse_request(huge_raw)
+    expect huge_parsed.ok to be no
+    expect huge_parsed.header_oversized to be yes
+    expect huge_parsed.fatal to be yes
+    set served to AppHttpd.serve_text(huge_raw, AppHttpd.demo_router(0), nothing)
+    expect served.count to be 1
+    expect starts_with(served.output, "HTTP/1.1 431 Request Header Fields Too Large\r\n") to be yes
+    expect contains(served.output, "Connection: close") to be yes
+end
+
+test "line stream completes LF requests without waiting for another blank line"
+    import AppHttpd
+    set router to AppHttpd.demo_router(0)
+    set single to AppHttpd.serve_line_stream(["GET /health HTTP/1.1", "Host: x", ""], router, nothing)
+    expect single.count to be 1
+    expect text.count(single.output, "HTTP/1.1 200 OK") to be 1
+    set extra_blank to AppHttpd.serve_line_stream(["GET /health HTTP/1.1", "Host: x", "", ""], router, nothing)
+    expect extra_blank.count to be 1
+    expect text.count(extra_blank.output, "HTTP/1.1 200 OK") to be 1
+    set pipelined to AppHttpd.serve_line_stream(["GET /health HTTP/1.1", "Host: x", "", "GET / HTTP/1.1", "Host: x", ""], router, nothing)
+    expect pipelined.count to be 2
+    expect text.count(pipelined.output, "HTTP/1.1 200 OK") to be 2
+end
+
+test "response serialization rejects header injection and bodyless framing"
+    import AppHttpd
+    set injected to AppHttpd.make_response(200, [{name: "X-Test", value: "a\r\nX-Injected: yes"}, {name: "Bad Name", value: "ok"}, {name: "X\r\nEvil", value: "bad"}, {name: "X-Good", value: "fine"}], "b")
+    set injected_wire to AppHttpd.serialize_response(injected, "GET")
+    expect contains(injected_wire, "X-Injected") to be no
+    expect contains(injected_wire, "Bad Name") to be no
+    expect contains(injected_wire, "Evil") to be no
+    expect contains(injected_wire, "X-Good: fine\r\n") to be yes
+    set no_content to AppHttpd.make_response(204, [{name: "Content-Length", value: "5"}, {name: "Transfer-Encoding", value: "chunked"}, {name: "X-Keep", value: "yes"}], "ignored")
+    set no_content_wire to AppHttpd.serialize_response(no_content, "GET")
+    expect contains(no_content_wire, "Content-Length") to be no
+    expect contains(no_content_wire, "Transfer-Encoding") to be no
+    expect contains(no_content_wire, "X-Keep: yes\r\n") to be yes
+    set early to AppHttpd.make_response(103, [{name: "Content-Length", value: "4"}, {name: "Transfer-Encoding", value: "chunked"}], "hint")
+    set early_wire to AppHttpd.serialize_response(early, "GET")
+    expect contains(early_wire, "Content-Length") to be no
+    expect contains(early_wire, "Transfer-Encoding") to be no
+    set not_modified to AppHttpd.make_response(304, [{name: "Transfer-Encoding", value: "chunked"}, {name: "ETag", value: "\"x\""}], "")
+    set not_modified_wire to AppHttpd.serialize_response(not_modified, "GET")
+    expect contains(not_modified_wire, "Transfer-Encoding") to be no
+    expect contains(not_modified_wire, "ETag: \"x\"\r\n") to be yes
 end
