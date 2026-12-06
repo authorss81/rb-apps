@@ -940,7 +940,6 @@ module LazyGit
         set status__repo to refresh_worktree(status__repo)
         set status__head_map to head_id_map(status__repo)
         set status__index_map to index_id_map(status__repo)
-        set status__work_map to work_id_map(status__repo)
         set status__staged to []
         for each status__entry in status__repo.index
             set status__head_id to map_get(status__head_map, status__entry.path)
@@ -1073,6 +1072,11 @@ module LazyGit
     end
 
     to unstage_path(unstage_path__repo, unstage_path__path)
+        set unstage_path__checked to safe_repo_path(unstage_path__path)
+        if unstage_path__checked.ok is no then
+            give back {ok: no, repo: unstage_path__repo, message: unstage_path__checked.message}
+        end
+        set unstage_path__path to unstage_path__checked.path
         set unstage_path__head_entry to nothing
         for each unstage_path__entry in head_entries(unstage_path__repo)
             if unstage_path__entry.path is unstage_path__path then
@@ -1084,7 +1088,7 @@ module LazyGit
         else
             set unstage_path__repo.index to upsert_entry(unstage_path__repo.index, unstage_path__head_entry)
         end
-        give back {ok: yes, repo: unstage_path__repo, message: ""}
+        give back {ok: yes, repo: unstage_path__repo, path: unstage_path__path, message: ""}
     end
 
     to unstage_all(unstage_all__repo)
@@ -1903,14 +1907,25 @@ module LazyGit
         if starts_with(valid_branch_name__clean, "-") or starts_with(valid_branch_name__clean, "/") or ends_with(valid_branch_name__clean, "/") then
             give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
         end
+        if valid_branch_name__clean is "@" then
+            give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
+        end
         if ends_with(valid_branch_name__clean, ".") or ends_with(valid_branch_name__clean, ".lock") then
             give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
         end
         if contains(valid_branch_name__clean, "..") or contains(valid_branch_name__clean, "//") or contains(valid_branch_name__clean, "@{") then
             give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
         end
-        for each valid_branch_name__bad in [" ", "\t", "~", "^", ":", "?", "*", "[", "\\"]
+        for each valid_branch_name__bad in [" ", "\t", "\n", "\r", "~", "^", ":", "?", "*", "[", "\\"]
             if contains(valid_branch_name__clean, valid_branch_name__bad) then
+                give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
+            end
+        end
+        for each valid_branch_name__part in text.split(valid_branch_name__clean, "/")
+            if starts_with(valid_branch_name__part, ".") then
+                give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
+            end
+            if ends_with(valid_branch_name__part, ".") or ends_with(valid_branch_name__part, ".lock") then
                 give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
             end
         end
@@ -2194,7 +2209,37 @@ module LazyGit
         give back replace_last__out
     end
 
-    to plan_rebase(plan_rebase__repo, plan_rebase__base, plan_rebase__commands)
+    // List the first-parent commits of HEAD down to, but excluding, the base.
+    // Interactive rebase only ever rewrites this chain, so any todo entry that
+    // falls outside it would rewrite unrelated history and is rejected.
+    to first_parent_range(first_parent_range__repo, first_parent_range__head, first_parent_range__base)
+        set first_parent_range__ids to []
+        set first_parent_range__current to first_parent_range__head
+        set first_parent_range__seen to []
+        while first_parent_range__current is not nothing
+            if not is_blank_text(first_parent_range__base) and first_parent_range__current is first_parent_range__base then
+                set first_parent_range__current to nothing
+            else if first_parent_range__current is in first_parent_range__seen then
+                set first_parent_range__current to nothing
+            else
+                set first_parent_range__seen to push(first_parent_range__seen, first_parent_range__current)
+                set first_parent_range__read to read_commit(first_parent_range__repo, first_parent_range__current)
+                if first_parent_range__read.ok is no then
+                    set first_parent_range__current to nothing
+                else
+                    set first_parent_range__ids to push(first_parent_range__ids, first_parent_range__current)
+                    if length(first_parent_range__read.commit.parents) is 0 then
+                        set first_parent_range__current to nothing
+                    else
+                        set first_parent_range__current to first_parent_range__read.commit.parents[0]
+                    end
+                end
+            end
+        end
+        give back first_parent_range__ids
+    end
+
+    to plan_rebase_from(plan_rebase__repo, plan_rebase__base, plan_rebase__commands, plan_rebase__tip)
         if not is_blank_text(plan_rebase__base) then
             set plan_rebase__base_resolved to resolve_prefix(plan_rebase__repo, plan_rebase__base)
             if plan_rebase__base_resolved.ok is no then
@@ -2221,6 +2266,15 @@ module LazyGit
                 give back {ok: no, groups: [], dropped: [], pauses: 0, message: "Rebase todo must not include the base commit: " + short_id(plan_rebase__base)}
             end
             set plan_rebase__seen_ids to push(plan_rebase__seen_ids, plan_rebase__command.id)
+        end
+        set plan_rebase__range_head to plan_rebase__tip
+        if plan_rebase__range_head is not nothing then
+            set plan_rebase__range_ids to first_parent_range(plan_rebase__repo, plan_rebase__range_head, plan_rebase__base)
+            for each plan_rebase__range_command in plan_rebase__commands
+                if not (plan_rebase__range_command.id is in plan_rebase__range_ids) then
+                    give back {ok: no, groups: [], dropped: [], pauses: 0, message: "Rebase todo commit is not on the first-parent history of HEAD: " + short_id(plan_rebase__range_command.id)}
+                end
+            end
         end
         set plan_rebase__groups to []
         set plan_rebase__dropped to []
@@ -2266,6 +2320,10 @@ module LazyGit
             give back {ok: no, groups: [], dropped: plan_rebase__dropped, pauses: plan_rebase__pauses, message: "Rebase would drop every commit."}
         end
         give back {ok: yes, groups: plan_rebase__groups, dropped: plan_rebase__dropped, pauses: plan_rebase__pauses, message: ""}
+    end
+
+    to plan_rebase(plan_rebase__repo, plan_rebase__base, plan_rebase__commands)
+        give back plan_rebase_from(plan_rebase__repo, plan_rebase__base, plan_rebase__commands, head_commit(plan_rebase__repo).id)
     end
 
     to apply_rebase_head(apply_rebase_head__repo, apply_rebase_head__state)
@@ -2397,7 +2455,11 @@ module LazyGit
             set rebase_continue__repo.rebase to rebase_continue__state
             give back {ok: yes, repo: rebase_continue__repo, state: rebase_continue__state, message: "Rebase already finished."}
         end
-        set rebase_continue__planned to plan_rebase(rebase_continue__repo, rebase_continue__state.base, rebase_continue__state.todo)
+        set rebase_continue__tip to head_commit(rebase_continue__repo).id
+        if is_not_blank(rebase_continue__state.original_head) then
+            set rebase_continue__tip to rebase_continue__state.original_head
+        end
+        set rebase_continue__planned to plan_rebase_from(rebase_continue__repo, rebase_continue__state.base, rebase_continue__state.todo, rebase_continue__tip)
         if rebase_continue__planned.ok is no then
             set rebase_continue__state.message to rebase_continue__planned.message
             set rebase_continue__repo.rebase to rebase_continue__state
@@ -2576,6 +2638,36 @@ module LazyGit
             set window_range__start to window_range__maximum
         end
         give back {start: window_range__start, finish: window_range__start + window_range__size}
+    end
+
+    // Return the half-open [start, finish) slice of rows for an explicit scroll
+    // offset. Unlike window_range, the offset is the first visible row, so a
+    // scroll gesture moves the diff viewport by exactly one page.
+    to scroll_window(scroll_window__offset, scroll_window__count, scroll_window__page_size)
+        set scroll_window__size to DEFAULT_PAGE_SIZE
+        if is_number(scroll_window__page_size) then
+            if scroll_window__page_size >= 1 then
+                set scroll_window__size to floor(scroll_window__page_size)
+            end
+        end
+        if scroll_window__count <= 0 then
+            give back {start: 0, finish: 0}
+        end
+        if scroll_window__count <= scroll_window__size then
+            give back {start: 0, finish: scroll_window__count}
+        end
+        set scroll_window__start to scroll_window__offset
+        if not is_number(scroll_window__start) then
+            set scroll_window__start to 0
+        end
+        if scroll_window__start < 0 then
+            set scroll_window__start to 0
+        end
+        set scroll_window__maximum to scroll_window__count - scroll_window__size
+        if scroll_window__start > scroll_window__maximum then
+            set scroll_window__start to scroll_window__maximum
+        end
+        give back {start: scroll_window__start, finish: scroll_window__start + scroll_window__size}
     end
 
     to move_selection(move_selection__repo, move_selection__state, move_selection__delta)
@@ -3070,7 +3162,7 @@ module LazyGit
         if length(render_status_panel__diff) is 0 then
             set render_status_panel__lines to push(render_status_panel__lines, "  (no textual changes)")
         else
-            set render_status_panel__diff_window to window_range(render_status_panel__state.diff_scroll, length(render_status_panel__diff), render_status_panel__state.page_size)
+            set render_status_panel__diff_window to scroll_window(render_status_panel__state.diff_scroll, length(render_status_panel__diff), render_status_panel__state.page_size)
             set render_status_panel__shown to 0
             for each render_status_panel__diff_line in render_status_panel__diff
                 if render_status_panel__shown >= render_status_panel__diff_window.start and render_status_panel__shown < render_status_panel__diff_window.finish then
@@ -3474,8 +3566,13 @@ module LazyGit
             if length(run_cli__options.positional) is 0 then
                 give back {ok: no, output: "", changed: no, message: "unstage needs at least one path"}
             end
+            set run_cli__last to nothing
             for each run_cli__path in run_cli__options.positional
-                set run_cli__repo to unstage_path(run_cli__repo, run_cli__path).repo
+                set run_cli__last to unstage_path(run_cli__repo, run_cli__path)
+                if run_cli__last.ok is no then
+                    give back {ok: no, output: "", changed: no, message: run_cli__last.message}
+                end
+                set run_cli__repo to run_cli__last.repo
             end
             set run_cli__saved to save_repo(run_cli__repo)
             give back {ok: run_cli__saved.ok, output: "Unstaged " + to_text(length(run_cli__options.positional)) + " paths.", changed: yes, message: run_cli__saved.message}

@@ -1721,3 +1721,95 @@ test "app-lazygit: diff scrolling is wired and bare stage commands show usage"
         files.write(df_keep, "")
     end
 end
+test "app-lazygit: unstage validates paths on the module and CLI"
+    import app_lazygit_core
+    set us_root to "/tmp/app-lazygit-test-unstage-safe"
+    app_lazygit_core.remove_repo(us_root)
+    set us_repo to app_lazygit_core.init_repo(us_root).repo
+    set us_stage to app_lazygit_core.stage_blob(us_repo, "a.txt", "a\n", "100644")
+    expect us_stage.ok to be yes
+    set us_repo to us_stage.repo
+    set us_bad to app_lazygit_core.unstage_path(us_repo, "../escape.txt")
+    expect us_bad.ok to be no
+    expect contains(us_bad.message, "dot segments") to be yes
+    expect length(us_repo.index) to be 1
+    set us_saved to app_lazygit_core.save_repo(us_repo)
+    expect us_saved.ok to be yes
+    set us_opts to app_lazygit_core.parse_args(["unstage", "../escape.txt", "--repo", us_root])
+    set us_cli to app_lazygit_core.run_cli(us_opts)
+    expect us_cli.ok to be no
+    expect contains(us_cli.message, "dot segments") to be yes
+    set us_ok to app_lazygit_core.unstage_path(us_repo, "  a.txt  ")
+    expect us_ok.ok to be yes
+    expect us_ok.path to be "a.txt"
+    expect length(us_ok.repo.index) to be 0
+    app_lazygit_core.remove_repo(us_root)
+end
+test "app-lazygit: rebase rejects commits outside the first-parent range"
+    import app_lazygit_core
+    set rr_root to "/tmp/app-lazygit-test-range"
+    app_lazygit_core.remove_repo(rr_root)
+    set rr_repo to app_lazygit_core.init_repo(rr_root).repo
+    set rr_blob to app_lazygit_core.write_blob(rr_repo, "rr\n")
+    set rr_repo to rr_blob.repo
+    set rr_tree to app_lazygit_core.write_tree(rr_repo, [{path: "rr.txt", mode: "100644", id: rr_blob.id}])
+    set rr_repo to rr_tree.repo
+    set rr_a to app_lazygit_core.write_commit(rr_repo, rr_tree.id, [], "Ada", "a", 1000)
+    set rr_repo to rr_a.repo
+    set rr_b to app_lazygit_core.write_commit(rr_repo, rr_tree.id, [rr_a.id], "Ada", "b", 2000)
+    set rr_repo to rr_b.repo
+    set rr_orphan to app_lazygit_core.write_commit(rr_repo, rr_tree.id, [], "Ada", "orphan", 1500)
+    set rr_repo to rr_orphan.repo
+    set rr_repo to app_lazygit_core.ref_set(rr_repo, "refs/heads/main", rr_b.id).repo
+    set rr_repo to app_lazygit_core.update_head(rr_repo, rr_b.id).repo
+    set rr_bad_plan to app_lazygit_core.plan_rebase(rr_repo, "", [{action: "pick", id: rr_orphan.id, message: "", hash: "", line: 1}])
+    expect rr_bad_plan.ok to be no
+    expect contains(rr_bad_plan.message, "first-parent history") to be yes
+    set rr_bad_run to app_lazygit_core.execute_rebase(rr_repo, "", "pick " + app_lazygit_core.short_id(rr_orphan.id), "", "Ada", 4000)
+    expect rr_bad_run.ok to be no
+    expect contains(rr_bad_run.message, "first-parent history") to be yes
+    set rr_good_todo to "pick " + app_lazygit_core.short_id(rr_a.id) + "\npick " + app_lazygit_core.short_id(rr_b.id)
+    set rr_good to app_lazygit_core.execute_rebase(rr_repo, "", rr_good_todo, "", "Ada", 5000)
+    expect rr_good.ok to be yes
+    expect rr_good.complete to be yes
+    set rr_head to app_lazygit_core.read_commit(rr_good.repo, app_lazygit_core.head_commit(rr_good.repo).id)
+    expect app_lazygit_core.first_line(rr_head.commit.message) to be "b"
+    app_lazygit_core.remove_repo(rr_root)
+end
+test "app-lazygit: branch names reject dotted and locked path components"
+    import app_lazygit_core
+    expect app_lazygit_core.valid_branch_name("release/1.0").ok to be yes
+    expect app_lazygit_core.valid_branch_name("user@host").ok to be yes
+    expect app_lazygit_core.valid_branch_name("@").ok to be no
+    expect app_lazygit_core.valid_branch_name(".hidden").ok to be no
+    expect app_lazygit_core.valid_branch_name("dir/.hidden").ok to be no
+    expect app_lazygit_core.valid_branch_name("dir/topic.lock").ok to be no
+    expect app_lazygit_core.valid_branch_name("topic/.lock").ok to be no
+    expect app_lazygit_core.valid_branch_name("feature/x.").ok to be no
+    expect app_lazygit_core.valid_branch_name("a\nb").ok to be no
+    expect app_lazygit_core.valid_branch_name("a\rb").ok to be no
+end
+test "app-lazygit: scroll window clamps bounds for the diff viewport"
+    import app_lazygit_core
+    set sw_top to app_lazygit_core.scroll_window(0, 40, 10)
+    expect sw_top.start to be 0
+    expect sw_top.finish to be 10
+    set sw_mid to app_lazygit_core.scroll_window(20, 40, 10)
+    expect sw_mid.start to be 20
+    expect sw_mid.finish to be 30
+    set sw_negative to app_lazygit_core.scroll_window(-5, 40, 10)
+    expect sw_negative.start to be 0
+    expect sw_negative.finish to be 10
+    set sw_over to app_lazygit_core.scroll_window(100, 40, 10)
+    expect sw_over.start to be 30
+    expect sw_over.finish to be 40
+    set sw_small to app_lazygit_core.scroll_window(4, 3, 10)
+    expect sw_small.start to be 0
+    expect sw_small.finish to be 3
+    set sw_empty to app_lazygit_core.scroll_window(2, 0, 10)
+    expect sw_empty.start to be 0
+    expect sw_empty.finish to be 0
+    set sw_none to app_lazygit_core.scroll_window(nothing, 40, 10)
+    expect sw_none.start to be 0
+    expect sw_none.finish to be 10
+end

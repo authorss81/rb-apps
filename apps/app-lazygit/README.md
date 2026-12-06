@@ -17,17 +17,21 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 - Stage/unstage by path, stage everything, unstage to HEAD, and commit.
 - Amend the tip commit while preserving its parents.
 - Branch creation, checkout, deletion, HEAD protection, and `--force` detach.
-- Git-style branch-name validation; deletion refuses branches whose tip is not
-  reachable from HEAD unless `--force` is supplied, and merge parents count as
-  merged.
+- Git-style branch-name validation, including rejected dotted components,
+  `@`, `.lock` components, and control characters; deletion refuses branches
+  whose tip is not reachable from HEAD unless `--force` is supplied, and merge
+  parents count as merged.
 - Path containment: absolute paths, `..`/`.` segments, empty segments, and
-  backslashes are rejected before a path is joined to the work tree, and only
-  regular/executable file modes (`100644`/`100755`) are accepted.
+  backslashes are rejected before a path is joined to the work tree for both
+  staging and unstaging, and only regular/executable file modes
+  (`100644`/`100755`) are accepted.
 - Commit graph with lane prefixes, branch labels, merge parents, and JSON output.
 - Interactive rebase planner with `pick`, `reword`, `edit`, `squash`, `fixup`,
   and `drop`; paused `edit` steps support `continue` and `abort`.
 - Rebase rejects a base that is not on the first-parent history of HEAD, a todo
-  that repeats a commit, and a todo that includes the base commit itself.
+  that repeats a commit, a todo that includes the base commit itself, and any
+  todo commit outside the first-parent range being rewritten. Paused edits
+  resume against the original tip so later todo entries remain valid.
 - Repository integrity checking (`fsck`) for objects, refs, HEAD, index, and
   paused rebase state, including duplicate ref names/index paths and malformed
   entries.
@@ -35,7 +39,8 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   descriptive error, and normalizes missing rebase fields to an inactive state.
 - Atomic metadata saves through temporary files and renames.
 - Line-oriented TUI panels for status, commits, branches, and rebase, with
-  page-sized windows that keep the selected row visible.
+  page-sized windows that keep the selected row visible and a bounded diff
+  viewport that scrolls one page at a time without overshooting the file.
 - CLI commands for init, status, log/graph, stage, unstage, commit, amend,
   branches, checkout, todo, rebase, fsck, and a one-frame TUI.
 
@@ -129,4 +134,6 @@ The core module exports all functions. Common entry points include
 `unstage_path`, `commit_index`, `amend_index`, `build_graph`, `create_branch`,
 `delete_branch`, `checkout_ref`, `default_todo`, `execute_rebase`,
 `rebase_continue`, `rebase_abort`, `fsck_repo`, `initial_state`, `apply_key`,
-`apply_line`, `render_screen`, `parse_args`, and `run_cli`.
+`apply_line`, `render_screen`, `parse_args`, and `run_cli`. Helpers such as
+`first_parent_range`, `plan_rebase_from`, and `scroll_window` are exported for
+deterministic testing and embedding.
