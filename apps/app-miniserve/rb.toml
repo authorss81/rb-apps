@@ -1,0 +1,4 @@
+[package]
+name = "app_miniserve"
+version = "0.2.0"
+description = "Single-binary static file server with directory listing, uploads, range requests and TLS configuration"
