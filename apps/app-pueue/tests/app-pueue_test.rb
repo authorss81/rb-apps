@@ -1,0 +1,654 @@
+test "empty state has deterministic daemon defaults"
+    import AppPueue
+    set t1_state to AppPueue.empty_state(0)
+    expect t1_state.format to be "app-pueue-state"
+    expect t1_state.version to be 1
+    expect t1_state.next_id to be 1
+    expect t1_state.next_log_seq to be 1
+    expect t1_state.default_group to be "default"
+    expect t1_state.paused to be no
+    expect length(t1_state.tasks) to be 0
+    expect length(t1_state.groups) to be 1
+    expect t1_state.groups[0].name to be "default"
+    expect t1_state.groups[0].parallel to be 1
+    expect t1_state.groups[0].paused to be no
+    expect t1_state.max_tasks to be 100000
+    expect t1_state.max_log_entries to be 5000
+    expect t1_state.max_log_chars to be 1048576
+    expect t1_state.stats.added to be 0
+    expect AppPueue.group_names(t1_state) to be ["default"]
+end
+test "state save and load round trip preserves tasks logs groups and counters"
+    import AppPueue
+    set t2_path to "tests/.pueue_roundtrip.json"
+    if files.exists(t2_path) then
+        files.delete(t2_path)
+    end
+    set t2_state to AppPueue.empty_state(0)
+    set t2_state to AppPueue.add_group(t2_state, "workers", 2, 5).state
+    set t2_added to AppPueue.add_task(t2_state, {command: "printf hello", group: "workers", priority: 3, label: "first", cwd: "/tmp", now: 10}, 10)
+    expect t2_added.ok to be yes
+    set t2_state to t2_added.state
+    set t2_state to AppPueue.append_log(t2_state, 1, "stdout", "hello\n", 11).state
+    set t2_saved to AppPueue.save_state(t2_state, t2_path)
+    expect t2_saved.ok to be yes
+    expect t2_saved.bytes > 0 to be yes
+    expect length(t2_saved.checksum) to be 64
+    expect files.exists(t2_path + ".tmp") to be no
+    set t2_loaded to AppPueue.load_state(t2_path)
+    expect t2_loaded.ok to be yes
+    expect t2_loaded.missing to be no
+    expect t2_loaded.state.next_id to be 2
+    expect t2_loaded.state.next_log_seq to be 2
+    expect length(t2_loaded.state.groups) to be 2
+    expect t2_loaded.state.tasks[0].command to be "printf hello"
+    expect t2_loaded.state.tasks[0].priority to be 3
+    expect t2_loaded.state.tasks[0].cwd to be "/tmp"
+    expect AppPueue.log_text(t2_loaded.state, 1) to be "hello\n"
+    files.delete(t2_path)
+end
+test "add_task validates commands groups and dependencies"
+    import AppPueue
+    set t3_state to AppPueue.empty_state(0)
+    expect AppPueue.add_task(t3_state, {}, 1).ok to be no
+    expect AppPueue.add_task(t3_state, {command: "   "}, 1).ok to be no
+    expect AppPueue.add_task(t3_state, {command: "true", group: "missing"}, 1).ok to be no
+    expect AppPueue.add_task(t3_state, {command: "true", dependencies: [99]}, 1).ok to be no
+    expect AppPueue.add_task(t3_state, {command: "true", dependencies: ["x"]}, 1).ok to be no
+    set t3_one to AppPueue.add_task(t3_state, {command: "job one", priority: "7", label: "lab", cwd: "/work"}, 10)
+    expect t3_one.ok to be yes
+    expect t3_one.id to be 1
+    expect t3_one.task.status to be "queued"
+    expect t3_one.task.priority to be 7
+    expect t3_one.task.label to be "lab"
+    expect t3_one.task.cwd to be "/work"
+    expect t3_one.task.created to be 10
+    expect t3_one.task.attempts to be 0
+    expect t3_one.task.logs to be []
+    set t3_two to AppPueue.add_task(t3_one.state, {command: "job two", paused: yes, dependencies: [1, 1]}, 11)
+    expect t3_two.ok to be yes
+    expect t3_two.id to be 2
+    expect t3_two.task.status to be "paused"
+    expect t3_two.task.dependencies to be [1]
+    expect t3_two.state.next_id to be 3
+    expect t3_two.state.stats.added to be 2
+    set t3_limited to AppPueue.empty_state(0)
+    set t3_limited.max_tasks to 1
+    set t3_limited to AppPueue.add_task(t3_limited, {command: "one"}, 1).state
+    expect AppPueue.add_task(t3_limited, {command: "two"}, 2).ok to be no
+end
+test "find replace remove and clean respect dependencies"
+    import AppPueue
+    set t4_state to AppPueue.empty_state(0)
+    set t4_state to AppPueue.add_task(t4_state, {command: "first"}, 1).state
+    set t4_state to AppPueue.add_task(t4_state, {command: "second", dependencies: [1]}, 2).state
+    set t4_state to AppPueue.add_task(t4_state, {command: "third"}, 3).state
+    set t4_task to AppPueue.find_task(t4_state, 1)
+    expect t4_task.command to be "first"
+    expect AppPueue.find_task(t4_state, 99) to be nothing
+    set t4_task.message to "edited"
+    set t4_state to AppPueue.replace_task(t4_state, t4_task)
+    expect AppPueue.find_task(t4_state, 1).message to be "edited"
+    expect AppPueue.remove_task(t4_state, 1, no, 4).ok to be no
+    expect AppPueue.remove_task(t4_state, 3, no, 4).ok to be yes
+    expect AppPueue.find_task(AppPueue.remove_task(t4_state, 3, no, 4).state, 3) to be nothing
+    set t4_started to AppPueue.tick(t4_state, 5)
+    expect length(t4_started.dispatches) to be 1
+    expect AppPueue.remove_task(t4_started.state, 1, no, 6).ok to be no
+    set t4_forced to AppPueue.remove_task(t4_started.state, 1, yes, 6)
+    expect t4_forced.ok to be yes
+    expect AppPueue.find_task(t4_forced.state, 2).dependencies to be []
+    set t4_clean_state to AppPueue.empty_state(0)
+    set t4_clean_state to AppPueue.add_task(t4_clean_state, {command: "a"}, 1).state
+    set t4_clean_state to AppPueue.add_task(t4_clean_state, {command: "b", dependencies: [1]}, 2).state
+    set t4_clean_state to AppPueue.add_task(t4_clean_state, {command: "c"}, 3).state
+    set t4_clean_state to AppPueue.set_group_parallel(t4_clean_state, "default", 3, 4).state
+    set t4_clean_state to AppPueue.complete_task(AppPueue.tick(t4_clean_state, 5).state, 3, 0, 6).state
+    set t4_clean_one to AppPueue.clean_tasks(t4_clean_state, no, 7)
+    expect t4_clean_one.removed to be [3]
+    expect length(t4_clean_one.state.tasks) to be 2
+    expect AppPueue.clean_tasks(t4_clean_one.state, no, 7).removed to be []
+end
+test "groups add set pause resume and remove with force"
+    import AppPueue
+    set t5_state to AppPueue.empty_state(0)
+    expect AppPueue.add_group(t5_state, "bad name", 2, 1).ok to be no
+    expect AppPueue.add_group(t5_state, "", 2, 1).ok to be no
+    set t5_added to AppPueue.add_group(t5_state, "workers", 2, 5)
+    expect t5_added.ok to be yes
+    expect t5_added.group.name to be "workers"
+    expect t5_added.group.parallel to be 2
+    set t5_state to t5_added.state
+    expect AppPueue.add_group(t5_state, "workers", 3, 6).ok to be no
+    set t5_state to AppPueue.set_group_parallel(t5_state, "workers", 4, 7).state
+    expect AppPueue.find_group(t5_state, "workers").parallel to be 4
+    expect AppPueue.set_group_parallel(t5_state, "nope", 4, 7).ok to be no
+    set t5_state to AppPueue.add_task(t5_state, {command: "work", group: "workers"}, 8).state
+    set t5_paused to AppPueue.pause_group(t5_state, "workers", 9)
+    expect t5_paused.ok to be yes
+    expect t5_paused.group.paused to be yes
+    expect length(AppPueue.tick(t5_paused.state, 10).dispatches) to be 0
+    set t5_resumed to AppPueue.resume_group(t5_paused.state, "workers", 11)
+    expect t5_resumed.ok to be yes
+    expect length(AppPueue.tick(t5_resumed.state, 12).dispatches) to be 1
+    expect AppPueue.remove_group(t5_resumed.state, "workers", no, 13).ok to be no
+    set t5_removed to AppPueue.remove_group(t5_resumed.state, "workers", yes, 14)
+    expect t5_removed.ok to be yes
+    expect AppPueue.find_group(t5_removed.state, "workers") to be nothing
+    expect length(t5_removed.state.tasks) to be 0
+    expect AppPueue.remove_group(t5_removed.state, "default", yes, 15).ok to be no
+    expect AppPueue.remove_group(t5_removed.state, "missing", yes, 15).ok to be no
+    set t5_summary to AppPueue.group_summaries(t5_removed.state)
+    expect length(t5_summary) to be 1
+    expect t5_summary[0].name to be "default"
+end
+test "tick starts by priority respects parallel slots and global pause"
+    import AppPueue
+    set t6_state to AppPueue.empty_state(0)
+    set t6_state to AppPueue.set_group_parallel(t6_state, "default", 2, 1).state
+    set t6_state to AppPueue.add_task(t6_state, {command: "low", priority: 1}, 10).state
+    set t6_state to AppPueue.add_task(t6_state, {command: "high one", priority: 10}, 11).state
+    set t6_state to AppPueue.add_task(t6_state, {command: "high two", priority: 10}, 12).state
+    set t6_state to AppPueue.add_task(t6_state, {command: "later", priority: 5}, 13).state
+    set t6_tick to AppPueue.tick(t6_state, 20)
+    expect t6_tick.ok to be yes
+    expect length(t6_tick.dispatches) to be 2
+    expect t6_tick.dispatches[0].id to be 2
+    expect t6_tick.dispatches[1].id to be 3
+    expect t6_tick.dispatches[0].worker to be 0
+    expect t6_tick.dispatches[1].worker to be 1
+    expect AppPueue.find_task(t6_tick.state, 2).status to be "running"
+    expect AppPueue.find_task(t6_tick.state, 1).status to be "queued"
+    set t6_more to AppPueue.tick(t6_tick.state, 21)
+    expect length(t6_more.dispatches) to be 0
+    set t6_freed to AppPueue.complete_task(t6_more.state, 2, 0, 22)
+    expect t6_freed.ok to be yes
+    set t6_next to AppPueue.tick(t6_freed.state, 23)
+    expect length(t6_next.dispatches) to be 1
+    expect t6_next.dispatches[0].id to be 4
+    expect t6_next.dispatches[0].worker to be 0
+    set t6_freed_two to AppPueue.complete_task(t6_next.state, 4, 0, 24)
+    set t6_paused to AppPueue.pause_all(t6_freed_two.state, 25)
+    expect t6_paused.state.paused to be yes
+    expect length(AppPueue.tick(t6_paused.state, 26).dispatches) to be 0
+    set t6_resumed to AppPueue.resume_all(t6_paused.state, 27)
+    expect t6_resumed.state.paused to be no
+    expect length(AppPueue.tick(t6_resumed.state, 28).dispatches) to be 1
+end
+test "dependencies wait for success and are skipped after failure"
+    import AppPueue
+    set t7_state to AppPueue.empty_state(0)
+    set t7_state to AppPueue.add_task(t7_state, {command: "base"}, 1).state
+    set t7_state to AppPueue.add_task(t7_state, {command: "child", dependencies: [1]}, 2).state
+    set t7_first to AppPueue.tick(t7_state, 10)
+    expect length(t7_first.dispatches) to be 1
+    expect t7_first.dispatches[0].id to be 1
+    set t7_waiting to AppPueue.tick(t7_first.state, 11)
+    expect length(t7_waiting.dispatches) to be 0
+    set t7_done to AppPueue.complete_task(t7_waiting.state, 1, 0, 12)
+    set t7_child to AppPueue.tick(t7_done.state, 13)
+    expect length(t7_child.dispatches) to be 1
+    expect t7_child.dispatches[0].id to be 2
+    set t7_fail_state to AppPueue.empty_state(0)
+    set t7_fail_state to AppPueue.add_task(t7_fail_state, {command: "bad"}, 20).state
+    set t7_fail_state to AppPueue.add_task(t7_fail_state, {command: "blocked", dependencies: [1]}, 21).state
+    set t7_fail_state to AppPueue.add_task(t7_fail_state, {command: "transitive", dependencies: [2]}, 22).state
+    set t7_bad_tick to AppPueue.tick(t7_fail_state, 23)
+    set t7_bad_done to AppPueue.complete_task(t7_bad_tick.state, 1, 9, 24)
+    set t7_skipped to AppPueue.tick(t7_bad_done.state, 25)
+    expect length(t7_skipped.dispatches) to be 0
+    expect AppPueue.find_task(t7_skipped.state, 2).status to be "skipped"
+    expect AppPueue.find_task(t7_skipped.state, 3).status to be "skipped"
+    expect contains(AppPueue.find_task(t7_skipped.state, 2).message, "Dependency task 1") to be yes
+    expect t7_skipped.state.stats.skipped to be 2
+end
+test "log streaming appends reads follows and keeps task attribution"
+    import AppPueue
+    set t8_state to AppPueue.empty_state(0)
+    set t8_state to AppPueue.add_task(t8_state, {command: "log job"}, 1).state
+    set t8_state to AppPueue.add_task(t8_state, {command: "second job"}, 2).state
+    set t8_first to AppPueue.append_log(t8_state, 1, "stdout", "hello\n", 10)
+    expect t8_first.seq to be 1
+    set t8_state to AppPueue.append_log(t8_first.state, 1, "stderr", "warn\n", 11).state
+    set t8_state to AppPueue.append_log(t8_state, 2, "stdout", "other", 12).state
+    expect AppPueue.append_log(t8_state, 1, "bogus", "x", 13).ok to be no
+    expect AppPueue.append_log(t8_state, 99, "stdout", "x", 13).ok to be no
+    expect AppPueue.log_text(t8_state, 1) to be "hello\nwarn\n"
+    set t8_one to AppPueue.read_log(t8_state, 1, 0, 1)
+    expect t8_one.ok to be yes
+    expect length(t8_one.entries) to be 1
+    expect t8_one.entries[0].stream to be "stdout"
+    expect t8_one.entries[0].text to be "hello\n"
+    expect t8_one.next_cursor to be 1
+    expect t8_one.truncated to be no
+    set t8_two to AppPueue.read_log(t8_state, 1, t8_one.next_cursor, 10)
+    expect length(t8_two.entries) to be 1
+    expect t8_two.entries[0].seq to be 2
+    expect t8_two.entries[0].stream to be "stderr"
+    expect t8_two.next_cursor to be 2
+    set t8_follow to AppPueue.follow_logs(t8_state, 0, 10)
+    expect length(t8_follow.entries) to be 3
+    expect t8_follow.entries[0].task to be 1
+    expect t8_follow.entries[1].task to be 1
+    expect t8_follow.entries[2].task to be 2
+    expect t8_follow.next_cursor to be 3
+    set t8_later to AppPueue.follow_logs(t8_state, 2, 10)
+    expect length(t8_later.entries) to be 1
+    expect t8_later.entries[0].seq to be 3
+end
+test "log caps drop oldest entries and report truncation"
+    import AppPueue
+    set t9_state to AppPueue.empty_state(0)
+    set t9_state.max_log_entries to 2
+    set t9_state to AppPueue.add_task(t9_state, {command: "cap"}, 1).state
+    set t9_state to AppPueue.append_log(t9_state, 1, "stdout", "a", 2).state
+    set t9_state to AppPueue.append_log(t9_state, 1, "stdout", "b", 3).state
+    set t9_state to AppPueue.append_log(t9_state, 1, "stdout", "c", 4).state
+    set t9_task to AppPueue.find_task(t9_state, 1)
+    expect length(t9_task.logs) to be 2
+    expect t9_task.logs[0].seq to be 2
+    expect t9_task.logs[1].seq to be 3
+    expect t9_task.log_dropped to be 1
+    expect t9_task.log_truncated to be yes
+    set t9_stale to AppPueue.read_log(t9_state, 1, 0, 10)
+    expect t9_stale.truncated to be yes
+    expect length(t9_stale.entries) to be 2
+    set t9_fresh to AppPueue.read_log(t9_state, 1, 1, 10)
+    expect t9_fresh.truncated to be no
+    set t9_chars to AppPueue.empty_state(0)
+    set t9_chars.max_log_chars to 5
+    set t9_chars to AppPueue.add_task(t9_chars, {command: "chars"}, 1).state
+    set t9_chars to AppPueue.append_log(t9_chars, 1, "stdout", "abcdef", 2).state
+    expect length(AppPueue.find_task(t9_chars, 1).logs) to be 0
+    expect AppPueue.read_log(t9_chars, 1, 0, 10).truncated to be yes
+end
+test "completion pause resume restart fail and kill update lifecycle fields"
+    import AppPueue
+    set t10_state to AppPueue.empty_state(0)
+    set t10_state to AppPueue.add_task(t10_state, {command: "life"}, 1).state
+    set t10_tick to AppPueue.tick(t10_state, 2)
+    set t10_state to t10_tick.state
+    expect AppPueue.find_task(t10_state, 1).status to be "running"
+    set t10_paused to AppPueue.pause_task(t10_state, 1, 3)
+    expect t10_paused.ok to be yes
+    expect t10_paused.task.status to be "paused"
+    expect t10_paused.task.worker to be 0
+    expect length(AppPueue.tick(t10_paused.state, 4).dispatches) to be 0
+    set t10_resumed to AppPueue.resume_task(t10_paused.state, 1, 5)
+    expect t10_resumed.task.status to be "running"
+    set t10_done to AppPueue.complete_task(t10_resumed.state, 1, 0, 6)
+    expect t10_done.task.status to be "success"
+    expect t10_done.task.exit_code to be 0
+    expect t10_done.task.worker to be nothing
+    expect t10_done.state.stats.succeeded to be 1
+    expect AppPueue.complete_task(t10_done.state, 1, 0, 7).ok to be no
+    set t10_fail_state to AppPueue.empty_state(0)
+    set t10_fail_state to AppPueue.add_task(t10_fail_state, {command: "fail me"}, 10).state
+    set t10_fail_state to AppPueue.tick(t10_fail_state, 11).state
+    set t10_failed to AppPueue.fail_task(t10_fail_state, 1, "bad exit", 12)
+    expect t10_failed.task.status to be "failed"
+    expect t10_failed.task.message to be "bad exit"
+    expect t10_failed.state.stats.failed to be 1
+    set t10_kill_state to AppPueue.empty_state(0)
+    set t10_kill_state to AppPueue.add_task(t10_kill_state, {command: "kill queued"}, 20).state
+    set t10_killed to AppPueue.kill_task(t10_kill_state, 1, 21)
+    expect t10_killed.task.status to be "killed"
+    expect t10_killed.state.stats.killed to be 1
+    expect AppPueue.kill_task(t10_killed.state, 1, 22).ok to be no
+    set t10_all_state to AppPueue.empty_state(0)
+    set t10_all_state to AppPueue.add_task(t10_all_state, {command: "one"}, 30).state
+    set t10_all_state to AppPueue.add_task(t10_all_state, {command: "two"}, 31).state
+    set t10_all to AppPueue.kill_all(t10_all_state, 32)
+    expect length(t10_all.killed) to be 2
+    expect t10_all.state.stats.killed to be 2
+    set t10_restart to AppPueue.restart_task(t10_all.state, 1, {clear_logs: yes}, 33)
+    expect t10_restart.ok to be yes
+    expect t10_restart.task.status to be "queued"
+    expect t10_restart.task.worker to be nothing
+    expect t10_restart.state.stats.restarted to be 1
+    set t10_pause_q to AppPueue.pause_task(t10_restart.state, 1, 34)
+    expect t10_pause_q.task.status to be "paused"
+    set t10_resume_q to AppPueue.resume_task(t10_pause_q.state, 1, 35)
+    expect t10_resume_q.task.status to be "queued"
+end
+test "persistence rejects tampering and can recover a corrupt file"
+    import AppPueue
+    set t11_path to "tests/.pueue_corrupt.json"
+    set t11_backup to t11_path + ".corrupt"
+    if files.exists(t11_path) then
+        files.delete(t11_path)
+    end
+    if files.exists(t11_backup) then
+        files.delete(t11_backup)
+    end
+    set t11_state to AppPueue.empty_state(0)
+    set t11_state to AppPueue.add_task(t11_state, {command: "persist"}, 1).state
+    expect AppPueue.save_state(t11_state, t11_path).ok to be yes
+    expect AppPueue.load_state(t11_path).ok to be yes
+    set t11_text to files.read(t11_path)
+    set t11_space to text.index_of(t11_text, " ")
+    set t11_tampered to "0" + text.slice(t11_text, 1, length(t11_text) - 1)
+    files.write(t11_path, t11_tampered)
+    expect AppPueue.load_state(t11_path).ok to be no
+    expect AppPueue.open_daemon({path: t11_path, now: 5}).ok to be no
+    set t11_recovered to AppPueue.open_daemon({path: t11_path, now: 6, recover: yes})
+    expect t11_recovered.ok to be yes
+    expect t11_recovered.repaired to be yes
+    expect files.exists(t11_backup) to be yes
+    expect length(t11_recovered.state.tasks) to be 0
+    files.write(t11_path, "not a state file")
+    expect AppPueue.load_state(t11_path).ok to be no
+    set t11_reset to AppPueue.open_daemon({path: t11_path, now: 7, reset: yes})
+    expect t11_reset.ok to be yes
+    expect t11_reset.created to be yes
+    expect files.exists(t11_path) to be yes
+    if files.exists(t11_backup) then
+        files.delete(t11_backup)
+    end
+    files.delete(t11_path)
+    set t11_missing to AppPueue.load_state(t11_path)
+    expect t11_missing.ok to be no
+    expect t11_missing.missing to be yes
+    set t11_opened to AppPueue.open_daemon({path: t11_path, now: 8})
+    expect t11_opened.ok to be yes
+    expect t11_opened.created to be yes
+    expect files.exists(t11_path) to be yes
+    files.delete(t11_path)
+    expect AppPueue.save_state(t11_state, "").ok to be no
+    expect AppPueue.load_state("").ok to be no
+end
+test "protocol request and line handlers cover queue lifecycle"
+    import AppPueue
+    set t12_state to AppPueue.empty_state(0)
+    set t12_add to AppPueue.handle_request(t12_state, {action: "add", command: "echo hi", priority: 2}, 10)
+    expect t12_add.ok to be yes
+    expect t12_add.response.ok to be yes
+    expect t12_add.response.data.id to be 1
+    expect t12_add.response.data.status to be "queued"
+    set t12_state to t12_add.state
+    set t12_list to AppPueue.handle_request(t12_state, {action: "list"}, 11)
+    expect length(t12_list.response.data) to be 1
+    set t12_tick to AppPueue.handle_request(t12_state, {action: "tick"}, 12)
+    expect length(t12_tick.response.data) to be 1
+    expect t12_tick.response.data[0].id to be 1
+    set t12_state to t12_tick.state
+    set t12_output to AppPueue.handle_request(t12_state, {action: "output", id: 1, stream: "stdout", text: "hello"}, 13)
+    expect t12_output.response.data.seq to be 1
+    set t12_state to t12_output.state
+    set t12_log to AppPueue.handle_request(t12_state, {action: "log", id: 1, cursor: 0}, 14)
+    expect t12_log.response.data.text to be "hello"
+    expect t12_log.response.data.next_cursor to be 1
+    set t12_finish to AppPueue.handle_request(t12_state, {action: "finish", id: 1, exit_code: 0}, 15)
+    expect t12_finish.response.data.status to be "success"
+    set t12_state to t12_finish.state
+    set t12_status_text to AppPueue.handle_request(t12_state, {action: "status", id: "1"}, 16)
+    expect t12_status_text.response.data.status to be "success"
+    set t12_follow to AppPueue.handle_request(t12_state, {action: "follow", cursor: 0}, 16)
+    expect length(t12_follow.response.data.entries) to be 1
+    set t12_groups to AppPueue.handle_request(t12_state, {action: "groups"}, 17)
+    expect length(t12_groups.response.data) to be 1
+    set t12_stats to AppPueue.handle_request(t12_state, {action: "stats"}, 18)
+    expect t12_stats.response.data.success to be 1
+    set t12_version to AppPueue.handle_request(t12_state, {action: "version"}, 19)
+    expect t12_version.response.data.version to be "0.1.0"
+    set t12_help to AppPueue.handle_request(t12_state, {action: "help"}, 19)
+    expect contains(t12_help.response.data, "daemon-backed") to be yes
+    set t12_group_add to AppPueue.handle_request(t12_state, {action: "group_add", name: "proto", parallel: 2}, 19)
+    expect t12_group_add.response.data.name to be "proto"
+    set t12_state to t12_group_add.state
+    set t12_group_parallel to AppPueue.handle_request(t12_state, {action: "group_parallel", name: "proto", parallel: 3}, 19)
+    expect t12_group_parallel.response.data.parallel to be 3
+    set t12_group_pause to AppPueue.handle_request(t12_group_parallel.state, {action: "group_pause", name: "proto"}, 19)
+    expect t12_group_pause.response.data.paused to be yes
+    set t12_group_resume to AppPueue.handle_request(t12_group_pause.state, {action: "group_resume", name: "proto"}, 19)
+    expect t12_group_resume.response.data.paused to be no
+    set t12_group_remove to AppPueue.handle_request(t12_group_resume.state, {action: "group_remove", name: "proto"}, 19)
+    expect t12_group_remove.response.data.removed to be 0
+    set t12_state to t12_group_remove.state
+    set t12_unknown to AppPueue.handle_request(t12_state, {action: "nope"}, 20)
+    expect t12_unknown.ok to be no
+    expect t12_unknown.response.ok to be no
+    set t12_bad_json to AppPueue.handle_line(t12_state, "not json", 21)
+    expect t12_bad_json.ok to be no
+    expect contains(t12_bad_json.output, "\"ok\": false") to be yes
+    set t12_line to AppPueue.handle_line(t12_state, json.stringify({action: "add", command: "line job"}), 22)
+    expect t12_line.ok to be yes
+    expect json.parse(t12_line.output).data.id to be 2
+    set t12_kill_all to AppPueue.handle_request(t12_line.state, {action: "kill"}, 23)
+    expect t12_kill_all.ok to be yes
+    expect length(t12_kill_all.response.data.killed) to be 1
+    set t12_paused to AppPueue.handle_request(t12_kill_all.state, {action: "pause"}, 24)
+    expect t12_paused.state.paused to be yes
+    set t12_resumed to AppPueue.handle_request(t12_paused.state, {action: "resume"}, 25)
+    expect t12_resumed.state.paused to be no
+end
+test "CLI commands persist state parse options and print deterministic output"
+    import AppPueue
+    set t13_path to "tests/.pueue_cli.json"
+    if files.exists(t13_path) then
+        files.delete(t13_path)
+    end
+    set t13_add to AppPueue.run_command(t13_path, ["add", "echo", "one", "--priority", "4", "--label", "cli"], 10)
+    expect t13_add.ok to be yes
+    expect contains(t13_add.output, "Added task 1") to be yes
+    set t13_add_after to AppPueue.run_command(t13_path, ["add", "echo", "two", "--after", "1"], 11)
+    expect t13_add_after.ok to be yes
+    set t13_list to AppPueue.run_command(t13_path, ["list"], 12)
+    expect t13_list.ok to be yes
+    expect contains(t13_list.output, "echo one") to be yes
+    expect contains(t13_list.output, "echo two") to be yes
+    set t13_tick to AppPueue.run_command(t13_path, ["tick"], 13)
+    expect length(t13_tick.state.tasks) to be 2
+    expect contains(t13_tick.output, "Started task 1") to be yes
+    set t13_output to AppPueue.run_command(t13_path, ["output", "1", "hello", "--stream", "stdout"], 14)
+    expect t13_output.ok to be yes
+    set t13_finish to AppPueue.run_command(t13_path, ["finish", "1", "0"], 15)
+    expect contains(t13_finish.output, "success") to be yes
+    set t13_second_tick to AppPueue.run_command(t13_path, ["tick"], 16)
+    expect contains(t13_second_tick.output, "Started task 2") to be yes
+    set t13_log to AppPueue.run_command(t13_path, ["log", "1"], 17)
+    expect t13_log.output to be "hello"
+    set t13_follow to AppPueue.run_command(t13_path, ["follow", "--json"], 18)
+    expect length(json.parse(t13_follow.output).entries) to be 1
+    set t13_groups to AppPueue.run_command(t13_path, ["groups", "--json"], 19)
+    expect length(json.parse(t13_groups.output)) to be 1
+    set t13_group_add to AppPueue.run_command(t13_path, ["group", "add", "workers", "2"], 20)
+    expect t13_group_add.ok to be yes
+    set t13_group_parallel to AppPueue.run_command(t13_path, ["group", "parallel", "workers", "3"], 21)
+    expect t13_group_parallel.ok to be yes
+    set t13_group_pause to AppPueue.run_command(t13_path, ["group", "pause", "workers"], 22)
+    expect t13_group_pause.ok to be yes
+    set t13_group_resume to AppPueue.run_command(t13_path, ["group", "resume", "workers"], 23)
+    expect t13_group_resume.ok to be yes
+    set t13_group_remove to AppPueue.run_command(t13_path, ["group", "remove", "workers"], 24)
+    expect t13_group_remove.ok to be yes
+    set t13_stats to AppPueue.run_command(t13_path, ["stats", "--json"], 25)
+    expect json.parse(t13_stats.output).success to be 1
+    set t13_help to AppPueue.run_command(t13_path, ["help"], 26)
+    expect contains(t13_help.output, "daemon-backed") to be yes
+    set t13_version to AppPueue.run_command(t13_path, ["version"], 27)
+    expect t13_version.output to be "app-pueue 0.1.0"
+    set t13_unknown to AppPueue.run_command(t13_path, ["nope"], 28)
+    expect t13_unknown.ok to be no
+    set t13_pure to AppPueue.run_command(AppPueue.empty_state(0), ["add", "--", "echo", "--flag", "value"], 30)
+    expect t13_pure.ok to be yes
+    expect t13_pure.state.tasks[0].command to be "echo --flag value"
+    set t13_now_override to AppPueue.run_command(AppPueue.empty_state(0), ["add", "clock", "--now", "99"], 1)
+    expect t13_now_override.state.tasks[0].created to be 99
+    files.delete(t13_path)
+end
+test "log export and formatted reports remain deterministic"
+    import AppPueue
+    set t14_path to "tests/.pueue_export.log"
+    if files.exists(t14_path) then
+        files.delete(t14_path)
+    end
+    set t14_state to AppPueue.empty_state(0)
+    set t14_state to AppPueue.add_task(t14_state, {command: "unicode", priority: 2}, 1).state
+    set t14_state to AppPueue.append_log(t14_state, 1, "stdout", "héllo\n", 2).state
+    set t14_state to AppPueue.append_log(t14_state, 1, "stderr", "wörld\n", 3).state
+    set t14_export to AppPueue.export_log(t14_state, 1, t14_path, 4)
+    expect t14_export.ok to be yes
+    expect files.read(t14_path) to be "héllo\nwörld\n"
+    expect files.exists(t14_path) to be yes
+    set t14_table to AppPueue.format_task_table(AppPueue.list_tasks(t14_state, {}))
+    expect contains(t14_table, "ID") to be yes
+    expect contains(t14_table, "unicode") to be yes
+    expect contains(t14_table, "queued") to be yes
+    set t14_group_line to AppPueue.format_group_line(AppPueue.group_summaries(t14_state)[0])
+    expect contains(t14_group_line, "default") to be yes
+    expect contains(t14_group_line, "parallel=1") to be yes
+    set t14_summary to AppPueue.state_summary(t14_state)
+    expect t14_summary.format to be "app-pueue-state"
+    expect t14_summary.stats.tasks to be 1
+    expect t14_summary.stats.log_entries to be 2
+    set t14_logs to AppPueue.format_log_entries(AppPueue.read_log(t14_state, 1, 0, 10).entries)
+    expect contains(t14_logs, "[stdout] héllo") to be yes
+    expect contains(t14_logs, "[stderr] wörld") to be yes
+    expect AppPueue.export_log(t14_state, 99, t14_path, 5).ok to be no
+    expect AppPueue.export_log(t14_state, 1, "", 5).ok to be no
+    files.delete(t14_path)
+end
+test "unicode multi-line logs survive save load and streaming"
+    import AppPueue
+    set t15_path to "tests/.pueue_unicode.json"
+    if files.exists(t15_path) then
+        files.delete(t15_path)
+    end
+    set t15_state to AppPueue.empty_state(0)
+    set t15_state to AppPueue.add_task(t15_state, {command: "unicode"}, 1).state
+    set t15_text to "line one\nline two\ttab é \"quote\"\n"
+    set t15_state to AppPueue.append_log(t15_state, 1, "stdout", t15_text, 2).state
+    expect AppPueue.save_state(t15_state, t15_path).ok to be yes
+    set t15_loaded to AppPueue.load_state(t15_path)
+    expect t15_loaded.ok to be yes
+    expect AppPueue.log_text(t15_loaded.state, 1) to be t15_text
+    set t15_entries to AppPueue.read_log(t15_loaded.state, 1, 0, 10).entries
+    expect length(t15_entries) to be 1
+    expect t15_entries[0].text to be t15_text
+    expect t15_loaded.state.stats.log_chars to be length(t15_text)
+    files.delete(t15_path)
+end
+test "daemon status opens a missing state and reports summaries"
+    import AppPueue
+    set t16_path to "tests/.pueue_status.json"
+    if files.exists(t16_path) then
+        files.delete(t16_path)
+    end
+    set t16_status to AppPueue.daemon_status(t16_path)
+    expect t16_status.ok to be yes
+    expect t16_status.created to be yes
+    expect t16_status.summary.stats.tasks to be 0
+    expect files.exists(t16_path) to be yes
+    set t16_opened to AppPueue.open_daemon({path: t16_path, now: 10, parallel: 3, max_log_entries: 7})
+    expect t16_opened.ok to be yes
+    expect t16_opened.created to be no
+    expect t16_opened.state.groups[0].parallel to be 3
+    expect t16_opened.state.max_log_entries to be 7
+    set t16_status_two to AppPueue.daemon_status(t16_path)
+    expect t16_status_two.ok to be yes
+    expect t16_status_two.created to be no
+    files.delete(t16_path)
+end
+test "normalize_state repairs partial persisted records"
+    import AppPueue
+    set t17_partial to {format: "app-pueue-state", version: 1, next_id: 4, next_log_seq: 3, tasks: [{id: 7, command: "partial", group: "default", status: "queued", priority: 2, created: 1, enqueued: 1}], groups: [{name: "default", parallel: 2}]}
+    set t17_state to AppPueue.normalize_state(t17_partial)
+    expect t17_state.default_group to be "default"
+    expect t17_state.paused to be no
+    expect t17_state.max_tasks to be 100000
+    expect t17_state.max_log_entries to be 5000
+    expect t17_state.max_log_chars to be 1048576
+    expect t17_state.stats.added to be 0
+    expect t17_state.stats.log_chars to be 0
+    expect t17_state.groups[0].paused to be no
+    expect t17_state.groups[0].created to be 0
+    expect t17_state.tasks[0].dependencies to be []
+    expect t17_state.tasks[0].logs to be []
+    expect t17_state.tasks[0].log_chars to be 0
+    expect t17_state.tasks[0].attempts to be 0
+    expect t17_state.tasks[0].label to be ""
+    expect t17_state.tasks[0].cwd to be ""
+    expect t17_state.tasks[0].env to be {}
+    expect t17_state.tasks[0].message to be ""
+    expect t17_state.tasks[0].worker to be nothing
+    expect t17_state.created to be 0
+    expect t17_state.updated to be 0
+end
+test "run_command rejects malformed arguments without touching the daemon"
+    import AppPueue
+    set t18_result to AppPueue.run_command(AppPueue.empty_state(0), "not a list", 1)
+    expect t18_result.ok to be no
+    expect contains(t18_result.message, "Arguments must be a list") to be yes
+    set t18_path to "tests/.pueue_badargs.json"
+    if files.exists(t18_path) then
+        files.delete(t18_path)
+    end
+    set t18_file_result to AppPueue.run_command(t18_path, 42, 1)
+    expect t18_file_result.ok to be no
+    expect files.exists(t18_path) to be no
+    set t18_help to AppPueue.run_command(t18_path, ["help"], 1)
+    expect t18_help.ok to be yes
+    expect files.exists(t18_path) to be no
+    set t18_version to AppPueue.run_command(t18_path, ["version"], 1)
+    expect t18_version.ok to be yes
+    expect files.exists(t18_path) to be no
+end
+test "CLI lifecycle status pause resume kill restart remove clean save"
+    import AppPueue
+    set t19_path to "tests/.pueue_lifecycle.json"
+    set t19_save to "tests/.pueue_lifecycle_saved.json"
+    if files.exists(t19_path) then
+        files.delete(t19_path)
+    end
+    if files.exists(t19_save) then
+        files.delete(t19_save)
+    end
+    set t19_add to AppPueue.run_command(t19_path, ["add", "life"], 1)
+    expect t19_add.ok to be yes
+    set t19_tick to AppPueue.run_command(t19_path, ["tick"], 2)
+    expect t19_tick.ok to be yes
+    set t19_status to AppPueue.run_command(t19_path, ["status", "1", "--json"], 3)
+    expect json.parse(t19_status.output).status to be "running"
+    set t19_pause to AppPueue.run_command(t19_path, ["pause", "1"], 4)
+    expect t19_pause.ok to be yes
+    expect AppPueue.load_state(t19_path).state.tasks[0].status to be "paused"
+    set t19_resume to AppPueue.run_command(t19_path, ["resume", "1"], 5)
+    expect t19_resume.ok to be yes
+    expect AppPueue.load_state(t19_path).state.tasks[0].status to be "running"
+    set t19_finish to AppPueue.run_command(t19_path, ["finish", "1", "0"], 6)
+    expect t19_finish.ok to be yes
+    set t19_restart to AppPueue.run_command(t19_path, ["restart", "1", "--clear-logs"], 7)
+    expect t19_restart.ok to be yes
+    expect AppPueue.load_state(t19_path).state.tasks[0].status to be "queued"
+    set t19_remove to AppPueue.run_command(t19_path, ["remove", "1"], 8)
+    expect t19_remove.ok to be yes
+    set t19_add_kill to AppPueue.run_command(t19_path, ["add", "kill me"], 9)
+    set t19_tick_kill to AppPueue.run_command(t19_path, ["tick"], 10)
+    set t19_kill to AppPueue.run_command(t19_path, ["kill", "2"], 11)
+    expect t19_kill.ok to be yes
+    expect AppPueue.load_state(t19_path).state.tasks[0].status to be "killed"
+    set t19_add_fail to AppPueue.run_command(t19_path, ["add", "fail me"], 12)
+    set t19_tick_fail to AppPueue.run_command(t19_path, ["tick"], 13)
+    set t19_fail to AppPueue.run_command(t19_path, ["fail", "3", "bad", "reason"], 14)
+    expect t19_fail.ok to be yes
+    expect AppPueue.load_state(t19_path).state.tasks[1].status to be "failed"
+    set t19_saved to AppPueue.run_command(t19_path, ["save", t19_save], 15)
+    expect t19_saved.ok to be yes
+    expect AppPueue.load_state(t19_save).ok to be yes
+    set t19_clean to AppPueue.run_command(t19_path, ["clean"], 16)
+    expect t19_clean.ok to be yes
+    expect length(AppPueue.load_state(t19_path).state.tasks) to be 0
+    set t19_add_pause_all to AppPueue.run_command(t19_path, ["add", "paused queue"], 17)
+    set t19_pause_all to AppPueue.run_command(t19_path, ["pause", "all"], 18)
+    expect t19_pause_all.ok to be yes
+    expect AppPueue.load_state(t19_path).state.paused to be yes
+    set t19_start_all to AppPueue.run_command(t19_path, ["start", "all"], 19)
+    expect t19_start_all.ok to be yes
+    expect AppPueue.load_state(t19_path).state.paused to be no
+    set t19_kill_all to AppPueue.run_command(t19_path, ["kill", "all"], 20)
+    expect t19_kill_all.ok to be yes
+    expect AppPueue.load_state(t19_path).state.tasks[0].status to be "killed"
+    files.delete(t19_path)
+    files.delete(t19_save)
+end

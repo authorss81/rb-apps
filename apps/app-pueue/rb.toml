@@ -1,0 +1,4 @@
+[package]
+name = "app_pueue"
+version = "0.1.0"
+description = "Daemon-backed shell task queue with parallel workers and log streaming"
