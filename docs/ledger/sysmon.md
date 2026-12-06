@@ -18,3 +18,7 @@ Slice 2 hardening did not require new core features: load/uptime/swap parsing,
 checkpoint schema validation, trailing-data rejection, temp-file cleanup, CLI
 format aliases, sort synonyms, and lock/checkpoint collision checks are all
 implemented with existing Redblue text, record, JSON, hashing, and file APIs.
+Checkpoint rotation to `FILE.bak`, backup restoration after primary corruption,
+oversized-line rejection, deeper envelope/config validation, process
+name/command/PID filtering, and row limits use the same existing APIs; the
+backup copy inherits the SYS-004 and SYS-005 durability and locking limits.

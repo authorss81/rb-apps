@@ -14,9 +14,12 @@ constant DEFAULT_HISTORY_CAPACITY to 60
 constant DEFAULT_PAGE_SIZE to 15
 constant DEFAULT_HISTORY_PATH to ".sysmon.ckpt"
 constant DEFAULT_LOCK_SUFFIX to ".lock"
+constant BACKUP_SUFFIX to ".bak"
 constant MAX_HISTORY_CAPACITY to 10000
 constant MAX_PAGE_SIZE to 500
 constant MAX_INTERVAL to 3600
+constant MAX_CHECKPOINT_BYTES to 5000000
+constant MAX_PROCESS_LIMIT to 100000
 to is_not_empty(value)
     give back value is not ""
 end
@@ -653,6 +656,9 @@ to load_payload(line)
     if text.trim(line) is "" then
         give back {ok: no, payload: nothing, message: "checkpoint is empty"}
     end
+    if length(line) > MAX_CHECKPOINT_BYTES then
+        give back {ok: no, payload: nothing, message: "checkpoint is too large"}
+    end
     set separator to text.index_of(line, " ")
     if separator is nothing or separator is 0 then
         give back {ok: no, payload: nothing, message: "checkpoint has no checksum"}
@@ -672,6 +678,22 @@ to load_payload(line)
         give back {ok: no, payload: nothing, message: "checkpoint payload is not an object"}
     end
     give back {ok: yes, payload: payload, message: ""}
+end
+to normalize_sort_field(field)
+    set nsf_value to text.lowercase(text.trim(to_text(field)))
+    if nsf_value is "cpu" then
+        give back "cpu"
+    end
+    if nsf_value is "mem" or nsf_value is "memory" or nsf_value is "rss" then
+        give back "mem"
+    end
+    if nsf_value is "pid" then
+        give back "pid"
+    end
+    if nsf_value is "name" or nsf_value is "command" then
+        give back "name"
+    end
+    give back ""
 end
 to baseline_valid(baseline)
     if not is_record(baseline) then
@@ -731,6 +753,22 @@ to checkpoint_valid(payload)
     if record_get(payload, "app", "") is not SYSMON_NAME then
         give back no
     end
+    if not is_text(record_get(payload, "app_version", nothing)) then
+        give back no
+    end
+    if not is_text(record_get(payload, "saved_at", nothing)) then
+        give back no
+    end
+    if not is_number(record_get(payload, "epoch", nothing)) then
+        give back no
+    end
+    set interval to record_get(payload, "interval", nothing)
+    if not is_number(interval) then
+        give back no
+    end
+    if interval < 0 or interval > MAX_INTERVAL then
+        give back no
+    end
     set inner to record_get(payload, "payload", nothing)
     if not is_record(inner) then
         give back no
@@ -760,12 +798,29 @@ to checkpoint_valid(payload)
     if math.floor(capacity) is not capacity then
         give back no
     end
+    if length(samples) > capacity then
+        give back no
+    end
     set config to record_get(payload, "config", nothing)
     if config is not nothing then
         if not is_record(config) then
             give back no
         end
-        if not is_number(record_get(config, "page_size", nothing)) then
+        set config_sort_field to record_get(config, "sort_field", nothing)
+        if not is_text(config_sort_field) then
+            give back no
+        end
+        if normalize_sort_field(config_sort_field) is "" then
+            give back no
+        end
+        set config_page_size to record_get(config, "page_size", nothing)
+        if not is_number(config_page_size) then
+            give back no
+        end
+        if config_page_size < 1 or config_page_size > MAX_PAGE_SIZE then
+            give back no
+        end
+        if math.floor(config_page_size) is not config_page_size then
             give back no
         end
         set config_sort_desc to record_get(config, "sort_desc", yes)
@@ -807,6 +862,49 @@ to remove_file_quiet(path)
     end
     give back nothing
 end
+to backup_checkpoint(path)
+    if not is_text(path) then
+        give back {ok: no, message: "no checkpoint path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, message: "no checkpoint path given"}
+    end
+    if files.exists(path) is no then
+        give back {ok: no, message: "checkpoint not found: " + path}
+    end
+    set current to read_text_status(path)
+    if current.ok is no then
+        give back {ok: no, message: "cannot read checkpoint for backup: " + current.message}
+    end
+    set current_lines to split_lines(current.text)
+    if length(current_lines) is 0 then
+        give back {ok: no, message: "existing checkpoint is empty; backup skipped"}
+    end
+    set current_loaded to load_payload(current_lines[0])
+    if current_loaded.ok is no then
+        give back {ok: no, message: "existing checkpoint is not valid; backup skipped"}
+    end
+    if checkpoint_valid(current_loaded.payload) is no then
+        give back {ok: no, message: "existing checkpoint is not valid; backup skipped"}
+    end
+    set current_index to 1
+    while current_index < length(current_lines)
+        if text.trim(current_lines[current_index]) is not "" then
+            give back {ok: no, message: "existing checkpoint has trailing data; backup skipped"}
+        end
+        set current_index to current_index + 1
+    end
+    set backup to path + BACKUP_SUFFIX
+    set temporary to backup + ".tmp"
+    try
+        files.write(temporary, current.text)
+        files.rename(temporary, backup)
+    catch error of Error problem
+        remove_file_quiet(temporary)
+        give back {ok: no, message: "cannot write checkpoint backup " + backup + ": " + problem.message}
+    end
+    give back {ok: yes, message: ""}
+end
 to write_checkpoint(path, payload)
     if not is_text(path) then
         give back {ok: no, message: "no checkpoint path given"}
@@ -814,9 +912,14 @@ to write_checkpoint(path, payload)
     if text.trim(path) is "" then
         give back {ok: no, message: "no checkpoint path given"}
     end
+    set checkpoint_text to format_checkpoint(payload)
+    if length(checkpoint_text) > MAX_CHECKPOINT_BYTES then
+        give back {ok: no, message: "checkpoint is too large to write"}
+    end
     set temporary to path + ".tmp"
     try
-        files.write(temporary, format_checkpoint(payload))
+        backup_checkpoint(path)
+        files.write(temporary, checkpoint_text)
         files.rename(temporary, path)
     catch error of Error problem
         remove_file_quiet(temporary)
@@ -905,16 +1008,34 @@ to load_or_recover_checkpoint(path, capacity)
         give back {ok: no, history: initial_history(capacity), recovered: no, fresh: yes, backup: "", message: "no checkpoint path given"}
     end
     if files.exists(path) is no then
-        give back {ok: yes, history: initial_history(capacity), recovered: no, fresh: yes, backup: "", message: ""}
+        set missing_backup_path to path + BACKUP_SUFFIX
+        if files.exists(missing_backup_path) is yes then
+            set missing_backup to read_checkpoint(missing_backup_path)
+            if missing_backup.ok is yes then
+                give back {ok: yes, history: missing_backup.history, recovered: no, fresh: no, backup: "", backup_used: yes, message: ""}
+            end
+        end
+        give back {ok: yes, history: initial_history(capacity), recovered: no, fresh: yes, backup: "", backup_used: no, message: ""}
     end
     set loaded to read_checkpoint(path)
     if loaded.ok is yes then
-        give back {ok: yes, history: loaded.history, recovered: no, fresh: no, backup: "", message: ""}
+        give back {ok: yes, history: loaded.history, recovered: no, fresh: no, backup: "", backup_used: no, message: ""}
     end
+    set backup_path to path + BACKUP_SUFFIX
+    set backup_loaded to read_checkpoint(backup_path)
     set backup to quarantine_checkpoint(path)
+    if backup_loaded.ok is yes then
+        set restored to backup_loaded.history
+        set restored.corruptions to record_get(restored, "corruptions", 0) + 1
+        give back {ok: yes, history: restored, recovered: yes, fresh: no, backup: backup, backup_used: yes, message: loaded.message}
+    end
+    set backup_quarantine to quarantine_checkpoint(backup_path)
+    if backup_quarantine is not "" then
+        set backup to backup_quarantine
+    end
     set recovered to initial_history(capacity)
     set recovered.corruptions to record_get(recovered, "corruptions", 0) + 1
-    give back {ok: yes, history: recovered, recovered: yes, fresh: yes, backup: backup, message: loaded.message}
+    give back {ok: yes, history: recovered, recovered: yes, fresh: yes, backup: backup, backup_used: no, message: loaded.message}
 end
 // ---- Single-instance lock -----------------------------------------------
 to current_pid(root)
@@ -1192,6 +1313,71 @@ to sort_processes(processes, field, descending)
     end
     give back ordered
 end
+to process_matches_filter(process, pattern)
+    set pmf_name to text.lowercase(to_text(record_get(process, "name", "")))
+    set pmf_command to text.lowercase(to_text(record_get(process, "command", "")))
+    set pmf_pid to to_text(number_or(record_get(process, "pid", 0), 0))
+    if text.contains(pmf_name, pattern) then
+        give back yes
+    end
+    if text.contains(pmf_command, pattern) then
+        give back yes
+    end
+    give back pmf_pid is pattern
+end
+to filter_processes(processes, pattern)
+    if not is_list(processes) then
+        give back []
+    end
+    set fp_pattern to text.lowercase(text.trim(to_text(pattern)))
+    if fp_pattern is "" then
+        give back processes
+    end
+    set fp_out to []
+    for each fp_process in processes
+        if process_matches_filter(fp_process, fp_pattern) is yes then
+            set fp_out to push(fp_out, fp_process)
+        end
+    end
+    give back fp_out
+end
+to limit_processes(processes, limit)
+    if not is_list(processes) then
+        give back []
+    end
+    set lp_limit to larger(0, math.floor(number_or(limit, 0)))
+    if lp_limit is 0 then
+        give back processes
+    end
+    set lp_out to []
+    set lp_index to 0
+    while lp_index < length(processes) and lp_index < lp_limit
+        set lp_out to push(lp_out, processes[lp_index])
+        set lp_index to lp_index + 1
+    end
+    give back lp_out
+end
+to apply_process_options(view, options)
+    set apo_filter_value to record_get(options, "filter", "")
+    set apo_filter to ""
+    if is_text(apo_filter_value) then
+        set apo_filter to text.trim(apo_filter_value)
+    end
+    set apo_limit to larger(0, math.floor(number_or(record_get(options, "limit", 0), 0)))
+    if apo_filter is "" and apo_limit is 0 then
+        give back view
+    end
+    set apo_processes to record_get(view, "processes", [])
+    set apo_filtered to filter_processes(apo_processes, apo_filter)
+    set apo_sorted to sort_processes(apo_filtered, record_get(options, "sort_field", "cpu"), record_get(options, "sort_desc", yes))
+    set apo_limited to limit_processes(apo_sorted, apo_limit)
+    set view.processes to apo_limited
+    set view.filter to apo_filter
+    set view.limit to apo_limit
+    set view.matched_processes to length(apo_filtered)
+    set view.visible_processes to length(apo_limited)
+    give back view
+end
 // ---- Rendering -----------------------------------------------------------
 to sanitize_display(value, max)
     set sd_value to to_text(value)
@@ -1318,6 +1504,14 @@ to render_screen(view, state)
     end
     set rs_sort_field to record_get(state, "sort_field", "cpu")
     set lines to push(lines, "SORT   " + rs_sort_field + "  (s cycles)")
+    set rs_filter to record_get(view, "filter", "")
+    if is_text(rs_filter) and rs_filter is not "" then
+        set lines to push(lines, "FILTER " + sanitize_display(rs_filter, 40) + "  matched " + to_text(number_or(record_get(view, "matched_processes", 0), 0)) + " of " + to_text(rs_total))
+    end
+    set rs_limit to number_or(record_get(view, "limit", 0), 0)
+    if rs_limit > 0 then
+        set lines to push(lines, "LIMIT  " + to_text(rs_limit) + " rows")
+    end
     set errors to record_get(view, "errors", [])
     if is_list(errors) and length(errors) > 0 then
         set lines to push(lines, "WARN   " + to_text(length(errors)) + " collector issue(s): " + sanitize_display(text_at(errors, 0, ""), 120))
@@ -1360,22 +1554,6 @@ end
 to cli_after(argument, prefix)
     give back text.slice(argument, length(prefix), length(argument) - length(prefix))
 end
-to normalize_sort_field(field)
-    set nsf_value to text.lowercase(text.trim(field))
-    if nsf_value is "cpu" then
-        give back "cpu"
-    end
-    if nsf_value is "mem" or nsf_value is "memory" or nsf_value is "rss" then
-        give back "mem"
-    end
-    if nsf_value is "pid" then
-        give back "pid"
-    end
-    if nsf_value is "name" or nsf_value is "command" then
-        give back "name"
-    end
-    give back ""
-end
 to sort_field_valid(field)
     give back normalize_sort_field(field) is not ""
 end
@@ -1414,11 +1592,13 @@ to parse_number_option(options, name, value)
         set options.capacity_explicit to yes
     else if name is "max-refreshes" then
         set options.max_refreshes to parsed
+    else if name is "limit" then
+        set options.limit to parsed
     end
     give back options
 end
 to parse_args(arguments)
-    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, format: "text", format_explicit: no, errors: []}
+    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, format: "text", format_explicit: no, errors: []}
     set index to 0
     while index < length(arguments)
         set argument to arguments[index]
@@ -1502,6 +1682,24 @@ to parse_args(arguments)
             else
                 set options.errors to push(options.errors, "missing value for " + argument)
             end
+        else if text.starts_with(argument, "--filter=") then
+            set options.filter to cli_after(argument, "--filter=")
+        else if argument is "--filter" or argument is "-F" then
+            if has_next then
+                set options.filter to next_value
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--limit=") then
+            set options to parse_number_option(options, "limit", cli_after(argument, "--limit="))
+        else if argument is "--limit" or argument is "-n" then
+            if has_next then
+                set options to parse_number_option(options, "limit", next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
         else if text.starts_with(argument, "--sort=") then
             set options.sort_field to text.lowercase(cli_after(argument, "--sort="))
         else if argument is "--sort" or argument is "-s" then
@@ -1578,6 +1776,8 @@ to parse_args(arguments)
     set options.page_size to clamp(math.floor(options.page_size), 1, MAX_PAGE_SIZE)
     set options.capacity to clamp(math.floor(options.capacity), 1, MAX_HISTORY_CAPACITY)
     set options.max_refreshes to larger(0, math.floor(number_or(options.max_refreshes, 0)))
+    set options.filter to text.trim(to_text(options.filter))
+    set options.limit to clamp(math.floor(number_or(options.limit, 0)), 0, MAX_PROCESS_LIMIT)
     set options.proc_root to proc_root_path(options.proc_root)
     if options.use_lock is yes and options.history is not nothing then
         if options.lock_path is nothing then
@@ -1602,7 +1802,7 @@ to version_text()
     give back SYSMON_NAME + " " + SYSMON_VERSION
 end
 to help_text()
-    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         initial sort: cpu, mem, pid, name\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; a corrupt\ncheckpoint is quarantined and the monitor starts fresh. Redblue has no fsync,\nfile-lock, thread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         initial sort: cpu, mem, pid, name\n  rb run src/sysmon.rb --filter=python    show only matching name, command or pid\n  rb run src/sysmon.rb --limit=20         show at most N process rows\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; the previous\ngood checkpoint is kept as FILE.bak, and a corrupt primary is quarantined and\nreplaced from the backup (or a fresh history). Redblue has no fsync, file-lock,\nthread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
 end
 to state_from_options(options)
     set state to initial_state(options.page_size)
@@ -1694,9 +1894,14 @@ end
 to run_tui(options)
     set tui_opened to open_history(options)
     set tui_view to collect_view_from(tui_opened.history, options.interval, options.proc_root)
+    set tui_view to apply_process_options(tui_view, options)
     if tui_opened.loaded.recovered is yes then
         set tui_view.degraded to yes
-        set tui_view.errors to push(tui_view.errors, "recovered corrupt checkpoint: " + tui_opened.loaded.message)
+        if record_get(tui_opened.loaded, "backup_used", no) is yes then
+            set tui_view.errors to push(tui_view.errors, "restored checkpoint backup after: " + tui_opened.loaded.message)
+        else
+            set tui_view.errors to push(tui_view.errors, "recovered corrupt checkpoint: " + tui_opened.loaded.message)
+        end
     end
     set tui_state to state_from_options(options)
     set tui_refreshes to 0
@@ -1713,6 +1918,7 @@ to run_tui(options)
         set tui_state to tui_decision.state
         if tui_state.running is yes and tui_decision.refresh is yes then
             set tui_view to collect_view_from(tui_view.history, options.interval, options.proc_root)
+            set tui_view to apply_process_options(tui_view, options)
             set tui_state to keep_visible(tui_state, length(tui_view.processes))
             set tui_refreshes to tui_refreshes + 1
         end
@@ -1734,9 +1940,14 @@ to run_once(options)
     set opened to open_history(options)
     set history to opened.history
     set view to collect_view_from(history, options.interval, options.proc_root)
+    set view to apply_process_options(view, options)
     if opened.loaded.recovered is yes then
         set view.degraded to yes
-        set view.errors to push(view.errors, "recovered corrupt checkpoint: " + opened.loaded.message)
+        if record_get(opened.loaded, "backup_used", no) is yes then
+            set view.errors to push(view.errors, "restored checkpoint backup after: " + opened.loaded.message)
+        else
+            set view.errors to push(view.errors, "recovered corrupt checkpoint: " + opened.loaded.message)
+        end
     end
     set view to persist_view(options, view)
     if options.json or record_get(options, "format", "text") is "json" then
@@ -1769,6 +1980,10 @@ to maybe_reset_history(options, acquired)
         files.delete(mrh_path)
     catch error of Error problem
         give back {ok: no, deleted: no, message: "cannot reset history " + mrh_path + ": " + problem.message}
+    end
+    set backup_path to mrh_path + BACKUP_SUFFIX
+    if files.exists(backup_path) is yes then
+        remove_file_quiet(backup_path)
     end
     give back {ok: yes, deleted: yes, message: ""}
 end

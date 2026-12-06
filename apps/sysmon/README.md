@@ -27,8 +27,11 @@ terminal output.
 - Single-instance locking so two monitors cannot write the same checkpoint.
 - Degraded-mode collection: missing or malformed `/proc` files produce a
   zeroed snapshot plus a warning instead of crashing the monitor.
-- Crash recovery: corrupt, tampered, or old checkpoints are quarantined and the
-  monitor starts fresh.
+- Process filtering by name, command, or PID and a row limit for focused views
+  and scripted one-shot output.
+- Crash recovery: the previous good checkpoint is kept as `FILE.bak`; a corrupt,
+  tampered, or old primary is quarantined and restored from the backup, and if
+  both are unusable the monitor starts fresh.
 
 ## Requirements
 
@@ -46,6 +49,7 @@ rb run src/sysmon.rb --json
 rb run src/sysmon.rb --interval=2
 rb run src/sysmon.rb --history state.ckpt
 rb run src/sysmon.rb --persist --sort=mem
+rb run src/sysmon.rb --once --filter=python --limit=10
 ```
 
 `--once` prints one snapshot. `--json` prints the same snapshot as JSON.
@@ -53,7 +57,9 @@ rb run src/sysmon.rb --persist --sort=mem
 output. `--interval=N` sets the seconds between samples (fractions are allowed).
 `--history FILE` (or `--checkpoint FILE`) persists rolling samples and the
 process baseline. `--persist` uses `.sysmon.ckpt`; `--no-history` disables
-persistence; `--reset-history` discards the saved file first. `--sort`,
+persistence; `--reset-history` discards the saved file and its backup first.
+`--filter=PATTERN` (or `-F`) keeps processes whose name, command, or PID matches
+case-insensitively; `--limit=N` (or `-n`) caps visible rows. `--sort`,
 `--page-size`, `--capacity`, `--proc-root`, `--lock`, `--no-lock`, `--no-color`,
 `--max-refreshes`, `--version`, and `--help` are also available. `--sort`
 accepts `cpu`, `mem`/`memory`/`rss`, `pid`, and `name`/`command`. Options accept
@@ -64,15 +70,18 @@ both `--flag=value` and `--flag value` forms.
 When history is enabled, sysmon writes a single-line checkpoint containing the
 history window, the last collection baseline, and session counters. The file is
 `<sha256> <json>` and is written atomically through a temporary file and rename;
-a failed write removes its temporary file. On startup the checksum, version,
-app name, capacity bounds, sample records, configuration, and baseline are
-validated. Trailing data after the checkpoint line is rejected. A corrupt,
-tampered, or structurally invalid checkpoint is renamed to
-`FILE.corrupt.<epoch>` and a fresh history is started, so corruption never
-blocks the monitor. An explicit `--capacity=N` overrides the window loaded from
-an existing checkpoint and trims older samples to fit; omitting it preserves
-the persisted capacity. If the final save fails, the TUI prints a warning before
-exiting so an unwritable history path is not mistaken for a successful save.
+a failed write removes its temporary file. Before replacing an existing
+checkpoint the previous good copy is written to `FILE.bak`. On startup the
+checksum, version, app name, envelope fields, capacity bounds, sample records,
+configuration, and baseline are validated. Oversized checkpoint lines and
+trailing data after the checkpoint line are rejected. A corrupt, tampered, or
+structurally invalid primary is renamed to `FILE.corrupt.<epoch>`; if a valid
+backup exists it is restored, and if both copies are unusable a fresh history is
+started, so corruption never blocks the monitor. An explicit `--capacity=N`
+overrides the window loaded from an existing checkpoint and trims older samples
+to fit; omitting it preserves the persisted capacity. If the final save fails,
+the TUI prints a warning before exiting so an unwritable history path is not
+mistaken for a successful save.
 
 A lock file (`FILE.lock` by default) records the owner PID, session, and start
 time. A live owner blocks a second monitor with a descriptive error; a stale
@@ -134,11 +143,13 @@ negative-field hardening, fixture-root collection, degraded/missing-root
 handling, bounded history windows and resumable baselines, checkpoint round
 trips, checksum/tamper/version rejection, sample/capacity/config validation,
 trailing-data rejection, corrupt-checkpoint quarantine, atomic-write temp-file
-cleanup, single-instance lock conflicts and stale-lock recovery, expanded
-long/short CLI forms, format aliases, sort synonyms, option clamping and
-validation, lock/checkpoint collision rejection, load/uptime/swap parsing, and
-no-color trend rendering. It does not sleep or depend on specific live process
-values.
+cleanup, previous-checkpoint backup creation and restoration, oversized-line
+rejection, deep envelope/config schema validation, single-instance lock
+conflicts and stale-lock recovery, expanded long/short CLI forms, format
+aliases, sort synonyms, process name/command/PID filtering, row limits, option
+clamping and validation, lock/checkpoint collision rejection, load/uptime/swap
+parsing, and no-color trend rendering. It does not sleep or depend on specific
+live process values.
 
 ## Notes
 

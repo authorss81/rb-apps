@@ -1331,3 +1331,286 @@ test "sysmon: lock and history paths collide after normalization"
     expect text.contains(text.join(lc_distinct.errors, "; "), "--lock must differ") to be no
     expect length(lc_distinct.errors) to be 0
 end
+// ---- Slice 2 hardening: checkpoint backups, schema depth, filters and limits ----
+test "sysmon: checkpoints keep a backup and recover it after primary corruption"
+    import sysmon_core
+    set bk_path to "tests/fixtures/tmp-sysmon-backup.ckpt"
+    set bk_backup to bk_path + ".bak"
+    if files.exists(bk_path) is yes then
+        files.delete(bk_path)
+    end
+    if files.exists(bk_backup) is yes then
+        files.delete(bk_backup)
+    end
+    set bk_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set bk_first to sysmon_core.initial_history(5)
+    set bk_first.session to "first"
+    set bk_first.samples to [{epoch: 1, time_text: "12:00:00", cpu_usage: 10, mem_percent: 20, used: 200, total: 1000, processes: 1, degraded: no}]
+    set bk_saved_first to sysmon_core.save_checkpoint(bk_path, bk_first, bk_options)
+    expect bk_saved_first.ok to be yes
+    expect files.exists(bk_backup) to be no
+    set bk_second to sysmon_core.initial_history(5)
+    set bk_second.session to "second"
+    set bk_second.samples to bk_first.samples
+    set bk_saved_second to sysmon_core.save_checkpoint(bk_path, bk_second, bk_options)
+    expect bk_saved_second.ok to be yes
+    expect files.exists(bk_backup) to be yes
+    set bk_backup_read to sysmon_core.read_checkpoint(bk_backup)
+    expect bk_backup_read.ok to be yes
+    expect bk_backup_read.history.session to be "first"
+    files.write(bk_path, "corrupt primary\n")
+    set bk_recovered to sysmon_core.load_or_recover_checkpoint(bk_path, 5)
+    expect bk_recovered.ok to be yes
+    expect bk_recovered.recovered to be yes
+    expect bk_recovered.backup_used to be yes
+    expect bk_recovered.fresh to be no
+    expect bk_recovered.history.session to be "first"
+    expect bk_recovered.history.corruptions to be 1
+    expect length(bk_recovered.backup) > 0 to be yes
+    expect files.exists(bk_recovered.backup) to be yes
+    if files.exists(bk_recovered.backup) is yes then
+        files.delete(bk_recovered.backup)
+    end
+    if files.exists(bk_path) is yes then
+        files.delete(bk_path)
+    end
+    if files.exists(bk_backup) is yes then
+        files.delete(bk_backup)
+    end
+end
+test "sysmon: a corrupt primary never replaces the good backup"
+    import sysmon_core
+    set gb_path to "tests/fixtures/tmp-sysmon-good-backup.ckpt"
+    set gb_backup to gb_path + ".bak"
+    if files.exists(gb_path) is yes then
+        files.delete(gb_path)
+    end
+    if files.exists(gb_backup) is yes then
+        files.delete(gb_backup)
+    end
+    set gb_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set gb_first to sysmon_core.initial_history(3)
+    set gb_first.session to "first"
+    expect sysmon_core.save_checkpoint(gb_path, gb_first, gb_options).ok to be yes
+    set gb_second to sysmon_core.initial_history(3)
+    set gb_second.session to "second"
+    expect sysmon_core.save_checkpoint(gb_path, gb_second, gb_options).ok to be yes
+    expect sysmon_core.read_checkpoint(gb_backup).history.session to be "first"
+    files.write(gb_path, "broken primary\n")
+    set gb_third to sysmon_core.initial_history(3)
+    set gb_third.session to "third"
+    expect sysmon_core.save_checkpoint(gb_path, gb_third, gb_options).ok to be yes
+    expect sysmon_core.read_checkpoint(gb_backup).history.session to be "first"
+    expect sysmon_core.read_checkpoint(gb_path).history.session to be "third"
+    if files.exists(gb_path) is yes then
+        files.delete(gb_path)
+    end
+    if files.exists(gb_backup) is yes then
+        files.delete(gb_backup)
+    end
+end
+test "sysmon: a missing primary checkpoint falls back to its backup"
+    import sysmon_core
+    set mb_path to "tests/fixtures/tmp-sysmon-missing-primary.ckpt"
+    set mb_backup to mb_path + ".bak"
+    if files.exists(mb_path) is yes then
+        files.delete(mb_path)
+    end
+    if files.exists(mb_backup) is yes then
+        files.delete(mb_backup)
+    end
+    set mb_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set mb_history to sysmon_core.initial_history(3)
+    set mb_history.session to "kept"
+    expect sysmon_core.save_checkpoint(mb_path, mb_history, mb_options).ok to be yes
+    set mb_second to sysmon_core.initial_history(3)
+    set mb_second.session to "newer"
+    expect sysmon_core.save_checkpoint(mb_path, mb_second, mb_options).ok to be yes
+    expect files.exists(mb_backup) to be yes
+    files.delete(mb_path)
+    set mb_recovered to sysmon_core.load_or_recover_checkpoint(mb_path, 3)
+    expect mb_recovered.ok to be yes
+    expect mb_recovered.backup_used to be yes
+    expect mb_recovered.fresh to be no
+    expect mb_recovered.history.session to be "kept"
+    if files.exists(mb_path) is yes then
+        files.delete(mb_path)
+    end
+    if files.exists(mb_backup) is yes then
+        files.delete(mb_backup)
+    end
+end
+test "sysmon: corrupt primary and backup are both quarantined and start fresh"
+    import sysmon_core
+    set cb_path to "tests/fixtures/tmp-sysmon-both.ckpt"
+    set cb_prefix to "tmp-sysmon-both.ckpt"
+    for each cb_name in path.list("tests/fixtures")
+        if text.starts_with(cb_name, cb_prefix) then
+            files.delete("tests/fixtures/" + cb_name)
+        end
+    end
+    files.write(cb_path, "bad primary\n")
+    files.write(cb_path + ".bak", "bad backup\n")
+    set cb_recovered to sysmon_core.load_or_recover_checkpoint(cb_path, 2)
+    expect cb_recovered.ok to be yes
+    expect cb_recovered.recovered to be yes
+    expect cb_recovered.backup_used to be no
+    expect cb_recovered.fresh to be yes
+    expect cb_recovered.history.corruptions to be 1
+    expect length(cb_recovered.backup) > 0 to be yes
+    expect files.exists(cb_path) to be no
+    expect files.exists(cb_path + ".bak") to be no
+    for each cb_name in path.list("tests/fixtures")
+        if text.starts_with(cb_name, cb_prefix) then
+            files.delete("tests/fixtures/" + cb_name)
+        end
+    end
+end
+test "sysmon: backup_checkpoint refuses missing and empty paths"
+    import sysmon_core
+    expect sysmon_core.backup_checkpoint(nothing).ok to be no
+    expect sysmon_core.backup_checkpoint("").ok to be no
+    expect sysmon_core.backup_checkpoint("tests/fixtures/tmp-no-such-backup.ckpt").ok to be no
+end
+test "sysmon: load_payload rejects an oversized checkpoint line"
+    import sysmon_core
+    set big_line to ""
+    repeat 6 times
+        set big_line to big_line + text.pad("x", 1000000, "x")
+    end
+    set big_result to sysmon_core.load_payload(big_line)
+    expect big_result.ok to be no
+    expect text.contains(big_result.message, "too large") to be yes
+end
+test "sysmon: checkpoint_valid rejects incomplete envelope and unsafe config"
+    import sysmon_core
+    set cvh to sysmon_core.initial_history(3)
+    set cvo to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set cv_base to sysmon_core.checkpoint_payload(cvh, cvo)
+    expect sysmon_core.checkpoint_valid(cv_base) to be yes
+    set cv_no_app_version to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_no_app_version.app_version to nothing
+    expect sysmon_core.checkpoint_valid(cv_no_app_version) to be no
+    set cv_no_saved_at to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_no_saved_at.saved_at to nothing
+    expect sysmon_core.checkpoint_valid(cv_no_saved_at) to be no
+    set cv_bad_epoch to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_bad_epoch.epoch to "now"
+    expect sysmon_core.checkpoint_valid(cv_bad_epoch) to be no
+    set cv_bad_interval to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_bad_interval.interval to 99999
+    expect sysmon_core.checkpoint_valid(cv_bad_interval) to be no
+    set cv_worse_interval to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_worse_interval.interval to "1"
+    expect sysmon_core.checkpoint_valid(cv_worse_interval) to be no
+    set cv_bad_sort to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_sort_cfg to cv_bad_sort.config
+    set cv_sort_cfg.sort_field to "bogus"
+    set cv_bad_sort.config to cv_sort_cfg
+    expect sysmon_core.checkpoint_valid(cv_bad_sort) to be no
+    set cv_bad_page to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_page_cfg to cv_bad_page.config
+    set cv_page_cfg.page_size to 0
+    set cv_bad_page.config to cv_page_cfg
+    expect sysmon_core.checkpoint_valid(cv_bad_page) to be no
+    set cv_frac_page to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_frac_cfg to cv_frac_page.config
+    set cv_frac_cfg.page_size to 3.5
+    set cv_frac_page.config to cv_frac_cfg
+    expect sysmon_core.checkpoint_valid(cv_frac_page) to be no
+    set cv_too_many to sysmon_core.checkpoint_payload(cvh, cvo)
+    set cv_samples to []
+    for each cv_i from 0 to 3
+        set cv_samples to push(cv_samples, {epoch: cv_i, time_text: "12:00:00", cpu_usage: 1, mem_percent: 2, used: 3, total: 4, processes: 5, degraded: no})
+    end
+    set cv_too_inner to cv_too_many.payload
+    set cv_too_inner.samples to cv_samples
+    set cv_too_many.payload to cv_too_inner
+    expect sysmon_core.checkpoint_valid(cv_too_many) to be no
+end
+test "sysmon: process filters match names, commands and pids case-insensitively"
+    import sysmon_core
+    set fp_list to [{pid: 1, name: "init", command: "/sbin/init"}, {pid: 22, name: "python3", command: "python3 app.py --serve"}, {pid: 333, name: "sh", command: "bash"}]
+    expect length(sysmon_core.filter_processes(fp_list, "PYTHON")) to be 1
+    expect sysmon_core.filter_processes(fp_list, "PYTHON")[0].pid to be 22
+    expect length(sysmon_core.filter_processes(fp_list, "serve")) to be 1
+    expect length(sysmon_core.filter_processes(fp_list, "333")) to be 1
+    expect sysmon_core.filter_processes(fp_list, "333")[0].pid to be 333
+    expect length(sysmon_core.filter_processes(fp_list, "missing")) to be 0
+    expect length(sysmon_core.filter_processes(fp_list, " ")) to be 3
+    expect sysmon_core.filter_processes("not a list", "x") to be []
+    expect length(sysmon_core.limit_processes(fp_list, 2)) to be 2
+    expect sysmon_core.limit_processes(fp_list, 2)[1].pid to be 22
+    expect length(sysmon_core.limit_processes(fp_list, 0)) to be 3
+    expect length(sysmon_core.limit_processes(fp_list, -4)) to be 3
+    expect length(sysmon_core.limit_processes(fp_list, 99)) to be 3
+    expect sysmon_core.limit_processes("not a list", 2) to be []
+end
+test "sysmon: apply_process_options filters, limits and preserves the total"
+    import sysmon_core
+    set ap_list to [{pid: 1, name: "init", command: "/sbin/init", cpu: 1, mem_percent: 1, rss_kb: 10, state: "S"}, {pid: 22, name: "python3", command: "python3 app.py", cpu: 2, mem_percent: 2, rss_kb: 20, state: "R"}, {pid: 33, name: "python3", command: "python3 worker.py", cpu: 3, mem_percent: 3, rss_kb: 30, state: "S"}]
+    set ap_view to {processes: ap_list, total_processes: 3, cpu_usage: 5, cpu_count: 2, memory: {total: 1000, used: 100, used_percent: 10}, time_text: "12:00:00"}
+    set ap_applied to sysmon_core.apply_process_options(ap_view, {filter: "python", limit: 1})
+    expect length(ap_applied.processes) to be 1
+    expect ap_applied.processes[0].pid to be 33
+    expect ap_applied.processes[0].cpu to be 3
+    expect ap_applied.total_processes to be 3
+    expect ap_applied.matched_processes to be 2
+    expect ap_applied.visible_processes to be 1
+    expect ap_applied.filter to be "python"
+    expect ap_applied.limit to be 1
+    set ap_view2 to {processes: ap_list, total_processes: 3}
+    set ap_limited to sysmon_core.apply_process_options(ap_view2, {filter: "", limit: 2})
+    expect length(ap_limited.processes) to be 2
+    expect ap_limited.matched_processes to be 3
+    expect ap_limited.visible_processes to be 2
+    set ap_view3 to {processes: ap_list, total_processes: 3}
+    set ap_none to sysmon_core.apply_process_options(ap_view3, {filter: "", limit: 0})
+    expect length(ap_none.processes) to be 3
+    set ap_view4 to {processes: ap_list, total_processes: 3}
+    set ap_nomatch to sysmon_core.apply_process_options(ap_view4, {filter: "zzz", limit: 5})
+    expect length(ap_nomatch.processes) to be 0
+    expect ap_nomatch.matched_processes to be 0
+    set ap_state to sysmon_core.initial_state(10)
+    set ap_state.color to no
+    set ap_screen to sysmon_core.render_screen(ap_applied, ap_state)
+    expect text.contains(ap_screen, "FILTER") to be yes
+    expect text.contains(ap_screen, "python") to be yes
+    expect text.contains(ap_screen, "LIMIT  1 rows") to be yes
+end
+test "sysmon: parse_args reads, trims and clamps filter and limit options"
+    import sysmon_core
+    set fl_equal to sysmon_core.parse_args(["--filter=python", "--limit=5"])
+    expect fl_equal.filter to be "python"
+    expect fl_equal.limit to be 5
+    expect length(fl_equal.errors) to be 0
+    set fl_space to sysmon_core.parse_args(["--filter", "init", "--limit", "-3"])
+    expect fl_space.filter to be "init"
+    expect fl_space.limit to be 0
+    expect length(fl_space.errors) to be 0
+    set fl_short to sysmon_core.parse_args(["-F", "sh", "-n", "2"])
+    expect fl_short.filter to be "sh"
+    expect fl_short.limit to be 2
+    set fl_trim to sysmon_core.parse_args(["--filter=  CPU  "])
+    expect fl_trim.filter to be "CPU"
+    set fl_big to sysmon_core.parse_args(["--limit=999999"])
+    expect fl_big.limit to be 100000
+    set fl_bad to sysmon_core.parse_args(["--filter", "--limit=abc"])
+    expect length(fl_bad.errors) >= 2 to be yes
+    set fl_missing to sysmon_core.parse_args(["--limit"])
+    expect text.contains(text.join(fl_missing.errors, "; "), "missing value for --limit") to be yes
+end
+test "sysmon: --reset-history removes the checkpoint and its backup"
+    import sysmon_core
+    set rb_path to "tests/fixtures/tmp-sysmon-reset-both.ckpt"
+    set rb_backup to rb_path + ".bak"
+    files.write(rb_path, "checkpoint\n")
+    files.write(rb_backup, "backup\n")
+    set rb_options to {reset_history: yes, history: rb_path}
+    set rb_acquired to {ok: yes, acquired: yes, stale: no, owner: {pid: 1}, message: ""}
+    set rb_reset to sysmon_core.maybe_reset_history(rb_options, rb_acquired)
+    expect rb_reset.ok to be yes
+    expect rb_reset.deleted to be yes
+    expect files.exists(rb_path) to be no
+    expect files.exists(rb_backup) to be no
+end
