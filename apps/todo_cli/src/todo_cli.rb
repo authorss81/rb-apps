@@ -2,6 +2,13 @@ module TodoCli
     constant STORE_VERSION to 1
     constant DAY_SECONDS to 86400
     constant DEFAULT_STORE to ".todo_cli.json"
+    constant APP_NAME to "todo_cli"
+    constant APP_VERSION to "0.2.0"
+    constant LOCK_SUFFIX to ".lock"
+    constant LOCK_STALE_SECONDS to 300
+    constant MIN_TIMESTAMP to -62135596800
+    constant MAX_TIMESTAMP to 253402300799
+    constant MAX_TASK_ID to 9007199254740991
     to empty_store()
         give back {version: STORE_VERSION, next_id: 1, tasks: []}
     end
@@ -10,6 +17,150 @@ module TodoCli
     end
     to day_seconds()
         give back DAY_SECONDS
+    end
+    to is_not_empty(value)
+        give back value is not ""
+    end
+    to numeric_or(value, fallback)
+        if is_number(value) then
+            give back value
+        end
+        set no_parsed to fallback
+        try
+            set no_parsed to to_number(value)
+        catch error
+            set no_parsed to fallback
+        end
+        give back no_parsed
+    end
+    to read_text_status(path)
+        set rts_result to {ok: no, text: "", message: ""}
+        try
+            set rts_result to {ok: yes, text: files.read(path), message: ""}
+        catch error of Error problem
+            set rts_result to {ok: no, text: "", message: problem.message}
+        end
+        give back rts_result
+    end
+    to path_is_directory(path)
+        if not is_text(path) then
+            give back no
+        end
+        if files.exists(path) is no then
+            give back no
+        end
+        try
+            path.list(path)
+            give back yes
+        catch error
+            give back no
+        end
+    end
+    to is_bidi_control(value)
+        if value is bytes.text([216, 156]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 139]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 140]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 141]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 142]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 143]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 170]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 171]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 172]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 173]) then
+            give back yes
+        end
+        if value is bytes.text([226, 128, 174]) then
+            give back yes
+        end
+        if value is bytes.text([226, 129, 166]) then
+            give back yes
+        end
+        if value is bytes.text([226, 129, 167]) then
+            give back yes
+        end
+        if value is bytes.text([226, 129, 168]) then
+            give back yes
+        end
+        if value is bytes.text([226, 129, 169]) then
+            give back yes
+        end
+        if value is bytes.text([239, 187, 191]) then
+            give back yes
+        end
+        give back no
+    end
+    to display_char_kind(value)
+        set dck_bytes to bytes.from_text(value)
+        if length(dck_bytes) is 1 then
+            if dck_bytes[0] is 127 then
+                give back "remove"
+            end
+            if dck_bytes[0] < 32 then
+                give back "space"
+            end
+        end
+        if length(dck_bytes) is 2 then
+            if dck_bytes[0] is 194 then
+                if dck_bytes[1] >= 128 and dck_bytes[1] <= 159 then
+                    give back "remove"
+                end
+            end
+        end
+        for each dck_byte in dck_bytes
+            if dck_byte >= 128 and dck_byte <= 159 then
+                give back "remove"
+            end
+        end
+        if is_bidi_control(value) is yes then
+            give back "remove"
+        end
+        give back "keep"
+    end
+    to sanitize_display(value)
+        if not is_text(value) then
+            give back to_text(value)
+        end
+        set sd_cleaned to ""
+        set sd_index to 0
+        while sd_index < length(value)
+            set sd_char to text.slice(value, sd_index, 1)
+            set sd_kind to display_char_kind(sd_char)
+            if sd_kind is "space" then
+                set sd_cleaned to sd_cleaned + " "
+            else if sd_kind is "keep" then
+                set sd_cleaned to sd_cleaned + sd_char
+            end
+            set sd_index to sd_index + 1
+        end
+        give back sd_cleaned
+    end
+    to sanitize_texts(values)
+        set st_clean to []
+        if not is_list(values) then
+            give back st_clean
+        end
+        for each st_value in values
+            set st_clean to push(st_clean, sanitize_display(st_value))
+        end
+        give back st_clean
     end
     to normalize_tags(tags)
         set clean_tags to []
@@ -26,15 +177,71 @@ module TodoCli
         end
         give back clean_tags
     end
+    to valid_timestamp(value)
+        if not is_number(value) then
+            give back nothing
+        end
+        if value < MIN_TIMESTAMP then
+            give back nothing
+        end
+        if value > MAX_TIMESTAMP then
+            give back nothing
+        end
+        try
+            if floor(value) is not value then
+                give back nothing
+            end
+        catch error
+            give back nothing
+        end
+        give back value
+    end
+    to valid_task_id(value)
+        if not is_number(value) then
+            give back nothing
+        end
+        if value < 1 then
+            give back nothing
+        end
+        if value > MAX_TASK_ID then
+            give back nothing
+        end
+        try
+            if floor(value) is not value then
+                give back nothing
+            end
+        catch error
+            give back nothing
+        end
+        give back value
+    end
+    to next_id_candidate(value)
+        if value >= MAX_TASK_ID then
+            give back 1
+        end
+        give back value + 1
+    end
+    to free_task_id(candidate, seen_ids)
+        set fti_id to candidate
+        if not is_number(fti_id) then
+            set fti_id to 1
+        end
+        if fti_id < 1 or fti_id > MAX_TASK_ID then
+            set fti_id to 1
+        end
+        while fti_id is in seen_ids
+            set fti_id to next_id_candidate(fti_id)
+        end
+        give back fti_id
+    end
     to normalize_task(raw, fallback_id)
         if not is_record(raw) then
             give back {id: fallback_id, title: "(untitled)", done: no, tags: [], created: 0, deadline: nothing, completed: nothing}
         end
         set id to fallback_id
-        if is_number(raw.id) then
-            if raw.id > 0 and floor(raw.id) is raw.id then
-                set id to raw.id
-            end
+        set raw_id to valid_task_id(raw.id)
+        if raw_id is not nothing then
+            set id to raw_id
         end
         set title to "(untitled)"
         if is_text(raw.title) then
@@ -51,17 +258,12 @@ module TodoCli
             set tags to normalize_tags(raw.tags)
         end
         set created to 0
-        if is_number(raw.created) then
-            set created to raw.created
+        set raw_created to valid_timestamp(raw.created)
+        if raw_created is not nothing then
+            set created to raw_created
         end
-        set deadline to nothing
-        if is_number(raw.deadline) then
-            set deadline to raw.deadline
-        end
-        set completed to nothing
-        if is_number(raw.completed) then
-            set completed to raw.completed
-        end
+        set deadline to valid_timestamp(raw.deadline)
+        set completed to valid_timestamp(raw.completed)
         give back {id: id, title: title, done: done, tags: tags, created: created, deadline: deadline, completed: completed}
     end
     to normalize_store(raw)
@@ -73,10 +275,13 @@ module TodoCli
         set max_id to 0
         if is_list(raw.tasks) then
             for each item in raw.tasks
-                set task to normalize_task(item, max_id + 1)
-                while task.id is in seen_ids
-                    set max_id to max_id + 1
-                    set task to {id: max_id, title: task.title, done: task.done, tags: task.tags, created: task.created, deadline: task.deadline, completed: task.completed}
+                set fallback_id to max_id + 1
+                if max_id >= MAX_TASK_ID then
+                    set fallback_id to 1
+                end
+                set task to normalize_task(item, fallback_id)
+                if task.id is in seen_ids then
+                    set task to {id: free_task_id(next_id_candidate(task.id), seen_ids), title: task.title, done: task.done, tags: task.tags, created: task.created, deadline: task.deadline, completed: task.completed}
                 end
                 set seen_ids to push(seen_ids, task.id)
                 if task.id > max_id then
@@ -86,41 +291,126 @@ module TodoCli
             end
         end
         set next_id to max_id + 1
-        if is_number(raw.next_id) then
-            if raw.next_id >= next_id and floor(raw.next_id) is raw.next_id then
-                set next_id to raw.next_id
+        if max_id >= MAX_TASK_ID then
+            set next_id to free_task_id(1, seen_ids)
+        else
+            set next_id to free_task_id(max_id + 1, seen_ids)
+        end
+        set raw_next_id to valid_task_id(raw.next_id)
+        if raw_next_id is not nothing then
+            if raw_next_id >= next_id and not (raw_next_id is in seen_ids) then
+                set next_id to raw_next_id
             end
         end
         give back {version: STORE_VERSION, next_id: next_id, tasks: tasks}
     end
     to load_store(path)
         if not files.exists(path) then
-            give back {ok: yes, store: empty_store(), message: ""}
+            give back {ok: yes, kind: "", store: empty_store(), message: ""}
+        end
+        if path_is_directory(path) is yes then
+            give back {ok: no, kind: "io", store: empty_store(), message: "Cannot read task store: path is a directory"}
         end
         set text to ""
         try
             set text to files.read(path)
         catch error of Error problem
-            give back {ok: no, store: empty_store(), message: problem.message}
+            give back {ok: no, kind: "io", store: empty_store(), message: problem.message}
         end
         if trim(text) is "" then
-            give back {ok: yes, store: empty_store(), message: ""}
+            give back {ok: yes, kind: "", store: empty_store(), message: ""}
         end
         set raw to nothing
         try
             set raw to json.parse(text)
         catch error of Error problem
-            give back {ok: no, store: empty_store(), message: "Cannot read task store: " + problem.message}
+            give back {ok: no, kind: "parse", store: empty_store(), message: "Cannot read task store: " + problem.message}
         end
-        give back {ok: yes, store: normalize_store(raw), message: ""}
+        if not is_record(raw) then
+            give back {ok: no, kind: "schema", store: empty_store(), message: "Cannot read task store: expected a JSON object"}
+        end
+        if "tasks" is in keys(raw) then
+            if not is_list(raw.tasks) then
+                give back {ok: no, kind: "schema", store: empty_store(), message: "Cannot read task store: tasks must be a list"}
+            end
+        end
+        give back {ok: yes, kind: "", store: normalize_store(raw), message: ""}
+    end
+    to remove_file_quiet(path)
+        if not is_text(path) then
+            give back nothing
+        end
+        if trim(path) is "" then
+            give back nothing
+        end
+        if files.exists(path) is no then
+            give back nothing
+        end
+        try
+            files.delete(path)
+        catch error
+            give back nothing
+        end
+        give back nothing
     end
     to save_store(path, store)
-        try
-            files.write(path, json.stringify(store))
-            give back {ok: yes, message: ""}
-        catch error of Error problem
-            give back {ok: no, message: problem.message}
+        if not is_text(path) then
+            give back {ok: no, message: "no store path given"}
         end
+        if trim(path) is "" then
+            give back {ok: no, message: "no store path given"}
+        end
+        set ss_temporary to path + ".tmp"
+        try
+            files.write(ss_temporary, json.stringify(store))
+            files.rename(ss_temporary, path)
+        catch error of Error problem
+            remove_file_quiet(ss_temporary)
+            give back {ok: no, message: "cannot write task store " + path + ": " + problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to quarantine_store(path)
+        if not is_text(path) then
+            give back ""
+        end
+        if trim(path) is "" then
+            give back ""
+        end
+        if files.exists(path) is no then
+            give back ""
+        end
+        if path_is_directory(path) is yes then
+            give back ""
+        end
+        set qs_now to time.now()
+        set qs_base to path + ".corrupt." + to_text(qs_now.seconds) + "-" + to_text(qs_now.nanoseconds)
+        set qs_backup to qs_base
+        set qs_attempt to 0
+        while files.exists(qs_backup) and qs_attempt < 100
+            set qs_attempt to qs_attempt + 1
+            set qs_backup to qs_base + "-" + to_text(qs_attempt)
+        end
+        try
+            files.rename(path, qs_backup)
+        catch error
+            give back ""
+        end
+        give back qs_backup
+    end
+    to load_or_recover_store(lor_path)
+        set lor_loaded to load_store(lor_path)
+        if lor_loaded.ok is yes then
+            give back {ok: yes, store: lor_loaded.store, recovered: no, fresh: no, backup: "", message: ""}
+        end
+        if lor_loaded.kind is not "parse" and lor_loaded.kind is not "schema" then
+            give back {ok: no, store: empty_store(), recovered: no, fresh: no, backup: "", message: lor_loaded.message + " (not quarantined because the store could not be read)"}
+        end
+        set lor_backup to quarantine_store(lor_path)
+        if lor_backup is "" then
+            give back {ok: no, store: empty_store(), recovered: no, fresh: no, backup: "", message: lor_loaded.message + " (cannot quarantine the corrupt task store)"}
+        end
+        give back {ok: yes, store: empty_store(), recovered: yes, fresh: yes, backup: lor_backup, message: lor_loaded.message}
     end
     to task_index(store, id)
         set index to 0
@@ -265,7 +555,7 @@ module TodoCli
         if task.deadline is nothing then
             give back no
         end
-        give back task.deadline < now
+        give back math.floor(task.deadline / DAY_SECONDS) < math.floor(now / DAY_SECONDS)
     end
     to is_due_soon(task, now)
         if task.done is yes then
@@ -274,7 +564,7 @@ module TodoCli
         if task.deadline is nothing then
             give back no
         end
-        if task.deadline < now then
+        if is_overdue(task, now) is yes then
             give back no
         end
         give back task.deadline < now + DAY_SECONDS
@@ -330,26 +620,250 @@ module TodoCli
         end
         give back found
     end
+    to matches_search(task, query)
+        if query is nothing then
+            give back yes
+        end
+        set ms_needle to lowercase(trim(query))
+        if ms_needle is "" then
+            give back yes
+        end
+        if contains(lowercase(task.title), ms_needle) is yes then
+            give back yes
+        end
+        for each ms_tag in task.tags
+            if contains(ms_tag, ms_needle) is yes then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to search_tasks(tasks, query)
+        set st_found to []
+        for each st_task in tasks
+            if matches_search(st_task, query) is yes then
+                set st_found to push(st_found, st_task)
+            end
+        end
+        give back st_found
+    end
+    to compare_text_values(left, right)
+        set ctv_left to lowercase(to_text(left))
+        set ctv_right to lowercase(to_text(right))
+        if ctv_left is ctv_right then
+            give back 0
+        end
+        set ctv_ordered to sort([ctv_left, ctv_right])
+        if ctv_ordered[0] is ctv_left then
+            give back -1
+        end
+        give back 1
+    end
+    to compare_numeric_values(left, right)
+        if left < right then
+            give back -1
+        end
+        if left > right then
+            give back 1
+        end
+        give back 0
+    end
+    to compare_tasks(left, right, field)
+        if field is "id" then
+            give back compare_numeric_values(left.id, right.id)
+        end
+        if field is "created" then
+            give back compare_numeric_values(left.created, right.created)
+        end
+        if field is "due" then
+            if left.deadline is nothing and right.deadline is nothing then
+                give back 0
+            end
+            if left.deadline is nothing then
+                give back 1
+            end
+            if right.deadline is nothing then
+                give back -1
+            end
+            give back compare_numeric_values(left.deadline, right.deadline)
+        end
+        if field is "status" then
+            set ct_left_done to 0
+            if left.done is yes then
+                set ct_left_done to 1
+            end
+            set ct_right_done to 0
+            if right.done is yes then
+                set ct_right_done to 1
+            end
+            give back compare_numeric_values(ct_left_done, ct_right_done)
+        end
+        give back compare_text_values(left.title, right.title)
+    end
+    to insert_sorted(ordered, task, field, descending)
+        set ins_result to []
+        set ins_placed to no
+        for each existing in ordered
+            if ins_placed is no then
+                set ins_comparison to compare_tasks(task, existing, field)
+                if descending is yes then
+                    set ins_comparison to -ins_comparison
+                end
+                if ins_comparison < 0 then
+                    set ins_result to push(ins_result, task)
+                    set ins_placed to yes
+                end
+            end
+            set ins_result to push(ins_result, existing)
+        end
+        if ins_placed is no then
+            set ins_result to push(ins_result, task)
+        end
+        give back ins_result
+    end
+    to task_sort_key(task, field)
+        if field is "id" then
+            give back task.id
+        end
+        if field is "created" then
+            give back task.created
+        end
+        if field is "due" then
+            if task.deadline is nothing then
+                give back MAX_TIMESTAMP + 1
+            end
+            give back task.deadline
+        end
+        if field is "status" then
+            if task.done is yes then
+                give back 1
+            end
+            give back 0
+        end
+        give back lowercase(task.title)
+    end
+    to zero_pad(value, width)
+        set zp_text to to_text(value)
+        while length(zp_text) < width
+            set zp_text to "0" + zp_text
+        end
+        give back zp_text
+    end
+    to timestamp_sort_text(value)
+        if value is nothing then
+            give back zero_pad(MAX_TIMESTAMP - MIN_TIMESTAMP + 1, 16)
+        end
+        give back zero_pad(math.floor(value - MIN_TIMESTAMP), 16)
+    end
+    to task_sort_text(task, field, index)
+        set tst_tie to bytes.text([0]) + zero_pad(index, 16)
+        if field is "id" then
+            give back zero_pad(task.id, 16) + tst_tie
+        end
+        if field is "created" then
+            give back zero_pad(math.floor(task.created - MIN_TIMESTAMP), 16) + tst_tie
+        end
+        if field is "due" then
+            give back timestamp_sort_text(task.deadline) + tst_tie
+        end
+        if field is "status" then
+            if task.done is yes then
+                give back "1" + tst_tie
+            end
+            give back "0" + tst_tie
+        end
+        give back lowercase(task.title) + tst_tie
+    end
+    to sort_tasks(tasks, field, descending)
+        if not is_list(tasks) then
+            give back []
+        end
+        set st_wrapped to []
+        set st_index to 0
+        for each st_each in tasks
+            set st_wrapped to push(st_wrapped, {task: st_each, key: task_sort_text(st_each, field, st_index)})
+            set st_index to st_index + 1
+        end
+        set st_sorted to st_wrapped
+        try
+            set st_sorted to sort(st_wrapped, "key")
+        catch error
+            set st_sorted to st_wrapped
+        end
+        if descending is yes then
+            set st_sorted to reverse(st_sorted)
+        end
+        set st_ordered to []
+        for each st_item in st_sorted
+            set st_ordered to push(st_ordered, st_item.task)
+        end
+        give back st_ordered
+    end
+    to apply_task_limit(tasks, limit)
+        if limit is nothing then
+            give back tasks
+        end
+        set atl_limited to []
+        set atl_index to 0
+        while atl_index < length(tasks) and atl_index < limit
+            set atl_limited to push(atl_limited, tasks[atl_index])
+            set atl_index to atl_index + 1
+        end
+        give back atl_limited
+    end
+    to select_tasks(store, parsed, now)
+        set sel_tasks to query_tasks(store, parsed.status, parsed.tag, parsed.overdue, parsed.due_before, now)
+        set sel_tasks to search_tasks(sel_tasks, parsed.search)
+        if parsed.sort_field is not "none" then
+            set sel_tasks to sort_tasks(sel_tasks, parsed.sort_field, parsed.descending)
+        end
+        give back apply_task_limit(sel_tasks, parsed.limit)
+    end
+    to format_timestamp(value, pattern)
+        if not is_number(value) then
+            give back ""
+        end
+        if value < MIN_TIMESTAMP or value > MAX_TIMESTAMP then
+            give back ""
+        end
+        try
+            give back time.format(value, pattern)
+        catch error
+            give back ""
+        end
+    end
     to format_task(task, now)
         set marker to "[ ]"
         if task.done is yes then
             set marker to "[x]"
         end
-        set line to marker + " #" + to_text(task.id) + " " + task.title
+        set line to marker + " #" + to_text(task.id) + " " + sanitize_display(task.title)
         if length(task.tags) > 0 then
-            set line to line + "  tags: " + join(task.tags, ",")
+            set ft_display_tags to []
+            for each ft_tag in task.tags
+                set ft_display_tags to push(ft_display_tags, sanitize_display(ft_tag))
+            end
+            set line to line + "  tags: " + join(ft_display_tags, ",")
         end
         if task.deadline is not nothing then
-            set line to line + "  due: " + time.format(task.deadline, "%Y-%m-%d")
-            if is_overdue(task, now) is yes then
-                set line to line + " (overdue)"
-            else if is_due_soon(task, now) is yes then
-                set line to line + " (due soon)"
+            set ft_due_text to format_timestamp(task.deadline, "%Y-%m-%d")
+            if ft_due_text is not "" then
+                set line to line + "  due: " + ft_due_text
+                if task.done is no then
+                    if is_overdue(task, now) is yes then
+                        set line to line + " (overdue)"
+                    else if is_due_soon(task, now) is yes then
+                        set line to line + " (due soon)"
+                    end
+                end
             end
         end
         if task.done is yes then
             if task.completed is not nothing then
-                set line to line + "  done: " + time.format(task.completed, "%Y-%m-%d")
+                set ft_done_text to format_timestamp(task.completed, "%Y-%m-%d")
+                if ft_done_text is not "" then
+                    set line to line + "  done: " + ft_done_text
+                end
             end
         end
         give back line
@@ -381,16 +895,21 @@ module TodoCli
         end
     end
     to parse_positive_id(text)
-        set parsed to parse_number(text)
+        set ppi_clean to trim(text)
+        if regex.is_match(ppi_clean, "^[0-9]+$") is no then
+            set ppi_parsed to parse_number(ppi_clean)
+            if ppi_parsed.ok is no then
+                give back {ok: no, value: 0, message: "Task id must be a number."}
+            end
+            give back {ok: no, value: 0, message: "Task id must be a whole number."}
+        end
+        set parsed to parse_number(ppi_clean)
         if parsed.ok is no then
             give back {ok: no, value: 0, message: "Task id must be a number."}
         end
         set value to parsed.value
         if value < 1 then
             give back {ok: no, value: 0, message: "Task id must be positive."}
-        end
-        if floor(value) is not value then
-            give back {ok: no, value: 0, message: "Task id must be a whole number."}
         end
         give back {ok: yes, value: value, message: ""}
     end
@@ -419,13 +938,22 @@ module TodoCli
                 if index >= length(arguments) then
                     give back {ok: no, title: "", tags: [], deadline: nothing, message: "--tag needs a value."}
                 end
+                if trim(arguments[index]) is "" then
+                    give back {ok: no, title: "", tags: [], deadline: nothing, message: "--tag needs a value."}
+                end
                 set tags to normalize_tags(chain(tags, [arguments[index]]))
             else if starts_with(token, "--tag=") then
                 set raw_tag to text.slice(token, 6, length(token) - 6)
+                if trim(raw_tag) is "" then
+                    give back {ok: no, title: "", tags: [], deadline: nothing, message: "--tag needs a value."}
+                end
                 set tags to normalize_tags(chain(tags, [raw_tag]))
             else if token is "--due" or token is "-d" then
                 set index to index + 1
                 if index >= length(arguments) then
+                    give back {ok: no, title: "", tags: [], deadline: nothing, message: "--due needs a date."}
+                end
+                if trim(arguments[index]) is "" then
                     give back {ok: no, title: "", tags: [], deadline: nothing, message: "--due needs a date."}
                 end
                 set parsed to parse_deadline(arguments[index])
@@ -435,6 +963,9 @@ module TodoCli
                 set deadline to parsed.value
             else if starts_with(token, "--due=") then
                 set raw_due to text.slice(token, 6, length(token) - 6)
+                if trim(raw_due) is "" then
+                    give back {ok: no, title: "", tags: [], deadline: nothing, message: "--due needs a date."}
+                end
                 set parsed to parse_deadline(raw_due)
                 if parsed.ok is no then
                     give back {ok: no, title: "", tags: [], deadline: nothing, message: parsed.message}
@@ -453,78 +984,185 @@ module TodoCli
         end
         give back {ok: yes, title: title, tags: tags, deadline: deadline, message: ""}
     end
-    to parse_list_args(arguments)
-        set status to "pending"
-        set tag to nothing
-        set overdue to no
-        set due_before to nothing
-        set index to 0
-        while index < length(arguments)
-            set token to arguments[index]
-            if token is "--all" or token is "-a" then
-                set status to "all"
-            else if token is "--done" then
-                set status to "done"
-            else if token is "--pending" then
-                set status to "pending"
-            else if token is "--overdue" then
-                set overdue to yes
-            else if token is "--tag" or token is "-t" then
-                set index to index + 1
-                if index >= length(arguments) then
-                    give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, message: "--tag needs a value."}
-                end
-                set tag to arguments[index]
-            else if starts_with(token, "--tag=") then
-                set tag to text.slice(token, 6, length(token) - 6)
-            else if token is "--due" or token is "-d" then
-                set index to index + 1
-                if index >= length(arguments) then
-                    give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, message: "--due needs a date."}
-                end
-                set parsed to parse_deadline(arguments[index])
-                if parsed.ok is no then
-                    give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, message: parsed.message}
-                end
-                if parsed.value is nothing then
-                    give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, message: "--due needs a date, not 'none'."}
-                end
-                set due_before to parsed.value + DAY_SECONDS
-            else if starts_with(token, "--due=") then
-                set raw_due to text.slice(token, 6, length(token) - 6)
-                set parsed to parse_deadline(raw_due)
-                if parsed.ok is no then
-                    give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, message: parsed.message}
-                end
-                if parsed.value is nothing then
-                    give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, message: "--due needs a date, not 'none'."}
-                end
-                set due_before to parsed.value + DAY_SECONDS
-            else
-                give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, message: "Unknown option: " + token}
-            end
-            set index to index + 1
+    to list_error(message)
+        give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, search: nothing, sort_field: "none", descending: no, limit: nothing, message: message}
+    end
+    to parse_sort_field(text)
+        set psf_clean to lowercase(trim(text))
+        if psf_clean is "id" or psf_clean is "title" or psf_clean is "created" then
+            give back {ok: yes, value: psf_clean, message: ""}
         end
-        give back {ok: yes, status: status, tag: tag, overdue: overdue, due_before: due_before, message: ""}
+        if psf_clean is "due" or psf_clean is "deadline" then
+            give back {ok: yes, value: "due", message: ""}
+        end
+        if psf_clean is "status" then
+            give back {ok: yes, value: "status", message: ""}
+        end
+        if psf_clean is "none" then
+            give back {ok: yes, value: "none", message: ""}
+        end
+        give back {ok: no, value: "none", message: "Unknown sort field '" + text + "': use id, title, created, due, or status."}
+    end
+    to parse_limit(text)
+        set pl_clean to trim(text)
+        if regex.is_match(pl_clean, "^[0-9]+$") is no then
+            give back {ok: no, value: nothing, message: "Limit must be a non-negative whole number."}
+        end
+        set pl_value to nothing
+        try
+            set pl_value to to_number(pl_clean)
+        catch error
+            set pl_value to nothing
+        end
+        if pl_value is nothing then
+            give back {ok: no, value: nothing, message: "Limit must be a non-negative whole number."}
+        end
+        give back {ok: yes, value: pl_value, message: ""}
+    end
+    to parse_list_args(arguments)
+        set pls_status to "pending"
+        set pls_tag to nothing
+        set pls_overdue to no
+        set pls_due_before to nothing
+        set pls_search to nothing
+        set pls_sort_field to "none"
+        set pls_descending to no
+        set pls_limit to nothing
+        set pls_index to 0
+        while pls_index < length(arguments)
+            set pls_token to arguments[pls_index]
+            if pls_token is "--all" or pls_token is "-a" then
+                set pls_status to "all"
+            else if pls_token is "--done" then
+                set pls_status to "done"
+            else if pls_token is "--pending" then
+                set pls_status to "pending"
+            else if pls_token is "--overdue" then
+                set pls_overdue to yes
+            else if pls_token is "--tag" or pls_token is "-t" then
+                set pls_index to pls_index + 1
+                if pls_index >= length(arguments) then
+                    give back list_error("--tag needs a value.")
+                end
+                if trim(arguments[pls_index]) is "" then
+                    give back list_error("--tag needs a value.")
+                end
+                set pls_tag to arguments[pls_index]
+            else if starts_with(pls_token, "--tag=") then
+                set pls_raw_tag to text.slice(pls_token, 6, length(pls_token) - 6)
+                if trim(pls_raw_tag) is "" then
+                    give back list_error("--tag needs a value.")
+                end
+                set pls_tag to pls_raw_tag
+            else if pls_token is "--search" or pls_token is "-s" then
+                set pls_index to pls_index + 1
+                if pls_index >= length(arguments) then
+                    give back list_error("--search needs a value.")
+                end
+                if trim(arguments[pls_index]) is "" then
+                    give back list_error("--search needs a value.")
+                end
+                set pls_search to arguments[pls_index]
+            else if starts_with(pls_token, "--search=") then
+                set pls_raw_search to text.slice(pls_token, 9, length(pls_token) - 9)
+                if trim(pls_raw_search) is "" then
+                    give back list_error("--search needs a value.")
+                end
+                set pls_search to pls_raw_search
+            else if pls_token is "--sort" then
+                set pls_index to pls_index + 1
+                if pls_index >= length(arguments) then
+                    give back list_error("--sort needs a field.")
+                end
+                set pls_parsed_sort to parse_sort_field(arguments[pls_index])
+                if pls_parsed_sort.ok is no then
+                    give back list_error(pls_parsed_sort.message)
+                end
+                set pls_sort_field to pls_parsed_sort.value
+            else if starts_with(pls_token, "--sort=") then
+                set pls_raw_sort to text.slice(pls_token, 7, length(pls_token) - 7)
+                set pls_parsed_sort to parse_sort_field(pls_raw_sort)
+                if pls_parsed_sort.ok is no then
+                    give back list_error(pls_parsed_sort.message)
+                end
+                set pls_sort_field to pls_parsed_sort.value
+            else if pls_token is "--reverse" or pls_token is "--desc" or pls_token is "-r" then
+                set pls_descending to yes
+            else if pls_token is "--asc" then
+                set pls_descending to no
+            else if pls_token is "--limit" or pls_token is "-n" then
+                set pls_index to pls_index + 1
+                if pls_index >= length(arguments) then
+                    give back list_error("--limit needs a number.")
+                end
+                set pls_parsed_limit to parse_limit(arguments[pls_index])
+                if pls_parsed_limit.ok is no then
+                    give back list_error(pls_parsed_limit.message)
+                end
+                set pls_limit to pls_parsed_limit.value
+            else if starts_with(pls_token, "--limit=") then
+                set pls_raw_limit to text.slice(pls_token, 8, length(pls_token) - 8)
+                set pls_parsed_limit to parse_limit(pls_raw_limit)
+                if pls_parsed_limit.ok is no then
+                    give back list_error(pls_parsed_limit.message)
+                end
+                set pls_limit to pls_parsed_limit.value
+            else if pls_token is "--due" or pls_token is "-d" then
+                set pls_index to pls_index + 1
+                if pls_index >= length(arguments) then
+                    give back list_error("--due needs a date.")
+                end
+                set pls_parsed to parse_deadline(arguments[pls_index])
+                if pls_parsed.ok is no then
+                    give back list_error(pls_parsed.message)
+                end
+                if pls_parsed.value is nothing then
+                    give back list_error("--due needs a date, not 'none'.")
+                end
+                set pls_due_before to pls_parsed.value + DAY_SECONDS
+            else if starts_with(pls_token, "--due=") then
+                set pls_raw_due to text.slice(pls_token, 6, length(pls_token) - 6)
+                set pls_parsed to parse_deadline(pls_raw_due)
+                if pls_parsed.ok is no then
+                    give back list_error(pls_parsed.message)
+                end
+                if pls_parsed.value is nothing then
+                    give back list_error("--due needs a date, not 'none'.")
+                end
+                set pls_due_before to pls_parsed.value + DAY_SECONDS
+            else
+                give back list_error("Unknown option: " + pls_token)
+            end
+            set pls_index to pls_index + 1
+        end
+        give back {ok: yes, status: pls_status, tag: pls_tag, overdue: pls_overdue, due_before: pls_due_before, search: pls_search, sort_field: pls_sort_field, descending: pls_descending, limit: pls_limit, message: ""}
+    end
+    to stats_record(sr_store, sr_now)
+        set sr_tags to all_tags(sr_store)
+        give back {total: length(sr_store.tasks), pending: length(query_tasks(sr_store, "pending", nothing, no, nothing, sr_now)), done: length(query_tasks(sr_store, "done", nothing, no, nothing, sr_now)), overdue: length(query_tasks(sr_store, "pending", nothing, yes, nothing, sr_now)), tags: sr_tags}
     end
     to usage()
-        give back "todo_cli - a small task manager with tags and deadlines\n\nUsage:\n  rb run src/todo_cli.rb [--file STORE] <command> [options]\n\nCommands:\n  add <title...> [--tag TAG]... [--due DATE]   Add a task\n  list [options]                                List tasks\n  show <id>                                     Show one task\n  done <id>                                     Mark a task done\n  undo <id>                                     Mark a task pending\n  edit <id> <title...>                          Rename a task\n  tag <id> <tag...>                             Add tags\n  untag <id> <tag>                              Remove a tag\n  due <id> <date|none>                          Set or clear a deadline\n  remove <id>                                   Delete a task\n  clear                                         Delete completed tasks\n  tags                                          List all tags\n  stats                                         Show counts\n  help                                          Show this help\n\nList options:\n  --all | --pending | --done   Choose a status (default: pending)\n  --tag TAG                    Only tasks carrying TAG\n  --overdue                    Only overdue tasks\n  --due DATE                   Tasks due on or before DATE\n\nDates are written YYYY-MM-DD. The default store is .todo_cli.json."
+        give back "todo_cli - a small task manager with tags and deadlines\n\nUsage:\n  rb run src/todo_cli.rb [--file STORE] [--json] [--quiet] <command> [options]\n\nCommands:\n  add <title...> [--tag TAG]... [--due DATE]   Add a task\n  list [options]                                List tasks\n  search <text>                                 Search titles and tags\n  show <id>                                     Show one task\n  done <id>                                     Mark a task done\n  undo <id>                                     Mark a task pending\n  edit <id> <title...>                          Rename a task\n  tag <id> <tag...>                             Add tags\n  untag <id> <tag>                              Remove a tag\n  due <id> <date|none>                          Set or clear a deadline\n  remove <id>                                   Delete a task\n  clear                                         Delete completed tasks\n  tags                                          List all tags\n  stats                                         Show counts\n  export [FILE]                                 Print or write the JSON store\n  version                                       Show the version\n  help                                          Show this help\n\nGlobal options:\n  --file STORE | -f STORE      Use STORE instead of .todo_cli.json\n  --json                       Machine-readable output for list/show/stats/tags\n  --quiet | -q                 Suppress normal output\n  --no-lock                    Skip the cooperative store lock\n\nList options:\n  --all | --pending | --done   Choose a status (default: pending)\n  --tag TAG                    Only tasks carrying TAG\n  --search TEXT | -s TEXT      Only tasks whose title or tags contain TEXT\n  --overdue                    Only overdue tasks\n  --due DATE                   Tasks due on or before DATE\n  --sort FIELD                 Sort by id, title, created, due, or status\n  --reverse | --desc           Reverse the sort order\n  --limit N | -n N             Show at most N tasks\n\nDates are written YYYY-MM-DD. The default store is .todo_cli.json.\nStore updates are atomic and guarded by a cooperative lock file."
     end
     to command_error(store, message)
-        give back {ok: no, store: store, output: "", changed: no, message: message}
+        give back {ok: no, store: store, output: "", changed: no, warnings: [], message: message}
     end
     to command_success(store, output, changed)
-        give back {ok: yes, store: store, output: output, changed: changed, message: ""}
+        give back {ok: yes, store: store, output: output, changed: changed, warnings: [], message: ""}
     end
     to dispatch(store, arguments, now)
         if length(arguments) is 0 then
-            set tasks to query_tasks(store, "pending", nothing, no, nothing, now)
+            set parsed to parse_list_args([])
+            set tasks to select_tasks(store, parsed, now)
             give back command_success(store, format_tasks(tasks, now), no)
         end
         set command to lowercase(arguments[0])
         set rest to skip(arguments, 1)
         if command is "help" or command is "--help" or command is "-h" then
             give back command_success(store, usage(), no)
+        end
+        if command is "version" or command is "--version" or command is "-V" then
+            give back command_success(store, APP_NAME + " " + APP_VERSION, no)
         end
         if command is "add" or command is "new" then
             set parsed to parse_add_args(rest)
@@ -533,15 +1171,26 @@ module TodoCli
             end
             set updated to add_task(store, parsed.title, parsed.tags, parsed.deadline, now)
             set task to find_task(updated, updated.next_id - 1)
-            give back command_success(updated, "Added #" + to_text(task.id) + ": " + task.title, yes)
+            give back command_success(updated, "Added #" + to_text(task.id) + ": " + sanitize_display(task.title), yes)
         end
         if command is "list" or command is "ls" then
             set parsed to parse_list_args(rest)
             if parsed.ok is no then
                 give back command_error(store, parsed.message)
             end
-            set tasks to query_tasks(store, parsed.status, parsed.tag, parsed.overdue, parsed.due_before, now)
+            set tasks to select_tasks(store, parsed, now)
             give back command_success(store, format_tasks(tasks, now), no)
+        end
+        if command is "search" or command is "find" then
+            if length(rest) is 0 then
+                give back command_error(store, "search needs some text.")
+            end
+            set query to trim(join(rest, " "))
+            if query is "" then
+                give back command_error(store, "search needs some text.")
+            end
+            set found to search_tasks(store.tasks, query)
+            give back command_success(store, format_tasks(found, now), no)
         end
         if command is "show" then
             if length(rest) is 0 then
@@ -573,7 +1222,7 @@ module TodoCli
                 give back command_success(store, "Task #" + to_text(task.id) + " is already done.", no)
             end
             set updated to complete_task(store, task.id, now)
-            give back command_success(updated, "Completed #" + to_text(task.id) + ": " + task.title, yes)
+            give back command_success(updated, "Completed #" + to_text(task.id) + ": " + sanitize_display(task.title), yes)
         end
         if command is "undo" or command is "uncomplete" then
             if length(rest) is 0 then
@@ -588,7 +1237,7 @@ module TodoCli
                 give back command_error(store, "No task with id " + to_text(parsed_id.value) + ".")
             end
             set updated to reopen_task(store, task.id)
-            give back command_success(updated, "Reopened #" + to_text(task.id) + ": " + task.title, yes)
+            give back command_success(updated, "Reopened #" + to_text(task.id) + ": " + sanitize_display(task.title), yes)
         end
         if command is "edit" or command is "rename" then
             if length(rest) < 2 then
@@ -607,7 +1256,7 @@ module TodoCli
                 give back command_error(store, "A new title is required.")
             end
             set updated to rename_task(store, task.id, title)
-            give back command_success(updated, "Renamed #" + to_text(task.id) + ": " + title, yes)
+            give back command_success(updated, "Renamed #" + to_text(task.id) + ": " + sanitize_display(title), yes)
         end
         if command is "tag" then
             if length(rest) < 2 then
@@ -626,7 +1275,7 @@ module TodoCli
                 give back command_error(store, "At least one non-empty tag is required.")
             end
             set updated to add_task_tags(store, task.id, tags)
-            give back command_success(updated, "Tagged #" + to_text(task.id) + ": " + join(tags, ","), yes)
+            give back command_success(updated, "Tagged #" + to_text(task.id) + ": " + join(sanitize_texts(tags), ","), yes)
         end
         if command is "untag" then
             if length(rest) < 2 then
@@ -641,7 +1290,7 @@ module TodoCli
                 give back command_error(store, "No task with id " + to_text(parsed_id.value) + ".")
             end
             set updated to remove_task_tag(store, task.id, rest[1])
-            give back command_success(updated, "Removed tag '" + lowercase(trim(rest[1])) + "' from #" + to_text(task.id) + ".", yes)
+            give back command_success(updated, "Removed tag '" + sanitize_display(lowercase(trim(rest[1]))) + "' from #" + to_text(task.id) + ".", yes)
         end
         if command is "due" or command is "deadline" then
             if length(rest) < 2 then
@@ -655,6 +1304,9 @@ module TodoCli
             if task is nothing then
                 give back command_error(store, "No task with id " + to_text(parsed_id.value) + ".")
             end
+            if trim(rest[1]) is "" then
+                give back command_error(store, "due needs a date or 'none'.")
+            end
             set parsed_due to parse_deadline(rest[1])
             if parsed_due.ok is no then
                 give back command_error(store, parsed_due.message)
@@ -663,7 +1315,7 @@ module TodoCli
             if parsed_due.value is nothing then
                 give back command_success(updated, "Cleared deadline for #" + to_text(task.id) + ".", yes)
             end
-            give back command_success(updated, "Set deadline for #" + to_text(task.id) + ": " + time.format(parsed_due.value, "%Y-%m-%d"), yes)
+            give back command_success(updated, "Set deadline for #" + to_text(task.id) + ": " + format_timestamp(parsed_due.value, "%Y-%m-%d"), yes)
         end
         if command is "remove" or command is "delete" or command is "rm" then
             if length(rest) is 0 then
@@ -678,7 +1330,7 @@ module TodoCli
                 give back command_error(store, "No task with id " + to_text(parsed_id.value) + ".")
             end
             set updated to remove_task(store, task.id)
-            give back command_success(updated, "Removed #" + to_text(task.id) + ": " + task.title, yes)
+            give back command_success(updated, "Removed #" + to_text(task.id) + ": " + sanitize_display(task.title), yes)
         end
         if command is "clear" then
             set before to length(store.tasks)
@@ -686,49 +1338,389 @@ module TodoCli
             set removed to before - length(updated.tasks)
             give back command_success(updated, "Removed " + to_text(removed) + " completed task(s).", yes)
         end
+        if command is "export" then
+            set text to json.stringify(store)
+            if length(rest) > 0 then
+                set saved to save_store(rest[0], store)
+                if saved.ok is no then
+                    give back command_error(store, saved.message)
+                end
+                give back command_success(store, "Exported " + to_text(length(store.tasks)) + " task(s) to " + rest[0] + ".", no)
+            end
+            give back command_success(store, text, no)
+        end
         if command is "tags" then
             set tags to all_tags(store)
             if length(tags) is 0 then
                 give back command_success(store, "No tags.", no)
             end
-            give back command_success(store, join(tags, "\n"), no)
+            give back command_success(store, join(sanitize_texts(tags), "\n"), no)
         end
         if command is "stats" then
             give back command_success(store, format_stats(store, now), no)
         end
         give back command_error(store, "Unknown command '" + command + "'. Try 'help'.")
     end
-    to run_command(store_path, arguments, now)
-        set loaded to load_store(store_path)
-        if loaded.ok is no then
-            give back {ok: no, store: empty_store(), output: "", changed: no, message: loaded.message}
+    to dispatch_with_options(dwo_store, dwo_arguments, dwo_now, dwo_options)
+        if dwo_options.json is no then
+            give back dispatch(dwo_store, dwo_arguments, dwo_now)
         end
-        set result to dispatch(loaded.store, arguments, now)
-        if result.ok is yes and result.changed is yes then
-            set saved to save_store(store_path, result.store)
-            if saved.ok is no then
-                give back {ok: no, store: result.store, output: result.output, changed: yes, message: saved.message}
+        if length(dwo_arguments) is 0 then
+            set dwo_parsed to parse_list_args([])
+            set dwo_tasks to select_tasks(dwo_store, dwo_parsed, dwo_now)
+            give back command_success(dwo_store, json.stringify({tasks: dwo_tasks, count: length(dwo_tasks)}), no)
+        end
+        set dwo_command to lowercase(dwo_arguments[0])
+        set dwo_rest to skip(dwo_arguments, 1)
+        if dwo_command is "list" or dwo_command is "ls" then
+            set dwo_parsed to parse_list_args(dwo_rest)
+            if dwo_parsed.ok is no then
+                give back command_error(dwo_store, dwo_parsed.message)
             end
+            set dwo_tasks to select_tasks(dwo_store, dwo_parsed, dwo_now)
+            give back command_success(dwo_store, json.stringify({tasks: dwo_tasks, count: length(dwo_tasks)}), no)
         end
-        give back result
+        if dwo_command is "search" or dwo_command is "find" then
+            if length(dwo_rest) is 0 then
+                give back command_error(dwo_store, "search needs some text.")
+            end
+            set dwo_query to trim(join(dwo_rest, " "))
+            if dwo_query is "" then
+                give back command_error(dwo_store, "search needs some text.")
+            end
+            set dwo_found to search_tasks(dwo_store.tasks, dwo_query)
+            give back command_success(dwo_store, json.stringify({tasks: dwo_found, count: length(dwo_found)}), no)
+        end
+        if dwo_command is "show" then
+            if length(dwo_rest) is 0 then
+                give back command_error(dwo_store, "show needs a task id.")
+            end
+            set dwo_parsed_id to parse_positive_id(dwo_rest[0])
+            if dwo_parsed_id.ok is no then
+                give back command_error(dwo_store, dwo_parsed_id.message)
+            end
+            set dwo_task to find_task(dwo_store, dwo_parsed_id.value)
+            if dwo_task is nothing then
+                give back command_error(dwo_store, "No task with id " + to_text(dwo_parsed_id.value) + ".")
+            end
+            give back command_success(dwo_store, json.stringify(dwo_task), no)
+        end
+        if dwo_command is "tags" then
+            give back command_success(dwo_store, json.stringify({tags: all_tags(dwo_store)}), no)
+        end
+        if dwo_command is "stats" then
+            give back command_success(dwo_store, json.stringify(stats_record(dwo_store, dwo_now)), no)
+        end
+        if dwo_command is "export" then
+            if length(dwo_rest) > 0 then
+                set dwo_saved to save_store(dwo_rest[0], dwo_store)
+                if dwo_saved.ok is no then
+                    give back command_error(dwo_store, dwo_saved.message)
+                end
+                give back command_success(dwo_store, json.stringify({path: dwo_rest[0], count: length(dwo_store.tasks), store: dwo_store}), no)
+            end
+            give back command_success(dwo_store, json.stringify(dwo_store), no)
+        end
+        if dwo_command is "version" or dwo_command is "--version" or dwo_command is "-V" then
+            give back command_success(dwo_store, json.stringify({name: APP_NAME, version: APP_VERSION}), no)
+        end
+        give back dispatch(dwo_store, dwo_arguments, dwo_now)
     end
-    to main(arguments)
-        set store_path to default_store_path()
-        set args to arguments
-        if length(args) >= 2 then
-            if args[0] is "--file" or args[0] is "-f" then
-                set store_path to args[1]
-                set args to skip(args, 2)
+    to default_cli_options()
+        give back {json: no, quiet: no, lock: yes, file: nothing}
+    end
+    to parse_cli_options(arguments)
+        set pco_options to default_cli_options()
+        set pco_rest to []
+        set pco_index to 0
+        while pco_index < length(arguments)
+            set pco_token to arguments[pco_index]
+            if pco_token is "--file" or pco_token is "-f" then
+                if pco_index + 1 >= length(arguments) then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: "--file needs a path."}
+                end
+                set pco_options.file to arguments[pco_index + 1]
+                set pco_index to pco_index + 2
+            else if starts_with(pco_token, "--file=") then
+                set pco_raw_file to text.slice(pco_token, 7, length(pco_token) - 7)
+                if trim(pco_raw_file) is "" then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: "--file needs a path."}
+                end
+                set pco_options.file to pco_raw_file
+                set pco_index to pco_index + 1
+            else if pco_token is "--json" then
+                set pco_options.json to yes
+                set pco_index to pco_index + 1
+            else if pco_token is "--quiet" or pco_token is "-q" then
+                set pco_options.quiet to yes
+                set pco_index to pco_index + 1
+            else if pco_token is "--no-lock" then
+                set pco_options.lock to no
+                set pco_index to pco_index + 1
+            else
+                set pco_rest to push(pco_rest, pco_token)
+                set pco_index to pco_index + 1
             end
         end
-        set result to run_command(store_path, args, time.now().seconds)
-        if result.ok is yes then
-            if result.output is not "" then
-                say result.output
+        give back {ok: yes, options: pco_options, args: pco_rest, message: ""}
+    end
+    to proc_root_path(root)
+        set prp_clean to "/proc"
+        if is_text(root) then
+            set prp_clean to trim(root)
+            if prp_clean is "" then
+                set prp_clean to "/proc"
+            end
+        end
+        while length(prp_clean) > 1 and text.ends_with(prp_clean, "/")
+            set prp_clean to text.slice(prp_clean, 0, length(prp_clean) - 1)
+        end
+        give back prp_clean
+    end
+    to proc_file(root, name)
+        set pf_base to proc_root_path(root)
+        if pf_base is "/" then
+            give back "/" + name
+        end
+        give back pf_base + "/" + name
+    end
+    to current_pid()
+        set cp_read to read_text_status(proc_file("/proc", "self/stat"))
+        if cp_read.ok is yes then
+            set cp_words to filter(text.split(cp_read.text, " "), is_not_empty)
+            if length(cp_words) > 0 then
+                set cp_pid to numeric_or(cp_words[0], 0)
+                if cp_pid > 0 then
+                    give back cp_pid
+                end
+            end
+        end
+        give back 0
+    end
+    to pid_alive(pid, root)
+        set pa_number to numeric_or(pid, 0)
+        if pa_number <= 0 then
+            give back no
+        end
+        give back files.exists(proc_file(root, to_text(math.floor(pa_number))))
+    end
+    to default_lock_path(store_path)
+        if not is_text(store_path) then
+            give back ""
+        end
+        if trim(store_path) is "" then
+            give back ""
+        end
+        give back store_path + LOCK_SUFFIX
+    end
+    to new_session(pid)
+        give back to_text(pid) + "-" + to_text(time.now().seconds)
+    end
+    to lock_payload(pid, session)
+        set lp_now to time.now().seconds
+        give back {pid: pid, session: session, epoch: lp_now, started_at: time.format(lp_now, "%Y-%m-%d %H:%M:%S"), app: APP_NAME, version: APP_VERSION}
+    end
+    to read_lock(path)
+        set rl_read to read_text_status(path)
+        if rl_read.ok is no then
+            give back {ok: no, owner: nothing, message: rl_read.message}
+        end
+        set rl_owner to nothing
+        try
+            set rl_owner to json.parse(trim(rl_read.text))
+        catch error
+            give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
+        end
+        if not is_record(rl_owner) then
+            give back {ok: no, owner: nothing, message: "lock payload is not an object"}
+        end
+        give back {ok: yes, owner: rl_owner, message: ""}
+    end
+    to lock_epoch_recent(value, now)
+        set ler_epoch to numeric_or(value, 0)
+        if ler_epoch <= 0 then
+            give back no
+        end
+        if ler_epoch > now + LOCK_STALE_SECONDS then
+            give back no
+        end
+        if now - ler_epoch <= LOCK_STALE_SECONDS then
+            give back yes
+        end
+        give back no
+    end
+    to lock_stale(path, root)
+        set ls_current to read_lock(path)
+        if ls_current.ok is no then
+            give back yes
+        end
+        set ls_owner_pid to numeric_or(ls_current.owner.pid, 0)
+        if ls_owner_pid > 0 then
+            if pid_alive(ls_owner_pid, root) is yes then
+                give back no
+            end
+            give back yes
+        end
+        set ls_epoch to numeric_or(ls_current.owner.epoch, 0)
+        if lock_epoch_recent(ls_epoch, time.now().seconds) is yes then
+            give back no
+        end
+        give back yes
+    end
+    to acquire_lock(path, pid, session, root)
+        if not is_text(path) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if trim(path) is "" then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        set al_stale to no
+        if files.exists(path) is yes then
+            set al_current to read_lock(path)
+            if al_current.ok is yes then
+                set al_owner_pid to numeric_or(al_current.owner.pid, 0)
+                if al_owner_pid > 0 then
+                    if al_owner_pid is not pid then
+                        if pid_alive(al_owner_pid, root) is yes then
+                            give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another todo_cli command is already using " + path + " (pid " + to_text(al_owner_pid) + ")"}
+                        end
+                        set al_stale to yes
+                    end
+                else
+                    if lock_stale(path, root) is no then
+                        give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "task store lock " + path + " is held by an unknown process"}
+                    end
+                    set al_stale to yes
+                end
+            else
+                set al_stale to yes
+            end
+        end
+        set al_payload to lock_payload(pid, session)
+        set al_temporary to path + ".tmp"
+        try
+            files.write(al_temporary, json.stringify(al_payload) + "
+")
+            files.rename(al_temporary, path)
+        catch error of Error problem
+            remove_file_quiet(al_temporary)
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "cannot write lock " + path + ": " + problem.message}
+        end
+        give back {ok: yes, acquired: yes, stale: al_stale, owner: al_payload, message: ""}
+    end
+    to release_lock(path, pid)
+        if not is_text(path) then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if trim(path) is "" then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if files.exists(path) is no then
+            give back {ok: yes, message: ""}
+        end
+        set rel_current to read_lock(path)
+        if rel_current.ok is yes then
+            set rel_owner_pid to numeric_or(rel_current.owner.pid, 0)
+            if rel_owner_pid > 0 and rel_owner_pid is not pid then
+                give back {ok: no, message: "lock is owned by pid " + to_text(rel_owner_pid)}
+            end
+        end
+        try
+            files.delete(path)
+        catch error of Error problem
+            give back {ok: no, message: "cannot remove lock " + path + ": " + problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to run_command_locked(rcl_store_path, rcl_arguments, rcl_now, rcl_options)
+        set rcl_loaded to load_or_recover_store(rcl_store_path)
+        if rcl_loaded.ok is no then
+            give back {ok: no, store: empty_store(), output: "", changed: no, warnings: [], message: rcl_loaded.message}
+        end
+        set rcl_warnings to []
+        if rcl_loaded.recovered is yes then
+            set rcl_warning to "Recovered from a corrupt task store."
+            if rcl_loaded.backup is not "" then
+                set rcl_warning to rcl_warning + " Backup saved to " + rcl_loaded.backup + "."
+            end
+            if rcl_loaded.message is not "" then
+                set rcl_warning to rcl_warning + " (" + rcl_loaded.message + ")"
+            end
+            set rcl_warnings to push(rcl_warnings, rcl_warning)
+        end
+        set rcl_result to dispatch_with_options(rcl_loaded.store, rcl_arguments, rcl_now, rcl_options)
+        if rcl_result.ok is yes and rcl_result.changed is yes then
+            set rcl_saved to save_store(rcl_store_path, rcl_result.store)
+            if rcl_saved.ok is no then
+                give back {ok: no, store: rcl_result.store, output: rcl_result.output, changed: yes, warnings: rcl_warnings, message: rcl_saved.message}
+            end
+        end
+        set rcl_result.warnings to chain(rcl_warnings, rcl_result.warnings)
+        give back rcl_result
+    end
+    to run_command_with_options(rcw_store_path, rcw_arguments, rcw_now, rcw_options)
+        if not is_text(rcw_store_path) then
+            give back {ok: no, store: empty_store(), output: "", changed: no, warnings: [], message: "no store path given"}
+        end
+        if trim(rcw_store_path) is "" then
+            give back {ok: no, store: empty_store(), output: "", changed: no, warnings: [], message: "no store path given"}
+        end
+        set rcw_use_lock to rcw_options.lock
+        set rcw_lock_path to default_lock_path(rcw_store_path)
+        set rcw_pid to current_pid()
+        if rcw_use_lock is yes then
+            set rcw_acquired to acquire_lock(rcw_lock_path, rcw_pid, new_session(rcw_pid), "/proc")
+            if rcw_acquired.ok is no then
+                give back {ok: no, store: empty_store(), output: "", changed: no, warnings: [], message: rcw_acquired.message}
+            end
+        end
+        set rcw_result to run_command_locked(rcw_store_path, rcw_arguments, rcw_now, rcw_options)
+        if rcw_use_lock is yes then
+            set rcw_released to release_lock(rcw_lock_path, rcw_pid)
+            if rcw_released.ok is no then
+                set rcw_result.warnings to push(rcw_result.warnings, rcw_released.message)
+            end
+        end
+        give back rcw_result
+    end
+    to run_command(rc_store_path, rc_arguments, rc_now)
+        set rc_parsed to parse_cli_options(rc_arguments)
+        if rc_parsed.ok is no then
+            give back {ok: no, store: empty_store(), output: "", changed: no, warnings: [], message: rc_parsed.message}
+        end
+        set rc_path to rc_store_path
+        if rc_parsed.options.file is not nothing then
+            set rc_path to rc_parsed.options.file
+        end
+        give back run_command_with_options(rc_path, rc_parsed.args, rc_now, rc_parsed.options)
+    end
+    to main(mn_arguments)
+        set mn_parsed to parse_cli_options(mn_arguments)
+        if mn_parsed.ok is no then
+            console.error("Error: " + mn_parsed.message)
+            give back nothing
+        end
+        set mn_store_path to default_store_path()
+        if mn_parsed.options.file is not nothing then
+            set mn_store_path to mn_parsed.options.file
+        end
+        set mn_result to run_command_with_options(mn_store_path, mn_parsed.args, time.now().seconds, mn_parsed.options)
+        if mn_result.ok is yes then
+            if mn_result.output is not "" and mn_parsed.options.quiet is no then
+                say mn_result.output
+            end
+            if mn_parsed.options.quiet is no then
+                for each mn_warning in mn_result.warnings
+                    console.error("Warning: " + mn_warning)
+                end
             end
         else
-            console.error("Error: " + result.message)
+            console.error("Error: " + mn_result.message)
+            for each mn_warning in mn_result.warnings
+                console.error("Warning: " + mn_warning)
+            end
         end
+        give back nothing
     end
     export all
 end

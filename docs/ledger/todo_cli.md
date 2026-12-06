@@ -1,0 +1,19 @@
+# todo_cli findings ledger
+
+This file records todo_cli-specific `[BLOCKED_BY_CORE]` items. The shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by the todo_cli slice.
+
+| ID | Status | Target | Summary |
+|---|---|---|---|
+| TODO-001 | [BLOCKED_BY_CORE] | todo_cli / stdlib files | No `fsync`, `fdatasync`, or explicit file-flush API exists. Store writes use a temporary sibling followed by an atomic rename, so an interrupted command leaves the previous store intact, but the rename cannot be forced to stable storage before success; power-loss durability depends on the operating system writeback policy. |
+| TODO-002 | [BLOCKED_BY_CORE] | todo_cli / core concurrency | No file-locking, atomic exclusive-create, thread, async, timer, select, or poll API exists. todo_cli uses a cooperative lock file and reclaims locks whose owner PID is no longer alive (or whose unknown-owner epoch is older than the stale timeout), but two processes can still race between the stale check and the rename. |
+| TODO-003 | [BLOCKED_BY_CORE] | todo_cli / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI validates flags, IDs, dates, sort fields, and limits and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so scripts must inspect stderr or call `run_command` and check `ok`. |
+| TODO-004 | [BLOCKED_BY_CORE] | todo_cli / stdlib files | No `lstat`, `readlink`, `realpath`, inode, or hardlink-identity API is exposed, so todo_cli cannot detect that the store path and lock path name the same file through a symlink or hardlink. Lexical aliases are not a concern for the default `<store>.lock` suffix, but canonical file identity remains unavailable. |
+| TODO-005 | [BLOCKED_BY_CORE] | todo_cli / stdlib files | No `stat` or modification-time API exists. Lock staleness therefore uses the recorded epoch and PID liveness instead of lock-file mtime, and a machine without a readable `/proc` cannot distinguish a live unknown owner from a dead one until the stale timeout expires. |
+
+Slice 2 hardening did not require new core features: atomic temp-file renames,
+checksum-free JSON schema validation, corrupt-store quarantine, cooperative
+locking, search, stable sorting, limits, JSON output, export, control-character
+sanitization, and edge-case tests are all implemented with existing Redblue
+text, record, JSON, time, regular-expression, and file APIs.
