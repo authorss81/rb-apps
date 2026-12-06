@@ -16,6 +16,12 @@ module AppSsg
     constant PUNCTUATION to "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
     constant PLACEHOLDER_PREFIX to "@@SSGPROTECT"
     constant PLACEHOLDER_SUFFIX to "@@"
+    constant CACHE_VERSION to 1
+    constant DEFAULT_CACHE_FILE to ".ssg-cache.json"
+    constant DEFAULT_FEED_PATH to "feed.xml"
+    constant DEFAULT_SITEMAP_PATH to "sitemap.xml"
+    constant DEFAULT_TAXONOMY_FIELDS to ["tags", "categories"]
+    constant PARTIAL_EXTENSIONS to [".html", ".htm", ".tmpl", ".part", ".partial"]
     // ---- Small text helpers ----------------------------------------------
     to slice_safe(ss_value, ss_start, ss_count)
         if ss_start < 0 then
@@ -737,6 +743,7 @@ module AppSsg
         if cl_ordered is yes then
             set cl_start_number to to_number(regex.replace(cl_first.groups[2], "[^0-9]", ""))
         end
+        set cl_loose to no
         set cl_items to []
         set cl_index to cl_start
         while cl_index < length(cl_lines)
@@ -756,6 +763,27 @@ module AppSsg
             while cl_index < length(cl_lines)
                 set cl_next to cl_lines[cl_index]
                 if trim(cl_next) is "" then
+                    set cl_look to cl_index + 1
+                    while cl_look < length(cl_lines) and trim(cl_lines[cl_look]) is ""
+                        set cl_look to cl_look + 1
+                    end
+                    if cl_look < length(cl_lines) then
+                        set cl_look_match to regex.match(cl_lines[cl_look], "^([ ]*)([-+*]|[0-9]+[.)])[ ]+(.*)$")
+                        if cl_look_match is not nothing then
+                            if length(cl_look_match.groups[1]) is cl_indent then
+                                set cl_look_ordered to regex.is_match(cl_look_match.groups[2], "^[0-9]")
+                                set cl_marker_same to cl_look_match.groups[2] is cl_first.groups[2]
+                                if cl_ordered is yes and cl_look_ordered is yes then
+                                    set cl_marker_same to yes
+                                end
+                                if cl_look_ordered is cl_ordered and cl_marker_same is yes then
+                                    set cl_loose to yes
+                                    set cl_index to cl_look
+                                    break
+                                end
+                            end
+                        end
+                    end
                     break
                 end
                 set cl_next_match to regex.match(cl_next, "^([ ]*)([-+*]|[0-9]+[.)])[ ]+(.*)$")
@@ -781,7 +809,7 @@ module AppSsg
         set cl_item_index to 0
         while cl_item_index < length(cl_items)
             set cl_item_lines to cl_items[cl_item_index]
-            set ml_frames to push(ml_frames, {items: cl_items, parts: cl_parts, index: cl_index, item_index: cl_item_index, ordered: cl_ordered, start_number: cl_start_number, indent: cl_indent})
+            set ml_frames to push(ml_frames, {items: cl_items, parts: cl_parts, index: cl_index, item_index: cl_item_index, ordered: cl_ordered, start_number: cl_start_number, indent: cl_indent, loose: cl_loose})
             set cl_html to render_blocks_impl(cl_item_lines)
             set cl_frame to ml_frames[length(ml_frames) - 1]
             set ml_frames to list_drop_last_impl(ml_frames)
@@ -792,32 +820,35 @@ module AppSsg
             set cl_ordered to cl_frame.ordered
             set cl_start_number to cl_frame.start_number
             set cl_indent to cl_frame.indent
+            set cl_loose to cl_frame.loose
             set cl_item_lines to cl_items[cl_item_index]
-            set cl_tight_start to 0
-            while cl_tight_start < length(cl_item_lines)
-                if markdown_block_start_impl(cl_item_lines[cl_tight_start]) is yes then
-                    break
-                end
-                set cl_tight_start to cl_tight_start + 1
-            end
             set cl_tight_done to no
-            if cl_tight_start > 0 then
-                if starts_with(cl_html, "<p>") is yes then
-                    set cl_tight_end to text.index_of(cl_html, "</p>")
-                    if cl_tight_end is not nothing then
-                        set cl_tight_inline to slice_safe(cl_html, 3, cl_tight_end - 3)
-                        set cl_tight_tail to slice_safe(cl_html, cl_tight_end + 4, length(cl_html) - cl_tight_end - 4)
-                        if starts_with(cl_tight_tail, "\n") is yes then
-                            set cl_tight_tail to slice_safe(cl_tight_tail, 1, length(cl_tight_tail) - 1)
+            if cl_loose is no then
+                set cl_tight_start to 0
+                while cl_tight_start < length(cl_item_lines)
+                    if markdown_block_start_impl(cl_item_lines[cl_tight_start]) is yes then
+                        break
+                    end
+                    set cl_tight_start to cl_tight_start + 1
+                end
+                if cl_tight_start > 0 then
+                    if starts_with(cl_html, "<p>") is yes then
+                        set cl_tight_end to text.index_of(cl_html, "</p>")
+                        if cl_tight_end is not nothing then
+                            set cl_tight_inline to slice_safe(cl_html, 3, cl_tight_end - 3)
+                            set cl_tight_tail to slice_safe(cl_html, cl_tight_end + 4, length(cl_html) - cl_tight_end - 4)
+                            if starts_with(cl_tight_tail, "\n") is yes then
+                                set cl_tight_tail to slice_safe(cl_tight_tail, 1, length(cl_tight_tail) - 1)
+                            end
+                            set cl_tight_html to cl_tight_inline
+                            set cl_tight_close to "</li>"
+                            if cl_tight_tail is not "" then
+                                set cl_tight_html to cl_tight_html + "\n" + cl_tight_tail
+                                set cl_tight_close to "\n</li>"
+                            end
+                            set cl_parts to push(cl_parts, "<li>" + cl_tight_html + cl_tight_close)
+                            set cl_tight_done to yes
                         end
-                        set cl_tight_html to cl_tight_inline
-                        set cl_tight_close to "</li>"
-                        if cl_tight_tail is not "" then
-                            set cl_tight_html to cl_tight_html + "\n" + cl_tight_tail
-                            set cl_tight_close to "\n</li>"
-                        end
-                        set cl_parts to push(cl_parts, "<li>" + cl_tight_html + cl_tight_close)
-                        set cl_tight_done to yes
                     end
                 end
             end
@@ -1038,6 +1069,41 @@ module AppSsg
         end
         give back nothing
     end
+    to find_link_target_close_impl(flt_text, flt_start)
+        set flt_depth to 0
+        set flt_quote to ""
+        set flt_i to flt_start
+        while flt_i < length(flt_text)
+            set flt_ch to char_at_impl(flt_text, flt_i)
+            if flt_quote is not "" then
+                if flt_ch is "\\" and flt_i + 1 < length(flt_text) then
+                    set flt_i to flt_i + 2
+                else if flt_ch is flt_quote then
+                    set flt_quote to ""
+                    set flt_i to flt_i + 1
+                else
+                    set flt_i to flt_i + 1
+                end
+            else if flt_ch is "\\" then
+                set flt_i to flt_i + 2
+            else if flt_ch is "\"" or flt_ch is "'" then
+                set flt_quote to flt_ch
+                set flt_i to flt_i + 1
+            else if flt_ch is "(" then
+                set flt_depth to flt_depth + 1
+                set flt_i to flt_i + 1
+            else if flt_ch is ")" then
+                if flt_depth is 0 then
+                    give back flt_i
+                end
+                set flt_depth to flt_depth - 1
+                set flt_i to flt_i + 1
+            else
+                set flt_i to flt_i + 1
+            end
+        end
+        give back nothing
+    end
     to parse_inline_link_impl(pil_text, pil_open, pil_is_image)
         set pil_close to find_bracket_close_impl(pil_text, pil_open)
         if pil_close is nothing then
@@ -1046,11 +1112,11 @@ module AppSsg
         if pil_close + 1 >= length(pil_text) or char_at_impl(pil_text, pil_close + 1) is not "(" then
             give back nothing
         end
-        set pil_target_close to text.index_of(slice_safe(pil_text, pil_close + 2, length(pil_text) - pil_close - 2), ")")
+        set pil_target_close to find_link_target_close_impl(pil_text, pil_close + 2)
         if pil_target_close is nothing then
             give back nothing
         end
-        set pil_target_raw to slice_safe(pil_text, pil_close + 2, pil_target_close)
+        set pil_target_raw to slice_safe(pil_text, pil_close + 2, pil_target_close - pil_close - 2)
         set pil_target to parse_link_target_impl(pil_target_raw)
         set pil_label to slice_safe(pil_text, pil_open + 1, pil_close - pil_open - 1)
         set pil_html to ""
@@ -1067,7 +1133,7 @@ module AppSsg
             end
             set pil_html to pil_html + ">" + render_emphasis_impl(escape_html_impl(pil_label)) + "</a>"
         end
-        give back {html: pil_html, next: pil_close + pil_target_close + 3}
+        give back {html: pil_html, next: pil_target_close + 1}
     end
     to render_inline_impl(ri_text)
         set ri_source to normalize_newlines_impl(ri_text)
@@ -1255,6 +1321,86 @@ module AppSsg
             set ee_index to ee_index + 1
         end
         give back ee_value
+    end
+    to expr_validate_core_impl(evc_source)
+        if trim(evc_source) is "" then
+            give back {ok: no, message: "Invalid expression: empty expression."}
+        end
+        set evc_rpn to expr_to_rpn_impl(evc_source)
+        set evc_depth to 0
+        for each evc_token in evc_rpn
+            if evc_token.kind is "text" or evc_token.kind is "number" or evc_token.kind is "list" or evc_token.kind is "ident" then
+                set evc_depth to evc_depth + 1
+            else if evc_token.kind is "op" then
+                if evc_token.unary is yes then
+                    if evc_depth < 1 then
+                        give back {ok: no, message: "Invalid expression: missing operand."}
+                    end
+                else
+                    if evc_depth < 2 then
+                        give back {ok: no, message: "Invalid expression: missing operand."}
+                    end
+                    set evc_depth to evc_depth - 1
+                end
+            else
+                give back {ok: no, message: "Invalid expression: unbalanced parentheses."}
+            end
+        end
+        if evc_depth is not 1 then
+            give back {ok: no, message: "Invalid expression: incomplete expression."}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to template_eval_expr_impl(tee_source, tee_context)
+        set tee_text to trim(tee_source)
+        set tee_parts to split_top_level_impl(tee_text, "|")
+        set tee_valid to expr_validate_core_impl(trim(tee_parts[0]))
+        if tee_valid.ok is no then
+            give back {ok: no, value: nothing, message: tee_valid.message}
+        end
+        try
+            give back {ok: yes, value: eval_expr_impl(tee_text, tee_context), message: ""}
+        catch tee_error
+            give back {ok: no, value: nothing, message: "Invalid expression: " + to_text(tee_error)}
+        end
+    end
+    to template_validate_impl(tv_tokens)
+        set tv_stack to []
+        for each tv_token in tv_tokens
+            if tv_token.kind is "tag" then
+                set tv_name to first_word_impl(tv_token.value)
+                if tv_name is "if" or tv_name is "for" then
+                    set tv_stack to push(tv_stack, tv_name)
+                else if tv_name is "else" then
+                    if length(tv_stack) is 0 then
+                        give back {ok: no, message: "Unexpected else tag."}
+                    end
+                    if tv_stack[length(tv_stack) - 1] is not "if" then
+                        give back {ok: no, message: "Unexpected else tag."}
+                    end
+                else if tv_name is "endif" then
+                    if length(tv_stack) is 0 then
+                        give back {ok: no, message: "Unexpected endif tag."}
+                    end
+                    if tv_stack[length(tv_stack) - 1] is not "if" then
+                        give back {ok: no, message: "Unexpected endif tag."}
+                    end
+                    set tv_stack to list_drop_last_impl(tv_stack)
+                else if tv_name is "endfor" then
+                    if length(tv_stack) is 0 then
+                        give back {ok: no, message: "Unexpected endfor tag."}
+                    end
+                    if tv_stack[length(tv_stack) - 1] is not "for" then
+                        give back {ok: no, message: "Unexpected endfor tag."}
+                    end
+                    set tv_stack to list_drop_last_impl(tv_stack)
+                end
+            end
+        end
+        if length(tv_stack) > 0 then
+            give back {ok: no, message: "Unclosed " + tv_stack[length(tv_stack) - 1] + " tag."}
+        end
+        give back {ok: yes, message: ""}
     end
     to expr_tokenize_impl(et_source)
         set et_tokens to []
@@ -1521,16 +1667,19 @@ module AppSsg
         if ecm_op is "is not" or ecm_op is "!=" then
             give back expr_equal_impl(ecm_left, ecm_right) is no
         end
-        if ecm_op is "<" then
-            give back ecm_left < ecm_right
-        end
-        if ecm_op is ">" then
-            give back ecm_left > ecm_right
-        end
-        if ecm_op is "<=" then
-            give back ecm_left <= ecm_right
-        end
-        if ecm_op is ">=" then
+        if ecm_op is "<" or ecm_op is ">" or ecm_op is "<=" or ecm_op is ">=" then
+            if type_of(ecm_left) is not "number" or type_of(ecm_right) is not "number" then
+                give back no
+            end
+            if ecm_op is "<" then
+                give back ecm_left < ecm_right
+            end
+            if ecm_op is ">" then
+                give back ecm_left > ecm_right
+            end
+            if ecm_op is "<=" then
+                give back ecm_left <= ecm_right
+            end
             give back ecm_left >= ecm_right
         end
         if ecm_op is "in" then
@@ -1608,14 +1757,23 @@ module AppSsg
             else if rpe_token.kind is "op" then
                 set rpe_op to lowercase(rpe_token.value)
                 if rpe_op is "not" then
+                    if length(rpe_values) < 1 then
+                        give back nothing
+                    end
                     set rpe_a to rpe_values[length(rpe_values) - 1]
                     set rpe_values to list_drop_last_impl(rpe_values)
                     set rpe_values to push(rpe_values, truthy_impl(rpe_a) is no)
                 else if rpe_op is "-" and rpe_token.unary is yes then
+                    if length(rpe_values) < 1 then
+                        give back nothing
+                    end
                     set rpe_a to rpe_values[length(rpe_values) - 1]
                     set rpe_values to list_drop_last_impl(rpe_values)
                     set rpe_values to push(rpe_values, 0 - rpe_a)
                 else
+                    if length(rpe_values) < 2 then
+                        give back nothing
+                    end
                     set rpe_b to rpe_values[length(rpe_values) - 1]
                     set rpe_values to list_drop_last_impl(rpe_values)
                     set rpe_a to rpe_values[length(rpe_values) - 1]
@@ -1893,6 +2051,10 @@ module AppSsg
     end
     to render_template_impl(rt_source, rt_context, rt_partials)
         set rt_tokens to template_tokenize_impl(rt_source)
+        set rt_structure to template_validate_impl(rt_tokens)
+        if rt_structure.ok is no then
+            give back {ok: no, output: "", message: rt_structure.message}
+        end
         set rt_links to template_link_impl(rt_tokens)
         set rt_context to normalize_context_impl(rt_context)
         set rt_partials to normalize_partials_impl(rt_partials)
@@ -1914,7 +2076,11 @@ module AppSsg
                 if rt_token.kind is "text" then
                     set rt_parts to push(rt_parts, rt_token.value)
                 else if rt_token.kind is "var" then
-                    set rt_value to eval_expr_impl(rt_token.expr, rt_frame.context)
+                    set rt_eval to template_eval_expr_impl(rt_token.expr, rt_frame.context)
+                    if rt_eval.ok is no then
+                        give back {ok: no, output: "", message: rt_eval.message}
+                    end
+                    set rt_value to rt_eval.value
                     if rt_token.raw is yes then
                         set rt_parts to push(rt_parts, to_text_value_impl(rt_value))
                     else
@@ -1930,7 +2096,11 @@ module AppSsg
                         end
                         set rt_condition to trim(slice_safe(rt_tag, 2, length(rt_tag) - 2))
                         set rt_next to rt_link.end_index + 1
-                        if truthy_impl(eval_expr_impl(rt_condition, rt_frame.context)) is yes then
+                        set rt_condition_eval to template_eval_expr_impl(rt_condition, rt_frame.context)
+                        if rt_condition_eval.ok is no then
+                            give back {ok: no, output: "", message: rt_condition_eval.message}
+                        end
+                        if truthy_impl(rt_condition_eval.value) is yes then
                             set rt_branch_stop to rt_link.end_index
                             if rt_link.else_index >= 0 then
                                 set rt_branch_stop to rt_link.else_index
@@ -1952,7 +2122,11 @@ module AppSsg
                         set rt_var to trim(slice_safe(rt_rest, 0, rt_in_pos))
                         set rt_expr to trim(slice_safe(rt_rest, rt_in_pos + 4, length(rt_rest) - rt_in_pos - 4))
                         set rt_next to rt_link.end_index + 1
-                        set rt_items to eval_expr_impl(rt_expr, rt_frame.context)
+                        set rt_items_eval to template_eval_expr_impl(rt_expr, rt_frame.context)
+                        if rt_items_eval.ok is no then
+                            give back {ok: no, output: "", message: rt_items_eval.message}
+                        end
+                        set rt_items to rt_items_eval.value
                         if not is_list(rt_items) then
                             set rt_items to []
                         end
@@ -1963,10 +2137,18 @@ module AppSsg
                         end
                     else if rt_name is "include" then
                         set rt_include_expr to trim(slice_safe(rt_tag, 7, length(rt_tag) - 7))
-                        set rt_include_name to to_text_value_impl(eval_expr_impl(rt_include_expr, rt_frame.context))
+                        set rt_include_eval to template_eval_expr_impl(rt_include_expr, rt_frame.context)
+                        if rt_include_eval.ok is no then
+                            give back {ok: no, output: "", message: rt_include_eval.message}
+                        end
+                        set rt_include_name to to_text_value_impl(rt_include_eval.value)
                         set rt_include to map_get_impl(rt_partials, rt_include_name)
                         if rt_include.found is yes and rt_frame.depth < 20 then
                             set rt_inc_tokens to template_tokenize_impl(to_text_value_impl(rt_include.value))
+                            set rt_inc_structure to template_validate_impl(rt_inc_tokens)
+                            if rt_inc_structure.ok is no then
+                                give back {ok: no, output: "", message: rt_inc_structure.message}
+                            end
                             set rt_inc_links to template_link_impl(rt_inc_tokens)
                             set rt_children to push(rt_children, {kind: "block", tokens: rt_inc_tokens, links: rt_inc_links, index: 0, stop: length(rt_inc_tokens), context: rt_frame.context, depth: rt_frame.depth + 1})
                         end
@@ -2096,6 +2278,29 @@ module AppSsg
         set pff_page to map_put_impl(pff_page, "filename", pff_filename)
         give back {ok: yes, page: pff_page, body: pff_parsed.body, message: ""}
     end
+    to duplicate_page_errors_impl(dpe_pages)
+        set dpe_errors to []
+        set dpe_slugs to map_new_impl(nothing)
+        set dpe_outputs to map_new_impl(nothing)
+        for each dpe_page in dpe_pages
+            set dpe_source to to_text_value_impl(map_get_impl(dpe_page, "source").value)
+            set dpe_slug to to_text_value_impl(map_get_impl(dpe_page, "slug").value)
+            set dpe_output to to_text_value_impl(map_get_impl(dpe_page, "output").value)
+            set dpe_slug_found to map_get_impl(dpe_slugs, dpe_slug)
+            if dpe_slug_found.found is yes then
+                set dpe_errors to push(dpe_errors, "Duplicate page slug '" + dpe_slug + "' from " + to_text_value_impl(dpe_slug_found.value) + " and " + dpe_source + ".")
+            else
+                set dpe_slugs to map_put_impl(dpe_slugs, dpe_slug, dpe_source)
+            end
+            set dpe_output_found to map_get_impl(dpe_outputs, dpe_output)
+            if dpe_output_found.found is yes then
+                set dpe_errors to push(dpe_errors, "Duplicate page output '" + dpe_output + "' from " + to_text_value_impl(dpe_output_found.value) + " and " + dpe_source + ".")
+            else
+                set dpe_outputs to map_put_impl(dpe_outputs, dpe_output, dpe_source)
+            end
+        end
+        give back dpe_errors
+    end
     to read_layout_source_impl(rls_options, rls_layout)
         set rls_inline to option_get_impl(rls_options, "layout_source", nothing)
         if rls_inline is not nothing then
@@ -2113,20 +2318,1326 @@ module AppSsg
             give back {ok: no, source: "", message: "Cannot read layout: " + to_text(rls_error)}
         end
     end
+    // ---- Canonical values, XML and date helpers --------------------------
+    to canonical_value_impl(cvv_value)
+        set cvv_type to type_of(cvv_value)
+        if cvv_type is "text" then
+            give back cvv_value
+        end
+        if cvv_type is "number" then
+            give back to_text(cvv_value)
+        end
+        if cvv_type is "yes/no" then
+            if cvv_value is yes then
+                give back "true"
+            end
+            give back "false"
+        end
+        if cvv_type is "nothing" then
+            give back "null"
+        end
+        if is_list(cvv_value) then
+            set cvv_parts to []
+            for each cvv_item in cvv_value
+                set cvv_parts to push(cvv_parts, canonical_value_impl(cvv_item))
+            end
+            give back "[" + join(cvv_parts, ",") + "]"
+        end
+        if is_map_impl(cvv_value) then
+            set cvv_keys to sort(map_keys_impl(cvv_value))
+            set cvv_parts to []
+            for each cvv_key in cvv_keys
+                set cvv_parts to push(cvv_parts, to_text_value_impl(cvv_key) + "=" + canonical_value_impl(map_get_impl(cvv_value, cvv_key).value))
+            end
+            give back "{" + join(cvv_parts, ";") + "}"
+        end
+        if is_record(cvv_value) then
+            set cvv_keys to sort(keys(cvv_value))
+            set cvv_parts to []
+            for each cvv_key in cvv_keys
+                set cvv_parts to push(cvv_parts, to_text_value_impl(cvv_key) + "=" + canonical_value_impl(collections.field(cvv_value, cvv_key)))
+            end
+            give back "{" + join(cvv_parts, ";") + "}"
+        end
+        give back to_text_value_impl(cvv_value)
+    end
+    to xml_escape_impl(xee_value)
+        set xee_out to to_text_value_impl(xee_value)
+        set xee_out to text.replace(xee_out, "&", "&amp;")
+        set xee_out to text.replace(xee_out, "<", "&lt;")
+        set xee_out to text.replace(xee_out, ">", "&gt;")
+        set xee_out to text.replace(xee_out, "\"", "&quot;")
+        set xee_out to text.replace(xee_out, "'", "&#39;")
+        give back xee_out
+    end
+    to html_to_text_impl(h2t_value)
+        set h2t_out to to_text_value_impl(h2t_value)
+        set h2t_out to text.replace(h2t_out, "<br />", " ")
+        set h2t_out to text.replace(h2t_out, "<br>", " ")
+        set h2t_out to regex.replace(h2t_out, "<[^>]*>", " ")
+        set h2t_out to text.replace(h2t_out, "&lt;", "<")
+        set h2t_out to text.replace(h2t_out, "&gt;", ">")
+        set h2t_out to text.replace(h2t_out, "&quot;", "\"")
+        set h2t_out to text.replace(h2t_out, "&#39;", "'")
+        set h2t_out to text.replace(h2t_out, "&nbsp;", " ")
+        set h2t_out to text.replace(h2t_out, "&amp;", "&")
+        set h2t_out to regex.replace(h2t_out, "[ \t\r\n]+", " ")
+        give back trim(h2t_out)
+    end
+    to truncate_text_impl(tru_value, tru_limit)
+        set tru_text to to_text_value_impl(tru_value)
+        if tru_limit <= 0 then
+            give back tru_text
+        end
+        if length(tru_text) <= tru_limit then
+            give back tru_text
+        end
+        give back slice_safe(tru_text, 0, tru_limit) + "..."
+    end
+    to days_in_month_impl(dim_year, dim_month)
+        if dim_month is 2 then
+            if dim_year % 4 is 0 and (dim_year % 100 is not 0 or dim_year % 400 is 0) then
+                give back 29
+            end
+            give back 28
+        end
+        if dim_month is 4 or dim_month is 6 or dim_month is 9 or dim_month is 11 then
+            give back 30
+        end
+        give back 31
+    end
+    to date_iso_impl(dti_value)
+        set dti_text to trim(to_text_value_impl(dti_value))
+        if length(dti_text) < 10 then
+            give back ""
+        end
+        set dti_candidate to slice_safe(dti_text, 0, 10)
+        if regex.is_match(dti_candidate, "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$") is no then
+            give back ""
+        end
+        set dti_year to to_number(slice_safe(dti_candidate, 0, 4))
+        set dti_month to to_number(slice_safe(dti_candidate, 5, 2))
+        set dti_day to to_number(slice_safe(dti_candidate, 8, 2))
+        if dti_year < 1 or dti_month < 1 or dti_month > 12 then
+            give back ""
+        end
+        if dti_day < 1 or dti_day > days_in_month_impl(dti_year, dti_month) then
+            give back ""
+        end
+        give back dti_candidate
+    end
+    to date_rfc822_impl(drf_value)
+        set drf_iso to date_iso_impl(drf_value)
+        if drf_iso is "" then
+            give back ""
+        end
+        try
+            set drf_parsed to time.parse(drf_iso, "%Y-%m-%d")
+            give back time.format(drf_parsed, "%a, %d %b %Y %H:%M:%S +0000")
+        catch drf_error
+            give back ""
+        end
+    end
+    to url_absolute_impl(uab_base, uab_path)
+        set uab_target to trim(to_text_value_impl(uab_path))
+        if starts_with(uab_target, "http://") is yes or starts_with(uab_target, "https://") is yes then
+            give back uab_target
+        end
+        set uab_root to trim(to_text_value_impl(uab_base))
+        while ends_with(uab_root, "/") and uab_root is not "/" and uab_root is not ""
+            set uab_root to slice_safe(uab_root, 0, length(uab_root) - 1)
+        end
+        if uab_root is "/" then
+            set uab_root to ""
+        end
+        if uab_root is "" then
+            if uab_target is "" then
+                give back "/"
+            end
+            if starts_with(uab_target, "/") is no then
+                give back "/" + uab_target
+            end
+            give back uab_target
+        end
+        if uab_target is "" then
+            give back uab_root + "/"
+        end
+        if starts_with(uab_target, "/") is yes then
+            give back uab_root + uab_target
+        end
+        give back uab_root + "/" + uab_target
+    end
+    to options_base_url_impl(obr_options)
+        set obr_direct to option_get_impl(obr_options, "base_url", nothing)
+        if obr_direct is not nothing then
+            give back trim(to_text_value_impl(obr_direct))
+        end
+        set obr_site to normalize_context_impl(option_get_impl(obr_options, "site", nothing))
+        set obr_found to map_get_impl(obr_site, "base_url")
+        if obr_found.found is yes and to_text_value_impl(obr_found.value) is not "" then
+            give back trim(to_text_value_impl(obr_found.value))
+        end
+        set obr_url to map_get_impl(obr_site, "url")
+        if obr_url.found is yes and to_text_value_impl(obr_url.value) is not "" then
+            give back trim(to_text_value_impl(obr_url.value))
+        end
+        give back ""
+    end
+    to compare_text_impl(ct_left, ct_right)
+        set ct_a to lowercase(to_text(ct_left))
+        set ct_b to lowercase(to_text(ct_right))
+        if ct_a is ct_b then
+            give back 0
+        end
+        set ct_pair to sort([ct_a, ct_b])
+        if ct_pair[0] is ct_a then
+            give back -1
+        end
+        give back 1
+    end
+    to page_sort_compare_impl(psc_left, psc_right)
+        set psc_left_date to date_iso_impl(map_get_impl(psc_left, "date").value)
+        set psc_right_date to date_iso_impl(map_get_impl(psc_right, "date").value)
+        if psc_left_date is not psc_right_date then
+            if psc_left_date is "" then
+                give back 1
+            end
+            if psc_right_date is "" then
+                give back -1
+            end
+            if compare_text_impl(psc_left_date, psc_right_date) > 0 then
+                give back -1
+            end
+            give back 1
+        end
+        set psc_left_slug to to_text_value_impl(map_get_impl(psc_left, "slug").value)
+        set psc_right_slug to to_text_value_impl(map_get_impl(psc_right, "slug").value)
+        give back compare_text_impl(psc_left_slug, psc_right_slug)
+    end
+    to sort_pages_recent_impl(spr_pages)
+        set spr_out to []
+        for each spr_page in spr_pages
+            set spr_pos to length(spr_out)
+            while spr_pos > 0
+                if page_sort_compare_impl(spr_page, spr_out[spr_pos - 1]) >= 0 then
+                    break
+                end
+                set spr_pos to spr_pos - 1
+            end
+            set spr_head to list_slice_impl(spr_out, 0, spr_pos)
+            set spr_tail to list_slice_impl(spr_out, spr_pos, length(spr_out) - spr_pos)
+            set spr_out to spr_head
+            set spr_out to push(spr_out, spr_page)
+            for each spr_item in spr_tail
+                set spr_out to push(spr_out, spr_item)
+            end
+        end
+        give back spr_out
+    end
+    to append_unique_impl(apu_items, apu_value)
+        set apu_out to []
+        set apu_found to no
+        for each apu_item in apu_items
+            if apu_item is apu_value then
+                set apu_found to yes
+            end
+            set apu_out to push(apu_out, apu_item)
+        end
+        if apu_found is no then
+            set apu_out to push(apu_out, apu_value)
+        end
+        give back apu_out
+    end
+    // ---- Taxonomy helpers ------------------------------------------------
+    to taxonomy_names_impl(txn_options)
+        set txn_value to option_get_impl(txn_options, "taxonomies", nothing)
+        if txn_value is nothing then
+            set txn_value to option_get_impl(txn_options, "taxonomy", nothing)
+        end
+        if txn_value is nothing then
+            set txn_value to option_get_impl(txn_options, "taxonomy_fields", nothing)
+        end
+        if txn_value is nothing then
+            set txn_value to DEFAULT_TAXONOMY_FIELDS
+        end
+        if txn_value is yes then
+            set txn_value to DEFAULT_TAXONOMY_FIELDS
+        end
+        if txn_value is no then
+            give back []
+        end
+        set txn_out to []
+        if is_list(txn_value) then
+            for each txn_item in txn_value
+                set txn_name to trim(to_text_value_impl(txn_item))
+                if txn_name is not "" then
+                    set txn_out to append_unique_impl(txn_out, txn_name)
+                end
+            end
+            give back txn_out
+        end
+        set txn_text to trim(to_text_value_impl(txn_value))
+        if txn_text is "" or txn_text is "yes" or txn_text is "true" then
+            give back DEFAULT_TAXONOMY_FIELDS
+        end
+        if txn_text is "no" or txn_text is "false" then
+            give back []
+        end
+        for each txn_part in text.split(txn_text, ",")
+            set txn_name to trim(txn_part)
+            if txn_name is not "" then
+                set txn_out to append_unique_impl(txn_out, txn_name)
+            end
+        end
+        give back txn_out
+    end
+    to taxonomy_values_impl(txv_page, txv_name)
+        set txv_found to map_get_impl(txv_page, txv_name)
+        if txv_found.found is no then
+            give back []
+        end
+        set txv_value to txv_found.value
+        if txv_value is nothing then
+            give back []
+        end
+        set txv_out to []
+        if is_list(txv_value) then
+            for each txv_item in txv_value
+                set txv_text to trim(to_text_value_impl(txv_item))
+                if txv_text is not "" then
+                    set txv_out to push(txv_out, txv_text)
+                end
+            end
+            give back txv_out
+        end
+        set txv_text to trim(to_text_value_impl(txv_value))
+        if txv_text is "" then
+            give back txv_out
+        end
+        for each txv_part in text.split(txv_text, ",")
+            set txv_item_text to trim(txv_part)
+            if txv_item_text is not "" then
+                set txv_out to push(txv_out, txv_item_text)
+            end
+        end
+        give back txv_out
+    end
+    to taxonomy_add_page_impl(tap_terms, tap_name, tap_label, tap_slug, tap_page)
+        set tap_out to []
+        set tap_found to no
+        for each tap_term in tap_terms
+            if tap_term.taxonomy is tap_name and tap_term.slug is tap_slug then
+                if tap_found is no then
+                    set tap_term.pages to push(tap_term.pages, tap_page)
+                    set tap_out to push(tap_out, tap_term)
+                    set tap_found to yes
+                end
+            else
+                set tap_out to push(tap_out, tap_term)
+            end
+        end
+        if tap_found is no then
+            set tap_out to push(tap_out, {taxonomy: tap_name, label: tap_label, slug: tap_slug, pages: [tap_page]})
+        end
+        give back tap_out
+    end
+    to collect_taxonomies_impl(tcl_pages, tcl_options)
+        set tcl_names to taxonomy_names_impl(tcl_options)
+        set tcl_terms to []
+        for each tcl_name in tcl_names
+            set tcl_name_text to to_text_value_impl(tcl_name)
+            for each tcl_page in tcl_pages
+                set tcl_values to taxonomy_values_impl(tcl_page, tcl_name_text)
+                for each tcl_value in tcl_values
+                    set tcl_label to trim(to_text_value_impl(tcl_value))
+                    if tcl_label is not "" then
+                        set tcl_terms to taxonomy_add_page_impl(tcl_terms, tcl_name_text, tcl_label, slugify_impl(tcl_label), tcl_page)
+                    end
+                end
+            end
+        end
+        set tcl_sorted to []
+        for each tcl_term in tcl_terms
+            set tcl_term.pages to sort_pages_recent_impl(tcl_term.pages)
+            set tcl_sorted to push(tcl_sorted, tcl_term)
+        end
+        set tcl_wrapped to []
+        for each tcl_term in tcl_sorted
+            set tcl_wrapped to push(tcl_wrapped, {sort_key: tcl_term.taxonomy + "|" + lowercase(tcl_term.label) + "|" + tcl_term.slug, term: tcl_term})
+        end
+        set tcl_wrapped to sort(tcl_wrapped, "sort_key")
+        set tcl_out to []
+        for each tcl_item in tcl_wrapped
+            set tcl_out to push(tcl_out, tcl_item.term)
+        end
+        give back tcl_out
+    end
+    to path_parent_exists_impl(ppo_path)
+        set ppo_parent to path.parent(ppo_path)
+        if ppo_parent is nothing then
+            give back yes
+        end
+        give back files.exists(ppo_parent)
+    end
+    to taxonomy_output_path_impl(tno_name, tno_slug, tno_options, tno_is_index)
+        set tno_dir to trim(to_text_value_impl(option_get_impl(tno_options, "taxonomy_dir", "")))
+        set tno_base to trim(to_text_value_impl(option_get_impl(tno_options, "output_dir", "")))
+        set tno_file to tno_name + "-index.html"
+        if tno_is_index is no then
+            set tno_file to tno_name + "-" + tno_slug + ".html"
+        end
+        set tno_flat to option_get_impl(tno_options, "taxonomy_flat", no)
+        if tno_dir is not "" then
+            if tno_is_index is yes then
+                give back to_text(path.join(tno_dir, path.join(tno_name, "index.html")))
+            end
+            give back to_text(path.join(tno_dir, path.join(tno_name, tno_slug + ".html")))
+        end
+        if truthy_impl(tno_flat) is yes then
+            give back to_text(path.join("", tno_file))
+        end
+        set tno_nested to tno_name + "/" + tno_file
+        if tno_is_index is yes then
+            set tno_nested to tno_name + "/index.html"
+        else
+            set tno_nested to tno_name + "/" + tno_slug + ".html"
+        end
+        set tno_check to tno_nested
+        if tno_base is not "" then
+            set tno_check to to_text(path.join(tno_base, tno_nested))
+        end
+        if path_parent_exists_impl(tno_check) is no then
+            set tno_fallback to option_get_impl(tno_options, "taxonomy_fallback", yes)
+            if truthy_impl(tno_fallback) is yes then
+                give back to_text(path.join("", tno_file))
+            end
+        end
+        give back tno_nested
+    end
+    to taxonomy_url_for_output_impl(tuo_output)
+        set tuo_text to text.replace(to_text_value_impl(tuo_output), "\\", "/")
+        if starts_with(tuo_text, "/") is yes then
+            give back tuo_text
+        end
+        give back "/" + tuo_text
+    end
+    to template_include_names_impl(tin_source, tin_partials, tin_seen)
+        set tin_out to []
+        set tin_seen to tin_seen
+        set tin_pending to [to_text_value_impl(tin_source)]
+        set tin_pending_index to 0
+        while tin_pending_index < length(tin_pending)
+            set tin_current to tin_pending[tin_pending_index]
+            set tin_pending_index to tin_pending_index + 1
+            set tin_tokens to template_tokenize_impl(tin_current)
+            for each tin_token in tin_tokens
+                if tin_token.kind is "tag" then
+                    set tin_name to first_word_impl(tin_token.value)
+                    if tin_name is "include" then
+                        set tin_expr to trim(slice_safe(tin_token.value, 7, length(tin_token.value) - 7))
+                        set tin_parts to split_top_level_impl(tin_expr, "|")
+                        set tin_tokens2 to expr_tokenize_impl(trim(tin_parts[0]))
+                        set tin_resolved to []
+                        if length(tin_tokens2) is 1 then
+                            if tin_tokens2[0].kind is "text" then
+                                set tin_resolved to [tin_tokens2[0].value]
+                            else if tin_tokens2[0].kind is "ident" and tin_tokens2[0].value is "none" then
+                                set tin_resolved to []
+                            end
+                        end
+                        if length(tin_resolved) is 0 then
+                            for each tin_partial_key in map_keys_impl(tin_partials)
+                                set tin_resolved to append_unique_impl(tin_resolved, to_text_value_impl(tin_partial_key))
+                            end
+                        end
+                        for each tin_include in tin_resolved
+                            set tin_include_name to to_text_value_impl(tin_include)
+                            if contains(tin_seen, tin_include_name) is no then
+                                set tin_out to append_unique_impl(tin_out, tin_include_name)
+                                set tin_seen to push(tin_seen, tin_include_name)
+                                set tin_child to map_get_impl(tin_partials, tin_include_name)
+                                if tin_child.found is yes then
+                                    set tin_pending to push(tin_pending, to_text_value_impl(tin_child.value))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        give back tin_out
+    end
+    to page_dependencies_impl(pdp_source, pdp_layout_path, pdp_layout_source, pdp_partials, pdp_partial_files)
+        set pdp_deps to [pdp_source]
+        set pdp_layout_text to to_text_value_impl(pdp_layout_path)
+        if pdp_layout_text is not "" and pdp_layout_text is not "none" then
+            set pdp_deps to append_unique_impl(pdp_deps, pdp_layout_text)
+        end
+        set pdp_includes to template_include_names_impl(pdp_layout_source, pdp_partials, [])
+        for each pdp_include in pdp_includes
+            set pdp_file to map_get_impl(pdp_partial_files, pdp_include)
+            if pdp_file.found is yes then
+                set pdp_deps to append_unique_impl(pdp_deps, to_text_value_impl(pdp_file.value))
+            else
+                set pdp_deps to append_unique_impl(pdp_deps, "partial:" + pdp_include)
+            end
+        end
+        set pdp_deps to append_unique_impl(pdp_deps, "@site")
+        give back pdp_deps
+    end
+    to taxonomy_layout_source_impl(tls_options)
+        set tls_inline to option_get_impl(tls_options, "taxonomy_layout_source", nothing)
+        if tls_inline is not nothing then
+            give back {ok: yes, source: to_text_value_impl(tls_inline), message: ""}
+        end
+        set tls_path to to_text_value_impl(option_get_impl(tls_options, "taxonomy_layout", ""))
+        if tls_path is "" or tls_path is "none" then
+            give back {ok: yes, source: "", message: ""}
+        end
+        if files.exists(tls_path) is no then
+            give back {ok: no, source: "", message: "Taxonomy layout not found: " + tls_path}
+        end
+        try
+            give back {ok: yes, source: files.read(tls_path), message: ""}
+        catch tls_error
+            give back {ok: no, source: "", message: "Cannot read taxonomy layout: " + to_text(tls_error)}
+        end
+    end
+    to render_taxonomy_builtin_index_impl(tbi_name, tbi_terms, tbi_options)
+        set tbi_lines to []
+        set tbi_lines to push(tbi_lines, "<!doctype html>")
+        set tbi_lines to push(tbi_lines, "<html><head><meta charset=\"utf-8\"><title>" + escape_html_impl(derive_title_impl(tbi_name)) + "</title></head><body>")
+        set tbi_lines to push(tbi_lines, "<h1>" + escape_html_impl(derive_title_impl(tbi_name)) + "</h1>")
+        set tbi_lines to push(tbi_lines, "<ul>")
+        for each tbi_term in tbi_terms
+            set tbi_url to taxonomy_url_for_output_impl(taxonomy_output_path_impl(tbi_name, tbi_term.slug, tbi_options, no))
+            set tbi_lines to push(tbi_lines, "<li><a href=\"" + escape_attr_impl(tbi_url) + "\">" + escape_html_impl(tbi_term.label) + "</a> (" + to_text(length(tbi_term.pages)) + ")</li>")
+        end
+        set tbi_lines to push(tbi_lines, "</ul>")
+        set tbi_lines to push(tbi_lines, "</body></html>")
+        give back join(tbi_lines, "\n")
+    end
+    to render_taxonomy_builtin_term_impl(tbt_name, tbt_term)
+        set tbt_lines to []
+        set tbt_lines to push(tbt_lines, "<!doctype html>")
+        set tbt_lines to push(tbt_lines, "<html><head><meta charset=\"utf-8\"><title>" + escape_html_impl(derive_title_impl(tbt_name) + ": " + tbt_term.label) + "</title></head><body>")
+        set tbt_lines to push(tbt_lines, "<h1>" + escape_html_impl(derive_title_impl(tbt_name) + ": " + tbt_term.label) + "</h1>")
+        set tbt_lines to push(tbt_lines, "<ul>")
+        for each tbt_page in tbt_term.pages
+            set tbt_url to to_text_value_impl(map_get_impl(tbt_page, "url").value)
+            set tbt_title to to_text_value_impl(map_get_impl(tbt_page, "title").value)
+            set tbt_date to date_iso_impl(map_get_impl(tbt_page, "date").value)
+            set tbt_extra to ""
+            if tbt_date is not "" then
+                set tbt_extra to " <time>" + escape_html_impl(tbt_date) + "</time>"
+            end
+            set tbt_lines to push(tbt_lines, "<li><a href=\"" + escape_attr_impl(tbt_url) + "\">" + escape_html_impl(tbt_title) + "</a>" + tbt_extra + "</li>")
+        end
+        set tbt_lines to push(tbt_lines, "</ul>")
+        set tbt_lines to push(tbt_lines, "</body></html>")
+        give back join(tbt_lines, "\n")
+    end
+    to taxonomy_render_page_impl(trp_options, trp_name, trp_term, trp_slug, trp_output, trp_url, trp_pages, trp_terms, trp_builtin, trp_site, trp_is_index)
+        set trp_layout to taxonomy_layout_source_impl(trp_options)
+        if trp_layout.ok is no then
+            give back {ok: no, output: "", message: trp_layout.message}
+        end
+        if trp_layout.source is "" then
+            give back {ok: yes, output: trp_builtin, message: ""}
+        end
+        set trp_page to map_new_impl(nothing)
+        set trp_page to map_put_impl(trp_page, "title", trp_term)
+        set trp_page to map_put_impl(trp_page, "slug", trp_slug)
+        set trp_page to map_put_impl(trp_page, "taxonomy", trp_name)
+        set trp_page to map_put_impl(trp_page, "term", trp_term)
+        set trp_page to map_put_impl(trp_page, "output", trp_output)
+        set trp_page to map_put_impl(trp_page, "url", trp_url)
+        set trp_page to map_put_impl(trp_page, "content", trp_builtin)
+        set trp_page to map_put_impl(trp_page, "pages", trp_pages)
+        set trp_context to map_new_impl(nothing)
+        set trp_context to map_put_impl(trp_context, "site", trp_site)
+        set trp_context to map_put_impl(trp_context, "page", trp_page)
+        set trp_context to map_put_impl(trp_context, "content", trp_builtin)
+        set trp_context to map_put_impl(trp_context, "pages", trp_pages)
+        set trp_context to map_put_impl(trp_context, "terms", trp_terms)
+        set trp_context to map_put_impl(trp_context, "taxonomy", trp_name)
+        set trp_context to map_put_impl(trp_context, "term", trp_term)
+        set trp_context to map_put_impl(trp_context, "slug", trp_slug)
+        set trp_context to map_put_impl(trp_context, "output", trp_output)
+        set trp_context to map_put_impl(trp_context, "url", trp_url)
+        set trp_context to map_put_impl(trp_context, "is_index", trp_is_index)
+        give back render_template_impl(trp_layout.source, trp_context, normalize_partials_impl(option_get_impl(trp_options, "partials", nothing)))
+    end
+    to build_taxonomy_pages_impl(btp_pages, btp_options)
+        set btp_names to taxonomy_names_impl(btp_options)
+        set btp_terms to collect_taxonomies_impl(btp_pages, btp_options)
+        set btp_site to normalize_context_impl(option_get_impl(btp_options, "site", nothing))
+        set btp_out_pages to []
+        set btp_outputs to []
+        set btp_errors to []
+        for each btp_name in btp_names
+            set btp_name_text to to_text_value_impl(btp_name)
+            set btp_name_terms to []
+            for each btp_term in btp_terms
+                if btp_term.taxonomy is btp_name_text then
+                    set btp_name_terms to push(btp_name_terms, btp_term)
+                end
+            end
+            set btp_index_out to taxonomy_output_path_impl(btp_name_text, "", btp_options, yes)
+            set btp_index_url to taxonomy_url_for_output_impl(btp_index_out)
+            set btp_index_terms to []
+            for each btp_term in btp_name_terms
+                set btp_term_out to taxonomy_output_path_impl(btp_name_text, btp_term.slug, btp_options, no)
+                set btp_index_terms to push(btp_index_terms, {label: btp_term.label, slug: btp_term.slug, taxonomy: btp_name_text, url: taxonomy_url_for_output_impl(btp_term_out), output: btp_term_out, count: length(btp_term.pages), pages: btp_term.pages})
+            end
+            set btp_index_builtin to render_taxonomy_builtin_index_impl(btp_name_text, btp_name_terms, btp_options)
+            set btp_index_rendered to taxonomy_render_page_impl(btp_options, btp_name_text, "", btp_name_text, btp_index_out, btp_index_url, btp_index_terms, btp_index_terms, btp_index_builtin, btp_site, yes)
+            if btp_index_rendered.ok is no then
+                set btp_errors to push(btp_errors, btp_index_rendered.message)
+            else
+                set btp_index_page to map_new_impl(nothing)
+                set btp_index_page to map_put_impl(btp_index_page, "title", derive_title_impl(btp_name_text))
+                set btp_index_page to map_put_impl(btp_index_page, "slug", btp_name_text)
+                set btp_index_page to map_put_impl(btp_index_page, "taxonomy", btp_name_text)
+                set btp_index_page to map_put_impl(btp_index_page, "term", "")
+                set btp_index_page to map_put_impl(btp_index_page, "output", btp_index_out)
+                set btp_index_page to map_put_impl(btp_index_page, "url", btp_index_url)
+                set btp_index_page to map_put_impl(btp_index_page, "content", btp_index_rendered.output)
+                set btp_index_page to map_put_impl(btp_index_page, "pages", btp_index_terms)
+                set btp_out_pages to push(btp_out_pages, btp_index_page)
+                set btp_outputs to push(btp_outputs, btp_index_out)
+            end
+            for each btp_term in btp_name_terms
+                set btp_term_out to taxonomy_output_path_impl(btp_name_text, btp_term.slug, btp_options, no)
+                set btp_term_url to taxonomy_url_for_output_impl(btp_term_out)
+                set btp_term_builtin to render_taxonomy_builtin_term_impl(btp_name_text, btp_term)
+                set btp_term_rendered to taxonomy_render_page_impl(btp_options, btp_name_text, btp_term.label, btp_term.slug, btp_term_out, btp_term_url, btp_term.pages, btp_name_terms, btp_term_builtin, btp_site, no)
+                if btp_term_rendered.ok is no then
+                    set btp_errors to push(btp_errors, btp_term_rendered.message)
+                else
+                    set btp_term_page to map_new_impl(nothing)
+                    set btp_term_page to map_put_impl(btp_term_page, "title", derive_title_impl(btp_name_text) + ": " + btp_term.label)
+                    set btp_term_page to map_put_impl(btp_term_page, "slug", btp_term.slug)
+                    set btp_term_page to map_put_impl(btp_term_page, "taxonomy", btp_name_text)
+                    set btp_term_page to map_put_impl(btp_term_page, "term", btp_term.label)
+                    set btp_term_page to map_put_impl(btp_term_page, "output", btp_term_out)
+                    set btp_term_page to map_put_impl(btp_term_page, "url", btp_term_url)
+                    set btp_term_page to map_put_impl(btp_term_page, "content", btp_term_rendered.output)
+                    set btp_term_page to map_put_impl(btp_term_page, "pages", btp_term.pages)
+                    set btp_out_pages to push(btp_out_pages, btp_term_page)
+                    set btp_outputs to push(btp_outputs, btp_term_out)
+                end
+            end
+        end
+        give back {ok: length(btp_errors) is 0, terms: btp_terms, pages: btp_out_pages, outputs: btp_outputs, errors: btp_errors}
+    end
+    to number_value_impl(nv_value, nv_default)
+        if nv_value is nothing then
+            give back nv_default
+        end
+        set nv_type to type_of(nv_value)
+        if nv_type is "number" then
+            give back nv_value
+        end
+        if nv_type is "text" then
+            set nv_text to trim(nv_value)
+            if nv_text is "" then
+                give back nv_default
+            end
+            try
+                give back to_number(nv_text)
+            catch nv_error
+                give back nv_default
+            end
+        end
+        give back nv_default
+    end
+    // ---- Feed and sitemap rendering --------------------------------------
+    to feed_page_summary_impl(fps_page)
+        set fps_found to map_get_impl(fps_page, "summary")
+        if fps_found.found is no then
+            set fps_found to map_get_impl(fps_page, "description")
+        end
+        if fps_found.found is no then
+            set fps_found to map_get_impl(fps_page, "excerpt")
+        end
+        if fps_found.found is yes and to_text_value_impl(fps_found.value) is not "" then
+            give back truncate_text_impl(trim(to_text_value_impl(fps_found.value)), 400)
+        end
+        give back truncate_text_impl(html_to_text_impl(map_get_impl(fps_page, "content").value), 280)
+    end
+    to render_feed_impl(rfx_pages, rfx_options)
+        set rfx_base to options_base_url_impl(rfx_options)
+        set rfx_site to normalize_context_impl(option_get_impl(rfx_options, "site", nothing))
+        set rfx_title to trim(to_text_value_impl(option_get_impl(rfx_options, "feed_title", "")))
+        if rfx_title is "" then
+            set rfx_title to trim(to_text_value_impl(map_get_impl(rfx_site, "title").value))
+        end
+        if rfx_title is "" then
+            set rfx_title to trim(to_text_value_impl(map_get_impl(rfx_site, "name").value))
+        end
+        if rfx_title is "" then
+            set rfx_title to "Site Feed"
+        end
+        set rfx_description to trim(to_text_value_impl(option_get_impl(rfx_options, "feed_description", "")))
+        if rfx_description is "" then
+            set rfx_description to trim(to_text_value_impl(map_get_impl(rfx_site, "description").value))
+        end
+        set rfx_language to trim(to_text_value_impl(option_get_impl(rfx_options, "feed_language", "")))
+        if rfx_language is "" then
+            set rfx_language to trim(to_text_value_impl(map_get_impl(rfx_site, "language").value))
+        end
+        if rfx_language is "" then
+            set rfx_language to "en"
+        end
+        set rfx_limit to number_value_impl(option_get_impl(rfx_options, "feed_limit", 20), 20)
+        set rfx_sorted to sort_pages_recent_impl(rfx_pages)
+        set rfx_lines to []
+        set rfx_lines to push(rfx_lines, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        set rfx_lines to push(rfx_lines, "<rss version=\"2.0\">")
+        set rfx_lines to push(rfx_lines, "<channel>")
+        set rfx_lines to push(rfx_lines, "<title>" + xml_escape_impl(rfx_title) + "</title>")
+        set rfx_lines to push(rfx_lines, "<link>" + xml_escape_impl(url_absolute_impl(rfx_base, "/")) + "</link>")
+        set rfx_lines to push(rfx_lines, "<description>" + xml_escape_impl(rfx_description) + "</description>")
+        set rfx_lines to push(rfx_lines, "<language>" + xml_escape_impl(rfx_language) + "</language>")
+        set rfx_lines to push(rfx_lines, "<generator>app-ssg</generator>")
+        set rfx_count to 0
+        for each rfx_page in rfx_sorted
+            set rfx_draft to map_get_impl(rfx_page, "draft")
+            set rfx_is_draft to rfx_draft.found is yes and truthy_impl(rfx_draft.value) is yes
+            if (rfx_limit <= 0 or rfx_count < rfx_limit) and rfx_is_draft is no then
+                set rfx_url to to_text_value_impl(map_get_impl(rfx_page, "url").value)
+                set rfx_link to url_absolute_impl(rfx_base, rfx_url)
+                set rfx_page_title to to_text_value_impl(map_get_impl(rfx_page, "title").value)
+                set rfx_lines to push(rfx_lines, "<item>")
+                set rfx_lines to push(rfx_lines, "<title>" + xml_escape_impl(rfx_page_title) + "</title>")
+                set rfx_lines to push(rfx_lines, "<link>" + xml_escape_impl(rfx_link) + "</link>")
+                set rfx_lines to push(rfx_lines, "<guid isPermaLink=\"true\">" + xml_escape_impl(rfx_link) + "</guid>")
+                set rfx_pub to date_rfc822_impl(map_get_impl(rfx_page, "date").value)
+                if rfx_pub is not "" then
+                    set rfx_lines to push(rfx_lines, "<pubDate>" + xml_escape_impl(rfx_pub) + "</pubDate>")
+                end
+                set rfx_lines to push(rfx_lines, "<description>" + xml_escape_impl(feed_page_summary_impl(rfx_page)) + "</description>")
+                set rfx_tags to taxonomy_values_impl(rfx_page, "tags")
+                for each rfx_tag in rfx_tags
+                    set rfx_lines to push(rfx_lines, "<category>" + xml_escape_impl(rfx_tag) + "</category>")
+                end
+                set rfx_lines to push(rfx_lines, "</item>")
+                set rfx_count to rfx_count + 1
+            end
+        end
+        set rfx_lines to push(rfx_lines, "</channel>")
+        set rfx_lines to push(rfx_lines, "</rss>")
+        give back {ok: yes, output: join(rfx_lines, "\n") + "\n", count: rfx_count, message: ""}
+    end
+    to render_sitemap_impl(rsx_pages, rsx_options)
+        set rsx_base to options_base_url_impl(rsx_options)
+        set rsx_all to []
+        for each rsx_page in rsx_pages
+            set rsx_draft to map_get_impl(rsx_page, "draft")
+            if rsx_draft.found is no or truthy_impl(rsx_draft.value) is no then
+                set rsx_all to push(rsx_all, rsx_page)
+            end
+        end
+        set rsx_extra to option_get_impl(rsx_options, "extra_pages", [])
+        if is_list(rsx_extra) then
+            for each rsx_page in rsx_extra
+                set rsx_all to push(rsx_all, rsx_page)
+            end
+        end
+        set rsx_wrapped to []
+        set rsx_seen to []
+        for each rsx_page in rsx_all
+            set rsx_loc to url_absolute_impl(rsx_base, to_text_value_impl(map_get_impl(rsx_page, "url").value))
+            if contains(rsx_seen, rsx_loc) is no then
+                set rsx_seen to push(rsx_seen, rsx_loc)
+                set rsx_wrapped to push(rsx_wrapped, {loc: rsx_loc, page: rsx_page})
+            end
+        end
+        set rsx_wrapped to sort(rsx_wrapped, "loc")
+        set rsx_lines to []
+        set rsx_lines to push(rsx_lines, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        set rsx_lines to push(rsx_lines, "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+        for each rsx_item in rsx_wrapped
+            set rsx_lines to push(rsx_lines, "<url>")
+            set rsx_lines to push(rsx_lines, "<loc>" + xml_escape_impl(rsx_item.loc) + "</loc>")
+            set rsx_lastmod to date_iso_impl(map_get_impl(rsx_item.page, "date").value)
+            if rsx_lastmod is not "" then
+                set rsx_lines to push(rsx_lines, "<lastmod>" + xml_escape_impl(rsx_lastmod) + "</lastmod>")
+            end
+            set rsx_lines to push(rsx_lines, "</url>")
+        end
+        set rsx_lines to push(rsx_lines, "</urlset>")
+        give back {ok: yes, output: join(rsx_lines, "\n") + "\n", count: length(rsx_wrapped), message: ""}
+    end
+    // ---- Incremental cache helpers ---------------------------------------
+    to empty_cache_impl(ecx_value)
+        give back {version: CACHE_VERSION, entries: [], artifacts: [], sources: []}
+    end
+    to cache_enabled_impl(cea_options)
+        set cea_value to option_get_impl(cea_options, "cache", nothing)
+        if cea_value is not nothing and truthy_impl(cea_value) is yes then
+            give back yes
+        end
+        if option_get_impl(cea_options, "incremental", no) is yes then
+            give back yes
+        end
+        if option_get_impl(cea_options, "incremental", no) is "yes" then
+            give back yes
+        end
+        set cea_path to to_text_value_impl(option_get_impl(cea_options, "cache_path", ""))
+        if cea_path is "" then
+            set cea_path to to_text_value_impl(option_get_impl(cea_options, "cache_file", ""))
+        end
+        if cea_path is not "" then
+            give back yes
+        end
+        if is_text(cea_value) and cea_value is not "no" and cea_value is not "false" and cea_value is not "" then
+            give back yes
+        end
+        give back no
+    end
+    to cache_path_impl(cbp_options)
+        set cbp_path to to_text_value_impl(option_get_impl(cbp_options, "cache_path", ""))
+        if cbp_path is "" then
+            set cbp_path to to_text_value_impl(option_get_impl(cbp_options, "cache_file", ""))
+        end
+        if cbp_path is "" then
+            set cbp_cache to option_get_impl(cbp_options, "cache", nothing)
+            if is_text(cbp_cache) and cbp_cache is not "yes" and cbp_cache is not "no" and cbp_cache is not "true" and cbp_cache is not "false" then
+                set cbp_path to cbp_cache
+            end
+        end
+        if cbp_path is "" then
+            set cbp_output to to_text_value_impl(option_get_impl(cbp_options, "output_dir", DEFAULT_OUTPUT_DIR))
+            set cbp_path to to_text(path.join(cbp_output, DEFAULT_CACHE_FILE))
+        end
+        give back cbp_path
+    end
+    to cache_find_impl(caf_cache, caf_source)
+        if caf_cache is nothing then
+            give back nothing
+        end
+        if is_record(caf_cache) is no then
+            give back nothing
+        end
+        set caf_field to field_get_impl(caf_cache, "entries")
+        if caf_field.found is no or is_list(caf_field.value) is no then
+            give back nothing
+        end
+        for each caf_entry in caf_field.value
+            if caf_entry.source is caf_source then
+                give back caf_entry
+            end
+        end
+        give back nothing
+    end
+    to cache_put_entry_impl(cpe_entries, cpe_entry)
+        set cpe_out to []
+        set cpe_found to no
+        for each cpe_item in cpe_entries
+            if cpe_item.source is cpe_entry.source then
+                if cpe_found is no then
+                    set cpe_out to push(cpe_out, cpe_entry)
+                    set cpe_found to yes
+                end
+            else
+                set cpe_out to push(cpe_out, cpe_item)
+            end
+        end
+        if cpe_found is no then
+            set cpe_out to push(cpe_out, cpe_entry)
+        end
+        give back cpe_out
+    end
+    to cache_remove_entry_impl(cre_entries, cre_source)
+        set cre_out to []
+        for each cre_item in cre_entries
+            if cre_item.source is not cre_source then
+                set cre_out to push(cre_out, cre_item)
+            end
+        end
+        give back cre_out
+    end
+    to cache_artifact_find_impl(caa_artifacts, caa_path)
+        for each caa_entry in caa_artifacts
+            if caa_entry.path is caa_path then
+                give back caa_entry
+            end
+        end
+        give back nothing
+    end
+    to cache_artifact_put_impl(cap_artifacts, cap_path, cap_hash)
+        set cap_out to []
+        set cap_found to no
+        for each cap_entry in cap_artifacts
+            if cap_entry.path is cap_path then
+                if cap_found is no then
+                    set cap_out to push(cap_out, {path: cap_path, hash: cap_hash})
+                    set cap_found to yes
+                end
+            else
+                set cap_out to push(cap_out, cap_entry)
+            end
+        end
+        if cap_found is no then
+            set cap_out to push(cap_out, {path: cap_path, hash: cap_hash})
+        end
+        give back cap_out
+    end
+    to cache_load_impl(clp_path)
+        set clp_empty to empty_cache_impl(nothing)
+        if files.exists(clp_path) is no then
+            give back {ok: yes, cache: clp_empty, message: ""}
+        end
+        try
+            set clp_source to files.read(clp_path)
+        catch clp_error
+            give back {ok: yes, cache: clp_empty, message: "Cannot read cache: " + to_text(clp_error)}
+        end
+        if trim(clp_source) is "" then
+            give back {ok: yes, cache: clp_empty, message: ""}
+        end
+        try
+            set clp_parsed to json.parse(clp_source)
+        catch clp_error
+            give back {ok: yes, cache: clp_empty, message: "Ignoring invalid cache: " + to_text(clp_error)}
+        end
+        if is_record(clp_parsed) is no then
+            give back {ok: yes, cache: clp_empty, message: "Ignoring cache with unexpected shape."}
+        end
+        set clp_version to field_get_impl(clp_parsed, "version")
+        if clp_version.found is no or clp_version.value is not CACHE_VERSION then
+            give back {ok: yes, cache: clp_empty, message: "Ignoring cache from another version."}
+        end
+        set clp_entries to field_get_impl(clp_parsed, "entries")
+        set clp_artifacts to field_get_impl(clp_parsed, "artifacts")
+        set clp_sources to field_get_impl(clp_parsed, "sources")
+        set clp_cache to {version: CACHE_VERSION, entries: [], artifacts: [], sources: []}
+        if clp_entries.found is yes and is_list(clp_entries.value) then
+            set clp_cache.entries to clp_entries.value
+        end
+        if clp_artifacts.found is yes and is_list(clp_artifacts.value) then
+            set clp_cache.artifacts to clp_artifacts.value
+        end
+        if clp_sources.found is yes and is_list(clp_sources.value) then
+            set clp_cache.sources to clp_sources.value
+        end
+        give back {ok: yes, cache: clp_cache, message: ""}
+    end
+    to cache_save_impl(cas_path, cas_cache)
+        set cas_body to json.stringify(cas_cache)
+        set cas_tmp to cas_path + ".tmp"
+        try
+            files.write(cas_tmp, cas_body)
+            try
+                files.rename(cas_tmp, cas_path)
+            catch cas_rename_error
+                files.write(cas_path, cas_body)
+                if files.exists(cas_tmp) is yes then
+                    files.delete(cas_tmp)
+                end
+            end
+            give back {ok: yes, message: ""}
+        catch cas_error
+            give back {ok: no, message: "Cannot write cache " + cas_path + ": " + to_text(cas_error)}
+        end
+    end
+    to page_fingerprint_impl(pfg_source_hash, pfg_layout_key, pfg_layout_hash, pfg_partials_hash, pfg_site_hash, pfg_summaries_hash, pfg_flags)
+        give back hash_sha256(join([to_text(CACHE_VERSION), pfg_source_hash, pfg_layout_key, pfg_layout_hash, pfg_partials_hash, pfg_site_hash, pfg_summaries_hash, pfg_flags], "|"))
+    end
+    // ---- Partials, snapshots and watch helpers ---------------------------
+    to collect_all_files_impl(cafile_dir)
+        set cafile_files to []
+        set cafile_stack to [cafile_dir]
+        while length(cafile_stack) > 0
+            set cafile_current to cafile_stack[length(cafile_stack) - 1]
+            set cafile_stack to list_drop_last_impl(cafile_stack)
+            set cafile_names to []
+            try
+                set cafile_names to sort(path.list(cafile_current))
+            catch cafile_error
+                set cafile_names to []
+            end
+            for each cafile_name in cafile_names
+                set cafile_full to to_text(path.join(cafile_current, cafile_name))
+                set cafile_is_dir to no
+                try
+                    set cafile_probe to path.list(cafile_full)
+                    if is_list(cafile_probe) then
+                        set cafile_is_dir to yes
+                    end
+                catch cafile_error
+                    set cafile_is_dir to no
+                end
+                if cafile_is_dir is yes then
+                    set cafile_stack to push(cafile_stack, cafile_full)
+                else
+                    set cafile_files to push(cafile_files, cafile_full)
+                end
+            end
+        end
+        give back sort(cafile_files)
+    end
+    to partial_file_impl(pfi_name)
+        set pfi_lower to lowercase(pfi_name)
+        for each pfi_ext in PARTIAL_EXTENSIONS
+            if ends_with(pfi_lower, pfi_ext) is yes then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to load_partials_dir_impl(lpd_dir, lpd_base)
+        set lpd_partials to normalize_partials_impl(lpd_base)
+        set lpd_files to map_new_impl(nothing)
+        if files.exists(lpd_dir) is no then
+            give back {ok: no, partials: lpd_partials, files: lpd_files, message: "Partials directory not found: " + lpd_dir}
+        end
+        for each lpd_path in collect_all_files_impl(lpd_dir)
+            if partial_file_impl(lpd_path) is yes then
+                try
+                    set lpd_name to path.stem(path.filename(lpd_path))
+                    set lpd_partials to map_put_impl(lpd_partials, lpd_name, files.read(lpd_path))
+                    set lpd_files to map_put_impl(lpd_files, lpd_name, lpd_path)
+                catch lpd_error
+                    set lpd_error to lpd_error
+                end
+            end
+        end
+        give back {ok: yes, partials: lpd_partials, files: lpd_files, message: ""}
+    end
+    to snapshot_entry_impl(sne_path, sne_hash, sne_kind)
+        give back {path: sne_path, hash: sne_hash, kind: sne_kind}
+    end
+    to snapshot_put_impl(snp_entries, snp_path, snp_hash, snp_kind)
+        set snp_out to []
+        set snp_found to no
+        for each snp_entry in snp_entries
+            if snp_entry.path is snp_path then
+                if snp_found is no then
+                    set snp_out to push(snp_out, snapshot_entry_impl(snp_path, snp_hash, snp_kind))
+                    set snp_found to yes
+                end
+            else
+                set snp_out to push(snp_out, snp_entry)
+            end
+        end
+        if snp_found is no then
+            set snp_out to push(snp_out, snapshot_entry_impl(snp_path, snp_hash, snp_kind))
+        end
+        give back snp_out
+    end
+    to file_hash_or_missing_impl(fhm_path)
+        if files.exists(fhm_path) is no then
+            give back "@missing"
+        end
+        try
+            give back hash_sha256(files.read(fhm_path))
+        catch fhm_error
+            give back "@unreadable"
+        end
+    end
+    to collect_watch_snapshot_impl(cws_options)
+        set cws_entries to []
+        set cws_content to to_text_value_impl(option_get_impl(cws_options, "content_dir", DEFAULT_CONTENT_DIR))
+        if files.exists(cws_content) is yes then
+            for each cws_file in collect_content_files_impl(cws_content)
+                set cws_hash to file_hash_or_missing_impl(cws_file)
+                set cws_entries to snapshot_put_impl(cws_entries, cws_file, cws_hash, "content")
+                try
+                    set cws_parsed to parse_frontmatter_impl(files.read(cws_file))
+                    if cws_parsed.ok is yes then
+                        set cws_layout to to_text_value_impl(map_get_impl(cws_parsed.data, "layout").value)
+                        if cws_layout is not "" and cws_layout is not "none" then
+                            set cws_entries to snapshot_put_impl(cws_entries, cws_layout, file_hash_or_missing_impl(cws_layout), "layout")
+                        end
+                    end
+                catch cws_error
+                    set cws_error to cws_error
+                end
+            end
+        end
+        set cws_layout to to_text_value_impl(option_get_impl(cws_options, "layout", DEFAULT_LAYOUT))
+        if cws_layout is not "" and cws_layout is not "none" then
+            set cws_entries to snapshot_put_impl(cws_entries, cws_layout, file_hash_or_missing_impl(cws_layout), "layout")
+        end
+        set cws_tax_layout to to_text_value_impl(option_get_impl(cws_options, "taxonomy_layout", ""))
+        if cws_tax_layout is not "" and cws_tax_layout is not "none" then
+            set cws_entries to snapshot_put_impl(cws_entries, cws_tax_layout, file_hash_or_missing_impl(cws_tax_layout), "layout")
+        end
+        set cws_partials to normalize_partials_impl(option_get_impl(cws_options, "partials", nothing))
+        for each cws_key in sort(map_keys_impl(cws_partials))
+            set cws_entries to snapshot_put_impl(cws_entries, "partial:" + to_text_value_impl(cws_key), hash_sha256(to_text_value_impl(map_get_impl(cws_partials, cws_key).value)), "partial")
+        end
+        set cws_partials_dir to to_text_value_impl(option_get_impl(cws_options, "partials_dir", ""))
+        if cws_partials_dir is not "" and files.exists(cws_partials_dir) is yes then
+            for each cws_file in collect_all_files_impl(cws_partials_dir)
+                if partial_file_impl(cws_file) is yes then
+                    set cws_entries to snapshot_put_impl(cws_entries, cws_file, file_hash_or_missing_impl(cws_file), "partial")
+                end
+            end
+        end
+        set cws_site to normalize_context_impl(option_get_impl(cws_options, "site", nothing))
+        set cws_entries to snapshot_put_impl(cws_entries, "@site", hash_sha256(canonical_value_impl(cws_site)), "config")
+        set cws_flags to {layout: option_get_impl(cws_options, "layout", DEFAULT_LAYOUT), drafts: option_get_impl(cws_options, "drafts", no), base_url: options_base_url_impl(cws_options), layout_source: option_get_impl(cws_options, "layout_source", nothing), taxonomy: option_get_impl(cws_options, "taxonomy", nothing), taxonomies: option_get_impl(cws_options, "taxonomies", nothing), taxonomy_dir: option_get_impl(cws_options, "taxonomy_dir", ""), taxonomy_flat: option_get_impl(cws_options, "taxonomy_flat", no), taxonomy_layout: option_get_impl(cws_options, "taxonomy_layout", ""), taxonomy_layout_source: option_get_impl(cws_options, "taxonomy_layout_source", nothing), feed: option_get_impl(cws_options, "feed", nothing), rss: option_get_impl(cws_options, "rss", nothing), feed_limit: option_get_impl(cws_options, "feed_limit", 20), sitemap: option_get_impl(cws_options, "sitemap", nothing)}
+        set cws_entries to snapshot_put_impl(cws_entries, "@config", hash_sha256(canonical_value_impl(cws_flags)), "config")
+        set cws_wrapped to []
+        for each cws_entry in cws_entries
+            set cws_wrapped to push(cws_wrapped, {sort_key: cws_entry.path, entry: cws_entry})
+        end
+        set cws_wrapped to sort(cws_wrapped, "sort_key")
+        set cws_out to []
+        for each cws_item in cws_wrapped
+            set cws_out to push(cws_out, cws_item.entry)
+        end
+        give back cws_out
+    end
+    to snapshot_find_impl(snf_snapshot, snf_path)
+        for each snf_entry in snf_snapshot
+            if snf_entry.path is snf_path then
+                give back snf_entry
+            end
+        end
+        give back nothing
+    end
+    to snapshot_compare_impl(snc_old, snc_new)
+        set snc_changes to []
+        for each snc_entry in snc_new
+            set snc_old_entry to snapshot_find_impl(snc_old, snc_entry.path)
+            if snc_old_entry is nothing then
+                set snc_changes to push(snc_changes, {path: snc_entry.path, kind: snc_entry.kind, status: "added", old_hash: "", new_hash: snc_entry.hash})
+            else if snc_old_entry.hash is not snc_entry.hash then
+                set snc_changes to push(snc_changes, {path: snc_entry.path, kind: snc_entry.kind, status: "modified", old_hash: snc_old_entry.hash, new_hash: snc_entry.hash})
+            end
+        end
+        for each snc_entry in snc_old
+            if snapshot_find_impl(snc_new, snc_entry.path) is nothing then
+                set snc_changes to push(snc_changes, {path: snc_entry.path, kind: snc_entry.kind, status: "removed", old_hash: snc_entry.hash, new_hash: ""})
+            end
+        end
+        set snc_out to []
+        for each snc_change in snc_changes
+            set snc_out to push(snc_out, {sort_key: snc_change.path, change: snc_change})
+        end
+        set snc_out to sort(snc_out, "sort_key")
+        set snc_result to []
+        for each snc_item in snc_out
+            set snc_result to push(snc_result, snc_item.change)
+        end
+        give back snc_result
+    end
+    to write_artifact_impl(waf_path, waf_content, waf_write, waf_artifacts)
+        set waf_hash to hash_sha256(waf_content)
+        set waf_parent to path.parent(waf_path)
+        set waf_parent_ok to yes
+        if truthy_impl(waf_write) is yes then
+            if waf_parent is not nothing then
+                if files.exists(waf_parent) is no then
+                    set waf_parent_ok to no
+                end
+            end
+        end
+        if waf_parent_ok is no then
+            give back {ok: no, path: waf_path, written: no, skipped: no, hash: waf_hash, message: "Output directory does not exist: " + to_text(waf_parent) + ". Redblue has no mkdir API."}
+        end
+        set waf_existing to cache_artifact_find_impl(waf_artifacts, waf_path)
+        set waf_skip to no
+        if waf_existing is not nothing then
+            if waf_existing.hash is waf_hash then
+                if files.exists(waf_path) is yes then
+                    set waf_skip to yes
+                end
+            end
+        end
+        if waf_skip is yes then
+            give back {ok: yes, path: waf_path, written: no, skipped: yes, hash: waf_hash, message: ""}
+        end
+        if truthy_impl(waf_write) is yes then
+            try
+                files.write(waf_path, waf_content)
+            catch waf_error
+                give back {ok: no, path: waf_path, written: no, skipped: no, hash: waf_hash, message: "Cannot write " + waf_path + ": " + to_text(waf_error)}
+            end
+        end
+        give back {ok: yes, path: waf_path, written: truthy_impl(waf_write) is yes, skipped: no, hash: waf_hash, message: ""}
+    end
+    to artifact_enabled_impl(are_options, are_name)
+        set are_value to option_get_impl(are_options, are_name, nothing)
+        if are_value is nothing then
+            give back no
+        end
+        if are_value is no then
+            give back no
+        end
+        if is_text(are_value) and (are_value is "no" or are_value is "false" or are_value is "") then
+            give back no
+        end
+        if truthy_impl(are_value) is yes then
+            give back yes
+        end
+        give back yes
+    end
+    to artifact_path_impl(arp_options, arp_names, arp_default)
+        for each arp_name in arp_names
+            set arp_value to option_get_impl(arp_options, arp_name, nothing)
+            if arp_value is not nothing and is_text(arp_value) and arp_value is not "yes" and arp_value is not "true" and arp_value is not "no" and arp_value is not "false" and arp_value is not "" then
+                give back to_text_value_impl(arp_value)
+            end
+        end
+        set arp_artifacts to option_get_impl(arp_options, "artifacts", no)
+        if truthy_impl(arp_artifacts) is yes then
+            give back arp_default
+        end
+        give back arp_default
+    end
+    to emit_artifacts_impl(eaf_pages, eaf_options, eaf_output_dir, eaf_write, eaf_cache)
+        set eaf_outputs to []
+        set eaf_errors to []
+        set eaf_taxonomies to []
+        set eaf_taxonomy_pages to []
+        set eaf_artifacts to []
+        if is_record(eaf_cache) then
+            set eaf_artifacts to eaf_cache.artifacts
+        end
+        set eaf_tax_on to artifact_enabled_impl(eaf_options, "taxonomy")
+        if eaf_tax_on is no then
+            set eaf_tax_on to artifact_enabled_impl(eaf_options, "taxonomies")
+        end
+        set eaf_artifacts_all to option_get_impl(eaf_options, "artifacts", no)
+        if truthy_impl(eaf_artifacts_all) is yes then
+            set eaf_tax_on to yes
+        end
+        if eaf_tax_on is yes then
+            set eaf_built to build_taxonomy_pages_impl(eaf_pages, eaf_options)
+            set eaf_taxonomies to eaf_built.terms
+            set eaf_taxonomy_pages to eaf_built.pages
+            for each eaf_error in eaf_built.errors
+                set eaf_errors to push(eaf_errors, eaf_error)
+            end
+            for each eaf_tax_page in eaf_built.pages
+                set eaf_rel to to_text_value_impl(map_get_impl(eaf_tax_page, "output").value)
+                set eaf_path to to_text(path.join(eaf_output_dir, eaf_rel))
+                set eaf_content to to_text_value_impl(map_get_impl(eaf_tax_page, "content").value)
+                set eaf_written to write_artifact_impl(eaf_path, eaf_content, eaf_write, eaf_artifacts)
+                if eaf_written.ok is no then
+                    set eaf_errors to push(eaf_errors, eaf_written.message)
+                else
+                    set eaf_outputs to push(eaf_outputs, eaf_path)
+                    set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                end
+            end
+        end
+        set eaf_feed_on to artifact_enabled_impl(eaf_options, "feed")
+        if eaf_feed_on is no then
+            set eaf_feed_on to artifact_enabled_impl(eaf_options, "rss")
+        end
+        if truthy_impl(eaf_artifacts_all) is yes then
+            set eaf_feed_on to yes
+        end
+        if eaf_feed_on is yes then
+            set eaf_feed_path to artifact_path_impl(eaf_options, ["feed", "rss", "feed_path", "rss_path"], DEFAULT_FEED_PATH)
+            set eaf_feed to render_feed_impl(eaf_pages, eaf_options)
+            if eaf_feed.ok is no then
+                set eaf_errors to push(eaf_errors, eaf_feed.message)
+            else
+                set eaf_path to to_text(path.join(eaf_output_dir, eaf_feed_path))
+                set eaf_written to write_artifact_impl(eaf_path, eaf_feed.output, eaf_write, eaf_artifacts)
+                if eaf_written.ok is no then
+                    set eaf_errors to push(eaf_errors, eaf_written.message)
+                else
+                    set eaf_outputs to push(eaf_outputs, eaf_path)
+                    set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                end
+            end
+        end
+        set eaf_sitemap_on to artifact_enabled_impl(eaf_options, "sitemap")
+        if truthy_impl(eaf_artifacts_all) is yes then
+            set eaf_sitemap_on to yes
+        end
+        if eaf_sitemap_on is yes then
+            set eaf_sitemap_path to artifact_path_impl(eaf_options, ["sitemap", "sitemap_path"], DEFAULT_SITEMAP_PATH)
+            set eaf_sitemap_extra to option_get_impl(eaf_options, "extra_pages", [])
+            if is_list(eaf_sitemap_extra) is no then
+                set eaf_sitemap_extra to []
+            end
+            for each eaf_tax_page in eaf_taxonomy_pages
+                set eaf_sitemap_extra to append_unique_impl(eaf_sitemap_extra, eaf_tax_page)
+            end
+            set eaf_sitemap_options to options_with_impl(eaf_options, "extra_pages", eaf_sitemap_extra)
+            set eaf_sitemap to render_sitemap_impl(eaf_pages, eaf_sitemap_options)
+            if eaf_sitemap.ok is no then
+                set eaf_errors to push(eaf_errors, eaf_sitemap.message)
+            else
+                set eaf_path to to_text(path.join(eaf_output_dir, eaf_sitemap_path))
+                set eaf_written to write_artifact_impl(eaf_path, eaf_sitemap.output, eaf_write, eaf_artifacts)
+                if eaf_written.ok is no then
+                    set eaf_errors to push(eaf_errors, eaf_written.message)
+                else
+                    set eaf_outputs to push(eaf_outputs, eaf_path)
+                    set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                end
+            end
+        end
+        give back {ok: length(eaf_errors) is 0, outputs: eaf_outputs, artifacts: eaf_artifacts, taxonomies: eaf_taxonomies, taxonomy_pages: eaf_taxonomy_pages, errors: eaf_errors}
+    end
     to build_site_impl(bs_options)
         set bs_content_dir to to_text_value_impl(option_get_impl(bs_options, "content_dir", DEFAULT_CONTENT_DIR))
         set bs_output_dir to to_text_value_impl(option_get_impl(bs_options, "output_dir", DEFAULT_OUTPUT_DIR))
         set bs_layout to to_text_value_impl(option_get_impl(bs_options, "layout", DEFAULT_LAYOUT))
         set bs_partials to normalize_partials_impl(option_get_impl(bs_options, "partials", nothing))
+        set bs_partial_files to map_new_impl(nothing)
+        set bs_partials_ok to yes
+        set bs_partials_message to ""
+        set bs_partials_dir to to_text_value_impl(option_get_impl(bs_options, "partials_dir", ""))
+        if bs_partials_dir is not "" then
+            set bs_partials_loaded to load_partials_dir_impl(bs_partials_dir, bs_partials)
+            set bs_partials to bs_partials_loaded.partials
+            set bs_partial_files to bs_partials_loaded.files
+            set bs_partials_ok to bs_partials_loaded.ok
+            set bs_partials_message to bs_partials_loaded.message
+        end
         set bs_site to normalize_context_impl(option_get_impl(bs_options, "site", nothing))
         set bs_write to option_get_impl(bs_options, "write", yes)
         set bs_drafts to option_get_impl(bs_options, "drafts", no)
         if files.exists(bs_content_dir) is no then
-            give back {ok: no, pages: [], outputs: [], errors: ["Content directory not found: " + bs_content_dir], message: "Content directory not found: " + bs_content_dir}
+            set bs_missing_message to "Content directory not found: " + bs_content_dir
+            give back {ok: no, pages: [], outputs: [], errors: [bs_missing_message], message: bs_missing_message, rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: [], cache: empty_cache_impl(nothing), cache_path: "", cache_errors: []}
+        end
+        set bs_content_is_dir to no
+        try
+            set bs_content_probe to path.list(bs_content_dir)
+            if is_list(bs_content_probe) is yes then
+                set bs_content_is_dir to yes
+            end
+        catch bs_content_error
+            set bs_content_is_dir to no
+        end
+        if bs_content_is_dir is no then
+            set bs_not_dir_message to "Content path is not a directory: " + bs_content_dir
+            give back {ok: no, pages: [], outputs: [], errors: [bs_not_dir_message], message: bs_not_dir_message, rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: [], cache: empty_cache_impl(nothing), cache_path: "", cache_errors: []}
+        end
+        set bs_cache_on to cache_enabled_impl(bs_options)
+        set bs_cache_path to cache_path_impl(bs_options)
+        set bs_cache to empty_cache_impl(nothing)
+        set bs_cache_message to ""
+        set bs_cache_errors to []
+        set bs_cache_record to option_get_impl(bs_options, "cache_record", nothing)
+        if bs_cache_on is yes then
+            if bs_cache_record is not nothing and is_record(bs_cache_record) then
+                set bs_cache to bs_cache_record
+            else
+                set bs_cache_loaded to cache_load_impl(bs_cache_path)
+                set bs_cache to bs_cache_loaded.cache
+                set bs_cache_message to bs_cache_loaded.message
+            end
         end
         set bs_files to collect_content_files_impl(bs_content_dir)
         set bs_docs to []
         set bs_errors to []
+        if bs_partials_ok is no then
+            set bs_errors to push(bs_errors, bs_partials_message)
+        end
         for each bs_file in bs_files
             set bs_loaded to page_from_file_impl(bs_file, bs_content_dir)
             if bs_loaded.ok is no then
@@ -2140,7 +3651,7 @@ module AppSsg
             end
         end
         if length(bs_errors) > 0 then
-            give back {ok: no, pages: [], outputs: [], errors: bs_errors, message: "Failed to load " + to_text(length(bs_errors)) + " content file(s)."}
+            give back {ok: no, pages: [], outputs: [], errors: bs_errors, message: "Failed to load " + to_text(length(bs_errors)) + " content file(s).", rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: collect_watch_snapshot_impl(bs_options), cache: bs_cache, cache_path: bs_cache_path, cache_errors: bs_cache_errors}
         end
         set bs_summaries to []
         for each bs_doc in bs_docs
@@ -2160,12 +3671,25 @@ module AppSsg
         for each bs_doc in bs_docs
             set bs_summaries to push(bs_summaries, bs_doc.page)
         end
+        set bs_duplicate_errors to duplicate_page_errors_impl(bs_summaries)
+        if length(bs_duplicate_errors) > 0 then
+            give back {ok: no, pages: [], outputs: [], errors: bs_duplicate_errors, message: "Duplicate page output(s).", rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: collect_watch_snapshot_impl(bs_options), cache: bs_cache, cache_path: bs_cache_path, cache_errors: bs_cache_errors}
+        end
+        set bs_summaries_hash to hash_sha256(canonical_value_impl(bs_summaries))
+        set bs_partials_hash to hash_sha256(canonical_value_impl(bs_partials))
+        set bs_site_hash to hash_sha256(canonical_value_impl(bs_site))
+        set bs_flags_text to "drafts=" + to_text(truthy_impl(bs_drafts)) + "|layout=" + bs_layout + "|base=" + options_base_url_impl(bs_options)
         set bs_outputs to []
         set bs_built_pages to []
+        set bs_rebuilt to []
+        set bs_skipped to []
+        set bs_dependencies to []
+        set bs_removed to []
         set bs_index to 0
         while bs_index < length(bs_docs)
             set bs_doc to bs_docs[bs_index]
             set bs_page to bs_doc.page
+            set bs_doc_source to to_text_value_impl(map_get_impl(bs_doc.page, "source").value)
             set bs_html to render_markdown_impl(bs_doc.body)
             set bs_page to map_put_impl(bs_page, "content", bs_html)
             set bs_built_pages to push(bs_built_pages, bs_page)
@@ -2182,49 +3706,229 @@ module AppSsg
             set bs_layout_source to read_layout_source_impl(bs_options, bs_layout_path)
             if bs_layout_source.ok is no then
                 set bs_errors to push(bs_errors, bs_layout_source.message)
+                set bs_cache.entries to cache_remove_entry_impl(bs_cache.entries, bs_doc_source)
             else
-                set bs_rendered to {ok: yes, output: bs_html, message: ""}
-                if bs_layout_source.source is not "" then
-                    set bs_rendered to render_template_impl(bs_layout_source.source, bs_context, bs_partials)
+                set bs_source_hash to file_hash_or_missing_impl(bs_doc_source)
+                set bs_layout_hash to hash_sha256(bs_layout_source.source)
+                set bs_deps to page_dependencies_impl(bs_doc_source, bs_layout_path, bs_layout_source.source, bs_partials, bs_partial_files)
+                set bs_dependencies to push(bs_dependencies, {source: bs_doc_source, deps: bs_deps})
+                set bs_fingerprint to page_fingerprint_impl(bs_source_hash, bs_layout_path, bs_layout_hash, bs_partials_hash, bs_site_hash, bs_summaries_hash, bs_flags_text)
+                set bs_entry to nothing
+                if bs_cache_on is yes then
+                    set bs_entry to cache_find_impl(bs_cache, bs_doc_source)
                 end
-                if bs_rendered.ok is no then
-                    set bs_errors to push(bs_errors, bs_rendered.message)
+                set bs_hit to no
+                set bs_output to to_text_value_impl(map_get_impl(bs_page, "output").value)
+                set bs_output_path to to_text(path.join(bs_output_dir, bs_output))
+                set bs_entry_matches to no
+                if bs_entry is not nothing then
+                    if bs_entry.fingerprint is bs_fingerprint then
+                        set bs_entry_matches to yes
+                    end
+                end
+                if bs_entry_matches is yes then
+                    if truthy_impl(bs_write) is no then
+                        set bs_hit to yes
+                    else if files.exists(bs_output_path) is yes then
+                        try
+                            set bs_existing_hash to hash_sha256(files.read(bs_output_path))
+                            if bs_existing_hash is bs_entry.output_hash then
+                                set bs_hit to yes
+                            end
+                        catch bs_read_error
+                            set bs_hit to no
+                        end
+                    end
+                end
+                if bs_hit is yes then
+                    set bs_outputs to push(bs_outputs, bs_output_path)
+                    set bs_skipped to push(bs_skipped, bs_doc_source)
                 else
-                    set bs_output to to_text_value_impl(map_get_impl(bs_page, "output").value)
-                    set bs_output_path to to_text(path.join(bs_output_dir, bs_output))
-                    if truthy_impl(bs_write) is yes then
+                    set bs_rendered to {ok: yes, output: bs_html, message: ""}
+                    if bs_layout_source.source is not "" then
+                        set bs_rendered to render_template_impl(bs_layout_source.source, bs_context, bs_partials)
+                    end
+                    if bs_rendered.ok is no then
+                        set bs_errors to push(bs_errors, bs_rendered.message)
+                        set bs_cache.entries to cache_remove_entry_impl(bs_cache.entries, bs_doc_source)
+                    else
                         set bs_parent to path.parent(bs_output_path)
                         set bs_parent_missing to no
-                        if bs_parent is not nothing then
-                            if files.exists(bs_parent) is no then
-                                set bs_parent_missing to yes
+                        if truthy_impl(bs_write) is yes then
+                            if bs_parent is not nothing then
+                                if files.exists(bs_parent) is no then
+                                    set bs_parent_missing to yes
+                                end
                             end
                         end
                         if bs_parent_missing is yes then
                             set bs_errors to push(bs_errors, "Output directory does not exist: " + to_text(bs_parent) + ". Redblue has no mkdir API.")
+                            set bs_cache.entries to cache_remove_entry_impl(bs_cache.entries, bs_doc_source)
                         else
-                            try
-                                files.write(bs_output_path, bs_rendered.output)
+                            set bs_output_hash to hash_sha256(bs_rendered.output)
+                            if truthy_impl(bs_write) is yes then
+                                try
+                                    files.write(bs_output_path, bs_rendered.output)
+                                    set bs_outputs to push(bs_outputs, bs_output_path)
+                                catch bs_error
+                                    set bs_errors to push(bs_errors, "Cannot write " + bs_output_path + ": " + to_text(bs_error))
+                                end
+                            else
                                 set bs_outputs to push(bs_outputs, bs_output_path)
-                            catch bs_error
-                                set bs_errors to push(bs_errors, "Cannot write " + bs_output_path + ": " + to_text(bs_error))
                             end
+                            set bs_rebuilt to push(bs_rebuilt, bs_doc_source)
+                            set bs_new_entry to {source: bs_doc_source, fingerprint: bs_fingerprint, source_hash: bs_source_hash, layout: bs_layout_path, layout_hash: bs_layout_hash, output: bs_output, output_path: bs_output_path, output_hash: bs_output_hash, dependencies: bs_deps}
+                            set bs_cache.entries to cache_put_entry_impl(bs_cache.entries, bs_new_entry)
                         end
-                    else
-                        set bs_outputs to push(bs_outputs, bs_output_path)
                     end
                 end
             end
             set bs_index to bs_index + 1
         end
-        if length(bs_errors) > 0 then
-            give back {ok: no, pages: bs_built_pages, outputs: bs_outputs, errors: bs_errors, message: "Built with errors."}
+        set bs_prune to option_get_impl(bs_options, "prune", no)
+        set bs_kept_entries to []
+        for each bs_cache_entry in bs_cache.entries
+            set bs_is_current to no
+            for each bs_file in bs_files
+                if bs_file is bs_cache_entry.source then
+                    set bs_is_current to yes
+                end
+            end
+            if bs_is_current is yes then
+                set bs_kept_entries to push(bs_kept_entries, bs_cache_entry)
+            else
+                set bs_removed to push(bs_removed, bs_cache_entry.source)
+                set bs_old_output to field_get_impl(bs_cache_entry, "output_path")
+                if truthy_impl(bs_prune) is yes and truthy_impl(bs_write) is yes and bs_old_output.found is yes then
+                    if files.exists(to_text_value_impl(bs_old_output.value)) is yes then
+                        try
+                            files.delete(to_text_value_impl(bs_old_output.value))
+                        catch bs_delete_error
+                            set bs_delete_error to bs_delete_error
+                        end
+                    end
+                end
+            end
         end
-        give back {ok: yes, pages: bs_built_pages, outputs: bs_outputs, errors: [], message: "Built " + to_text(length(bs_outputs)) + " page(s)."}
+        set bs_cache.entries to bs_kept_entries
+        set bs_artifact_result to emit_artifacts_impl(bs_built_pages, bs_options, bs_output_dir, bs_write, bs_cache)
+        for each bs_artifact_error in bs_artifact_result.errors
+            set bs_errors to push(bs_errors, bs_artifact_error)
+        end
+        for each bs_artifact_output in bs_artifact_result.outputs
+            set bs_outputs to push(bs_outputs, bs_artifact_output)
+        end
+        set bs_cache.artifacts to bs_artifact_result.artifacts
+        set bs_snapshot to collect_watch_snapshot_impl(bs_options)
+        if bs_cache_on is yes and truthy_impl(bs_write) is yes then
+            set bs_cache.sources to bs_snapshot
+            set bs_cache_saved to cache_save_impl(bs_cache_path, bs_cache)
+            if bs_cache_saved.ok is no then
+                set bs_cache_errors to push(bs_cache_errors, bs_cache_saved.message)
+            end
+        end
+        set bs_result to {ok: yes, pages: bs_built_pages, outputs: bs_outputs, errors: bs_errors, message: "Built " + to_text(length(bs_outputs)) + " page(s).", rebuilt: bs_rebuilt, skipped: bs_skipped, removed: bs_removed, artifacts: bs_cache.artifacts, taxonomy_pages: bs_artifact_result.taxonomy_pages, taxonomies: bs_artifact_result.taxonomies, dependencies: bs_dependencies, snapshot: bs_snapshot, cache: bs_cache, cache_path: bs_cache_path, cache_message: bs_cache_message, cache_errors: bs_cache_errors}
+        if length(bs_errors) > 0 then
+            set bs_result.ok to no
+            set bs_result.message to "Built with errors."
+        end
+        give back bs_result
+    end
+    // ---- Dependency-tracked watch mode ----------------------------------
+    to options_with_impl(ow_options, ow_key, ow_value)
+        set ow_map to normalize_context_impl(ow_options)
+        set ow_map to map_put_impl(ow_map, ow_key, ow_value)
+        give back ow_map
+    end
+    to changes_paths_impl(chp_changes)
+        set chp_out to []
+        for each chp_change in chp_changes
+            set chp_out to push(chp_out, chp_change.path)
+        end
+        give back chp_out
+    end
+    to affected_sources_impl(afs_changes, afs_dependencies)
+        set afs_affected to []
+        for each afs_change in afs_changes
+            if afs_change.kind is "content" then
+                if afs_change.status is "added" or afs_change.status is "removed" then
+                    set afs_affected to append_unique_impl(afs_affected, afs_change.path)
+                end
+            end
+            for each afs_dependency in afs_dependencies
+                if contains(afs_dependency.deps, afs_change.path) is yes then
+                    set afs_affected to append_unique_impl(afs_affected, afs_dependency.source)
+                end
+            end
+        end
+        give back sort(afs_affected)
+    end
+    to watch_tick_impl(wt_options, wt_state)
+        set wt_previous_snapshot to []
+        set wt_previous_cache to nothing
+        set wt_iteration to 0
+        if wt_state is not nothing then
+            if is_record(wt_state) then
+                set wt_snapshot_field to field_get_impl(wt_state, "snapshot")
+                if wt_snapshot_field.found is yes and is_list(wt_snapshot_field.value) then
+                    set wt_previous_snapshot to wt_snapshot_field.value
+                end
+                set wt_cache_field to field_get_impl(wt_state, "cache")
+                if wt_cache_field.found is yes then
+                    set wt_previous_cache to wt_cache_field.value
+                end
+                set wt_iteration_field to field_get_impl(wt_state, "iteration")
+                if wt_iteration_field.found is yes then
+                    set wt_iteration to number_value_impl(wt_iteration_field.value, 0)
+                end
+            end
+        end
+        set wt_build_options to normalize_context_impl(wt_options)
+        set wt_build_options to map_put_impl(wt_build_options, "cache", yes)
+        set wt_build_options to map_put_impl(wt_build_options, "cache_record", wt_previous_cache)
+        set wt_prune to option_get_impl(wt_options, "prune", yes)
+        set wt_build_options to map_put_impl(wt_build_options, "prune", wt_prune)
+        set wt_build to build_site_impl(wt_build_options)
+        set wt_new_snapshot to wt_build.snapshot
+        set wt_changes to snapshot_compare_impl(wt_previous_snapshot, wt_new_snapshot)
+        set wt_affected to affected_sources_impl(wt_changes, wt_build.dependencies)
+        give back {ok: wt_build.ok, iteration: wt_iteration + 1, changes: wt_changes, changed: changes_paths_impl(wt_changes), affected: wt_affected, rebuilt: wt_build.rebuilt, skipped: wt_build.skipped, removed: wt_build.removed, result: wt_build, snapshot: wt_new_snapshot, cache: wt_build.cache, message: wt_build.message}
+    end
+    to watch_site_impl(wt_options)
+        set wsx_iterations to number_value_impl(option_get_impl(wt_options, "iterations", 1), 1)
+        if option_get_impl(wt_options, "once", no) is yes then
+            set wsx_iterations to 1
+        end
+        if wsx_iterations < 1 then
+            set wsx_iterations to 1
+        end
+        set wsx_interval to number_value_impl(option_get_impl(wt_options, "interval", 0), 0)
+        set wsx_state to option_get_impl(wt_options, "state", nothing)
+        set wsx_last to nothing
+        set wsx_index to 0
+        while wsx_index < wsx_iterations
+            set wsx_last to watch_tick_impl(wt_options, wsx_state)
+            set wsx_state to wsx_last
+            set wsx_index to wsx_index + 1
+            if wsx_last.ok is no then
+                break
+            end
+            if wsx_index < wsx_iterations and wsx_interval > 0 then
+                time.sleep(wsx_interval)
+            end
+        end
+        if wsx_last is nothing then
+            give back {ok: no, iterations: 0, changes: [], result: nothing, message: "Watch did not run."}
+        end
+        set wsx_message to "Watched " + to_text(length(wsx_last.changes)) + " change(s); rebuilt " + to_text(length(wsx_last.rebuilt)) + " page(s)."
+        if wsx_last.ok is no then
+            set wsx_message to wsx_last.message
+        end
+        give back {ok: wsx_last.ok, iterations: wsx_index, changes: wsx_last.changes, changed: wsx_last.changed, affected: wsx_last.affected, rebuilt: wsx_last.rebuilt, skipped: wsx_last.skipped, removed: wsx_last.removed, result: wsx_last.result, snapshot: wsx_last.snapshot, cache: wsx_last.cache, message: wsx_message}
     end
     // ---- CLI -------------------------------------------------------------
     to usage_impl()
-        set us_lines to ["app-ssg - a static site generator with frontmatter, templates and clean HTML", "", "Usage:", "  rb run src/app-ssg.rb build [options]", "  rb run src/app-ssg.rb render FILE [--layout FILE]", "  rb run src/app-ssg.rb --help", "", "Build options:", "  --content DIR    Content directory (default: content)", "  --output DIR     Output directory (default: public)", "  --layout FILE    Layout template (default: layout.html)", "  --drafts         Include pages marked draft: yes", "  --dry-run        Render without writing files", "  --site KEY=VALUE Set a site value (repeatable)", "", "Markdown files may start with a --- frontmatter block. Templates support", "variables, conditionals, loops and includes."]
+        set us_lines to ["app-ssg - a static site generator with frontmatter, templates and clean HTML", "", "Usage:", "  rb run src/app-ssg.rb build [options]", "  rb run src/app-ssg.rb watch [options]", "  rb run src/app-ssg.rb render FILE [--layout FILE]", "  rb run src/app-ssg.rb --help", "", "Build options:", "  --content DIR      Content directory (default: content)", "  --output DIR       Output directory (default: public)", "  --layout FILE      Layout template (default: layout.html)", "  --drafts           Include pages marked draft: yes", "  --dry-run          Render without writing files", "  --prune            Remove outputs for deleted sources", "  --site KEY=VALUE   Set a site value (repeatable)", "  --partials-dir DIR Load templates from a partials directory", "  --cache            Reuse the incremental rebuild cache", "  --cache-file FILE  Cache file (default: OUTPUT/.ssg-cache.json)", "  --incremental      Alias for --cache", "  --sitemap [FILE]   Emit sitemap.xml (default) or FILE", "  --feed [FILE]      Emit feed.xml (default) or FILE", "  --rss [FILE]       Alias for --feed", "  --taxonomy [NAMES] Emit taxonomy pages for tags,categories", "  --taxonomy-dir DIR Write taxonomy pages below DIR", "  --taxonomy-flat    Write taxonomy pages as flat files", "  --artifacts        Emit taxonomy pages, feed and sitemap", "  --base-url URL     Absolute site URL used by feeds and sitemaps", "  --feed-title T     Feed channel title", "  --feed-description D Feed channel description", "", "Watch options:", "  --once             Scan and rebuild once", "  --iterations N     Number of watch scans (default: 1)", "  --interval SECONDS Delay between scans", "", "Markdown files may start with a --- frontmatter block. Templates support", "variables, conditionals, loops and includes."]
         give back join(us_lines, "\n")
     end
     to cli_error_impl(ce_message)
@@ -2250,6 +3954,164 @@ module AppSsg
         end
         give back psv_site
     end
+    to parse_number_option_impl(pno_value)
+        try
+            give back {ok: yes, value: to_number(pno_value), message: ""}
+        catch pno_error
+            give back {ok: no, value: 0, message: "Invalid numeric value: " + to_text_value_impl(pno_value)}
+        end
+    end
+    to combine_message_errors_impl(cme_message, cme_errors)
+        set cme_out to to_text_value_impl(cme_message)
+        for each cme_error in cme_errors
+            set cme_text to to_text_value_impl(cme_error)
+            if cme_text is not "" and cme_text is not cme_out and contains(cme_out, cme_text) is no then
+                if cme_out is "" then
+                    set cme_out to cme_text
+                else
+                    set cme_out to cme_out + " " + cme_text
+                end
+            end
+        end
+        give back cme_out
+    end
+    to parse_build_options_impl(pbo_arguments, pbo_start)
+        set pbo_options to {content_dir: DEFAULT_CONTENT_DIR, output_dir: DEFAULT_OUTPUT_DIR, layout: DEFAULT_LAYOUT, write: yes, drafts: no, site: map_new_impl(nothing), cache: no, cache_path: "", incremental: no, prune: no, sitemap: no, feed: no, rss: no, taxonomy: no, taxonomies: nothing, taxonomy_dir: "", taxonomy_flat: no, artifacts: no, base_url: "", feed_title: "", feed_description: "", feed_limit: 20, partials_dir: "", once: no, iterations: 1, interval: 0, follow: no}
+        set pbo_i to pbo_start
+        while pbo_i < length(pbo_arguments)
+            set pbo_arg to pbo_arguments[pbo_i]
+            if pbo_arg is "--content" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.content_dir to pbo_arguments[pbo_i + 1]
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--output" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.output_dir to pbo_arguments[pbo_i + 1]
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--layout" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.layout to pbo_arguments[pbo_i + 1]
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--drafts" then
+                set pbo_options.drafts to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--dry-run" then
+                set pbo_options.write to no
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--prune" then
+                set pbo_options.prune to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--site" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_pair to pbo_arguments[pbo_i + 1]
+                set pbo_sep to text.index_of(pbo_pair, "=")
+                if pbo_sep is not nothing then
+                    set pbo_options.site to map_put_impl(pbo_options.site, slice_safe(pbo_pair, 0, pbo_sep), slice_safe(pbo_pair, pbo_sep + 1, length(pbo_pair) - pbo_sep - 1))
+                end
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--cache" then
+                set pbo_options.cache to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--no-cache" then
+                set pbo_options.cache to no
+                set pbo_options.incremental to no
+                set pbo_i to pbo_i + 1
+            else if (pbo_arg is "--cache-file" or pbo_arg is "--cache-path") and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.cache_path to pbo_arguments[pbo_i + 1]
+                set pbo_options.cache to yes
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--incremental" then
+                set pbo_options.incremental to yes
+                set pbo_options.cache to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--sitemap" then
+                if pbo_i + 1 < length(pbo_arguments) and starts_with(pbo_arguments[pbo_i + 1], "--") is no then
+                    set pbo_options.sitemap to pbo_arguments[pbo_i + 1]
+                    set pbo_i to pbo_i + 2
+                else
+                    set pbo_options.sitemap to yes
+                    set pbo_i to pbo_i + 1
+                end
+            else if pbo_arg is "--no-sitemap" then
+                set pbo_options.sitemap to no
+                set pbo_i to pbo_i + 1
+            else if (pbo_arg is "--feed" or pbo_arg is "--rss") then
+                if pbo_i + 1 < length(pbo_arguments) and starts_with(pbo_arguments[pbo_i + 1], "--") is no then
+                    set pbo_options.feed to pbo_arguments[pbo_i + 1]
+                    set pbo_i to pbo_i + 2
+                else
+                    set pbo_options.feed to yes
+                    set pbo_i to pbo_i + 1
+                end
+            else if pbo_arg is "--no-feed" or pbo_arg is "--no-rss" then
+                set pbo_options.feed to no
+                set pbo_options.rss to no
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--taxonomy" or pbo_arg is "--taxonomies" then
+                if pbo_i + 1 < length(pbo_arguments) and starts_with(pbo_arguments[pbo_i + 1], "--") is no then
+                    set pbo_options.taxonomy to yes
+                    set pbo_options.taxonomies to pbo_arguments[pbo_i + 1]
+                    set pbo_i to pbo_i + 2
+                else
+                    set pbo_options.taxonomy to yes
+                    set pbo_i to pbo_i + 1
+                end
+            else if pbo_arg is "--no-taxonomy" then
+                set pbo_options.taxonomy to no
+                set pbo_options.taxonomies to nothing
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--taxonomy-dir" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.taxonomy_dir to pbo_arguments[pbo_i + 1]
+                set pbo_options.taxonomy to yes
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--taxonomy-flat" then
+                set pbo_options.taxonomy_flat to yes
+                set pbo_options.taxonomy to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--artifacts" then
+                set pbo_options.artifacts to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--base-url" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.base_url to pbo_arguments[pbo_i + 1]
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--feed-title" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.feed_title to pbo_arguments[pbo_i + 1]
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--feed-description" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.feed_description to pbo_arguments[pbo_i + 1]
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--feed-limit" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_number to parse_number_option_impl(pbo_arguments[pbo_i + 1])
+                if pbo_number.ok is no then
+                    give back {ok: no, options: pbo_options, message: pbo_number.message}
+                end
+                set pbo_options.feed_limit to pbo_number.value
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--partials-dir" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.partials_dir to pbo_arguments[pbo_i + 1]
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--once" then
+                set pbo_options.once to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--iterations" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_number to parse_number_option_impl(pbo_arguments[pbo_i + 1])
+                if pbo_number.ok is no then
+                    give back {ok: no, options: pbo_options, message: pbo_number.message}
+                end
+                set pbo_options.iterations to pbo_number.value
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--interval" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_number to parse_number_option_impl(pbo_arguments[pbo_i + 1])
+                if pbo_number.ok is no then
+                    give back {ok: no, options: pbo_options, message: pbo_number.message}
+                end
+                set pbo_options.interval to pbo_number.value
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--follow" or pbo_arg is "--watch" then
+                set pbo_options.follow to yes
+                set pbo_i to pbo_i + 1
+            else
+                give back {ok: no, options: pbo_options, message: "Unknown build option: " + pbo_arg}
+            end
+        end
+        give back {ok: yes, options: pbo_options, message: ""}
+    end
     to run_command_impl(rc_arguments)
         if length(rc_arguments) is 0 then
             give back cli_error_impl("No command. Try 'help'.")
@@ -2259,41 +4121,28 @@ module AppSsg
             give back cli_success_impl(usage_impl())
         end
         if rc_command is "build" then
-            set rc_options to {content_dir: DEFAULT_CONTENT_DIR, output_dir: DEFAULT_OUTPUT_DIR, layout: DEFAULT_LAYOUT, write: yes, drafts: no, site: map_new_impl(nothing)}
-            set rc_i to 1
-            while rc_i < length(rc_arguments)
-                set rc_arg to rc_arguments[rc_i]
-                if rc_arg is "--content" and rc_i + 1 < length(rc_arguments) then
-                    set rc_options.content_dir to rc_arguments[rc_i + 1]
-                    set rc_i to rc_i + 2
-                else if rc_arg is "--output" and rc_i + 1 < length(rc_arguments) then
-                    set rc_options.output_dir to rc_arguments[rc_i + 1]
-                    set rc_i to rc_i + 2
-                else if rc_arg is "--layout" and rc_i + 1 < length(rc_arguments) then
-                    set rc_options.layout to rc_arguments[rc_i + 1]
-                    set rc_i to rc_i + 2
-                else if rc_arg is "--drafts" then
-                    set rc_options.drafts to yes
-                    set rc_i to rc_i + 1
-                else if rc_arg is "--dry-run" then
-                    set rc_options.write to no
-                    set rc_i to rc_i + 1
-                else if rc_arg is "--site" and rc_i + 1 < length(rc_arguments) then
-                    set rc_pair to rc_arguments[rc_i + 1]
-                    set rc_sep to text.index_of(rc_pair, "=")
-                    if rc_sep is not nothing then
-                        set rc_options.site to map_put_impl(rc_options.site, slice_safe(rc_pair, 0, rc_sep), slice_safe(rc_pair, rc_sep + 1, length(rc_pair) - rc_sep - 1))
-                    end
-                    set rc_i to rc_i + 2
-                else
-                    give back cli_error_impl("Unknown build option: " + rc_arg)
-                end
+            set rc_parsed to parse_build_options_impl(rc_arguments, 1)
+            if rc_parsed.ok is no then
+                give back cli_error_impl(rc_parsed.message)
             end
-            set rc_built to build_site_impl(rc_options)
+            set rc_built to build_site_impl(rc_parsed.options)
             if rc_built.ok is no then
-                give back cli_error_impl(rc_built.message + " " + join(rc_built.errors, " "))
+                give back cli_error_impl(combine_message_errors_impl(rc_built.message, rc_built.errors))
             end
             give back cli_success_impl(rc_built.message)
+        end
+        if rc_command is "watch" then
+            set rc_parsed to parse_build_options_impl(rc_arguments, 1)
+            if rc_parsed.ok is no then
+                give back cli_error_impl(rc_parsed.message)
+            end
+            set rc_watch_options to rc_parsed.options
+            set rc_watch_options.cache to yes
+            set rc_watched to watch_site_impl(rc_watch_options)
+            if rc_watched.ok is no then
+                give back cli_error_impl(rc_watched.message)
+            end
+            give back cli_success_impl(rc_watched.message)
         end
         if rc_command is "render" then
             if length(rc_arguments) < 2 then
@@ -2606,6 +4455,220 @@ module AppSsg
     end
     to main(mn_arguments)
         give back main_impl(mn_arguments)
+    end
+    to options_base_url(obr_options)
+        give back options_base_url_impl(obr_options)
+    end
+    to compare_text(ct_left, ct_right)
+        give back compare_text_impl(ct_left, ct_right)
+    end
+    to page_sort_compare(psc_left, psc_right)
+        give back page_sort_compare_impl(psc_left, psc_right)
+    end
+    to taxonomy_add_page(tap_terms, tap_name, tap_label, tap_slug, tap_page)
+        give back taxonomy_add_page_impl(tap_terms, tap_name, tap_label, tap_slug, tap_page)
+    end
+    to path_parent_exists(ppo_path)
+        give back path_parent_exists_impl(ppo_path)
+    end
+    to template_include_names(tin_source, tin_partials, tin_seen)
+        give back template_include_names_impl(tin_source, tin_partials, tin_seen)
+    end
+    to page_dependencies(pdp_source, pdp_layout_path, pdp_layout_source, pdp_partials, pdp_partial_files)
+        give back page_dependencies_impl(pdp_source, pdp_layout_path, pdp_layout_source, pdp_partials, pdp_partial_files)
+    end
+    to taxonomy_layout_source(tls_options)
+        give back taxonomy_layout_source_impl(tls_options)
+    end
+    to render_taxonomy_builtin_index(tbi_name, tbi_terms, tbi_options)
+        give back render_taxonomy_builtin_index_impl(tbi_name, tbi_terms, tbi_options)
+    end
+    to render_taxonomy_builtin_term(tbt_name, tbt_term)
+        give back render_taxonomy_builtin_term_impl(tbt_name, tbt_term)
+    end
+    to taxonomy_render_page(trp_options, trp_name, trp_term, trp_slug, trp_output, trp_url, trp_pages, trp_terms, trp_builtin, trp_site, trp_is_index)
+        give back taxonomy_render_page_impl(trp_options, trp_name, trp_term, trp_slug, trp_output, trp_url, trp_pages, trp_terms, trp_builtin, trp_site, trp_is_index)
+    end
+    to number_value(nv_value, nv_default)
+        give back number_value_impl(nv_value, nv_default)
+    end
+    to feed_page_summary(fps_page)
+        give back feed_page_summary_impl(fps_page)
+    end
+    to cache_put_entry(cpe_entries, cpe_entry)
+        give back cache_put_entry_impl(cpe_entries, cpe_entry)
+    end
+    to cache_remove_entry(cre_entries, cre_source)
+        give back cache_remove_entry_impl(cre_entries, cre_source)
+    end
+    to cache_artifact_find(caa_artifacts, caa_path)
+        give back cache_artifact_find_impl(caa_artifacts, caa_path)
+    end
+    to cache_artifact_put(cap_artifacts, cap_path, cap_hash)
+        give back cache_artifact_put_impl(cap_artifacts, cap_path, cap_hash)
+    end
+    to partial_file(pfi_name)
+        give back partial_file_impl(pfi_name)
+    end
+    to snapshot_entry(sne_path, sne_hash, sne_kind)
+        give back snapshot_entry_impl(sne_path, sne_hash, sne_kind)
+    end
+    to snapshot_put(snp_entries, snp_path, snp_hash, snp_kind)
+        give back snapshot_put_impl(snp_entries, snp_path, snp_hash, snp_kind)
+    end
+    to file_hash_or_missing(fhm_path)
+        give back file_hash_or_missing_impl(fhm_path)
+    end
+    to artifact_enabled(are_options, are_name)
+        give back artifact_enabled_impl(are_options, are_name)
+    end
+    to artifact_path(arp_options, arp_names, arp_default)
+        give back artifact_path_impl(arp_options, arp_names, arp_default)
+    end
+    to options_with(ow_options, ow_key, ow_value)
+        give back options_with_impl(ow_options, ow_key, ow_value)
+    end
+    to changes_paths(chp_changes)
+        give back changes_paths_impl(chp_changes)
+    end
+    to canonical_value(cvv_value)
+        give back canonical_value_impl(cvv_value)
+    end
+    to xml_escape(xee_value)
+        give back xml_escape_impl(xee_value)
+    end
+    to html_to_text(h2t_value)
+        give back html_to_text_impl(h2t_value)
+    end
+    to truncate_text(tru_value, tru_limit)
+        give back truncate_text_impl(tru_value, tru_limit)
+    end
+    to date_iso(dti_value)
+        give back date_iso_impl(dti_value)
+    end
+    to date_rfc822(drf_value)
+        give back date_rfc822_impl(drf_value)
+    end
+    to url_absolute(uab_base, uab_path)
+        give back url_absolute_impl(uab_base, uab_path)
+    end
+    to sort_pages_recent(spr_pages)
+        give back sort_pages_recent_impl(spr_pages)
+    end
+    to append_unique(apu_items, apu_value)
+        give back append_unique_impl(apu_items, apu_value)
+    end
+    to taxonomy_names(txn_options)
+        give back taxonomy_names_impl(txn_options)
+    end
+    to taxonomy_values(txv_page, txv_name)
+        give back taxonomy_values_impl(txv_page, txv_name)
+    end
+    to collect_taxonomies(tcl_pages, tcl_options)
+        give back collect_taxonomies_impl(tcl_pages, tcl_options)
+    end
+    to build_taxonomies(tcl_pages, tcl_options)
+        give back collect_taxonomies_impl(tcl_pages, tcl_options)
+    end
+    to taxonomy_output_path(tno_name, tno_slug, tno_options, tno_is_index)
+        give back taxonomy_output_path_impl(tno_name, tno_slug, tno_options, tno_is_index)
+    end
+    to taxonomy_url_for_output(tuo_output)
+        give back taxonomy_url_for_output_impl(tuo_output)
+    end
+    to build_taxonomy_pages(btp_pages, btp_options)
+        give back build_taxonomy_pages_impl(btp_pages, btp_options)
+    end
+    to render_taxonomy_index(tbi_name, tbi_terms, tbi_options)
+        give back render_taxonomy_builtin_index_impl(tbi_name, tbi_terms, tbi_options)
+    end
+    to render_taxonomy_term(tbt_name, tbt_term)
+        give back render_taxonomy_builtin_term_impl(tbt_name, tbt_term)
+    end
+    to render_feed(rfx_pages, rfx_options)
+        give back render_feed_impl(rfx_pages, rfx_options)
+    end
+    to render_rss(rfx_pages, rfx_options)
+        give back render_feed_impl(rfx_pages, rfx_options)
+    end
+    to build_feed(rfx_pages, rfx_options)
+        give back render_feed_impl(rfx_pages, rfx_options)
+    end
+    to build_rss(rfx_pages, rfx_options)
+        give back render_feed_impl(rfx_pages, rfx_options)
+    end
+    to render_sitemap(rsx_pages, rsx_options)
+        give back render_sitemap_impl(rsx_pages, rsx_options)
+    end
+    to build_sitemap(rsx_pages, rsx_options)
+        give back render_sitemap_impl(rsx_pages, rsx_options)
+    end
+    to empty_cache(ecx_value)
+        give back empty_cache_impl(ecx_value)
+    end
+    to cache_enabled(cea_options)
+        give back cache_enabled_impl(cea_options)
+    end
+    to cache_path(cbp_options)
+        give back cache_path_impl(cbp_options)
+    end
+    to cache_load(clp_path)
+        give back cache_load_impl(clp_path)
+    end
+    to cache_save(cas_path, cas_cache)
+        give back cache_save_impl(cas_path, cas_cache)
+    end
+    to cache_find(caf_cache, caf_source)
+        give back cache_find_impl(caf_cache, caf_source)
+    end
+    to page_fingerprint(pfg_source_hash, pfg_layout_key, pfg_layout_hash, pfg_partials_hash, pfg_site_hash, pfg_summaries_hash, pfg_flags)
+        give back page_fingerprint_impl(pfg_source_hash, pfg_layout_key, pfg_layout_hash, pfg_partials_hash, pfg_site_hash, pfg_summaries_hash, pfg_flags)
+    end
+    to collect_watch_snapshot(cws_options)
+        give back collect_watch_snapshot_impl(cws_options)
+    end
+    to snapshot_compare(snc_old, snc_new)
+        give back snapshot_compare_impl(snc_old, snc_new)
+    end
+    to snapshot_find(snf_snapshot, snf_path)
+        give back snapshot_find_impl(snf_snapshot, snf_path)
+    end
+    to watch_tick(wt_options, wt_state)
+        give back watch_tick_impl(wt_options, wt_state)
+    end
+    to watch_once(wt_options, wt_state)
+        give back watch_tick_impl(wt_options, wt_state)
+    end
+    to watch_site(wt_options)
+        give back watch_site_impl(wt_options)
+    end
+    to affected_sources(afs_changes, afs_dependencies)
+        give back affected_sources_impl(afs_changes, afs_dependencies)
+    end
+    to write_artifact(waf_path, waf_content, waf_write, waf_artifacts)
+        give back write_artifact_impl(waf_path, waf_content, waf_write, waf_artifacts)
+    end
+    to emit_artifacts(eaf_pages, eaf_options, eaf_output_dir, eaf_write, eaf_cache)
+        give back emit_artifacts_impl(eaf_pages, eaf_options, eaf_output_dir, eaf_write, eaf_cache)
+    end
+    to load_partials_dir(lpd_dir, lpd_base)
+        give back load_partials_dir_impl(lpd_dir, lpd_base)
+    end
+    to collect_all_files(cafile_dir)
+        give back collect_all_files_impl(cafile_dir)
+    end
+    to parse_build_options(pbo_arguments, pbo_start)
+        give back parse_build_options_impl(pbo_arguments, pbo_start)
+    end
+    to build_site_incremental(bsi_options)
+        set bsi_map to normalize_context_impl(bsi_options)
+        set bsi_map to map_put_impl(bsi_map, "cache", yes)
+        give back build_site_impl(bsi_map)
+    end
+    to build_site_cached(bsi_options)
+        set bsi_map to normalize_context_impl(bsi_options)
+        set bsi_map to map_put_impl(bsi_map, "cache", yes)
+        give back build_site_impl(bsi_map)
     end
     export all
 end

@@ -21,6 +21,14 @@ and wraps each page in a template.
 - Page defaults derived from filenames: title, slug, date, output path and URL.
 - Draft filtering, per-page layouts, site values and deterministic slug-sorted
   output.
+- Taxonomy pages for `tags` and `categories` (or custom frontmatter fields),
+  with flat or nested output and safe fallbacks when directories are missing.
+- RSS 2.0 feeds and XML sitemaps with absolute URLs, XML escaping, date
+  formatting, draft filtering and deterministic ordering.
+- Incremental rebuilds backed by a JSON cache: unchanged pages are skipped,
+  changed pages are rebuilt, and deleted pages can be pruned from the output.
+- Dependency-tracked watch mode that hashes content, layouts, partials and site
+  configuration, then reports changed files and affected sources.
 
 ## Layout
 
@@ -38,14 +46,22 @@ From `apps/app-ssg`:
 
 ```sh
 rb run src/app-ssg.rb build --content content --output public --layout layout.html
+rb run src/app-ssg.rb build --cache --taxonomy tags,categories --feed --sitemap --base-url https://example.com
+rb run src/app-ssg.rb watch --cache --once
 rb run src/app-ssg.rb render content/index.md --layout layout.html
 rb run src/app-ssg.rb --help
 rb test
 ```
 
 `build` accepts `--content DIR`, `--output DIR`, `--layout FILE`, `--drafts`,
-`--dry-run` and repeated `--site KEY=VALUE` options. `render` accepts a Markdown
-file and an optional `--layout FILE`.
+`--dry-run`, `--prune`, `--partials-dir DIR` and repeated `--site KEY=VALUE`
+options. Incremental options are `--cache`, `--cache-file FILE`,
+`--cache-path FILE` and `--incremental`. Artifact options are `--artifacts`,
+`--sitemap [FILE]`, `--feed [FILE]`, `--rss [FILE]`, `--taxonomy [NAMES]`,
+`--taxonomy-dir DIR`, `--taxonomy-flat`, `--base-url URL`, `--feed-title T` and
+`--feed-description D`. `watch` accepts the same build options plus `--once`,
+`--iterations N` and `--interval SECONDS`. `render` accepts a Markdown file and
+an optional `--layout FILE`.
 
 The output directory must already exist because Redblue has no directory
 creation API; the builder reports a clear error instead of creating it.
@@ -96,6 +112,18 @@ The builder exposes these values while rendering a layout:
 ```
 
 ## Module API
+
+The builder result also exposes `rebuilt`, `skipped`, `removed`, `artifacts`,
+`taxonomy_pages`, `taxonomies`, `dependencies`, `snapshot`, `cache`,
+`cache_path`, `cache_message` and `cache_errors`. Feed, sitemap and taxonomy
+helpers are available directly, for example `AppSsg.render_feed(pages, options)`,
+`AppSsg.build_feed(pages, options)`, `AppSsg.render_sitemap(pages, options)`,
+`AppSsg.collect_taxonomies(pages, options)` and
+`AppSsg.build_taxonomy_pages(pages, options)`. Cache helpers include
+`AppSsg.cache_load(path)`, `AppSsg.cache_save(path, cache)` and
+`AppSsg.page_fingerprint(...)`. Watch helpers include `AppSsg.watch_tick(options,
+state)`, `AppSsg.watch_site(options)` and
+`AppSsg.affected_sources(changes, dependencies)`.
 
 ```redblue
 import AppSsg
