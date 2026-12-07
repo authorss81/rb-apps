@@ -80,7 +80,10 @@ cat FILE | rb run src/app-bat.rb -
 ## Behaviour
 
 - **Detection.** Language is chosen from a filename table first, then the file
-  extension, then a `#!` shebang, falling back to plain text.
+  extension, then a `#!` shebang, falling back to plain text. Shebang detection
+  understands `python`, shell variants (`bash`, `zsh`, `ksh`, `fish`, `dash`,
+  `ash`, `csh`, `sh`, `awk`, PowerShell), `ruby`, `node`/`deno`/`bun`,
+  `ts-node`/`tsx`, `perl`, `php`, `lua`, and `runhaskell`/`runghc`.
 - **Highlighting.** A small deterministic tokenizer covers keywords, types,
   constants, strings (including escaped quotes and multi-line blocks), line and
   block comments, numbers, operators, punctuation, Markdown headings/code, and
@@ -93,8 +96,9 @@ cat FILE | rb run src/app-bat.rb -
   `--diff-base` file. Standard Git's zlib-compressed object files cannot be read
   by Redblue; see the ledger.
 - **Binary safety.** Files containing NUL bytes, a high proportion of control
-  characters, or common magic headers are summarised instead of dumped. Use
-  `--force-text` to override. Invalid UTF-8 is reported, not rendered.
+  characters, or common magic headers (PDF, GIF, ELF, ZIP, BMP, TIFF, WebP,
+  SQLite, bzip2, RAR) are summarised instead of dumped. Use `--force-text` to
+  override. Invalid UTF-8 is reported, not rendered.
 - **Bounded memory.** Redblue has no stat or streaming API, so input is read
   before its size is checked; files above `--max-bytes` are then refused.
   Baselines from `.app-git-*` and `--diff-base` use the same byte cap before
@@ -103,7 +107,12 @@ cat FILE | rb run src/app-bat.rb -
 - **Terminal behaviour.** Colour and paging default to the terminal state:
   piped output is plain and unpaged, a terminal gets numbers, gutter, header,
   and a `-- more --` pager. `--tty`/`--no-tty` and `--color`/`--paging` override
-  this. Output is sanitised so control characters cannot alter the display.
+  this; a bare `--paging` selects `always`. The separated form only consumes a
+  value when it is `auto`, `always`, or `never`; a path-like value is kept as an
+  input file, while any other separated value is rejected as a paging typo. Use
+  `--paging=MODE` when the value is attached. `NO_COLOR` disables auto colour,
+  `FORCE_COLOR` restores it, and `TERM=dumb` disables auto colour unless forced.
+  Output is sanitised so control characters cannot alter the display.
 
 ## Testing
 

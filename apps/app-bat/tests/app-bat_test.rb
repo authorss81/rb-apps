@@ -962,4 +962,201 @@ test "bat: git store rejects malformed refs and tree entries"
     files.delete(root + "/.app-git-refs")
     files.delete(root + "/ok.txt")
 end
+test "bat: terminal modes normalise case and dumb terminals fall back"
+    import app_bat_core
+    expect app_bat_core.bat_resolve_tty("YES") to be yes
+    expect app_bat_core.bat_resolve_tty(" false ") to be no
+    set detected to app_bat_core.bat_resolve_tty("auto")
+    expect detected is yes or detected is no to be yes
+    set env to {term: "xterm-256color", colorterm: "", colorfgbg: "", bat_theme: "", no_color: "", force_color: "", home: ""}
+    expect app_bat_core.bat_color_profile(" ALWAYS ", env, no) to be "ansi256"
+    expect app_bat_core.bat_color_profile("AUTO", env, no) to be "none"
+    expect app_bat_core.bat_color_profile("24bit", env, no) to be "truecolor"
+    expect app_bat_core.bat_paging_enabled(" Always ", no) to be yes
+    expect app_bat_core.bat_paging_enabled("NEVER", yes) to be no
+    set dumb to {term: "dumb", colorterm: "", colorfgbg: "", bat_theme: "", no_color: "", force_color: "", home: ""}
+    expect app_bat_core.bat_color_profile("auto", dumb, yes) to be "none"
+    set forced_dumb to {term: "dumb", colorterm: "", colorfgbg: "", bat_theme: "", no_color: "", force_color: "1", home: ""}
+    expect app_bat_core.bat_color_profile("auto", forced_dumb, yes) to be "ansi16"
+end
+test "bat: shebang detection covers modern interpreters"
+    import app_bat_core
+    expect app_bat_core.bat_language_from_shebang("#!/bin/dash").name to be "Shell"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env ash").name to be "Shell"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env csh").name to be "Shell"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env ts-node").name to be "TypeScript"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env tsx").name to be "TypeScript"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env runhaskell").name to be "Haskell"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env node").name to be "JavaScript"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env fish").name to be "Shell"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env python3.11").name to be "Python"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env -S bash -eu").name to be "Shell"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/env node --hash-seed=1").name to be "JavaScript"
+    expect app_bat_core.bat_language_from_shebang("#!/usr/bin/perl -MHash::Util").name to be "Perl"
+    expect app_bat_core.bat_language_from_shebang("#!/bin/bash --nonsense-ash").name to be "Shell"
+end
+test "bat: paging option accepts optional and separated values"
+    import app_bat_core
+    set bare to app_bat_core.bat_parse_args(["--paging"])
+    expect length(bare.errors) to be 0
+    expect bare.paging to be "always"
+    set recognised to app_bat_core.bat_parse_args(["--paging", "AUTO"])
+    expect length(recognised.errors) to be 0
+    expect recognised.paging to be "auto"
+    set path to app_bat_core.bat_parse_args(["--paging", "file.txt"])
+    expect length(path.errors) to be 0
+    expect path.paging to be "always"
+    expect path.paths to be ["file.txt"]
+    set flag to app_bat_core.bat_parse_args(["--paging", "--no-tty", "file.txt"])
+    expect length(flag.errors) to be 0
+    expect flag.paging to be "always"
+    expect flag.tty to be "no"
+    expect flag.paths to be ["file.txt"]
+    set stdin_mode to app_bat_core.bat_parse_args(["--paging", "-"])
+    expect length(stdin_mode.errors) to be 0
+    expect stdin_mode.paths to be ["-"]
+    set typo to app_bat_core.bat_parse_args(["--paging", "weird"])
+    expect length(typo.errors) to be 1
+    expect text.contains(typo.errors[0], "invalid paging") to be yes
+    expect text.contains(app_bat_core.bat_parse_args(["--paging=weird"]).errors[0], "invalid paging") to be yes
+end
+test "bat: tokenizers stay linear on long single-line input"
+    import app_bat_core
+    set js_parts to []
+    set js_blocks to 4000
+    set js_index to 0
+    while js_index < js_blocks
+        append("js_parts", "/*a*/")
+        set js_index to js_index + 1
+    end
+    set js_line to text.join(js_parts, "")
+    set js_result to app_bat_core.bat_highlight_line(js_line, app_bat_core.bat_language_by_name("JavaScript"), app_bat_core.bat_initial_highlight_state())
+    expect length(js_result.tokens) to be js_blocks
+    set md_parts to []
+    set md_links to 3000
+    set md_index to 0
+    while md_index < md_links
+        append("md_parts", "[x](y)")
+        set md_index to md_index + 1
+    end
+    set md_line to text.join(md_parts, "")
+    set md_result to app_bat_core.bat_highlight_line(md_line, app_bat_core.bat_language_by_name("Markdown"), app_bat_core.bat_initial_highlight_state())
+    expect length(md_result.tokens) to be md_links
+    set html_parts to []
+    set html_blocks to 3000
+    set html_index to 0
+    while html_index < html_blocks
+        append("html_parts", "<!--a-->")
+        set html_index to html_index + 1
+    end
+    set html_line to text.join(html_parts, "")
+    set html_result to app_bat_core.bat_highlight_line(html_line, app_bat_core.bat_language_by_name("HTML"), app_bat_core.bat_initial_highlight_state())
+    expect length(html_result.tokens) to be html_blocks
+    set entity_parts to []
+    set entity_count to 3000
+    set entity_index to 0
+    while entity_index < entity_count
+        append("entity_parts", "&amp;")
+        set entity_index to entity_index + 1
+    end
+    set entity_line to text.join(entity_parts, "")
+    set entity_result to app_bat_core.bat_highlight_line(entity_line, app_bat_core.bat_language_by_name("XML"), app_bat_core.bat_initial_highlight_state())
+    expect length(entity_result.tokens) to be entity_count
+    set lone_brackets to []
+    set lone_count to 8000
+    set lone_index to 0
+    while lone_index < lone_count
+        append("lone_brackets", "[")
+        set lone_index to lone_index + 1
+    end
+    set bracket_result to app_bat_core.bat_highlight_line(text.join(lone_brackets, ""), app_bat_core.bat_language_by_name("Markdown"), app_bat_core.bat_initial_highlight_state())
+    expect length(bracket_result.tokens) to be lone_count
+    set lone_ampersands to []
+    set amp_index to 0
+    while amp_index < lone_count
+        append("lone_ampersands", "&")
+        set amp_index to amp_index + 1
+    end
+    set amp_result to app_bat_core.bat_highlight_line(text.join(lone_ampersands, ""), app_bat_core.bat_language_by_name("XML"), app_bat_core.bat_initial_highlight_state())
+    expect length(amp_result.tokens) to be lone_count
+    set triple_parts to []
+    set triple_count to 3000
+    set triple_index to 0
+    while triple_index < triple_count
+        append("triple_parts", "\"\"\"a\"\"\"")
+        set triple_index to triple_index + 1
+    end
+    set triple_result to app_bat_core.bat_highlight_line(text.join(triple_parts, ""), app_bat_core.bat_language_by_name("Python"), app_bat_core.bat_initial_highlight_state())
+    expect length(triple_result.tokens) to be triple_count
+end
+test "bat: explicit diff-base failures set error status"
+    import app_bat_core
+    set path to "tests/.bat_diffbase_input.txt"
+    set missing_base to "tests/.bat_diffbase_missing.txt"
+    set big_base to "tests/.bat_diffbase_big.txt"
+    set good_base to "tests/.bat_diffbase_good.txt"
+    for each diff_path in [path, missing_base, big_base, good_base]
+        if files.exists(diff_path) then
+            files.delete(diff_path)
+        end
+    end
+    files.write(path, "n\n")
+    set missing to app_bat_core.bat_main(["-p", "--style", "changes", "--diff-base", missing_base, path])
+    expect missing.ok to be no
+    expect missing.status to be 1
+    files.write(big_base, "older line\n")
+    set capped to app_bat_core.bat_main(["-p", "--style", "changes", "--max-bytes", "3", "--diff-base", big_base, path])
+    expect capped.ok to be no
+    expect capped.status to be 1
+    files.write(good_base, "old\n")
+    set good to app_bat_core.bat_main(["-p", "--style", "changes", "--diff-base", good_base, path])
+    expect good.ok to be yes
+    expect good.status to be 0
+    for each cleanup_diff in [path, missing_base, big_base, good_base]
+        if files.exists(cleanup_diff) then
+            files.delete(cleanup_diff)
+        end
+    end
+end
+test "bat: invalid UTF-8 with explicit text mode fails the run"
+    import app_bat_core
+    set path to "tests/.bat_invalid_policy.bin"
+    bytes.write(path, [255, 254, 65])
+    set summary to app_bat_core.bat_main(["-p", path])
+    expect summary.ok to be yes
+    expect summary.status to be 0
+    set text_mode to app_bat_core.bat_main(["-p", "--binary", "text", path])
+    expect text_mode.ok to be no
+    expect text_mode.status to be 1
+    set forced to app_bat_core.bat_main(["-p", "--force-text", path])
+    expect forced.ok to be no
+    expect forced.status to be 1
+    files.delete(path)
+end
+test "bat: extended ASCII-safe binary magic headers"
+    import app_bat_core
+    expect app_bat_core.bat_magic_kind("Rar!\u001a\u0007\u0000") to be "RAR"
+    expect app_bat_core.bat_magic_kind("Rar! text") to be ""
+    set reported to app_bat_core.bat_binary_check("Rar!\u001a\u0007\u0000")
+    expect reported.binary to be yes
+    expect reported.reason to be "RAR"
+end
+test "bat: binary policy and unreadable directories set status"
+    import app_bat_core
+    set path to "tests/.bat_policy.bin"
+    files.write(path, "a\u0000b")
+    set summary to app_bat_core.bat_main(["-p", path])
+    expect summary.ok to be yes
+    expect summary.status to be 0
+    set refused to app_bat_core.bat_main(["-p", "--binary", "refuse", path])
+    expect refused.ok to be no
+    expect refused.status to be 1
+    set text_mode to app_bat_core.bat_main(["-p", "--binary", "text", path])
+    expect text_mode.ok to be yes
+    expect text_mode.status to be 0
+    set directory to app_bat_core.bat_load_input("tests/fixtures", app_bat_core.bat_default_options())
+    expect directory.ok to be no
+    expect directory.binary to be no
+    files.delete(path)
+end
 
