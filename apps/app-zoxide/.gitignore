@@ -1,0 +1,5 @@
+.zoxide*.db
+.zoxide*.db.bak
+.zoxide*.db.corrupt.*
+.zoxide*.db.tmp.*
+tests/.zoxide_*

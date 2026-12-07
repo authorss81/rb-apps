@@ -1,0 +1,4 @@
+[package]
+name = "app-zoxide"
+version = "0.1.0"
+description = "Frecency-ranked directory jumper with interactive picker, exclusions and bash/zsh/fish hooks"
