@@ -1,0 +1,4 @@
+[package]
+name = "app-broot"
+version = "0.1.0"
+description = "Miller-column file browser with fuzzy paths, previews, bulk rename and undo"
