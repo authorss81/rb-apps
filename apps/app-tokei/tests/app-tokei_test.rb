@@ -974,3 +974,215 @@ test "tokei: module alias does not hide the real source directory"
     expect contains(collected.files, "./src/app-tokei.rb") to be yes
     expect contains(collected.files, "./modules/tokei_core.rb") to be no
 end
+test "tokei: run_command reports help and version without scanning"
+    import tokei_core
+    set help to tokei_core.run_command(["--help"])
+    expect help.ok to be yes
+    expect help.help to be yes
+    expect help.version to be no
+    expect text.contains(help.output, "app-tokei") to be yes
+    expect text.contains(help.output, "Usage") to be yes
+    expect text.contains(help.output, "--output") to be yes
+    set version to tokei_core.run_command(["--version"])
+    expect version.ok to be yes
+    expect version.version to be yes
+    expect version.output to be "app-tokei 0.1.0"
+    set short_version to tokei_core.run_command(["-v"])
+    expect short_version.ok to be yes
+    expect short_version.version to be yes
+    expect short_version.output to be "app-tokei 0.1.0"
+end
+test "tokei: run_command builds reports and JSON output"
+    import tokei_core
+    set result to tokei_core.run_command(["--json", "tests/fixtures/sample"])
+    expect result.ok to be yes
+    expect result.report.totals.files to be 3
+    expect result.report.totals.lines to be 24
+    set parsed to json.parse(result.output)
+    expect parsed.totals.files to be 3
+    expect parsed.totals.code to be 10
+    expect length(parsed.languages) to be 3
+    set text_result to tokei_core.run_command(["tests/fixtures/sample"])
+    expect text_result.ok to be yes
+    expect text.contains(text_result.output, "Language") to be yes
+    expect text.contains(text_result.output, "Total") to be yes
+end
+test "tokei: run_command reports missing targets as a failed result"
+    import tokei_core
+    set result to tokei_core.run_command(["tests/fixtures/not-there"])
+    expect result.ok to be no
+    expect result.report.totals.files to be 0
+    expect length(result.errors) to be 1
+    expect text.contains(result.errors[0].message, "no such file") to be yes
+end
+test "tokei: output format aliases select JSON and text deterministically"
+    import tokei_core
+    set json_alias to tokei_core.parse_args(["--output=json"])
+    expect json_alias.json to be yes
+    expect json_alias.errors to be []
+    set spaced to tokei_core.parse_args(["--output", "json"])
+    expect spaced.json to be yes
+    set short_output to tokei_core.parse_args(["-o", "text"])
+    expect short_output.json to be no
+    set text_after_json to tokei_core.parse_args(["--json", "--output=text"])
+    expect text_after_json.json to be no
+    set json_after_text to tokei_core.parse_args(["--output=text", "--json"])
+    expect json_after_text.json to be yes
+    set short_json to tokei_core.parse_args(["-j"])
+    expect short_json.json to be yes
+    set invalid to tokei_core.parse_args(["--output=yaml"])
+    expect length(invalid.errors) to be 1
+    expect text.contains(invalid.errors[0], "unknown output format") to be yes
+    set missing to tokei_core.parse_args(["--output"])
+    expect length(missing.errors) to be 1
+    set failed to tokei_core.run_command(["--output=yaml", "tests/fixtures/sample"])
+    expect failed.ok to be no
+    expect failed.output to be ""
+    expect length(failed.errors) to be 1
+    expect failed.errors[0].path to be "options"
+end
+test "tokei: sort accepts spaced and alias forms"
+    import tokei_core
+    set spaced to tokei_core.parse_args(["--sort", "lines"])
+    expect spaced.sort_field to be "lines"
+    expect spaced.sort_desc to be yes
+    expect spaced.errors to be []
+    set named to tokei_core.parse_args(["--sort-by", "name"])
+    expect named.sort_field to be "name"
+    expect named.sort_desc to be no
+    set aliased to tokei_core.parse_args(["--sort-by=blanks"])
+    expect aliased.sort_field to be "blanks"
+    expect aliased.sort_desc to be yes
+    set missing to tokei_core.parse_args(["--sort"])
+    expect length(missing.errors) to be 1
+    set invalid to tokei_core.parse_args(["--sort=bogus"])
+    expect invalid.sort_field to be "code"
+    expect length(invalid.errors) to be 1
+    set filtered to tokei_core.run_command(["--sort", "name", "--json", "tests/fixtures/sample"])
+    expect filtered.ok to be yes
+    set parsed to json.parse(filtered.output)
+    expect parsed.languages[0].name to be "JavaScript"
+    expect parsed.languages[1].name to be "Python"
+    expect parsed.languages[2].name to be "Rust"
+end
+test "tokei: type alias filters by language extension"
+    import tokei_core
+    set options to tokei_core.parse_args(["--type", "rs"])
+    expect options.languages to be ["rs"]
+    expect options.errors to be []
+    set typed to tokei_core.parse_args(["-t", "py"])
+    expect typed.languages to be ["py"]
+    set result to tokei_core.run_command(["--type", "rs", "--json", "tests/fixtures/sample"])
+    expect result.ok to be yes
+    expect result.report.totals.files to be 1
+    expect result.report.languages[0].name to be "Rust"
+end
+test "tokei: missing option values are reported instead of silently ignored"
+    import tokei_core
+    set languages to tokei_core.parse_args(["--languages"])
+    expect length(languages.errors) to be 1
+    expect text.contains(languages.errors[0], "requires a language list") to be yes
+    set exclude to tokei_core.parse_args(["--exclude"])
+    expect length(exclude.errors) to be 1
+    expect text.contains(exclude.errors[0], "requires an exclude list") to be yes
+    set sort to tokei_core.parse_args(["--sort-by"])
+    expect length(sort.errors) to be 1
+    expect text.contains(sort.errors[0], "requires a sort field") to be yes
+    set failed to tokei_core.run_command(["--languages"])
+    expect failed.ok to be no
+    expect failed.report is nothing to be yes
+    expect length(failed.errors) to be 1
+    expect failed.errors[0].path to be "options"
+end
+test "tokei: per-language totals add up to the report total"
+    import tokei_core
+    set report to tokei_core.build_report(["tests/fixtures/sample"], tokei_core.default_options())
+    set files_total to 0
+    set lines_total to 0
+    set code_total to 0
+    set comments_total to 0
+    set blanks_total to 0
+    for each language in report.languages
+        set files_total to files_total + language.files
+        set lines_total to lines_total + language.lines
+        set code_total to code_total + language.code
+        set comments_total to comments_total + language.comments
+        set blanks_total to blanks_total + language.blanks
+        expect language.lines to be language.code + language.comments + language.blanks
+    end
+    expect files_total to be report.totals.files
+    expect lines_total to be report.totals.lines
+    expect code_total to be report.totals.code
+    expect comments_total to be report.totals.comments
+    expect blanks_total to be report.totals.blanks
+    set payload to tokei_core.report_to_json(report, tokei_core.default_options())
+    expect payload.files is nothing to be yes
+    set file_options to tokei_core.default_options()
+    set file_options.files to yes
+    set file_payload to tokei_core.report_to_json(report, file_options)
+    expect length(file_payload.files) to be report.totals.files
+end
+test "tokei: same-shaped ancestor and descendant directories are not cycles"
+    import tokei_core
+    set walked to tokei_core.walk_directory_budget("tests/fixtures/shape/root", tokei_core.default_options(), [], [], 100)
+    set cycles to 0
+    for each problem in walked.errors
+        if text.contains(problem.message, "cycle") is yes then
+            set cycles to cycles + 1
+        end
+    end
+    expect cycles to be 0
+    expect contains(walked.files, "tests/fixtures/shape/root/src/src/real.rs") to be yes
+    expect contains(walked.files, "tests/fixtures/shape/root/src/tests/keep.rs") to be yes
+    expect contains(walked.files, "tests/fixtures/shape/root/tests/keep.rs") to be yes
+end
+test "tokei: javascript regex literals hide comment markers"
+    import tokei_core
+    set javascript to tokei_core.language_for_extension("js")
+    set counts to tokei_core.count_source("let re = /[/*]/;\nlet x = 1;\n// real comment\nlet y = 2;\n", javascript)
+    expect counts.lines to be 4
+    expect counts.code to be 3
+    expect counts.comments to be 1
+    expect counts.blanks to be 0
+    set division to tokei_core.count_source("let x = a / b;\n// trailing\n", javascript)
+    expect division.code to be 1
+    expect division.comments to be 1
+    set escaped to tokei_core.count_source("let re = /a\\/\\/b/;\n// note\n", javascript)
+    expect escaped.code to be 1
+    expect escaped.comments to be 1
+end
+test "tokei: unknown options are reported instead of ignored"
+    import tokei_core
+    set options to tokei_core.parse_args(["--hiden"])
+    expect length(options.errors) to be 1
+    expect text.contains(options.errors[0], "unknown option") to be yes
+    expect text.contains(options.errors[0], "--hiden") to be yes
+    set failed to tokei_core.run_command(["--hiden", "tests/fixtures/sample"])
+    expect failed.ok to be no
+    expect failed.output to be ""
+    expect length(failed.errors) to be 1
+    expect failed.errors[0].path to be "options"
+end
+test "tokei: hex and unicode character literals are validated"
+    import tokei_core
+    expect tokei_core.char_literal_open("'\\x41'", 0) is nothing to be no
+    expect tokei_core.char_literal_open("'" + "\\" + "u" + "{" + "41" + "}" + "'", 0) is nothing to be no
+    expect tokei_core.char_literal_open("'\\u0041'", 0) is nothing to be no
+    expect tokei_core.char_literal_open("'\\n'", 0) is nothing to be no
+    expect tokei_core.char_literal_open("'a'", 0) is nothing to be no
+    expect tokei_core.char_literal_open("'ab'", 0) is nothing to be yes
+end
+test "tokei: large path sets deduplicate without cubic accumulation"
+    import tokei_core
+    set paths to []
+    set index to 0
+    while index < 4000
+        set paths to push(paths, "tree/branch-" + to_text(index % 80) + "/file-" + to_text(index) + ".rs")
+        set index to index + 1
+    end
+    set deduped to tokei_core.deduplicate_files(paths)
+    expect length(deduped) to be 4000
+    expect contains(deduped, "tree/branch-79/file-3999.rs") to be yes
+    set unique to tokei_core.sorted_unique(paths)
+    expect length(unique) to be 4000
+end

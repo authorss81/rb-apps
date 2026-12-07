@@ -25,7 +25,9 @@ rb run src/app-tokei.rb
 rb run src/app-tokei.rb src tests
 rb run src/app-tokei.rb --files
 rb run src/app-tokei.rb --json
+rb run src/app-tokei.rb --output=json --files
 rb run src/app-tokei.rb --languages=rust,python --sort=lines
+rb run src/app-tokei.rb --sort name --type rs,py
 ```
 
 Run from the application directory, or use the full path to the entry file.
@@ -35,15 +37,22 @@ Run from the application directory, or use the full path to the entry file.
 | Option | Description |
 | --- | --- |
 | `--files` | Show a per-file table before the language summary. |
-| `--json` | Print the report as JSON instead of a text table. |
-| `--languages LIST` | Only count comma-separated languages. Names, extensions, and common aliases all work, such as `rust,python`, `rs,py`, or `csharp`. |
-| `--exclude LIST` | Skip comma-separated file or directory names or path fragments. |
+| `-j`, `--json` | Print the report as JSON instead of a text table. |
+| `-o`, `--output FORMAT` | Select `text` or `json` output. Both `--output json` and `--output=json` work. |
+| `-l`, `--languages LIST` | Only count comma-separated languages. Names, extensions, and common aliases all work, such as `rust,python`, `rs,py`, or `csharp`. |
+| `-t`, `--type LIST` | Alias for `--languages`, for compatibility with established statistics tools. |
+| `-e`, `--exclude LIST` | Skip comma-separated file or directory names or path fragments. |
 | `--hidden` | Include hidden files and directories. |
 | `--no-ignore` | Include default ignored directories such as `node_modules`, `target`, and `vendor`. |
-| `--sort FIELD` | Sort by `files`, `lines`, `code`, `comments`, `blanks`, or `name`. |
+| `--sort FIELD` | Sort by `files`, `lines`, `code`, `comments`, `blanks`, or `name`. Both `--sort FIELD` and `--sort=FIELD` work. |
+| `--sort-by FIELD` | Alias for `--sort`. |
 | `--asc`, `--desc` | Choose ascending or descending order. |
 | `-h`, `--help` | Show help text. |
-| `-V`, `--version` | Show the version. |
+| `-V`, `-v`, `--version` | Show the version. |
+
+Unknown options, unknown sort fields, unknown output formats, and options that
+are missing their value are reported as option errors instead of silently
+producing a different report.
 
 Paths default to the current directory. Directories are scanned recursively.
 Explicitly named files are always counted, even when they are hidden or match
@@ -71,30 +80,38 @@ accept both `//` and `/* ... */` comments.
 ## Robustness
 
 The walker keeps a resolved-ancestor guard, ancestor directory-listing
-signatures, a maximum depth, and a hard total-directory budget, so a directory
-cycle or alias cannot cause unbounded recursion or traversal. Directories
-already visited through another path are counted once, and unreadable paths are
-reported as errors without aborting the run. Shadow-module comparisons enforce
-the same read limit and use a shared total-frame budget, so a crafted tree
-cannot make alias detection read or recurse without bound. Sorted path lists and
-binary-searched resolved-path sets avoid quadratic duplicate scans on large
-trees. Both LF, CRLF, and legacy CR-only line endings are normalised before
-counting, and a UTF-8 byte order mark is ignored. Binary files containing NUL
-bytes are skipped, and a post-read byte cap rejects files larger than 8 MiB
-before they are split into lines. Text output and JSON replace Unicode `Cc`/`Cf`
-controls, bidi overrides and isolates, and line/paragraph separators in file
-paths and error messages so filenames cannot spoof, reflow, or inject terminal
-rows. Numeric columns widen to fit their values instead of truncating counts.
-Output and JSON remain deterministic across runs.
+signatures confirmed by a bounded content comparison, a maximum depth, and a
+hard total-directory budget, so a directory cycle cannot cause unbounded
+recursion or traversal. A listing signature is only treated as a cycle when the
+corresponding ancestor and descendant also compare equal by content, so two
+different directories that happen to contain the same names are still walked.
+Files reached through more than one lexical path are deduplicated by resolved
+path before counting, and unreadable paths are reported as errors without
+aborting the run. Shadow-module comparisons enforce the same read limit and use
+a shared total-frame budget, so a crafted tree cannot make alias detection read
+or recurse without bound. Sorted path lists and text-buffered accumulation keep
+large trees and result sets from degenerating into cubic or quadratic scans.
+Both LF, CRLF, and legacy CR-only line endings are normalised before counting,
+and a UTF-8 byte order mark is ignored. Binary files containing NUL bytes are
+skipped, and a post-read byte cap rejects files larger than 8 MiB before they
+are split into lines. Text output and JSON replace Unicode `Cc`/`Cf` controls,
+bidi overrides and isolates, and line/paragraph separators in file paths and
+error messages so filenames cannot spoof, reflow, or inject terminal rows.
+Numeric columns widen to fit their values instead of truncating counts. Output
+and JSON remain deterministic across runs.
 
 Redblue does not expose `stat`, `lstat`, `readlink`, `realpath`, streaming, or
 size-inspection calls, so cycle detection relies on the lexically resolved path
-plus ancestor listing signatures. Two distinct paths to the same directory
-through hardlinks or unresolved filesystem links can still be counted
-separately, and special files such as FIFOs cannot be distinguished from
-regular files; see `docs/ledger/app-tokei.md`. Because the whole file is read
-before the size cap is applied, a very large regular file or a link to an
-endless device can still consume memory or block before the guard runs.
+plus ancestor listing signatures and bounded content comparison. **A symlink
+inside a target directory can point outside the requested root, causing the
+walker to read and count arbitrary files outside that tree.** The tool cannot
+resolve, reject, or confine such links; run it only on trees whose symlinks you
+trust. Two distinct paths to the same directory through hardlinks or unresolved
+filesystem links can still be counted separately, and special files such as
+FIFOs cannot be distinguished from regular files; see
+`docs/ledger/app-tokei.md`. Because the whole file is read before the size cap
+is applied, a very large regular file or a link to an endless device can still
+consume memory or block before the guard runs.
 
 ## Development
 
