@@ -1,0 +1,4 @@
+[package]
+name = "app-jq"
+version = "0.1.0"
+description = "Streaming jq-compatible JSON query engine with slurp, raw output and null-safe pipelines"
