@@ -87,21 +87,38 @@ rb run src/pass_manager.rb --file vault.json --password master add github alice 
 rb run src/pass_manager.rb --file vault.json --password master list
 rb run src/pass_manager.rb --file vault.json --password master get github
 rb run src/pass_manager.rb --file vault.json --password master passwd --new-password better
+rb run src/pass_manager.rb --file vault.json --password master search github
+rb run src/pass_manager.rb --file vault.json --password master duplicate github github-backup
+rb run src/pass_manager.rb --file vault.json --password master audit
 rb run src/pass_manager.rb generate 20 --seed 42
 ```
 
-Commands: `init`, `check`, `add`, `get`, `list`, `remove`, `rename`, `update`,
-`passwd`, `stats`, `export`, `generate`, `backup`, `recover`, `version`, and
-`help`. Global flags include `--file`, `--password`, `--new-password`, `--json`,
-`--quiet`, `--no-lock`, `--dry-run`, `--force`, `--iterations`, `--seed`,
-`--length`, `--notes`, `--username`, `--secret`, and `--` for literal
-dash-prefixed arguments. The default vault is `.pass_manager.vault.json`.
-Passwords are limited to 4096 characters and `--iterations` accepts 1 through
-4096. Recovery can be authenticated explicitly:
+Commands: `init`, `check`, `add`, `get`, `list`, `search`, `duplicate`,
+`remove`, `rename`, `update`, `passwd`, `stats`, `audit`, `export`, `generate`,
+`backup`, `recover`, `restore`, `version`, and `help`. Global flags include
+`--file`, `--password`, `--password-file`, `--new-password`,
+`--new-password-file`, `--json`, `--quiet`, `--no-lock`, `--dry-run`, `--force`,
+`--iterations`, `--seed`, `--length`, `--notes`, `--username`, `--secret`, and
+`--` for literal dash-prefixed arguments. The default vault is
+`.pass_manager.vault.json`. Passwords are limited to 4096 characters and
+`--iterations` accepts 1 through 4096.
+
+`search TEXT` matches case-insensitively against entry names, usernames, and
+notes without returning secrets. `duplicate OLD NEW` copies an entry under a new
+label. `audit` reports weak passwords and reused groups by name only, never by
+value. `restore [FILE]` replaces the vault from `FILE` (default `VAULT.bak`) and
+requires `--force` when the current vault is still valid; it validates the
+source and, when `--password` is supplied, authenticates every entry first.
+
+Recovery can be authenticated explicitly:
 
 ```sh
 rb run src/pass_manager.rb --file vault.json --password master recover
 ```
+
+`--password-file` and `--new-password-file` read a password from a file after
+stripping trailing line endings, which keeps the secret out of process
+arguments. Supplying both a literal password flag and its file form is rejected.
 
 ## API
 
@@ -138,6 +155,16 @@ set vault to renamed.vault
 set listed to PassManager.vault_list(vault, "correct horse battery staple")
 say listed.entries
 
+set found to PassManager.vault_search(vault, "correct horse battery staple", "gitlab")
+say found.count
+
+set copied to PassManager.vault_duplicate(vault, "correct horse battery staple", "gitlab", "gitlab-backup")
+set vault to copied.vault
+
+set audit to PassManager.vault_audit(vault, "correct horse battery staple")
+say audit.weak_count
+say audit.reused_count
+
 set removed to PassManager.vault_remove(vault, "correct horse battery staple", "gitlab")
 set vault to removed.vault
 ```
@@ -164,13 +191,20 @@ set checked_recovery to PassManager.load_vault_with_recovery_auth("vault.json", 
 if checked_recovery.ok is yes then
     say checked_recovery.source
 end
+
+set restored to PassManager.restore_vault_file("vault.json.bak", "vault.json", "master")
+say restored.ok
 ```
 
-Generate passwords:
+Generate passwords and inspect their strength:
 
 ```redblue
 set generated to PassManager.generate_password(20, 42)
 say generated.password
+
+set strength to PassManager.password_strength(generated.password)
+say strength.bits
+say strength.label
 
 set options to {lowercase: yes, uppercase: yes, digits: yes, symbols: no}
 set readable to PassManager.generate_password_with_options(16, options, 42)
@@ -198,4 +232,7 @@ rotation, atomic file save/load integration, schema validation, backup and
 corruption recovery, cooperative locks, CLI workflows, dry runs, malformed
 inputs, integrity and authenticated recovery, output sanitisation, seed
 separation, nonce and salt freshness, and password-generator bounds and
-classes.
+classes. Slice 2 tests also cover case-insensitive search, entry duplication,
+password strength scoring, weak/reused-password audits, password files,
+explicit restore with `--force` and dry-run, malformed decrypted entries,
+directory and device-path rejection, and the new CLI commands.

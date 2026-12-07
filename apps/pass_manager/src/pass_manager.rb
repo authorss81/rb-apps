@@ -13,6 +13,10 @@ module PassManager
     constant MAX_TOKEN_CHARS to 1048576
     constant MIN_TOKEN_BYTES to 48
     constant MAX_ENTRIES to 100000
+    constant MAX_LABEL_CHARS to 1024
+    constant MAX_MASTER_PASSWORD_CHARS to 4096
+    constant WEAK_BITS to 60
+    constant STRONG_BITS to 80
     to xor_byte(xb_a, xb_b)
         set xb_result to 0
         set xb_bit to 1
@@ -76,23 +80,58 @@ module PassManager
         end
         give back yes
     end
+    to control_sequence_length(csl_bytes, csl_index)
+        if csl_index < 0 or csl_index >= length(csl_bytes) then
+            give back 0
+        end
+        set csl_byte to csl_bytes[csl_index]
+        if csl_byte < 32 or csl_byte is 127 then
+            give back 1
+        end
+        if csl_byte is 194 and csl_index + 1 < length(csl_bytes) then
+            set csl_next to csl_bytes[csl_index + 1]
+            if csl_next >= 128 and csl_next <= 159 then
+                give back 2
+            end
+        end
+        if csl_byte is 226 and csl_index + 2 < length(csl_bytes) then
+            set csl_mid to csl_bytes[csl_index + 1]
+            set csl_last to csl_bytes[csl_index + 2]
+            if csl_mid is 128 then
+                if csl_last is 139 or csl_last is 142 or csl_last is 143 or csl_last is 168 or csl_last is 169 then
+                    give back 3
+                end
+                if csl_last >= 170 and csl_last <= 174 then
+                    give back 3
+                end
+            end
+            if csl_mid is 129 and csl_last >= 166 and csl_last <= 169 then
+                give back 3
+            end
+        end
+        if csl_byte is 239 and csl_index + 2 < length(csl_bytes) then
+            if csl_bytes[csl_index + 1] is 187 and csl_bytes[csl_index + 2] is 191 then
+                give back 3
+            end
+        end
+        if csl_byte is 216 and csl_index + 1 < length(csl_bytes) then
+            if csl_bytes[csl_index + 1] is 156 then
+                give back 2
+            end
+        end
+        give back 0
+    end
     to char_has_control(ch_value)
         if not is_text(ch_value) then
             give back no
         end
-        for each ch_byte in bytes.from_text(ch_value)
-            if ch_byte < 32 then
+        set ch_bytes to bytes.from_text(ch_value)
+        set ch_index to 0
+        while ch_index < length(ch_bytes)
+            if control_sequence_length(ch_bytes, ch_index) is not 0 then
                 give back yes
             end
-            if ch_byte is 127 then
-                give back yes
-            end
-        end
-        if ch_value is bytes.text([226, 128, 168]) then
-            give back yes
-        end
-        if ch_value is bytes.text([226, 128, 169]) then
-            give back yes
+            set ch_index to ch_index + 1
         end
         give back no
     end
@@ -100,9 +139,10 @@ module PassManager
         if not is_text(value) then
             give back no
         end
+        set hc_bytes to bytes.from_text(value)
         set hc_index to 0
-        while hc_index < length(value)
-            if char_has_control(text.slice(value, hc_index, 1)) is yes then
+        while hc_index < length(hc_bytes)
+            if control_sequence_length(hc_bytes, hc_index) is not 0 then
                 give back yes
             end
             set hc_index to hc_index + 1
@@ -113,47 +153,89 @@ module PassManager
         if not is_text(value) then
             give back to_text(value)
         end
-        set st_out to ""
+        set st_bytes to bytes.from_text(value)
+        set st_out to []
         set st_index to 0
-        while st_index < length(value)
-            set st_char to text.slice(value, st_index, 1)
-            if char_has_control(st_char) is yes then
-                set st_out to st_out + "?"
+        while st_index < length(st_bytes)
+            set st_skip to control_sequence_length(st_bytes, st_index)
+            if st_skip is 0 then
+                append("st_out", st_bytes[st_index])
+                set st_index to st_index + 1
             else
-                set st_out to st_out + st_char
+                append("st_out", 63)
+                set st_index to st_index + st_skip
             end
-            set st_index to st_index + 1
         end
-        give back st_out
+        give back bytes.text(st_out)
+    end
+    to sanitize_display_text(value)
+        if not is_text(value) then
+            give back to_text(value)
+        end
+        set sdt_bytes to bytes.from_text(value)
+        set sdt_out to []
+        set sdt_index to 0
+        while sdt_index < length(sdt_bytes)
+            set sdt_skip to control_sequence_length(sdt_bytes, sdt_index)
+            if sdt_skip is 0 then
+                append("sdt_out", sdt_bytes[sdt_index])
+                set sdt_index to sdt_index + 1
+            else
+                if sdt_skip is 1 and (sdt_bytes[sdt_index] is 10 or sdt_bytes[sdt_index] is 13) then
+                    append("sdt_out", sdt_bytes[sdt_index])
+                else
+                    append("sdt_out", 63)
+                end
+                set sdt_index to sdt_index + sdt_skip
+            end
+        end
+        give back bytes.text(sdt_out)
+    end
+    to is_base64_byte(ibb)
+        if ibb >= 65 and ibb <= 90 then
+            give back yes
+        end
+        if ibb >= 97 and ibb <= 122 then
+            give back yes
+        end
+        if ibb >= 48 and ibb <= 57 then
+            give back yes
+        end
+        if ibb is 43 or ibb is 47 then
+            give back yes
+        end
+        give back no
     end
     to is_base64_text(value)
         if not is_text(value) then
             give back no
         end
         set ib_clean to trim(value)
-        if length(ib_clean) is 0 then
+        set ib_bytes to bytes.from_text(ib_clean)
+        set ib_length to length(ib_bytes)
+        if ib_length is 0 then
             give back no
         end
-        if length(ib_clean) % 4 is not 0 then
+        if ib_length % 4 is not 0 then
             give back no
         end
         set ib_padding to 0
         set ib_index to 0
-        while ib_index < length(ib_clean)
-            set ib_char to text.slice(ib_clean, ib_index, 1)
-            if ib_char is "=" then
+        while ib_index < ib_length
+            set ib_char to ib_bytes[ib_index]
+            if ib_char is 61 then
                 set ib_padding to ib_padding + 1
                 if ib_padding > 2 then
                     give back no
                 end
-                if ib_index < length(ib_clean) - 2 then
+                if ib_index < ib_length - 2 then
                     give back no
                 end
             else
                 if ib_padding > 0 then
                     give back no
                 end
-                if contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", ib_char) is no then
+                if is_base64_byte(ib_char) is no then
                     give back no
                 end
             end
@@ -203,6 +285,9 @@ module PassManager
         end
         if trim(entry.name) is "" then
             give back "entry name is required"
+        end
+        if length(entry.name) > MAX_LABEL_CHARS then
+            give back "entry name is too long"
         end
         if has_control_text(entry.name) is yes then
             give back "entry name must not contain control characters"
@@ -284,11 +369,11 @@ module PassManager
             if trim(vs_entry.label) is "" then
                 give back {ok: no, kind: "schema", error: "entry " + to_text(vs_index) + ": label is required", vault: nothing}
             end
+            if length(vs_entry.label) > MAX_LABEL_CHARS then
+                give back {ok: no, kind: "schema", error: "entry " + to_text(vs_index) + ": label is too long", vault: nothing}
+            end
             if has_control_text(vs_entry.label) is yes then
                 give back {ok: no, kind: "schema", error: "entry " + to_text(vs_index) + ": label must not contain control characters", vault: nothing}
-            end
-            if vs_entry.label is in vs_labels then
-                give back {ok: no, kind: "schema", error: "duplicate entry label: " + sanitize_text(vs_entry.label), vault: nothing}
             end
             if not is_text(vs_entry.blob) then
                 give back {ok: no, kind: "schema", error: "entry " + to_text(vs_index) + ": blob is required", vault: nothing}
@@ -303,6 +388,14 @@ module PassManager
             set vs_labels to push(vs_labels, vs_entry.label)
             append("vs_entries", {label: vs_entry.label, blob: vs_entry.blob})
             set vs_index to vs_index + 1
+        end
+        set vs_sorted_labels to sort(vs_labels)
+        set vs_label_index to 1
+        while vs_label_index < length(vs_sorted_labels)
+            if vs_sorted_labels[vs_label_index] is vs_sorted_labels[vs_label_index - 1] then
+                give back {ok: no, kind: "schema", error: "duplicate entry label: " + sanitize_text(vs_sorted_labels[vs_label_index]), vault: nothing}
+            end
+            set vs_label_index to vs_label_index + 1
         end
         set vs_vault to {version: raw.version, salt: raw.salt, iterations: raw.iterations, check: raw.check, entries: vs_entries}
         if "integrity" is in keys(raw) then
@@ -393,7 +486,7 @@ module PassManager
             give back []
         end
         set rb_count to floor(count)
-        if rb_count < 0 then
+        if rb_count < 0 or rb_count > MAX_TOKEN_CHARS then
             give back []
         end
         set rb_out to []
@@ -418,6 +511,12 @@ module PassManager
         give back seal_with_nonce(se_key_hex, se_plaintext, hex.encode(fresh_nonce()))
     end
     to open(op_key_hex, op_token)
+        if not is_text(op_token) then
+            give back {ok: no, error: "token must be text"}
+        end
+        if length(op_token) > MAX_TOKEN_CHARS then
+            give back {ok: no, error: "token is too large"}
+        end
         set op_key to []
         try
             set op_key to hex.decode(op_key_hex)
@@ -482,6 +581,9 @@ module PassManager
         give back new_vault_with_salt(nw_password, hex.encode(fresh_nonce()), DEFAULT_ITERATIONS)
     end
     to check_vault(ck_vault, ck_password)
+        if not is_text(ck_password) then
+            give back {ok: no, error: "master password must be text"}
+        end
         set ck_shape to vault_shape(ck_vault)
         if ck_shape.ok is no then
             give back {ok: no, error: "invalid vault: " + ck_shape.error}
@@ -512,10 +614,46 @@ module PassManager
         end
         give back no
     end
+    to parse_entry_blob(key_hex, blob, label)
+        set peb_opened to open(key_hex, blob)
+        if peb_opened.ok is no then
+            give back {ok: no, error: "entry is corrupted: " + sanitize_text(label)}
+        end
+        set peb_entry to nothing
+        try
+            set peb_entry to json.parse(peb_opened.value)
+        catch error
+            give back {ok: no, error: "entry is corrupted: " + sanitize_text(label)}
+        end
+        if not is_record(peb_entry) then
+            give back {ok: no, error: "entry is corrupted: " + sanitize_text(label)}
+        end
+        set peb_problem to entry_shape_error(peb_entry)
+        if peb_problem is not "" then
+            give back {ok: no, error: "entry is corrupted: " + sanitize_text(label)}
+        end
+        if peb_entry.name is not label then
+            give back {ok: no, error: "entry label does not match its contents: " + sanitize_text(label)}
+        end
+        give back {ok: yes, entry: peb_entry}
+    end
+    to entries_parse_error(key_hex, entries)
+        for each epe_item in entries
+            set epe_parsed to parse_entry_blob(key_hex, epe_item.blob, epe_item.label)
+            if epe_parsed.ok is no then
+                give back epe_parsed.error
+            end
+        end
+        give back ""
+    end
     to vault_add(va_vault, va_password, va_entry)
         set va_checked to check_vault(va_vault, va_password)
         if va_checked.ok is no then
             give back va_checked
+        end
+        set va_entries_error to entries_parse_error(va_checked.key, va_vault.entries)
+        if va_entries_error is not "" then
+            give back {ok: no, error: va_entries_error}
         end
         set va_problem to entry_shape_error(va_entry)
         if va_problem is not "" then
@@ -523,6 +661,9 @@ module PassManager
         end
         if vault_has(va_vault, va_entry.name) then
             give back {ok: no, error: "entry already exists: " + sanitize_text(va_entry.name)}
+        end
+        if length(va_vault.entries) >= MAX_ENTRIES then
+            give back {ok: no, error: "vault has too many entries"}
         end
         set va_updated to copy_vault(va_vault)
         set va_entries to []
@@ -540,11 +681,11 @@ module PassManager
         end
         for each vg_entry in vg_vault.entries
             if vg_entry.label is vg_name then
-                set vg_opened to open(vg_checked.key, vg_entry.blob)
-                if vg_opened.ok is no then
-                    give back {ok: no, error: "entry is corrupted: " + sanitize_text(vg_name)}
+                set vg_parsed to parse_entry_blob(vg_checked.key, vg_entry.blob, vg_entry.label)
+                if vg_parsed.ok is no then
+                    give back vg_parsed
                 end
-                give back {ok: yes, entry: json.parse(vg_opened.value)}
+                give back vg_parsed
             end
         end
         give back {ok: no, error: "entry not found: " + sanitize_text(vg_name)}
@@ -553,6 +694,10 @@ module PassManager
         set vr_checked to check_vault(vr_vault, vr_password)
         if vr_checked.ok is no then
             give back vr_checked
+        end
+        set vr_entries_error to entries_parse_error(vr_checked.key, vr_vault.entries)
+        if vr_entries_error is not "" then
+            give back {ok: no, error: vr_entries_error}
         end
         set vr_entries to []
         set vr_removed to no
@@ -577,11 +722,11 @@ module PassManager
         end
         set vl_entries to []
         for each vl_item in vl_vault.entries
-            set vl_opened to open(vl_checked.key, vl_item.blob)
-            if vl_opened.ok is no then
-                give back {ok: no, error: "entry is corrupted: " + sanitize_text(vl_item.label)}
+            set vl_parsed to parse_entry_blob(vl_checked.key, vl_item.blob, vl_item.label)
+            if vl_parsed.ok is no then
+                give back vl_parsed
             end
-            append("vl_entries", json.parse(vl_opened.value))
+            append("vl_entries", vl_parsed.entry)
         end
         give back {ok: yes, entries: sort(vl_entries, "name")}
     end
@@ -589,6 +734,10 @@ module PassManager
         set vrn_checked to check_vault(vrn_vault, vrn_password)
         if vrn_checked.ok is no then
             give back vrn_checked
+        end
+        set vrn_entries_error to entries_parse_error(vrn_checked.key, vrn_vault.entries)
+        if vrn_entries_error is not "" then
+            give back {ok: no, error: vrn_entries_error}
         end
         if is_blank_text(vrn_old_name) then
             give back {ok: no, error: "entry name is required"}
@@ -604,11 +753,11 @@ module PassManager
         set vrn_renamed to nothing
         for each vrn_item in vrn_vault.entries
             if vrn_item.label is vrn_old_name then
-                set vrn_opened to open(vrn_checked.key, vrn_item.blob)
-                if vrn_opened.ok is no then
-                    give back {ok: no, error: "entry is corrupted: " + sanitize_text(vrn_item.label)}
+                set vrn_parsed to parse_entry_blob(vrn_checked.key, vrn_item.blob, vrn_item.label)
+                if vrn_parsed.ok is no then
+                    give back vrn_parsed
                 end
-                set vrn_entry to json.parse(vrn_opened.value)
+                set vrn_entry to vrn_parsed.entry
                 set vrn_entry.name to vrn_new_name
                 set vrn_problem to entry_shape_error(vrn_entry)
                 if vrn_problem is not "" then
@@ -633,6 +782,10 @@ module PassManager
         if vu_checked.ok is no then
             give back vu_checked
         end
+        set vu_entries_error to entries_parse_error(vu_checked.key, vu_vault.entries)
+        if vu_entries_error is not "" then
+            give back {ok: no, error: vu_entries_error}
+        end
         if is_blank_text(vu_name) then
             give back {ok: no, error: "entry name is required"}
         end
@@ -644,11 +797,11 @@ module PassManager
         set vu_updated_entry to nothing
         for each vu_item in vu_vault.entries
             if vu_item.label is vu_name then
-                set vu_opened to open(vu_checked.key, vu_item.blob)
-                if vu_opened.ok is no then
-                    give back {ok: no, error: "entry is corrupted: " + sanitize_text(vu_item.label)}
+                set vu_parsed to parse_entry_blob(vu_checked.key, vu_item.blob, vu_item.label)
+                if vu_parsed.ok is no then
+                    give back vu_parsed
                 end
-                set vu_entry to json.parse(vu_opened.value)
+                set vu_entry to vu_parsed.entry
                 if "username" is in keys(vu_fields) then
                     if not is_text(vu_fields.username) then
                         give back {ok: no, error: "entry username must be text"}
@@ -699,7 +852,262 @@ module PassManager
         end
         give back {ok: yes, entries: ve_listed.entries, count: length(ve_listed.entries)}
     end
+    to list_with(lw_items, lw_index, lw_value)
+        set lw_out to []
+        set lw_i to 0
+        while lw_i < length(lw_items)
+            if lw_i is lw_index then
+                append("lw_out", lw_value)
+            else
+                append("lw_out", lw_items[lw_i])
+            end
+            set lw_i to lw_i + 1
+        end
+        give back lw_out
+    end
+    to entry_matches_search(entry, needle)
+        if not is_record(entry) then
+            give back no
+        end
+        if contains(lowercase(entry.name), needle) is yes then
+            give back yes
+        end
+        if "username" is in keys(entry) then
+            if is_text(entry.username) then
+                if contains(lowercase(entry.username), needle) is yes then
+                    give back yes
+                end
+            end
+        end
+        if "notes" is in keys(entry) then
+            if is_text(entry.notes) then
+                if contains(lowercase(entry.notes), needle) is yes then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+    to vault_search(search_vault, search_password, query)
+        if not is_text(query) then
+            give back {ok: no, error: "search query is required"}
+        end
+        set vs_needle to lowercase(trim(query))
+        if vs_needle is "" then
+            give back {ok: no, error: "search query is required"}
+        end
+        set vs_listed to vault_list(search_vault, search_password)
+        if vs_listed.ok is no then
+            give back vs_listed
+        end
+        set vs_matches to []
+        for each vs_entry in vs_listed.entries
+            if entry_matches_search(vs_entry, vs_needle) is yes then
+                append("vs_matches", vs_entry)
+            end
+        end
+        give back {ok: yes, entries: vs_matches, count: length(vs_matches)}
+    end
+    to password_class_counts(value)
+        set pcc_lower to no
+        set pcc_upper to no
+        set pcc_digit to no
+        set pcc_symbol to no
+        set pcc_other to no
+        set pcc_index to 0
+        while pcc_index < length(value)
+            set pcc_char to text.slice(value, pcc_index, 1)
+            if contains("abcdefghijklmnopqrstuvwxyz", pcc_char) then
+                set pcc_lower to yes
+            else if contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", pcc_char) then
+                set pcc_upper to yes
+            else if contains("0123456789", pcc_char) then
+                set pcc_digit to yes
+            else if contains("!@#$%^&*()-_=+[]{};:,.<>?", pcc_char) then
+                set pcc_symbol to yes
+            else
+                set pcc_other to yes
+            end
+            set pcc_index to pcc_index + 1
+        end
+        give back {lowercase: pcc_lower, uppercase: pcc_upper, digits: pcc_digit, symbols: pcc_symbol, other: pcc_other}
+    end
+    to password_pool_size(counts)
+        set pps_size to 0
+        if counts.lowercase is yes then
+            set pps_size to pps_size + 26
+        end
+        if counts.uppercase is yes then
+            set pps_size to pps_size + 26
+        end
+        if counts.digits is yes then
+            set pps_size to pps_size + 10
+        end
+        if counts.symbols is yes then
+            set pps_size to pps_size + 31
+        end
+        if counts.other is yes then
+            set pps_size to pps_size + 10
+        end
+        give back pps_size
+    end
+    to pool_bits(pool)
+        if pool >= 94 then
+            give back 6.55
+        end
+        if pool >= 72 then
+            give back 6.17
+        end
+        if pool >= 62 then
+            give back 5.95
+        end
+        if pool >= 52 then
+            give back 5.7
+        end
+        if pool >= 36 then
+            give back 5.17
+        end
+        if pool >= 30 then
+            give back 4.95
+        end
+        if pool >= 26 then
+            give back 4.7
+        end
+        if pool >= 10 then
+            give back 3.32
+        end
+        if pool >= 2 then
+            give back 1
+        end
+        give back 0
+    end
+    to password_strength(value)
+        if not is_text(value) then
+            give back {ok: no, error: "password must be text"}
+        end
+        set ps_classes to password_class_counts(value)
+        set ps_pool to password_pool_size(ps_classes)
+        set ps_bits to floor(length(value) * pool_bits(ps_pool))
+        set ps_label to "very weak"
+        if length(value) is 0 then
+            set ps_label to "empty"
+        else if ps_bits >= STRONG_BITS then
+            set ps_label to "very strong"
+        else if ps_bits >= WEAK_BITS then
+            set ps_label to "strong"
+        else if ps_bits >= 36 then
+            set ps_label to "moderate"
+        else if ps_bits >= 28 then
+            set ps_label to "weak"
+        end
+        set ps_weak to no
+        if ps_bits < WEAK_BITS or length(value) < 8 then
+            set ps_weak to yes
+        end
+        give back {ok: yes, length: length(value), pool: ps_pool, bits: ps_bits, classes: ps_classes, label: ps_label, weak: ps_weak}
+    end
+    to vault_audit(audit_vault, audit_password)
+        set va_exported to vault_export(audit_vault, audit_password)
+        if va_exported.ok is no then
+            give back va_exported
+        end
+        set va_pairs to []
+        set va_weak to []
+        for each va_entry in va_exported.entries
+            set va_secret to ""
+            if "password" is in keys(va_entry) then
+                if is_text(va_entry.password) then
+                    set va_secret to va_entry.password
+                end
+            end
+            set va_strength to password_strength(va_secret)
+            if va_strength.weak is yes then
+                append("va_weak", {name: sanitize_text(va_entry.name), bits: va_strength.bits, label: va_strength.label})
+            end
+            if va_secret is not "" then
+                append("va_pairs", {key: hash.sha256(va_secret), name: sanitize_text(va_entry.name)})
+            end
+        end
+        set va_pairs to sort(va_pairs, "key")
+        set va_groups to []
+        for each va_pair in va_pairs
+            if length(va_groups) is 0 then
+                append("va_groups", {key: va_pair.key, names: [va_pair.name]})
+            else
+                set va_group_index to length(va_groups) - 1
+                if va_groups[va_group_index].key is va_pair.key then
+                    set va_names to push(va_groups[va_group_index].names, va_pair.name)
+                    set va_groups to list_with(va_groups, va_group_index, {key: va_pair.key, names: va_names})
+                else
+                    append("va_groups", {key: va_pair.key, names: [va_pair.name]})
+                end
+            end
+        end
+        set va_reused to []
+        for each va_group in va_groups
+            if length(va_group.names) > 1 then
+                append("va_reused", {names: va_group.names, count: length(va_group.names)})
+            end
+        end
+        give back {ok: yes, total: length(va_exported.entries), weak: va_weak, reused: va_reused, weak_count: length(va_weak), reused_count: length(va_reused)}
+    end
+    to vault_duplicate(dup_vault, dup_password, source_name, target_name)
+        if is_blank_text(source_name) then
+            give back {ok: no, error: "entry name is required"}
+        end
+        if is_blank_text(target_name) then
+            give back {ok: no, error: "new entry name is required"}
+        end
+        set dup_checked to check_vault(dup_vault, dup_password)
+        if dup_checked.ok is no then
+            give back dup_checked
+        end
+        set dup_entries_error to entries_parse_error(dup_checked.key, dup_vault.entries)
+        if dup_entries_error is not "" then
+            give back {ok: no, error: dup_entries_error}
+        end
+        if vault_has(dup_vault, target_name) then
+            give back {ok: no, error: "entry already exists: " + sanitize_text(target_name)}
+        end
+        set dup_found to no
+        set dup_entry to nothing
+        for each dup_item in dup_vault.entries
+            if dup_item.label is source_name then
+                set dup_parsed to parse_entry_blob(dup_checked.key, dup_item.blob, dup_item.label)
+                if dup_parsed.ok is no then
+                    give back dup_parsed
+                end
+                set dup_entry to dup_parsed.entry
+                set dup_found to yes
+            end
+        end
+        if dup_found is no then
+            give back {ok: no, error: "entry not found: " + sanitize_text(source_name)}
+        end
+        set dup_entry.name to target_name
+        set dup_problem to entry_shape_error(dup_entry)
+        if dup_problem is not "" then
+            give back {ok: no, error: dup_problem}
+        end
+        set dup_updated to copy_vault(dup_vault)
+        set dup_entries to []
+        for each dup_item in dup_updated.entries
+            append("dup_entries", dup_item)
+        end
+        append("dup_entries", {label: target_name, blob: seal(dup_checked.key, json.stringify(dup_entry))})
+        set dup_updated.entries to dup_entries
+        give back {ok: yes, vault: dup_updated, entry: dup_entry}
+    end
     to vault_change_password(vp_vault, vp_old_password, vp_new_password)
+        if not is_text(vp_new_password) then
+            give back {ok: no, error: "new master password must be text"}
+        end
+        if trim(vp_new_password) is "" then
+            give back {ok: no, error: "new master password must not be empty"}
+        end
+        if length(vp_new_password) > MAX_MASTER_PASSWORD_CHARS then
+            give back {ok: no, error: "new master password must not exceed " + to_text(MAX_MASTER_PASSWORD_CHARS) + " characters"}
+        end
         set vp_checked to check_vault(vp_vault, vp_old_password)
         if vp_checked.ok is no then
             give back vp_checked
@@ -708,11 +1116,11 @@ module PassManager
         set vp_new_key to derive_key(vp_new_password, vp_new_salt, vp_vault.iterations)
         set vp_entries to []
         for each vp_item in vp_vault.entries
-            set vp_opened to open(vp_checked.key, vp_item.blob)
-            if vp_opened.ok is no then
-                give back {ok: no, error: "entry is corrupted: " + sanitize_text(vp_item.label)}
+            set vp_parsed to parse_entry_blob(vp_checked.key, vp_item.blob, vp_item.label)
+            if vp_parsed.ok is no then
+                give back vp_parsed
             end
-            append("vp_entries", {label: vp_item.label, blob: seal(vp_new_key, vp_opened.value)})
+            append("vp_entries", {label: vp_item.label, blob: seal(vp_new_key, json.stringify(vp_parsed.entry))})
         end
         set vp_check to seal_with_nonce(vp_new_key, "pass_manager:vault:v1", hex.encode(fresh_nonce()))
         give back {ok: yes, vault: {version: 1, salt: vp_new_salt, iterations: vp_vault.iterations, check: vp_check, entries: vp_entries}}
@@ -1037,28 +1445,33 @@ module PassManager
         end
         give back {ok: no, vault: nothing, recovered: no, source: "", quarantine: lvwr_quarantine, backup: lvwr_backup_path, message: lvwr_primary.error}
     end
-    to vault_auth_error(va_vault, va_password)
-        set va_checked to check_vault(va_vault, va_password)
-        if va_checked.ok is no then
-            give back va_checked.error
+    to vault_auth_status(vas_vault, vas_password)
+        set vas_checked to check_vault(vas_vault, vas_password)
+        if vas_checked.ok is no then
+            give back {ok: no, key: "", error: vas_checked.error, kind: "password"}
         end
-        for each va_item in va_vault.entries
-            set va_opened to open(va_checked.key, va_item.blob)
-            if va_opened.ok is no then
-                give back "entry is corrupted: " + sanitize_text(va_item.label)
+        for each vas_item in vas_vault.entries
+            set vas_parsed to parse_entry_blob(vas_checked.key, vas_item.blob, vas_item.label)
+            if vas_parsed.ok is no then
+                give back {ok: no, key: "", error: vas_parsed.error, kind: "entry"}
             end
         end
-        give back ""
+        give back {ok: yes, key: vas_checked.key, error: "", kind: ""}
+    end
+    to vault_auth_error(va_vault, va_password)
+        give back vault_auth_status(va_vault, va_password).error
     end
     to load_vault_with_recovery_auth(path, password)
         set lva_primary to load_vault(path)
         set lva_primary_error to ""
         set lva_recoverable to no
+        set lva_backup_path to path + BACKUP_SUFFIX
         if lva_primary.ok is yes then
-            set lva_primary_error to vault_auth_error(lva_primary.vault, password)
-            if lva_primary_error is "" then
+            set lva_auth to vault_auth_status(lva_primary.vault, password)
+            if lva_auth.ok is yes then
                 give back {ok: yes, vault: lva_primary.vault, recovered: no, source: "primary", quarantine: "", backup: "", message: ""}
             end
+            set lva_primary_error to lva_auth.error
             set lva_recoverable to yes
         else
             set lva_primary_error to lva_primary.error
@@ -1066,7 +1479,6 @@ module PassManager
                 set lva_recoverable to yes
             end
         end
-        set lva_backup_path to path + BACKUP_SUFFIX
         if lva_recoverable is no then
             give back {ok: no, vault: nothing, recovered: no, source: "", quarantine: "", backup: lva_backup_path, message: lva_primary_error}
         end
@@ -1087,6 +1499,36 @@ module PassManager
             give back {ok: no, vault: nothing, recovered: no, source: "backup", quarantine: lva_quarantine, backup: lva_backup_path, message: "recovered a backup but cannot restore the vault: " + lva_restored.error}
         end
         give back {ok: yes, vault: lva_backup.vault, recovered: yes, source: "backup", quarantine: lva_quarantine, backup: lva_backup_path, message: "recovered from backup"}
+    end
+    to restore_vault_file(source, destination, password)
+        if is_blank_text(source) then
+            give back {ok: no, path: "", error: "no backup path given"}
+        end
+        if is_blank_text(destination) then
+            give back {ok: no, path: "", error: "no vault path given"}
+        end
+        if files.exists(source) is no then
+            give back {ok: no, path: "", error: "backup not found: " + source}
+        end
+        set rvf_loaded to load_vault(source)
+        if rvf_loaded.ok is no then
+            give back {ok: no, path: "", error: "cannot restore: " + rvf_loaded.error}
+        end
+        if password is not nothing then
+            if is_text(password) then
+                if trim(password) is not "" then
+                    set rvf_auth to vault_auth_error(rvf_loaded.vault, password)
+                    if rvf_auth is not "" then
+                        give back {ok: no, path: "", error: "cannot restore: " + rvf_auth}
+                    end
+                end
+            end
+        end
+        set rvf_saved to save_vault(rvf_loaded.vault, destination)
+        if rvf_saved.ok is no then
+            give back {ok: no, path: "", error: rvf_saved.error}
+        end
+        give back {ok: yes, path: destination, error: ""}
     end
     to default_lock_path(vault_path)
         if not is_text(vault_path) then
@@ -1252,7 +1694,13 @@ module PassManager
         give back {value: du_value, state: du_state}
     end
     to random_index(ri_state, ri_bound)
+        if not is_number(ri_bound) then
+            give back {value: 0, state: ri_state}
+        end
         if ri_bound <= 1 then
+            give back {value: 0, state: ri_state}
+        end
+        if ri_bound > 4294967296 then
             give back {value: 0, state: ri_state}
         end
         set ri_limit to floor(4294967296 / ri_bound) * ri_bound
@@ -1289,19 +1737,6 @@ module PassManager
             append("es_sets", "!@#$%^&*()-_=+[]{};:,.<>?")
         end
         give back es_sets
-    end
-    to list_with(lw_items, lw_index, lw_value)
-        set lw_out to []
-        set lw_i to 0
-        while lw_i < length(lw_items)
-            if lw_i is lw_index then
-                append("lw_out", lw_value)
-            else
-                append("lw_out", lw_items[lw_i])
-            end
-            set lw_i to lw_i + 1
-        end
-        give back lw_out
     end
     to shuffle_list(sh_items, sh_state)
         set sh_wrapped to []
@@ -1360,22 +1795,22 @@ module PassManager
         if gp_required > gp_length then
             set gp_required to gp_length
         end
-        set gp_used_positions to []
+        set gp_available to []
+        set gp_available_index to 0
+        while gp_available_index < gp_length
+            append("gp_available", gp_available_index)
+            set gp_available_index to gp_available_index + 1
+        end
         set gp_i to 0
         while gp_i < gp_required
             set gp_set_chars to text_chars(gp_sets[gp_i])
-            set gp_position to random_index(gp_state, gp_length)
+            set gp_position to random_index(gp_state, length(gp_available))
             set gp_state to gp_position.state
-            set gp_attempts to 0
-            while gp_position.value is in gp_used_positions and gp_attempts < gp_length
-                set gp_position to random_index(gp_state, gp_length)
-                set gp_state to gp_position.state
-                set gp_attempts to gp_attempts + 1
-            end
+            set gp_slot to gp_available[gp_position.value]
+            set gp_available to chain(take(gp_available, gp_position.value), skip(gp_available, gp_position.value + 1))
             set gp_choice to random_index(gp_state, length(gp_set_chars))
             set gp_state to gp_choice.state
-            set gp_chars to list_with(gp_chars, gp_position.value, gp_set_chars[gp_choice.value])
-            set gp_used_positions to push(gp_used_positions, gp_position.value)
+            set gp_chars to list_with(gp_chars, gp_slot, gp_set_chars[gp_choice.value])
             set gp_i to gp_i + 1
         end
         set gp_shuffled to shuffle_list(gp_chars, gp_state)
@@ -1392,9 +1827,10 @@ module PassManager
         if pir_clean is "" then
             give back {ok: no, value: 0, message: "expected a whole number"}
         end
-        set pir_length to length(pir_clean)
+        set pir_bytes to bytes.from_text(pir_clean)
+        set pir_length to length(pir_bytes)
         set pir_start to 0
-        if text.slice(pir_clean, 0, 1) is "-" then
+        if pir_bytes[0] is 45 then
             set pir_start to 1
             if pir_length is 1 then
                 give back {ok: no, value: 0, message: "expected a whole number"}
@@ -1402,8 +1838,8 @@ module PassManager
         end
         set pir_index to pir_start
         while pir_index < pir_length
-            set pir_char to text.slice(pir_clean, pir_index, 1)
-            if contains("0123456789", pir_char) is no then
+            set pir_byte to pir_bytes[pir_index]
+            if pir_byte < 48 or pir_byte > 57 then
                 give back {ok: no, value: 0, message: "expected a whole number"}
             end
             set pir_index to pir_index + 1
@@ -1422,6 +1858,59 @@ module PassManager
         end
         give back {ok: yes, value: pir_value, message: ""}
     end
+    to strip_line_endings(value)
+        if not is_text(value) then
+            give back value
+        end
+        set sle_bytes to bytes.from_text(value)
+        set sle_end to length(sle_bytes)
+        while sle_end > 0
+            set sle_byte to sle_bytes[sle_end - 1]
+            if sle_byte is 10 or sle_byte is 13 then
+                set sle_end to sle_end - 1
+            else
+                give back bytes.text(byte_slice(sle_bytes, 0, sle_end))
+            end
+        end
+        give back ""
+    end
+    to read_password_file(path, label)
+        if is_blank_text(path) then
+            give back {ok: no, value: "", message: label + " file path is required"}
+        end
+        set rpf_read to read_text_status(path)
+        if rpf_read.ok is no then
+            give back {ok: no, value: "", message: "cannot read " + label + " file: " + rpf_read.message}
+        end
+        set rpf_value to strip_line_endings(rpf_read.text)
+        if trim(rpf_value) is "" then
+            give back {ok: no, value: "", message: label + " file must not be empty"}
+        end
+        give back {ok: yes, value: rpf_value, message: ""}
+    end
+    to apply_password_files(options)
+        if options.password is not nothing and options.password_file is not nothing then
+            give back {ok: no, options: options, message: "use only one of --password and --password-file"}
+        end
+        if options.new_password is not nothing and options.new_password_file is not nothing then
+            give back {ok: no, options: options, message: "use only one of --new-password and --new-password-file"}
+        end
+        if options.password is nothing and options.password_file is not nothing then
+            set apf_password to read_password_file(options.password_file, "master password")
+            if apf_password.ok is no then
+                give back {ok: no, options: options, message: apf_password.message}
+            end
+            set options.password to apf_password.value
+        end
+        if options.new_password is nothing and options.new_password_file is not nothing then
+            set apf_new to read_password_file(options.new_password_file, "new master password")
+            if apf_new.ok is no then
+                give back {ok: no, options: options, message: apf_new.message}
+            end
+            set options.new_password to apf_new.value
+        end
+        give back {ok: yes, options: options, message: ""}
+    end
     to cli_password(options)
         if options.password is nothing then
             give back {ok: no, value: "", message: "master password is required (use --password)"}
@@ -1431,6 +1920,9 @@ module PassManager
         end
         if trim(options.password) is "" then
             give back {ok: no, value: "", message: "master password must not be empty"}
+        end
+        if length(options.password) > MAX_MASTER_PASSWORD_CHARS then
+            give back {ok: no, value: "", message: "master password must not exceed " + to_text(MAX_MASTER_PASSWORD_CHARS) + " characters"}
         end
         give back {ok: yes, value: options.password, message: ""}
     end
@@ -1455,7 +1947,7 @@ module PassManager
         give back ""
     end
     to usage()
-        give back "pass_manager - encrypted vault manager with a password generator\n\nUsage:\n  rb run src/pass_manager.rb [--file VAULT] [--password MASTER] <command> [options]\n\nCommands:\n  init                                Create a new vault (requires --password)\n  check                               Verify the master password\n  add NAME [USERNAME] [SECRET]        Add an entry (or use --username/--secret/--notes)\n  get NAME                            Show one entry\n  list                                List entry names\n  remove NAME                         Delete an entry\n  rename OLD NEW                      Rename an entry\n  update NAME [--username U] [--secret S] [--notes N]\n                                      Update selected entry fields\n  passwd [OLD] [NEW]                  Change the master password\n  stats                               Show the entry count\n  export                              Print all decrypted entries as JSON\n  generate LENGTH [SEED]              Generate a password\n  backup [FILE]                       Copy the vault to FILE or VAULT.bak\n  recover                             Restore VAULT.bak if the vault is corrupt\n  version                             Show the version\n  help                                Show this help\n\nGlobal options:\n  --file VAULT | -f VAULT            Use VAULT instead of .pass_manager.vault.json\n  --password MASTER | -p MASTER      Master password\n  --new-password NEW                 New master password for passwd\n  --json                             Machine-readable output for get/list/stats/export\n  --quiet | -q                       Suppress normal output\n  --no-lock                          Skip the cooperative vault lock\n  --dry-run                          Validate a mutation without saving the vault\n  --force                            Replace an existing vault on init\n  --iterations N                     PBKDF2-style rounds for init (default 4096, max 4096)\n  --seed N                           Deterministic seed for generate\n  --length N                         Alternate way to set generate length\n  --notes TEXT                       Entry notes\n  --username USER | -u USER          Entry username\n  --secret SECRET                    Entry password\n  --no-lowercase                     Disable lowercase characters in generate\n  --no-uppercase                     Disable uppercase characters in generate\n  --no-digits                        Disable digits in generate\n  --no-symbols                       Disable symbols in generate\n  --                                 End option parsing for literal dash arguments\n\nVault writes are atomic and guarded by a cooperative lock file, and the previous\nvault is kept as VAULT.bak for recovery. The default vault is\n.pass_manager.vault.json."
+        give back "pass_manager - encrypted vault manager with a password generator\n\nUsage:\n  rb run src/pass_manager.rb [--file VAULT] [--password MASTER] <command> [options]\n\nCommands:\n  init                                Create a new vault (requires --password)\n  check                               Verify the master password\n  add NAME [USERNAME] [SECRET]        Add an entry (or use --username/--secret/--notes)\n  get NAME                            Show one entry\n  list                                List entry names\n  search TEXT                         Search names, usernames, and notes\n  duplicate OLD NEW                   Copy an entry under a new name\n  remove NAME                         Delete an entry\n  rename OLD NEW                      Rename an entry\n  update NAME [--username U] [--secret S] [--notes N]\n                                      Update selected entry fields\n  passwd [OLD] [NEW]                  Change the master password\n  stats                               Show the entry count\n  audit                               Report weak and reused passwords\n  export                              Print all decrypted entries as JSON\n  generate LENGTH [SEED]              Generate a password\n  backup [FILE]                       Copy the vault to FILE or VAULT.bak\n  recover                             Restore VAULT.bak if the vault is corrupt\n  restore [FILE] [--force]            Restore FILE or VAULT.bak over the vault\n  version                             Show the version\n  help                                Show this help\n\nGlobal options:\n  --file VAULT | -f VAULT            Use VAULT instead of .pass_manager.vault.json\n  --password MASTER | -p MASTER      Master password\n  --password-file FILE               Read the master password from FILE\n  --new-password NEW                 New master password for passwd\n  --new-password-file FILE           Read the new master password from FILE\n  --json                             Machine-readable output for get/list/search/stats/audit/export\n  --quiet | -q                       Suppress normal output\n  --no-lock                          Skip the cooperative vault lock\n  --dry-run                          Validate a mutation without saving the vault\n  --force                            Replace an existing vault on init\n  --iterations N                     PBKDF2-style rounds for init (default 4096, max 4096)\n  --seed N                           Deterministic seed for generate\n  --length N                         Alternate way to set generate length\n  --notes TEXT                       Entry notes\n  --username USER | -u USER          Entry username\n  --secret SECRET                    Entry password\n  --no-lowercase                     Disable lowercase characters in generate\n  --no-uppercase                     Disable uppercase characters in generate\n  --no-digits                        Disable digits in generate\n  --no-symbols                       Disable symbols in generate\n  --                                 End option parsing for literal dash arguments\n\nVault writes are atomic and guarded by a cooperative lock file, and the previous\nvault is kept as VAULT.bak for recovery. The default vault is\n.pass_manager.vault.json."
     end
     to command_error(vault, message)
         give back {ok: no, vault: vault, output: "", changed: no, warnings: [], message: message}
@@ -1623,6 +2115,23 @@ module PassManager
         if length(arguments) > 2 then
             give back command_error(nothing, "too many arguments for backup")
         end
+        if options.dry_run is yes then
+            set hb_source to path
+            set hb_destination to path + BACKUP_SUFFIX
+            if length(arguments) > 1 then
+                set hb_destination to arguments[1]
+            end
+            if files.exists(hb_source) is no then
+                give back command_error(nothing, "vault not found: " + hb_source)
+            end
+            if path_is_directory(hb_source) is yes then
+                give back command_error(nothing, "cannot back up vault: path is a directory")
+            end
+            if path_is_special_device(hb_source) is yes then
+                give back command_error(nothing, "cannot back up vault: path is not a regular file")
+            end
+            give back command_success(nothing, "Would back up " + hb_source + " to " + hb_destination, no)
+        end
         set hb_result to nothing
         if length(arguments) > 1 then
             set hb_result to copy_vault_file(path, arguments[1])
@@ -1675,6 +2184,41 @@ module PassManager
         end
         give back command_success(hr_loaded.vault, "Vault is intact.", no)
     end
+    to handle_restore(path, arguments, options)
+        if length(arguments) > 2 then
+            give back command_error(nothing, "too many arguments for restore")
+        end
+        set hres_source to path + BACKUP_SUFFIX
+        if length(arguments) > 1 then
+            set hres_source to arguments[1]
+        end
+        set hres_primary to load_vault(path)
+        if hres_primary.ok is yes and options.force is no then
+            give back command_error(nothing, "vault is intact: " + path + " (use --force to restore over it)")
+        end
+        if options.dry_run is yes then
+            set hres_loaded to load_vault(hres_source)
+            if hres_loaded.ok is no then
+                give back command_error(nothing, "cannot restore: " + hres_loaded.error)
+            end
+            if options.password is not nothing then
+                if is_text(options.password) then
+                    if trim(options.password) is not "" then
+                        set hres_auth to vault_auth_error(hres_loaded.vault, options.password)
+                        if hres_auth is not "" then
+                            give back command_error(nothing, "cannot restore: " + hres_auth)
+                        end
+                    end
+                end
+            end
+            give back command_success(hres_loaded.vault, "Would restore vault from " + hres_source + " to " + path, no)
+        end
+        set hres_result to restore_vault_file(hres_source, path, options.password)
+        if hres_result.ok is no then
+            give back command_error(nothing, hres_result.error)
+        end
+        give back command_success(nothing, "Restored vault from " + hres_source + " to " + path, yes)
+    end
     to dispatch_loaded(vault, path, arguments, now, options)
         if length(arguments) is 0 then
             give back command_success(vault, usage(), no)
@@ -1715,6 +2259,26 @@ module PassManager
             end
             give back command_success(dl_added.vault, dl_output, yes)
         end
+        if dl_command is "duplicate" or dl_command is "copy" or dl_command is "clone" then
+            if length(arguments) is not 3 then
+                give back command_error(vault, "duplicate needs a source and a target entry name")
+            end
+            if options.literal is no then
+                set dl_dup_option_error to reject_option_tokens(arguments, 1, "duplicate")
+                if dl_dup_option_error is not "" then
+                    give back command_error(vault, dl_dup_option_error)
+                end
+            end
+            set dl_duplicated to vault_duplicate(vault, dl_password.value, arguments[1], arguments[2])
+            if dl_duplicated.ok is no then
+                give back command_error(vault, dl_duplicated.error)
+            end
+            set dl_output to "Duplicated entry: " + sanitize_text(arguments[1]) + " -> " + sanitize_text(arguments[2])
+            if options.json is yes then
+                set dl_output to json.stringify({ok: yes, source: arguments[1], name: arguments[2]})
+            end
+            give back command_success(dl_duplicated.vault, dl_output, yes)
+        end
         if dl_command is "get" or dl_command is "show" then
             if length(arguments) > 2 then
                 give back command_error(vault, "get takes one entry name")
@@ -1744,6 +2308,29 @@ module PassManager
                 give back command_success(vault, json.stringify(dl_listed.entries), no)
             end
             give back command_success(vault, join(entry_names(dl_listed.entries), "\n"), no)
+        end
+        if dl_command is "search" or dl_command is "find" then
+            if length(arguments) < 2 then
+                give back command_error(vault, "search needs some text")
+            end
+            if options.literal is no then
+                set dl_search_option_error to reject_option_tokens(arguments, 1, "search")
+                if dl_search_option_error is not "" then
+                    give back command_error(vault, dl_search_option_error)
+                end
+            end
+            set dl_query to trim(join(skip(arguments, 1), " "))
+            if dl_query is "" then
+                give back command_error(vault, "search needs some text")
+            end
+            set dl_searched to vault_search(vault, dl_password.value, dl_query)
+            if dl_searched.ok is no then
+                give back command_error(vault, dl_searched.error)
+            end
+            if options.json is yes then
+                give back command_success(vault, json.stringify(dl_searched.entries), no)
+            end
+            give back command_success(vault, join(entry_names(dl_searched.entries), "\n"), no)
         end
         if dl_command is "remove" or dl_command is "rm" then
             if length(arguments) > 2 then
@@ -1840,6 +2427,32 @@ module PassManager
             end
             give back command_success(vault, "Entries: " + to_text(dl_stats.count), no)
         end
+        if dl_command is "audit" then
+            if length(arguments) > 1 then
+                give back command_error(vault, "audit takes no arguments")
+            end
+            set dl_audit to vault_audit(vault, dl_password.value)
+            if dl_audit.ok is no then
+                give back command_error(vault, dl_audit.error)
+            end
+            if options.json is yes then
+                give back command_success(vault, json.stringify({total: dl_audit.total, weak_count: dl_audit.weak_count, reused_count: dl_audit.reused_count, weak: dl_audit.weak, reused: dl_audit.reused}), no)
+            end
+            set dl_audit_output to "Audit: " + to_text(dl_audit.total) + " entries, " + to_text(dl_audit.weak_count) + " weak, " + to_text(dl_audit.reused_count) + " reused groups"
+            if dl_audit.weak_count > 0 then
+                set dl_audit_output to dl_audit_output + "\nWeak passwords:"
+                for each dl_weak in dl_audit.weak
+                    set dl_audit_output to dl_audit_output + "\n  " + dl_weak.name + " (" + to_text(dl_weak.bits) + " bits, " + dl_weak.label + ")"
+                end
+            end
+            if dl_audit.reused_count > 0 then
+                set dl_audit_output to dl_audit_output + "\nReused passwords:"
+                for each dl_group in dl_audit.reused
+                    set dl_audit_output to dl_audit_output + "\n  " + join(dl_group.names, ", ")
+                end
+            end
+            give back command_success(vault, dl_audit_output, no)
+        end
         if dl_command is "export" then
             if length(arguments) > 1 then
                 give back command_error(vault, "export takes no arguments")
@@ -1853,7 +2466,7 @@ module PassManager
         give back command_error(vault, "unknown command: " + dl_command + "\n\n" + usage())
     end
     to default_cli_options()
-        give back {file: nothing, password: nothing, new_password: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes}
+        give back {file: nothing, password: nothing, password_file: nothing, new_password: nothing, new_password_file: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes}
     end
     to parse_cli_options(arguments)
         set pco_options to default_cli_options()
@@ -1887,6 +2500,24 @@ module PassManager
                 set pco_index to pco_index + 2
             else if starts_with(pco_token, "--new-password=") then
                 set pco_options.new_password to text.slice(pco_token, 15, length(pco_token) - 15)
+                set pco_index to pco_index + 1
+            else if pco_token is "--password-file" then
+                if pco_index + 1 >= length(arguments) then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: "--password-file needs a path."}
+                end
+                set pco_options.password_file to arguments[pco_index + 1]
+                set pco_index to pco_index + 2
+            else if starts_with(pco_token, "--password-file=") then
+                set pco_options.password_file to text.slice(pco_token, 16, length(pco_token) - 16)
+                set pco_index to pco_index + 1
+            else if pco_token is "--new-password-file" then
+                if pco_index + 1 >= length(arguments) then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: "--new-password-file needs a path."}
+                end
+                set pco_options.new_password_file to arguments[pco_index + 1]
+                set pco_index to pco_index + 2
+            else if starts_with(pco_token, "--new-password-file=") then
+                set pco_options.new_password_file to text.slice(pco_token, 20, length(pco_token) - 20)
                 set pco_index to pco_index + 1
             else if pco_token is "--iterations" then
                 if pco_index + 1 >= length(arguments) then
@@ -2027,6 +2658,9 @@ module PassManager
         if rcl_command is "recover" then
             give back handle_recover(path, arguments, options)
         end
+        if rcl_command is "restore" then
+            give back handle_restore(path, arguments, options)
+        end
         set rcl_loaded to load_vault_with_recovery(path)
         if rcl_loaded.ok is no then
             set rcl_message to rcl_loaded.message
@@ -2057,6 +2691,11 @@ module PassManager
         if is_blank_text(path) then
             give back {ok: no, vault: nothing, output: "", changed: no, warnings: [], message: "no vault path given"}
         end
+        set rcw_files to apply_password_files(options)
+        if rcw_files.ok is no then
+            give back {ok: no, vault: nothing, output: "", changed: no, warnings: [], message: rcw_files.message}
+        end
+        set options to rcw_files.options
         set rcw_lock_path to default_lock_path(path)
         set rcw_pid to current_pid()
         set rcw_use_lock to options.lock
@@ -2110,7 +2749,7 @@ module PassManager
     to main(arguments)
         set mn_parsed to parse_cli_options(arguments)
         if mn_parsed.ok is no then
-            console.error("Error: " + mn_parsed.message)
+            console.error("Error: " + sanitize_text(mn_parsed.message))
             give back nothing
         end
         set mn_path to DEFAULT_VAULT_PATH
@@ -2120,17 +2759,17 @@ module PassManager
         set mn_result to run_command_with_options(mn_path, mn_parsed.args, time.now().seconds, mn_parsed.options)
         if mn_result.ok is yes then
             if mn_result.output is not "" and mn_parsed.options.quiet is no then
-                say mn_result.output
+                say sanitize_display_text(mn_result.output)
             end
             if mn_parsed.options.quiet is no then
                 for each mn_warning in mn_result.warnings
-                    console.error("Warning: " + mn_warning)
+                    console.error("Warning: " + sanitize_text(mn_warning))
                 end
             end
         else
-            console.error("Error: " + mn_result.message)
+            console.error("Error: " + sanitize_text(mn_result.message))
             for each mn_warning in mn_result.warnings
-                console.error("Warning: " + mn_warning)
+                console.error("Warning: " + sanitize_text(mn_warning))
             end
         end
         give back nothing

@@ -11,7 +11,7 @@ edited by the pass_manager slice.
 | PM-003 | [BLOCKED_BY_CORE] | pass_manager / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI validates flags, lengths, seeds, passwords, entry fields, vault schemas, and recovery state and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so scripts must inspect stderr or call `run_command` and check `ok`. |
 | PM-004 | [BLOCKED_BY_CORE] | pass_manager / core memory | No memory-locking, guarded allocation, or explicit secure-zeroization API exists. Derived keys, decrypted entries, and CLI password arguments live in ordinary Redblue values and can be copied or written to swap by the runtime; pass_manager avoids logging secrets but cannot guarantee they are erased from memory after use. |
 | PM-005 | [BLOCKED_BY_CORE] | pass_manager / stdlib files | No `stat`, `lstat`, inode, hardlink-identity, or permission API is exposed. pass_manager rejects directories and known special device trees and uses atomic sibling renames, but it cannot verify that a vault path is a regular file with restrictive permissions or detect a hardlink alias. |
-| PM-006 | [BLOCKED_BY_CORE] | pass_manager / stdin | Redblue exposes line-oriented `input()` but no hidden or raw terminal input API. The CLI therefore accepts the master password through `--password`; it cannot prompt without echoing the password, so shell history and process arguments remain a disclosure risk. |
+| PM-006 | [BLOCKED_BY_CORE] | pass_manager / stdin | Redblue exposes line-oriented `input()` but no hidden or raw terminal input API. The CLI therefore accepts the master password through `--password` or `--password-file`; it cannot prompt without echoing the password, so shell history, process arguments, and password-file contents remain disclosure risks. |
 | PM-007 | [BLOCKED_BY_CORE] | pass_manager / KDF work factor | The HMAC-SHA256 key-derivation loop is implemented in pure Redblue and consumes the interpreter step budget before reaching a modern PBKDF2 work factor. Benchmarks on this runtime took about 2.8s for 3000 rounds, 4.7s for 5000, and 9.3s for 10000, while 20000 rounds aborted at the 32,000,000-step budget. `derive_key` refuses rounds above 4096 and returns an empty key rather than hanging, so the default and maximum are capped at 4096. Reaching roughly 600,000 PBKDF2 rounds, or using a native constant-time KDF, requires core or stdlib support. |
 
 Slice 2 hardening did not require new core features: schema validation,
@@ -25,3 +25,15 @@ generation, rejection sampling, control-character rejection and output
 sanitisation, random nonces and salts, SHA-256 vault integrity checks,
 authenticated backup recovery, and bounded iteration/password lengths all use
 existing Redblue text, record, JSON, time, math, and file APIs.
+
+Additional hardening in this slice adds case-insensitive search over names, usernames, and
+notes; entry duplication; password-strength scoring; weak/reused-password
+audits that never return secret values; `--password-file` and
+`--new-password-file` input; explicit `restore [FILE] [--force]` with dry-run
+and optional authentication; malformed or mismatched decrypted-entry rejection;
+and directory/device-path guards for save, backup, copy, and restore. These use
+only existing text, list, record, JSON, and file APIs, so no new
+`[BLOCKED_BY_CORE]` items were added. `--password-file` reduces shell-history
+and process-argument exposure but cannot stop another process with read access
+from reading the password file itself; hidden terminal prompting remains
+unavailable under PM-006.
