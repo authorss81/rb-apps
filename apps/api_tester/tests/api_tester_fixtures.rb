@@ -43,5 +43,61 @@ module ApiTesterFixtures
         import ApiTester
         give back ApiTester.run_suite(fx_suite, sample_transport)
     end
+    to retry_state_transport(fx_request)
+        set fx_path to "tests/.api_tester_retry_state.json"
+        set fx_state to {attempts: 0, fail_until: 0, body: "retry-ok"}
+        if files.exists(fx_path) then
+            try
+                set fx_loaded to json.parse(files.read(fx_path))
+                if is_record(fx_loaded) then
+                    set fx_state.attempts to fx_loaded.attempts
+                    set fx_state.fail_until to fx_loaded.fail_until
+                    set fx_state.body to fx_loaded.body
+                end
+            catch fx_error
+                set fx_state to {attempts: 0, fail_until: 0, body: "retry-ok"}
+            end
+        end
+        set fx_state.attempts to fx_state.attempts + 1
+        files.write(fx_path, json.stringify(fx_state))
+        if fx_state.attempts <= fx_state.fail_until then
+            give back {ok: no, body: "", error: "attempt " + to_text(fx_state.attempts) + " failed"}
+        end
+        give back {ok: yes, body: to_text(fx_state.body), error: nothing}
+    end
+    to record_sleep(fx_seconds)
+        files.append("tests/.api_tester_sleeps.txt", to_text(fx_seconds) + "\n")
+        give back nothing
+    end
+    to counting_transport(fx_request)
+        set fx_path to "tests/.api_tester_count.txt"
+        set fx_count to 0
+        if files.exists(fx_path) then
+            set fx_count to to_number(trim(files.read(fx_path)))
+        end
+        set fx_count to fx_count + 1
+        files.write(fx_path, to_text(fx_count))
+        give back {ok: yes, body: "count:" + to_text(fx_count), error: nothing}
+    end
+    to run_suite_options(fx_suite, fx_options, fx_sleeper)
+        import ApiRunner
+        give back ApiRunner.run_suite(fx_suite, sample_transport, fx_options, fx_sleeper)
+    end
+    to run_suite_retry(fx_suite, fx_options)
+        import ApiRunner
+        give back ApiRunner.run_suite(fx_suite, retry_state_transport, fx_options, record_sleep)
+    end
+    to run_suite_retry_nosleep(fx_suite, fx_options)
+        import ApiRunner
+        give back ApiRunner.run_suite(fx_suite, retry_state_transport, fx_options, nothing)
+    end
+    to run_suite_count(fx_suite, fx_options)
+        import ApiRunner
+        give back ApiRunner.run_suite(fx_suite, counting_transport, fx_options, nothing)
+    end
+    to run_cli_sample(fx_arguments)
+        import ApiTester
+        give back ApiTester.run_cli(fx_arguments, sample_transport, nothing)
+    end
     export all
 end

@@ -21,13 +21,109 @@ module ApiRequests
         end
         give back to_text(rb_body)
     end
+    to optional_count(oc_value, oc_label, oc_index)
+        if oc_value is nothing then
+            give back {ok: yes, value: nothing, error: nothing}
+        end
+        if is_number(oc_value) then
+            set oc_number to math.floor(oc_value)
+            if oc_number < 0 then
+                give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " must not be negative"}
+            end
+            give back {ok: yes, value: oc_number, error: nothing}
+        end
+        if is_text(oc_value) and regex.is_match(trim(oc_value), "^[0-9]+$") then
+            give back {ok: yes, value: to_number(trim(oc_value)), error: nothing}
+        end
+        give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " must be a whole number"}
+    end
+    to optional_decimal(od_value, od_label, od_index)
+        if od_value is nothing then
+            give back {ok: yes, value: nothing, error: nothing}
+        end
+        if is_number(od_value) then
+            if od_value < 0 then
+                give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " must not be negative"}
+            end
+            give back {ok: yes, value: od_value, error: nothing}
+        end
+        if is_text(od_value) and regex.is_match(trim(od_value), "^[0-9]+(\\.[0-9]+)?$") then
+            give back {ok: yes, value: to_number(trim(od_value)), error: nothing}
+        end
+        give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " must be a number"}
+    end
+    to request_tags(rt_value, rt_index)
+        set rt_tags to []
+        if rt_value is nothing then
+            give back {ok: yes, tags: rt_tags, error: nothing}
+        end
+        if is_list(rt_value) is no then
+            give back {ok: no, tags: rt_tags, error: "request " + to_text(rt_index) + " tags must be a list"}
+        end
+        for each rt_tag in rt_value
+            if is_text(rt_tag) then
+                set rt_clean to trim(rt_tag)
+                if rt_clean is not "" then
+                    append("rt_tags", rt_clean)
+                end
+            else
+                give back {ok: no, tags: rt_tags, error: "request " + to_text(rt_index) + " tags must contain text values"}
+            end
+        end
+        give back {ok: yes, tags: rt_tags, error: nothing}
+    end
+    to request_text_without_bom(rbw_text)
+        if is_text(rbw_text) is no then
+            give back ""
+        end
+        if length(rbw_text) >= 1 then
+            if text.slice(rbw_text, 0, 1) is "\uFEFF" then
+                give back text.slice(rbw_text, 1, length(rbw_text) - 1)
+            end
+        end
+        give back rbw_text
+    end
+    to validate_url(vu_value, vu_index)
+        if is_text(vu_value) is no then
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must be text"}
+        end
+        set vu_url to trim(vu_value)
+        if vu_url is "" then
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " has an empty URL"}
+        end
+        if regex.is_match(vu_url, "[\\x00-\\x20\\x7F]") then
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must not contain whitespace or control characters"}
+        end
+        set vu_lower to lowercase(vu_url)
+        set vu_rest to ""
+        if starts_with(vu_lower, "http://") then
+            set vu_rest to text.slice(vu_url, 7, length(vu_url) - 7)
+        else if starts_with(vu_lower, "https://") then
+            set vu_rest to text.slice(vu_url, 8, length(vu_url) - 8)
+        else
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url scheme must be http or https"}
+        end
+        if vu_rest is "" then
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must include a host"}
+        end
+        set vu_slash to text.index_of(vu_rest, "/")
+        set vu_host to vu_rest
+        if vu_slash is not nothing then
+            set vu_host to text.slice(vu_rest, 0, vu_slash)
+        end
+        if vu_host is "" then
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must include a host"}
+        end
+        give back {ok: yes, url: vu_url, error: nothing}
+    end
     to parse_request(pr_raw, pr_index)
         if is_text(pr_raw) then
-            set pr_text to trim(pr_raw)
-            if pr_text is "" then
-                give back {ok: no, request: nothing, error: "request " + to_text(pr_index) + " has an empty URL"}
+            set pr_text_checked to validate_url(pr_raw, pr_index)
+            if pr_text_checked.ok is no then
+                give back {ok: no, request: nothing, error: pr_text_checked.error}
             end
-            give back {ok: yes, request: {name: "GET " + pr_text, method: "GET", url: pr_text, body: nothing, assertions: []}, error: nothing}
+            set pr_text to pr_text_checked.url
+            give back {ok: yes, request: {id: nothing, name: "GET " + pr_text, method: "GET", url: pr_text, body: nothing, assertions: [], tags: [], retries: nothing, retry_delay: nothing}, error: nothing}
         end
         if is_record(pr_raw) is no then
             give back {ok: no, request: nothing, error: "request " + to_text(pr_index) + " must be an object or a URL text"}
@@ -36,12 +132,16 @@ module ApiRequests
         if pr_method is not "GET" and pr_method is not "POST" then
             give back {ok: no, request: nothing, error: "request " + to_text(pr_index) + " uses unsupported method " + pr_method}
         end
-        set pr_url to ""
-        if pr_raw.url is not nothing then
-            set pr_url to trim(to_text(pr_raw.url))
+        set pr_url_checked to validate_url(pr_raw.url, pr_index)
+        if pr_url_checked.ok is no then
+            give back {ok: no, request: nothing, error: pr_url_checked.error}
         end
-        if pr_url is "" then
-            give back {ok: no, request: nothing, error: "request " + to_text(pr_index) + " needs a URL"}
+        set pr_url to pr_url_checked.url
+        set pr_id to nothing
+        if is_text(pr_raw.id) then
+            if trim(pr_raw.id) is not "" then
+                set pr_id to trim(pr_raw.id)
+            end
         end
         set pr_body to normalize_body(pr_raw.body)
         if pr_method is "GET" then
@@ -62,13 +162,25 @@ module ApiRequests
             end
             set pr_assertions to pr_raw.assertions
         end
+        set pr_tags_parsed to request_tags(pr_raw.tags, pr_index)
+        if pr_tags_parsed.ok is no then
+            give back {ok: no, request: nothing, error: pr_tags_parsed.error}
+        end
+        set pr_retries_parsed to optional_count(pr_raw.retries, "retries", pr_index)
+        if pr_retries_parsed.ok is no then
+            give back {ok: no, request: nothing, error: pr_retries_parsed.error}
+        end
+        set pr_delay_parsed to optional_decimal(pr_raw.retry_delay, "retry delay", pr_index)
+        if pr_delay_parsed.ok is no then
+            give back {ok: no, request: nothing, error: pr_delay_parsed.error}
+        end
         set pr_name to pr_method + " " + pr_url
         if is_text(pr_raw.name) then
             if trim(pr_raw.name) is not "" then
                 set pr_name to trim(pr_raw.name)
             end
         end
-        give back {ok: yes, request: {name: pr_name, method: pr_method, url: pr_url, body: pr_body, assertions: pr_assertions}, error: nothing}
+        give back {ok: yes, request: {id: pr_id, name: pr_name, method: pr_method, url: pr_url, body: pr_body, assertions: pr_assertions, tags: pr_tags_parsed.tags, retries: pr_retries_parsed.value, retry_delay: pr_delay_parsed.value}, error: nothing}
     end
     to parse_suite(ps_raw)
         set ps_name to "api_tester"
@@ -114,7 +226,7 @@ module ApiRequests
         end
         set ls_raw to nothing
         try
-            set ls_raw to json.parse(ls_text)
+            set ls_raw to json.parse(request_text_without_bom(ls_text))
         catch ls_json_error
             give back {ok: no, suite: nothing, error: "cannot parse suite JSON: " + to_text(ls_json_error)}
         end

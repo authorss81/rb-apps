@@ -349,10 +349,28 @@ test "tester: usage names every option and the core limitation"
     import ApiTester
     set help to ApiTester.usage()
     expect contains(help, "api_tester") to be yes
-    expect contains(help, "--url") to be yes
-    expect contains(help, "--method") to be yes
-    expect contains(help, "--data") to be yes
-    expect contains(help, "--assert") to be yes
-    expect contains(help, "--json") to be yes
+    set documented_options to ["--url", "--method", "--data", "-d", "--assert", "--json", "--format", "--output", "-o", "--history", "--baseline", "--update-baseline", "--retries", "--retry", "--retry-delay", "--concurrency", "--workers", "--max-requests", "--filter", "--tag", "--fail-fast", "--dry-run", "--list", "--quiet", "--version", "-V", "--help", "-h", "--"]
+    for each documented_option in documented_options
+        expect contains(help, documented_option) to be yes
+    end
     expect contains(help, "status codes") to be yes
+end
+
+test "tester: production runner executes assertions and reports typoed operators"
+    import ApiRunner
+    import ApiRequests
+    import ApiTesterFixtures
+    set parsed_suite to ApiRequests.parse_suite({name: "production", requests: [{name: "text", url: "http://example.test/text", assertions: [{path: "body", operator: "contains", value: "world"}]}, {name: "json", url: "http://example.test/json", assertions: [{path: "json.items[0].name", operator: "equals", value: "alpha"}]}]})
+    set suite to parsed_suite.suite
+    set report to ApiTesterFixtures.run_suite_options(suite, {retries: 0}, nothing)
+    expect report.ok to be yes
+    expect report.total_requests to be 2
+    expect report.total_assertions to be 2
+    expect report.passed_assertions to be 2
+    set parsed_typoid to ApiRequests.parse_suite({name: "typo", requests: [{name: "text", url: "http://example.test/text", assertions: [{path: "body", operator: "contians", value: "world"}]}]})
+    set typoed to parsed_typoid.suite
+    set failed to ApiTesterFixtures.run_suite_options(typoed, {retries: 0}, nothing)
+    expect failed.ok to be no
+    expect failed.failed_assertions to be 1
+    expect contains(failed.requests[0].assertions[0].message, "unknown operator") to be yes
 end

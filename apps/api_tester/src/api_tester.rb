@@ -1,10 +1,21 @@
 import ApiRequests
 import ApiAssertions
 import ApiFormat
+import ApiRunner
+import ApiState
 module ApiTester
+    constant API_TESTER_VERSION to "0.2.0"
     to live_transport(lt_request)
         import ApiRequests
         give back ApiRequests.default_transport(lt_request)
+    end
+    to sleep_for(sf_seconds)
+        if is_number(sf_seconds) then
+            if sf_seconds > 0 then
+                time.sleep(sf_seconds)
+            end
+        end
+        give back nothing
     end
     to run_suite(rs_suite, rs_transport)
         import ApiRequests
@@ -47,21 +58,101 @@ module ApiTester
         end
         give back {name: rs_suite.name, requests: rs_entries, total_requests: length(rs_entries), passed_requests: rs_passed_requests, failed_requests: rs_failed_requests, total_assertions: rs_total_assertions, passed_assertions: rs_passed_assertions, failed_assertions: rs_failed_assertions, ok: rs_ok}
     end
+    to run_suite_with_options(rso_suite, rso_transport, rso_options, rso_sleeper)
+        import ApiRunner
+        give back ApiRunner.run_suite(rso_suite, rso_transport, rso_options, rso_sleeper)
+    end
     to usage()
-        set us_lines to ["api_tester - run HTTP requests, format responses and check assertions", "", "Usage:", "  rb run src/api_tester.rb <suite.json> [--json]", "  rb run src/api_tester.rb --url URL [options]", "", "Options:", "  --url URL              request a single URL with GET", "  --method METHOD        GET or POST (default GET)", "  --data BODY            request body for POST", "  --assert PATH OP VALUE add an assertion; repeatable", "  --json                 print the report as JSON", "  --help                 show this help", "", "Suite files are JSON objects with a name and a requests list.", "Each request has name, method, url, body and assertions fields.", "Assertion paths may be body, json, json.items[0].name or body.length.", "Operators include equals, not equals, contains, starts with, ends with,", "matches, greater than, less than, length equals, empty, exists, type is", "and json equals.", "", "The Redblue network API returns only the response body, so status codes", "and headers cannot be inspected; see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."]
+        set us_lines to ["api_tester - run HTTP requests, format responses and check assertions", "", "Usage:", "  rb run src/api_tester.rb <suite.json> [options]", "  rb run src/api_tester.rb --url URL [options]", "", "Options:", "  --url URL              request a single URL with GET", "  --method METHOD        GET or POST (default GET)", "  --data BODY, -d BODY   request body for POST", "  --assert PATH OP VALUE add an assertion; repeatable", "  --json                 print the report as JSON", "  --format FORMAT        text, json, tap or junit (default text)", "  --output PATH, -o PATH write the report to PATH", "  --history PATH         append this run to a checksummed history", "  --baseline PATH        compare this run with a saved baseline", "  --update-baseline      save this run as the baseline after comparing", "  --retries N, --retry N retry failed requests up to N times", "  --retry-delay SECONDS  delay between retries (default 0)", "  --concurrency N, --workers N  bound the request batch size (default 1)", "  --max-requests N       run at most N selected requests", "  --filter TEXT          only run requests matching name or URL", "  --tag TAG              only run requests with this tag", "  --fail-fast            stop after the first failing request", "  --dry-run              list the execution plan without requests", "  --list                 list suite requests without running", "  --quiet                print only the final result line", "  --version, -V          show the version", "  --help, -h             show this help", "", "Suite files are JSON objects with a name and a requests list.", "Each request has name, method, url, body, tags, retries, retry_delay", "and assertions fields.", "Assertion paths may be body, json, json.items[0].name or body.length.", "Operators include equals, not equals, contains, starts with, ends with,", "matches, greater than, less than, length equals, empty, exists, type is", "and json equals.", "", "The Redblue network API returns only the response body, so status codes", "and headers cannot be inspected; see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."]
         give back join(us_lines, "\n")
     end
+    to parse_count(pc_value, pc_name, pc_min, pc_max)
+        if is_text(pc_value) is no then
+            give back {ok: no, value: 0, error: pc_name + " must be a whole number."}
+        end
+        set pc_clean to trim(pc_value)
+        if regex.is_match(pc_clean, "^[0-9]+$") is no then
+            give back {ok: no, value: 0, error: pc_name + " must be a whole number."}
+        end
+        set pc_number to nothing
+        try
+            set pc_number to to_number(pc_clean)
+        catch pc_error
+            give back {ok: no, value: 0, error: pc_name + " must be a whole number."}
+        end
+        if pc_number < pc_min or pc_number > pc_max then
+            give back {ok: no, value: 0, error: pc_name + " must be between " + to_text(pc_min) + " and " + to_text(pc_max) + "."}
+        end
+        give back {ok: yes, value: pc_number, error: nothing}
+    end
+    to parse_decimal(pd_value, pd_name, pd_min, pd_max)
+        if is_text(pd_value) is no then
+            give back {ok: no, value: 0, error: pd_name + " must be a number."}
+        end
+        set pd_clean to trim(pd_value)
+        if regex.is_match(pd_clean, "^[0-9]+(\\.[0-9]+)?$") is no then
+            give back {ok: no, value: 0, error: pd_name + " must be a number."}
+        end
+        set pd_number to nothing
+        try
+            set pd_number to to_number(pd_clean)
+        catch pd_error
+            give back {ok: no, value: 0, error: pd_name + " must be a number."}
+        end
+        if pd_number < pd_min or pd_number > pd_max then
+            give back {ok: no, value: 0, error: pd_name + " must be between " + to_text(pd_min) + " and " + to_text(pd_max) + "."}
+        end
+        give back {ok: yes, value: pd_number, error: nothing}
+    end
+    to valid_format(vf_value)
+        set vf_text to lowercase(trim(to_text(vf_value)))
+        if vf_text is "text" or vf_text is "json" or vf_text is "tap" or vf_text is "junit" then
+            give back yes
+        end
+        give back no
+    end
     to parse_arguments(pa_arguments)
-        set pa_result to {suite_path: nothing, url: nothing, method: "GET", data: nothing, assertions: [], json: no, help: no, error: nothing}
+        set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, baseline: nothing, update_baseline: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, dry_run: no, filter: "", tag: "", max_requests: 0, list: no, quiet: no, error: nothing}
         set pa_assertions to []
         set pa_i to 0
+        set pa_end_options to no
         while pa_i < length(pa_arguments)
             set pa_arg to pa_arguments[pa_i]
-            if pa_arg is "--help" or pa_arg is "-h" then
+            if pa_end_options is yes then
+                if pa_result.suite_path is nothing then
+                    set pa_result.suite_path to pa_arg
+                    set pa_i to pa_i + 1
+                else
+                    set pa_result.error to "Unexpected argument: " + pa_arg
+                    give back pa_result
+                end
+            else if pa_arg is "--" then
+                set pa_end_options to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--help" or pa_arg is "-h" then
                 set pa_result.help to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--version" or pa_arg is "-V" then
+                set pa_result.version to yes
                 set pa_i to pa_i + 1
             else if pa_arg is "--json" then
                 set pa_result.json to yes
+                set pa_result.format to "json"
+                set pa_i to pa_i + 1
+            else if pa_arg is "--quiet" then
+                set pa_result.quiet to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--list" then
+                set pa_result.list to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--fail-fast" then
+                set pa_result.fail_fast to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--dry-run" then
+                set pa_result.dry_run to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--update-baseline" then
+                set pa_result.update_baseline to yes
                 set pa_i to pa_i + 1
             else if pa_arg is "--url" then
                 set pa_i to pa_i + 1
@@ -81,9 +172,11 @@ module ApiTester
                     give back pa_result
                 end
                 set pa_result.method to pa_arguments[pa_i]
+                set pa_result.method_set to yes
                 set pa_i to pa_i + 1
             else if starts_with(pa_arg, "--method=") then
                 set pa_result.method to text.slice(pa_arg, 9, length(pa_arg) - 9)
+                set pa_result.method_set to yes
                 set pa_i to pa_i + 1
             else if pa_arg is "--data" or pa_arg is "-d" then
                 set pa_i to pa_i + 1
@@ -92,9 +185,11 @@ module ApiTester
                     give back pa_result
                 end
                 set pa_result.data to pa_arguments[pa_i]
+                set pa_result.data_set to yes
                 set pa_i to pa_i + 1
             else if starts_with(pa_arg, "--data=") then
                 set pa_result.data to text.slice(pa_arg, 7, length(pa_arg) - 7)
+                set pa_result.data_set to yes
                 set pa_i to pa_i + 1
             else if pa_arg is "--assert" then
                 if pa_i + 3 >= length(pa_arguments) then
@@ -103,6 +198,173 @@ module ApiTester
                 end
                 append("pa_assertions", {path: pa_arguments[pa_i + 1], operator: pa_arguments[pa_i + 2], value: pa_arguments[pa_i + 3]})
                 set pa_i to pa_i + 4
+            else if pa_arg is "--format" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--format needs a value."
+                    give back pa_result
+                end
+                if valid_format(pa_arguments[pa_i]) is no then
+                    set pa_result.error to "--format must be text, json, tap or junit."
+                    give back pa_result
+                end
+                set pa_result.format to lowercase(trim(pa_arguments[pa_i]))
+                set pa_result.json to no
+                if pa_result.format is "json" then
+                    set pa_result.json to yes
+                end
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--format=") then
+                set pa_format_value to text.slice(pa_arg, 9, length(pa_arg) - 9)
+                if valid_format(pa_format_value) is no then
+                    set pa_result.error to "--format must be text, json, tap or junit."
+                    give back pa_result
+                end
+                set pa_result.format to lowercase(trim(pa_format_value))
+                set pa_result.json to no
+                if pa_result.format is "json" then
+                    set pa_result.json to yes
+                end
+                set pa_i to pa_i + 1
+            else if pa_arg is "--output" or pa_arg is "-o" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--output needs a value."
+                    give back pa_result
+                end
+                set pa_result.output to pa_arguments[pa_i]
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--output=") then
+                set pa_result.output to text.slice(pa_arg, 9, length(pa_arg) - 9)
+                set pa_i to pa_i + 1
+            else if pa_arg is "--history" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--history needs a value."
+                    give back pa_result
+                end
+                set pa_result.history to pa_arguments[pa_i]
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--history=") then
+                set pa_result.history to text.slice(pa_arg, 10, length(pa_arg) - 10)
+                set pa_i to pa_i + 1
+            else if pa_arg is "--baseline" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--baseline needs a value."
+                    give back pa_result
+                end
+                set pa_result.baseline to pa_arguments[pa_i]
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--baseline=") then
+                set pa_result.baseline to text.slice(pa_arg, 11, length(pa_arg) - 11)
+                set pa_i to pa_i + 1
+            else if pa_arg is "--retries" or pa_arg is "--retry" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--retries needs a value."
+                    give back pa_result
+                end
+                set pa_parsed to parse_count(pa_arguments[pa_i], "retries", 0, 10)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.retries to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--retries=") then
+                set pa_parsed to parse_count(text.slice(pa_arg, 10, length(pa_arg) - 10), "retries", 0, 10)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.retries to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if pa_arg is "--retry-delay" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--retry-delay needs a value."
+                    give back pa_result
+                end
+                set pa_parsed to parse_decimal(pa_arguments[pa_i], "retry delay", 0, 60)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.retry_delay to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--retry-delay=") then
+                set pa_parsed to parse_decimal(text.slice(pa_arg, 14, length(pa_arg) - 14), "retry delay", 0, 60)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.retry_delay to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if pa_arg is "--concurrency" or pa_arg is "--workers" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--concurrency needs a value."
+                    give back pa_result
+                end
+                set pa_parsed to parse_count(pa_arguments[pa_i], "concurrency", 1, 64)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.concurrency to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--concurrency=") then
+                set pa_parsed to parse_count(text.slice(pa_arg, 14, length(pa_arg) - 14), "concurrency", 1, 64)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.concurrency to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if pa_arg is "--max-requests" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--max-requests needs a value."
+                    give back pa_result
+                end
+                set pa_parsed to parse_count(pa_arguments[pa_i], "max requests", 1, 100000)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.max_requests to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--max-requests=") then
+                set pa_parsed to parse_count(text.slice(pa_arg, 15, length(pa_arg) - 15), "max requests", 1, 100000)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.max_requests to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if pa_arg is "--filter" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--filter needs a value."
+                    give back pa_result
+                end
+                set pa_result.filter to pa_arguments[pa_i]
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--filter=") then
+                set pa_result.filter to text.slice(pa_arg, 9, length(pa_arg) - 9)
+                set pa_i to pa_i + 1
+            else if pa_arg is "--tag" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--tag needs a value."
+                    give back pa_result
+                end
+                set pa_result.tag to pa_arguments[pa_i]
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--tag=") then
+                set pa_result.tag to text.slice(pa_arg, 6, length(pa_arg) - 6)
+                set pa_i to pa_i + 1
             else if starts_with(pa_arg, "-") and pa_arg is not "-" then
                 set pa_result.error to "Unknown option: " + pa_arg
                 give back pa_result
@@ -118,6 +380,31 @@ module ApiTester
         if pa_result.help is yes then
             give back pa_result
         end
+        if pa_result.version is yes then
+            give back pa_result
+        end
+        if pa_result.update_baseline is yes and pa_result.baseline is nothing then
+            set pa_result.error to "--update-baseline needs --baseline."
+            give back pa_result
+        end
+        if pa_result.output is not nothing then
+            if trim(to_text(pa_result.output)) is "" then
+                set pa_result.error to "--output needs a non-empty path."
+                give back pa_result
+            end
+        end
+        if pa_result.history is not nothing then
+            if trim(to_text(pa_result.history)) is "" then
+                set pa_result.error to "--history needs a non-empty path."
+                give back pa_result
+            end
+        end
+        if pa_result.baseline is not nothing then
+            if trim(to_text(pa_result.baseline)) is "" then
+                set pa_result.error to "--baseline needs a non-empty path."
+                give back pa_result
+            end
+        end
         if pa_result.suite_path is nothing and pa_result.url is nothing then
             set pa_result.error to "provide a suite file or --url."
             give back pa_result
@@ -126,38 +413,238 @@ module ApiTester
             set pa_result.error to "use either a suite file or --url, not both."
             give back pa_result
         end
+        if pa_result.suite_path is not nothing then
+            if length(pa_result.assertions) > 0 then
+                set pa_result.error to "use --assert only with --url."
+                give back pa_result
+            end
+            if pa_result.method_set is yes then
+                set pa_result.error to "use --method only with --url."
+                give back pa_result
+            end
+            if pa_result.data_set is yes then
+                set pa_result.error to "use --data only with --url."
+                give back pa_result
+            end
+        end
+        if pa_result.format is "json" then
+            set pa_result.json to yes
+        end
         give back pa_result
     end
-    to main(ma_arguments)
+    to warnings_add(wa_list, wa_item)
+        set wa_out to wa_list
+        if is_list(wa_out) is no then
+            set wa_out to []
+        end
+        append("wa_out", wa_item)
+        give back wa_out
+    end
+    to format_result(fr_report, fr_format, fr_quiet, fr_comparison)
+        if fr_format is "json" then
+            give back json.stringify(fr_report)
+        end
+        if fr_format is "tap" then
+            give back ApiFormat.format_tap(fr_report)
+        end
+        if fr_format is "junit" then
+            give back ApiFormat.format_junit(fr_report)
+        end
+        if fr_quiet is yes then
+            if fr_report.ok is yes then
+                give back "Result: PASS"
+            end
+            give back "Result: FAIL"
+        end
+        set fr_text to ApiFormat.format_report(fr_report)
+        if fr_comparison is not nothing then
+            if fr_comparison.ok is yes then
+                set fr_text to fr_text + "\n\n" + ApiFormat.format_comparison(fr_comparison)
+            end
+        end
+        give back fr_text
+    end
+    to path_alias_add(paa_list, paa_label, paa_path)
+        set paa_out to paa_list
+        if is_text(paa_path) is no then
+            give back paa_out
+        end
+        if trim(paa_path) is "" then
+            give back paa_out
+        end
+        append("paa_out", {label: paa_label, path: trim(paa_path)})
+        give back paa_out
+    end
+    to path_alias_error(pae_parsed)
+        import ApiState
+        set pae_paths to []
+        set pae_paths to path_alias_add(pae_paths, "suite input", pae_parsed.suite_path)
+        set pae_paths to path_alias_add(pae_paths, "--output", pae_parsed.output)
+        set pae_paths to path_alias_add(pae_paths, "--history", pae_parsed.history)
+        set pae_paths to path_alias_add(pae_paths, "--baseline", pae_parsed.baseline)
+        if pae_parsed.output is not nothing then
+            set pae_paths to path_alias_add(pae_paths, "--output backup", pae_parsed.output + ".bak")
+            set pae_paths to path_alias_add(pae_paths, "--output temporary", pae_parsed.output + ".tmp")
+        end
+        if pae_parsed.history is not nothing then
+            set pae_paths to path_alias_add(pae_paths, "--history backup", pae_parsed.history + ".bak")
+            set pae_paths to path_alias_add(pae_paths, "--history temporary", pae_parsed.history + ".tmp")
+            set pae_paths to path_alias_add(pae_paths, "--history lock", pae_parsed.history + ".lock")
+            set pae_paths to path_alias_add(pae_paths, "--history lock backup", pae_parsed.history + ".lock.bak")
+            set pae_paths to path_alias_add(pae_paths, "--history lock temporary", pae_parsed.history + ".lock.tmp")
+        end
+        if pae_parsed.baseline is not nothing then
+            set pae_paths to path_alias_add(pae_paths, "--baseline backup", pae_parsed.baseline + ".bak")
+            set pae_paths to path_alias_add(pae_paths, "--baseline temporary", pae_parsed.baseline + ".tmp")
+        end
+        set pae_i to 0
+        while pae_i < length(pae_paths)
+            set pae_j to pae_i + 1
+            while pae_j < length(pae_paths)
+                if ApiState.paths_alias(pae_paths[pae_i].path, pae_paths[pae_j].path) is yes then
+                    give back "paths must be distinct: " + pae_paths[pae_i].label + " and " + pae_paths[pae_j].label + " refer to the same file."
+                end
+                set pae_j to pae_j + 1
+            end
+            set pae_i to pae_i + 1
+        end
+        give back nothing
+    end
+    to run_cli(rc_arguments, rc_transport, rc_sleeper)
         import ApiRequests
-        import ApiAssertions
         import ApiFormat
-        set ma_parsed to parse_arguments(ma_arguments)
-        if ma_parsed.help is yes then
-            say usage()
-            give back nothing
+        import ApiRunner
+        import ApiState
+        set rc_result to {ok: no, action: "none", text: nothing, report: nothing, error: nothing, warnings: [], comparison: nothing, output_path: nothing, output_saved: no, history_path: nothing, history_appended: no, baseline_path: nothing, baseline_saved: no, baseline_recovery: nothing, regressed: no}
+        set rc_parsed to parse_arguments(rc_arguments)
+        if rc_parsed.help is yes then
+            set rc_result.ok to yes
+            set rc_result.action to "help"
+            set rc_result.text to usage()
+            give back rc_result
         end
-        if ma_parsed.error is not nothing then
-            console.error("Error: " + to_text(ma_parsed.error))
+        if rc_parsed.version is yes then
+            set rc_result.ok to yes
+            set rc_result.action to "version"
+            set rc_result.text to "api_tester " + API_TESTER_VERSION
+            give back rc_result
+        end
+        if rc_parsed.error is not nothing then
+            set rc_result.error to rc_parsed.error
+            give back rc_result
+        end
+        set rc_alias_error to path_alias_error(rc_parsed)
+        if rc_alias_error is not nothing then
+            set rc_result.error to rc_alias_error
+            give back rc_result
+        end
+        set rc_built to nothing
+        if rc_parsed.suite_path is not nothing then
+            set rc_built to ApiRequests.load_suite(rc_parsed.suite_path)
+        else
+            set rc_raw to {name: "direct request", method: rc_parsed.method, url: rc_parsed.url, body: rc_parsed.data, assertions: rc_parsed.assertions}
+            set rc_built to ApiRequests.parse_suite(rc_raw)
+        end
+        if rc_built.ok is no then
+            set rc_result.error to rc_built.error
+            give back rc_result
+        end
+        set rc_suite to rc_built.suite
+        if rc_parsed.list is yes then
+            set rc_result.ok to yes
+            set rc_result.action to "list"
+            set rc_result.text to ApiFormat.format_list(rc_suite)
+            give back rc_result
+        end
+        set rc_baseline_report to nothing
+        if rc_parsed.baseline is not nothing then
+            set rc_recovered to ApiState.recover_report(rc_parsed.baseline)
+            set rc_result.baseline_recovery to rc_recovered
+            set rc_result.baseline_path to rc_parsed.baseline
+            if rc_recovered.ok is yes then
+                set rc_baseline_report to rc_recovered.report
+                if rc_recovered.error is not nothing then
+                    set rc_result.warnings to warnings_add(rc_result.warnings, to_text(rc_recovered.error))
+                end
+            else if rc_parsed.update_baseline is no then
+                set rc_result.error to rc_recovered.error
+                give back rc_result
+            end
+        end
+        set rc_options to {retries: rc_parsed.retries, retry_delay: rc_parsed.retry_delay, concurrency: rc_parsed.concurrency, fail_fast: rc_parsed.fail_fast, dry_run: rc_parsed.dry_run, filter: rc_parsed.filter, tag: rc_parsed.tag, max_requests: rc_parsed.max_requests}
+        set rc_report to ApiRunner.run_suite(rc_suite, rc_transport, rc_options, rc_sleeper)
+        if rc_report.error is not nothing then
+            set rc_result.error to rc_report.error
+            set rc_result.report to rc_report
+            give back rc_result
+        end
+        set rc_result.report to rc_report
+        set rc_comparison to nothing
+        set rc_persist_errors to []
+        if rc_baseline_report is not nothing then
+            set rc_comparison to ApiState.compare_reports(rc_baseline_report, rc_report)
+            set rc_result.comparison to rc_comparison
+            if rc_comparison.ok is yes then
+                set rc_result.regressed to rc_comparison.regressed
+                set rc_report.comparison to rc_comparison
+                set rc_report.regressed to rc_comparison.regressed
+            else
+                set rc_result.warnings to warnings_add(rc_result.warnings, to_text(rc_comparison.error))
+            end
+        end
+        if rc_parsed.update_baseline is yes then
+            set rc_saved_baseline to ApiState.save_baseline(rc_parsed.baseline, rc_report)
+            set rc_result.baseline_path to rc_parsed.baseline
+            if rc_saved_baseline.ok is yes then
+                set rc_result.baseline_saved to yes
+            else
+                set rc_result.warnings to warnings_add(rc_result.warnings, to_text(rc_saved_baseline.error))
+                append("rc_persist_errors", to_text(rc_saved_baseline.error))
+            end
+        end
+        if rc_parsed.history is not nothing then
+            set rc_entry to ApiState.history_entry(rc_report, time.now().seconds)
+            set rc_history to ApiState.append_history(rc_parsed.history, rc_entry, 200)
+            set rc_result.history_path to rc_parsed.history
+            if rc_history.ok is yes then
+                set rc_result.history_appended to yes
+            else
+                set rc_result.warnings to warnings_add(rc_result.warnings, to_text(rc_history.error))
+                append("rc_persist_errors", to_text(rc_history.error))
+            end
+        end
+        set rc_result.action to "run"
+        set rc_result.text to format_result(rc_report, rc_parsed.format, rc_parsed.quiet, rc_comparison)
+        if rc_parsed.output is not nothing then
+            set rc_written to ApiState.write_report(rc_parsed.output, rc_report, rc_parsed.format)
+            set rc_result.output_path to rc_parsed.output
+            if rc_written.ok is yes then
+                set rc_result.output_saved to yes
+            else
+                set rc_result.warnings to warnings_add(rc_result.warnings, to_text(rc_written.error))
+                append("rc_persist_errors", to_text(rc_written.error))
+            end
+        end
+        if length(rc_persist_errors) > 0 then
+            set rc_result.ok to no
+            set rc_result.error to join(rc_persist_errors, " ")
+        else
+            set rc_result.ok to rc_report.ok
+        end
+        give back rc_result
+    end
+    to main(ma_arguments)
+        import ApiState
+        set ma_result to run_cli(ma_arguments, live_transport, sleep_for)
+        for each ma_warning in ma_result.warnings
+            console.error("Warning: " + to_text(ma_warning))
+        end
+        if ma_result.text is not nothing then
+            say ma_result.text
+        end
+        if ma_result.error is not nothing then
+            console.error("Error: " + to_text(ma_result.error))
             console.error(usage())
-            give back nothing
-        end
-        set ma_built to nothing
-        if ma_parsed.suite_path is not nothing then
-            set ma_built to ApiRequests.load_suite(ma_parsed.suite_path)
-        else
-            set ma_raw to {name: "direct request", method: ma_parsed.method, url: ma_parsed.url, body: ma_parsed.data, assertions: ma_parsed.assertions}
-            set ma_built to ApiRequests.parse_suite(ma_raw)
-        end
-        if ma_built.ok is no then
-            console.error("Error: " + to_text(ma_built.error))
-            give back nothing
-        end
-        set ma_report to run_suite(ma_built.suite, live_transport)
-        if ma_parsed.json is yes then
-            say json.stringify(ma_report)
-        else
-            say ApiFormat.format_report(ma_report)
         end
         give back nothing
     end

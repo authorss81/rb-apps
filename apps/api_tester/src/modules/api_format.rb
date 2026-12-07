@@ -137,5 +137,224 @@ module ApiFormat
         end
         give back join(fr_lines, "\n")
     end
+    to af_record_get(record, name, fallback)
+        if is_record(record) is no then
+            give back fallback
+        end
+        for each key in keys(record)
+            if key is name then
+                set found to collections.field(record, key)
+                if found is not nothing then
+                    give back found
+                end
+                give back fallback
+            end
+        end
+        give back fallback
+    end
+    to one_line(fo_value)
+        set fo_text to to_text(fo_value)
+        set fo_text to text.replace(fo_text, "\r", " ")
+        set fo_text to text.replace(fo_text, "\n", " ")
+        set fo_text to text.replace(fo_text, "\t", " ")
+        give back fo_text
+    end
+    to xml_escape(xe_value)
+        set xe_text to to_text(xe_value)
+        set xe_text to text.replace(xe_text, "&", "&amp;")
+        set xe_text to text.replace(xe_text, "<", "&lt;")
+        set xe_text to text.replace(xe_text, ">", "&gt;")
+        set xe_text to text.replace(xe_text, "\"", "&quot;")
+        set xe_text to text.replace(xe_text, "'", "&apos;")
+        give back xe_text
+    end
+    to format_list(fl_suite)
+        set fl_name to af_record_get(fl_suite, "name", "api_tester")
+        set fl_requests to af_record_get(fl_suite, "requests", [])
+        set fl_lines to ["Suite: " + to_text(fl_name)]
+        if is_list(fl_requests) is no then
+            set fl_requests to []
+        end
+        if length(fl_requests) is 0 then
+            set fl_lines to push(fl_lines, "(no requests)")
+        else
+            set fl_index to 0
+            for each fl_request in fl_requests
+                set fl_label to af_record_get(fl_request, "name", "")
+                if to_text(fl_label) is "" then
+                    set fl_label to to_text(af_record_get(fl_request, "method", "GET")) + " " + to_text(af_record_get(fl_request, "url", ""))
+                end
+                set fl_lines to push(fl_lines, to_text(fl_index + 1) + ". " + to_text(fl_label))
+                set fl_index to fl_index + 1
+            end
+        end
+        give back join(fl_lines, "\n")
+    end
+    to format_tap(ft_report)
+        set ft_requests to af_record_get(ft_report, "requests", [])
+        if is_list(ft_requests) is no then
+            set ft_requests to []
+        end
+        set ft_lines to ["TAP version 13", "1.." + to_text(length(ft_requests))]
+        set ft_index to 0
+        for each ft_entry in ft_requests
+            set ft_name to af_record_get(ft_entry, "name", "")
+            if to_text(ft_name) is "" then
+                set ft_request to af_record_get(ft_entry, "request", {})
+                set ft_name to to_text(af_record_get(ft_request, "method", "GET")) + " " + to_text(af_record_get(ft_request, "url", ""))
+            end
+            set ft_status to "not ok"
+            if af_record_get(ft_entry, "ok", no) is yes then
+                set ft_status to "ok"
+            end
+            if af_record_get(ft_entry, "skipped", no) is yes then
+                set ft_status to "ok"
+            end
+            set ft_lines to push(ft_lines, ft_status + " " + to_text(ft_index + 1) + " - " + one_line(ft_name))
+            if ft_status is "not ok" then
+                set ft_message to "request failed"
+                set ft_response to af_record_get(ft_entry, "response", {})
+                if af_record_get(ft_response, "ok", yes) is no then
+                    set ft_message to "transport error: " + one_line(af_record_get(ft_response, "error", ""))
+                end
+                set ft_assertions to af_record_get(ft_entry, "assertions", [])
+                if is_list(ft_assertions) and af_record_get(ft_response, "ok", yes) is yes then
+                    for each ft_assertion in ft_assertions
+                        if af_record_get(ft_assertion, "passed", no) is no then
+                            set ft_message to one_line(af_record_get(ft_assertion, "message", "assertion failed"))
+                            break
+                        end
+                    end
+                end
+                set ft_lines to push(ft_lines, "  ---")
+                set ft_lines to push(ft_lines, "  message: " + ft_message)
+                set ft_lines to push(ft_lines, "  severity: fail")
+                set ft_lines to push(ft_lines, "  ...")
+            end
+            set ft_index to ft_index + 1
+        end
+        set ft_comparison to ft_report.comparison
+        if is_record(ft_comparison) then
+            set ft_regressions to af_record_get(ft_comparison, "regressions", [])
+            set ft_fixed to af_record_get(ft_comparison, "fixed", [])
+            set ft_new to af_record_get(ft_comparison, "new", [])
+            set ft_removed to af_record_get(ft_comparison, "removed", [])
+            set ft_regressed_text to "no"
+            if af_record_get(ft_comparison, "regressed", no) is yes then
+                set ft_regressed_text to "yes"
+            end
+            set ft_lines to push(ft_lines, "# Baseline: regressed=" + ft_regressed_text + " regressions=" + to_text(length(ft_regressions)) + " fixed=" + to_text(length(ft_fixed)) + " new=" + to_text(length(ft_new)) + " removed=" + to_text(length(ft_removed)))
+            for each ft_item in ft_regressions
+                set ft_lines to push(ft_lines, "# REGRESSION " + one_line(af_record_get(ft_item, "name", "")))
+            end
+            for each ft_item in ft_fixed
+                set ft_lines to push(ft_lines, "# FIXED " + one_line(af_record_get(ft_item, "name", "")))
+            end
+            for each ft_item in ft_new
+                set ft_lines to push(ft_lines, "# NEW " + one_line(af_record_get(ft_item, "name", "")))
+            end
+            for each ft_item in ft_removed
+                set ft_lines to push(ft_lines, "# REMOVED " + one_line(af_record_get(ft_item, "name", "")))
+            end
+        end
+        give back join(ft_lines, "\n")
+    end
+    to junit_failure_text(jf_entry)
+        set jf_lines to []
+        set jf_response to af_record_get(jf_entry, "response", {})
+        if af_record_get(jf_response, "ok", yes) is no then
+            set jf_lines to push(jf_lines, "transport error: " + one_line(af_record_get(jf_response, "error", "")))
+        end
+        set jf_assertions to af_record_get(jf_entry, "assertions", [])
+        if is_list(jf_assertions) then
+            for each jf_assertion in jf_assertions
+                if af_record_get(jf_assertion, "passed", no) is no then
+                    set jf_lines to push(jf_lines, one_line(af_record_get(jf_assertion, "path", "")) + " " + one_line(af_record_get(jf_assertion, "operator", "")) + ": " + one_line(af_record_get(jf_assertion, "message", "assertion failed")))
+                end
+            end
+        end
+        if length(jf_lines) is 0 then
+            set jf_lines to push(jf_lines, "request failed")
+        end
+        give back join(jf_lines, "\n")
+    end
+    to format_junit(fj_report)
+        set fj_requests to af_record_get(fj_report, "requests", [])
+        if is_list(fj_requests) is no then
+            set fj_requests to []
+        end
+        set fj_failures to 0
+        set fj_skipped to 0
+        for each fj_entry in fj_requests
+            if af_record_get(fj_entry, "skipped", no) is yes then
+                set fj_skipped to fj_skipped + 1
+            else if af_record_get(fj_entry, "ok", no) is no then
+                set fj_failures to fj_failures + 1
+            end
+        end
+        set fj_lines to ["<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "<testsuite name=\"" + xml_escape(af_record_get(fj_report, "name", "api_tester")) + "\" tests=\"" + to_text(length(fj_requests)) + "\" failures=\"" + to_text(fj_failures) + "\" errors=\"0\" skipped=\"" + to_text(fj_skipped) + "\">"]
+        set fj_comparison to fj_report.comparison
+        if is_record(fj_comparison) then
+            set fj_regressed_text to "false"
+            if af_record_get(fj_comparison, "regressed", no) is yes then
+                set fj_regressed_text to "true"
+            end
+            set fj_lines to push(fj_lines, "  <properties>")
+            set fj_lines to push(fj_lines, "    <property name=\"regressed\" value=\"" + fj_regressed_text + "\"/>")
+            set fj_lines to push(fj_lines, "    <property name=\"regressions\" value=\"" + to_text(length(af_record_get(fj_comparison, "regressions", []))) + "\"/>")
+            set fj_lines to push(fj_lines, "    <property name=\"fixed\" value=\"" + to_text(length(af_record_get(fj_comparison, "fixed", []))) + "\"/>")
+            set fj_lines to push(fj_lines, "    <property name=\"new\" value=\"" + to_text(length(af_record_get(fj_comparison, "new", []))) + "\"/>")
+            set fj_lines to push(fj_lines, "    <property name=\"removed\" value=\"" + to_text(length(af_record_get(fj_comparison, "removed", []))) + "\"/>")
+            for each fj_item in af_record_get(fj_comparison, "regressions", [])
+                set fj_lines to push(fj_lines, "    <property name=\"regression\" value=\"" + xml_escape(af_record_get(fj_item, "name", "")) + "\"/>")
+            end
+            set fj_lines to push(fj_lines, "  </properties>")
+        end
+        for each fj_entry in fj_requests
+            set fj_name to af_record_get(fj_entry, "name", "")
+            if to_text(fj_name) is "" then
+                set fj_request to af_record_get(fj_entry, "request", {})
+                set fj_name to to_text(af_record_get(fj_request, "method", "GET")) + " " + to_text(af_record_get(fj_request, "url", ""))
+            end
+            if af_record_get(fj_entry, "skipped", no) is yes then
+                set fj_lines to push(fj_lines, "  <testcase classname=\"api_tester\" name=\"" + xml_escape(fj_name) + "\"><skipped/></testcase>")
+            else if af_record_get(fj_entry, "ok", no) is yes then
+                set fj_lines to push(fj_lines, "  <testcase classname=\"api_tester\" name=\"" + xml_escape(fj_name) + "\"></testcase>")
+            else
+                set fj_message to one_line(junit_failure_text(fj_entry))
+                set fj_lines to push(fj_lines, "  <testcase classname=\"api_tester\" name=\"" + xml_escape(fj_name) + "\"><failure message=\"" + xml_escape(fj_message) + "\">" + xml_escape(junit_failure_text(fj_entry)) + "</failure></testcase>")
+            end
+        end
+        set fj_lines to push(fj_lines, "</testsuite>")
+        give back join(fj_lines, "\n")
+    end
+    to format_comparison(fc_comparison)
+        set fc_regressions to af_record_get(fc_comparison, "regressions", [])
+        set fc_fixed to af_record_get(fc_comparison, "fixed", [])
+        set fc_new to af_record_get(fc_comparison, "new", [])
+        set fc_removed to af_record_get(fc_comparison, "removed", [])
+        set fc_lines to ["Baseline: " + to_text(length(fc_regressions)) + " regressions, " + to_text(length(fc_fixed)) + " fixed, " + to_text(length(fc_new)) + " new, " + to_text(length(fc_removed)) + " removed, " + to_text(af_record_get(fc_comparison, "unchanged", 0)) + " unchanged"]
+        for each fc_item in fc_regressions
+            set fc_lines to push(fc_lines, "REGRESSION " + to_text(af_record_get(fc_item, "name", "")))
+        end
+        for each fc_item in fc_fixed
+            set fc_lines to push(fc_lines, "FIXED " + to_text(af_record_get(fc_item, "name", "")))
+        end
+        for each fc_item in fc_new
+            set fc_lines to push(fc_lines, "NEW " + to_text(af_record_get(fc_item, "name", "")))
+        end
+        for each fc_item in fc_removed
+            set fc_lines to push(fc_lines, "REMOVED " + to_text(af_record_get(fc_item, "name", "")))
+        end
+        give back join(fc_lines, "\n")
+    end
+    to format_history_summary(fh_summary)
+        set fh_flaky to af_record_get(fh_summary, "flaky", [])
+        set fh_lines to ["History: " + to_text(af_record_get(fh_summary, "runs", 0)) + " runs, " + to_text(af_record_get(fh_summary, "passed_runs", 0)) + " passed, " + to_text(af_record_get(fh_summary, "failed_runs", 0)) + " failed, " + to_text(af_record_get(fh_summary, "pass_rate", 0)) + "% pass rate"]
+        if is_list(fh_flaky) and length(fh_flaky) > 0 then
+            set fh_lines to push(fh_lines, "Flaky: " + join(fh_flaky, ", "))
+        end
+        give back join(fh_lines, "\n")
+    end
     export all
 end
