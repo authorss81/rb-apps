@@ -256,6 +256,33 @@ module Jq
         end
         give back {line: jqlc_line, column: jqlc_i - jqlc_last}
     end
+    // Advance a byte/line/column cursor from one character index to another.
+    // Stream parsing calls this once per consumed slice so position tracking is
+    // linear in the input size instead of rescanning from index zero.
+    to jq_advance_pos(jqap_text, jqap_from, jqap_to, jqap_byte, jqap_line, jqap_column)
+        set jqap_i to jqap_from
+        set jqap_b to jqap_byte
+        set jqap_l to jqap_line
+        set jqap_c to jqap_column
+        if jqap_to > length(jqap_text) then
+            set jqap_to to length(jqap_text)
+        end
+        if jqap_from < 0 then
+            set jqap_i to 0
+        end
+        while jqap_i < jqap_to
+            set jqap_ch to text.slice(jqap_text, jqap_i, 1)
+            set jqap_b to jqap_b + length(bytes.from_text(jqap_ch))
+            if jqap_ch is "\n" then
+                set jqap_l to jqap_l + 1
+                set jqap_c to 1
+            else
+                set jqap_c to jqap_c + 1
+            end
+            set jqap_i to jqap_i + 1
+        end
+        give back {index: jqap_i, byte: jqap_b, line: jqap_l, column: jqap_c}
+    end
     to jq_error_at(jqea_text, jqea_index, jqea_msg)
         set jqea_byte to jq_byte_offset(jqea_text, jqea_index)
         set jqea_lc to jq_line_column(jqea_text, jqea_index)
@@ -372,11 +399,11 @@ module Jq
                 else if jss_esc is "u" then
                     set jss_hex to jq_scan_hex4(jss_text, jss_i + 2)
                     if jss_hex.ok is no then
-                        give back {ok: no, next: jss_i, message: jss_hex.message}
+                        give back {ok: no, next: jss_hex.next, message: jss_hex.message}
                     end
                     set jss_i to jss_hex.next
                 else
-                    give back {ok: no, next: jss_i, message: "invalid string escape"}
+                    give back {ok: no, next: jss_i + 1, message: "invalid string escape"}
                 end
             else
                 if jq_codepoint(jss_ch) < 32 then
@@ -385,7 +412,7 @@ module Jq
                 set jss_i to jss_i + 1
             end
         end
-        give back {ok: no, next: jss_index, message: "unterminated string"}
+        give back {ok: no, next: jss_i, message: "unterminated string"}
     end
     to jq_scan_number(jsn_text, jsn_index)
         set jsn_i to jsn_index
@@ -429,6 +456,7 @@ module Jq
         give back {ok: yes, next: jsl_index + length(jsl_literal), kind: jsl_kind, message: ""}
     end
     to jq_scan_value(jsv_text, jsv_index, jsv_depth)
+        import jq_core
         if jsv_depth > MAX_JSON_DEPTH then
             give back {ok: no, next: jsv_index, message: "JSON nesting exceeds the maximum depth of " + to_text(MAX_JSON_DEPTH)}
         end
@@ -443,7 +471,7 @@ module Jq
         if jsv_ch is "\"" then
             set jsv_scanned to jq_scan_string(jsv_text, jsv_i)
             if jsv_scanned.ok is no then
-                give back {ok: no, next: jsv_i, message: jsv_scanned.message}
+                give back {ok: no, next: jsv_scanned.next, message: jsv_scanned.message}
             end
             give back {ok: yes, next: jsv_scanned.next, kind: "string", message: ""}
         end
@@ -456,9 +484,9 @@ module Jq
                 give back {ok: yes, next: jsv_j + 1, kind: "array", message: ""}
             end
             while yes
-                set jsv_value_scan to jq_scan_value(jsv_text, jsv_j, jsv_depth + 1)
+                set jsv_value_scan to jq_core.jq_scan_value(jsv_text, jsv_j, jsv_depth + 1)
                 if jsv_value_scan.ok is no then
-                    give back {ok: no, next: jsv_j, message: jsv_value_scan.message}
+                    give back {ok: no, next: jsv_value_scan.next, message: jsv_value_scan.message}
                 end
                 set jsv_j to jsv_value_scan.next
                 while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
@@ -496,7 +524,7 @@ module Jq
                 end
                 set jsv_key_scan to jq_scan_string(jsv_text, jsv_j)
                 if jsv_key_scan.ok is no then
-                    give back {ok: no, next: jsv_j, message: jsv_key_scan.message}
+                    give back {ok: no, next: jsv_key_scan.next, message: jsv_key_scan.message}
                 end
                 set jsv_j to jsv_key_scan.next
                 while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
@@ -506,9 +534,9 @@ module Jq
                     give back {ok: no, next: jsv_j, message: "expected ':' after object key"}
                 end
                 set jsv_j to jsv_j + 1
-                set jsv_value_scan to jq_scan_value(jsv_text, jsv_j, jsv_depth + 1)
+                set jsv_value_scan to jq_core.jq_scan_value(jsv_text, jsv_j, jsv_depth + 1)
                 if jsv_value_scan.ok is no then
-                    give back {ok: no, next: jsv_j, message: jsv_value_scan.message}
+                    give back {ok: no, next: jsv_value_scan.next, message: jsv_value_scan.message}
                 end
                 set jsv_j to jsv_value_scan.next
                 while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
@@ -544,7 +572,7 @@ module Jq
         if jsv_ch is "-" or jq_is_digit_char(jsv_ch) is yes then
             set jsv_scanned to jq_scan_number(jsv_text, jsv_i)
             if jsv_scanned.ok is no then
-                give back {ok: no, next: jsv_i, message: jsv_scanned.message}
+                give back {ok: no, next: jsv_scanned.next, message: jsv_scanned.message}
             end
             give back {ok: yes, next: jsv_scanned.next, kind: "number", message: ""}
         end
@@ -553,6 +581,9 @@ module Jq
     to jq_parse_json_value(jpv_text, jpv_base)
         if not is_text(jpv_text) then
             give back {ok: no, value: nothing, message: "JSON input must be text", offset: jpv_base, next: 0}
+        end
+        if length(jpv_text) > MAX_VALUE_CHARS then
+            give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: jpv_base, next: 0}
         end
         set jpv_scan to jq_scan_value(jpv_text, 0, 1)
         if jpv_scan.ok is no then
@@ -579,6 +610,9 @@ module Jq
         if not is_text(jpj_text) then
             give back {ok: no, value: nothing, message: "JSON input must be text", offset: 0, line: 1, column: 1}
         end
+        if length(jpj_text) > MAX_VALUE_CHARS then
+            give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}
+        end
         set jpj_scanned to jq_parse_json_value(jpj_text, 0)
         give back jpj_scanned
     end
@@ -600,6 +634,10 @@ module Jq
             give back {ok: no, values: [], records: [], errors: [{message: "input is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}]}
         end
         set jps_i to 0
+        set jps_pos to 0
+        set jps_byte to 0
+        set jps_line to 1
+        set jps_column to 1
         set jps_records to []
         set jps_values to []
         set jps_errors to []
@@ -608,41 +646,69 @@ module Jq
             while jq_is_ws_char(jq_char_at(jps_text, jps_i))
                 set jps_i to jps_i + 1
             end
+            set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_i, jps_byte, jps_line, jps_column)
+            set jps_pos to jps_cursor.index
+            set jps_byte to jps_cursor.byte
+            set jps_line to jps_cursor.line
+            set jps_column to jps_cursor.column
             if jps_i >= length(jps_text) then
                 set jps_i to length(jps_text)
             else
+                set jps_start_byte to jps_byte
+                set jps_start_line to jps_line
+                set jps_start_column to jps_column
                 set jps_scan to jq_scan_value(jps_text, jps_i, 1)
                 if jps_scan.ok is yes then
                     set jps_piece to text.slice(jps_text, jps_i, jps_scan.next - jps_i)
-                    set jps_parsed to jq_parse_json_value(jps_piece, jq_byte_offset(jps_text, jps_i))
+                    set jps_parsed to jq_parse_json_value(jps_piece, jps_start_byte)
+                    set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_scan.next, jps_byte, jps_line, jps_column)
+                    set jps_pos to jps_cursor.index
+                    set jps_byte to jps_cursor.byte
+                    set jps_line to jps_cursor.line
+                    set jps_column to jps_cursor.column
                     if jps_parsed.ok is yes then
-                        set jps_lc to jq_line_column(jps_text, jps_i)
-                        set jps_records to push(jps_records, {ok: yes, value: jps_parsed.value, index: jps_index, start: jq_byte_offset(jps_text, jps_i), finish: jq_byte_offset(jps_text, jps_scan.next), line: jps_lc.line, column: jps_lc.column, message: ""})
+                        set jps_records to push(jps_records, {ok: yes, value: jps_parsed.value, index: jps_index, start: jps_start_byte, finish: jps_byte, line: jps_start_line, column: jps_start_column, message: ""})
                         set jps_values to push(jps_values, jps_parsed.value)
                         set jps_index to jps_index + 1
                         set jps_i to jps_scan.next
                     else
-                        set jps_lc to jq_line_column(jps_text, jps_i)
-                        set jps_records to push(jps_records, {ok: no, value: nothing, index: jps_index, start: jq_byte_offset(jps_text, jps_i), finish: jq_byte_offset(jps_text, jps_i), line: jps_lc.line, column: jps_lc.column, message: jps_parsed.message})
-                        set jps_errors to push(jps_errors, {message: jps_parsed.message, offset: jps_parsed.offset, line: jps_lc.line, column: jps_lc.column})
+                        set jps_records to push(jps_records, {ok: no, value: nothing, index: jps_index, start: jps_start_byte, finish: jps_start_byte, line: jps_start_line, column: jps_start_column, message: jps_parsed.message})
+                        set jps_errors to push(jps_errors, {message: jps_parsed.message, offset: jps_parsed.offset, line: jps_start_line, column: jps_start_column})
                         set jps_index to jps_index + 1
-                        set jps_i to jq_next_line_index(jps_text, jps_i)
+                        set jps_i to jq_next_line_index(jps_text, jps_scan.next)
+                        set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_i, jps_byte, jps_line, jps_column)
+                        set jps_pos to jps_cursor.index
+                        set jps_byte to jps_cursor.byte
+                        set jps_line to jps_cursor.line
+                        set jps_column to jps_cursor.column
                     end
                 else
-                    set jps_lc to jq_line_column(jps_text, jps_i)
-                    set jps_problem to jq_error_at(jps_text, jps_scan.next, jps_scan.message)
-                    set jps_records to push(jps_records, {ok: no, value: nothing, index: jps_index, start: jq_byte_offset(jps_text, jps_i), finish: jq_byte_offset(jps_text, jps_i), line: jps_lc.line, column: jps_lc.column, message: jps_problem.message})
-                    set jps_errors to push(jps_errors, {message: jps_problem.message, offset: jps_problem.offset, line: jps_lc.line, column: jps_lc.column})
+                    set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_scan.next, jps_byte, jps_line, jps_column)
+                    set jps_pos to jps_cursor.index
+                    set jps_byte to jps_cursor.byte
+                    set jps_line to jps_cursor.line
+                    set jps_column to jps_cursor.column
+                    set jps_problem_text to jps_scan.message + " at byte " + to_text(jps_byte) + " (line " + to_text(jps_line) + ", column " + to_text(jps_column) + ")"
+                    set jps_records to push(jps_records, {ok: no, value: nothing, index: jps_index, start: jps_start_byte, finish: jps_start_byte, line: jps_start_line, column: jps_start_column, message: jps_problem_text})
+                    set jps_errors to push(jps_errors, {message: jps_problem_text, offset: jps_byte, line: jps_line, column: jps_column})
                     set jps_index to jps_index + 1
-                    set jps_i to jq_next_line_index(jps_text, jps_i)
+                    set jps_i to jq_next_line_index(jps_text, jps_scan.next)
+                    set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_i, jps_byte, jps_line, jps_column)
+                    set jps_pos to jps_cursor.index
+                    set jps_byte to jps_cursor.byte
+                    set jps_line to jps_cursor.line
+                    set jps_column to jps_cursor.column
                 end
             end
         end
-        give back {ok: yes, values: jps_values, records: jps_records, errors: jps_errors}
+        give back {ok: length(jps_errors) is 0, values: jps_values, records: jps_records, errors: jps_errors}
     end
     to jq_parse_ndjson(jpn_text)
         if not is_text(jpn_text) then
             give back {ok: no, values: [], records: [], errors: [{message: "JSON input must be text", offset: 0, line: 1, column: 1}]}
+        end
+        if length(jpn_text) > MAX_VALUE_CHARS then
+            give back {ok: no, values: [], records: [], errors: [{message: "input is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}]}
         end
         set jpn_lines to text.split(jpn_text, "\n")
         set jpn_records to []
@@ -669,7 +735,7 @@ module Jq
             set jpn_byte_start to jpn_byte_start + jq_utf8_byte_length(jpn_line) + 1
             set jpn_line_no to jpn_line_no + 1
         end
-        give back {ok: yes, values: jpn_values, records: jpn_records, errors: jpn_errors}
+        give back {ok: length(jpn_errors) is 0, values: jpn_values, records: jpn_records, errors: jpn_errors}
     end
     export all
 end
