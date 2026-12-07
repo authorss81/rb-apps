@@ -1,8 +1,15 @@
 module CsvInspector
 
     constant DEFAULT_MAX_WIDTH to 24
+    constant APP_NAME to "csv_inspector"
+    constant APP_VERSION to "0.2.0"
+    constant SNAPSHOT_VERSION to 1
+    constant DEFAULT_LOCK_SUFFIX to ".lock"
 
     to parse(f0_text)
+        if is_text(f0_text) is no then
+            give back {headers: [], rows: []}
+        end
         set f0_ci_cleaned to CsvInspector.strip_bom(f0_text)
         set f0_ci_raw to csv.parse(f0_ci_cleaned)
         if length(f0_ci_raw) is 0 then
@@ -36,6 +43,9 @@ module CsvInspector
     end
 
     to strip_bom(f2_text)
+        if is_text(f2_text) is no then
+            give back ""
+        end
         if length(f2_text) is 0 then
             give back f2_text
         end
@@ -59,6 +69,8 @@ module CsvInspector
 
     to normalize_headers(f4_ci_raw, f4_ci_width)
         set f4_ci_headers to []
+        set f4_ci_used to collections.defaultdict(no)
+        set f4_ci_next to collections.defaultdict(2)
         set f4_ci_i to 0
         while f4_ci_i < f4_ci_width
             set f4_ci_candidate to ""
@@ -71,20 +83,37 @@ module CsvInspector
             if f4_ci_candidate is "" then
                 set f4_ci_candidate to "column_" + to_text(f4_ci_i + 1)
             end
-            append("f4_ci_headers", CsvInspector.unique_header(f4_ci_headers, f4_ci_candidate))
+            set f4_ci_reserved to CsvInspector.reserve_header(f4_ci_used, f4_ci_next, f4_ci_candidate)
+            append("f4_ci_headers", f4_ci_reserved.name)
+            set f4_ci_used to f4_ci_reserved.used
+            set f4_ci_next to f4_ci_reserved.next
             set f4_ci_i to f4_ci_i + 1
         end
         give back f4_ci_headers
     end
 
-    to unique_header(f5_ci_headers, f5_ci_candidate)
+    to reserve_header(f5_ci_used, f5_ci_next, f5_ci_candidate)
+        set f5_ci_base to lowercase(f5_ci_candidate)
         set f5_ci_name to f5_ci_candidate
-        set f5_ci_suffix to 2
-        while CsvInspector.header_taken(f5_ci_headers, f5_ci_name)
-            set f5_ci_name to f5_ci_candidate + "_" + to_text(f5_ci_suffix)
-            set f5_ci_suffix to f5_ci_suffix + 1
+        if collections.get(f5_ci_used, lowercase(f5_ci_name)).value is yes then
+            set f5_ci_suffix to collections.get(f5_ci_next, f5_ci_base).value
+            while collections.get(f5_ci_used, lowercase(f5_ci_name)).value is yes
+                set f5_ci_name to f5_ci_candidate + "_" + to_text(f5_ci_suffix)
+                set f5_ci_suffix to f5_ci_suffix + 1
+            end
+            set f5_ci_next to collections.put(f5_ci_next, f5_ci_base, f5_ci_suffix)
         end
-        give back f5_ci_name
+        set f5_ci_used to collections.put(f5_ci_used, lowercase(f5_ci_name), yes)
+        give back {name: f5_ci_name, used: f5_ci_used, next: f5_ci_next}
+    end
+
+    to unique_header(f5_ci_headers, f5_ci_candidate)
+        set f5_ci_used to collections.defaultdict(no)
+        set f5_ci_next to collections.defaultdict(2)
+        for each f5_ci_header in f5_ci_headers
+            set f5_ci_used to collections.put(f5_ci_used, lowercase(f5_ci_header), yes)
+        end
+        give back CsvInspector.reserve_header(f5_ci_used, f5_ci_next, f5_ci_candidate).name
     end
 
     to header_taken(f6_ci_headers, f6_ci_name)
@@ -181,7 +210,10 @@ module CsvInspector
     end
 
     to limit_rows(f13_ci_table, f13_ci_limit)
-        set f13_ci_count to CsvInspector.to_number_or(f13_ci_limit, 0)
+        set f13_ci_count to math.floor(CsvInspector.to_number_or(f13_ci_limit, 0))
+        if f13_ci_count < 0 then
+            set f13_ci_count to 0
+        end
         set f13_ci_out to []
         set f13_ci_i to 0
         while f13_ci_i < length(f13_ci_table.rows) and f13_ci_i < f13_ci_count
@@ -354,28 +386,45 @@ module CsvInspector
         if f21_ci_descending is yes then
             set f21_ci_descending_flag to yes
         end
-        set f21_ci_out to []
-        for each f21_row in f21_ci_table.rows
+        set f21_ci_out to f21_ci_table.rows
+        set f21_ci_size to length(f21_ci_out)
+        set f21_ci_width to 1
+        while f21_ci_width < f21_ci_size
             set f21_ci_next_rows to []
-            set f21_ci_placed to no
-            for each f21_existing in f21_ci_out
-                if f21_ci_placed is no then
-                    set f21_ci_order to CsvInspector.compare_rows_for_sort(f21_existing, f21_row, f21_ci_index, f21_ci_descending_flag)
-                    if f21_ci_order <= 0 then
-                        append("f21_ci_next_rows", f21_existing)
-                    else
-                        append("f21_ci_next_rows", f21_row)
-                        append("f21_ci_next_rows", f21_existing)
-                        set f21_ci_placed to yes
-                    end
-                else
-                    append("f21_ci_next_rows", f21_existing)
+            set f21_ci_start to 0
+            while f21_ci_start < f21_ci_size
+                set f21_ci_middle to f21_ci_start + f21_ci_width
+                if f21_ci_middle > f21_ci_size then
+                    set f21_ci_middle to f21_ci_size
                 end
-            end
-            if f21_ci_placed is no then
-                append("f21_ci_next_rows", f21_row)
+                set f21_ci_stop to f21_ci_start + f21_ci_width * 2
+                if f21_ci_stop > f21_ci_size then
+                    set f21_ci_stop to f21_ci_size
+                end
+                set f21_ci_left to f21_ci_start
+                set f21_ci_right to f21_ci_middle
+                while f21_ci_left < f21_ci_middle and f21_ci_right < f21_ci_stop
+                    set f21_ci_order to CsvInspector.compare_rows_for_sort(f21_ci_out[f21_ci_left], f21_ci_out[f21_ci_right], f21_ci_index, f21_ci_descending_flag)
+                    if f21_ci_order <= 0 then
+                        append("f21_ci_next_rows", f21_ci_out[f21_ci_left])
+                        set f21_ci_left to f21_ci_left + 1
+                    else
+                        append("f21_ci_next_rows", f21_ci_out[f21_ci_right])
+                        set f21_ci_right to f21_ci_right + 1
+                    end
+                end
+                while f21_ci_left < f21_ci_middle
+                    append("f21_ci_next_rows", f21_ci_out[f21_ci_left])
+                    set f21_ci_left to f21_ci_left + 1
+                end
+                while f21_ci_right < f21_ci_stop
+                    append("f21_ci_next_rows", f21_ci_out[f21_ci_right])
+                    set f21_ci_right to f21_ci_right + 1
+                end
+                set f21_ci_start to f21_ci_stop
             end
             set f21_ci_out to f21_ci_next_rows
+            set f21_ci_width to f21_ci_width * 2
         end
         give back {headers: f21_ci_table.headers, rows: f21_ci_out}
     end
@@ -450,24 +499,37 @@ module CsvInspector
         }
         if length(f25_ci_numbers) > 0 then
             set f25_ci_sorted to sort(f25_ci_numbers)
-            set f25_ci_total to 0
-            for each f25_ci_number in f25_ci_numbers
-                set f25_ci_total to f25_ci_total + f25_ci_number
-            end
-            set f25_ci_mean_value to f25_ci_total / length(f25_ci_numbers)
-            set f25_ci_variance_value to 0
-            for each f25_ci_number in f25_ci_numbers
-                set f25_ci_difference to f25_ci_number - f25_ci_mean_value
-                set f25_ci_variance_value to f25_ci_variance_value + f25_ci_difference * f25_ci_difference
-            end
-            set f25_ci_variance_value to f25_ci_variance_value / length(f25_ci_numbers)
             set f25_ci_result.min to f25_ci_sorted[0]
             set f25_ci_result.max to f25_ci_sorted[length(f25_ci_sorted) - 1]
-            set f25_ci_result.sum to f25_ci_total
-            set f25_ci_result.mean to f25_ci_mean_value
             set f25_ci_result.median to CsvInspector.median_of_sorted(f25_ci_sorted)
-            set f25_ci_result.variance to f25_ci_variance_value
-            set f25_ci_result.stddev to sqrt(f25_ci_variance_value)
+            set f25_ci_max_magnitude to CsvInspector.magnitude_of(f25_ci_sorted[0])
+            set f25_ci_last_magnitude to CsvInspector.magnitude_of(f25_ci_sorted[length(f25_ci_sorted) - 1])
+            if f25_ci_last_magnitude > f25_ci_max_magnitude then
+                set f25_ci_max_magnitude to f25_ci_last_magnitude
+            end
+            if f25_ci_max_magnitude <= 1e150 then
+                set f25_ci_total to 0
+                for each f25_ci_number in f25_ci_numbers
+                    set f25_ci_total to f25_ci_total + f25_ci_number
+                end
+                set f25_ci_mean_value to f25_ci_total / length(f25_ci_numbers)
+                set f25_ci_variance_value to 0
+                for each f25_ci_number in f25_ci_numbers
+                    set f25_ci_difference to f25_ci_number - f25_ci_mean_value
+                    set f25_ci_variance_value to f25_ci_variance_value + f25_ci_difference * f25_ci_difference
+                end
+                set f25_ci_variance_value to f25_ci_variance_value / length(f25_ci_numbers)
+                set f25_ci_result.sum to f25_ci_total
+                set f25_ci_result.mean to f25_ci_mean_value
+                set f25_ci_result.variance to f25_ci_variance_value
+                set f25_ci_result.stddev to sqrt(f25_ci_variance_value)
+            else
+                set f25_ci_large to CsvInspector.large_number_stats(f25_ci_numbers, f25_ci_sorted)
+                set f25_ci_result.sum to f25_ci_large.sum
+                set f25_ci_result.mean to f25_ci_large.mean
+                set f25_ci_result.variance to f25_ci_large.variance
+                set f25_ci_result.stddev to f25_ci_large.stddev
+            end
         end
         if length(f25_ci_counter.counts) > 0 then
             set f25_ci_common to collections.most_common(f25_ci_counter)
@@ -475,6 +537,59 @@ module CsvInspector
             set f25_ci_result.top_count to f25_ci_common[0][1]
         end
         give back f25_ci_result
+    end
+
+    to magnitude_of(f26_ci_value)
+        if f26_ci_value < 0 then
+            give back -f26_ci_value
+        end
+        give back f26_ci_value
+    end
+
+    to large_number_stats(f26_ci_numbers, f26_ci_sorted)
+        set f26_ci_size to length(f26_ci_numbers)
+        set f26_ci_scale to CsvInspector.magnitude_of(f26_ci_sorted[0])
+        set f26_ci_last to CsvInspector.magnitude_of(f26_ci_sorted[f26_ci_size - 1])
+        if f26_ci_last > f26_ci_scale then
+            set f26_ci_scale to f26_ci_last
+        end
+        set f26_ci_result to {sum: nothing, mean: nothing, variance: nothing, stddev: nothing}
+        if f26_ci_scale is 0 then
+            set f26_ci_result.sum to 0
+            set f26_ci_result.mean to 0
+            set f26_ci_result.variance to 0
+            set f26_ci_result.stddev to 0
+            give back f26_ci_result
+        end
+        set f26_ci_sum_scaled to 0
+        for each f26_ci_number in f26_ci_numbers
+            set f26_ci_sum_scaled to f26_ci_sum_scaled + f26_ci_number / f26_ci_scale
+        end
+        set f26_ci_mean to f26_ci_scale * (f26_ci_sum_scaled / f26_ci_size)
+        set f26_ci_result.mean to f26_ci_mean
+        if f26_ci_sum_scaled is 0 then
+            set f26_ci_result.sum to 0
+        else if CsvInspector.magnitude_of(f26_ci_sum_scaled) <= 1.7e308 / f26_ci_scale then
+            set f26_ci_result.sum to f26_ci_scale * f26_ci_sum_scaled
+        end
+        set f26_ci_mean_scaled to f26_ci_mean / f26_ci_scale
+        set f26_ci_variance_scaled to 0
+        for each f26_ci_number in f26_ci_numbers
+            set f26_ci_difference to f26_ci_number / f26_ci_scale - f26_ci_mean_scaled
+            set f26_ci_variance_scaled to f26_ci_variance_scaled + f26_ci_difference * f26_ci_difference
+        end
+        set f26_ci_variance_scaled to f26_ci_variance_scaled / f26_ci_size
+        set f26_ci_std_scaled to sqrt(f26_ci_variance_scaled)
+        if f26_ci_std_scaled is 0 then
+            set f26_ci_result.variance to 0
+            set f26_ci_result.stddev to 0
+        else if f26_ci_scale <= 1.7e308 / f26_ci_std_scaled then
+            set f26_ci_result.stddev to f26_ci_scale * f26_ci_std_scaled
+            if f26_ci_result.stddev <= 1e150 then
+                set f26_ci_result.variance to f26_ci_result.stddev * f26_ci_result.stddev
+            end
+        end
+        give back f26_ci_result
     end
 
     to median_of_sorted(f26_ci_sorted)
@@ -487,7 +602,7 @@ module CsvInspector
         end
         set f26_ci_upper to f26_ci_size / 2
         set f26_ci_lower to f26_ci_upper - 1
-        give back (f26_ci_sorted[f26_ci_lower] + f26_ci_sorted[f26_ci_upper]) / 2
+        give back f26_ci_sorted[f26_ci_lower] / 2 + f26_ci_sorted[f26_ci_upper] / 2
     end
 
     to number_or_nothing(f27_ci_value)
@@ -581,11 +696,112 @@ module CsvInspector
     end
 
     to display_cell(f32_ci_value)
-        set f32_ci_out to to_text(f32_ci_value)
+        set f32_ci_out to CsvInspector.sanitize_control_text(to_text(f32_ci_value))
         set f32_ci_out to text.replace(f32_ci_out, "\r", " ")
         set f32_ci_out to text.replace(f32_ci_out, "\n", " ")
         set f32_ci_out to text.replace(f32_ci_out, "\t", " ")
         give back f32_ci_out
+    end
+
+    to sanitize_control_text(f32_ci_text)
+        if is_text(f32_ci_text) is no then
+            give back to_text(f32_ci_text)
+        end
+        set f32_ci_bytes to bytes.from_text(f32_ci_text)
+        set f32_ci_length to length(f32_ci_bytes)
+        set f32_ci_out to []
+        set f32_ci_index to 0
+        while f32_ci_index < f32_ci_length
+            set f32_ci_byte to f32_ci_bytes[f32_ci_index]
+            set f32_ci_width to 1
+            set f32_ci_keep to yes
+            set f32_ci_replace to no
+            if f32_ci_byte < 32 then
+                set f32_ci_replace to yes
+            else if f32_ci_byte is 127 then
+                set f32_ci_keep to no
+            else if f32_ci_byte is 194 then
+                set f32_ci_width to 2
+                if f32_ci_index + 1 < f32_ci_length then
+                    set f32_ci_next to f32_ci_bytes[f32_ci_index + 1]
+                    if f32_ci_next >= 128 and f32_ci_next <= 159 then
+                        set f32_ci_keep to no
+                    end
+                end
+            else if f32_ci_byte is 216 then
+                set f32_ci_width to 2
+                if f32_ci_index + 1 < f32_ci_length then
+                    if f32_ci_bytes[f32_ci_index + 1] is 156 then
+                        set f32_ci_keep to no
+                    end
+                end
+            else if f32_ci_byte is 226 then
+                set f32_ci_width to 3
+                if f32_ci_index + 2 < f32_ci_length then
+                    set f32_ci_second to f32_ci_bytes[f32_ci_index + 1]
+                    set f32_ci_third to f32_ci_bytes[f32_ci_index + 2]
+                    if CsvInspector.is_bidi_or_separator(f32_ci_second, f32_ci_third) is yes then
+                        set f32_ci_keep to no
+                    end
+                end
+            else if f32_ci_byte is 239 then
+                set f32_ci_width to 3
+                if f32_ci_index + 2 < f32_ci_length then
+                    if f32_ci_bytes[f32_ci_index + 1] is 187 then
+                        if f32_ci_bytes[f32_ci_index + 2] is 191 then
+                            set f32_ci_keep to no
+                        end
+                    end
+                end
+            else if f32_ci_byte >= 240 then
+                if f32_ci_byte <= 244 then
+                    set f32_ci_width to 4
+                else
+                    set f32_ci_keep to no
+                end
+            else if f32_ci_byte >= 224 then
+                set f32_ci_width to 3
+            else if f32_ci_byte >= 192 then
+                set f32_ci_width to 2
+            else if f32_ci_byte >= 128 then
+                set f32_ci_keep to no
+            end
+            if f32_ci_index + f32_ci_width > f32_ci_length then
+                set f32_ci_keep to no
+                set f32_ci_width to f32_ci_length - f32_ci_index
+            end
+            if f32_ci_replace is yes then
+                append("f32_ci_out", 32)
+                set f32_ci_index to f32_ci_index + 1
+            else
+                if f32_ci_keep is yes then
+                    set f32_ci_j to 0
+                    while f32_ci_j < f32_ci_width
+                        append("f32_ci_out", f32_ci_bytes[f32_ci_index + f32_ci_j])
+                        set f32_ci_j to f32_ci_j + 1
+                    end
+                end
+                set f32_ci_index to f32_ci_index + f32_ci_width
+            end
+        end
+        give back bytes.text(f32_ci_out)
+    end
+
+    to is_bidi_or_separator(f32_ci_second, f32_ci_third)
+        if f32_ci_second is 128 then
+            if f32_ci_third is 142 or f32_ci_third is 143 then
+                give back yes
+            end
+            if f32_ci_third >= 168 and f32_ci_third <= 174 then
+                give back yes
+            end
+        end
+        if f32_ci_second is 129 then
+            if f32_ci_third >= 166 and f32_ci_third <= 169 then
+                give back yes
+            end
+        end
+        give back no
     end
 
     to pad_cell(f33_ci_value, f33_ci_width)
@@ -648,6 +864,9 @@ module CsvInspector
     end
 
     to format_number(f38_ci_value)
+        if CsvInspector.magnitude_of(f38_ci_value) > 1e150 then
+            give back to_text(f38_ci_value)
+        end
         set f38_ci_rounded to round(f38_ci_value * 10000) / 10000
         give back to_text(f38_ci_rounded)
     end
@@ -657,39 +876,9 @@ module CsvInspector
         if f39_ci_opts is nothing then
             set f39_ci_opts to {}
         end
-        set f39_ci_table to CsvInspector.parse(f39_text)
-        if f39_ci_opts.filters is not nothing then
-            set f39_ci_table to CsvInspector.apply_filters(f39_ci_table, f39_ci_opts.filters)
-        end
-        if f39_ci_opts.filter_column is not nothing then
-            set f39_ci_operator to f39_ci_opts.filter_operator
-            if f39_ci_operator is nothing then
-                set f39_ci_operator to "equals"
-            end
-            set f39_ci_table to CsvInspector.filter_rows(f39_ci_table, f39_ci_opts.filter_column, f39_ci_operator, f39_ci_opts.filter_value)
-        end
-        if f39_ci_opts.sort_column is not nothing then
-            set f39_ci_descending to f39_ci_opts.descending
-            if f39_ci_descending is nothing then
-                set f39_ci_descending to no
-            end
-            set f39_ci_table to CsvInspector.sort_rows(f39_ci_table, f39_ci_opts.sort_column, f39_ci_descending)
-        end
-        if f39_ci_opts.limit is not nothing then
-            set f39_ci_table to CsvInspector.limit_rows(f39_ci_table, f39_ci_opts.limit)
-        end
-        if f39_ci_opts.columns is not nothing then
-            set f39_ci_table to CsvInspector.select_columns(f39_ci_table, f39_ci_opts.columns)
-        end
-        set f39_ci_width to f39_ci_opts.max_width
-        if f39_ci_width is nothing then
-            set f39_ci_width to DEFAULT_MAX_WIDTH
-        end
-        set f39_ci_body to CsvInspector.render_with_width(f39_ci_table, f39_ci_width)
-        if f39_ci_opts.show_stats is yes then
-            give back f39_ci_body + "\n\n" + CsvInspector.render_stats(f39_ci_table)
-        end
-        give back f39_ci_body
+        set f39_ci_parsed to CsvInspector.parse_with_options(f39_text, f39_ci_opts)
+        set f39_ci_table to CsvInspector.transform_table(f39_ci_parsed, f39_ci_opts)
+        give back CsvInspector.render_output(f39_ci_table, f39_ci_opts)
     end
 
     to inspect_file(f40_path, f40_ci_options)
@@ -706,14 +895,29 @@ module CsvInspector
             "  --limit n            show at most n rows",
             "  --stats              print a stats summary",
             "  --max-width n        cap each rendered column width",
+            "  --delimiter c        auto, comma, tab, semicolon, pipe or a character",
+            "  --no-header          treat the first row as data",
+            "  --output text|json|csv  choose the output format",
+            "  --count              print only the number of rows",
+            "  --errors             print parse errors",
+            "  --unique col         keep the first row for each value in col",
+            "  --offset n           skip the first n rows after sorting",
+            "  --strict             fail when a row has the wrong field count",
+            "  --save FILE          write a checksummed snapshot",
+            "  --load FILE          read a checksummed snapshot",
+            "  --lock FILE          lock file used while saving",
+            "  --no-lock            skip the cooperative save lock",
+            "  --sanitize-csv       prefix spreadsheet formula cells on CSV export",
+            "  --version            print the version",
             "  --help               show this help"
         ]
         give back text.join(f41_ci_lines, "\n")
     end
 
     to parse_arguments(f42_arguments)
+        set f42_arguments to CsvInspector.expand_option_equals(f42_arguments)
         set f42_ci_result to {path: nothing, options: nothing, error: nothing}
-        set f42_ci_options to {filters: []}
+        set f42_ci_options to {filters: [], delimiter: nothing, has_header: yes, output: "text", count_only: no, errors_only: no, unique_column: nothing, offset: 0, snapshot_save: nothing, snapshot_load: nothing, lock_path: nothing, use_lock: yes, strict: no, show_stats: no, max_width: nothing, limit: nothing, columns: nothing, sort_column: nothing, descending: nothing, filter_column: nothing, filter_operator: nothing, filter_value: nothing, sanitize_csv: no}
         if length(f42_arguments) is 0 then
             set f42_ci_result.error to "No CSV file given."
             give back f42_ci_result
@@ -723,9 +927,24 @@ module CsvInspector
             set f42_ci_result.error to "help"
             give back f42_ci_result
         end
-        set f42_ci_result.path to f42_ci_first
+        if f42_ci_first is "--version" or f42_ci_first is "-V" then
+            set f42_ci_result.error to "version"
+            give back f42_ci_result
+        end
         set f42_ci_filters to []
         set f42_ci_i to 1
+        if f42_ci_first is "--" then
+            if length(f42_arguments) < 2 then
+                set f42_ci_result.error to "No CSV file given."
+                give back f42_ci_result
+            end
+            set f42_ci_result.path to f42_arguments[1]
+            set f42_ci_i to 2
+        else if starts_with(f42_ci_first, "-") then
+            set f42_ci_i to 0
+        else
+            set f42_ci_result.path to f42_ci_first
+        end
         while f42_ci_i < length(f42_arguments)
             set f42_ci_argument to f42_arguments[f42_ci_i]
             if f42_ci_argument is "--filter" then
@@ -772,6 +991,93 @@ module CsvInspector
                 end
                 set f42_ci_options.max_width to CsvInspector.to_number_or(f42_arguments[f42_ci_i + 1], DEFAULT_MAX_WIDTH)
                 set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--delimiter" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--delimiter needs a character."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.delimiter to f42_arguments[f42_ci_i + 1]
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--no-header" then
+                set f42_ci_options.has_header to no
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--output" or f42_ci_argument is "-o" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--output needs text, json or csv."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.output to f42_arguments[f42_ci_i + 1]
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--json" then
+                set f42_ci_options.output to "json"
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--csv" then
+                set f42_ci_options.output to "csv"
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--count" then
+                set f42_ci_options.count_only to yes
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--errors" then
+                set f42_ci_options.errors_only to yes
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--strict" then
+                set f42_ci_options.strict to yes
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--unique" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--unique needs a column."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.unique_column to f42_arguments[f42_ci_i + 1]
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--offset" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--offset needs a number."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.offset to CsvInspector.to_number_or(f42_arguments[f42_ci_i + 1], 0)
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--save" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--save needs a file."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.snapshot_save to f42_arguments[f42_ci_i + 1]
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--load" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--load needs a file."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.snapshot_load to f42_arguments[f42_ci_i + 1]
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--lock" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--lock needs a file."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.lock_path to f42_arguments[f42_ci_i + 1]
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--no-lock" then
+                set f42_ci_options.use_lock to no
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--sanitize-csv" or f42_ci_argument is "--safe-csv" then
+                set f42_ci_options.sanitize_csv to yes
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--" then
+                if f42_ci_i + 1 < length(f42_arguments) then
+                    if f42_ci_result.path is nothing then
+                        set f42_ci_result.path to f42_arguments[f42_ci_i + 1]
+                        set f42_ci_i to f42_ci_i + 2
+                    else
+                        set f42_ci_i to f42_ci_i + 1
+                    end
+                else
+                    set f42_ci_i to f42_ci_i + 1
+                end
+            else if f42_ci_argument is "--version" or f42_ci_argument is "-V" then
+                set f42_ci_result.error to "version"
+                give back f42_ci_result
             else if f42_ci_argument is "--help" or f42_ci_argument is "-h" then
                 set f42_ci_result.error to "help"
                 give back f42_ci_result
@@ -783,32 +1089,1099 @@ module CsvInspector
         if length(f42_ci_filters) > 0 then
             set f42_ci_options.filters to f42_ci_filters
         end
+        set f42_ci_resolved_delimiter to CsvInspector.resolve_delimiter(f42_ci_options.delimiter)
+        if f42_ci_resolved_delimiter is "" then
+            set f42_ci_result.error to "Invalid delimiter: " + to_text(f42_ci_options.delimiter)
+            give back f42_ci_result
+        end
+        set f42_ci_options.delimiter to f42_ci_resolved_delimiter
+        set f42_ci_options.output to lowercase(trim(to_text(f42_ci_options.output)))
+        if f42_ci_options.output is not "text" and f42_ci_options.output is not "json" and f42_ci_options.output is not "csv" then
+            set f42_ci_result.error to "Invalid output: " + f42_ci_options.output + " (expected text, json or csv)"
+            give back f42_ci_result
+        end
+        if f42_ci_options.snapshot_save is not nothing and f42_ci_options.lock_path is not nothing then
+            if CsvInspector.paths_alias(f42_ci_options.snapshot_save, f42_ci_options.lock_path) then
+                set f42_ci_result.error to "--lock must not be the same file as --save."
+                give back f42_ci_result
+            end
+        end
         set f42_ci_result.options to f42_ci_options
         give back f42_ci_result
     end
 
-    to main(f43_arguments)
-        set f43_ci_parsed to CsvInspector.parse_arguments(f43_arguments)
-        if f43_ci_parsed.error is "help" then
-            say CsvInspector.usage()
-            give back nothing
+    to version_text()
+        give back APP_NAME + " " + APP_VERSION
+    end
+
+    // ---- option expansion and delimiter handling ---------------------------
+    to expand_option_equals(h2_arguments)
+        set h2_out to []
+        for each h2_argument in h2_arguments
+            set h2_equals to nothing
+            if is_text(h2_argument) then
+                if starts_with(h2_argument, "--") then
+                    set h2_equals to text.index_of(h2_argument, "=")
+                end
+            end
+            if h2_equals is nothing then
+                append("h2_out", h2_argument)
+            else if h2_equals > 2 then
+                append("h2_out", text.slice(h2_argument, 0, h2_equals))
+                append("h2_out", text.slice(h2_argument, h2_equals + 1, length(h2_argument) - h2_equals - 1))
+            else
+                append("h2_out", h2_argument)
+            end
         end
-        if f43_ci_parsed.error is not nothing then
-            console.error("Error: " + to_text(f43_ci_parsed.error))
-            console.error(CsvInspector.usage())
-            give back nothing
+        give back h2_out
+    end
+
+    to resolve_delimiter(h2_value)
+        if h2_value is nothing then
+            give back "auto"
         end
-        set f43_ci_failed to no
-        set f43_ci_output to ""
+        set h2_raw to to_text(h2_value)
+        if h2_raw is " " or h2_raw is "\t" or h2_raw is "," or h2_raw is ";" or h2_raw is "|" then
+            give back h2_raw
+        end
+        set h2_text to lowercase(trim(h2_raw))
+        if h2_text is "" or h2_text is "auto" then
+            give back "auto"
+        end
+        if h2_text is "comma" or h2_text is "," then
+            give back ","
+        end
+        if h2_text is "tab" or h2_text is "\\t" or h2_text is "\t" then
+            give back "\t"
+        end
+        if h2_text is "semicolon" or h2_text is ";" then
+            give back ";"
+        end
+        if h2_text is "pipe" or h2_text is "|" then
+            give back "|"
+        end
+        if h2_text is "space" then
+            give back " "
+        end
+        if length(h2_text) is 1 then
+            give back h2_text
+        end
+        give back ""
+    end
+
+    to detect_delimiter(h2_text)
+        set h2_candidates to [",", ";", "\t", "|"]
+        set h2_best to ","
+        set h2_best_score to -1
+        for each h2_candidate in h2_candidates
+            set h2_records to CsvInspector.scan_records(h2_text, h2_candidate)
+            set h2_score to CsvInspector.delimiter_score(h2_records)
+            if h2_score > h2_best_score then
+                set h2_best to h2_candidate
+                set h2_best_score to h2_score
+            end
+        end
+        give back h2_best
+    end
+
+    to delimiter_score(h2_records)
+        set h2_width to 0
+        set h2_seen to 0
+        set h2_multi to 0
+        set h2_max_width to 0
+        set h2_total_fields to 0
+        set h2_mismatches to 0
+        for each h2_record in h2_records
+            if h2_seen < 50 then
+                if CsvInspector.is_blank_row(h2_record) is no then
+                    set h2_seen to h2_seen + 1
+                    set h2_length to length(h2_record)
+                    set h2_total_fields to h2_total_fields + h2_length
+                    if h2_length > h2_max_width then
+                        set h2_max_width to h2_length
+                    end
+                    if h2_length > 1 then
+                        set h2_multi to h2_multi + 1
+                    end
+                    if h2_width is 0 then
+                        set h2_width to h2_length
+                    else if h2_length is not h2_width then
+                        set h2_mismatches to h2_mismatches + 1
+                    end
+                end
+            end
+        end
+        if h2_max_width <= 1 or h2_seen is 0 then
+            give back 0
+        end
+        give back h2_multi * 100 + (h2_max_width - 1) * 10 + (h2_total_fields - h2_seen) - h2_mismatches * 2
+    end
+
+    to scan_records(h2_text, h2_delimiter)
+        set h2_records to []
+        set h2_fields to []
+        set h2_parts to []
+        set h2_in_quotes to no
+        set h2_started to no
+        set h2_index to 0
+        set h2_size to length(h2_text)
+        while h2_index < h2_size
+            set h2_char to text.slice(h2_text, h2_index, 1)
+            if h2_in_quotes is yes then
+                if h2_char is "\"" then
+                    if h2_index + 1 < h2_size then
+                        if text.slice(h2_text, h2_index + 1, 1) is "\"" then
+                            append("h2_parts", "\"")
+                            set h2_index to h2_index + 2
+                        else
+                            set h2_in_quotes to no
+                            set h2_index to h2_index + 1
+                        end
+                    else
+                        set h2_in_quotes to no
+                        set h2_index to h2_index + 1
+                    end
+                else
+                    append("h2_parts", h2_char)
+                    set h2_index to h2_index + 1
+                end
+            else
+                if h2_char is "\"" and length(h2_parts) is 0 then
+                    set h2_in_quotes to yes
+                    set h2_started to yes
+                    set h2_index to h2_index + 1
+                else if h2_char is h2_delimiter then
+                    append("h2_fields", text.join(h2_parts, ""))
+                    set h2_parts to []
+                    set h2_started to yes
+                    set h2_index to h2_index + 1
+                else if h2_char is "\r" then
+                    append("h2_fields", text.join(h2_parts, ""))
+                    append("h2_records", h2_fields)
+                    set h2_fields to []
+                    set h2_parts to []
+                    set h2_started to no
+                    set h2_index to h2_index + 1
+                    if h2_index < h2_size then
+                        if text.slice(h2_text, h2_index, 1) is "\n" then
+                            set h2_index to h2_index + 1
+                        end
+                    end
+                else if h2_char is "\n" then
+                    append("h2_fields", text.join(h2_parts, ""))
+                    append("h2_records", h2_fields)
+                    set h2_fields to []
+                    set h2_parts to []
+                    set h2_started to no
+                    set h2_index to h2_index + 1
+                else
+                    append("h2_parts", h2_char)
+                    set h2_started to yes
+                    set h2_index to h2_index + 1
+                end
+            end
+        end
+        if h2_started is yes then
+            append("h2_fields", text.join(h2_parts, ""))
+            append("h2_records", h2_fields)
+        end
+        give back h2_records
+    end
+
+    to parse_raw_text(h2_text, h2_delimiter)
+        if h2_delimiter is "," then
+            give back csv.parse(h2_text)
+        end
+        give back CsvInspector.scan_records(h2_text, h2_delimiter)
+    end
+
+    to raw_tail(h2_values)
+        set h2_out to []
+        set h2_index to 1
+        while h2_index < length(h2_values)
+            append("h2_out", h2_values[h2_index])
+            set h2_index to h2_index + 1
+        end
+        give back h2_out
+    end
+
+    to build_table_from_raw(h2_raw, h2_opts)
+        set h2_result to {headers: [], rows: [], errors: [], header: h2_opts.has_header, record_count: length(h2_raw)}
+        if length(h2_raw) is 0 then
+            give back h2_result
+        end
+        set h2_raw_headers to []
+        set h2_data to h2_raw
+        if h2_opts.has_header is yes then
+            set h2_raw_headers to h2_raw[0]
+            set h2_data to CsvInspector.raw_tail(h2_raw)
+        end
+        set h2_clean to []
+        for each h2_row in h2_data
+            if CsvInspector.is_blank_row(h2_row) is yes and h2_opts.skip_blank is yes then
+                set h2_row to h2_row
+            else
+                append("h2_clean", h2_row)
+            end
+        end
+        set h2_width to 0
+        if h2_opts.has_header is yes then
+            set h2_width to length(h2_raw_headers)
+        end
+        for each h2_row in h2_clean
+            if length(h2_row) > h2_width then
+                set h2_width to length(h2_row)
+            end
+        end
+        if h2_opts.has_header is no then
+            set h2_raw_headers to []
+            set h2_index to 0
+            while h2_index < h2_width
+                append("h2_raw_headers", "column_" + to_text(h2_index + 1))
+                set h2_index to h2_index + 1
+            end
+        end
+        set h2_headers to CsvInspector.normalize_headers(h2_raw_headers, h2_width)
+        set h2_rows to []
+        set h2_errors to []
+        set h2_row_number to 0
+        for each h2_row in h2_clean
+            set h2_row_number to h2_row_number + 1
+            if h2_opts.report_ragged is yes and length(h2_row) is not h2_width then
+                append("h2_errors", {row: h2_row_number, message: "ragged row has " + to_text(length(h2_row)) + " fields, expected " + to_text(h2_width)})
+            end
+            append("h2_rows", CsvInspector.normalize_row(h2_row, h2_width))
+        end
+        set h2_result.headers to h2_headers
+        set h2_result.rows to h2_rows
+        set h2_result.errors to h2_errors
+        set h2_result.width to h2_width
+        give back h2_result
+    end
+
+    to parse_with_options(h2_text, h2_options)
+        set h2_opts to {has_header: yes, skip_blank: yes, strict: no, report_ragged: yes, delimiter: "auto"}
+        if h2_options is not nothing then
+            if h2_options.has_header is not nothing then
+                set h2_opts.has_header to h2_options.has_header
+            end
+            if h2_options.strict is not nothing then
+                set h2_opts.strict to h2_options.strict
+            end
+            if h2_options.delimiter is not nothing then
+                set h2_opts.delimiter to h2_options.delimiter
+            end
+            if h2_opts.strict is yes then
+                set h2_opts.report_ragged to yes
+            end
+        end
+        if is_text(h2_text) is no then
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "input is not text"}], delimiter: ",", record_count: 0, width: 0, message: "input is not text"}
+        end
+        set h2_clean_text to CsvInspector.strip_bom(h2_text)
+        set h2_delimiter to CsvInspector.resolve_delimiter(h2_opts.delimiter)
+        if h2_delimiter is "" then
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "invalid delimiter"}], delimiter: "", record_count: 0, width: 0, message: "invalid delimiter"}
+        end
+        if h2_delimiter is "auto" then
+            set h2_delimiter to CsvInspector.detect_delimiter(h2_clean_text)
+        end
+        set h2_raw to []
+        set h2_problem to nothing
         try
-            set f43_ci_output to CsvInspector.inspect_file(f43_ci_parsed.path, f43_ci_parsed.options)
-        catch f43_error
-            set f43_ci_failed to yes
-            console.error("Error: " + to_text(f43_error))
+            set h2_raw to CsvInspector.parse_raw_text(h2_clean_text, h2_delimiter)
+        catch error
+            set h2_problem to to_text(error)
         end
-        if f43_ci_failed is no then
-            say f43_ci_output
+        if h2_problem is not nothing then
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "cannot parse CSV: " + h2_problem}], delimiter: h2_delimiter, record_count: 0, width: 0, message: "cannot parse CSV: " + h2_problem}
         end
+        set h2_table to CsvInspector.build_table_from_raw(h2_raw, h2_opts)
+        set h2_table.ok to yes
+        set h2_table.delimiter to h2_delimiter
+        set h2_table.message to ""
+        if h2_opts.strict is yes and length(h2_table.errors) > 0 then
+            set h2_table.ok to no
+            set h2_table.message to "CSV has " + to_text(length(h2_table.errors)) + " malformed row(s)"
+        end
+        give back h2_table
+    end
+
+    // ---- table transform helpers ------------------------------------------
+    to offset_rows(h2_table, h2_count)
+        set h2_start to math.floor(CsvInspector.to_number_or(h2_count, 0))
+        if h2_start < 0 then
+            set h2_start to 0
+        end
+        set h2_out to []
+        set h2_index to 0
+        while h2_index < length(h2_table.rows)
+            if h2_index >= h2_start then
+                append("h2_out", h2_table.rows[h2_index])
+            end
+            set h2_index to h2_index + 1
+        end
+        give back {headers: h2_table.headers, rows: h2_out}
+    end
+
+    to list_contains_text(h2_values, h2_wanted)
+        for each h2_value in h2_values
+            if h2_value is h2_wanted then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to unique_rows(h2_table, h2_column)
+        set h2_index to nothing
+        set h2_whole_row to no
+        if h2_column is nothing or trim(to_text(h2_column)) is "" then
+            set h2_whole_row to yes
+        else
+            set h2_index to CsvInspector.column_index(h2_table, h2_column)
+            if h2_index is nothing then
+                give back h2_table
+            end
+        end
+        set h2_keyed to []
+        set h2_row_index to 0
+        for each h2_row in h2_table.rows
+            set h2_key to ""
+            if h2_whole_row is yes then
+                set h2_key to json.stringify(h2_row)
+            else
+                set h2_key to CsvInspector.cell(h2_row, h2_index)
+            end
+            append("h2_keyed", {key: h2_key, index: h2_row_index})
+            set h2_row_index to h2_row_index + 1
+        end
+        set h2_ordered to sort(h2_keyed, "key")
+        set h2_selected to []
+        set h2_have_group to no
+        set h2_group_key to ""
+        set h2_group_min to 0
+        for each h2_item in h2_ordered
+            if h2_have_group is no then
+                set h2_group_key to h2_item.key
+                set h2_group_min to h2_item.index
+                set h2_have_group to yes
+            else if h2_item.key is h2_group_key then
+                if h2_item.index < h2_group_min then
+                    set h2_group_min to h2_item.index
+                end
+            else
+                append("h2_selected", h2_group_min)
+                set h2_group_key to h2_item.key
+                set h2_group_min to h2_item.index
+            end
+        end
+        if h2_have_group is yes then
+            append("h2_selected", h2_group_min)
+        end
+        set h2_selected to sort(h2_selected)
+        set h2_out to []
+        for each h2_pick in h2_selected
+            append("h2_out", h2_table.rows[h2_pick])
+        end
+        give back {headers: h2_table.headers, rows: h2_out}
+    end
+
+    to transform_table(h2_table, h2_options)
+        set h2_result to h2_table
+        if h2_options is nothing then
+            give back h2_result
+        end
+        if h2_options.filters is not nothing then
+            set h2_result to CsvInspector.apply_filters(h2_result, h2_options.filters)
+        end
+        if h2_options.filter_column is not nothing then
+            set h2_operator to h2_options.filter_operator
+            if h2_operator is nothing then
+                set h2_operator to "equals"
+            end
+            set h2_result to CsvInspector.filter_rows(h2_result, h2_options.filter_column, h2_operator, h2_options.filter_value)
+        end
+        if h2_options.sort_column is not nothing then
+            set h2_descending to h2_options.descending
+            if h2_descending is nothing then
+                set h2_descending to no
+            end
+            set h2_result to CsvInspector.sort_rows(h2_result, h2_options.sort_column, h2_descending)
+        end
+        if h2_options.unique_column is not nothing then
+            set h2_result to CsvInspector.unique_rows(h2_result, h2_options.unique_column)
+        end
+        if h2_options.offset is not nothing then
+            set h2_result to CsvInspector.offset_rows(h2_result, h2_options.offset)
+        end
+        if h2_options.limit is not nothing then
+            set h2_result to CsvInspector.limit_rows(h2_result, h2_options.limit)
+        end
+        if h2_options.columns is not nothing then
+            set h2_result to CsvInspector.select_columns(h2_result, h2_options.columns)
+        end
+        give back h2_result
+    end
+
+    // ---- output formats ----------------------------------------------------
+    to csv_safe_cell(h2_value)
+        set h2_text to to_text(h2_value)
+        if length(h2_text) is 0 then
+            give back h2_text
+        end
+        set h2_first to text.slice(h2_text, 0, 1)
+        if h2_first is "=" or h2_first is "+" or h2_first is "-" or h2_first is "@" or h2_first is "\t" or h2_first is "\r" then
+            give back "'" + h2_text
+        end
+        give back h2_text
+    end
+
+    to csv_quote_cell(h2_value)
+        give back CsvInspector.csv_export_cell(h2_value, no)
+    end
+
+    to csv_export_cell(h2_value, h2_sanitize)
+        set h2_text to to_text(h2_value)
+        if h2_sanitize is yes then
+            set h2_text to CsvInspector.csv_safe_cell(h2_text)
+        end
+        if contains(h2_text, ",") or contains(h2_text, "\"") or contains(h2_text, "\n") or contains(h2_text, "\r") then
+            give back "\"" + text.replace(h2_text, "\"", "\"\"") + "\""
+        end
+        give back h2_text
+    end
+
+    to render_csv(h2_table)
+        give back CsvInspector.render_csv_with_options(h2_table, nothing)
+    end
+
+    to render_csv_with_options(h2_table, h2_options)
+        set h2_sanitize to no
+        if h2_options is not nothing then
+            if h2_options.sanitize_csv is yes then
+                set h2_sanitize to yes
+            end
+        end
+        set h2_lines to []
+        set h2_header_cells to []
+        for each h2_header in h2_table.headers
+            append("h2_header_cells", CsvInspector.csv_export_cell(h2_header, h2_sanitize))
+        end
+        append("h2_lines", text.join(h2_header_cells, ","))
+        for each h2_row in h2_table.rows
+            set h2_cells to []
+            for each h2_cell in h2_row
+                append("h2_cells", CsvInspector.csv_export_cell(h2_cell, h2_sanitize))
+            end
+            append("h2_lines", text.join(h2_cells, ","))
+        end
+        give back text.join(h2_lines, "\n")
+    end
+
+    to render_json(h2_table, h2_options)
+        set h2_payload to {headers: h2_table.headers, rows: h2_table.rows, count: length(h2_table.rows)}
+        if h2_options is not nothing then
+            if h2_options.show_stats is yes then
+                set h2_payload.stats to CsvInspector.stats(h2_table)
+            end
+        end
+        give back json.stringify(h2_payload)
+    end
+
+    to render_output(h2_table, h2_options)
+        if h2_options is not nothing then
+            if h2_options.count_only is yes then
+                give back to_text(length(h2_table.rows))
+            end
+        end
+        set h2_output to "text"
+        if h2_options is not nothing then
+            if h2_options.output is not nothing then
+                set h2_output to lowercase(trim(to_text(h2_options.output)))
+            end
+        end
+        if h2_output is "json" then
+            give back CsvInspector.render_json(h2_table, h2_options)
+        end
+        if h2_output is "csv" then
+            give back CsvInspector.render_csv_with_options(h2_table, h2_options)
+        end
+        set h2_width to DEFAULT_MAX_WIDTH
+        if h2_options is not nothing then
+            if h2_options.max_width is not nothing then
+                set h2_width to h2_options.max_width
+            end
+        end
+        set h2_body to CsvInspector.render_with_width(h2_table, h2_width)
+        if h2_options is not nothing then
+            if h2_options.show_stats is yes then
+                give back h2_body + "\n\n" + CsvInspector.render_stats(h2_table)
+            end
+        end
+        give back h2_body
+    end
+
+    to render_errors(h2_errors)
+        if length(h2_errors) is 0 then
+            give back "No parse errors."
+        end
+        set h2_lines to []
+        for each h2_error in h2_errors
+            append("h2_lines", "row " + to_text(h2_error.row) + ": " + to_text(h2_error.message))
+        end
+        give back text.join(h2_lines, "\n")
+    end
+
+    // ---- crash-safe snapshots ---------------------------------------------
+    to snapshot_payload(h2_table, h2_meta)
+        set h2_source to ""
+        set h2_delimiter to ","
+        set h2_has_header to yes
+        set h2_saved_options to {}
+        if h2_meta is not nothing then
+            if h2_meta.source is not nothing then
+                set h2_source to to_text(h2_meta.source)
+            end
+            if h2_meta.delimiter is not nothing then
+                set h2_delimiter to to_text(h2_meta.delimiter)
+            end
+            if h2_meta.has_header is not nothing then
+                set h2_has_header to h2_meta.has_header
+            end
+            if h2_meta.saved_options is not nothing then
+                set h2_saved_options to h2_meta.saved_options
+            end
+        end
+        set h2_table_payload to {headers: h2_table.headers, rows: h2_table.rows}
+        give back {version: SNAPSHOT_VERSION, app: APP_NAME, app_version: APP_VERSION, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), source: h2_source, source_hash: hash_sha256(json.stringify(h2_table_payload)), delimiter: h2_delimiter, has_header: h2_has_header, table: h2_table_payload, options: h2_saved_options}
+    end
+
+    to format_snapshot(h2_snapshot)
+        set h2_body to json.stringify(h2_snapshot)
+        give back hash_sha256(h2_body) + " " + h2_body + "\n"
+    end
+
+    to unique_temp_path(h2_base, h2_tag)
+        set h2_pid to CsvInspector.current_pid()
+        set h2_now to time.now()
+        set h2_counter to 0
+        set h2_candidate to h2_base + "." + h2_tag + "." + to_text(h2_pid) + "." + to_text(h2_now.seconds) + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter) + ".tmp"
+        while files.exists(h2_candidate) and h2_counter < 100
+            set h2_counter to h2_counter + 1
+            set h2_candidate to h2_base + "." + h2_tag + "." + to_text(h2_pid) + "." + to_text(h2_now.seconds) + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter) + ".tmp"
+        end
+        if files.exists(h2_candidate) then
+            give back ""
+        end
+        give back h2_candidate
+    end
+
+    to save_snapshot(h2_path, h2_table, h2_meta)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, message: "no snapshot path given"}
+        end
+        set h2_content to CsvInspector.format_snapshot(CsvInspector.snapshot_payload(h2_table, h2_meta))
+        set h2_backup to h2_path + ".bak"
+        set h2_temporary to CsvInspector.unique_temp_path(h2_path, "write")
+        set h2_backup_temporary to CsvInspector.unique_temp_path(h2_path, "backup")
+        if h2_temporary is "" or h2_backup_temporary is "" then
+            give back {ok: no, message: "cannot choose a snapshot temporary path for " + h2_path}
+        end
+        try
+            if files.exists(h2_path) is yes then
+                set h2_old to files.read(h2_path)
+                files.write(h2_backup_temporary, h2_old)
+                files.rename(h2_backup_temporary, h2_backup)
+            end
+            files.write(h2_temporary, h2_content)
+            files.rename(h2_temporary, h2_path)
+        catch error of Error h2_problem
+            give back {ok: no, message: "cannot write snapshot " + h2_path + ": " + h2_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to parse_snapshot_line(h2_line)
+        if not is_text(h2_line) or trim(h2_line) is "" then
+            give back {ok: no, payload: nothing, message: "snapshot is empty"}
+        end
+        set h2_separator to text.index_of(h2_line, " ")
+        if h2_separator is nothing or h2_separator is 0 then
+            give back {ok: no, payload: nothing, message: "snapshot has no checksum"}
+        end
+        set h2_checksum to text.slice(h2_line, 0, h2_separator)
+        set h2_body to text.slice(h2_line, h2_separator + 1, length(h2_line) - h2_separator - 1)
+        if hash_sha256(h2_body) is not h2_checksum then
+            give back {ok: no, payload: nothing, message: "snapshot checksum mismatch"}
+        end
+        set h2_payload to nothing
+        try
+            set h2_payload to json.parse(h2_body)
+        catch error
+            give back {ok: no, payload: nothing, message: "snapshot is not valid JSON"}
+        end
+        if not is_record(h2_payload) then
+            give back {ok: no, payload: nothing, message: "snapshot payload is not an object"}
+        end
+        give back {ok: yes, payload: h2_payload, message: ""}
+    end
+
+    to snapshot_valid(h2_payload)
+        if not is_record(h2_payload) then
+            give back no
+        end
+        if not is_number(h2_payload.version) or h2_payload.version is not SNAPSHOT_VERSION then
+            give back no
+        end
+        if not is_text(h2_payload.app) or h2_payload.app is not APP_NAME then
+            give back no
+        end
+        if not is_record(h2_payload.table) then
+            give back no
+        end
+        if not is_list(h2_payload.table.headers) or not is_list(h2_payload.table.rows) then
+            give back no
+        end
+        for each h2_row in h2_payload.table.rows
+            if not is_list(h2_row) then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to read_snapshot_file(h2_path)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, payload: nothing, table: nothing, message: "no snapshot path given"}
+        end
+        if files.exists(h2_path) is no then
+            give back {ok: no, payload: nothing, table: nothing, message: "snapshot not found: " + h2_path}
+        end
+        set h2_lines to []
+        try
+            set h2_lines to files.lines(h2_path)
+        catch error of Error h2_problem
+            give back {ok: no, payload: nothing, table: nothing, message: "cannot read snapshot: " + h2_problem.message}
+        end
+        if length(h2_lines) is 0 then
+            give back {ok: no, payload: nothing, table: nothing, message: "snapshot is empty"}
+        end
+        set h2_index to 1
+        while h2_index < length(h2_lines)
+            if trim(h2_lines[h2_index]) is not "" then
+                give back {ok: no, payload: nothing, table: nothing, message: "snapshot has trailing data"}
+            end
+            set h2_index to h2_index + 1
+        end
+        set h2_loaded to CsvInspector.parse_snapshot_line(h2_lines[0])
+        if h2_loaded.ok is no then
+            give back {ok: no, payload: nothing, table: nothing, message: h2_loaded.message}
+        end
+        if CsvInspector.snapshot_valid(h2_loaded.payload) is no then
+            give back {ok: no, payload: nothing, table: nothing, message: "snapshot is not a valid csv_inspector state"}
+        end
+        set h2_expected_hash to nothing
+        try
+            set h2_expected_hash to h2_loaded.payload.source_hash
+        catch error
+            set h2_expected_hash to nothing
+        end
+        if is_text(h2_expected_hash) then
+            if hash_sha256(json.stringify(h2_loaded.payload.table)) is not h2_expected_hash then
+                give back {ok: no, payload: nothing, table: nothing, message: "snapshot table hash mismatch"}
+            end
+        end
+        give back {ok: yes, payload: h2_loaded.payload, table: {headers: h2_loaded.payload.table.headers, rows: h2_loaded.payload.table.rows}, message: ""}
+    end
+
+    to load_snapshot(h2_path)
+        give back CsvInspector.read_snapshot_file(h2_path)
+    end
+
+    to looks_like_snapshot(h2_path)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back no
+        end
+        if files.exists(h2_path) is no then
+            give back no
+        end
+        set h2_lines to []
+        try
+            set h2_lines to files.lines(h2_path)
+        catch error
+            give back no
+        end
+        if length(h2_lines) is 0 then
+            give back no
+        end
+        set h2_first to h2_lines[0]
+        if length(h2_first) < 66 then
+            give back no
+        end
+        set h2_checksum to text.slice(h2_first, 0, 64)
+        if regex.is_match(h2_checksum, "^[0-9a-f]+$") is no then
+            give back no
+        end
+        if text.slice(h2_first, 64, 1) is not " " then
+            give back no
+        end
+        set h2_body to text.slice(h2_first, 65, length(h2_first) - 65)
+        if contains(h2_body, "\"csv_inspector\"") or contains(h2_body, "\"table\"") or contains(h2_body, "\"version\"") then
+            give back yes
+        end
+        give back no
+    end
+
+    to quarantine_snapshot(h2_path)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back ""
+        end
+        if files.exists(h2_path) is no then
+            give back ""
+        end
+        if CsvInspector.looks_like_snapshot(h2_path) is no then
+            give back ""
+        end
+        set h2_backup to h2_path + ".corrupt." + to_text(time.now().seconds)
+        try
+            files.rename(h2_path, h2_backup)
+        catch error
+            give back ""
+        end
+        give back h2_backup
+    end
+
+    to load_or_recover_snapshot(h2_path)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "no snapshot path given"}
+        end
+        set h2_backup_path to h2_path + ".bak"
+        if files.exists(h2_path) is no then
+            if files.exists(h2_backup_path) is yes then
+                set h2_missing_backup to CsvInspector.read_snapshot_file(h2_backup_path)
+                if h2_missing_backup.ok is yes then
+                    give back {ok: yes, payload: h2_missing_backup.payload, table: h2_missing_backup.table, recovered: no, fresh: no, backup: "", backup_used: yes, message: ""}
+                end
+                CsvInspector.quarantine_snapshot(h2_backup_path)
+            end
+            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "snapshot not found: " + h2_path}
+        end
+        set h2_loaded to CsvInspector.read_snapshot_file(h2_path)
+        if h2_loaded.ok is yes then
+            give back {ok: yes, payload: h2_loaded.payload, table: h2_loaded.table, recovered: no, fresh: no, backup: "", backup_used: no, message: ""}
+        end
+        set h2_backup to CsvInspector.quarantine_snapshot(h2_path)
+        set h2_backup_loaded to CsvInspector.read_snapshot_file(h2_backup_path)
+        if h2_backup_loaded.ok is yes then
+            give back {ok: yes, payload: h2_backup_loaded.payload, table: h2_backup_loaded.table, recovered: yes, fresh: no, backup: h2_backup, backup_used: yes, message: h2_loaded.message}
+        end
+        set h2_backup_quarantine to CsvInspector.quarantine_snapshot(h2_backup_path)
+        if h2_backup_quarantine is not "" then
+            set h2_backup to h2_backup_quarantine
+        end
+        give back {ok: no, payload: nothing, table: nothing, recovered: yes, fresh: yes, backup: h2_backup, backup_used: no, message: h2_loaded.message}
+    end
+
+    // ---- cooperative single-writer lock -----------------------------------
+    to normalize_path(h2_path)
+        if not is_text(h2_path) then
+            give back ""
+        end
+        set h2_value to text.replace(h2_path, "\\", "/")
+        set h2_absolute to starts_with(h2_value, "/")
+        set h2_parts to text.split(h2_value, "/")
+        set h2_stack to []
+        for each h2_part in h2_parts
+            if h2_part is not "" and h2_part is not "." then
+                if h2_part is ".." then
+                    if length(h2_stack) > 0 then
+                        if h2_stack[length(h2_stack) - 1] is not ".." then
+                            set h2_stack to take(h2_stack, length(h2_stack) - 1)
+                        else if h2_absolute is no then
+                            set h2_stack to push(h2_stack, h2_part)
+                        end
+                    else if h2_absolute is no then
+                        set h2_stack to push(h2_stack, h2_part)
+                    end
+                else
+                    set h2_stack to push(h2_stack, h2_part)
+                end
+            end
+        end
+        if h2_absolute is yes then
+            give back "/" + join(h2_stack, "/")
+        end
+        if length(h2_stack) is 0 then
+            give back "."
+        end
+        give back join(h2_stack, "/")
+    end
+
+    to paths_alias(h2_left, h2_right)
+        give back CsvInspector.normalize_path(h2_left) is CsvInspector.normalize_path(h2_right)
+    end
+
+    to current_pid()
+        set h2_text to ""
+        try
+            set h2_text to files.read("/proc/self/stat")
+        catch error
+            give back 0
+        end
+        set h2_words to split(h2_text, " ")
+        if length(h2_words) is 0 then
+            give back 0
+        end
+        give back math.floor(CsvInspector.to_number_or(h2_words[0], 0))
+    end
+
+    to default_lock_path(h2_path)
+        if not is_text(h2_path) then
+            give back ""
+        end
+        if trim(h2_path) is "" then
+            give back ""
+        end
+        give back h2_path + DEFAULT_LOCK_SUFFIX
+    end
+
+    to new_session(h2_pid)
+        give back to_text(h2_pid) + "-" + to_text(time.now().seconds)
+    end
+
+    to lock_payload(h2_pid, h2_session)
+        give back {pid: h2_pid, session: h2_session, started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), app: APP_NAME, version: APP_VERSION}
+    end
+
+    to read_lock(h2_path)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, owner: nothing, message: "no lock path given"}
+        end
+        if files.exists(h2_path) is no then
+            give back {ok: no, owner: nothing, message: "lock not found"}
+        end
+        set h2_text to ""
+        try
+            set h2_text to files.read(h2_path)
+        catch error of Error h2_problem
+            give back {ok: no, owner: nothing, message: "cannot read lock: " + h2_problem.message}
+        end
+        set h2_owner to nothing
+        try
+            set h2_owner to json.parse(trim(h2_text))
+        catch error
+            give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
+        end
+        if not is_record(h2_owner) then
+            give back {ok: no, owner: nothing, message: "lock payload is not an object"}
+        end
+        give back {ok: yes, owner: h2_owner, message: ""}
+    end
+
+    to pid_alive(h2_pid, h2_root)
+        set h2_number to math.floor(CsvInspector.to_number_or(h2_pid, 0))
+        if h2_number <= 0 then
+            give back no
+        end
+        set h2_proc_root to h2_root
+        if h2_root is nothing or trim(to_text(h2_root)) is "" then
+            set h2_proc_root to "/proc"
+        end
+        give back files.exists(path.join(h2_proc_root, to_text(h2_number)))
+    end
+
+    to lock_stale(h2_path, h2_root)
+        set h2_current to CsvInspector.read_lock(h2_path)
+        if h2_current.ok is no then
+            give back yes
+        end
+        set h2_owner_pid to math.floor(CsvInspector.to_number_or(h2_current.owner.pid, 0))
+        if h2_owner_pid <= 0 then
+            give back yes
+        end
+        give back not CsvInspector.pid_alive(h2_owner_pid, h2_root)
+    end
+
+    to acquire_lock(h2_path, h2_pid, h2_session, h2_root)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        set h2_stale to no
+        if files.exists(h2_path) is yes then
+            set h2_current to CsvInspector.read_lock(h2_path)
+            if h2_current.ok is yes then
+                set h2_owner_pid to math.floor(CsvInspector.to_number_or(h2_current.owner.pid, 0))
+                if h2_owner_pid > 0 and h2_owner_pid is not h2_pid then
+                    if CsvInspector.pid_alive(h2_owner_pid, h2_root) is yes then
+                        give back {ok: no, acquired: no, stale: no, owner: h2_current.owner, message: "csv_inspector is already running (pid " + to_text(h2_owner_pid) + ")"}
+                    end
+                end
+                if h2_owner_pid is not h2_pid then
+                    set h2_stale to yes
+                end
+            else
+                set h2_stale to yes
+            end
+        end
+        set h2_payload to CsvInspector.lock_payload(h2_pid, h2_session)
+        set h2_temporary to CsvInspector.unique_temp_path(h2_path, "lock")
+        try
+            files.write(h2_temporary, json.stringify(h2_payload) + "\n")
+            files.rename(h2_temporary, h2_path)
+        catch error of Error h2_problem
+            give back {ok: no, acquired: no, stale: h2_stale, owner: h2_payload, message: "cannot write lock " + h2_path + ": " + h2_problem.message}
+        end
+        give back {ok: yes, acquired: yes, stale: h2_stale, owner: h2_payload, message: ""}
+    end
+
+    to release_lock(h2_path, h2_pid)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if files.exists(h2_path) is no then
+            give back {ok: yes, message: ""}
+        end
+        set h2_current to CsvInspector.read_lock(h2_path)
+        if h2_current.ok is yes then
+            set h2_owner_pid to math.floor(CsvInspector.to_number_or(h2_current.owner.pid, 0))
+            if h2_owner_pid is not h2_pid then
+                give back {ok: no, message: "lock is owned by pid " + to_text(h2_owner_pid)}
+            end
+        end
+        try
+            files.delete(h2_path)
+        catch error of Error h2_problem
+            give back {ok: no, message: "cannot remove lock " + h2_path + ": " + h2_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    // ---- command runner ----------------------------------------------------
+    to run_cli(h2_arguments)
+        set h2_parsed to CsvInspector.parse_arguments(h2_arguments)
+        if h2_parsed.error is "help" then
+            set h2_help_text to CsvInspector.usage()
+            say h2_help_text
+            give back {ok: yes, message: "", output: h2_help_text}
+        end
+        if h2_parsed.error is "version" then
+            set h2_version_text to CsvInspector.version_text()
+            say h2_version_text
+            give back {ok: yes, message: "", output: h2_version_text}
+        end
+        if h2_parsed.error is not nothing then
+            console.error("Error: " + to_text(h2_parsed.error))
+            console.error(CsvInspector.usage())
+            give back {ok: no, message: to_text(h2_parsed.error), output: ""}
+        end
+        set h2_options to h2_parsed.options
+        set h2_table to nothing
+        set h2_errors to []
+        set h2_message to ""
+        set h2_input_path to nothing
+        if h2_options.snapshot_load is not nothing then
+            set h2_input_path to h2_options.snapshot_load
+            set h2_loaded to CsvInspector.load_or_recover_snapshot(h2_options.snapshot_load)
+            if h2_loaded.ok is no then
+                console.error("Error: " + to_text(h2_loaded.message))
+                give back {ok: no, message: h2_loaded.message, output: ""}
+            end
+            if h2_loaded.recovered is yes then
+                console.error("Warning: recovered snapshot after error: " + to_text(h2_loaded.message))
+            end
+            set h2_table to h2_loaded.table
+            set h2_loaded_delimiter to h2_loaded.payload.delimiter
+            if h2_loaded_delimiter is nothing then
+                set h2_loaded_delimiter to ","
+            end
+            set h2_loaded_header to h2_loaded.payload.has_header
+            if h2_loaded_header is nothing then
+                set h2_loaded_header to yes
+            end
+            set h2_meta to {source: to_text(h2_options.snapshot_load), delimiter: h2_loaded_delimiter, has_header: h2_loaded_header, saved_options: {}}
+        else
+            if h2_parsed.path is nothing then
+                console.error("Error: No CSV file given.")
+                give back {ok: no, message: "No CSV file given.", output: ""}
+            end
+            set h2_input_path to h2_parsed.path
+            set h2_text to ""
+            set h2_read_problem to nothing
+            try
+                set h2_text to files.read(h2_parsed.path)
+            catch error of Error h2_problem
+                set h2_read_problem to h2_problem.message
+            end
+            if h2_read_problem is not nothing then
+                console.error("Error: cannot read " + to_text(h2_parsed.path) + ": " + to_text(h2_read_problem))
+                give back {ok: no, message: "cannot read " + to_text(h2_parsed.path) + ": " + to_text(h2_read_problem), output: ""}
+            end
+            set h2_parsed_table to CsvInspector.parse_with_options(h2_text, h2_options)
+            if h2_parsed_table.ok is no then
+                for each h2_error in h2_parsed_table.errors
+                    console.error("Error: row " + to_text(h2_error.row) + ": " + to_text(h2_error.message))
+                end
+                give back {ok: no, message: h2_parsed_table.message, output: ""}
+            end
+            set h2_table to h2_parsed_table
+            set h2_errors to h2_parsed_table.errors
+            set h2_meta to {source: h2_parsed.path, delimiter: h2_parsed_table.delimiter, has_header: h2_options.has_header, saved_options: {}}
+        end
+        if h2_options.snapshot_save is not nothing then
+            set h2_lock_path to h2_options.lock_path
+            if h2_lock_path is nothing then
+                set h2_lock_path to CsvInspector.default_lock_path(h2_options.snapshot_save)
+            end
+            if h2_options.use_lock is yes then
+                set h2_alias to CsvInspector.paths_alias(h2_lock_path, h2_options.snapshot_save)
+                if CsvInspector.paths_alias(h2_lock_path, h2_options.snapshot_save + ".bak") then
+                    set h2_alias to yes
+                end
+                if h2_input_path is not nothing then
+                    if CsvInspector.paths_alias(h2_lock_path, h2_input_path) then
+                        set h2_alias to yes
+                    end
+                end
+                if h2_alias is yes then
+                    set h2_alias_message to "--lock must not match the snapshot, backup, or input path."
+                    console.error("Error: " + h2_alias_message)
+                    give back {ok: no, message: h2_alias_message, output: ""}
+                end
+            end
+            set h2_pid to CsvInspector.current_pid()
+            if h2_options.use_lock is yes then
+                set h2_acquired to CsvInspector.acquire_lock(h2_lock_path, h2_pid, CsvInspector.new_session(h2_pid), "/proc")
+                if h2_acquired.acquired is no then
+                    console.error("Error: " + to_text(h2_acquired.message))
+                    give back {ok: no, message: h2_acquired.message, output: ""}
+                end
+            end
+            set h2_saved to CsvInspector.save_snapshot(h2_options.snapshot_save, h2_table, h2_meta)
+            if h2_options.use_lock is yes then
+                set h2_released to CsvInspector.release_lock(h2_lock_path, h2_pid)
+                if h2_released.ok is no then
+                    console.error("Warning: " + to_text(h2_released.message))
+                end
+            end
+            if h2_saved.ok is no then
+                console.error("Error: " + to_text(h2_saved.message))
+                give back {ok: no, message: h2_saved.message, output: ""}
+            end
+        end
+        if h2_options.errors_only is yes then
+            set h2_error_text to CsvInspector.render_errors(h2_errors)
+            say h2_error_text
+            give back {ok: yes, message: h2_message, output: h2_error_text}
+        end
+        set h2_final to CsvInspector.transform_table(h2_table, h2_options)
+        set h2_rendered to CsvInspector.render_output(h2_final, h2_options)
+        say h2_rendered
+        give back {ok: yes, message: h2_message, output: h2_rendered}
+    end
+
+    to main(f43_arguments)
+        CsvInspector.run_cli(f43_arguments)
         give back nothing
     end
 
