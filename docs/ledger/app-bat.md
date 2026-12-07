@@ -1,0 +1,18 @@
+# app-bat findings ledger
+
+This file records app-bat-specific `[BLOCKED_BY_CORE]` items. The shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by this slice.
+
+| ID | Status | Target | Summary | Workaround |
+| --- | --- | --- | --- | --- |
+| BAT-001 | [BLOCKED_BY_CORE] | app-bat / stdlib terminal | Redblue exposes no `isatty`, terminal-size, or ioctl API, so the app cannot ask the runtime whether stdout is a terminal. | Inspect `/proc/self/fdinfo/1`, parse the octal `flags:` field, and treat `flags % 4 == 2` (`O_RDWR`) as a tty; allow `--tty`/`--no-tty` to override. |
+| BAT-002 | [BLOCKED_BY_CORE] | app-bat / stdlib files | `files.read` returns UTF-8 text and there is no binary-safe reader, so files with invalid UTF-8 cannot be shown. | Catch the invalid-UTF-8 error and report it; NUL and control-character heuristics plus magic headers still classify binary files. |
+| BAT-003 | [BLOCKED_BY_CORE] | app-bat / stdlib git | Standard Git stores objects zlib-compressed under `.git/objects`; Redblue has no zlib/inflate or binary reader. | Read the `.app-git-*` text object store used by `app-git`, and support an explicit `--diff-base` text baseline. |
+| BAT-004 | [BLOCKED_BY_CORE] | app-bat / stdlib files | No streaming, seek, or partial-read API is exposed, so a file is loaded in full before rendering. | Refuse files above `--max-bytes` (default 64 MiB) and cap exact diffs by line and cell counts with a safe fallback gutter. |
+| BAT-005 | [BLOCKED_BY_CORE] | app-bat / CLI exit status | Redblue exposes no process-exit or status-code API. | `bat_main` prints diagnostics and returns a result; the entry point raises a runtime error when the result is a failure so the process exits non-zero. |
+
+Slice hardening did not require additional core features. The tokenizers, LCS
+diff, app-git JSONL reader, colour profiles, ANSI fallbacks, line-range parser,
+binary classifier, sanitizer, renderer, pager, and CLI parser all use existing
+Redblue text, list, record, JSON, math, path, and file APIs.

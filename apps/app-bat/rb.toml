@@ -1,0 +1,4 @@
+[package]
+name = "app-bat"
+version = "1.0.0"
+description = "cat-compatible syntax-highlighted file pager with line ranges and a git change gutter"
