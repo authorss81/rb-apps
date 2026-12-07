@@ -9,13 +9,16 @@ quarantined and rebuilt automatically.
 ## Features
 
 - Fuzzy command search with exact and prefix matches ranked ahead of scattered
-  subsequence matches.
+  subsequence matches, plus bounded typo-tolerant matching for swapped or
+  mistyped characters.
 - Deterministic page variants: platform and language are resolved in a fixed
-  order, with `common/en` as the final fallback.
+  order, with `common/en` as the final fallback. Regional languages such as
+  `pt_BR` fall back to their base language (`pt`) before English.
 - Platform aliases for common spellings such as `macos`/`darwin` to `osx` and
   `win32` to `windows`.
 - Language variants through `pages.<language>/...` directories or a
-  `command.<language>.md` filename suffix.
+  `command.<language>.md` filename suffix, with `-` and `_` region spellings
+  normalized to a canonical key.
 - Markdown page parsing for titles, `>` descriptions, and `- description`
   examples with backtick commands.
 - Plain-text rendering by default, with `{{placeholder}}` highlighting when
@@ -29,6 +32,10 @@ quarantined and rebuilt automatically.
   C0 controls (except tab/newline), DEL, and the C1 range `U+0080`-`U+009F`.
 - The previous good cache is kept as `FILE.bak`; a corrupt primary is renamed to
   `FILE.corrupt.<token>` and replaced from the backup or a fresh page walk.
+- Cache metadata is validated strictly: the stored count must equal the page
+  list length, and `app_version`, `generated_at`, `epoch`, and `root` must have
+  the expected types. Interrupted temporary files are ignored and same-token
+  retries are cleaned before the atomic swap.
 - JSON output for pages, search results, lists, and index statistics.
 - Bounded page walks that reject symlinked directories, detect directory cycles,
   cap directory/file/entry counts, bound per-directory fan-out and cumulative
@@ -38,7 +45,7 @@ quarantined and rebuilt automatically.
 
 ## Requirements
 
-- Redblue 0.13.0 (`rb` on `PATH`). The manifest targets language `0.2.0`.
+- Redblue 0.15.0 or newer (`rb` on `PATH`). The manifest targets language `0.2.0`.
 - No network access and no third-party dependencies.
 
 ## Run
@@ -148,9 +155,12 @@ Redblue currently exposes no process-exit, TTY-detection, file-locking, fsync,
 or process-execution API. As a result:
 
 - `--color=auto` deliberately falls back to plain text unless `--tty` is given,
-  because stdout cannot be probed for terminal support.
-- A missing page returns `exit_code: 1` in the result record and prints an error,
-  but the process itself still exits 0.
+  because stdout cannot be probed for terminal support or `NO_COLOR`/`TERM`
+  without an environment API.
+- A missing page returns `exit_code: 1` in the result record and prints an
+  error. The CLI entry point deliberately triggers a documented assertion when
+  the result is not successful, so the process exits nonzero (always status 1)
+  even though Redblue exposes no API for choosing an arbitrary status code.
 - Cache writes use unique temporary files and atomic renames, but there is no
   cross-process lock or fsync guarantee.
 - No `lstat`, `readlink`, `realpath`, or `stat` API exists. Symlinked directories
@@ -174,10 +184,12 @@ rb test
 ```
 
 The tests cover page identity parsing (including parent-directory segments),
-deterministic index ordering, variant resolution and fallbacks, fuzzy ranking,
-Markdown parsing, rendering and color modes, control-sequence (C0/C1) sanitization from
-pages and forged caches, non-text cache fields, checksum validation, canonical
-cache roots, missing roots, cache recovery, backup restoration, refused cache
-writes, repeated atomic writes, walk errors, symlinked directories, depth and
+deterministic index ordering, variant resolution and regional-language
+fallbacks, fuzzy ranking and typo tolerance, Markdown parsing, rendering and
+color/TTY modes, control-sequence (C0/C1) sanitization from pages and forged
+caches, non-text cache fields, strict cache metadata and count validation,
+checksum validation, canonical cache roots, missing roots, cache recovery,
+backup restoration, refused cache writes, repeated and interleaved atomic
+writes, stale temporary files, walk errors, symlinked directories, depth and
 entry/queue budgets, cumulative index-size rejection, token and query bounds,
 option parsing (including numeric overflow), large page sets, and CLI behavior.

@@ -267,7 +267,31 @@ module Tldr
         if nlg_clean is "italian" then
             give back "it"
         end
+        set nlg_clean to text.replace(nlg_clean, "-", "_")
         give back nlg_clean
+    end
+    to base_language(bsl_value)
+        set bsl_clean to normalize_language(bsl_value)
+        set bsl_cut to text.index_of(bsl_clean, "_")
+        if bsl_cut is nothing then
+            give back bsl_clean
+        end
+        if bsl_cut <= 0 then
+            give back bsl_clean
+        end
+        give back text.slice(bsl_clean, 0, bsl_cut)
+    end
+    to language_candidates(lgc_value)
+        set lgc_primary to normalize_language(lgc_value)
+        set lgc_out to [lgc_primary]
+        set lgc_base to base_language(lgc_primary)
+        if lgc_base is not lgc_primary then
+            set lgc_out to push(lgc_out, lgc_base)
+        end
+        if contains(lgc_out, "en") is no then
+            set lgc_out to push(lgc_out, "en")
+        end
+        give back lgc_out
     end
     to normalize_platform(npl_value)
         set npl_clean to text.lowercase(text.trim(text_or(npl_value, "common")))
@@ -614,8 +638,29 @@ module Tldr
         if not is_text(record_get(ixv_payload, "root", nothing)) then
             give back no
         end
+        if text.trim(record_get(ixv_payload, "root", "")) is "" then
+            give back no
+        end
+        if not is_text(record_get(ixv_payload, "app_version", nothing)) then
+            give back no
+        end
+        if not is_text(record_get(ixv_payload, "generated_at", nothing)) then
+            give back no
+        end
+        if not is_number(record_get(ixv_payload, "epoch", nothing)) then
+            give back no
+        end
+        if not is_number(record_get(ixv_payload, "count", nothing)) then
+            give back no
+        end
+        if record_get(ixv_payload, "count", 0) < 0 then
+            give back no
+        end
         set ixv_pages to record_get(ixv_payload, "pages", nothing)
         if not is_list(ixv_pages) then
+            give back no
+        end
+        if record_get(ixv_payload, "count", 0) is not length(ixv_pages) then
             give back no
         end
         for each ixv_page in ixv_pages
@@ -735,6 +780,8 @@ module Tldr
         set wia_backup to wia_path + BACKUP_SUFFIX
         set wia_backup_temp to wia_backup + ".tmp." + wia_token
         set wia_wrote_backup to no
+        remove_file_quiet(wia_temp)
+        remove_file_quiet(wia_backup_temp)
         try
             if files.exists(wia_path) is yes then
                 set wia_existing to read_index(wia_path)
@@ -878,10 +925,96 @@ module Tldr
         end
         give back {matched: yes, score: fzm_score, positions: fzm_positions, span: fzm_span}
     end
+    to typo_threshold(tyt_query)
+        set tyt_length to length(tyt_query)
+        if tyt_length < 3 then
+            give back 0
+        end
+        if tyt_length < 6 then
+            give back 1
+        end
+        give back 2
+    end
+    to edit_distance(edt_left, edt_right)
+        set edt_a to text_or(edt_left, "")
+        set edt_b to text_or(edt_right, "")
+        set edt_len_a to length(edt_a)
+        set edt_len_b to length(edt_b)
+        if edt_a is edt_b then
+            give back 0
+        end
+        if edt_len_a is 0 then
+            give back edt_len_b
+        end
+        if edt_len_b is 0 then
+            give back edt_len_a
+        end
+        set edt_prevprev to []
+        set edt_prev to []
+        set edt_j to 0
+        while edt_j <= edt_len_b
+            set edt_prev to push(edt_prev, edt_j)
+            set edt_j to edt_j + 1
+        end
+        set edt_i to 1
+        while edt_i <= edt_len_a
+            set edt_cur to [edt_i]
+            set edt_j to 1
+            while edt_j <= edt_len_b
+                set edt_cost to 1
+                if char_at(edt_a, edt_i - 1) is char_at(edt_b, edt_j - 1) then
+                    set edt_cost to 0
+                end
+                set edt_value to edt_prev[edt_j] + 1
+                if edt_cur[edt_j - 1] + 1 < edt_value then
+                    set edt_value to edt_cur[edt_j - 1] + 1
+                end
+                if edt_prev[edt_j - 1] + edt_cost < edt_value then
+                    set edt_value to edt_prev[edt_j - 1] + edt_cost
+                end
+                if edt_i > 1 and edt_j > 1 then
+                    if char_at(edt_a, edt_i - 1) is char_at(edt_b, edt_j - 2) and char_at(edt_a, edt_i - 2) is char_at(edt_b, edt_j - 1) then
+                        if edt_prevprev[edt_j - 2] + 1 < edt_value then
+                            set edt_value to edt_prevprev[edt_j - 2] + 1
+                        end
+                    end
+                end
+                set edt_cur to push(edt_cur, edt_value)
+                set edt_j to edt_j + 1
+            end
+            set edt_prevprev to edt_prev
+            set edt_prev to edt_cur
+            set edt_i to edt_i + 1
+        end
+        give back edt_prev[edt_len_b]
+    end
     to command_score(cms_query, cms_command)
         set cms_fuzzy to fuzzy_match(cms_query, cms_command)
         if cms_fuzzy.matched is no then
-            give back cms_fuzzy
+            set cms_q to text.lowercase(text_or(cms_query, ""))
+            set cms_c to text.lowercase(text_or(cms_command, ""))
+            if cms_q is not text_or(cms_query, "") then
+                give back cms_fuzzy
+            end
+            set cms_threshold to typo_threshold(cms_q)
+            if cms_threshold is 0 then
+                give back cms_fuzzy
+            end
+            if abs(length(cms_q) - length(cms_c)) > cms_threshold then
+                give back cms_fuzzy
+            end
+            set cms_distance to edit_distance(cms_q, cms_c)
+            if cms_distance > cms_threshold then
+                give back cms_fuzzy
+            end
+            set cms_score to 50 - cms_distance * 10
+            if starts_at(cms_c, 0, char_at(cms_q, 0)) then
+                set cms_score to cms_score + 5
+            end
+            if cms_score < 1 then
+                set cms_score to 1
+            end
+            give back {matched: yes, score: cms_score, positions: [], span: 0, distance: cms_distance, typo: yes}
         end
         if cms_query is "" then
             give back {matched: yes, score: 0, positions: [], span: 0}
@@ -926,16 +1059,15 @@ module Tldr
         set rpl_wanted to text.lowercase(text.trim(text_or(rpl_command, "")))
         set rpl_platform_wanted to normalize_platform(rpl_platform)
         set rpl_language_wanted to normalize_language(rpl_language)
+        set rpl_languages to language_candidates(rpl_language_wanted)
         set rpl_candidates to []
         if rpl_platform_wanted is not "common" then
-            set rpl_candidates to push(rpl_candidates, {platform: rpl_platform_wanted, language: rpl_language_wanted})
-            if rpl_language_wanted is not "en" then
-                set rpl_candidates to push(rpl_candidates, {platform: rpl_platform_wanted, language: "en"})
+            for each rpl_language_option in rpl_languages
+                set rpl_candidates to push(rpl_candidates, {platform: rpl_platform_wanted, language: rpl_language_option})
             end
         end
-        set rpl_candidates to push(rpl_candidates, {platform: "common", language: rpl_language_wanted})
-        if rpl_language_wanted is not "en" then
-            set rpl_candidates to push(rpl_candidates, {platform: "common", language: "en"})
+        for each rpl_language_option in rpl_languages
+            set rpl_candidates to push(rpl_candidates, {platform: "common", language: rpl_language_option})
         end
         for each rpl_candidate in rpl_candidates
             set rpl_found to collections.get(rpl_lookup, page_lookup_key(rpl_wanted, rpl_candidate.platform, rpl_candidate.language))

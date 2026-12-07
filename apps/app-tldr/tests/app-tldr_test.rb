@@ -565,6 +565,7 @@ test "a refused cache write still serves the freshly built index"
         set tst_big to tst_big + text.pad("x", 1000000, "x")
     end
     set tst_oversized.pages to [{command: "huge", platform: "common", language: "en", source: "common/huge.md", title: "huge", description: tst_big, examples: []}]
+    set tst_oversized.count to 1
     set tst_oversized_write to tldr_core.write_index_atomic("tests/.tldr-test-oversized", tst_oversized, "oversize1")
     expect tst_oversized_write.ok to be no
     expect text.contains(tst_oversized_write.message, "too large") to be yes
@@ -750,4 +751,171 @@ test "API error messages never carry raw control bytes"
     set tst_bad_write to tldr_core.write_index_atomic(tst_bad_path, tst_build.payload, "err1")
     expect tst_bad_write.ok to be no
     expect text.contains(tst_bad_write.message, tst_esc) to be no
+end
+test "regional language variants fall back deterministically"
+    import tldr_core
+    expect tldr_core.normalize_language("PT-br") to be "pt_br"
+    expect tldr_core.base_language("pt_br") to be "pt"
+    expect tldr_core.language_candidates("pt-br") to be ["pt_br", "pt", "en"]
+    expect tldr_core.language_candidates("en") to be ["en"]
+    set tst_build to tldr_core.build_index("tests/fixtures/regional/pages")
+    expect tst_build.ok to be yes
+    expect length(tst_build.pages) to be 6
+    set tst_br to tldr_core.resolve_page(tst_build.payload, "delta", "linux", "pt_BR")
+    expect tst_br.ok to be yes
+    expect tst_br.page.source to be "pages.pt_BR/linux/delta.md"
+    expect tst_br.matched_language to be "pt_br"
+    set tst_pt to tldr_core.resolve_page(tst_build.payload, "delta", "linux", "pt")
+    expect tst_pt.ok to be yes
+    expect tst_pt.page.source to be "pages.pt/linux/delta.md"
+    set tst_base_fallback to tldr_core.resolve_page(tst_build.payload, "delta", "linux", "pt_PT")
+    expect tst_base_fallback.ok to be yes
+    expect tst_base_fallback.page.source to be "pages.pt/linux/delta.md"
+    set tst_common_br to tldr_core.resolve_page(tst_build.payload, "delta", "osx", "pt_BR")
+    expect tst_common_br.ok to be yes
+    expect tst_common_br.page.source to be "pages.pt_BR/common/delta.md"
+    set tst_english to tldr_core.resolve_page(tst_build.payload, "delta", "linux", "es")
+    expect tst_english.ok to be yes
+    expect tst_english.page.source to be "linux/delta.md"
+end
+test "typo tolerant fuzzy ranking stays below exact matches"
+    import tldr_core
+    expect tldr_core.edit_distance("git", "gti") to be 1
+    expect tldr_core.edit_distance("kitten", "sitting") to be 3
+    expect tldr_core.edit_distance("", "abc") to be 3
+    expect tldr_core.edit_distance("abc", "") to be 3
+    set tst_exact to tldr_core.command_score("git", "git")
+    set tst_typo to tldr_core.command_score("gti", "git")
+    expect tst_typo.matched to be yes
+    expect tst_typo.typo to be yes
+    expect tst_exact.score > tst_typo.score to be yes
+    expect tldr_core.command_score("Gti", "git").matched to be no
+    expect tldr_core.command_score("zzzz", "git").matched to be no
+    set tst_build to tldr_core.build_index("tests/fixtures/pages")
+    set tst_transposed to tldr_core.ranked_matches(tst_build.payload, "gti", "common", "en", 0)
+    expect length(tst_transposed) to be 1
+    expect tst_transposed[0].command to be "git"
+    set tst_swapped to tldr_core.ranked_matches(tst_build.payload, "alhpa", "common", "en", 0)
+    expect length(tst_swapped) > 0 to be yes
+    expect tst_swapped[0].command to be "alpha"
+    set tst_none to tldr_core.ranked_matches(tst_build.payload, "zzzz", "common", "en", 0)
+    expect length(tst_none) to be 0
+end
+test "cache rejects inconsistent counts and metadata"
+    import tldr_core
+    set tst_cache to "tests/.tldr-test-metadata"
+    set tst_backup to tst_cache + ".bak"
+    set tst_quarantine to tst_cache + ".corrupt.meta2"
+    if files.exists(tst_cache) then
+        files.delete(tst_cache)
+    end
+    if files.exists(tst_backup) then
+        files.delete(tst_backup)
+    end
+    if files.exists(tst_quarantine) then
+        files.delete(tst_quarantine)
+    end
+    set tst_build to tldr_core.build_index("tests/fixtures/pages")
+    set tst_bad to json.parse(json.stringify(tst_build.payload))
+    set tst_bad.count to length(tst_bad.pages) + 1
+    set tst_bad_write to tldr_core.write_index_atomic(tst_cache, tst_bad, "metadata1")
+    expect tst_bad_write.ok to be no
+    expect text.contains(tst_bad_write.message, "invalid index") to be yes
+    expect files.exists(tst_cache) to be no
+    set tst_bad_epoch to json.parse(json.stringify(tst_build.payload))
+    set tst_bad_epoch.epoch to "yesterday"
+    expect tldr_core.write_index_atomic(tst_cache, tst_bad_epoch, "metadata1b").ok to be no
+    set tst_bad_generated to json.parse(json.stringify(tst_build.payload))
+    set tst_bad_generated.generated_at to ["not", "text"]
+    expect tldr_core.write_index_atomic(tst_cache, tst_bad_generated, "metadata1c").ok to be no
+    set tst_valid_write to tldr_core.write_index_atomic(tst_cache, tst_build.payload, "metadata1d")
+    expect tst_valid_write.ok to be yes
+    set tst_forged to json.parse(json.stringify(tst_build.payload))
+    set tst_forged.count to length(tst_forged.pages) + 1
+    files.write(tst_cache, tldr_core.format_index(tst_forged))
+    set tst_loaded_bad to tldr_core.load_or_rebuild_index(tst_cache, "tests/fixtures/pages", {rebuild: no, token: "meta2"})
+    expect tst_loaded_bad.ok to be yes
+    expect tst_loaded_bad.recovered to be yes
+    expect tst_loaded_bad.source to be "pages"
+    expect files.exists(tst_quarantine) to be yes
+    expect length(tst_loaded_bad.pages) to be 8
+    if files.exists(tst_cache) then
+        files.delete(tst_cache)
+    end
+    if files.exists(tst_backup) then
+        files.delete(tst_backup)
+    end
+    if files.exists(tst_quarantine) then
+        files.delete(tst_quarantine)
+    end
+end
+test "cli color auto follows tty hints and degrades to plain text"
+    import tldr_core
+    set tst_esc to bytes.text([27])
+    set tst_plain_options to tldr_core.parse_args(["--pages", "tests/fixtures/pages", "--no-cache", "--color=auto", "--no-tty", "alpha"])
+    set tst_plain_run to tldr_core.run_cli(tst_plain_options)
+    expect tst_plain_run.ok to be yes
+    expect text.contains(tst_plain_run.output, tst_esc) to be no
+    set tst_tty_options to tldr_core.parse_args(["--pages", "tests/fixtures/pages", "--no-cache", "--color=auto", "--tty", "alpha"])
+    set tst_tty_run to tldr_core.run_cli(tst_tty_options)
+    expect tst_tty_run.ok to be yes
+    expect text.contains(tst_tty_run.output, tst_esc) to be yes
+    set tst_always_options to tldr_core.parse_args(["--pages", "tests/fixtures/pages", "--no-cache", "--color=always", "--no-tty", "alpha"])
+    set tst_always_run to tldr_core.run_cli(tst_always_options)
+    expect tst_always_run.ok to be yes
+    expect text.contains(tst_always_run.output, tst_esc) to be yes
+    set tst_never_options to tldr_core.parse_args(["--pages", "tests/fixtures/pages", "--no-cache", "--no-color", "--tty", "alpha"])
+    set tst_never_run to tldr_core.run_cli(tst_never_options)
+    expect tst_never_run.ok to be yes
+    expect text.contains(tst_never_run.output, tst_esc) to be no
+end
+test "atomic swaps ignore stale temporary files and keep concurrent output whole"
+    import tldr_core
+    set tst_cache to "tests/.tldr-test-atomic-swap"
+    set tst_backup to tst_cache + ".bak"
+    set tst_stale_temp to tst_cache + ".tmp.concurrent-a"
+    set tst_stale_backup_temp to tst_backup + ".tmp.concurrent-b"
+    if files.exists(tst_cache) then
+        files.delete(tst_cache)
+    end
+    if files.exists(tst_backup) then
+        files.delete(tst_backup)
+    end
+    if files.exists(tst_stale_temp) then
+        files.delete(tst_stale_temp)
+    end
+    if files.exists(tst_stale_backup_temp) then
+        files.delete(tst_stale_backup_temp)
+    end
+    files.write(tst_stale_temp, "partial index from an interrupted writer\n")
+    files.write(tst_stale_backup_temp, "partial backup from an interrupted writer\n")
+    set tst_build to tldr_core.build_index("tests/fixtures/pages")
+    set tst_first to tldr_core.write_index_atomic(tst_cache, tst_build.payload, "concurrent-a")
+    expect tst_first.ok to be yes
+    expect files.exists(tst_stale_temp) to be no
+    set tst_loaded to tldr_core.load_or_rebuild_index(tst_cache, "tests/fixtures/pages", {rebuild: no, token: "concurrent-c"})
+    expect tst_loaded.ok to be yes
+    expect tst_loaded.source to be "cache"
+    expect length(tst_loaded.pages) to be 8
+    set tst_tree_a to tldr_core.build_index("tests/fixtures/tree_a/pages")
+    set tst_tree_b to tldr_core.build_index("tests/fixtures/tree_b/pages")
+    set tst_wa to tldr_core.write_index_atomic(tst_cache, tst_tree_a.payload, "writer-a")
+    set tst_wb to tldr_core.write_index_atomic(tst_cache, tst_tree_b.payload, "writer-b")
+    expect tst_wa.ok to be yes
+    expect tst_wb.ok to be yes
+    expect files.exists(tst_cache + ".tmp.writer-a") to be no
+    expect files.exists(tst_cache + ".tmp.writer-b") to be no
+    set tst_final to tldr_core.read_index(tst_cache)
+    expect tst_final.ok to be yes
+    expect length(tst_final.payload.pages) to be 1
+    expect tst_final.payload.pages[0].command to be "bar"
+    if files.exists(tst_cache) then
+        files.delete(tst_cache)
+    end
+    if files.exists(tst_backup) then
+        files.delete(tst_backup)
+    end
+    if files.exists(tst_stale_backup_temp) then
+        files.delete(tst_stale_backup_temp)
+    end
 end
