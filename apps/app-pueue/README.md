@@ -52,7 +52,7 @@ Run from `apps/app-pueue`:
 # Queue work (priority is higher-first; dependencies use --after)
 rb run src/app-pueue.rb add "make build" --priority 5 --label build
 rb run src/app-pueue.rb add "make test" --after 1
-rb run src/app-pueue.rb add "deploy" --group release
+rb run src/app-pueue.rb add "deploy" --group release --retries 2
 
 # Add a group and give it two worker slots
 rb run src/app-pueue.rb group add release 2
@@ -69,7 +69,7 @@ rb run src/app-pueue.rb log 1
 rb run src/app-pueue.rb follow --cursor 0 --json
 
 # Inspect and administer
-rb run src/app-pueue.rb list
+rb run src/app-pueue.rb list --sort priority --limit 20
 rb run src/app-pueue.rb status 1 --json
 rb run src/app-pueue.rb stats --json
 rb run src/app-pueue.rb pause all
@@ -87,12 +87,17 @@ option parsing so command flags pass through to the queued command.
 
 The default state file is `.app-pueue.json` in the current directory.
 
+Redblue v0.12 has no process-exit API, so the CLI always exits 0. Invalid
+commands, unsafe paths, oversized records, and persistence failures are reported
+as `Error: ...` on stderr and as `{ok: no, message: ...}` in library results;
+automation must inspect those instead of the exit status.
+
 ## Commands
 
 | Command | Behavior |
 | --- | --- |
-| `add COMMAND... [--group G] [--priority N] [--after ID[,ID]] [--label L] [--cwd DIR] [--paused]` | Enqueue a command. Missing dependency ids are rejected. |
-| `list [--group G] [--status S] [--json]` | List tasks by id with status, group, priority, and command. |
+| `add COMMAND... [--group G] [--priority N] [--after ID[,ID]] [--label L] [--cwd DIR] [--retries N] [--paused]` | Enqueue a command. Missing dependency ids are rejected; `--retries` sets the automatic failure-retry budget. |
+| `list [--group G] [--status S] [--sort id\|priority\|created\|status] [--offset N] [--limit N] [--json]` | List tasks with stable sorting and pagination. |
 | `status [ID] [--json]` | Show a task detail or the daemon/group summary. |
 | `log ID [--cursor N] [--limit N] [--json]` | Read a task log after a sequence cursor. |
 | `follow [--cursor N] [--limit N] [--json]` | Read the merged log stream across tasks. |
@@ -124,16 +129,32 @@ The default state file is `.app-pueue.json` in the current directory.
   `success`.
 - Missing, failed, killed, or skipped dependencies mark a queued task
   `skipped` and copy the dependency reason into its message.
+- Dependency cycles, including downstream tasks that can never become ready,
+  are detected and skipped with a `Dependency cycle detected.` message instead
+  of hanging forever in the queue.
 - Skipping resolves transitively before the next dispatch.
 - Worker slots are deterministic integers from `0` to `parallel - 1`.
 - A paused task occupies its existing worker slot until resumed or finished.
 - The default group always exists and cannot be removed.
+
+## Retries
+
+`add --retries N` (or the protocol `max_retries` field) gives a task up to `N`
+automatic retries. A non-zero `finish` exit or an explicit `fail` returns the
+task to `queued` while `retries < max_retries`, clears its worker and timing
+fields, records `last_exit_code`, and increments the `retried` counter. Once the
+budget is exhausted the task becomes `failed`. `restart` clears the retry
+counter but keeps the configured budget. Retry counters and `last_exit_code`
+survive save/load and normalization.
 
 ## Log stream
 
 Each log entry has a global monotonic `seq`, the task id, the stream name, the
 text, and the injected timestamp. `log` reads entries after a cursor; `follow`
 merges all task logs in `seq` order. A `next_cursor` is returned for polling.
+`follow --limit 0` and limits above the safety cap return at most 5000 entries;
+a stale cursor also reports `truncated: true`, plus `dropped`, `first_seq`, and
+`last_seq`.
 
 The state keeps at most `max_log_entries` and `max_log_chars` (defaults: 5000
 entries and 1 MiB), dropping oldest entries first. Dropped entries increase
@@ -152,8 +173,9 @@ The SHA-256 digest is an unkeyed checksum. It detects accidental corruption and
 torn writes, but it does not provide adversarial tamper detection: anyone who
 can write the state file can also recompute the digest. Protect the file with
 filesystem permissions when hostile local writers are in scope. Device and
-virtual paths (`/dev`, `/proc`, `/sys`) are refused, and oversized snapshots
-are rejected before decoding.
+virtual paths (`/dev`, `/proc`, `/sys`) are refused by load, save, export, and
+daemon open, and snapshots above `PU_MAX_STATE_BYTES` (16 MiB, measured in
+UTF-8 bytes) are rejected before decoding or after encoding.
 
 ## Tests
 
@@ -169,3 +191,10 @@ protocol, CLI persistence, Unicode logs, and deterministic formatting. It also
 covers duplicate-id repair, bounded dependency/group counts, negative limits,
 control-character sanitization, remote save-path confinement, required exit
 codes, record-request size limits, and device/oversized state-file rejection.
+It also covers automatic and explicit retries, retry persistence, dependency
+cycle detection, task metadata validation, and list sorting/pagination. The
+review-hardening additions cover UTF-8 characters across the sanitize flush
+boundary, capped `follow` limits with stale-cursor truncation metadata,
+byte-based state and log limits, unsafe-id reassignment, running-worker repair,
+`--` option termination, forced group removal dependency stripping, and long
+dependency chains that tick once without quadratic cycle work.

@@ -14,7 +14,13 @@ module AppPueue
     constant PU_MAX_REQUEST to 1048576
     constant PU_MAX_DEPENDENCIES to 1000
     constant PU_MAX_GROUPS to 1024
+    constant PU_MAX_RETRIES to 100
+    constant PU_MAX_ENV_ENTRIES to 1024
+    constant PU_MAX_LABEL to 256
+    constant PU_MAX_CWD to 4096
+    constant PU_MAX_GROUP_NAME to 256
     constant PU_MAX_STATE_BYTES to 16777216
+    constant PU_MAX_SAFE_ID to 9007199254740991
     constant PU_STATUS_QUEUED to "queued"
     constant PU_STATUS_RUNNING to "running"
     constant PU_STATUS_PAUSED to "paused"
@@ -64,12 +70,46 @@ module AppPueue
         end
         give back tx_fallback
     end
+    to text_byte_length(tb_value)
+        if not is_text(tb_value) then
+            give back length(to_text(tb_value))
+        end
+        give back length(bytes.from_text(tb_value))
+    end
     to all_text(at_values)
         if not is_list(at_values) then
             give back no
         end
         for each at_value in at_values
             if not is_text(at_value) then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to valid_env(ve_value)
+        if not is_record(ve_value) then
+            give back no
+        end
+        set ve_count to 0
+        set ve_bytes to 0
+        for each ve_key in keys(ve_value)
+            set ve_count to ve_count + 1
+            if ve_count > PU_MAX_ENV_ENTRIES then
+                give back no
+            end
+            if not is_text(ve_key) then
+                give back no
+            end
+            if text_byte_length(ve_key) > PU_MAX_LABEL then
+                give back no
+            end
+            set ve_item to collections.field(ve_value, ve_key)
+            if not is_text(ve_item) then
+                give back no
+            end
+            set ve_bytes to ve_bytes + text_byte_length(ve_key) + text_byte_length(ve_item)
+            if ve_bytes > PU_MAX_REQUEST then
                 give back no
             end
         end
@@ -170,6 +210,9 @@ module AppPueue
         if nm_clean is "" then
             give back ""
         end
+        if text_byte_length(nm_clean) > PU_MAX_GROUP_NAME then
+            give back ""
+        end
         if regex.is_match(nm_clean, "^[A-Za-z0-9_.-]+$") is no then
             give back ""
         end
@@ -241,41 +284,71 @@ module AppPueue
                 set sd_keep to no
             else if sd_byte >= 128 then
                 if sd_byte is 194 then
+                    set sd_width to 2
                     if sd_next is not nothing then
                         if sd_next >= 128 and sd_next <= 159 then
                             set sd_keep to no
-                            set sd_width to 2
                         end
                     end
                 else if sd_byte is 216 then
+                    set sd_width to 2
                     if sd_next is 156 then
                         set sd_keep to no
-                        set sd_width to 2
                     end
                 else if sd_byte is 226 then
+                    set sd_width to 3
                     if sd_next is not nothing then
                         if sd_next2 is not nothing then
                             if bidi_escape_code(sd_next, sd_next2) is not "" then
                                 set sd_keep to no
-                                set sd_width to 3
                             end
                         end
                     end
                 else if sd_byte is 239 then
+                    set sd_width to 3
                     if sd_next is 187 then
                         if sd_next2 is 191 then
                             set sd_keep to no
-                            set sd_width to 3
                         end
                     end
+                else if sd_byte >= 240 then
+                    if sd_byte <= 244 then
+                        set sd_width to 4
+                    else
+                        set sd_keep to no
+                    end
+                else if sd_byte >= 224 then
+                    set sd_width to 3
+                else if sd_byte >= 192 then
+                    set sd_width to 2
+                else
+                    set sd_keep to no
                 end
             end
-            if sd_keep is yes then
-                set sd_buffer to push(sd_buffer, sd_byte)
+            if sd_index + sd_width > sd_length then
+                set sd_keep to no
+                set sd_width to sd_length - sd_index
             end
-            if length(sd_buffer) >= 256 then
-                set sd_out to push(sd_out, bytes.text(sd_buffer))
-                set sd_buffer to []
+            if sd_keep is yes then
+                set sd_char to []
+                set sd_j to 0
+                while sd_j < sd_width
+                    if sd_j is 0 then
+                        set sd_char to push(sd_char, sd_byte)
+                    else
+                        set sd_char to push(sd_char, sd_bytes[sd_index + sd_j])
+                    end
+                    set sd_j to sd_j + 1
+                end
+                if length(sd_buffer) + length(sd_char) > 256 then
+                    if length(sd_buffer) > 0 then
+                        set sd_out to push(sd_out, bytes.text(sd_buffer))
+                        set sd_buffer to []
+                    end
+                end
+                for each sd_b in sd_char
+                    set sd_buffer to push(sd_buffer, sd_b)
+                end
             end
             set sd_index to sd_index + sd_width
         end
@@ -324,6 +397,21 @@ module AppPueue
         end
         give back no
     end
+    to path_within_base(pb_resolved, pb_base)
+        if not is_text(pb_resolved) or not is_text(pb_base) then
+            give back no
+        end
+        if pb_base is "/" then
+            give back no
+        end
+        if pb_resolved is pb_base then
+            give back no
+        end
+        if starts_with(pb_resolved, pb_base + "/") then
+            give back yes
+        end
+        give back no
+    end
     to confined_save_path(csp_path)
         if not is_text(csp_path) then
             give back nothing
@@ -337,14 +425,7 @@ module AppPueue
         end
         set csp_resolved to resolved_text_path(csp_clean)
         set csp_base to resolved_text_path(".")
-        if csp_resolved is csp_base then
-            give back nothing
-        end
-        if csp_base is "/" then
-            if starts_with(csp_resolved, "/") is no then
-                give back nothing
-            end
-        else if starts_with(csp_resolved, csp_base + "/") is no then
+        if path_within_base(csp_resolved, csp_base) is no then
             give back nothing
         end
         if sensitive_path(csp_resolved) is yes then
@@ -453,7 +534,7 @@ module AppPueue
         give back nothing
     end
     to default_stats(ds_marker)
-        give back {added: 0, started: 0, succeeded: 0, failed: 0, killed: 0, skipped: 0, removed: 0, cleaned: 0, restarted: 0, log_entries: 0, log_chars: 0}
+        give back {added: 0, started: 0, succeeded: 0, failed: 0, killed: 0, skipped: 0, removed: 0, cleaned: 0, restarted: 0, retried: 0, log_entries: 0, log_chars: 0}
     end
     to bump_stat(bs_state, bs_key, bs_amount)
         set bs_stats to bs_state.stats
@@ -475,6 +556,8 @@ module AppPueue
             set bs_stats.cleaned to bs_stats.cleaned + bs_amount
         else if bs_key is "restarted" then
             set bs_stats.restarted to bs_stats.restarted + bs_amount
+        else if bs_key is "retried" then
+            set bs_stats.retried to bs_stats.retried + bs_amount
         else if bs_key is "log_entries" then
             set bs_stats.log_entries to bs_stats.log_entries + bs_amount
         else if bs_key is "log_chars" then
@@ -494,6 +577,7 @@ module AppPueue
         set ens_stats.removed to non_negative_int(record_get(ens_stats, "removed", 0), 0)
         set ens_stats.cleaned to non_negative_int(record_get(ens_stats, "cleaned", 0), 0)
         set ens_stats.restarted to non_negative_int(record_get(ens_stats, "restarted", 0), 0)
+        set ens_stats.retried to non_negative_int(record_get(ens_stats, "retried", 0), 0)
         set ens_stats.log_entries to non_negative_int(record_get(ens_stats, "log_entries", 0), 0)
         set ens_stats.log_chars to non_negative_int(record_get(ens_stats, "log_chars", 0), 0)
         set ens_state.stats to ens_stats
@@ -534,8 +618,14 @@ module AppPueue
         set ns_state.version to int_or(record_get(ns_state, "version", PU_FORMAT_VERSION), PU_FORMAT_VERSION)
         set ns_state.next_id to positive_int(record_get(ns_state, "next_id", 1), 1)
         set ns_state.next_log_seq to positive_int(record_get(ns_state, "next_log_seq", 1), 1)
-        set ns_state.default_group to text_or(record_get(ns_state, "default_group", PU_DEFAULT_GROUP), PU_DEFAULT_GROUP)
-        if trim(ns_state.default_group) is "" then
+        if ns_state.next_id > PU_MAX_SAFE_ID then
+            set ns_state.next_id to 1
+        end
+        if ns_state.next_log_seq > PU_MAX_SAFE_ID then
+            set ns_state.next_log_seq to 1
+        end
+        set ns_state.default_group to normalize_name(text_or(record_get(ns_state, "default_group", PU_DEFAULT_GROUP), PU_DEFAULT_GROUP))
+        if ns_state.default_group is "" then
             set ns_state.default_group to PU_DEFAULT_GROUP
         end
         set ns_orig_paused to record_get(ns_state, "paused", no)
@@ -555,6 +645,7 @@ module AppPueue
         set ns_state.updated to int_or(record_get(ns_state, "updated", 0), 0)
         set ns_fixed_groups to []
         set ns_group_names to []
+        set ns_seen_groups to collections.defaultdict(no)
         for each ns_group in ns_state.groups
             if is_record(ns_group) then
                 set ns_name to normalize_name(text_or(record_get(ns_group, "name", ""), ""))
@@ -569,17 +660,24 @@ module AppPueue
                     set ns_group.paused to yes
                 end
                 set ns_group.created to int_or(record_get(ns_group, "created", 0), 0)
-                if list_contains(ns_group_names, ns_group.name) is no then
-                    set ns_group_names to push(ns_group_names, ns_group.name)
-                    set ns_fixed_groups to push(ns_fixed_groups, ns_group)
+                set ns_group_lookup to collections.get(ns_seen_groups, ns_group.name)
+                if ns_group_lookup.value is no then
+                    if length(ns_fixed_groups) < PU_MAX_GROUPS then
+                        set ns_seen_groups to collections.put(ns_group_lookup.dict, ns_group.name, yes)
+                        set ns_group_names to push(ns_group_names, ns_group.name)
+                        set ns_fixed_groups to push(ns_fixed_groups, ns_group)
+                    end
                 end
             end
         end
-        if list_contains(ns_group_names, ns_state.default_group) is no then
+        set ns_default_lookup to collections.get(ns_seen_groups, ns_state.default_group)
+        if ns_default_lookup.value is no then
             set ns_default to default_group(0)
             set ns_default.name to ns_state.default_group
-            set ns_group_names to push(ns_group_names, ns_state.default_group)
-            set ns_fixed_groups to push(ns_fixed_groups, ns_default)
+            if length(ns_fixed_groups) < PU_MAX_GROUPS then
+                set ns_group_names to push(ns_group_names, ns_state.default_group)
+                set ns_fixed_groups to push(ns_fixed_groups, ns_default)
+            end
         end
         set ns_state.groups to ns_fixed_groups
         set ns_reserved to []
@@ -587,7 +685,7 @@ module AppPueue
             if is_record(ns_task) then
                 set ns_reserved_id to int_or(record_get(ns_task, "id", nothing), nothing)
                 if ns_reserved_id is not nothing then
-                    if ns_reserved_id >= 1 then
+                    if ns_reserved_id >= 1 and ns_reserved_id <= PU_MAX_SAFE_ID then
                         set ns_reserved to push(ns_reserved, ns_reserved_id)
                     end
                 end
@@ -595,7 +693,7 @@ module AppPueue
         end
         set ns_reserved to sort(ns_reserved)
         set ns_fixed_tasks to []
-        set ns_seen_ids to []
+        set ns_seen_ids to collections.defaultdict(no)
         set ns_max_id to 0
         set ns_max_seq to 0
         for each ns_task in ns_state.tasks
@@ -603,6 +701,7 @@ module AppPueue
                 set ns_orig_started to record_get(ns_task, "started", nothing)
                 set ns_orig_finished to record_get(ns_task, "finished", nothing)
                 set ns_orig_exit_code to record_get(ns_task, "exit_code", nothing)
+                set ns_orig_last_exit_code to record_get(ns_task, "last_exit_code", nothing)
                 set ns_orig_worker to record_get(ns_task, "worker", nothing)
                 set ns_orig_deps to record_get(ns_task, "dependencies", [])
                 set ns_orig_logs to record_get(ns_task, "logs", [])
@@ -614,7 +713,9 @@ module AppPueue
                     set ns_bad_id to yes
                 else if ns_task_id < 1 then
                     set ns_bad_id to yes
-                else if list_contains(ns_seen_ids, ns_task_id) then
+                else if ns_task_id > PU_MAX_SAFE_ID then
+                    set ns_bad_id to yes
+                else if collections.get(ns_seen_ids, ns_task_id).value is yes then
                     set ns_bad_id to yes
                 end
                 if ns_bad_id is yes then
@@ -622,7 +723,7 @@ module AppPueue
                     while ns_fresh is yes
                         set ns_task_id to ns_state.next_id
                         set ns_state.next_id to ns_state.next_id + 1
-                        if list_contains(ns_seen_ids, ns_task_id) is no then
+                        if collections.get(ns_seen_ids, ns_task_id).value is no then
                             if id_in_sorted(ns_reserved, ns_task_id) is no then
                                 set ns_fresh to no
                             end
@@ -630,7 +731,7 @@ module AppPueue
                     end
                 end
                 set ns_task.id to ns_task_id
-                set ns_seen_ids to push(ns_seen_ids, ns_task_id)
+                set ns_seen_ids to collections.put(ns_seen_ids, ns_task_id, yes)
                 if ns_task_id > ns_max_id then
                     set ns_max_id to ns_task_id
                 end
@@ -659,56 +760,129 @@ module AppPueue
                 if is_number(ns_orig_exit_code) then
                     set ns_task.exit_code to int_or(ns_orig_exit_code, 0)
                 end
+                set ns_task.last_exit_code to nothing
+                if is_number(ns_orig_last_exit_code) then
+                    set ns_task.last_exit_code to int_or(ns_orig_last_exit_code, 0)
+                end
                 set ns_task.worker to nothing
                 if is_number(ns_orig_worker) then
                     set ns_task.worker to non_negative_int(ns_orig_worker, 0)
                 end
+                if ns_task.status is PU_STATUS_RUNNING then
+                    set ns_running_group to nothing
+                    for each ns_lookup_group in ns_state.groups
+                        if ns_lookup_group.name is ns_task.group then
+                            set ns_running_group to ns_lookup_group
+                        end
+                    end
+                    set ns_running_ok to no
+                    if ns_running_group is not nothing then
+                        if ns_task.worker is not nothing then
+                            if ns_task.worker < ns_running_group.parallel then
+                                set ns_running_ok to yes
+                            end
+                        end
+                    end
+                    if ns_running_ok is no then
+                        set ns_task.status to PU_STATUS_QUEUED
+                        set ns_task.worker to nothing
+                        set ns_task.started to nothing
+                    end
+                else if ns_task.status is PU_STATUS_PAUSED then
+                    if ns_task.worker is not nothing then
+                        set ns_paused_group to nothing
+                        for each ns_lookup_group in ns_state.groups
+                            if ns_lookup_group.name is ns_task.group then
+                                set ns_paused_group to ns_lookup_group
+                            end
+                        end
+                        if ns_paused_group is nothing then
+                            set ns_task.worker to nothing
+                        else if ns_task.worker >= ns_paused_group.parallel then
+                            set ns_task.worker to nothing
+                        end
+                    end
+                end
                 set ns_task.attempts to non_negative_int(record_get(ns_task, "attempts", 0), 0)
+                set ns_task.max_retries to clamp_int(record_get(ns_task, "max_retries", 0), 0, PU_MAX_RETRIES)
+                set ns_task.retries to non_negative_int(record_get(ns_task, "retries", 0), 0)
                 set ns_task.label to text_or(record_get(ns_task, "label", ""), "")
                 set ns_task.cwd to text_or(record_get(ns_task, "cwd", ""), "")
                 set ns_task.env to record_or(record_get(ns_task, "env", {}))
                 set ns_task.message to text_or(record_get(ns_task, "message", ""), "")
                 set ns_task.dependencies to []
                 if is_list(ns_orig_deps) then
+                    set ns_seen_deps to collections.defaultdict(no)
                     for each ns_dep in ns_orig_deps
                         set ns_dep_id to int_or(ns_dep, nothing)
                         if ns_dep_id is not nothing then
-                            set ns_task.dependencies to list_add_once(ns_task.dependencies, ns_dep_id)
+                            if ns_dep_id >= 1 and ns_dep_id <= PU_MAX_SAFE_ID then
+                                if length(ns_task.dependencies) < PU_MAX_DEPENDENCIES then
+                                    if collections.get(ns_seen_deps, ns_dep_id).value is no then
+                                        set ns_seen_deps to collections.put(ns_seen_deps, ns_dep_id, yes)
+                                        set ns_task.dependencies to push(ns_task.dependencies, ns_dep_id)
+                                    end
+                                end
+                            end
                         end
                     end
                 end
                 set ns_task.logs to []
                 set ns_log_chars to 0
-                set ns_last_seq to 0
+                set ns_task_last_seq to 0
+                set ns_log_dropped_extra to 0
+                set ns_log_capped to no
                 if is_list(ns_orig_logs) then
-                    for each ns_log in ns_orig_logs
+                    set ns_log_i to length(ns_orig_logs) - 1
+                    while ns_log_i >= 0
+                        set ns_log to ns_orig_logs[ns_log_i]
                         if is_record(ns_log) then
                             set ns_log_seq to int_or(record_get(ns_log, "seq", 0), 0)
                             if ns_log_seq > 0 then
+                                if ns_log_seq > ns_task_last_seq then
+                                    set ns_task_last_seq to ns_log_seq
+                                end
                                 set ns_log.stream to text_or(record_get(ns_log, "stream", "stdout"), "stdout")
                                 if valid_stream(ns_log.stream) is no then
                                     set ns_log.stream to "stdout"
                                 end
                                 set ns_log.text to text_or(record_get(ns_log, "text", ""), "")
                                 set ns_log.at to int_or(record_get(ns_log, "at", 0), 0)
-                                set ns_task.logs to push(ns_task.logs, ns_log)
-                                set ns_log_chars to ns_log_chars + length(ns_log.text)
-                                if ns_log_seq > ns_last_seq then
-                                    set ns_last_seq to ns_log_seq
+                                set ns_log_bytes to text_byte_length(ns_log.text)
+                                if ns_log_capped is no then
+                                    if length(ns_task.logs) < ns_state.max_log_entries then
+                                        if ns_log_chars + ns_log_bytes <= ns_state.max_log_chars then
+                                            set ns_task.logs to push(ns_task.logs, ns_log)
+                                            set ns_log_chars to ns_log_chars + ns_log_bytes
+                                        else
+                                            set ns_log_capped to yes
+                                            set ns_log_dropped_extra to ns_log_dropped_extra + 1
+                                        end
+                                    else
+                                        set ns_log_capped to yes
+                                        set ns_log_dropped_extra to ns_log_dropped_extra + 1
+                                    end
+                                else
+                                    set ns_log_dropped_extra to ns_log_dropped_extra + 1
                                 end
                             end
                         end
+                        set ns_log_i to ns_log_i - 1
                     end
                 end
+                set ns_task.logs to reverse(ns_task.logs)
                 set ns_task.log_chars to ns_log_chars
-                set ns_task.log_dropped to non_negative_int(ns_orig_log_dropped, 0)
+                set ns_task.log_dropped to non_negative_int(ns_orig_log_dropped, 0) + ns_log_dropped_extra
                 set ns_task.log_truncated to no
                 if ns_orig_log_truncated is yes then
                     set ns_task.log_truncated to yes
                 end
-                set ns_task.last_log_seq to ns_last_seq
-                if ns_last_seq > ns_max_seq then
-                    set ns_max_seq to ns_last_seq
+                if ns_log_dropped_extra > 0 then
+                    set ns_task.log_truncated to yes
+                end
+                set ns_task.last_log_seq to ns_task_last_seq
+                if ns_task_last_seq > ns_max_seq then
+                    set ns_max_seq to ns_task_last_seq
                 end
                 set ns_fixed_tasks to push(ns_fixed_tasks, ns_task)
             end
@@ -797,10 +971,31 @@ module AppPueue
                 give back {ok: no, state: rg_state, message: "Group still has tasks: " + to_text(rg_name)}
             end
             set rg_kept to []
+            set rg_removed_ids to []
             for each rg_task in rg_state.tasks
-                if rg_task.group is not rg_name then
+                if rg_task.group is rg_name then
+                    set rg_removed_ids to push(rg_removed_ids, rg_task.id)
+                else
                     set rg_kept to push(rg_kept, rg_task)
                 end
+            end
+            if length(rg_removed_ids) > 0 then
+                set rg_removed_map to collections.defaultdict(no)
+                for each rg_removed_id in rg_removed_ids
+                    set rg_removed_map to collections.put(rg_removed_map, rg_removed_id, yes)
+                end
+                set rg_cleaned to []
+                for each rg_task in rg_kept
+                    set rg_new_deps to []
+                    for each rg_dep in rg_task.dependencies
+                        if collections.get(rg_removed_map, rg_dep).value is no then
+                            set rg_new_deps to push(rg_new_deps, rg_dep)
+                        end
+                    end
+                    set rg_task.dependencies to rg_new_deps
+                    set rg_cleaned to push(rg_cleaned, rg_task)
+                end
+                set rg_kept to rg_cleaned
             end
             set rg_state.tasks to rg_kept
         end
@@ -878,6 +1073,7 @@ module AppPueue
         set nt_label to text_or(record_get(nt_options, "label", ""), "")
         set nt_cwd to text_or(record_get(nt_options, "cwd", ""), "")
         set nt_env to record_or(record_get(nt_options, "env", {}))
+        set nt_max_retries to clamp_int(record_get(nt_options, "max_retries", 0), 0, PU_MAX_RETRIES)
         set nt_dependencies to []
         for each nt_dep in list_or(record_get(nt_options, "dependencies", []))
             set nt_dep_id to int_or(nt_dep, nothing)
@@ -889,7 +1085,7 @@ module AppPueue
         if record_get(nt_options, "paused", no) is yes then
             set nt_status to PU_STATUS_PAUSED
         end
-        give back {id: nt_id, command: nt_command, group: nt_group, status: nt_status, priority: nt_priority, created: nt_now, enqueued: nt_now, started: nothing, finished: nothing, exit_code: nothing, worker: nothing, attempts: 0, dependencies: nt_dependencies, label: nt_label, cwd: nt_cwd, env: nt_env, logs: [], log_chars: 0, log_dropped: 0, log_truncated: no, last_log_seq: 0, message: ""}
+        give back {id: nt_id, command: nt_command, group: nt_group, status: nt_status, priority: nt_priority, created: nt_now, enqueued: nt_now, started: nothing, finished: nothing, exit_code: nothing, last_exit_code: nothing, worker: nothing, attempts: 0, max_retries: nt_max_retries, retries: 0, dependencies: nt_dependencies, label: nt_label, cwd: nt_cwd, env: nt_env, logs: [], log_chars: 0, log_dropped: 0, log_truncated: no, last_log_seq: 0, message: ""}
     end
     to find_task(ft_state, ft_id)
         if not is_record(ft_state) then
@@ -918,8 +1114,20 @@ module AppPueue
         if trim(at_command) is "" then
             give back {ok: no, state: at_state, message: "Task command must not be empty."}
         end
-        if length(at_command) > PU_MAX_REQUEST then
+        if text_byte_length(at_command) > PU_MAX_REQUEST then
             give back {ok: no, state: at_state, message: "Task command is too large."}
+        end
+        set at_label to text_or(record_get(at_options, "label", ""), "")
+        if text_byte_length(at_label) > PU_MAX_LABEL then
+            give back {ok: no, state: at_state, message: "Task label is too long."}
+        end
+        set at_cwd to text_or(record_get(at_options, "cwd", ""), "")
+        if text_byte_length(at_cwd) > PU_MAX_CWD then
+            give back {ok: no, state: at_state, message: "Task cwd is too long."}
+        end
+        set at_env to record_get(at_options, "env", {})
+        if valid_env(at_env) is no then
+            give back {ok: no, state: at_state, message: "Task env must be a record of text values."}
         end
         set at_group_name to text_or(record_get(at_options, "group", at_state.default_group), at_state.default_group)
         if find_group(at_state, at_group_name) is nothing then
@@ -1127,8 +1335,83 @@ module AppPueue
         end
         give back {status: "ready", message: ""}
     end
+    to sorted_index_of(si_items, si_id)
+        set si_low to 0
+        set si_high to length(si_items) - 1
+        while si_low <= si_high
+            set si_mid to floor((si_low + si_high) / 2)
+            if si_items[si_mid] is si_id then
+                give back si_mid
+            end
+            if si_items[si_mid] < si_id then
+                set si_low to si_mid + 1
+            else
+                set si_high to si_mid - 1
+            end
+        end
+        give back nothing
+    end
+    to cycle_ids(ci_tasks)
+        set ci_ids to []
+        set ci_present to collections.defaultdict(no)
+        set ci_counts to collections.defaultdict(0)
+        set ci_dependents to collections.defaultdict([])
+        for each ci_task in ci_tasks
+            if ci_task.status is PU_STATUS_QUEUED or ci_task.status is PU_STATUS_PAUSED then
+                set ci_ids to push(ci_ids, ci_task.id)
+                set ci_present to collections.put(ci_present, ci_task.id, yes)
+                set ci_counts to collections.put(ci_counts, ci_task.id, 0)
+                set ci_dependents to collections.put(ci_dependents, ci_task.id, [])
+            end
+        end
+        for each ci_task in ci_tasks
+            if ci_task.status is PU_STATUS_QUEUED or ci_task.status is PU_STATUS_PAUSED then
+                for each ci_dep in ci_task.dependencies
+                    if collections.get(ci_present, ci_dep).value is yes then
+                        set ci_dep_list to collections.get(ci_dependents, ci_dep)
+                        set ci_new_list to push(ci_dep_list.value, ci_task.id)
+                        set ci_dependents to collections.put(ci_dep_list.dict, ci_dep, ci_new_list)
+                        set ci_count_lookup to collections.get(ci_counts, ci_task.id)
+                        set ci_counts to collections.put(ci_count_lookup.dict, ci_task.id, ci_count_lookup.value + 1)
+                    end
+                end
+            end
+        end
+        set ci_queue to []
+        for each ci_id in ci_ids
+            if collections.get(ci_counts, ci_id).value is 0 then
+                set ci_queue to push(ci_queue, ci_id)
+            end
+        end
+        set ci_q to 0
+        while ci_q < length(ci_queue)
+            set ci_node to ci_queue[ci_q]
+            set ci_deps_lookup to collections.get(ci_dependents, ci_node)
+            for each ci_next in ci_deps_lookup.value
+                set ci_next_lookup to collections.get(ci_counts, ci_next)
+                set ci_next_count to ci_next_lookup.value - 1
+                set ci_counts to collections.put(ci_next_lookup.dict, ci_next, ci_next_count)
+                if ci_next_count is 0 then
+                    set ci_queue to push(ci_queue, ci_next)
+                end
+            end
+            set ci_q to ci_q + 1
+        end
+        set ci_out to []
+        for each ci_id in ci_ids
+            if collections.get(ci_counts, ci_id).value > 0 then
+                set ci_out to push(ci_out, ci_id)
+            end
+        end
+        give back ci_out
+    end
     to resolve_blocked(rb_state, rb_now)
         set rb_sorted to sort(rb_state.tasks, "id")
+        set rb_cycles to cycle_ids(rb_sorted)
+        set rb_cycle_seen to collections.defaultdict(no)
+        for each rb_cycle_id in rb_cycles
+            set rb_cycle_seen to collections.put(rb_cycle_seen, rb_cycle_id, yes)
+        end
         set rb_skipped to []
         set rb_messages to []
         for each rb_task in rb_sorted
@@ -1137,6 +1420,9 @@ module AppPueue
                 if rb_dep.status is "failed" then
                     set rb_skipped to push(rb_skipped, rb_task.id)
                     set rb_messages to push(rb_messages, rb_dep.message)
+                else if collections.get(rb_cycle_seen, rb_task.id).value is yes then
+                    set rb_skipped to push(rb_skipped, rb_task.id)
+                    set rb_messages to push(rb_messages, "Dependency cycle detected.")
                 end
             end
         end
@@ -1368,21 +1654,50 @@ module AppPueue
     to tick(tk_state, tk_now)
         give back tick_internal(tk_state, tk_now, 0)
     end
+    to schedule_retry(sr_state, sr_id, sr_reason, sr_now)
+        set sr_task to find_task(sr_state, sr_id)
+        if sr_task is nothing then
+            give back {retried: no, state: sr_state}
+        end
+        if sr_task.retries >= sr_task.max_retries then
+            give back {retried: no, state: sr_state}
+        end
+        set sr_task.retries to sr_task.retries + 1
+        set sr_task.status to PU_STATUS_QUEUED
+        set sr_task.started to nothing
+        set sr_task.finished to nothing
+        set sr_task.exit_code to nothing
+        set sr_task.worker to nothing
+        set sr_task.message to "retry " + to_text(sr_task.retries) + "/" + to_text(sr_task.max_retries) + ": " + sr_reason
+        set sr_state to bump_stat(sr_state, "retried", 1)
+        set sr_state.updated to sr_now
+        set sr_state to replace_task(sr_state, sr_task)
+        give back {retried: yes, state: sr_state}
+    end
     to complete_task(cp_state, cp_id, cp_exit_code, cp_now)
         set cp_task to find_task(cp_state, cp_id)
         if cp_task is nothing then
-            give back {ok: no, state: cp_state, task: nothing, message: "Unknown task: " + to_text(cp_id)}
+            give back {ok: no, state: cp_state, task: nothing, retried: no, message: "Unknown task: " + to_text(cp_id)}
         end
         if cp_task.status is not PU_STATUS_RUNNING and cp_task.status is not PU_STATUS_PAUSED then
-            give back {ok: no, state: cp_state, task: cp_task, message: "Task is not running: " + to_text(cp_id)}
+            give back {ok: no, state: cp_state, task: cp_task, retried: no, message: "Task is not running: " + to_text(cp_id)}
         end
         if cp_task.worker is nothing then
-            give back {ok: no, state: cp_state, task: cp_task, message: "Task has no worker: " + to_text(cp_id)}
+            give back {ok: no, state: cp_state, task: cp_task, retried: no, message: "Task has no worker: " + to_text(cp_id)}
         end
         set cp_code to int_or(cp_exit_code, 1)
         set cp_task.finished to cp_now
         set cp_task.exit_code to cp_code
+        set cp_task.last_exit_code to cp_code
         set cp_task.worker to nothing
+        set cp_state.updated to cp_now
+        set cp_state to replace_task(cp_state, cp_task)
+        if cp_code is not 0 then
+            set cp_retry to schedule_retry(cp_state, cp_task.id, "exit " + to_text(cp_code), cp_now)
+            if cp_retry.retried is yes then
+                give back {ok: yes, state: cp_retry.state, task: find_task(cp_retry.state, cp_task.id), retried: yes, message: ""}
+            end
+        end
         if cp_code is 0 then
             set cp_task.status to PU_STATUS_SUCCESS
             set cp_task.message to "exit 0"
@@ -1394,24 +1709,33 @@ module AppPueue
         end
         set cp_state.updated to cp_now
         set cp_state to replace_task(cp_state, cp_task)
-        give back {ok: yes, state: cp_state, task: cp_task, message: ""}
+        give back {ok: yes, state: cp_state, task: cp_task, retried: no, message: ""}
     end
     to fail_task(fl_state, fl_id, fl_reason, fl_now)
         set fl_task to find_task(fl_state, fl_id)
         if fl_task is nothing then
-            give back {ok: no, state: fl_state, task: nothing, message: "Unknown task: " + to_text(fl_id)}
+            give back {ok: no, state: fl_state, task: nothing, retried: no, message: "Unknown task: " + to_text(fl_id)}
         end
         if status_terminal(fl_task.status) is yes then
-            give back {ok: no, state: fl_state, task: fl_task, message: "Task is already finished."}
+            give back {ok: no, state: fl_state, task: fl_task, retried: no, message: "Task is already finished."}
         end
+        set fl_reason_text to text_or(fl_reason, "failed")
+        if text_byte_length(fl_reason_text) > PU_MAX_REQUEST then
+            give back {ok: no, state: fl_state, task: fl_task, retried: no, message: "Failure reason is too large."}
+        end
+        set fl_retry to schedule_retry(fl_state, fl_task.id, fl_reason_text, fl_now)
+        if fl_retry.retried is yes then
+            give back {ok: yes, state: fl_retry.state, task: find_task(fl_retry.state, fl_task.id), retried: yes, message: ""}
+        end
+        set fl_task to find_task(fl_retry.state, fl_task.id)
         set fl_task.status to PU_STATUS_FAILED
         set fl_task.finished to fl_now
         set fl_task.worker to nothing
-        set fl_task.message to text_or(fl_reason, "failed")
-        set fl_state to bump_stat(fl_state, "failed", 1)
+        set fl_task.message to fl_reason_text
+        set fl_state to bump_stat(fl_retry.state, "failed", 1)
         set fl_state.updated to fl_now
         set fl_state to replace_task(fl_state, fl_task)
-        give back {ok: yes, state: fl_state, task: fl_task, message: ""}
+        give back {ok: yes, state: fl_state, task: fl_task, retried: no, message: ""}
     end
     to kill_task(kt_state, kt_id, kt_now)
         set kt_task to find_task(kt_state, kt_id)
@@ -1518,7 +1842,9 @@ module AppPueue
         set rtt_task.started to nothing
         set rtt_task.finished to nothing
         set rtt_task.exit_code to nothing
+        set rtt_task.last_exit_code to nothing
         set rtt_task.worker to nothing
+        set rtt_task.retries to 0
         set rtt_task.message to "restarted"
         set rtt_state to bump_stat(rtt_state, "restarted", 1)
         set rtt_state.updated to rtt_now
@@ -1537,17 +1863,18 @@ module AppPueue
         if not is_text(al_text) then
             set al_text to to_text(al_text)
         end
-        if length(al_text) > PU_MAX_REQUEST then
+        set al_bytes to text_byte_length(al_text)
+        if al_bytes > PU_MAX_REQUEST then
             give back {ok: no, state: al_state, seq: 0, message: "Log chunk is too large."}
         end
         set al_seq to al_state.next_log_seq
         set al_entry to {seq: al_seq, stream: al_stream_name, text: al_text, at: al_now}
         set al_task.logs to push(al_task.logs, al_entry)
-        set al_task.log_chars to al_task.log_chars + length(al_text)
+        set al_task.log_chars to al_task.log_chars + al_bytes
         set al_task.last_log_seq to al_seq
         set al_state.next_log_seq to al_seq + 1
         set al_state to bump_stat(al_state, "log_entries", 1)
-        set al_state to bump_stat(al_state, "log_chars", length(al_text))
+        set al_state to bump_stat(al_state, "log_chars", al_bytes)
         set al_dropped to 0
         while length(al_task.logs) > al_state.max_log_entries
             if length(al_task.logs) is 0 then
@@ -1555,7 +1882,7 @@ module AppPueue
             end
             set al_old to al_task.logs[0]
             set al_task.logs to skip(al_task.logs, 1)
-            set al_task.log_chars to al_task.log_chars - length(al_old.text)
+            set al_task.log_chars to al_task.log_chars - text_byte_length(al_old.text)
             set al_dropped to al_dropped + 1
         end
         while al_task.log_chars > al_state.max_log_chars
@@ -1564,7 +1891,7 @@ module AppPueue
             end
             set al_old to al_task.logs[0]
             set al_task.logs to skip(al_task.logs, 1)
-            set al_task.log_chars to al_task.log_chars - length(al_old.text)
+            set al_task.log_chars to al_task.log_chars - text_byte_length(al_old.text)
             set al_dropped to al_dropped + 1
         end
         if al_dropped > 0 then
@@ -1641,27 +1968,50 @@ module AppPueue
     end
     to follow_logs(fo_state, fo_cursor, fo_limit)
         set fo_cursor_ok to non_negative_int(fo_cursor, 0)
-        set fo_limit_ok to int_or(fo_limit, 200)
+        set fo_limit_ok to bounded_log_limit(fo_limit, 200)
         if fo_limit_ok < 0 then
-            give back {ok: yes, state: fo_state, entries: [], next_cursor: fo_cursor_ok, message: ""}
+            give back {ok: yes, state: fo_state, entries: [], next_cursor: fo_cursor_ok, truncated: no, dropped: 0, first_seq: 0, last_seq: 0, message: ""}
         end
         set fo_entries to []
+        set fo_truncated to no
+        set fo_dropped to 0
+        set fo_first to 0
+        set fo_last to 0
         for each fo_task in fo_state.tasks
-            for each fo_entry in fo_task.logs
+            set fo_logs to list_or(fo_task.logs)
+            if length(fo_logs) > 0 then
+                if fo_first is 0 or fo_logs[0].seq < fo_first then
+                    set fo_first to fo_logs[0].seq
+                end
+            end
+            if fo_task.last_log_seq > fo_last then
+                set fo_last to fo_task.last_log_seq
+            end
+            set fo_dropped to fo_dropped + fo_task.log_dropped
+            if fo_task.log_truncated is yes then
+                if length(fo_logs) > 0 then
+                    if fo_cursor_ok < fo_logs[0].seq - 1 then
+                        set fo_truncated to yes
+                    end
+                else if fo_cursor_ok < fo_task.last_log_seq then
+                    set fo_truncated to yes
+                end
+            end
+            for each fo_entry in fo_logs
                 if fo_entry.seq > fo_cursor_ok then
                     set fo_entries to push(fo_entries, {task: fo_task.id, seq: fo_entry.seq, stream: fo_entry.stream, text: fo_entry.text, at: fo_entry.at})
                 end
             end
         end
         set fo_entries to sort(fo_entries, "seq")
-        if fo_limit_ok > 0 and length(fo_entries) > fo_limit_ok then
+        if length(fo_entries) > fo_limit_ok then
             set fo_entries to take(fo_entries, fo_limit_ok)
         end
         set fo_next to fo_cursor_ok
         if length(fo_entries) > 0 then
             set fo_next to fo_entries[length(fo_entries) - 1].seq
         end
-        give back {ok: yes, state: fo_state, entries: fo_entries, next_cursor: fo_next, message: ""}
+        give back {ok: yes, state: fo_state, entries: fo_entries, next_cursor: fo_next, truncated: fo_truncated, dropped: fo_dropped, first_seq: fo_first, last_seq: fo_last, message: ""}
     end
     to export_log(el_state, el_id, el_path, el_now)
         set el_bad_path to no
@@ -1673,21 +2023,25 @@ module AppPueue
         if el_bad_path is yes then
             give back {ok: no, state: el_state, path: el_path, bytes: 0, message: "Log path must be text."}
         end
+        set el_clean to confined_save_path(el_path)
+        if el_clean is nothing then
+            give back {ok: no, state: el_state, path: el_path, bytes: 0, message: "Log path must stay within the working directory."}
+        end
         set el_task to find_task(el_state, el_id)
         if el_task is nothing then
             give back {ok: no, state: el_state, path: el_path, bytes: 0, message: "Unknown task: " + to_text(el_id)}
         end
         set el_text to log_entries_text(el_task.logs)
         try
-            files.write(el_path, el_text)
+            files.write(el_clean, el_text)
         catch error of Error el_problem
-            give back {ok: no, state: el_state, path: el_path, bytes: 0, message: el_problem.message}
+            give back {ok: no, state: el_state, path: el_clean, bytes: 0, message: el_problem.message}
         end
-        give back {ok: yes, state: el_state, path: el_path, bytes: length(el_text), message: ""}
+        give back {ok: yes, state: el_state, path: el_clean, bytes: text_byte_length(el_text), message: ""}
     end
     to task_summary(ts_task)
         set ts_logs to list_or(ts_task.logs)
-        give back {id: ts_task.id, command: ts_task.command, group: ts_task.group, status: ts_task.status, priority: ts_task.priority, created: ts_task.created, enqueued: ts_task.enqueued, started: ts_task.started, finished: ts_task.finished, exit_code: ts_task.exit_code, worker: ts_task.worker, attempts: ts_task.attempts, dependencies: ts_task.dependencies, label: ts_task.label, cwd: ts_task.cwd, message: ts_task.message, log_entries: length(ts_logs), log_chars: ts_task.log_chars, log_dropped: ts_task.log_dropped, log_truncated: ts_task.log_truncated, last_log_seq: ts_task.last_log_seq}
+        give back {id: ts_task.id, command: ts_task.command, group: ts_task.group, status: ts_task.status, priority: ts_task.priority, created: ts_task.created, enqueued: ts_task.enqueued, started: ts_task.started, finished: ts_task.finished, exit_code: ts_task.exit_code, last_exit_code: ts_task.last_exit_code, worker: ts_task.worker, attempts: ts_task.attempts, max_retries: ts_task.max_retries, retries: ts_task.retries, dependencies: ts_task.dependencies, label: ts_task.label, cwd: ts_task.cwd, message: ts_task.message, log_entries: length(ts_logs), log_chars: ts_task.log_chars, log_dropped: ts_task.log_dropped, log_truncated: ts_task.log_truncated, last_log_seq: ts_task.last_log_seq}
     end
     to task_detail(td_task)
         set td_summary to task_summary(td_task)
@@ -1712,7 +2066,25 @@ module AppPueue
                 set ls_out to push(ls_out, task_summary(ls_task))
             end
         end
-        give back sort(ls_out, "id")
+        set ls_sort to text_or(record_get(ls_options, "sort", "id"), "id")
+        if ls_sort is not "id" and ls_sort is not "priority" and ls_sort is not "created" and ls_sort is not "status" then
+            set ls_sort to "id"
+        end
+        set ls_sorted to sort(ls_out, ls_sort)
+        set ls_offset to non_negative_int(record_get(ls_options, "offset", 0), 0)
+        if ls_offset > 0 then
+            set ls_sorted to skip(ls_sorted, ls_offset)
+        end
+        set ls_limit to int_or(record_get(ls_options, "limit", 0), 0)
+        if ls_limit < 0 then
+            give back []
+        end
+        if ls_limit > 0 then
+            if length(ls_sorted) > ls_limit then
+                set ls_sorted to take(ls_sorted, ls_limit)
+            end
+        end
+        give back ls_sorted
     end
     to format_task_line(ftl_task)
         set ftl_status to text.pad(ftl_task.status, 8, " ")
@@ -1745,7 +2117,7 @@ module AppPueue
                 set ss_running to ss_running + 1
             end
         end
-        give back {tasks: length(ss_tasks), queued: count_status(ss_tasks, PU_STATUS_QUEUED), running: ss_running, paused: count_status(ss_tasks, PU_STATUS_PAUSED), success: count_status(ss_tasks, PU_STATUS_SUCCESS), failed: count_status(ss_tasks, PU_STATUS_FAILED), killed: count_status(ss_tasks, PU_STATUS_KILLED), skipped: count_status(ss_tasks, PU_STATUS_SKIPPED), groups: length(ss_state.groups), paused_all: ss_state.paused, next_id: ss_state.next_id, next_log_seq: ss_state.next_log_seq, log_entries: ss_state.stats.log_entries, log_chars: ss_state.stats.log_chars, added: ss_state.stats.added, started: ss_state.stats.started, succeeded: ss_state.stats.succeeded, failed_total: ss_state.stats.failed, killed_total: ss_state.stats.killed, skipped_total: ss_state.stats.skipped, removed: ss_state.stats.removed, cleaned: ss_state.stats.cleaned, restarted: ss_state.stats.restarted}
+        give back {tasks: length(ss_tasks), queued: count_status(ss_tasks, PU_STATUS_QUEUED), running: ss_running, paused: count_status(ss_tasks, PU_STATUS_PAUSED), success: count_status(ss_tasks, PU_STATUS_SUCCESS), failed: count_status(ss_tasks, PU_STATUS_FAILED), killed: count_status(ss_tasks, PU_STATUS_KILLED), skipped: count_status(ss_tasks, PU_STATUS_SKIPPED), groups: length(ss_state.groups), paused_all: ss_state.paused, next_id: ss_state.next_id, next_log_seq: ss_state.next_log_seq, log_entries: ss_state.stats.log_entries, log_chars: ss_state.stats.log_chars, added: ss_state.stats.added, started: ss_state.stats.started, succeeded: ss_state.stats.succeeded, failed_total: ss_state.stats.failed, killed_total: ss_state.stats.killed, skipped_total: ss_state.stats.skipped, removed: ss_state.stats.removed, cleaned: ss_state.stats.cleaned, restarted: ss_state.stats.restarted, retried: ss_state.stats.retried}
     end
     to state_summary(st_state)
         give back {format: st_state.format, version: st_state.version, paused: st_state.paused, default_group: st_state.default_group, groups: group_summaries(st_state), stats: stats_summary(st_state), created: st_state.created, updated: st_state.updated}
@@ -1760,7 +2132,13 @@ module AppPueue
         if sv_bad_path is yes then
             give back {ok: no, path: sv_path, bytes: 0, checksum: "", message: "State path must be text."}
         end
+        if sensitive_path(sv_path) is yes then
+            give back {ok: no, path: sv_path, bytes: 0, checksum: "", message: "State path cannot be a device or virtual file."}
+        end
         set sv_payload to json.stringify(sv_state)
+        if text_byte_length(sv_payload) > PU_MAX_STATE_BYTES then
+            give back {ok: no, path: sv_path, bytes: 0, checksum: "", message: "State is too large."}
+        end
         set sv_checksum to hash.sha256(sv_payload)
         set sv_temp to sv_path + ".tmp"
         try
@@ -1776,7 +2154,7 @@ module AppPueue
             end
             give back {ok: no, path: sv_path, bytes: 0, checksum: "", message: sv_rename_problem.message}
         end
-        give back {ok: yes, path: sv_path, bytes: length(sv_payload), checksum: sv_checksum, message: ""}
+        give back {ok: yes, path: sv_path, bytes: text_byte_length(sv_payload), checksum: sv_checksum, message: ""}
     end
     to validate_state(vs_state)
         if not is_record(vs_state) then
@@ -1852,7 +2230,7 @@ module AppPueue
         catch error of Error ld_problem
             give back {ok: no, missing: no, state: nothing, message: ld_problem.message}
         end
-        if length(ld_text) > PU_MAX_STATE_BYTES then
+        if text_byte_length(ld_text) > PU_MAX_STATE_BYTES then
             give back {ok: no, missing: no, state: nothing, message: "State file is too large."}
         end
         set ld_decoded to decode_state_payload(trim(ld_text))
@@ -1886,6 +2264,9 @@ module AppPueue
         set od_path to text_or(record_get(od_options, "path", PU_DEFAULT_PATH), PU_DEFAULT_PATH)
         if trim(od_path) is "" then
             set od_path to PU_DEFAULT_PATH
+        end
+        if sensitive_path(od_path) is yes then
+            give back {ok: no, state: nothing, path: od_path, created: no, repaired: no, message: "State path cannot be a device or virtual file."}
         end
         set od_now to int_or(record_get(od_options, "now", 0), 0)
         set od_reset to record_get(od_options, "reset", no)
@@ -1947,14 +2328,14 @@ module AppPueue
         give back {ok: yes, summary: state_summary(dst_loaded.state), created: no, message: ""}
     end
     to usage(us_marker)
-        set us_lines to [PU_NAME + " " + PU_VERSION + " - daemon-backed shell task queue with parallel workers and log streaming", "", "Usage:", "  rb run src/app-pueue.rb [--state FILE] <command> [options]", "", "Commands:", "  add COMMAND... [--group G] [--priority N] [--after ID] [--label L] [--cwd DIR] [--paused]", "  list [--group G] [--status S] [--json]", "  status [ID] [--json]", "  log ID [--cursor N] [--limit N] [--json]", "  follow [--cursor N] [--limit N] [--json]", "  tick [--limit N] [--json]", "  finish ID EXIT_CODE [--now N]", "  output ID [TEXT] [--stream stdout|stderr|system] [--now N]", "  start [all|ID]", "  pause [all|ID]", "  kill [all|ID]", "  restart ID [--clear-logs] [--paused] [--force]", "  remove ID [--force]", "  clean [--force]", "  groups [--json]", "  group list", "  group add NAME [PARALLEL]", "  group remove NAME [--force]", "  group parallel NAME N", "  group pause NAME", "  group resume NAME", "  stats [--json]", "  save [FILE]", "  help", "  version", "", "Options:", "  --state FILE      state file (default " + PU_DEFAULT_PATH + ")", "  --now SECONDS     injected clock for deterministic tests", "  --json            print machine-readable JSON", "  --force           force an operation that is otherwise refused", "  --                 stop option parsing; the rest belongs to COMMAND", "", "Redblue v0.12 has no process spawn, thread, daemon, socket, or fsync API.", "The daemon model persists state through checksummed temp-file renames and", "hands each started task to an external worker; the worker feeds output back", "with the output command and completion with the finish command. See", "docs/ledger/app-pueue.md for the core gaps."]
+        set us_lines to [PU_NAME + " " + PU_VERSION + " - daemon-backed shell task queue with parallel workers and log streaming", "", "Usage:", "  rb run src/app-pueue.rb [--state FILE] <command> [options]", "", "Commands:", "  add COMMAND... [--group G] [--priority N] [--after ID] [--label L] [--cwd DIR] [--retries N] [--paused]", "  list [--group G] [--status S] [--sort FIELD] [--offset N] [--limit N] [--json]", "  status [ID] [--json]", "  log ID [--cursor N] [--limit N] [--json]", "  follow [--cursor N] [--limit N] [--json]", "  tick [--limit N] [--json]", "  finish ID EXIT_CODE [--now N]", "  output ID [TEXT] [--stream stdout|stderr|system] [--now N]", "  start [all|ID]", "  pause [all|ID]", "  kill [all|ID]", "  restart ID [--clear-logs] [--paused] [--force]", "  remove ID [--force]", "  clean [--force]", "  groups [--json]", "  group list", "  group add NAME [PARALLEL]", "  group remove NAME [--force]", "  group parallel NAME N", "  group pause NAME", "  group resume NAME", "  stats [--json]", "  save [FILE]", "  help", "  version", "", "Options:", "  --state FILE      state file (default " + PU_DEFAULT_PATH + ")", "  --now SECONDS     injected clock for deterministic tests", "  --json            print machine-readable JSON", "  --force           force an operation that is otherwise refused", "  --                 stop option parsing; the rest belongs to COMMAND", "", "Redblue v0.12 has no process spawn, thread, daemon, socket, or fsync API.", "The daemon model persists state through checksummed temp-file renames and", "hands each started task to an external worker; the worker feeds output back", "with the output command and completion with the finish command. See", "docs/ledger/app-pueue.md for the core gaps."]
         give back join(us_lines, "\n")
     end
     to decode_request(dr_text)
         if not is_text(dr_text) then
             give back {ok: no, request: nothing, message: "Request must be text."}
         end
-        if length(dr_text) > PU_MAX_REQUEST then
+        if text_byte_length(dr_text) > PU_MAX_REQUEST then
             give back {ok: no, request: nothing, message: "Request is too large."}
         end
         set dr_clean to trim(dr_text)
@@ -2035,7 +2416,7 @@ module AppPueue
         end
         if hr_action is "follow" then
             set hr_follow to follow_logs(hr_state, record_get(hr_decoded, "cursor", 0), record_get(hr_decoded, "limit", 200))
-            give back {ok: yes, state: hr_state, response: request_success(hr_action, {entries: hr_follow.entries, next_cursor: hr_follow.next_cursor}, ""), message: ""}
+            give back {ok: yes, state: hr_state, response: request_success(hr_action, {entries: hr_follow.entries, next_cursor: hr_follow.next_cursor, truncated: hr_follow.truncated, dropped: hr_follow.dropped, first_seq: hr_follow.first_seq, last_seq: hr_follow.last_seq}, ""), message: ""}
         end
         if hr_action is "tick" or hr_action is "run" then
             set hr_limit to int_or(record_get(hr_decoded, "limit", 0), 0)
@@ -2190,6 +2571,9 @@ module AppPueue
         set ov_i to 0
         while ov_i < length(ov_args)
             set ov_arg to ov_args[ov_i]
+            if ov_arg is "--" then
+                give back ov_fallback
+            end
             if ov_arg is ov_name then
                 if ov_i + 1 < length(ov_args) then
                     give back ov_args[ov_i + 1]
@@ -2208,6 +2592,9 @@ module AppPueue
         set oa_i to 0
         while oa_i < length(oa_args)
             set oa_arg to oa_args[oa_i]
+            if oa_arg is "--" then
+                break
+            end
             if oa_arg is oa_name then
                 if oa_i + 1 < length(oa_args) then
                     set oa_out to push(oa_out, oa_args[oa_i + 1])
@@ -2221,6 +2608,9 @@ module AppPueue
     end
     to flag_on(fo_args, fo_name)
         for each fo_arg in fo_args
+            if fo_arg is "--" then
+                give back no
+            end
             if fo_arg is fo_name then
                 give back yes
             end
@@ -2308,12 +2698,12 @@ module AppPueue
         end
         set ac_json to flag_on(ac_arguments, "--json")
         if ac_command is "add" then
-            set ac_pos to positional_args(ac_arguments, ["--group", "--priority", "--after", "--label", "--cwd", "--now"], ["--paused", "--json"])
+            set ac_pos to positional_args(ac_arguments, ["--group", "--priority", "--after", "--label", "--cwd", "--retries", "--now"], ["--paused", "--json"])
             set ac_parts to skip(ac_pos, 1)
             if length(ac_parts) is 0 then
                 give back {ok: no, state: ac_state, output: "", message: "add needs a command.", persist: no}
             end
-            set ac_options to {command: join(ac_parts, " "), group: text_or(option_value(ac_arguments, "--group", ac_state.default_group), ac_state.default_group), priority: int_or(option_value(ac_arguments, "--priority", 0), 0), dependencies: parse_id_list(ac_arguments, "--after"), label: text_or(option_value(ac_arguments, "--label", ""), ""), cwd: text_or(option_value(ac_arguments, "--cwd", ""), ""), paused: flag_on(ac_arguments, "--paused")}
+            set ac_options to {command: join(ac_parts, " "), group: text_or(option_value(ac_arguments, "--group", ac_state.default_group), ac_state.default_group), priority: int_or(option_value(ac_arguments, "--priority", 0), 0), dependencies: parse_id_list(ac_arguments, "--after"), label: text_or(option_value(ac_arguments, "--label", ""), ""), cwd: text_or(option_value(ac_arguments, "--cwd", ""), ""), max_retries: int_or(option_value(ac_arguments, "--retries", 0), 0), paused: flag_on(ac_arguments, "--paused")}
             set ac_added to add_task(ac_state, ac_options, ac_now)
             if ac_added.ok is no then
                 give back {ok: no, state: ac_state, output: "", message: ac_added.message, persist: no}
@@ -2327,11 +2717,23 @@ module AppPueue
             set ac_options to {}
             set ac_group to option_value(ac_arguments, "--group", nothing)
             set ac_status to option_value(ac_arguments, "--status", nothing)
+            set ac_limit to option_value(ac_arguments, "--limit", nothing)
+            set ac_offset to option_value(ac_arguments, "--offset", nothing)
+            set ac_sort to option_value(ac_arguments, "--sort", nothing)
             if ac_group is not nothing then
                 set ac_options.group to ac_group
             end
             if ac_status is not nothing then
                 set ac_options.status to ac_status
+            end
+            if ac_limit is not nothing then
+                set ac_options.limit to int_or(ac_limit, 0)
+            end
+            if ac_offset is not nothing then
+                set ac_options.offset to int_or(ac_offset, 0)
+            end
+            if ac_sort is not nothing then
+                set ac_options.sort to ac_sort
             end
             set ac_tasks to list_tasks(ac_state, ac_options)
             if ac_json then
@@ -2388,7 +2790,7 @@ module AppPueue
             set ac_limit to int_or(option_value(ac_arguments, "--limit", 200), 200)
             set ac_follow to follow_logs(ac_state, ac_cursor, ac_limit)
             if ac_json then
-                give back {ok: yes, state: ac_state, output: json.stringify({entries: ac_follow.entries, next_cursor: ac_follow.next_cursor}), message: "", persist: no}
+                give back {ok: yes, state: ac_state, output: json.stringify({entries: ac_follow.entries, next_cursor: ac_follow.next_cursor, truncated: ac_follow.truncated, dropped: ac_follow.dropped, first_seq: ac_follow.first_seq, last_seq: ac_follow.last_seq}), message: "", persist: no}
             end
             if length(ac_follow.entries) is 0 then
                 give back {ok: yes, state: ac_state, output: "", message: "", persist: no}
@@ -2643,7 +3045,14 @@ module AppPueue
         set so_i to 0
         while so_i < length(so_args)
             set so_arg to so_args[so_i]
-            if so_arg is so_name then
+            if so_arg is "--" then
+                set so_out to push(so_out, so_arg)
+                set so_i to so_i + 1
+                while so_i < length(so_args)
+                    set so_out to push(so_out, so_args[so_i])
+                    set so_i to so_i + 1
+                end
+            else if so_arg is so_name then
                 if so_i + 1 < length(so_args) then
                     set so_value to so_args[so_i + 1]
                     set so_i to so_i + 2
