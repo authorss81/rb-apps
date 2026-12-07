@@ -1,0 +1,4 @@
+[package]
+name = "app-tldr"
+version = "0.1.0"
+description = "Offline tldr cheatsheet browser with fuzzy search and cached page variants"
