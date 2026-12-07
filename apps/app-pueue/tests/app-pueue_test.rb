@@ -326,8 +326,13 @@ test "persistence rejects tampering and can recover a corrupt file"
     expect AppPueue.save_state(t11_state, t11_path).ok to be yes
     expect AppPueue.load_state(t11_path).ok to be yes
     set t11_text to files.read(t11_path)
-    set t11_space to text.index_of(t11_text, " ")
-    set t11_tampered to "0" + text.slice(t11_text, 1, length(t11_text) - 1)
+    set t11_first to text.slice(t11_text, 0, 1)
+    set t11_replacement to "0"
+    if t11_first is "0" then
+        set t11_replacement to "1"
+    end
+    set t11_tampered to t11_replacement + text.slice(t11_text, 1, length(t11_text) - 1)
+    expect t11_tampered is not t11_text to be yes
     files.write(t11_path, t11_tampered)
     expect AppPueue.load_state(t11_path).ok to be no
     expect AppPueue.open_daemon({path: t11_path, now: 5}).ok to be no
@@ -651,4 +656,315 @@ test "CLI lifecycle status pause resume kill restart remove clean save"
     expect AppPueue.load_state(t19_path).state.tasks[0].status to be "killed"
     files.delete(t19_path)
     files.delete(t19_save)
+end
+test "tick batch limit provides bounded dispatch backpressure"
+    import AppPueue
+    set ta_state to AppPueue.empty_state(0)
+    set ta_state to AppPueue.set_group_parallel(ta_state, "default", 3, 1).state
+    set ta_state to AppPueue.add_task(ta_state, {command: "a", priority: 9}, 1).state
+    set ta_state to AppPueue.add_task(ta_state, {command: "b", priority: 8}, 1).state
+    set ta_state to AppPueue.add_task(ta_state, {command: "c", priority: 7}, 1).state
+    set ta_one to AppPueue.tick_internal(ta_state, 2, 2)
+    expect length(ta_one.dispatches) to be 2
+    expect AppPueue.find_task(ta_one.state, 1).status to be "running"
+    expect AppPueue.find_task(ta_one.state, 2).status to be "running"
+    expect AppPueue.find_task(ta_one.state, 3).status to be "queued"
+    expect ta_one.state.stats.started to be 2
+    set ta_rest to AppPueue.tick(ta_one.state, 3)
+    expect length(ta_rest.dispatches) to be 1
+    expect ta_rest.dispatches[0].id to be 3
+    expect length(AppPueue.tick(ta_rest.state, 4).dispatches) to be 0
+end
+test "groups dispatch independently with per-group worker slots"
+    import AppPueue
+    set tb_state to AppPueue.empty_state(0)
+    set tb_state to AppPueue.set_group_parallel(tb_state, "default", 1, 1).state
+    set tb_state to AppPueue.add_group(tb_state, "batch", 2, 1).state
+    set tb_state to AppPueue.add_task(tb_state, {command: "d1"}, 2).state
+    set tb_state to AppPueue.add_task(tb_state, {command: "b1", group: "batch"}, 3).state
+    set tb_state to AppPueue.add_task(tb_state, {command: "b2", group: "batch"}, 4).state
+    set tb_state to AppPueue.add_task(tb_state, {command: "d2"}, 5).state
+    set tb_tick to AppPueue.tick(tb_state, 6)
+    expect length(tb_tick.dispatches) to be 3
+    set tb_pause to AppPueue.pause_group(tb_tick.state, "batch", 7)
+    expect length(AppPueue.tick(tb_pause.state, 8).dispatches) to be 0
+    set tb_done to AppPueue.complete_task(tb_pause.state, 1, 0, 9)
+    set tb_third to AppPueue.tick(tb_done.state, 10)
+    expect length(tb_third.dispatches) to be 1
+    expect tb_third.dispatches[0].id to be 4
+    expect tb_third.dispatches[0].worker to be 0
+    set tb_summary to AppPueue.group_summaries(tb_third.state)
+    expect length(tb_summary) to be 2
+    expect tb_summary[0].name to be "batch"
+    expect tb_summary[1].name to be "default"
+end
+test "persistence preserves pause flags lifecycle dependencies and logs"
+    import AppPueue
+    set tc_path to "tests/.pueue_preserve.json"
+    if files.exists(tc_path) then
+        files.delete(tc_path)
+    end
+    set tc_state to AppPueue.empty_state(0)
+    set tc_state to AppPueue.add_group(tc_state, "g", 2, 1).state
+    set tc_state to AppPueue.add_task(tc_state, {command: "one"}, 2).state
+    set tc_state to AppPueue.add_task(tc_state, {command: "two", dependencies: [1], group: "g"}, 3).state
+    set tc_state to AppPueue.tick(tc_state, 4).state
+    set tc_state to AppPueue.append_log(tc_state, 1, "stderr", "boom\n", 5).state
+    set tc_state to AppPueue.fail_task(tc_state, 1, "bad", 6).state
+    set tc_state to AppPueue.pause_all(tc_state, 7).state
+    set tc_state to AppPueue.pause_group(tc_state, "g", 8).state
+    expect AppPueue.save_state(tc_state, tc_path).ok to be yes
+    set tc_loaded to AppPueue.load_state(tc_path)
+    expect tc_loaded.ok to be yes
+    expect tc_loaded.state.paused to be yes
+    expect AppPueue.find_group(tc_loaded.state, "g").paused to be yes
+    set tc_one to AppPueue.find_task(tc_loaded.state, 1)
+    expect tc_one.status to be "failed"
+    expect tc_one.finished to be 6
+    expect tc_one.attempts to be 1
+    expect tc_one.worker to be nothing
+    expect tc_one.exit_code to be nothing
+    expect AppPueue.find_task(tc_loaded.state, 2).dependencies to be [1]
+    expect AppPueue.log_text(tc_loaded.state, 1) to be "boom\n"
+    expect AppPueue.find_task(tc_loaded.state, 1).log_chars to be 5
+    expect AppPueue.find_task(tc_loaded.state, 1).last_log_seq to be 1
+    expect tc_loaded.state.next_log_seq to be 2
+    files.delete(tc_path)
+end
+test "path guards reject non-text and empty values"
+    import AppPueue
+    set td_state to AppPueue.empty_state(0)
+    set td_state to AppPueue.add_task(td_state, {command: "x"}, 1).state
+    expect AppPueue.save_state(td_state, 42).ok to be no
+    expect AppPueue.save_state(td_state, nothing).ok to be no
+    expect AppPueue.load_state(42).ok to be no
+    expect AppPueue.load_state(nothing).ok to be no
+    expect AppPueue.export_log(td_state, 1, 42, 2).ok to be no
+    expect AppPueue.export_log(td_state, 1, nothing, 2).ok to be no
+    expect AppPueue.export_log(td_state, 1, "", 2).ok to be no
+end
+test "CLI start pause kill without target act on all tasks"
+    import AppPueue
+    set te_path to "tests/.pueue_all.json"
+    if files.exists(te_path) then
+        files.delete(te_path)
+    end
+    set te_add to AppPueue.run_command(te_path, ["add", "one"], 1)
+    expect te_add.ok to be yes
+    set te_pause to AppPueue.run_command(te_path, ["pause"], 2)
+    expect te_pause.ok to be yes
+    expect AppPueue.load_state(te_path).state.paused to be yes
+    set te_start to AppPueue.run_command(te_path, ["start"], 3)
+    expect te_start.ok to be yes
+    expect AppPueue.load_state(te_path).state.paused to be no
+    set te_kill to AppPueue.run_command(te_path, ["kill"], 4)
+    expect te_kill.ok to be yes
+    expect AppPueue.load_state(te_path).state.tasks[0].status to be "killed"
+    files.delete(te_path)
+end
+test "CLI and protocol tick limit bound dispatches"
+    import AppPueue
+    set tf_path to "tests/.pueue_limit.json"
+    if files.exists(tf_path) then
+        files.delete(tf_path)
+    end
+    set tf_state to AppPueue.empty_state(0)
+    set tf_state to AppPueue.set_group_parallel(tf_state, "default", 3, 1).state
+    set tf_state to AppPueue.add_task(tf_state, {command: "a"}, 1).state
+    set tf_state to AppPueue.add_task(tf_state, {command: "b"}, 1).state
+    set tf_state to AppPueue.add_task(tf_state, {command: "c"}, 1).state
+    expect AppPueue.save_state(tf_state, tf_path).ok to be yes
+    set tf_cli to AppPueue.run_command(tf_path, ["tick", "--limit", "1"], 2)
+    expect tf_cli.ok to be yes
+    expect AppPueue.load_state(tf_path).state.stats.started to be 1
+    set tf_proto_state to AppPueue.empty_state(0)
+    set tf_proto_state to AppPueue.set_group_parallel(tf_proto_state, "default", 3, 1).state
+    set tf_proto_state to AppPueue.add_task(tf_proto_state, {command: "a"}, 1).state
+    set tf_proto_state to AppPueue.add_task(tf_proto_state, {command: "b"}, 1).state
+    set tf_proto to AppPueue.handle_request(tf_proto_state, {action: "tick", limit: 1}, 2)
+    expect length(tf_proto.response.data) to be 1
+    expect tf_proto.state.stats.started to be 1
+    files.delete(tf_path)
+end
+test "group parallel clamps to safe bounds"
+    import AppPueue
+    set tg_state to AppPueue.empty_state(0)
+    set tg_zero to AppPueue.set_group_parallel(tg_state, "default", 0, 1)
+    expect tg_zero.group.parallel to be 1
+    set tg_huge to AppPueue.set_group_parallel(tg_state, "default", 999999, 1)
+    expect tg_huge.group.parallel to be 1024
+    set tg_add to AppPueue.add_group(tg_state, "x", 0, 1)
+    expect tg_add.group.parallel to be 1
+    set tg_negative to AppPueue.set_group_parallel(tg_state, "default", -5, 1)
+    expect tg_negative.group.parallel to be 1
+end
+test "dependency validation bounds huge lists and deduplicates"
+    import AppPueue
+    set bd_state to AppPueue.empty_state(0)
+    set bd_state to AppPueue.add_task(bd_state, {command: "base"}, 1).state
+    set bd_dedup to AppPueue.add_task(bd_state, {command: "child", dependencies: [1, 1, 1]}, 2)
+    expect bd_dedup.ok to be yes
+    expect bd_dedup.task.dependencies to be [1]
+    set bd_many to []
+    set bd_i to 0
+    while bd_i < 1001
+        set bd_many to push(bd_many, 1)
+        set bd_i to bd_i + 1
+    end
+    set bd_rejected to AppPueue.add_task(bd_state, {command: "too many", dependencies: bd_many}, 3)
+    expect bd_rejected.ok to be no
+    expect contains(bd_rejected.message, "Too many dependencies") to be yes
+    expect length(bd_rejected.state.tasks) to be 1
+end
+test "normalize_state repairs duplicate ids without reusing seen ids"
+    import AppPueue
+    set di_partial to {format: "app-pueue-state", version: 1, next_id: 2, next_log_seq: 1, default_group: "default", paused: no, groups: [{name: "default", parallel: 1}], tasks: [{id: 1, command: "a"}, {id: 2, command: "b"}, {id: 2, command: "c"}], max_tasks: 100000, max_log_entries: 5000, max_log_chars: 1048576, stats: {}, created: 0, updated: 0}
+    set di_state to AppPueue.normalize_state(di_partial)
+    expect length(di_state.tasks) to be 3
+    expect di_state.tasks[0].id to be 1
+    expect di_state.tasks[1].id to be 2
+    expect di_state.tasks[2].id to be 3
+    expect di_state.tasks[2].command to be "c"
+    expect di_state.next_id to be 4
+    set di_reserved to {format: "app-pueue-state", version: 1, next_id: 2, next_log_seq: 1, default_group: "default", paused: no, groups: [{name: "default", parallel: 1}], tasks: [{id: 1, command: "a"}, {id: 2, command: "b"}, {id: 2, command: "c"}, {id: 3, command: "d"}], max_tasks: 100000, max_log_entries: 5000, max_log_chars: 1048576, stats: {}, created: 0, updated: 0}
+    set di_state_two to AppPueue.normalize_state(di_reserved)
+    expect length(di_state_two.tasks) to be 4
+    expect di_state_two.tasks[0].id to be 1
+    expect di_state_two.tasks[1].id to be 2
+    expect di_state_two.tasks[2].id to be 3
+    expect di_state_two.tasks[2].command to be "d"
+    expect di_state_two.tasks[3].id to be 4
+    expect di_state_two.tasks[3].command to be "c"
+    expect di_state_two.next_id to be 5
+end
+test "group creation is bounded"
+    import AppPueue
+    set gc_state to AppPueue.empty_state(0)
+    set gc_i to 0
+    while gc_i < 1025
+        set gc_state to AppPueue.add_group(gc_state, "g" + to_text(gc_i), 1, 1).state
+        set gc_i to gc_i + 1
+    end
+    expect length(gc_state.groups) to be 1024
+    set gc_overflow to AppPueue.add_group(gc_state, "overflow", 1, 2)
+    expect gc_overflow.ok to be no
+    expect contains(gc_overflow.message, "Group limit") to be yes
+end
+test "negative limits fail closed for logs follow and ticks"
+    import AppPueue
+    set nl_state to AppPueue.empty_state(0)
+    set nl_state to AppPueue.set_group_parallel(nl_state, "default", 5, 1).state
+    set nl_state to AppPueue.add_task(nl_state, {command: "a"}, 1).state
+    set nl_state to AppPueue.add_task(nl_state, {command: "b"}, 1).state
+    set nl_state to AppPueue.append_log(nl_state, 1, "stdout", "x", 2).state
+    expect length(AppPueue.read_log(nl_state, 1, 0, -1).entries) to be 0
+    expect length(AppPueue.follow_logs(nl_state, 0, -1).entries) to be 0
+    set nl_tick to AppPueue.tick_internal(nl_state, 2, -1)
+    expect length(nl_tick.dispatches) to be 0
+    expect AppPueue.find_task(nl_tick.state, 1).status to be "queued"
+    set nl_cli to AppPueue.run_command(nl_state, ["tick", "--limit", "-1"], 3)
+    expect nl_cli.ok to be yes
+    expect nl_cli.state.stats.started to be 0
+    set nl_proto to AppPueue.handle_request(nl_state, {action: "tick", limit: -1}, 4)
+    expect length(nl_proto.response.data) to be 0
+    set nl_log to AppPueue.run_command(nl_state, ["log", "1", "--limit", "-1"], 5)
+    expect nl_log.output to be ""
+    set nl_follow to AppPueue.run_command(nl_state, ["follow", "--limit", "-1"], 6)
+    expect nl_follow.output to be ""
+end
+test "control characters are sanitized in terminal output"
+    import AppPueue
+    set cc_state to AppPueue.empty_state(0)
+    set cc_esc to bytes.text([27])
+    set cc_nul to bytes.text([0])
+    set cc_bidi to bytes.text([226, 128, 174])
+    set cc_bad to "run" + cc_esc + "[31mred" + cc_nul + "done" + cc_bidi
+    set cc_added to AppPueue.add_task(cc_state, {command: cc_bad}, 1)
+    expect cc_added.ok to be yes
+    set cc_list to AppPueue.run_command(cc_added.state, ["list"], 2)
+    expect contains(cc_list.output, cc_esc) to be no
+    expect contains(cc_list.output, cc_nul) to be no
+    expect contains(cc_list.output, cc_bidi) to be no
+    expect contains(cc_list.output, "run") to be yes
+    set cc_logged to AppPueue.append_log(cc_added.state, 1, "stdout", "line" + cc_esc + "[2J" + cc_nul + "\n", 3)
+    expect cc_logged.ok to be yes
+    set cc_log to AppPueue.run_command(cc_logged.state, ["log", "1"], 4)
+    expect contains(cc_log.output, cc_esc) to be no
+    expect contains(cc_log.output, cc_nul) to be no
+    set cc_follow to AppPueue.run_command(cc_logged.state, ["follow"], 5)
+    expect contains(cc_follow.output, cc_esc) to be no
+    set cc_add_cli to AppPueue.run_command(cc_added.state, ["add", cc_bad], 6)
+    expect contains(cc_add_cli.output, cc_esc) to be no
+end
+test "remote save paths are confined to the working directory"
+    import AppPueue
+    set sp_state to AppPueue.empty_state(0)
+    set sp_state to AppPueue.add_task(sp_state, {command: "save"}, 1).state
+    set sp_abs to "/tmp/opencode/pueue_proto_escape.json"
+    if files.exists(sp_abs) then
+        files.delete(sp_abs)
+    end
+    expect AppPueue.handle_request(sp_state, {action: "save", path: sp_abs}, 2).ok to be no
+    expect AppPueue.handle_request(sp_state, {action: "save", path: "../pueue_proto_escape.json"}, 2).ok to be no
+    expect AppPueue.handle_request(sp_state, {action: "save", path: "/dev/null"}, 2).ok to be no
+    expect files.exists(sp_abs) to be no
+    set sp_rel to "tests/.pueue_proto_save.json"
+    if files.exists(sp_rel) then
+        files.delete(sp_rel)
+    end
+    set sp_ok to AppPueue.handle_request(sp_state, {action: "save", path: sp_rel}, 3)
+    expect sp_ok.ok to be yes
+    expect files.exists(sp_rel) to be yes
+    files.delete(sp_rel)
+end
+test "finish requires an explicit exit code and defaults fail-closed"
+    import AppPueue
+    set ec_state to AppPueue.empty_state(0)
+    set ec_state to AppPueue.add_task(ec_state, {command: "x"}, 1).state
+    set ec_state to AppPueue.tick(ec_state, 2).state
+    set ec_proto to AppPueue.handle_request(ec_state, {action: "finish", id: 1}, 3)
+    expect ec_proto.ok to be no
+    expect contains(ec_proto.message, "exit_code") to be yes
+    expect AppPueue.find_task(ec_proto.state, 1).status to be "running"
+    set ec_cli to AppPueue.run_command(ec_state, ["finish", "1"], 3)
+    expect ec_cli.ok to be no
+    expect AppPueue.find_task(ec_cli.state, 1).status to be "running"
+    set ec_direct to AppPueue.complete_task(ec_state, 1, nothing, 3)
+    expect ec_direct.task.status to be "failed"
+    expect ec_direct.task.exit_code to be 1
+end
+test "record requests cannot bypass command and log size limits"
+    import AppPueue
+    set rl_state to AppPueue.empty_state(0)
+    set rl_state to AppPueue.add_task(rl_state, {command: "ok"}, 1).state
+    set rl_huge to text.pad("", 1000000, "a") + text.pad("", 80000, "a")
+    set rl_add to AppPueue.handle_request(rl_state, {action: "add", command: rl_huge}, 2)
+    expect rl_add.ok to be no
+    expect length(rl_add.state.tasks) to be 1
+    set rl_out to AppPueue.handle_request(rl_state, {action: "output", id: 1, text: rl_huge}, 2)
+    expect rl_out.ok to be no
+    expect length(AppPueue.find_task(rl_out.state, 1).logs) to be 0
+end
+test "state loading rejects devices and oversized files"
+    import AppPueue
+    set sf_dev to AppPueue.load_state("/dev/zero")
+    expect sf_dev.ok to be no
+    expect contains(sf_dev.message, "device") to be yes
+    set sf_proc to AppPueue.load_state("/proc/self/environ")
+    expect sf_proc.ok to be no
+    set sf_path to "tests/.pueue_too_big.json"
+    if files.exists(sf_path) then
+        files.delete(sf_path)
+    end
+    set sf_text to ""
+    set sf_i to 0
+    while sf_i < 17
+        set sf_text to sf_text + text.pad("", 1000000, "a")
+        set sf_i to sf_i + 1
+    end
+    files.write(sf_path, sf_text)
+    set sf_big to AppPueue.load_state(sf_path)
+    expect sf_big.ok to be no
+    expect contains(sf_big.message, "too large") to be yes
+    files.delete(sf_path)
 end

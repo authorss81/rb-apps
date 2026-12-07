@@ -12,6 +12,9 @@ module AppPueue
     constant PU_MAX_LOG_CHARS to 1048576
     constant PU_MAX_FOLLOW_ENTRIES to 5000
     constant PU_MAX_REQUEST to 1048576
+    constant PU_MAX_DEPENDENCIES to 1000
+    constant PU_MAX_GROUPS to 1024
+    constant PU_MAX_STATE_BYTES to 16777216
     constant PU_STATUS_QUEUED to "queued"
     constant PU_STATUS_RUNNING to "running"
     constant PU_STATUS_PAUSED to "paused"
@@ -60,6 +63,27 @@ module AppPueue
             give back tx_value
         end
         give back tx_fallback
+    end
+    to all_text(at_values)
+        if not is_list(at_values) then
+            give back no
+        end
+        for each at_value in at_values
+            if not is_text(at_value) then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to bounded_log_limit(bl_value, bl_fallback)
+        set bl_limit to int_or(bl_value, bl_fallback)
+        if bl_limit < 0 then
+            give back bl_limit
+        end
+        if bl_limit is 0 or bl_limit > PU_MAX_FOLLOW_ENTRIES then
+            give back PU_MAX_FOLLOW_ENTRIES
+        end
+        give back bl_limit
     end
     to list_or(lo_value)
         if is_list(lo_value) then
@@ -153,6 +177,180 @@ module AppPueue
             give back ""
         end
         give back nm_clean
+    end
+    to bidi_escape_code(second, third)
+        if second is 128 and third is 142 then
+            give back "u200e"
+        end
+        if second is 128 and third is 143 then
+            give back "u200f"
+        end
+        if second is 128 and third is 170 then
+            give back "u202a"
+        end
+        if second is 128 and third is 171 then
+            give back "u202b"
+        end
+        if second is 128 and third is 172 then
+            give back "u202c"
+        end
+        if second is 128 and third is 173 then
+            give back "u202d"
+        end
+        if second is 128 and third is 174 then
+            give back "u202e"
+        end
+        if second is 129 and third is 166 then
+            give back "u2066"
+        end
+        if second is 129 and third is 167 then
+            give back "u2067"
+        end
+        if second is 129 and third is 168 then
+            give back "u2068"
+        end
+        if second is 129 and third is 169 then
+            give back "u2069"
+        end
+        give back ""
+    end
+    to sanitize_display(sd_value)
+        if not is_text(sd_value) then
+            give back to_text(sd_value)
+        end
+        set sd_bytes to bytes.from_text(sd_value)
+        set sd_length to length(sd_bytes)
+        set sd_out to []
+        set sd_buffer to []
+        set sd_index to 0
+        while sd_index < sd_length
+            set sd_byte to sd_bytes[sd_index]
+            set sd_next to nothing
+            if sd_index + 1 < sd_length then
+                set sd_next to sd_bytes[sd_index + 1]
+            end
+            set sd_next2 to nothing
+            if sd_index + 2 < sd_length then
+                set sd_next2 to sd_bytes[sd_index + 2]
+            end
+            set sd_width to 1
+            set sd_keep to yes
+            if sd_byte < 32 then
+                set sd_byte to 32
+            else if sd_byte is 127 then
+                set sd_keep to no
+            else if sd_byte >= 128 then
+                if sd_byte is 194 then
+                    if sd_next is not nothing then
+                        if sd_next >= 128 and sd_next <= 159 then
+                            set sd_keep to no
+                            set sd_width to 2
+                        end
+                    end
+                else if sd_byte is 216 then
+                    if sd_next is 156 then
+                        set sd_keep to no
+                        set sd_width to 2
+                    end
+                else if sd_byte is 226 then
+                    if sd_next is not nothing then
+                        if sd_next2 is not nothing then
+                            if bidi_escape_code(sd_next, sd_next2) is not "" then
+                                set sd_keep to no
+                                set sd_width to 3
+                            end
+                        end
+                    end
+                else if sd_byte is 239 then
+                    if sd_next is 187 then
+                        if sd_next2 is 191 then
+                            set sd_keep to no
+                            set sd_width to 3
+                        end
+                    end
+                end
+            end
+            if sd_keep is yes then
+                set sd_buffer to push(sd_buffer, sd_byte)
+            end
+            if length(sd_buffer) >= 256 then
+                set sd_out to push(sd_out, bytes.text(sd_buffer))
+                set sd_buffer to []
+            end
+            set sd_index to sd_index + sd_width
+        end
+        if length(sd_buffer) > 0 then
+            set sd_out to push(sd_out, bytes.text(sd_buffer))
+        end
+        give back join(sd_out, "")
+    end
+    to sanitize_output(so_value)
+        if not is_text(so_value) then
+            give back to_text(so_value)
+        end
+        set so_lines to text.split(so_value, "\n")
+        set so_clean to []
+        for each so_line in so_lines
+            set so_clean to push(so_clean, sanitize_display(so_line))
+        end
+        give back join(so_clean, "\n")
+    end
+    to resolved_text_path(rtp_path)
+        try
+            give back to_text(path.resolve(trim(rtp_path)))
+        catch error
+            give back trim(rtp_path)
+        end
+    end
+    to sensitive_path(snp_path)
+        set snp_resolved to resolved_text_path(snp_path)
+        if snp_resolved is "/dev" then
+            give back yes
+        end
+        if starts_with(snp_resolved, "/dev/") then
+            give back yes
+        end
+        if snp_resolved is "/proc" then
+            give back yes
+        end
+        if starts_with(snp_resolved, "/proc/") then
+            give back yes
+        end
+        if snp_resolved is "/sys" then
+            give back yes
+        end
+        if starts_with(snp_resolved, "/sys/") then
+            give back yes
+        end
+        give back no
+    end
+    to confined_save_path(csp_path)
+        if not is_text(csp_path) then
+            give back nothing
+        end
+        set csp_clean to trim(csp_path)
+        if csp_clean is "" then
+            give back nothing
+        end
+        if starts_with(csp_clean, "/") then
+            give back nothing
+        end
+        set csp_resolved to resolved_text_path(csp_clean)
+        set csp_base to resolved_text_path(".")
+        if csp_resolved is csp_base then
+            give back nothing
+        end
+        if csp_base is "/" then
+            if starts_with(csp_resolved, "/") is no then
+                give back nothing
+            end
+        else if starts_with(csp_resolved, csp_base + "/") is no then
+            give back nothing
+        end
+        if sensitive_path(csp_resolved) is yes then
+            give back nothing
+        end
+        give back csp_clean
     end
     to status_terminal(st_value)
         if st_value is PU_STATUS_SUCCESS then
@@ -307,6 +505,27 @@ module AppPueue
     to empty_state(es_marker)
         give back {format: PU_FORMAT, version: PU_FORMAT_VERSION, next_id: 1, next_log_seq: 1, default_group: PU_DEFAULT_GROUP, paused: no, groups: [default_group(0)], tasks: [], max_tasks: PU_MAX_TASKS, max_log_entries: PU_MAX_LOG_ENTRIES, max_log_chars: PU_MAX_LOG_CHARS, stats: default_stats(0), created: 0, updated: 0}
     end
+    to id_in_sorted(is_ids, is_id)
+        set is_wanted to int_or(is_id, nothing)
+        if is_wanted is nothing then
+            give back no
+        end
+        set is_low to 0
+        set is_high to length(is_ids) - 1
+        while is_low <= is_high
+            set is_mid to floor((is_low + is_high) / 2)
+            set is_value to is_ids[is_mid]
+            if is_value is is_wanted then
+                give back yes
+            end
+            if is_value < is_wanted then
+                set is_low to is_mid + 1
+            else
+                set is_high to is_mid - 1
+            end
+        end
+        give back no
+    end
     to normalize_state(ns_state)
         if not is_record(ns_state) then
             give back empty_state(0)
@@ -319,8 +538,9 @@ module AppPueue
         if trim(ns_state.default_group) is "" then
             set ns_state.default_group to PU_DEFAULT_GROUP
         end
+        set ns_orig_paused to record_get(ns_state, "paused", no)
         set ns_state.paused to no
-        if record_get(ns_state, "paused", no) is yes then
+        if ns_orig_paused is yes then
             set ns_state.paused to yes
         end
         set ns_state.groups to list_or(record_get(ns_state, "groups", []))
@@ -343,8 +563,9 @@ module AppPueue
                 end
                 set ns_group.name to ns_name
                 set ns_group.parallel to clamp_int(record_get(ns_group, "parallel", PU_DEFAULT_PARALLEL), 1, PU_MAX_PARALLEL)
+                set ns_group_paused to record_get(ns_group, "paused", no)
                 set ns_group.paused to no
-                if record_get(ns_group, "paused", no) is yes then
+                if ns_group_paused is yes then
                     set ns_group.paused to yes
                 end
                 set ns_group.created to int_or(record_get(ns_group, "created", 0), 0)
@@ -361,16 +582,52 @@ module AppPueue
             set ns_fixed_groups to push(ns_fixed_groups, ns_default)
         end
         set ns_state.groups to ns_fixed_groups
+        set ns_reserved to []
+        for each ns_task in ns_state.tasks
+            if is_record(ns_task) then
+                set ns_reserved_id to int_or(record_get(ns_task, "id", nothing), nothing)
+                if ns_reserved_id is not nothing then
+                    if ns_reserved_id >= 1 then
+                        set ns_reserved to push(ns_reserved, ns_reserved_id)
+                    end
+                end
+            end
+        end
+        set ns_reserved to sort(ns_reserved)
         set ns_fixed_tasks to []
         set ns_seen_ids to []
         set ns_max_id to 0
         set ns_max_seq to 0
         for each ns_task in ns_state.tasks
             if is_record(ns_task) then
+                set ns_orig_started to record_get(ns_task, "started", nothing)
+                set ns_orig_finished to record_get(ns_task, "finished", nothing)
+                set ns_orig_exit_code to record_get(ns_task, "exit_code", nothing)
+                set ns_orig_worker to record_get(ns_task, "worker", nothing)
+                set ns_orig_deps to record_get(ns_task, "dependencies", [])
+                set ns_orig_logs to record_get(ns_task, "logs", [])
+                set ns_orig_log_dropped to record_get(ns_task, "log_dropped", 0)
+                set ns_orig_log_truncated to record_get(ns_task, "log_truncated", no)
                 set ns_task_id to int_or(record_get(ns_task, "id", nothing), nothing)
-                if ns_task_id is nothing or ns_task_id < 1 or list_contains(ns_seen_ids, ns_task_id) then
-                    set ns_task_id to ns_state.next_id
-                    set ns_state.next_id to ns_state.next_id + 1
+                set ns_bad_id to no
+                if ns_task_id is nothing then
+                    set ns_bad_id to yes
+                else if ns_task_id < 1 then
+                    set ns_bad_id to yes
+                else if list_contains(ns_seen_ids, ns_task_id) then
+                    set ns_bad_id to yes
+                end
+                if ns_bad_id is yes then
+                    set ns_fresh to yes
+                    while ns_fresh is yes
+                        set ns_task_id to ns_state.next_id
+                        set ns_state.next_id to ns_state.next_id + 1
+                        if list_contains(ns_seen_ids, ns_task_id) is no then
+                            if id_in_sorted(ns_reserved, ns_task_id) is no then
+                                set ns_fresh to no
+                            end
+                        end
+                    end
                 end
                 set ns_task.id to ns_task_id
                 set ns_seen_ids to push(ns_seen_ids, ns_task_id)
@@ -391,20 +648,20 @@ module AppPueue
                 set ns_task.created to int_or(record_get(ns_task, "created", 0), 0)
                 set ns_task.enqueued to int_or(record_get(ns_task, "enqueued", ns_task.created), ns_task.created)
                 set ns_task.started to nothing
-                if is_number(record_get(ns_task, "started", nothing)) then
-                    set ns_task.started to int_or(record_get(ns_task, "started", 0), 0)
+                if is_number(ns_orig_started) then
+                    set ns_task.started to int_or(ns_orig_started, 0)
                 end
                 set ns_task.finished to nothing
-                if is_number(record_get(ns_task, "finished", nothing)) then
-                    set ns_task.finished to int_or(record_get(ns_task, "finished", 0), 0)
+                if is_number(ns_orig_finished) then
+                    set ns_task.finished to int_or(ns_orig_finished, 0)
                 end
                 set ns_task.exit_code to nothing
-                if is_number(record_get(ns_task, "exit_code", nothing)) then
-                    set ns_task.exit_code to int_or(record_get(ns_task, "exit_code", 0), 0)
+                if is_number(ns_orig_exit_code) then
+                    set ns_task.exit_code to int_or(ns_orig_exit_code, 0)
                 end
                 set ns_task.worker to nothing
-                if is_number(record_get(ns_task, "worker", nothing)) then
-                    set ns_task.worker to non_negative_int(record_get(ns_task, "worker", 0), 0)
+                if is_number(ns_orig_worker) then
+                    set ns_task.worker to non_negative_int(ns_orig_worker, 0)
                 end
                 set ns_task.attempts to non_negative_int(record_get(ns_task, "attempts", 0), 0)
                 set ns_task.label to text_or(record_get(ns_task, "label", ""), "")
@@ -412,8 +669,8 @@ module AppPueue
                 set ns_task.env to record_or(record_get(ns_task, "env", {}))
                 set ns_task.message to text_or(record_get(ns_task, "message", ""), "")
                 set ns_task.dependencies to []
-                if is_list(record_get(ns_task, "dependencies", [])) then
-                    for each ns_dep in record_get(ns_task, "dependencies", [])
+                if is_list(ns_orig_deps) then
+                    for each ns_dep in ns_orig_deps
                         set ns_dep_id to int_or(ns_dep, nothing)
                         if ns_dep_id is not nothing then
                             set ns_task.dependencies to list_add_once(ns_task.dependencies, ns_dep_id)
@@ -423,8 +680,8 @@ module AppPueue
                 set ns_task.logs to []
                 set ns_log_chars to 0
                 set ns_last_seq to 0
-                if is_list(record_get(ns_task, "logs", [])) then
-                    for each ns_log in record_get(ns_task, "logs", [])
+                if is_list(ns_orig_logs) then
+                    for each ns_log in ns_orig_logs
                         if is_record(ns_log) then
                             set ns_log_seq to int_or(record_get(ns_log, "seq", 0), 0)
                             if ns_log_seq > 0 then
@@ -444,9 +701,9 @@ module AppPueue
                     end
                 end
                 set ns_task.log_chars to ns_log_chars
-                set ns_task.log_dropped to non_negative_int(record_get(ns_task, "log_dropped", 0), 0)
+                set ns_task.log_dropped to non_negative_int(ns_orig_log_dropped, 0)
                 set ns_task.log_truncated to no
-                if record_get(ns_task, "log_truncated", no) is yes then
+                if ns_orig_log_truncated is yes then
                     set ns_task.log_truncated to yes
                 end
                 set ns_task.last_log_seq to ns_last_seq
@@ -467,7 +724,10 @@ module AppPueue
         give back ns_state
     end
     to find_group(fg_state, fg_name)
-        if not is_record(fg_state) or not is_list(fg_state.groups) then
+        if not is_record(fg_state) then
+            give back nothing
+        end
+        if not is_list(fg_state.groups) then
             give back nothing
         end
         for each fg_group in fg_state.groups
@@ -509,6 +769,9 @@ module AppPueue
         end
         if find_group(ag_state, ag_clean) is not nothing then
             give back {ok: no, state: ag_state, message: "Group already exists: " + ag_clean}
+        end
+        if length(ag_state.groups) >= PU_MAX_GROUPS then
+            give back {ok: no, state: ag_state, message: "Group limit reached."}
         end
         set ag_limit to clamp_int(ag_parallel, PU_DEFAULT_PARALLEL, PU_MAX_PARALLEL)
         set ag_group to {name: ag_clean, parallel: ag_limit, paused: no, created: ag_now}
@@ -629,7 +892,10 @@ module AppPueue
         give back {id: nt_id, command: nt_command, group: nt_group, status: nt_status, priority: nt_priority, created: nt_now, enqueued: nt_now, started: nothing, finished: nothing, exit_code: nothing, worker: nothing, attempts: 0, dependencies: nt_dependencies, label: nt_label, cwd: nt_cwd, env: nt_env, logs: [], log_chars: 0, log_dropped: 0, log_truncated: no, last_log_seq: 0, message: ""}
     end
     to find_task(ft_state, ft_id)
-        if not is_record(ft_state) or not is_list(ft_state.tasks) then
+        if not is_record(ft_state) then
+            give back nothing
+        end
+        if not is_list(ft_state.tasks) then
             give back nothing
         end
         set ft_wanted to int_or(ft_id, nothing)
@@ -652,17 +918,29 @@ module AppPueue
         if trim(at_command) is "" then
             give back {ok: no, state: at_state, message: "Task command must not be empty."}
         end
+        if length(at_command) > PU_MAX_REQUEST then
+            give back {ok: no, state: at_state, message: "Task command is too large."}
+        end
         set at_group_name to text_or(record_get(at_options, "group", at_state.default_group), at_state.default_group)
         if find_group(at_state, at_group_name) is nothing then
             give back {ok: no, state: at_state, message: "Unknown group: " + at_group_name}
         end
+        set at_raw_deps to list_or(record_get(at_options, "dependencies", []))
+        if length(at_raw_deps) > PU_MAX_DEPENDENCIES then
+            give back {ok: no, state: at_state, message: "Too many dependencies (maximum " + to_text(PU_MAX_DEPENDENCIES) + ")."}
+        end
+        set at_ids to []
+        for each at_task in at_state.tasks
+            set at_ids to push(at_ids, at_task.id)
+        end
+        set at_ids to sort(at_ids)
         set at_deps to []
-        for each at_dep in list_or(record_get(at_options, "dependencies", []))
+        for each at_dep in at_raw_deps
             set at_dep_id to int_or(at_dep, nothing)
             if at_dep_id is nothing then
                 give back {ok: no, state: at_state, message: "Dependency ids must be whole numbers."}
             end
-            if find_task(at_state, at_dep_id) is nothing then
+            if id_in_sorted(at_ids, at_dep_id) is no then
                 give back {ok: no, state: at_state, message: "Unknown dependency task: " + to_text(at_dep_id)}
             end
             set at_deps to list_add_once(at_deps, at_dep_id)
@@ -826,27 +1104,6 @@ module AppPueue
         end
         give back nothing
     end
-    to id_in_sorted(is_ids, is_id)
-        set is_wanted to int_or(is_id, nothing)
-        if is_wanted is nothing then
-            give back no
-        end
-        set is_low to 0
-        set is_high to length(is_ids) - 1
-        while is_low <= is_high
-            set is_mid to floor((is_low + is_high) / 2)
-            set is_value to is_ids[is_mid]
-            if is_value is is_wanted then
-                give back yes
-            end
-            if is_value < is_wanted then
-                set is_low to is_mid + 1
-            else
-                set is_high to is_mid - 1
-            end
-        end
-        give back no
-    end
     to dependency_state_sorted(dss_tasks, dss_task, dss_skipped)
         set dss_waiting to no
         for each dss_dep_id in dss_task.dependencies
@@ -890,7 +1147,13 @@ module AppPueue
         set rb_new_tasks to []
         set rb_skip_i to 0
         for each rb_task in rb_sorted
-            if rb_skip_i < length(rb_skipped) and rb_skipped[rb_skip_i] is rb_task.id then
+            set rb_is_skip to no
+            if rb_skip_i < length(rb_skipped) then
+                if rb_skipped[rb_skip_i] is rb_task.id then
+                    set rb_is_skip to yes
+                end
+            end
+            if rb_is_skip is yes then
                 set rb_task.status to PU_STATUS_SKIPPED
                 set rb_task.finished to rb_now
                 set rb_task.worker to nothing
@@ -1010,10 +1273,25 @@ module AppPueue
         set mst_out to []
         set mst_i to 0
         for each mst_task in mst_tasks
-            while mst_i < length(mst_started) and mst_started[mst_i].id < mst_task.id
-                set mst_i to mst_i + 1
+            set mst_more to yes
+            while mst_more is yes
+                if mst_i < length(mst_started) then
+                    if mst_started[mst_i].id < mst_task.id then
+                        set mst_i to mst_i + 1
+                    else
+                        set mst_more to no
+                    end
+                else
+                    set mst_more to no
+                end
             end
-            if mst_i < length(mst_started) and mst_started[mst_i].id is mst_task.id then
+            set mst_matched to no
+            if mst_i < length(mst_started) then
+                if mst_started[mst_i].id is mst_task.id then
+                    set mst_matched to yes
+                end
+            end
+            if mst_matched is yes then
                 set mst_out to push(mst_out, mst_started[mst_i])
                 set mst_i to mst_i + 1
             else
@@ -1022,9 +1300,12 @@ module AppPueue
         end
         give back mst_out
     end
-    to tick(tk_state, tk_now)
+    to tick_internal(tk_state, tk_now, tk_limit)
         set tk_state to resolve_blocked(tk_state, tk_now)
         set tk_dispatches to []
+        if tk_limit < 0 then
+            give back {ok: yes, state: tk_state, dispatches: tk_dispatches, message: ""}
+        end
         if tk_state.paused is yes then
             give back {ok: yes, state: tk_state, dispatches: tk_dispatches, message: ""}
         end
@@ -1037,6 +1318,15 @@ module AppPueue
         set tk_candidates to sort(tk_candidates, "rank")
         set tk_started to []
         for each tk_candidate in tk_candidates
+            set tk_stop to no
+            if tk_limit > 0 then
+                if length(tk_dispatches) >= tk_limit then
+                    set tk_stop to yes
+                end
+            end
+            if tk_stop is yes then
+                break
+            end
             set tk_task to tk_candidate.task
             if tk_task.status is PU_STATUS_QUEUED then
                 set tk_gi to runtime_group_index(tk_counts, tk_task.group)
@@ -1074,6 +1364,9 @@ module AppPueue
             set tk_state.tasks to tk_tasks
         end
         give back {ok: yes, state: tk_state, dispatches: tk_dispatches, message: ""}
+    end
+    to tick(tk_state, tk_now)
+        give back tick_internal(tk_state, tk_now, 0)
     end
     to complete_task(cp_state, cp_id, cp_exit_code, cp_now)
         set cp_task to find_task(cp_state, cp_id)
@@ -1244,6 +1537,9 @@ module AppPueue
         if not is_text(al_text) then
             set al_text to to_text(al_text)
         end
+        if length(al_text) > PU_MAX_REQUEST then
+            give back {ok: no, state: al_state, seq: 0, message: "Log chunk is too large."}
+        end
         set al_seq to al_state.next_log_seq
         set al_entry to {seq: al_seq, stream: al_stream_name, text: al_text, at: al_now}
         set al_task.logs to push(al_task.logs, al_entry)
@@ -1282,13 +1578,13 @@ module AppPueue
     to log_entries_after(le_entries, le_cursor, le_limit)
         set le_out to []
         set le_cursor_ok to int_or(le_cursor, 0)
-        set le_limit_ok to int_or(le_limit, 200)
+        set le_limit_ok to bounded_log_limit(le_limit, 200)
         if le_limit_ok < 0 then
-            set le_limit_ok to 0
+            give back le_out
         end
         for each le_entry in le_entries
             if le_entry.seq > le_cursor_ok then
-                if le_limit_ok is 0 or length(le_out) < le_limit_ok then
+                if length(le_out) < le_limit_ok then
                     set le_out to push(le_out, le_entry)
                 end
             end
@@ -1339,7 +1635,7 @@ module AppPueue
     to format_log_entries(fl_entries)
         set fl_lines to []
         for each fl_entry in fl_entries
-            set fl_lines to push(fl_lines, "[" + fl_entry.stream + "] " + fl_entry.text)
+            set fl_lines to push(fl_lines, "[" + fl_entry.stream + "] " + sanitize_display(fl_entry.text))
         end
         give back join(fl_lines, "\n")
     end
@@ -1347,7 +1643,7 @@ module AppPueue
         set fo_cursor_ok to non_negative_int(fo_cursor, 0)
         set fo_limit_ok to int_or(fo_limit, 200)
         if fo_limit_ok < 0 then
-            set fo_limit_ok to 0
+            give back {ok: yes, state: fo_state, entries: [], next_cursor: fo_cursor_ok, message: ""}
         end
         set fo_entries to []
         for each fo_task in fo_state.tasks
@@ -1368,7 +1664,13 @@ module AppPueue
         give back {ok: yes, state: fo_state, entries: fo_entries, next_cursor: fo_next, message: ""}
     end
     to export_log(el_state, el_id, el_path, el_now)
-        if not is_text(el_path) or trim(el_path) is "" then
+        set el_bad_path to no
+        if not is_text(el_path) then
+            set el_bad_path to yes
+        else if trim(el_path) is "" then
+            set el_bad_path to yes
+        end
+        if el_bad_path is yes then
             give back {ok: no, state: el_state, path: el_path, bytes: 0, message: "Log path must be text."}
         end
         set el_task to find_task(el_state, el_id)
@@ -1415,9 +1717,9 @@ module AppPueue
     to format_task_line(ftl_task)
         set ftl_status to text.pad(ftl_task.status, 8, " ")
         set ftl_id to text.align(to_text(ftl_task.id), 5, "right")
-        set ftl_group to text.pad(text_or(ftl_task.group, ""), 10, " ")
+        set ftl_group to text.pad(sanitize_display(text_or(ftl_task.group, "")), 10, " ")
         set ftl_prio to text.align(to_text(ftl_task.priority), 4, "right")
-        set ftl_command to text_or(ftl_task.command, "")
+        set ftl_command to sanitize_display(text_or(ftl_task.command, ""))
         give back ftl_id + "  " + ftl_status + "  " + ftl_group + "  " + ftl_prio + "  " + ftl_command
     end
     to format_task_table(ftt_tasks)
@@ -1428,7 +1730,7 @@ module AppPueue
         give back join(ftt_lines, "\n")
     end
     to format_group_line(fgl_group)
-        set fgl_name to text.pad(fgl_group.name, 16, " ")
+        set fgl_name to text.pad(sanitize_display(fgl_group.name), 16, " ")
         set fgl_state to "running"
         if fgl_group.paused is yes then
             set fgl_state to "paused"
@@ -1449,7 +1751,13 @@ module AppPueue
         give back {format: st_state.format, version: st_state.version, paused: st_state.paused, default_group: st_state.default_group, groups: group_summaries(st_state), stats: stats_summary(st_state), created: st_state.created, updated: st_state.updated}
     end
     to save_state(sv_state, sv_path)
-        if not is_text(sv_path) or trim(sv_path) is "" then
+        set sv_bad_path to no
+        if not is_text(sv_path) then
+            set sv_bad_path to yes
+        else if trim(sv_path) is "" then
+            set sv_bad_path to yes
+        end
+        if sv_bad_path is yes then
             give back {ok: no, path: sv_path, bytes: 0, checksum: "", message: "State path must be text."}
         end
         set sv_payload to json.stringify(sv_state)
@@ -1523,8 +1831,17 @@ module AppPueue
         give back {ok: yes, state: normalize_state(dp_parsed), message: ""}
     end
     to load_state(ld_path)
-        if not is_text(ld_path) or trim(ld_path) is "" then
+        set ld_bad_path to no
+        if not is_text(ld_path) then
+            set ld_bad_path to yes
+        else if trim(ld_path) is "" then
+            set ld_bad_path to yes
+        end
+        if ld_bad_path is yes then
             give back {ok: no, missing: no, state: nothing, message: "State path must be text."}
+        end
+        if sensitive_path(ld_path) is yes then
+            give back {ok: no, missing: no, state: nothing, message: "State path cannot be a device or virtual file."}
         end
         if files.exists(ld_path) is no then
             give back {ok: no, missing: yes, state: nothing, message: "State file not found: " + ld_path}
@@ -1534,6 +1851,9 @@ module AppPueue
             set ld_text to files.read(ld_path)
         catch error of Error ld_problem
             give back {ok: no, missing: no, state: nothing, message: ld_problem.message}
+        end
+        if length(ld_text) > PU_MAX_STATE_BYTES then
+            give back {ok: no, missing: no, state: nothing, message: "State file is too large."}
         end
         set ld_decoded to decode_state_payload(trim(ld_text))
         if ld_decoded.ok is no then
@@ -1627,7 +1947,7 @@ module AppPueue
         give back {ok: yes, summary: state_summary(dst_loaded.state), created: no, message: ""}
     end
     to usage(us_marker)
-        set us_lines to [PU_NAME + " " + PU_VERSION + " - daemon-backed shell task queue with parallel workers and log streaming", "", "Usage:", "  rb run src/app-pueue.rb [--state FILE] <command> [options]", "", "Commands:", "  add COMMAND... [--group G] [--priority N] [--after ID] [--label L] [--cwd DIR] [--paused]", "  list [--group G] [--status S] [--json]", "  status [ID] [--json]", "  log ID [--cursor N] [--limit N] [--json]", "  follow [--cursor N] [--limit N] [--json]", "  tick [--json]", "  finish ID [EXIT_CODE] [--now N]", "  output ID [TEXT] [--stream stdout|stderr|system] [--now N]", "  start [all|ID]", "  pause [all|ID]", "  kill [all|ID]", "  restart ID [--clear-logs] [--paused] [--force]", "  remove ID [--force]", "  clean [--force]", "  groups [--json]", "  group list", "  group add NAME [PARALLEL]", "  group remove NAME [--force]", "  group parallel NAME N", "  group pause NAME", "  group resume NAME", "  stats [--json]", "  save [FILE]", "  help", "  version", "", "Options:", "  --state FILE      state file (default " + PU_DEFAULT_PATH + ")", "  --now SECONDS     injected clock for deterministic tests", "  --json            print machine-readable JSON", "  --force           force an operation that is otherwise refused", "  --                 stop option parsing; the rest belongs to COMMAND", "", "Redblue v0.12 has no process spawn, thread, daemon, socket, or fsync API.", "The daemon model persists state through checksummed temp-file renames and", "hands each started task to an external worker; the worker feeds output back", "with the output command and completion with the finish command. See", "docs/ledger/app-pueue.md for the core gaps."]
+        set us_lines to [PU_NAME + " " + PU_VERSION + " - daemon-backed shell task queue with parallel workers and log streaming", "", "Usage:", "  rb run src/app-pueue.rb [--state FILE] <command> [options]", "", "Commands:", "  add COMMAND... [--group G] [--priority N] [--after ID] [--label L] [--cwd DIR] [--paused]", "  list [--group G] [--status S] [--json]", "  status [ID] [--json]", "  log ID [--cursor N] [--limit N] [--json]", "  follow [--cursor N] [--limit N] [--json]", "  tick [--limit N] [--json]", "  finish ID EXIT_CODE [--now N]", "  output ID [TEXT] [--stream stdout|stderr|system] [--now N]", "  start [all|ID]", "  pause [all|ID]", "  kill [all|ID]", "  restart ID [--clear-logs] [--paused] [--force]", "  remove ID [--force]", "  clean [--force]", "  groups [--json]", "  group list", "  group add NAME [PARALLEL]", "  group remove NAME [--force]", "  group parallel NAME N", "  group pause NAME", "  group resume NAME", "  stats [--json]", "  save [FILE]", "  help", "  version", "", "Options:", "  --state FILE      state file (default " + PU_DEFAULT_PATH + ")", "  --now SECONDS     injected clock for deterministic tests", "  --json            print machine-readable JSON", "  --force           force an operation that is otherwise refused", "  --                 stop option parsing; the rest belongs to COMMAND", "", "Redblue v0.12 has no process spawn, thread, daemon, socket, or fsync API.", "The daemon model persists state through checksummed temp-file renames and", "hands each started task to an external worker; the worker feeds output back", "with the output command and completion with the finish command. See", "docs/ledger/app-pueue.md for the core gaps."]
         give back join(us_lines, "\n")
     end
     to decode_request(dr_text)
@@ -1718,11 +2038,15 @@ module AppPueue
             give back {ok: yes, state: hr_state, response: request_success(hr_action, {entries: hr_follow.entries, next_cursor: hr_follow.next_cursor}, ""), message: ""}
         end
         if hr_action is "tick" or hr_action is "run" then
-            set hr_tick to tick(hr_state, hr_now)
+            set hr_limit to int_or(record_get(hr_decoded, "limit", 0), 0)
+            set hr_tick to tick_internal(hr_state, hr_now, hr_limit)
             give back {ok: yes, state: hr_tick.state, response: request_success(hr_action, hr_tick.dispatches, ""), message: ""}
         end
         if hr_action is "finish" then
-            set hr_done to complete_task(hr_state, record_get(hr_decoded, "id", 0), record_get(hr_decoded, "exit_code", 0), hr_now)
+            if record_get(hr_decoded, "exit_code", nothing) is nothing then
+                give back {ok: no, state: hr_state, response: request_failure(hr_action, "finish requires exit_code."), message: "finish requires exit_code."}
+            end
+            set hr_done to complete_task(hr_state, record_get(hr_decoded, "id", 0), record_get(hr_decoded, "exit_code", 1), hr_now)
             if hr_done.ok is no then
                 give back {ok: no, state: hr_state, response: request_failure(hr_action, hr_done.message), message: hr_done.message}
             end
@@ -1839,7 +2163,11 @@ module AppPueue
             give back {ok: yes, state: hr_state, response: request_success(hr_action, stats_summary(hr_state), ""), message: ""}
         end
         if hr_action is "save" then
-            set hr_save to save_state(hr_state, record_get(hr_decoded, "path", PU_DEFAULT_PATH))
+            set hr_save_path to confined_save_path(record_get(hr_decoded, "path", PU_DEFAULT_PATH))
+            if hr_save_path is nothing then
+                give back {ok: no, state: hr_state, response: request_failure(hr_action, "Save path must stay within the working directory."), message: "Save path must stay within the working directory."}
+            end
+            set hr_save to save_state(hr_state, hr_save_path)
             if hr_save.ok is no then
                 give back {ok: no, state: hr_state, response: request_failure(hr_action, hr_save.message), message: hr_save.message}
             end
@@ -1955,6 +2283,15 @@ module AppPueue
         end
         give back pi_ids
     end
+    to wants_all(wa_parts)
+        if length(wa_parts) is 0 then
+            give back yes
+        end
+        if wa_parts[0] is "all" then
+            give back yes
+        end
+        give back no
+    end
     to apply_command(ac_state, ac_arguments, ac_now)
         if not is_list(ac_arguments) then
             give back {ok: no, state: ac_state, output: "", message: "Arguments must be a list.", persist: no}
@@ -1984,7 +2321,7 @@ module AppPueue
             if ac_json then
                 give back {ok: yes, state: ac_added.state, output: json.stringify(task_summary(ac_added.task)), message: "", persist: yes}
             end
-            give back {ok: yes, state: ac_added.state, output: "Added task " + to_text(ac_added.id) + ": " + ac_added.task.command, message: "", persist: yes}
+            give back {ok: yes, state: ac_added.state, output: "Added task " + to_text(ac_added.id) + ": " + sanitize_display(ac_added.task.command), message: "", persist: yes}
         end
         if ac_command is "list" then
             set ac_options to {}
@@ -2044,7 +2381,7 @@ module AppPueue
             if ac_json then
                 give back {ok: yes, state: ac_state, output: json.stringify({entries: ac_log.entries, text: ac_log.text, next_cursor: ac_log.next_cursor, truncated: ac_log.truncated, dropped: ac_log.dropped, first_seq: ac_log.first_seq, last_seq: ac_log.last_seq}), message: "", persist: no}
             end
-            give back {ok: yes, state: ac_state, output: ac_log.text, message: "", persist: no}
+            give back {ok: yes, state: ac_state, output: sanitize_output(ac_log.text), message: "", persist: no}
         end
         if ac_command is "follow" then
             set ac_cursor to int_or(option_value(ac_arguments, "--cursor", 0), 0)
@@ -2058,12 +2395,13 @@ module AppPueue
             end
             set ac_lines to []
             for each ac_entry in ac_follow.entries
-                set ac_lines to push(ac_lines, "[" + to_text(ac_entry.task) + "/" + ac_entry.stream + "] " + ac_entry.text)
+                set ac_lines to push(ac_lines, "[" + to_text(ac_entry.task) + "/" + ac_entry.stream + "] " + sanitize_display(ac_entry.text))
             end
             give back {ok: yes, state: ac_state, output: join(ac_lines, "\n"), message: "", persist: no}
         end
         if ac_command is "tick" or ac_command is "run" then
-            set ac_tick to tick(ac_state, ac_now)
+            set ac_limit to int_or(option_value(ac_arguments, "--limit", 0), 0)
+            set ac_tick to tick_internal(ac_state, ac_now, ac_limit)
             if ac_json then
                 give back {ok: yes, state: ac_tick.state, output: json.stringify(ac_tick.dispatches), message: "", persist: yes}
             end
@@ -2072,7 +2410,7 @@ module AppPueue
             end
             set ac_lines to []
             for each ac_dispatch in ac_tick.dispatches
-                set ac_lines to push(ac_lines, "Started task " + to_text(ac_dispatch.id) + " in " + ac_dispatch.group + " slot " + to_text(ac_dispatch.worker) + ": " + ac_dispatch.command)
+                set ac_lines to push(ac_lines, "Started task " + to_text(ac_dispatch.id) + " in " + sanitize_display(ac_dispatch.group) + " slot " + to_text(ac_dispatch.worker) + ": " + sanitize_display(ac_dispatch.command))
             end
             give back {ok: yes, state: ac_tick.state, output: join(ac_lines, "\n"), message: "", persist: yes}
         end
@@ -2080,12 +2418,12 @@ module AppPueue
             set ac_pos to positional_args(ac_arguments, ["--now"], ["--json"])
             set ac_parts to skip(ac_pos, 1)
             if length(ac_parts) is 0 then
-                give back {ok: no, state: ac_state, output: "", message: "finish needs a task id.", persist: no}
+                give back {ok: no, state: ac_state, output: "", message: "finish needs a task id and exit code.", persist: no}
             end
-            set ac_code to 0
-            if length(ac_parts) > 1 then
-                set ac_code to int_or(ac_parts[1], 1)
+            if length(ac_parts) < 2 then
+                give back {ok: no, state: ac_state, output: "", message: "finish needs an explicit exit code.", persist: no}
             end
+            set ac_code to int_or(ac_parts[1], 1)
             set ac_done to complete_task(ac_state, int_or(ac_parts[0], 0), ac_code, ac_now)
             if ac_done.ok is no then
                 give back {ok: no, state: ac_state, output: "", message: ac_done.message, persist: no}
@@ -2130,7 +2468,7 @@ module AppPueue
         if ac_command is "start" or ac_command is "resume" then
             set ac_pos to positional_args(ac_arguments, ["--now"], ["--json"])
             set ac_parts to skip(ac_pos, 1)
-            if length(ac_parts) is 0 or ac_parts[0] is "all" then
+            if wants_all(ac_parts) is yes then
                 set ac_resumed to resume_all(ac_state, ac_now)
             else
                 set ac_resumed to resume_task(ac_state, int_or(ac_parts[0], 0), ac_now)
@@ -2143,7 +2481,7 @@ module AppPueue
         if ac_command is "pause" then
             set ac_pos to positional_args(ac_arguments, ["--now"], ["--json"])
             set ac_parts to skip(ac_pos, 1)
-            if length(ac_parts) is 0 or ac_parts[0] is "all" then
+            if wants_all(ac_parts) is yes then
                 set ac_paused to pause_all(ac_state, ac_now)
             else
                 set ac_paused to pause_task(ac_state, int_or(ac_parts[0], 0), ac_now)
@@ -2156,7 +2494,7 @@ module AppPueue
         if ac_command is "kill" then
             set ac_pos to positional_args(ac_arguments, ["--now"], ["--json"])
             set ac_parts to skip(ac_pos, 1)
-            if length(ac_parts) is 0 or ac_parts[0] is "all" then
+            if wants_all(ac_parts) is yes then
                 set ac_killed to kill_all(ac_state, ac_now)
                 give back {ok: yes, state: ac_killed.state, output: "Killed " + to_text(length(ac_killed.killed)) + " tasks.", message: "", persist: yes}
             end
@@ -2295,9 +2633,9 @@ module AppPueue
             if ac_saved.ok is no then
                 give back {ok: no, state: ac_state, output: "", message: ac_saved.message, persist: no}
             end
-            give back {ok: yes, state: ac_state, output: "Saved " + to_text(ac_saved.bytes) + " bytes to " + ac_saved.path + ".", message: "", persist: no}
+            give back {ok: yes, state: ac_state, output: "Saved " + to_text(ac_saved.bytes) + " bytes to " + sanitize_display(ac_saved.path) + ".", message: "", persist: no}
         end
-        give back {ok: no, state: ac_state, output: "", message: "Unknown command '" + to_text(ac_command) + "'. Try help.", persist: no}
+        give back {ok: no, state: ac_state, output: "", message: "Unknown command '" + sanitize_display(to_text(ac_command)) + "'. Try help.", persist: no}
     end
     to strip_option(so_args, so_name)
         set so_out to []
@@ -2390,7 +2728,7 @@ module AppPueue
                 say mn_result.output
             end
         else
-            console.error("Error: " + mn_result.message)
+            console.error("Error: " + sanitize_output(mn_result.message))
         end
         give back mn_result
     end

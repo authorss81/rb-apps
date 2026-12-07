@@ -21,7 +21,7 @@ This app therefore splits the work the way a real daemon would:
 
 - `tick` advances the queue and returns one dispatch record per task that would
   start (`id`, `command`, `group`, `worker` slot, `cwd`, `env`, and the current
-  log cursor);
+  log cursor); `tick --limit N` caps the number of starts for backpressure;
 - an external worker runs each command and sends bytes back through `output`;
 - the worker reports completion through `finish` (or `fail`);
 - `log`, `follow`, and `--json` expose the same stream a socket client would
@@ -96,9 +96,9 @@ The default state file is `.app-pueue.json` in the current directory.
 | `status [ID] [--json]` | Show a task detail or the daemon/group summary. |
 | `log ID [--cursor N] [--limit N] [--json]` | Read a task log after a sequence cursor. |
 | `follow [--cursor N] [--limit N] [--json]` | Read the merged log stream across tasks. |
-| `tick` / `run [--json]` | Start eligible tasks up to each group's parallel limit and return dispatches. |
+| `tick` / `run [--limit N] [--json]` | Start eligible tasks up to each group's parallel limit (and at most `N` this call) and return dispatches. |
 | `output ID [TEXT] [--stream stdout\|stderr\|system]` | Append worker output. |
-| `finish ID [EXIT_CODE]` / `done` | Mark a running or paused task successful/failed by exit code. |
+| `finish ID EXIT_CODE` / `done` | Mark a running or paused task successful/failed by the required exit code. |
 | `fail ID [REASON...]` | Mark a non-terminal task failed with a message. |
 | `start [all\|ID]` / `resume` | Resume the queue or a paused task. |
 | `pause [all\|ID]` | Pause the queue or a task. A paused running task keeps its worker slot. |
@@ -148,6 +148,13 @@ checksum, format marker, version, task/group list shapes, and id counters.
 `open_daemon({recover: true})` keeps the corrupt file as `<path>.corrupt` and
 writes a fresh state.
 
+The SHA-256 digest is an unkeyed checksum. It detects accidental corruption and
+torn writes, but it does not provide adversarial tamper detection: anyone who
+can write the state file can also recompute the digest. Protect the file with
+filesystem permissions when hostile local writers are in scope. Device and
+virtual paths (`/dev`, `/proc`, `/sys`) are refused, and oversized snapshots
+are rejected before decoding.
+
 ## Tests
 
 ```sh
@@ -157,5 +164,8 @@ rb test
 
 The suite covers defaults, add/validation, priority dispatch, parallel slots,
 global and per-group pause, dependencies and transitive skips, log streaming and
-caps, lifecycle transitions, checksum tampering and recovery, the JSON request
-protocol, CLI persistence, Unicode logs, and deterministic formatting.
+caps, lifecycle transitions, checksum corruption and recovery, the JSON request
+protocol, CLI persistence, Unicode logs, and deterministic formatting. It also
+covers duplicate-id repair, bounded dependency/group counts, negative limits,
+control-character sanitization, remote save-path confinement, required exit
+codes, record-request size limits, and device/oversized state-file rejection.
