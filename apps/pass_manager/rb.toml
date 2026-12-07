@@ -1,4 +1,4 @@
 [package]
 name = "pass_manager"
-version = "0.1.0"
-description = "Encrypted vault manager with HMAC/cipher checks and a password generator"
+version = "0.2.0"
+description = "Encrypted vault manager with HMAC/cipher checks, atomic persistence, recovery, and a password generator"

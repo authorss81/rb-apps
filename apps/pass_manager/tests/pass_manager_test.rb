@@ -100,7 +100,7 @@ test "sealed text rejects a wrong key and tampering"
     expect PassManager.open(t_other, t_token).ok to be no
     expect PassManager.open(t_key, t_token + "AAAA").ok to be no
     expect PassManager.open(t_key, "AAAA").ok to be no
-    expect PassManager.open(t_key, t_token).error to be nothing
+    expect PassManager.verify_token(t_key, t_token + "AAAA") to be no
 end
 // Vault creation, password checks, and entry lifecycle.
 test "new vault accepts only its master password"
@@ -275,4 +275,51 @@ test "password generation respects disabled classes"
     end
     set t_none to {lowercase: no, uppercase: no, digits: no, symbols: no}
     expect PassManager.generate_password_with_options(8, t_none, 1).ok to be no
+end
+
+test "password generation separates seeds that used to collide"
+    import PassManager
+    set t_seeds to [0, 1, 2147483647, 2147483648, 4294967296, 4294967297]
+    set t_seen to []
+    for each t_seed in t_seeds
+        set t_result to PassManager.generate_password(32, t_seed)
+        expect t_result.ok to be yes
+        expect t_result.password is in t_seen to be no
+        set t_seen to push(t_seen, t_result.password)
+    end
+    set t_text_seed to PassManager.generate_password(32, "123")
+    set t_number_seed to PassManager.generate_password(32, 123)
+    expect t_text_seed.password is not t_number_seed.password to be yes
+end
+test "password generation enforces the maximum length"
+    import PassManager
+    set t_max to PassManager.generate_password(4096, 11)
+    expect t_max.ok to be yes
+    expect length(t_max.password) to be 4096
+    expect PassManager.generate_password(4097, 11).ok to be no
+end
+test "sealed tokens and nonces are never reused"
+    import PassManager
+    set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 4)
+    set t_first to PassManager.seal(t_key, "same plaintext")
+    set t_second to PassManager.seal(t_key, "same plaintext")
+    expect t_first is not t_second to be yes
+    set t_nonce_first to hex.encode(PassManager.fresh_nonce())
+    set t_nonce_second to hex.encode(PassManager.fresh_nonce())
+    expect length(t_nonce_first) to be 32
+    expect t_nonce_first is not t_nonce_second to be yes
+end
+test "key derivation stops above the iteration safety bound"
+    import PassManager
+    expect length(PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 4096)) to be 64
+    expect PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 4097) to be ""
+end
+test "password changes use a fresh salt"
+    import PassManager
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_changed to PassManager.vault_change_password(t_vault, "master", "other")
+    expect t_changed.ok to be yes
+    expect t_changed.vault.salt is not t_vault.salt to be yes
+    expect PassManager.check_vault(t_changed.vault, "other").ok to be yes
+    expect PassManager.check_vault(t_changed.vault, "master").ok to be no
 end
