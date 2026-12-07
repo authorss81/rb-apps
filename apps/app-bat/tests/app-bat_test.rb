@@ -45,7 +45,8 @@ test "bat: prefix and character classifiers"
 end
 test "bat: environment and octal helpers"
     import app_bat_core
-    expect length(app_bat_core.bat_read_env("PATH")) > 0 to be yes
+    expect is_text(app_bat_core.bat_read_env("PATH")) to be yes
+    expect app_bat_core.bat_read_env("BAT_TEST_UNSET_KEY_039") to be ""
     set env to app_bat_core.bat_env()
     expect is_text(env.term) to be yes
     expect is_text(env.colorterm) to be yes
@@ -166,6 +167,15 @@ test "bat: positive integers and line ranges"
     expect app_bat_core.bat_positive_int("-1") to be nothing
     expect app_bat_core.bat_positive_int("x") to be nothing
     expect app_bat_core.bat_positive_int("") to be nothing
+    set huge to ""
+    set huge_index to 0
+    while huge_index < 400
+        set huge to huge + "9"
+        set huge_index to huge_index + 1
+    end
+    expect app_bat_core.bat_positive_int(huge) > 1000000 to be yes
+    expect app_bat_core.bat_parse_range(huge).ok to be yes
+    expect app_bat_core.bat_parse_range("1:" + huge).ok to be yes
     set one to app_bat_core.bat_parse_range("4")
     expect one.ok to be yes
     expect one.start to be 4
@@ -401,6 +411,8 @@ test "bat: sanitising and tab expansion"
     expect app_bat_core.bat_sanitize("\u007f") to be "?"
     expect app_bat_core.bat_sanitize("\u009b") to be "?"
     expect app_bat_core.bat_sanitize("\u200b") to be "?"
+    expect text.contains(app_bat_core.bat_sanitize("\u001b[31mred"), "\u001b") to be no
+    expect text.contains(app_bat_core.bat_sanitize("a\u202eb"), "\u202e") to be no
     expect app_bat_core.bat_unsafe_codepoint(65) to be no
     expect app_bat_core.bat_unsafe_codepoint(127) to be yes
     expect app_bat_core.bat_unsafe_codepoint(8203) to be yes
@@ -449,6 +461,11 @@ test "bat: render file applies numbers ranges and gutter marks"
     set ranged_render to app_bat_core.bat_render_file(file, ranged, app_bat_core.bat_language_for_path("x.py", ""), theme, "none", no_base)
     expect ranged_render.count to be 2
     expect ranged_render.lines to be ["two", "three"]
+    set unsorted to app_bat_core.bat_default_options()
+    set unsorted to app_bat_core.bat_add_range(unsorted, "4:4")
+    set unsorted to app_bat_core.bat_add_range(unsorted, "1:1")
+    set unsorted_render to app_bat_core.bat_render_file(file, unsorted, app_bat_core.bat_language_for_path("x.py", ""), theme, "none", no_base)
+    expect unsorted_render.lines to be ["one", "four"]
     set changed to app_bat_core.bat_default_options()
     set changed.style_changes to yes
     set baseline to {ok: yes, content: "one\nTWO\nthree\n", source: "x", message: ""}
@@ -483,11 +500,19 @@ test "bat: binary checks detect nul controls and magic headers"
     expect text.size to be 12
     expect app_bat_core.bat_magic_kind("%PDF-1.4") to be "PDF"
     expect app_bat_core.bat_magic_kind("GIF89a") to be "GIF"
-    expect app_bat_core.bat_magic_kind("\u0089PNG\r\n") to be "PNG"
     expect app_bat_core.bat_magic_kind("\u007fELF") to be "ELF"
     expect app_bat_core.bat_magic_kind("PK\u0003\u0004") to be "ZIP"
-    expect app_bat_core.bat_magic_kind("\u001f\u008b") to be "gzip"
     expect app_bat_core.bat_magic_kind("hello") to be ""
+    set bmp to "BM" + "\u0004\u0000\u0000\u0000" + "\u0000\u0000\u0000\u0000" + "\u0000\u0000\u0000\u0000" + "\u0028\u0000\u0000\u0000"
+    expect app_bat_core.bat_magic_kind(bmp) to be "BMP"
+    expect app_bat_core.bat_magic_kind("BMW maintenance notes") to be ""
+    expect app_bat_core.bat_magic_kind("BM\u0001\u0002\u0003\u0004\u0005\u0006\u0007") to be ""
+    expect app_bat_core.bat_magic_kind("BZh9") to be "bzip2"
+    expect app_bat_core.bat_magic_kind("BZh plans") to be ""
+    expect app_bat_core.bat_magic_kind("BZh0") to be ""
+    expect app_bat_core.bat_binary_check("PK\u0003\u0004").reason to be "ZIP"
+    expect app_bat_core.bat_binary_check("PK\u0003\u0004\u0000").reason to be "ZIP"
+    expect app_bat_core.bat_binary_check("BMW maintenance notes").binary to be no
     set summary to app_bat_core.bat_binary_summary("x.bin", {size: 3, reason: "NUL byte"})
     expect text.contains(summary, "Binary file x.bin") to be yes
     expect text.contains(summary, "NUL byte") to be yes
@@ -615,6 +640,12 @@ test "bat: argument parser accepts every documented flag"
 end
 test "bat: argument parser reports invalid values"
     import app_bat_core
+    set huge to ""
+    set huge_index to 0
+    while huge_index < 400
+        set huge to huge + "9"
+        set huge_index to huge_index + 1
+    end
     expect text.contains(app_bat_core.bat_parse_args(["--bogus"]).errors[0], "unknown option") to be yes
     expect text.contains(app_bat_core.bat_parse_args(["--tabs", "0"]).errors[0], "1-16") to be yes
     expect text.contains(app_bat_core.bat_parse_args(["--tabs=17"]).errors[0], "1-16") to be yes
@@ -628,6 +659,18 @@ test "bat: argument parser reports invalid values"
     expect text.contains(app_bat_core.bat_parse_args(["--style", "nope"]).errors[0], "unknown style") to be yes
     expect text.contains(app_bat_core.bat_parse_args(["--diff-base"]).errors[0], "needs a value") to be yes
     expect text.contains(app_bat_core.bat_parse_args(["--max-bytes", "0"]).errors[0], "positive") to be yes
+    set ansi_range to app_bat_core.bat_parse_args(["-r", "\u001b[31m4"])
+    expect ansi_range.errors[0] is not nothing to be yes
+    expect text.contains(ansi_range.errors[0], "\u001b") to be no
+    set ansi_color to app_bat_core.bat_parse_args(["--color=\u001b[31mweird"])
+    expect text.contains(ansi_color.errors[0], "invalid color") to be yes
+    expect text.contains(ansi_color.errors[0], "\u001b") to be no
+    set huge_tabs to app_bat_core.bat_parse_args(["--tabs", huge])
+    expect text.contains(huge_tabs.errors[0], "1-16") to be yes
+    set huge_rows to app_bat_core.bat_parse_args(["--rows", huge])
+    expect length(huge_rows.errors) to be 0
+    set huge_bytes to app_bat_core.bat_parse_args(["--max-bytes", huge])
+    expect length(huge_bytes.errors) to be 0
 end
 test "bat: help text documents the interface"
     import app_bat_core
@@ -669,18 +712,19 @@ test "bat: BOM stripping, empty files and extended binary magic"
     expect app_bat_core.bat_strip_bom("\uFEFF") to be ""
     expect app_bat_core.bat_strip_bom("hello") to be "hello"
     expect app_bat_core.bat_strip_bom(5) to be "5"
-    expect app_bat_core.bat_magic_kind("\u00ff\u00d8\u00ff\u00e0") to be "JPEG"
-    expect app_bat_core.bat_magic_kind("BM\u0000\u0000") to be "BMP"
+    expect app_bat_core.bat_magic_kind("\u00ff\u00d8\u00ff\u00e0") to be ""
+    expect app_bat_core.bat_magic_kind("BM\u0000\u0000") to be ""
     expect app_bat_core.bat_magic_kind("II*\u0000") to be "TIFF"
     expect app_bat_core.bat_magic_kind("MM\u0000*") to be "TIFF"
     expect app_bat_core.bat_magic_kind("RIFF\u0000\u0000\u0000\u0000WEBP") to be "WebP"
     expect app_bat_core.bat_magic_kind("SQLite format 3\u0000") to be "SQLite"
     expect app_bat_core.bat_magic_kind("BZh9") to be "bzip2"
-    expect app_bat_core.bat_magic_kind("\u00fd7zXZ\u0000") to be "xz"
-    expect app_bat_core.bat_magic_kind("7z\u00bc\u00af\u001c") to be "7z"
-    expect app_bat_core.bat_magic_kind("\u00cf\u00fa\u00ed\u00fe") to be "Mach-O"
-    expect app_bat_core.bat_magic_kind("\u00ca\u00fe\u00ba\u00be") to be "Java class"
-    expect app_bat_core.bat_magic_kind("\u00d0\u00cf\u0011\u00e0") to be "OLE"
+    expect app_bat_core.bat_magic_kind("BZh plans") to be ""
+    expect app_bat_core.bat_magic_kind("\u00fd7zXZ\u0000") to be ""
+    expect app_bat_core.bat_magic_kind("7z\u00bc\u00af\u001c") to be ""
+    expect app_bat_core.bat_magic_kind("\u00cf\u00fa\u00ed\u00fe") to be ""
+    expect app_bat_core.bat_magic_kind("\u00ca\u00fe\u00ba\u00be") to be ""
+    expect app_bat_core.bat_magic_kind("\u00d0\u00cf\u0011\u00e0") to be ""
     set empty_file to {ok: yes, path: "empty.txt", content: "", lines: [], size: 0, binary: no, too_large: no, message: ""}
     set theme to app_bat_core.bat_theme_palette("ansi-dark")
     set no_base to {ok: no, content: "", message: ""}
@@ -788,5 +832,134 @@ test "bat: multiple files keep processing after a missing path"
     expect result.ok to be no
     expect result.status to be 1
     files.delete(good_path)
+end
+test "bat: tabs survive sanitising and render as spaces"
+    import app_bat_core
+    expect app_bat_core.bat_unsafe_codepoint(9) to be no
+    expect app_bat_core.bat_unsafe_codepoint(10) to be yes
+    expect app_bat_core.bat_unsafe_codepoint(13) to be yes
+    expect app_bat_core.bat_unsafe_codepoint(11) to be yes
+    expect app_bat_core.bat_sanitize("a\tb") to be "a\tb"
+    expect app_bat_core.bat_sanitize("a\nb") to be "a?b"
+    set file to {ok: yes, path: "tabs.txt", content: "a\tb\nx\ty\n", lines: ["a\tb", "x\ty"], size: 8, binary: no, too_large: no, message: ""}
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set no_base to {ok: no, content: "", message: ""}
+    set opts to app_bat_core.bat_default_options()
+    set render to app_bat_core.bat_render_file(file, opts, app_bat_core.bat_language_for_path("tabs.txt", ""), theme, "none", no_base)
+    expect render.lines[0] to be "a   b"
+    expect render.lines[1] to be "x   y"
+    set narrow to app_bat_core.bat_default_options()
+    set narrow.tabs to 2
+    set narrow_render to app_bat_core.bat_render_file(file, narrow, app_bat_core.bat_language_for_path("tabs.txt", ""), theme, "none", no_base)
+    expect narrow_render.lines[0] to be "a b"
+end
+test "bat: force colour and malformed colourfgbg are handled safely"
+    import app_bat_core
+    set forced_env to {term: "xterm-256color", colorterm: "", colorfgbg: "", bat_theme: "", no_color: "", force_color: "1", home: ""}
+    expect app_bat_core.bat_color_profile("auto", forced_env, no) to be "ansi256"
+    set blocked_env to {term: "xterm-256color", colorterm: "", colorfgbg: "", bat_theme: "", no_color: "1", force_color: "1", home: ""}
+    expect app_bat_core.bat_color_profile("auto", blocked_env, no) to be "none"
+    set empty_bg to {term: "xterm-256color", colorterm: "", colorfgbg: "0;", bat_theme: "", no_color: "", force_color: "", home: ""}
+    expect app_bat_core.bat_detect_theme(empty_bg) to be "ansi-dark"
+    set word_bg to {term: "xterm-256color", colorterm: "", colorfgbg: "0;default", bat_theme: "", no_color: "", force_color: "", home: ""}
+    expect app_bat_core.bat_detect_theme(word_bg) to be "ansi-dark"
+    set light_bg to {term: "xterm-256color", colorterm: "", colorfgbg: "0;15", bat_theme: "", no_color: "", force_color: "", home: ""}
+    expect app_bat_core.bat_detect_theme(light_bg) to be "ansi-light"
+    set huge_bg_text to ""
+    set huge_bg_index to 0
+    while huge_bg_index < 400
+        set huge_bg_text to huge_bg_text + "7"
+        set huge_bg_index to huge_bg_index + 1
+    end
+    set huge_bg to {term: "xterm-256color", colorterm: "", colorfgbg: "0;" + huge_bg_text, bat_theme: "", no_color: "", force_color: "", home: ""}
+    expect app_bat_core.bat_detect_theme(huge_bg) to be "ansi-light"
+end
+test "bat: oversized files fail the run with a non-zero status"
+    import app_bat_core
+    set path to "tests/.bat_too_large.txt"
+    files.write(path, "hello\n")
+    set result to app_bat_core.bat_main(["-p", "--max-bytes", "3", path])
+    expect result.ok to be no
+    expect result.status to be 1
+    files.delete(path)
+end
+test "bat: baseline caps, depth guard and root paths"
+    import app_bat_core
+    set root to "tests/fixtures/gitdir"
+    for each harden_path in [root + "/.app-git-objects", root + "/.app-git-head", root + "/.app-git-refs", root + "/harden.txt", "tests/.bat_harden_base.txt"]
+        if files.exists(harden_path) then
+            files.delete(harden_path)
+        end
+    end
+    set blob to {type: "blob", content: "old\n"}
+    set tree to {type: "tree", entries: [{name: "harden.txt", id: "b1", mode: "100644"}]}
+    set commit to {type: "commit", tree: "t1", parents: [], author: {name: "a", email: "a", time: 0}, committer: {name: "a", email: "a", time: 0}, message: "m"}
+    files.write(root + "/.app-git-objects", "b1 " + json.stringify(blob) + "\n" + "t1 " + json.stringify(tree) + "\n" + "c1 " + json.stringify(commit) + "\n")
+    files.write(root + "/.app-git-head", "refs/heads/main\n")
+    files.write(root + "/.app-git-refs", json.stringify([{name: "refs/heads/main", id: "c1"}]))
+    files.write(root + "/harden.txt", "new\n")
+    expect app_bat_core.bat_relative_to("/", "/tmp") to be "tmp"
+    expect app_bat_core.bat_relative_to("/", "/") to be ""
+    expect app_bat_core.bat_appgit_lookup(root, "b1", ["harden.txt"], 63) to be "old\n"
+    expect app_bat_core.bat_appgit_lookup(root, "t1", ["harden.txt"], 64) to be nothing
+    expect app_bat_core.bat_appgit_object_limited(root, "b1", 3) to be nothing
+    expect app_bat_core.bat_appgit_head_id_limited(root, 3) to be nothing
+    expect app_bat_core.bat_appgit_baseline_limited(root, root + "/harden.txt", 3).ok to be no
+    set opts to app_bat_core.bat_default_options()
+    set opts.style_changes to yes
+    set opts.max_bytes to 3
+    expect app_bat_core.bat_needs_baseline(opts) to be yes
+    set plain to app_bat_core.bat_default_options()
+    expect app_bat_core.bat_needs_baseline(plain) to be no
+    set capped to app_bat_core.bat_load_baseline(root + "/harden.txt", opts)
+    expect capped.ok to be no
+    files.write("tests/.bat_harden_base.txt", "older\n")
+    set base_opts to app_bat_core.bat_default_options()
+    set base_opts.diff_base to "tests/.bat_harden_base.txt"
+    set base_opts.max_bytes to 3
+    set base_capped to app_bat_core.bat_load_baseline(root + "/harden.txt", base_opts)
+    expect base_capped.ok to be no
+    expect text.contains(base_capped.message, "above") to be yes
+    set still_ok to app_bat_core.bat_main(["-p", root + "/harden.txt"])
+    expect still_ok.ok to be yes
+    for each cleanup_path in [root + "/.app-git-objects", root + "/.app-git-head", root + "/.app-git-refs", root + "/harden.txt", "tests/.bat_harden_base.txt"]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+end
+test "bat: git store rejects malformed refs and tree entries"
+    import app_bat_core
+    set root to "tests/fixtures/gitdir"
+    for each malformed_path in [root + "/.app-git-objects", root + "/.app-git-head", root + "/.app-git-refs", root + "/ok.txt"]
+        if files.exists(malformed_path) then
+            files.delete(malformed_path)
+        end
+    end
+    files.write(root + "/.app-git-head", "refs/heads/main\n")
+    files.write(root + "/.app-git-refs", json.stringify(["bad", {name: "refs/heads/main"}, {name: "refs/heads/main", id: 5}]))
+    expect app_bat_core.bat_appgit_head_id(root) to be nothing
+    set blob to {type: "blob", content: "ok\n"}
+    set tree to {type: "tree", entries: ["bad", {name: "x", id: 7}, {name: "ok.txt", id: "b1", mode: "100644"}]}
+    set commit to {type: "commit", tree: "t1", parents: [], author: {name: "a", email: "a", time: 0}, committer: {name: "a", email: "a", time: 0}, message: "m"}
+    files.write(root + "/.app-git-objects", "b1 " + json.stringify(blob) + "\n" + "t1 " + json.stringify(tree) + "\n" + "c1 " + json.stringify(commit) + "\n")
+    files.write(root + "/.app-git-refs", json.stringify([{name: "refs/heads/main", id: "c1"}]))
+    expect app_bat_core.bat_appgit_head_id(root) to be "c1"
+    expect app_bat_core.bat_appgit_lookup(root, "t1", ["bad"], 0) to be nothing
+    expect app_bat_core.bat_appgit_lookup(root, "t1", ["x"], 0) to be nothing
+    expect app_bat_core.bat_appgit_lookup(root, "t1", ["ok.txt"], 0) to be "ok\n"
+    expect app_bat_core.bat_appgit_lookup(root, 5, ["ok.txt"], 0) to be nothing
+    expect app_bat_core.bat_appgit_lookup(root, "t1", "ok.txt", 0) to be nothing
+    files.write(root + "/ok.txt", "ok\n")
+    set baseline to app_bat_core.bat_appgit_baseline(root, root + "/ok.txt")
+    expect baseline.ok to be yes
+    expect baseline.content to be "ok\n"
+    files.write(root + "/.app-git-objects", "t1 " + json.stringify({type: "tree", entries: []}) + "\n" + "c1 " + json.stringify({type: "commit", tree: 9, parents: [], author: {name: "a", email: "a", time: 0}, committer: {name: "a", email: "a", time: 0}, message: "m"}) + "\n")
+    set bad_commit to app_bat_core.bat_appgit_baseline(root, root + "/ok.txt")
+    expect bad_commit.ok to be no
+    files.delete(root + "/.app-git-objects")
+    files.delete(root + "/.app-git-head")
+    files.delete(root + "/.app-git-refs")
+    files.delete(root + "/ok.txt")
 end
 

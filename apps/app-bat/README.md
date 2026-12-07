@@ -95,9 +95,11 @@ cat FILE | rb run src/app-bat.rb -
 - **Binary safety.** Files containing NUL bytes, a high proportion of control
   characters, or common magic headers are summarised instead of dumped. Use
   `--force-text` to override. Invalid UTF-8 is reported, not rendered.
-- **Bounded memory.** Files above `--max-bytes` are refused rather than loaded,
-  and exact diffs are skipped above `--rows`-independent line/cell caps and
-  replaced with a safe fallback gutter.
+- **Bounded memory.** Redblue has no stat or streaming API, so input is read
+  before its size is checked; files above `--max-bytes` are then refused.
+  Baselines from `.app-git-*` and `--diff-base` use the same byte cap before
+  parsing. Exact diffs are skipped above line/cell caps and replaced with a safe
+  fallback gutter.
 - **Terminal behaviour.** Colour and paging default to the terminal state:
   piped output is plain and unpaged, a terminal gets numbers, gutter, header,
   and a `-- more --` pager. `--tty`/`--no-tty` and `--color`/`--paging` override

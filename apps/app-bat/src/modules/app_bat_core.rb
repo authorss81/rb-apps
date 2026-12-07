@@ -17,9 +17,11 @@ module AppBat
     constant DEFAULT_ROWS to 24
     constant DEFAULT_MAX_BYTES to 67108864
     constant MAX_RANGE to 9007199254740991
-    constant MAX_DIFF_LINES to 4000
-    constant MAX_DIFF_CELLS to 6000000
+    constant MAX_DIGITS to 16
+    constant MAX_DIFF_LINES to 2000
+    constant MAX_DIFF_CELLS to 1000000
     constant MAX_WALK to 64
+    constant MAX_APPGIT_DEPTH to 64
 
     constant IDENT_START to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$"
     constant IDENT_CHARS to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789"
@@ -34,6 +36,88 @@ module AppBat
             give back ""
         end
         give back to_text(value)
+    end
+
+    to bat_byte_size(value)
+        give back length(bytes.from_text(bat_text(value)))
+    end
+
+    to bat_utf8_codepoint(value)
+        if is_list(value) is no then
+            give back 0
+        end
+        set uc_count to length(value)
+        if uc_count <= 0 then
+            give back 0
+        end
+        set uc_first to value[0]
+        if uc_count is 1 then
+            give back uc_first
+        end
+        if uc_count is 2 then
+            give back uc_first % 32 * 64 + value[1] % 64
+        end
+        if uc_count is 3 then
+            give back uc_first % 16 * 4096 + value[1] % 64 * 64 + value[2] % 64
+        end
+        if uc_count is 4 then
+            give back uc_first % 8 * 262144 + value[1] % 64 * 4096 + value[2] % 64 * 64 + value[3] % 64
+        end
+        give back 0
+    end
+
+    to bat_unsafe_codepoint(value)
+        if is_number(value) is no then
+            give back yes
+        end
+        set ucp_code to math.floor(value)
+        if ucp_code is 9 then
+            give back no
+        end
+        if ucp_code < 32 then
+            give back yes
+        end
+        if ucp_code is 127 then
+            give back yes
+        end
+        if ucp_code >= 128 and ucp_code <= 159 then
+            give back yes
+        end
+        if ucp_code is 173 or ucp_code is 1564 then
+            give back yes
+        end
+        if ucp_code >= 8203 and ucp_code <= 8207 then
+            give back yes
+        end
+        if ucp_code >= 8232 and ucp_code <= 8238 then
+            give back yes
+        end
+        if ucp_code >= 8288 and ucp_code <= 8297 then
+            give back yes
+        end
+        if ucp_code is 65279 then
+            give back yes
+        end
+        if ucp_code >= 65529 and ucp_code <= 65531 then
+            give back yes
+        end
+        give back no
+    end
+
+    to bat_sanitize(value)
+        set sa_text to bat_text(value)
+        set sa_parts to []
+        set sa_index to 0
+        while sa_index < length(sa_text)
+            set sa_char to text.slice(sa_text, sa_index, 1)
+            if bat_unsafe_codepoint(bat_utf8_codepoint(bytes.from_text(sa_char))) is yes then
+                append("sa_parts", "?")
+            else
+                append("sa_parts", sa_char)
+            end
+            set sa_index to sa_index + 1
+        end
+        give back text.join(sa_parts, "")
     end
 
     to bat_is_blank(value)
@@ -107,7 +191,7 @@ module AppBat
         end
         set dl_index to 0
         while dl_index < length(values) - 1
-            set dl_out to push(dl_out, values[dl_index])
+            append("dl_out", values[dl_index])
             set dl_index to dl_index + 1
         end
         give back dl_out
@@ -131,6 +215,35 @@ module AppBat
             give back no
         end
         give back text.contains(DIGITS, character)
+    end
+
+    to bat_digit_value(value)
+        set dv_text to text.trim(bat_text(value))
+        if dv_text is "" then
+            give back nothing
+        end
+        set dv_index to 0
+        while dv_index < length(dv_text)
+            if not bat_is_digit(text.slice(dv_text, dv_index, 1)) then
+                give back nothing
+            end
+            set dv_index to dv_index + 1
+        end
+        set dv_start to 0
+        while dv_start < length(dv_text)
+            if text.slice(dv_text, dv_start, 1) is not "0" then
+                break
+            end
+            set dv_start to dv_start + 1
+        end
+        set dv_digits to text.slice(dv_text, dv_start, length(dv_text) - dv_start)
+        if dv_digits is "" then
+            give back 0
+        end
+        if length(dv_digits) > MAX_DIGITS then
+            give back MAX_RANGE
+        end
+        give back to_number(dv_digits)
     end
 
     to bat_is_ident_start(character)
@@ -201,6 +314,9 @@ module AppBat
         if po_text is "" then
             give back nothing
         end
+        if length(po_text) > 30 then
+            give back nothing
+        end
         set po_number to 0
         set po_index to 0
         while po_index < length(po_text)
@@ -263,11 +379,13 @@ module AppBat
             give back "truecolor"
         end
         if mode is "auto" then
-            if tty is no then
-                give back "none"
-            end
             if env.no_color is not "" and env.no_color is not "0" then
                 give back "none"
+            end
+            if tty is no then
+                if env.force_color is "" or env.force_color is "0" then
+                    give back "none"
+                end
             end
         end
         set cp_colorterm to text.lowercase(bat_text(env.colorterm))
@@ -325,9 +443,10 @@ module AppBat
         if dt_fgbg is not "" then
             set dt_parts to text.split(dt_fgbg, ";")
             if length(dt_parts) >= 2 then
-                set dt_bg to to_text(dt_parts[length(dt_parts) - 1])
-                if text.contains("0123456789", text.slice(dt_bg, 0, 1)) then
-                    if to_number(dt_bg) >= 7 then
+                set dt_bg to text.trim(to_text(dt_parts[length(dt_parts) - 1]))
+                set dt_bg_value to bat_digit_value(dt_bg)
+                if dt_bg_value is not nothing then
+                    if dt_bg_value >= 7 then
                         give back "ansi-light"
                     end
                     give back "ansi-dark"
@@ -490,23 +609,23 @@ module AppBat
         end
         set an_parts to []
         if profile is "truecolor" then
-            set an_parts to push(an_parts, "38;2;" + to_text(style.r) + ";" + to_text(style.g) + ";" + to_text(style.b))
+            append("an_parts", "38;2;" + to_text(style.r) + ";" + to_text(style.g) + ";" + to_text(style.b))
         else if profile is "ansi256" then
-            set an_parts to push(an_parts, "38;5;" + to_text(bat_ansi256_index(style)))
+            append("an_parts", "38;5;" + to_text(bat_ansi256_index(style)))
         else
-            set an_parts to push(an_parts, bat_ansi16_code(style))
+            append("an_parts", bat_ansi16_code(style))
         end
         if style.bold is yes then
-            set an_parts to push(an_parts, "1")
+            append("an_parts", "1")
         end
         if style.dim is yes then
-            set an_parts to push(an_parts, "2")
+            append("an_parts", "2")
         end
         if style.italic is yes then
-            set an_parts to push(an_parts, "3")
+            append("an_parts", "3")
         end
         if style.underline is yes then
-            set an_parts to push(an_parts, "4")
+            append("an_parts", "4")
         end
         give back "\u001b[" + text.join(an_parts, ";") + "m"
     end
@@ -681,14 +800,10 @@ module AppBat
         if pi_text is "" then
             give back nothing
         end
-        set pi_index to 0
-        while pi_index < length(pi_text)
-            if not bat_is_digit(text.slice(pi_text, pi_index, 1)) then
-                give back nothing
-            end
-            set pi_index to pi_index + 1
+        set pi_number to bat_digit_value(pi_text)
+        if pi_number is nothing then
+            give back nothing
         end
-        set pi_number to to_number(pi_text)
         if pi_number < 1 then
             give back nothing
         end
@@ -707,7 +822,7 @@ module AppBat
         if pr_colon is nothing then
             set pr_one to bat_positive_int(pr_text)
             if pr_one is nothing then
-                give back {ok: no, start: 0, finish: 0, message: "invalid line range: " + pr_text}
+                give back {ok: no, start: 0, finish: 0, message: "invalid line range: " + bat_sanitize(pr_text)}
             end
             give back {ok: yes, start: pr_one, finish: pr_one, message: ""}
         end
@@ -718,17 +833,17 @@ module AppBat
         if not bat_is_blank(pr_left) then
             set pr_start to bat_positive_int(pr_left)
             if pr_start is nothing then
-                give back {ok: no, start: 0, finish: 0, message: "invalid line range: " + pr_text}
+                give back {ok: no, start: 0, finish: 0, message: "invalid line range: " + bat_sanitize(pr_text)}
             end
         end
         if not bat_is_blank(pr_right) then
             set pr_finish to bat_positive_int(pr_right)
             if pr_finish is nothing then
-                give back {ok: no, start: 0, finish: 0, message: "invalid line range: " + pr_text}
+                give back {ok: no, start: 0, finish: 0, message: "invalid line range: " + bat_sanitize(pr_text)}
             end
         end
         if pr_finish < pr_start then
-            give back {ok: no, start: 0, finish: 0, message: "line range ends before it starts: " + pr_text}
+            give back {ok: no, start: 0, finish: 0, message: "line range ends before it starts: " + bat_sanitize(pr_text)}
         end
         give back {ok: yes, start: pr_start, finish: pr_finish, message: ""}
     end
@@ -741,7 +856,7 @@ module AppBat
         set mr_out to []
         for each mr_range in mr_sorted
             if length(mr_out) is 0 then
-                set mr_out to push(mr_out, {start: mr_range.start, finish: mr_range.finish})
+                append("mr_out", {start: mr_range.start, finish: mr_range.finish})
             else
                 set mr_last to mr_out[length(mr_out) - 1]
                 if mr_range.start <= mr_last.finish + 1 then
@@ -750,9 +865,9 @@ module AppBat
                     if mr_range.finish > mr_new_finish then
                         set mr_new_finish to mr_range.finish
                     end
-                    set mr_out to push(mr_out, {start: mr_last.start, finish: mr_new_finish})
+                    append("mr_out", {start: mr_last.start, finish: mr_new_finish})
                 else
-                    set mr_out to push(mr_out, {start: mr_range.start, finish: mr_range.finish})
+                    append("mr_out", {start: mr_range.start, finish: mr_range.finish})
                 end
             end
         end
@@ -776,7 +891,7 @@ module AppBat
         if length(ranges) is 0 then
             set sl_index to 0
             while sl_index < length(lines)
-                set sl_out to push(sl_out, {number: sl_index + 1, text: lines[sl_index]})
+                append("sl_out", {number: sl_index + 1, text: lines[sl_index]})
                 set sl_index to sl_index + 1
             end
             give back sl_out
@@ -785,7 +900,7 @@ module AppBat
         while sl_index < length(lines)
             set sl_number to sl_index + 1
             if bat_in_ranges(sl_number, ranges) then
-                set sl_out to push(sl_out, {number: sl_number, text: lines[sl_index]})
+                append("sl_out", {number: sl_number, text: lines[sl_index]})
             end
             set sl_index to sl_index + 1
         end
@@ -819,13 +934,13 @@ module AppBat
         set df_index to 0
         while df_index < length(new_lines)
             if length(old_lines) is 0 then
-                set df_statuses to push(df_statuses, "added")
+                append("df_statuses", "added")
                 set df_added to df_added + 1
             else
-                set df_statuses to push(df_statuses, "modified")
+                append("df_statuses", "modified")
                 set df_modified to df_modified + 1
             end
-            set df_removed to push(df_removed, 0)
+            append("df_removed", 0)
             set df_index to df_index + 1
         end
         give back {statuses: df_statuses, removed: df_removed, removed_after: df_removed_after, added: df_added, removed_count: length(old_lines), modified: df_modified, ok: no, message: "file is too large for an exact diff"}
@@ -844,10 +959,10 @@ module AppBat
         set dg_j to 0
         set dg_first to []
         while dg_j <= dg_m
-            set dg_first to push(dg_first, 0)
+            append("dg_first", 0)
             set dg_j to dg_j + 1
         end
-        set dg_dp to push(dg_dp, dg_first)
+        append("dg_dp", dg_first)
         set dg_i to 1
         while dg_i <= dg_n
             set dg_prev to dg_dp[dg_i - 1]
@@ -855,21 +970,21 @@ module AppBat
             set dg_j to 0
             while dg_j <= dg_m
                 if dg_j is 0 then
-                    set dg_row to push(dg_row, 0)
+                    append("dg_row", 0)
                 else if old_lines[dg_i - 1] is new_lines[dg_j - 1] then
-                    set dg_row to push(dg_row, dg_prev[dg_j - 1] + 1)
+                    append("dg_row", dg_prev[dg_j - 1] + 1)
                 else
                     set dg_up to dg_prev[dg_j]
                     set dg_left to dg_row[dg_j - 1]
                     if dg_up >= dg_left then
-                        set dg_row to push(dg_row, dg_up)
+                        append("dg_row", dg_up)
                     else
-                        set dg_row to push(dg_row, dg_left)
+                        append("dg_row", dg_left)
                     end
                 end
                 set dg_j to dg_j + 1
             end
-            set dg_dp to push(dg_dp, dg_row)
+            append("dg_dp", dg_row)
             set dg_i to dg_i + 1
         end
         set dg_ops to []
@@ -885,7 +1000,7 @@ module AppBat
                 end
             end
             if dg_same is yes then
-                set dg_ops to push(dg_ops, {kind: "same", old_index: dg_i - 1, new_index: dg_j - 1})
+                append("dg_ops", {kind: "same", old_index: dg_i - 1, new_index: dg_j - 1})
                 set dg_i to dg_i - 1
                 set dg_j to dg_j - 1
             else
@@ -898,10 +1013,10 @@ module AppBat
                     end
                 end
                 if dg_take_add is yes then
-                    set dg_ops to push(dg_ops, {kind: "add", old_index: dg_i, new_index: dg_j - 1})
+                    append("dg_ops", {kind: "add", old_index: dg_i, new_index: dg_j - 1})
                     set dg_j to dg_j - 1
                 else
-                    set dg_ops to push(dg_ops, {kind: "del", old_index: dg_i - 1, new_index: dg_j})
+                    append("dg_ops", {kind: "del", old_index: dg_i - 1, new_index: dg_j})
                     set dg_i to dg_i - 1
                 end
             end
@@ -917,8 +1032,8 @@ module AppBat
         set dg_pos to 0
         while dg_pos < length(dg_ops)
             if dg_ops[dg_pos].kind is "same" then
-                set dg_statuses to push(dg_statuses, "same")
-                set dg_removed to push(dg_removed, dg_pending_removed)
+                append("dg_statuses", "same")
+                append("dg_removed", dg_pending_removed)
                 set dg_removed_count to dg_removed_count + dg_pending_removed
                 set dg_pending_removed to 0
                 set dg_pos to dg_pos + 1
@@ -933,9 +1048,9 @@ module AppBat
                         set dg_grouping to no
                     else
                         if dg_ops[dg_pos].kind is "add" then
-                            set dg_new_run to push(dg_new_run, dg_ops[dg_pos].new_index)
+                            append("dg_new_run", dg_ops[dg_pos].new_index)
                         else
-                            set dg_old_run to push(dg_old_run, dg_ops[dg_pos].old_index)
+                            append("dg_old_run", dg_ops[dg_pos].old_index)
                         end
                         set dg_pos to dg_pos + 1
                     end
@@ -948,10 +1063,10 @@ module AppBat
                 set dg_run_index to 0
                 while dg_run_index < length(dg_new_run)
                     if dg_run_index < dg_pairs then
-                        set dg_statuses to push(dg_statuses, "modified")
+                        append("dg_statuses", "modified")
                         set dg_modified to dg_modified + 1
                     else
-                        set dg_statuses to push(dg_statuses, "added")
+                        append("dg_statuses", "added")
                         set dg_added to dg_added + 1
                     end
                     set dg_line_removed to 0
@@ -962,7 +1077,7 @@ module AppBat
                     if dg_run_index is length(dg_new_run) - 1 then
                         set dg_line_removed to dg_line_removed + dg_old_left
                     end
-                    set dg_removed to push(dg_removed, dg_line_removed)
+                    append("dg_removed", dg_line_removed)
                     set dg_removed_count to dg_removed_count + dg_line_removed
                     set dg_run_index to dg_run_index + 1
                 end
@@ -1020,18 +1135,22 @@ module AppBat
         give back {objects: to_text(path.join(root, ".app-git-objects")), refs: to_text(path.join(root, ".app-git-refs")), head: to_text(path.join(root, ".app-git-head"))}
     end
 
-    to bat_appgit_object(root, object_id)
-        set ag_paths to bat_appgit_paths(root)
-        if not files.exists(ag_paths.objects) then
-            give back nothing
-        end
-        set ag_lines to []
+    to bat_read_capped(read_path, max_bytes, label)
+        set rc_label to bat_text(label)
         try
-            set ag_lines to files.lines(ag_paths.objects)
-        catch error
-            give back nothing
+            set rc_content to files.read(read_path)
+        catch error of Error rc_problem
+            give back {ok: no, content: "", too_large: no, message: "cannot read " + rc_label + ": " + bat_text(rc_problem.message)}
         end
-        for each ag_line in ag_lines
+        set rc_size to bat_byte_size(rc_content)
+        if max_bytes > 0 and rc_size > max_bytes then
+            give back {ok: no, content: "", too_large: yes, message: rc_label + " is " + to_text(rc_size) + " bytes, above the " + to_text(max_bytes) + " byte limit"}
+        end
+        give back {ok: yes, content: rc_content, too_large: no, message: ""}
+    end
+
+    to bat_appgit_object_in(content, object_id)
+        for each ag_line in text.split(bat_text(content), "\n")
             if text.trim(ag_line) is not "" then
                 set ag_space to text.index_of(ag_line, " ")
                 if ag_space is not nothing then
@@ -1049,14 +1168,24 @@ module AppBat
         give back nothing
     end
 
-    to bat_appgit_head_id(root)
-        set ah_paths to bat_appgit_paths(root)
-        set ah_target to ""
-        try
-            set ah_target to text.trim(files.read(ah_paths.head))
-        catch error
+    to bat_appgit_object_limited(root, object_id, max_bytes)
+        set ag_paths to bat_appgit_paths(root)
+        if not files.exists(ag_paths.objects) then
             give back nothing
         end
+        set ag_read to bat_read_capped(ag_paths.objects, max_bytes, "git object store")
+        if ag_read.ok is no then
+            give back nothing
+        end
+        give back bat_appgit_object_in(ag_read.content, object_id)
+    end
+
+    to bat_appgit_object(root, object_id)
+        give back bat_appgit_object_limited(root, object_id, DEFAULT_MAX_BYTES)
+    end
+
+    to bat_appgit_head_id_in(head_content, refs_content)
+        set ah_target to text.trim(bat_text(head_content))
         if ah_target is "" then
             give back nothing
         end
@@ -1064,16 +1193,47 @@ module AppBat
             give back ah_target
         end
         try
-            set ah_refs to json.parse(files.read(ah_paths.refs))
+            set ah_refs to json.parse(bat_text(refs_content))
+            if not is_list(ah_refs) then
+                give back nothing
+            end
             for each ah_ref in ah_refs
-                if ah_ref.name is ah_target then
-                    give back ah_ref.id
+                if is_record(ah_ref) then
+                    if is_text(ah_ref.name) and is_text(ah_ref.id) then
+                        if ah_ref.name is ah_target then
+                            give back ah_ref.id
+                        end
+                    end
                 end
             end
         catch error
             give back nothing
         end
         give back nothing
+    end
+
+    to bat_appgit_head_id_limited(root, max_bytes)
+        set ah_paths to bat_appgit_paths(root)
+        set ah_head to bat_read_capped(ah_paths.head, max_bytes, "git head")
+        if ah_head.ok is no then
+            give back nothing
+        end
+        set ah_target to text.trim(ah_head.content)
+        if ah_target is "" then
+            give back nothing
+        end
+        if not text.starts_with(ah_target, "refs/") then
+            give back ah_target
+        end
+        set ah_refs to bat_read_capped(ah_paths.refs, max_bytes, "git refs")
+        if ah_refs.ok is no then
+            give back nothing
+        end
+        give back bat_appgit_head_id_in(ah_head.content, ah_refs.content)
+    end
+
+    to bat_appgit_head_id(root)
+        give back bat_appgit_head_id_limited(root, DEFAULT_MAX_BYTES)
     end
 
     to bat_relative_to(root, file_path)
@@ -1082,14 +1242,24 @@ module AppBat
         if rr_file is rr_root then
             give back ""
         end
-        if text.starts_with(rr_file, rr_root + "/") then
-            give back text.slice(rr_file, length(rr_root) + 1, length(rr_file) - length(rr_root) - 1)
+        set rr_prefix to rr_root
+        if not text.ends_with(rr_prefix, "/") then
+            set rr_prefix to rr_prefix + "/"
+        end
+        if text.starts_with(rr_file, rr_prefix) then
+            give back text.slice(rr_file, length(rr_prefix), length(rr_file) - length(rr_prefix))
         end
         give back nothing
     end
 
-    to bat_appgit_lookup(root, tree_id, parts, index)
-        set al_object to bat_appgit_object(root, tree_id)
+    to bat_appgit_lookup_in(content, tree_id, parts, index)
+        if not is_text(tree_id) or not is_list(parts) then
+            give back nothing
+        end
+        if index >= MAX_APPGIT_DEPTH then
+            give back nothing
+        end
+        set al_object to bat_appgit_object_in(content, tree_id)
         if al_object is nothing then
             give back nothing
         end
@@ -1097,7 +1267,7 @@ module AppBat
             give back nothing
         end
         if index >= length(parts) then
-            if al_object.type is "blob" then
+            if al_object.type is "blob" and is_text(al_object.content) then
                 give back al_object.content
             end
             give back nothing
@@ -1106,37 +1276,62 @@ module AppBat
             give back nothing
         end
         for each al_entry in al_object.entries
-            if al_entry.name is parts[index] then
-                if index is length(parts) - 1 then
-                    if al_entry.mode is "40000" or al_entry.mode is "040000" then
-                        give back nothing
-                    end
-                    set al_blob to bat_appgit_object(root, al_entry.id)
-                    if al_blob is not nothing then
-                        if is_record(al_blob) then
-                            if al_blob.type is "blob" then
-                                give back al_blob.content
+            if is_record(al_entry) then
+                if is_text(al_entry.name) and is_text(al_entry.id) then
+                    if al_entry.name is parts[index] then
+                        if index is length(parts) - 1 then
+                            if al_entry.mode is "40000" or al_entry.mode is "040000" then
+                                give back nothing
                             end
+                            set al_blob to bat_appgit_object_in(content, al_entry.id)
+                            if al_blob is not nothing then
+                                if is_record(al_blob) then
+                                    if al_blob.type is "blob" and is_text(al_blob.content) then
+                                        give back al_blob.content
+                                    end
+                                end
+                            end
+                            give back nothing
                         end
+                        give back bat_appgit_lookup_in(content, al_entry.id, parts, index + 1)
                     end
-                    give back nothing
                 end
-                give back bat_appgit_lookup(root, al_entry.id, parts, index + 1)
             end
         end
         give back nothing
     end
 
-    to bat_appgit_baseline(root, file_path)
+    to bat_appgit_lookup_limited(root, tree_id, parts, index, max_bytes)
+        set al_paths to bat_appgit_paths(root)
+        if not files.exists(al_paths.objects) then
+            give back nothing
+        end
+        set al_read to bat_read_capped(al_paths.objects, max_bytes, "git object store")
+        if al_read.ok is no then
+            give back nothing
+        end
+        give back bat_appgit_lookup_in(al_read.content, tree_id, parts, index)
+    end
+
+    to bat_appgit_lookup(root, tree_id, parts, index)
+        give back bat_appgit_lookup_limited(root, tree_id, parts, index, DEFAULT_MAX_BYTES)
+    end
+
+    to bat_appgit_baseline_limited(root, file_path, max_bytes)
         set ab_relative to bat_relative_to(root, file_path)
         if ab_relative is nothing or ab_relative is "" then
             give back {ok: no, content: "", message: "file is outside the repository"}
         end
-        set ab_head to bat_appgit_head_id(root)
+        set ab_head to bat_appgit_head_id_limited(root, max_bytes)
         if ab_head is nothing then
             give back {ok: no, content: "", message: "repository has no HEAD commit"}
         end
-        set ab_commit to bat_appgit_object(root, ab_head)
+        set ab_paths to bat_appgit_paths(root)
+        set ab_store to bat_read_capped(ab_paths.objects, max_bytes, "git object store")
+        if ab_store.ok is no then
+            give back {ok: no, content: "", message: ab_store.message}
+        end
+        set ab_commit to bat_appgit_object_in(ab_store.content, ab_head)
         set ab_bad_commit to no
         if ab_commit is nothing then
             set ab_bad_commit to yes
@@ -1148,12 +1343,19 @@ module AppBat
         if ab_bad_commit is yes then
             give back {ok: no, content: "", message: "cannot read HEAD commit"}
         end
+        if not is_text(ab_commit.tree) then
+            give back {ok: no, content: "", message: "cannot read HEAD commit"}
+        end
         set ab_parts to text.split(ab_relative, "/")
-        set ab_content to bat_appgit_lookup(root, ab_commit.tree, ab_parts, 0)
+        set ab_content to bat_appgit_lookup_in(ab_store.content, ab_commit.tree, ab_parts, 0)
         if ab_content is nothing then
             give back {ok: no, content: "", message: "file is not tracked at HEAD"}
         end
         give back {ok: yes, content: ab_content, message: ""}
+    end
+
+    to bat_appgit_baseline(root, file_path)
+        give back bat_appgit_baseline_limited(root, file_path, DEFAULT_MAX_BYTES)
     end
 
     to bat_find_git_root(file_path)
@@ -1180,12 +1382,11 @@ module AppBat
 
     to bat_load_baseline(file_path, options)
         if options.diff_base is not nothing then
-            try
-                set lb_content to files.read(options.diff_base)
-                give back {ok: yes, content: lb_content, source: "diff-base", message: ""}
-            catch error of Error lb_problem
-                give back {ok: no, content: "", source: "diff-base", message: "cannot read diff base: " + lb_problem.message}
+            set lb_base to bat_read_capped(options.diff_base, options.max_bytes, "diff base")
+            if lb_base.ok is no then
+                give back {ok: no, content: "", source: "diff-base", message: lb_base.message}
             end
+            give back {ok: yes, content: lb_base.content, source: "diff-base", message: ""}
         end
         if options.git is no then
             give back {ok: no, content: "", source: "", message: "git gutter disabled"}
@@ -1198,13 +1399,17 @@ module AppBat
             give back {ok: no, content: "", source: "", message: lb_root.message}
         end
         if lb_root.kind is "app-git" then
-            set lb_appgit to bat_appgit_baseline(lb_root.root, file_path)
+            set lb_appgit to bat_appgit_baseline_limited(lb_root.root, file_path, options.max_bytes)
             if lb_appgit.ok is yes then
                 give back {ok: yes, content: lb_appgit.content, source: "app-git", message: ""}
             end
             give back {ok: no, content: "", source: "app-git", message: lb_appgit.message}
         end
         give back {ok: no, content: "", source: "git", message: "standard Git objects need a binary/zlib reader"}
+    end
+
+    to bat_needs_baseline(options)
+        give back options.style_changes is yes
     end
 
     // ---- Syntax highlighter -------------------------------------------------
@@ -1294,11 +1499,11 @@ module AppBat
                 set hg_close to hg_state.quote
                 set hg_pos to text.index_of(text.slice(line, hg_at, hg_size - hg_at), hg_close)
                 if hg_pos is nothing then
-                    set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_size - hg_at), style: "string"})
+                    append("hg_tokens", {text: text.slice(line, hg_at, hg_size - hg_at), style: "string"})
                     set hg_at to hg_size
                 else
                     set hg_end to hg_at + hg_pos + length(hg_close)
-                    set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_end - hg_at), style: "string"})
+                    append("hg_tokens", {text: text.slice(line, hg_at, hg_end - hg_at), style: "string"})
                     set hg_at to hg_end
                     set hg_state.quote to nothing
                 end
@@ -1306,11 +1511,11 @@ module AppBat
                 set hg_close to hg_state.block.close
                 set hg_pos to text.index_of(text.slice(line, hg_at, hg_size - hg_at), hg_close)
                 if hg_pos is nothing then
-                    set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_size - hg_at), style: "comment"})
+                    append("hg_tokens", {text: text.slice(line, hg_at, hg_size - hg_at), style: "comment"})
                     set hg_at to hg_size
                 else
                     set hg_end to hg_at + hg_pos + length(hg_close)
-                    set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_end - hg_at), style: "comment"})
+                    append("hg_tokens", {text: text.slice(line, hg_at, hg_end - hg_at), style: "comment"})
                     set hg_at to hg_end
                     set hg_state.block to nothing
                 end
@@ -1318,18 +1523,18 @@ module AppBat
                 set hg_ch to text.slice(line, hg_at, 1)
                 set hg_comment to bat_match_line_comment(line, hg_at, language)
                 if hg_comment is not nothing then
-                    set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_size - hg_at), style: "comment"})
+                    append("hg_tokens", {text: text.slice(line, hg_at, hg_size - hg_at), style: "comment"})
                     set hg_at to hg_size
                 else if bat_find_block_start(line, hg_at, language) is not nothing then
                     set hg_block to bat_find_block_start(line, hg_at, language)
                     set hg_pos to text.index_of(text.slice(line, hg_at + length(hg_block.open), hg_size - hg_at - length(hg_block.open)), hg_block.close)
                     if hg_pos is nothing then
-                        set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_size - hg_at), style: "comment"})
+                        append("hg_tokens", {text: text.slice(line, hg_at, hg_size - hg_at), style: "comment"})
                         set hg_state.block to hg_block
                         set hg_at to hg_size
                     else
                         set hg_end to hg_at + length(hg_block.open) + hg_pos + length(hg_block.close)
-                        set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_end - hg_at), style: "comment"})
+                        append("hg_tokens", {text: text.slice(line, hg_at, hg_end - hg_at), style: "comment"})
                         set hg_at to hg_end
                     end
                 else if bat_starts_at(line, hg_at, "\"\"\"") or bat_starts_at(line, hg_at, "'''") then
@@ -1337,12 +1542,12 @@ module AppBat
                     set hg_rest to text.slice(line, hg_at + 3, hg_size - hg_at - 3)
                     set hg_pos to text.index_of(hg_rest, hg_delim)
                     if hg_pos is nothing then
-                        set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_size - hg_at), style: "string"})
+                        append("hg_tokens", {text: text.slice(line, hg_at, hg_size - hg_at), style: "string"})
                         set hg_state.quote to hg_delim
                         set hg_at to hg_size
                     else
                         set hg_end to hg_at + 3 + hg_pos + 3
-                        set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_end - hg_at), style: "string"})
+                        append("hg_tokens", {text: text.slice(line, hg_at, hg_end - hg_at), style: "string"})
                         set hg_at to hg_end
                     end
                 else if hg_ch is "\"" or hg_ch is "'" or hg_ch is "`" then
@@ -1354,7 +1559,7 @@ module AppBat
                             set hg_style to "attribute"
                         end
                     end
-                    set hg_tokens to push(hg_tokens, {text: hg_string.text, style: hg_style})
+                    append("hg_tokens", {text: hg_string.text, style: hg_style})
                     set hg_at to hg_string.index
                 else if bat_is_digit(hg_ch) then
                     set hg_j to hg_at + 1
@@ -1366,7 +1571,7 @@ module AppBat
                             break
                         end
                     end
-                    set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_j - hg_at), style: "number"})
+                    append("hg_tokens", {text: text.slice(line, hg_at, hg_j - hg_at), style: "number"})
                     set hg_at to hg_j
                 else if bat_is_ident_start(hg_ch) then
                     set hg_j to hg_at + 1
@@ -1385,13 +1590,13 @@ module AppBat
                             set hg_style to "attribute"
                         end
                     end
-                    set hg_tokens to push(hg_tokens, {text: hg_word, style: hg_style})
+                    append("hg_tokens", {text: hg_word, style: hg_style})
                     set hg_at to hg_j
                 else if bat_is_operator(hg_ch) then
-                    set hg_tokens to push(hg_tokens, {text: hg_ch, style: "operator"})
+                    append("hg_tokens", {text: hg_ch, style: "operator"})
                     set hg_at to hg_at + 1
                 else if bat_is_punctuation(hg_ch) then
-                    set hg_tokens to push(hg_tokens, {text: hg_ch, style: "punctuation"})
+                    append("hg_tokens", {text: hg_ch, style: "punctuation"})
                     set hg_at to hg_at + 1
                 else if hg_ch is " " or hg_ch is "\t" then
                     set hg_j to hg_at + 1
@@ -1403,10 +1608,10 @@ module AppBat
                             break
                         end
                     end
-                    set hg_tokens to push(hg_tokens, {text: text.slice(line, hg_at, hg_j - hg_at), style: "plain"})
+                    append("hg_tokens", {text: text.slice(line, hg_at, hg_j - hg_at), style: "plain"})
                     set hg_at to hg_j
                 else
-                    set hg_tokens to push(hg_tokens, {text: hg_ch, style: "plain"})
+                    append("hg_tokens", {text: hg_ch, style: "plain"})
                     set hg_at to hg_at + 1
                 end
             end
@@ -1442,15 +1647,15 @@ module AppBat
         set hm_tokens to []
         set hm_trimmed to text.trim(line)
         if bat_markdown_heading(hm_trimmed) is yes then
-            set hm_tokens to push(hm_tokens, {text: line, style: "heading"})
+            append("hm_tokens", {text: line, style: "heading"})
             give back {tokens: hm_tokens, state: state}
         end
         if text.starts_with(hm_trimmed, "```") or text.starts_with(hm_trimmed, "~~~") then
-            set hm_tokens to push(hm_tokens, {text: line, style: "keyword"})
+            append("hm_tokens", {text: line, style: "keyword"})
             give back {tokens: hm_tokens, state: state}
         end
         if text.starts_with(hm_trimmed, ">") then
-            set hm_tokens to push(hm_tokens, {text: line, style: "muted"})
+            append("hm_tokens", {text: line, style: "muted"})
             give back {tokens: hm_tokens, state: state}
         end
         set hm_at to 0
@@ -1459,11 +1664,11 @@ module AppBat
             if hm_ch is "`" then
                 set hm_pos to text.index_of(text.slice(line, hm_at + 1, length(line) - hm_at - 1), "`")
                 if hm_pos is nothing then
-                    set hm_tokens to push(hm_tokens, {text: text.slice(line, hm_at, length(line) - hm_at), style: "code"})
+                    append("hm_tokens", {text: text.slice(line, hm_at, length(line) - hm_at), style: "code"})
                     set hm_at to length(line)
                 else
                     set hm_end to hm_at + 1 + hm_pos + 1
-                    set hm_tokens to push(hm_tokens, {text: text.slice(line, hm_at, hm_end - hm_at), style: "code"})
+                    append("hm_tokens", {text: text.slice(line, hm_at, hm_end - hm_at), style: "code"})
                     set hm_at to hm_end
                 end
             else if hm_ch is "[" then
@@ -1478,14 +1683,14 @@ module AppBat
                     set hm_end_pos to text.index_of(text.slice(line, hm_close + 2, length(line) - hm_close - 2), ")")
                     if hm_end_pos is not nothing then
                         set hm_end to hm_close + 2 + hm_end_pos + 1
-                        set hm_tokens to push(hm_tokens, {text: text.slice(line, hm_at, hm_end - hm_at), style: "link"})
+                        append("hm_tokens", {text: text.slice(line, hm_at, hm_end - hm_at), style: "link"})
                         set hm_at to hm_end
                     else
-                        set hm_tokens to push(hm_tokens, {text: hm_ch, style: "plain"})
+                        append("hm_tokens", {text: hm_ch, style: "plain"})
                         set hm_at to hm_at + 1
                     end
                 else
-                    set hm_tokens to push(hm_tokens, {text: hm_ch, style: "plain"})
+                    append("hm_tokens", {text: hm_ch, style: "plain"})
                     set hm_at to hm_at + 1
                 end
             else
@@ -1500,7 +1705,7 @@ module AppBat
                 if hm_j is hm_at then
                     set hm_j to hm_at + 1
                 end
-                set hm_tokens to push(hm_tokens, {text: text.slice(line, hm_at, hm_j - hm_at), style: "plain"})
+                append("hm_tokens", {text: text.slice(line, hm_at, hm_j - hm_at), style: "plain"})
                 set hm_at to hm_j
             end
         end
@@ -1510,12 +1715,12 @@ module AppBat
     to bat_highlight_tag(line, index)
         set ht_tokens to []
         set ht_at to index
-        set ht_tokens to push(ht_tokens, {text: "<", style: "punctuation"})
+        append("ht_tokens", {text: "<", style: "punctuation"})
         set ht_at to ht_at + 1
         if ht_at < length(line) then
             set ht_mark to text.slice(line, ht_at, 1)
             if ht_mark is "/" or ht_mark is "!" or ht_mark is "?" then
-                set ht_tokens to push(ht_tokens, {text: ht_mark, style: "punctuation"})
+                append("ht_tokens", {text: ht_mark, style: "punctuation"})
                 set ht_at to ht_at + 1
             end
         end
@@ -1523,12 +1728,12 @@ module AppBat
         while ht_at < length(line)
             set ht_ch to text.slice(line, ht_at, 1)
             if ht_ch is ">" then
-                set ht_tokens to push(ht_tokens, {text: ">", style: "punctuation"})
+                append("ht_tokens", {text: ">", style: "punctuation"})
                 set ht_at to ht_at + 1
                 give back {tokens: ht_tokens, index: ht_at}
             else if ht_ch is "\"" or ht_ch is "'" then
                 set ht_string to bat_scan_string(line, ht_at, ht_ch)
-                set ht_tokens to push(ht_tokens, {text: ht_string.text, style: "string"})
+                append("ht_tokens", {text: ht_string.text, style: "string"})
                 set ht_at to ht_string.index
             else if bat_is_ident_start(ht_ch) then
                 set ht_j to ht_at + 1
@@ -1544,14 +1749,14 @@ module AppBat
                 end
                 set ht_word to text.slice(line, ht_at, ht_j - ht_at)
                 if ht_seen_name is no then
-                    set ht_tokens to push(ht_tokens, {text: ht_word, style: "tag"})
+                    append("ht_tokens", {text: ht_word, style: "tag"})
                     set ht_seen_name to yes
                 else
-                    set ht_tokens to push(ht_tokens, {text: ht_word, style: "attribute"})
+                    append("ht_tokens", {text: ht_word, style: "attribute"})
                 end
                 set ht_at to ht_j
             else if ht_ch is "=" then
-                set ht_tokens to push(ht_tokens, {text: "=", style: "operator"})
+                append("ht_tokens", {text: "=", style: "operator"})
                 set ht_at to ht_at + 1
             else if ht_ch is " " or ht_ch is "\t" then
                 set ht_j to ht_at + 1
@@ -1563,10 +1768,10 @@ module AppBat
                         break
                     end
                 end
-                set ht_tokens to push(ht_tokens, {text: text.slice(line, ht_at, ht_j - ht_at), style: "plain"})
+                append("ht_tokens", {text: text.slice(line, ht_at, ht_j - ht_at), style: "plain"})
                 set ht_at to ht_j
             else
-                set ht_tokens to push(ht_tokens, {text: ht_ch, style: "punctuation"})
+                append("ht_tokens", {text: ht_ch, style: "punctuation"})
                 set ht_at to ht_at + 1
             end
         end
@@ -1582,39 +1787,39 @@ module AppBat
                 set hl_close to hl_state.block.close
                 set hl_pos to text.index_of(text.slice(line, hl_at, length(line) - hl_at), hl_close)
                 if hl_pos is nothing then
-                    set hl_tokens to push(hl_tokens, {text: text.slice(line, hl_at, length(line) - hl_at), style: "comment"})
+                    append("hl_tokens", {text: text.slice(line, hl_at, length(line) - hl_at), style: "comment"})
                     set hl_at to length(line)
                 else
                     set hl_end to hl_at + hl_pos + length(hl_close)
-                    set hl_tokens to push(hl_tokens, {text: text.slice(line, hl_at, hl_end - hl_at), style: "comment"})
+                    append("hl_tokens", {text: text.slice(line, hl_at, hl_end - hl_at), style: "comment"})
                     set hl_at to hl_end
                     set hl_state.block to nothing
                 end
             else if bat_starts_at(line, hl_at, "<!--") then
                 set hl_pos to text.index_of(text.slice(line, hl_at + 4, length(line) - hl_at - 4), "-->")
                 if hl_pos is nothing then
-                    set hl_tokens to push(hl_tokens, {text: text.slice(line, hl_at, length(line) - hl_at), style: "comment"})
+                    append("hl_tokens", {text: text.slice(line, hl_at, length(line) - hl_at), style: "comment"})
                     set hl_state.block to bat_block("<!--", "-->")
                     set hl_at to length(line)
                 else
                     set hl_end to hl_at + 4 + hl_pos + 3
-                    set hl_tokens to push(hl_tokens, {text: text.slice(line, hl_at, hl_end - hl_at), style: "comment"})
+                    append("hl_tokens", {text: text.slice(line, hl_at, hl_end - hl_at), style: "comment"})
                     set hl_at to hl_end
                 end
             else if text.slice(line, hl_at, 1) is "<" then
                 set hl_tag to bat_highlight_tag(line, hl_at)
                 for each hl_token in hl_tag.tokens
-                    set hl_tokens to push(hl_tokens, hl_token)
+                    append("hl_tokens", hl_token)
                 end
                 set hl_at to hl_tag.index
             else if text.slice(line, hl_at, 1) is "&" then
                 set hl_pos to text.index_of(text.slice(line, hl_at, length(line) - hl_at), ";")
                 if hl_pos is nothing then
-                    set hl_tokens to push(hl_tokens, {text: "&", style: "constant"})
+                    append("hl_tokens", {text: "&", style: "constant"})
                     set hl_at to hl_at + 1
                 else
                     set hl_end to hl_at + hl_pos + 1
-                    set hl_tokens to push(hl_tokens, {text: text.slice(line, hl_at, hl_end - hl_at), style: "constant"})
+                    append("hl_tokens", {text: text.slice(line, hl_at, hl_end - hl_at), style: "constant"})
                     set hl_at to hl_end
                 end
             else
@@ -1629,7 +1834,7 @@ module AppBat
                 if hl_j is hl_at then
                     set hl_j to hl_at + 1
                 end
-                set hl_tokens to push(hl_tokens, {text: text.slice(line, hl_at, hl_j - hl_at), style: "plain"})
+                append("hl_tokens", {text: text.slice(line, hl_at, hl_j - hl_at), style: "plain"})
                 set hl_at to hl_j
             end
         end
@@ -1654,81 +1859,6 @@ module AppBat
     end
 
     // ---- Sanitising and rendering -------------------------------------------
-
-    to bat_utf8_codepoint(value)
-        if is_list(value) is no then
-            give back 0
-        end
-        set uc_count to length(value)
-        if uc_count <= 0 then
-            give back 0
-        end
-        set uc_first to value[0]
-        if uc_count is 1 then
-            give back uc_first
-        end
-        if uc_count is 2 then
-            give back uc_first % 32 * 64 + value[1] % 64
-        end
-        if uc_count is 3 then
-            give back uc_first % 16 * 4096 + value[1] % 64 * 64 + value[2] % 64
-        end
-        if uc_count is 4 then
-            give back uc_first % 8 * 262144 + value[1] % 64 * 4096 + value[2] % 64 * 64 + value[3] % 64
-        end
-        give back 0
-    end
-
-    to bat_unsafe_codepoint(value)
-        if is_number(value) is no then
-            give back yes
-        end
-        set ucp_code to math.floor(value)
-        if ucp_code < 32 then
-            give back yes
-        end
-        if ucp_code is 127 then
-            give back yes
-        end
-        if ucp_code >= 128 and ucp_code <= 159 then
-            give back yes
-        end
-        if ucp_code is 173 or ucp_code is 1564 then
-            give back yes
-        end
-        if ucp_code >= 8203 and ucp_code <= 8207 then
-            give back yes
-        end
-        if ucp_code >= 8232 and ucp_code <= 8238 then
-            give back yes
-        end
-        if ucp_code >= 8288 and ucp_code <= 8297 then
-            give back yes
-        end
-        if ucp_code is 65279 then
-            give back yes
-        end
-        if ucp_code >= 65529 and ucp_code <= 65531 then
-            give back yes
-        end
-        give back no
-    end
-
-    to bat_sanitize(value)
-        set sa_text to bat_text(value)
-        set sa_parts to []
-        set sa_index to 0
-        while sa_index < length(sa_text)
-            set sa_char to text.slice(sa_text, sa_index, 1)
-            if bat_unsafe_codepoint(bat_utf8_codepoint(bytes.from_text(sa_char))) is yes then
-                set sa_parts to push(sa_parts, "?")
-            else
-                set sa_parts to push(sa_parts, sa_char)
-            end
-            set sa_index to sa_index + 1
-        end
-        give back text.join(sa_parts, "")
-    end
 
     to bat_expand_tabs(value, tab_size)
         set et_text to bat_text(value)
@@ -1808,13 +1938,27 @@ module AppBat
         end
         set rf_out to []
         set rf_state to bat_initial_highlight_state()
+        set rf_last_number to length(rf_lines)
+        if length(rf_ranges) > 0 then
+            set rf_last_number to 0
+            for each rf_range in rf_ranges
+                if rf_range.finish > rf_last_number then
+                    set rf_last_number to rf_range.finish
+                end
+            end
+            if rf_last_number > length(rf_lines) then
+                set rf_last_number to length(rf_lines)
+            end
+        end
         set rf_index to 0
         while rf_index < length(rf_lines)
             set rf_number to rf_index + 1
-            set rf_expanded to bat_expand_tabs(bat_sanitize(rf_lines[rf_index]), options.tabs)
-            set rf_highlighted to bat_highlight_line(rf_expanded, language, rf_state)
-            set rf_state to rf_highlighted.state
-            if bat_in_ranges(rf_number, rf_ranges) then
+            if rf_number > rf_last_number then
+                set rf_index to length(rf_lines)
+            else if bat_in_ranges(rf_number, rf_ranges) is yes then
+                set rf_expanded to bat_expand_tabs(bat_sanitize(rf_lines[rf_index]), options.tabs)
+                set rf_highlighted to bat_highlight_line(rf_expanded, language, rf_state)
+                set rf_state to rf_highlighted.state
                 set rf_status to "same"
                 set rf_removed to 0
                 if rf_gutter is not nothing then
@@ -1832,9 +1976,13 @@ module AppBat
                 if rf_is_highlight is yes and profile is not "none" then
                     set rf_body to "\u001b[7m" + rf_body + RESET
                 end
-                set rf_out to push(rf_out, rf_prefix + rf_body)
+                append("rf_out", rf_prefix + rf_body)
+                set rf_index to rf_index + 1
+            else
+                set rf_scanned to bat_highlight_line(rf_lines[rf_index], language, rf_state)
+                set rf_state to rf_scanned.state
+                set rf_index to rf_index + 1
             end
-            set rf_index to rf_index + 1
         end
         give back {ok: yes, lines: rf_out, count: length(rf_selected), message: ""}
     end
@@ -1854,10 +2002,10 @@ module AppBat
             end
             set pg_index to pg_at
             while pg_index < pg_end
-                set pg_page to push(pg_page, lines[pg_index])
+                append("pg_page", lines[pg_index])
                 set pg_index to pg_index + 1
             end
-            set pg_out to push(pg_out, pg_page)
+            append("pg_out", pg_page)
             set pg_at to pg_end
         end
         give back pg_out
@@ -1870,7 +2018,7 @@ module AppBat
             say text.join(rp_pages[rp_index], "\n")
             set rp_index to rp_index + 1
             if rp_index < length(rp_pages) then
-                print "-- more -- (Enter to continue, q to quit) "
+                say "-- more -- (Enter to continue, q to quit)"
                 set rp_answer to ""
                 try
                     set rp_answer to input()
@@ -1887,16 +2035,32 @@ module AppBat
 
     // ---- Binary files and bounded loading -----------------------------------
 
+    to bat_bmp_header(mk_bytes)
+        if length(mk_bytes) < 14 then
+            give back no
+        end
+        if mk_bytes[0] is not 66 or mk_bytes[1] is not 77 then
+            give back no
+        end
+        if mk_bytes[6] is not 0 or mk_bytes[7] is not 0 then
+            give back no
+        end
+        if length(mk_bytes) >= 18 then
+            set bmp_dib to mk_bytes[14] + mk_bytes[15] * 256 + mk_bytes[16] * 65536 + mk_bytes[17] * 16777216
+            if bmp_dib < 12 or bmp_dib > 124 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to bat_magic_kind(content)
         set mk_text to bat_text(content)
-        if text.starts_with(mk_text, "%PDF") then
+        if text.starts_with(mk_text, "%PDF-") then
             give back "PDF"
         end
         if text.starts_with(mk_text, "GIF87a") or text.starts_with(mk_text, "GIF89a") then
             give back "GIF"
-        end
-        if text.starts_with(mk_text, "\u0089PNG") then
-            give back "PNG"
         end
         if text.starts_with(mk_text, "\u007fELF") then
             give back "ELF"
@@ -1904,14 +2068,11 @@ module AppBat
         if text.starts_with(mk_text, "PK\u0003\u0004") then
             give back "ZIP"
         end
-        if text.starts_with(mk_text, "\u001f\u008b") then
-            give back "gzip"
-        end
-        if text.starts_with(mk_text, "\u00ff\u00d8\u00ff") then
-            give back "JPEG"
-        end
         if text.starts_with(mk_text, "BM") then
-            give back "BMP"
+            set mk_bytes to bytes.from_text(mk_text)
+            if bat_bmp_header(mk_bytes) is yes then
+                give back "BMP"
+            end
         end
         if text.starts_with(mk_text, "II*\u0000") or text.starts_with(mk_text, "MM\u0000*") then
             give back "TIFF"
@@ -1923,22 +2084,11 @@ module AppBat
             give back "SQLite"
         end
         if text.starts_with(mk_text, "BZh") then
-            give back "bzip2"
-        end
-        if text.starts_with(mk_text, "\u00fd7zXZ\u0000") then
-            give back "xz"
-        end
-        if text.starts_with(mk_text, "7z\u00bc\u00af\u001c") then
-            give back "7z"
-        end
-        if text.starts_with(mk_text, "\u00fe\u00ed\u00fa\u00cf") or text.starts_with(mk_text, "\u00cf\u00fa\u00ed\u00fe") then
-            give back "Mach-O"
-        end
-        if text.starts_with(mk_text, "\u00ca\u00fe\u00ba\u00be") then
-            give back "Java class"
-        end
-        if text.starts_with(mk_text, "\u00d0\u00cf\u0011\u00e0") then
-            give back "OLE"
+            if length(mk_text) >= 4 then
+                if text.contains("123456789", text.slice(mk_text, 3, 1)) then
+                    give back "bzip2"
+                end
+            end
         end
         give back ""
     end
@@ -1947,9 +2097,7 @@ module AppBat
         set bc_text to bat_text(content)
         set bc_bytes to bytes.from_text(bc_text)
         set bc_size to length(bc_bytes)
-        if text.contains(bc_text, NUL) then
-            give back {binary: yes, size: bc_size, controls: bc_size, reason: "NUL byte"}
-        end
+        set bc_magic to bat_magic_kind(bc_text)
         set bc_control to 0
         set bc_index to 0
         while bc_index < bc_size
@@ -1961,12 +2109,14 @@ module AppBat
             end
             set bc_index to bc_index + 1
         end
-        if bc_size > 0 and bc_control * 20 > bc_size then
-            give back {binary: yes, size: bc_size, controls: bc_control, reason: "control characters"}
-        end
-        set bc_magic to bat_magic_kind(bc_text)
         if bc_magic is not "" then
             give back {binary: yes, size: bc_size, controls: bc_control, reason: bc_magic}
+        end
+        if text.contains(bc_text, NUL) then
+            give back {binary: yes, size: bc_size, controls: bc_size, reason: "NUL byte"}
+        end
+        if bc_size > 0 and bc_control * 20 > bc_size then
+            give back {binary: yes, size: bc_size, controls: bc_control, reason: "control characters"}
         end
         give back {binary: no, size: bc_size, controls: bc_control, reason: ""}
     end
@@ -2034,7 +2184,7 @@ module AppBat
     to bat_add_highlight(options, value)
         set ah_number to bat_positive_int(value)
         if ah_number is nothing then
-            set options.errors to push(options.errors, "invalid highlight line: " + bat_text(value))
+            set options.errors to push(options.errors, "invalid highlight line: " + bat_sanitize(bat_text(value)))
         else
             set options.highlight_lines to push(options.highlight_lines, ah_number)
         end
@@ -2070,7 +2220,7 @@ module AppBat
             else if sty_name is "grid" then
                 set options.style_changes to yes
             else if sty_name is not "" then
-                set options.errors to push(options.errors, "unknown style: " + sty_name)
+                set options.errors to push(options.errors, "unknown style: " + bat_sanitize(sty_name))
             end
         end
         give back options
@@ -2260,7 +2410,7 @@ module AppBat
                 set pa_index to pa_index + 1
             else if pa_argument is "--binary" then
                 if pa_index + 1 >= length(arguments) then
-                    set pa_options.errors to push(pa_options.errors, "--binary needs summary or refuse")
+                    set pa_options.errors to push(pa_options.errors, "--binary needs summary, refuse or text")
                     set pa_index to pa_index + 1
                 else
                     set pa_options.binary to text.lowercase(arguments[pa_index + 1])
@@ -2325,13 +2475,13 @@ module AppBat
             end
         end
         if pa_options.color is not "auto" and pa_options.color is not "always" and pa_options.color is not "never" and pa_options.color is not "16" and pa_options.color is not "256" and pa_options.color is not "truecolor" then
-            set pa_options.errors to push(pa_options.errors, "invalid color mode: " + pa_options.color)
+            set pa_options.errors to push(pa_options.errors, "invalid color mode: " + bat_sanitize(pa_options.color))
         end
         if pa_options.paging is not "auto" and pa_options.paging is not "always" and pa_options.paging is not "never" then
-            set pa_options.errors to push(pa_options.errors, "invalid paging mode: " + pa_options.paging)
+            set pa_options.errors to push(pa_options.errors, "invalid paging mode: " + bat_sanitize(pa_options.paging))
         end
         if pa_options.binary is not "summary" and pa_options.binary is not "refuse" and pa_options.binary is not "text" then
-            set pa_options.errors to push(pa_options.errors, "invalid binary mode: " + pa_options.binary)
+            set pa_options.errors to push(pa_options.errors, "invalid binary mode: " + bat_sanitize(pa_options.binary))
         end
         if pa_options.binary is "text" then
             set pa_options.force_text to yes
@@ -2381,7 +2531,7 @@ module AppBat
         end
         if length(mn_options.errors) > 0 then
             for each mn_problem in mn_options.errors
-                console.error("Error: " + mn_problem)
+                console.error("Error: " + bat_sanitize(mn_problem))
             end
             console.error("Try '" + APP_NAME + " --help' for usage.")
             give back {ok: no, status: 2, message: "invalid command line"}
@@ -2402,12 +2552,12 @@ module AppBat
             set mn_loaded to bat_load_input(mn_path, mn_options)
             if mn_loaded.ok is no then
                 if mn_loaded.binary is yes or mn_loaded.too_large is yes then
-                    console.error(mn_loaded.message)
-                    if mn_options.binary is "refuse" then
+                    console.error(bat_sanitize(mn_loaded.message))
+                    if mn_loaded.too_large is yes or mn_options.binary is "refuse" then
                         set mn_had_error to yes
                     end
                 else
-                    console.error("Error: " + mn_loaded.message)
+                    console.error("Error: " + bat_sanitize(mn_loaded.message))
                     set mn_had_error to yes
                 end
             else
@@ -2422,23 +2572,26 @@ module AppBat
                 if mn_language is nothing then
                     set mn_language to bat_language_for_path(mn_path, mn_first_line)
                 end
-                set mn_baseline to bat_load_baseline(mn_path, mn_options)
+                set mn_baseline to {ok: no, content: "", source: "", message: ""}
+                if bat_needs_baseline(mn_options) is yes then
+                    set mn_baseline to bat_load_baseline(mn_path, mn_options)
+                end
                 set mn_rendered to bat_render_file(mn_loaded, mn_options, mn_language, mn_theme, mn_profile, mn_baseline)
                 set mn_output to []
                 if mn_options.style_header is yes then
                     if mn_first_output is no then
-                        set mn_output to push(mn_output, "")
+                        append("mn_output", "")
                     end
                     if mn_profile is "none" then
-                        set mn_output to push(mn_output, "File: " + mn_path)
+                        append("mn_output", "File: " + bat_sanitize(mn_path))
                     else
-                        set mn_output to push(mn_output, bat_ansi(bat_theme_style(mn_theme, "accent"), mn_profile) + "File: " + bat_sanitize(mn_path) + RESET)
+                        append("mn_output", bat_ansi(bat_theme_style(mn_theme, "accent"), mn_profile) + "File: " + bat_sanitize(mn_path) + RESET)
                     end
                 else if mn_first_output is no then
-                    set mn_output to push(mn_output, "")
+                    append("mn_output", "")
                 end
                 for each mn_line in mn_rendered.lines
-                    set mn_output to push(mn_output, mn_line)
+                    append("mn_output", mn_line)
                 end
                 if mn_paging is yes then
                     bat_run_pager(mn_output, mn_options.rows)
