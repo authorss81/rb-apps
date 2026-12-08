@@ -20,6 +20,8 @@ constant MAX_PAGE_SIZE to 500
 constant MAX_INTERVAL to 3600
 constant MAX_CHECKPOINT_BYTES to 5000000
 constant MAX_PROCESS_LIMIT to 100000
+constant MAX_LOCK_STALE_AGE to 604800
+constant QUARANTINE_KEEP to 5
 to is_not_empty(value)
     give back value is not ""
 end
@@ -878,6 +880,35 @@ to checkpoint_valid(payload)
     if length(samples) > capacity then
         give back no
     end
+    set inner_session to record_get(inner, "session", nothing)
+    if inner_session is not nothing then
+        if not is_text(inner_session) then
+            give back no
+        end
+    end
+    set inner_started_at to record_get(inner, "started_at", nothing)
+    if inner_started_at is not nothing then
+        if not is_text(inner_started_at) then
+            give back no
+        end
+    end
+    set stats to record_get(inner, "stats", nothing)
+    if stats is not nothing then
+        if not is_record(stats) then
+            give back no
+        end
+        for each stat_name in ["saves", "errors", "loads", "corruptions"]
+            set stat_value to record_get(stats, stat_name, nothing)
+            if stat_value is not nothing then
+                if not is_number(stat_value) then
+                    give back no
+                end
+                if stat_value < 0 then
+                    give back no
+                end
+            end
+        end
+    end
     set config to record_get(payload, "config", nothing)
     if config is not nothing then
         if not is_record(config) then
@@ -939,6 +970,26 @@ to remove_file_quiet(path)
     end
     give back nothing
 end
+to unique_temp_path(base, tag)
+    if not is_text(base) then
+        give back ""
+    end
+    if text.trim(base) is "" then
+        give back ""
+    end
+    set utp_now to time.now()
+    set utp_pid to current_pid("/proc")
+    set utp_counter to 0
+    set utp_candidate to base + "." + to_text(tag) + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
+    while files.exists(utp_candidate) and utp_counter < 100
+        set utp_counter to utp_counter + 1
+        set utp_candidate to base + "." + to_text(tag) + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds) + "." + to_text(utp_counter)
+    end
+    if files.exists(utp_candidate) then
+        give back ""
+    end
+    give back utp_candidate
+end
 to backup_checkpoint(path)
     if not is_text(path) then
         give back {ok: no, message: "no checkpoint path given"}
@@ -972,7 +1023,10 @@ to backup_checkpoint(path)
         set current_index to current_index + 1
     end
     set backup to path + BACKUP_SUFFIX
-    set temporary to backup + ".tmp"
+    set temporary to unique_temp_path(backup, "tmp")
+    if temporary is "" then
+        give back {ok: no, message: "cannot choose a checkpoint backup temporary path for " + backup}
+    end
     try
         files.write(temporary, current.text)
         files.rename(temporary, backup)
@@ -993,7 +1047,10 @@ to write_checkpoint(path, payload)
     if length(checkpoint_text) > MAX_CHECKPOINT_BYTES then
         give back {ok: no, message: "checkpoint is too large to write"}
     end
-    set temporary to path + ".tmp"
+    set temporary to unique_temp_path(path, "tmp")
+    if temporary is "" then
+        give back {ok: no, message: "cannot choose a checkpoint temporary path for " + path}
+    end
     try
         backup_checkpoint(path)
         files.write(temporary, checkpoint_text)
@@ -1184,7 +1241,10 @@ to restore_backup(path)
     if content.ok is no then
         give back {ok: no, restored: no, quarantined: "", message: "cannot read backup: " + content.message}
     end
-    set temporary to path + ".restore.tmp"
+    set temporary to unique_temp_path(path, "restore")
+    if temporary is "" then
+        give back {ok: no, restored: no, quarantined: "", message: "cannot choose a checkpoint restore temporary path for " + path}
+    end
     try
         files.write(temporary, content.text)
     catch error of Error problem
@@ -1198,7 +1258,26 @@ to restore_backup(path)
         remove_file_quiet(temporary)
         give back {ok: no, restored: no, quarantined: quarantined, message: "cannot repair checkpoint: " + problem.message}
     end
+    prune_quarantine(path, QUARANTINE_KEEP)
     give back {ok: yes, restored: yes, quarantined: quarantined, message: ""}
+end
+to recover_missing_primary(target, backup_path)
+    set content to read_text_status(backup_path)
+    if content.ok is no then
+        give back no
+    end
+    set temporary to unique_temp_path(target, "restore")
+    if temporary is "" then
+        give back no
+    end
+    try
+        files.write(temporary, content.text)
+        files.rename(temporary, target)
+    catch error
+        remove_file_quiet(temporary)
+        give back no
+    end
+    give back yes
 end
 to load_or_recover_checkpoint(path, capacity)
     if not is_text(path) then
@@ -1209,11 +1288,20 @@ to load_or_recover_checkpoint(path, capacity)
     end
     if files.exists(path) is no then
         set missing_backup_path to path + BACKUP_SUFFIX
+        set missing_backup to nothing
         if files.exists(missing_backup_path) is yes then
             set missing_backup to read_checkpoint(missing_backup_path)
+        end
+        if missing_backup is not nothing then
             if missing_backup.ok is yes then
+                recover_missing_primary(path, missing_backup_path)
                 give back {ok: yes, history: missing_backup.history, recovered: no, fresh: no, backup: "", backup_used: yes, message: ""}
             end
+            set missing_quarantine to quarantine_checkpoint(missing_backup_path)
+            prune_quarantine(missing_backup_path, QUARANTINE_KEEP)
+            set missing_recovered to initial_history(capacity)
+            set missing_recovered.corruptions to record_get(missing_recovered, "corruptions", 0) + 1
+            give back {ok: yes, history: missing_recovered, recovered: yes, fresh: yes, backup: missing_quarantine, backup_used: no, message: missing_backup.message}
         end
         give back {ok: yes, history: initial_history(capacity), recovered: no, fresh: yes, backup: "", backup_used: no, message: ""}
     end
@@ -1224,7 +1312,7 @@ to load_or_recover_checkpoint(path, capacity)
     set backup_path to path + BACKUP_SUFFIX
     set backup_loaded to read_checkpoint(backup_path)
     set backup to quarantine_checkpoint(path)
-    prune_quarantine(path, 5)
+    prune_quarantine(path, QUARANTINE_KEEP)
     if backup_loaded.ok is yes then
         set restored to backup_loaded.history
         set restored.corruptions to record_get(restored, "corruptions", 0) + 1
@@ -1234,7 +1322,7 @@ to load_or_recover_checkpoint(path, capacity)
     if backup_quarantine is not "" then
         set backup to backup_quarantine
     end
-    prune_quarantine(backup_path, 5)
+    prune_quarantine(backup_path, QUARANTINE_KEEP)
     set recovered to initial_history(capacity)
     set recovered.corruptions to record_get(recovered, "corruptions", 0) + 1
     give back {ok: yes, history: recovered, recovered: yes, fresh: yes, backup: backup, backup_used: no, message: loaded.message}
