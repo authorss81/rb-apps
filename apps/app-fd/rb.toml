@@ -1,0 +1,4 @@
+[package]
+name = "app-fd"
+version = "0.1.0"
+description = "Parallel filesystem finder with regex, glob, type filters and batched command execution"

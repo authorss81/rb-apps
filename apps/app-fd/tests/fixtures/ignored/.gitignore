@@ -1,0 +1,4 @@
+build/
+keep/*.md
+*.tmp
+!important.tmp
