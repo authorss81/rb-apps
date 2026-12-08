@@ -1614,3 +1614,300 @@ test "sysmon: --reset-history removes the checkpoint and its backup"
     expect files.exists(rb_path) to be no
     expect files.exists(rb_backup) to be no
 end
+test "sysmon: extended sort fields order by threads, state, ppid and uid"
+    import sysmon_core
+    set rows to [{pid: 1, name: "a", threads: 3, state: "S", ppid: 2, uid: 1000, cpu: 0, mem_percent: 0}, {pid: 2, name: "b", threads: 1, state: "R", ppid: 1, uid: 0, cpu: 0, mem_percent: 0}, {pid: 3, name: "c", threads: 2, state: "D", ppid: 3, uid: 0, cpu: 0, mem_percent: 0}]
+    expect sysmon_core.sort_processes(rows, "threads", no)[0].pid to be 2
+    expect sysmon_core.sort_processes(rows, "threads", yes)[0].pid to be 1
+    expect sysmon_core.sort_processes(rows, "state", no)[0].state to be "D"
+    expect sysmon_core.sort_processes(rows, "ppid", yes)[0].ppid to be 3
+    expect sysmon_core.sort_processes(rows, "uid", no)[0].uid to be 0
+    expect sysmon_core.parse_args(["--sort=threads"]).sort_field to be "threads"
+    expect sysmon_core.parse_args(["--sort=thr"]).sort_field to be "threads"
+    expect sysmon_core.parse_args(["--sort=state"]).sort_field to be "state"
+    expect sysmon_core.parse_args(["--sort=parent"]).sort_field to be "ppid"
+    expect sysmon_core.parse_args(["--sort=user"]).sort_field to be "uid"
+    expect text.contains(text.join(sysmon_core.parse_args(["--sort=bogus"]).errors, "; "), "invalid --sort") to be yes
+end
+test "sysmon: state and uid filters narrow the process view"
+    import sysmon_core
+    set filter_rows to [{pid: 1, name: "init", command: "/sbin/init", state: "S", uid: 0, cpu: 1, mem_percent: 1, rss_kb: 10}, {pid: 2, name: "worker", command: "worker", state: "R", uid: 1000, cpu: 2, mem_percent: 2, rss_kb: 20}, {pid: 3, name: "worker2", command: "worker --x", state: "R", uid: 0, cpu: 3, mem_percent: 3, rss_kb: 30}]
+    set filter_view to {processes: filter_rows, total_processes: 3, cpu_usage: 5, cpu_count: 2, memory: {total: 1000, used: 100, used_percent: 10}, time_text: "12:00:00"}
+    set state_uid_view to sysmon_core.apply_process_options(filter_view, {filter: "worker", state_filter: "r", uid_filter: 0, limit: 0, sort_field: "cpu", sort_desc: yes})
+    expect length(state_uid_view.processes) to be 1
+    expect state_uid_view.processes[0].pid to be 3
+    expect state_uid_view.matched_processes to be 1
+    expect state_uid_view.state_filter to be "r"
+    expect state_uid_view.uid_filter to be 0
+    set only_state to sysmon_core.apply_process_options(filter_view, {state_filter: "S", uid_filter: -1, limit: 0, sort_field: "pid", sort_desc: no})
+    expect length(only_state.processes) to be 1
+    expect only_state.processes[0].pid to be 1
+    set only_uid to sysmon_core.apply_process_options(filter_view, {state_filter: "", uid_filter: 0, limit: 0, sort_field: "pid", sort_desc: no})
+    expect length(only_uid.processes) to be 2
+    expect only_uid.processes[0].pid to be 1
+    expect only_uid.processes[1].pid to be 3
+    expect sysmon_core.filter_processes_advanced("not a list", "x", "R", 0) to be []
+    expect length(sysmon_core.filter_processes_advanced(filter_rows, "", "R,S", -1)) to be 3
+    set filter_state to sysmon_core.initial_state(10)
+    set filter_state.color to no
+    set filter_screen to sysmon_core.render_screen(state_uid_view, filter_state)
+    expect text.contains(filter_screen, "STATE") to be yes
+    expect text.contains(filter_screen, "UID    0") to be yes
+    set parsed_filter to sysmon_core.parse_args(["--state=r,s", "--uid=0"])
+    expect parsed_filter.state_filter to be "R,S"
+    expect parsed_filter.uid_filter to be 0
+    expect length(parsed_filter.errors) to be 0
+    set bad_state to sysmon_core.parse_args(["--state=RR"])
+    expect bad_state.state_filter to be ""
+    expect text.contains(text.join(bad_state.errors, "; "), "invalid --state") to be yes
+    set negative_uid to sysmon_core.parse_args(["--uid=-1"])
+    expect negative_uid.uid_filter to be -1
+    expect length(negative_uid.errors) to be 0
+end
+test "sysmon: CSV output escapes fields and preserves process values"
+    import sysmon_core
+    set quote to bytes.text([34])
+    expect sysmon_core.csv_field("plain") to be "plain"
+    expect sysmon_core.csv_field("a,b") to be quote + "a,b" + quote
+    expect sysmon_core.csv_field("say " + quote + "hi" + quote) to be quote + "say " + quote + quote + "hi" + quote + quote + quote
+    set csv_command to "sh -c " + quote + "echo a,b" + quote
+    set csv_rows to [{pid: 1, name: "sh" + quote + "x", command: csv_command, state: "R", uid: 0, threads: 2, cpu: 12.3, mem_percent: 4.5, rss_kb: 2048}]
+    set csv_view to {processes: csv_rows, total_processes: 1, cpu_usage: 1, cpu_count: 1, memory: {total: 1000, used: 1, used_percent: 0.1}, time_text: "12:00:00"}
+    set csv_options to sysmon_core.parse_args(["--csv"])
+    expect csv_options.format to be "csv"
+    expect csv_options.once to be yes
+    expect sysmon_core.parse_args(["--format=csv"]).once to be yes
+    set csv_output to sysmon_core.render_csv(csv_view, csv_options)
+    expect text.starts_with(csv_output, "pid,name,command,state,uid,threads,cpu_percent,mem_percent,rss_kb") to be yes
+    expect length(text.split(csv_output, "\n")) to be 2
+    expect text.contains(csv_output, quote + quote) to be yes
+    expect text.contains(csv_output, "echo a,b") to be yes
+    expect text.contains(csv_output, bytes.text([27])) to be no
+end
+test "sysmon: --dump-config reports the effective configuration"
+    import sysmon_core
+    set dump_options to sysmon_core.parse_args(["--csv", "--history", "state.ckpt", "--state=R", "--uid=0", "--top=3", "--repair", "--dump-config"])
+    expect dump_options.dump_config to be yes
+    expect dump_options.repair to be yes
+    expect dump_options.limit to be 3
+    expect dump_options.format to be "csv"
+    set dumped to sysmon_core.dump_config(dump_options)
+    set parsed_dump to json.parse(dumped)
+    expect parsed_dump.format to be "csv"
+    expect parsed_dump.limit to be 3
+    expect parsed_dump.state_filter to be "R"
+    expect parsed_dump.uid_filter to be 0
+    expect parsed_dump.repair to be yes
+    expect parsed_dump.history to be "state.ckpt"
+    expect parsed_dump.color to be yes
+    expect text.contains(dumped, "sort_field") to be yes
+    set no_repair to sysmon_core.repair_history({repair: no, history: "none.ckpt"})
+    expect no_repair.ok to be yes
+    expect no_repair.restored to be no
+end
+test "sysmon: history summary reports CPU and memory ranges"
+    import sysmon_core
+    set summary_history to sysmon_core.initial_history(10)
+    set summary_history.samples to [{epoch: 1, cpu_usage: 10, mem_percent: 20}, {epoch: 2, cpu_usage: 30, mem_percent: 10}, {epoch: 3, cpu_usage: 20, mem_percent: 30}]
+    set summary to sysmon_core.history_summary(summary_history)
+    expect summary.samples to be 3
+    expect summary.cpu_min to be 10
+    expect summary.cpu_max to be 30
+    expect summary.cpu_avg to be 20
+    expect summary.mem_min to be 10
+    expect summary.mem_max to be 30
+    expect summary.mem_avg to be 20
+    expect sysmon_core.history_summary(sysmon_core.initial_history(3)).samples to be 0
+    expect sysmon_core.history_summary("not a record").samples to be 0
+    set summary_view to {cpu_usage: 20, cpu_count: 1, memory: {total: 1000, used: 200, used_percent: 20}, processes: [], total_processes: 0, time_text: "12:00:00", history: summary_history}
+    set summary_state to sysmon_core.initial_state(5)
+    set summary_state.color to no
+    set summary_screen to sysmon_core.render_screen(summary_view, summary_state)
+    expect text.contains(summary_screen, "STATS") to be yes
+    expect text.contains(summary_screen, "n=3") to be yes
+    expect text.contains(summary_screen, "CPU 10/20/30") to be yes
+end
+test "sysmon: checkpoints reject out-of-order samples"
+    import sysmon_core
+    expect sysmon_core.history_chronological([]) to be yes
+    expect sysmon_core.history_chronological([{epoch: 1}, {epoch: 1}, {epoch: 2}]) to be yes
+    expect sysmon_core.history_chronological([{epoch: 2}, {epoch: 1}]) to be no
+    expect sysmon_core.history_chronological([{epoch: "1"}]) to be no
+    expect sysmon_core.history_chronological("not a list") to be no
+    set order_path to "tests/fixtures/tmp-sysmon-order.ckpt"
+    set order_prefix to "tmp-sysmon-order.ckpt"
+    for each order_name in path.list("tests/fixtures")
+        if text.starts_with(order_name, order_prefix) then
+            files.delete("tests/fixtures/" + order_name)
+        end
+    end
+    set order_history to sysmon_core.initial_history(4)
+    set order_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set order_payload to sysmon_core.checkpoint_payload(order_history, order_options)
+    set order_inner to order_payload.payload
+    set order_inner.samples to [{epoch: 5, time_text: "12:00:00", cpu_usage: 1, mem_percent: 2, used: 3, total: 4, processes: 1, degraded: no}, {epoch: 4, time_text: "12:00:00", cpu_usage: 1, mem_percent: 2, used: 3, total: 4, processes: 1, degraded: no}]
+    set order_payload.payload to order_inner
+    files.write(order_path, sysmon_core.format_checkpoint(order_payload))
+    expect sysmon_core.read_checkpoint(order_path).ok to be no
+    set order_recovered to sysmon_core.load_or_recover_checkpoint(order_path, 4)
+    expect order_recovered.recovered to be yes
+    expect order_recovered.history.corruptions to be 1
+    for each order_name in path.list("tests/fixtures")
+        if text.starts_with(order_name, order_prefix) then
+            files.delete("tests/fixtures/" + order_name)
+        end
+    end
+end
+test "sysmon: quarantine names stay unique within one second"
+    import sysmon_core
+    set unique_path to "tests/fixtures/tmp-sysmon-unique.ckpt"
+    set unique_prefix to "tmp-sysmon-unique.ckpt"
+    for each unique_name in path.list("tests/fixtures")
+        if text.starts_with(unique_name, unique_prefix) then
+            files.delete("tests/fixtures/" + unique_name)
+        end
+    end
+    files.write(unique_path, "first\n")
+    set unique_one to sysmon_core.quarantine_checkpoint(unique_path)
+    expect unique_one is not "" to be yes
+    expect files.exists(unique_one) to be yes
+    files.write(unique_path, "second\n")
+    set unique_two to sysmon_core.quarantine_checkpoint(unique_path)
+    expect unique_two is not "" to be yes
+    expect unique_one is not unique_two to be yes
+    expect files.exists(unique_one) to be yes
+    expect files.exists(unique_two) to be yes
+    for each unique_name in path.list("tests/fixtures")
+        if text.starts_with(unique_name, unique_prefix) then
+            files.delete("tests/fixtures/" + unique_name)
+        end
+    end
+end
+test "sysmon: quarantine pruning keeps the newest files"
+    import sysmon_core
+    set prune_path to "tests/fixtures/tmp-sysmon-prune.ckpt"
+    set prune_prefix to "tmp-sysmon-prune.ckpt"
+    for each prune_name in path.list("tests/fixtures")
+        if text.starts_with(prune_name, prune_prefix) then
+            files.delete("tests/fixtures/" + prune_name)
+        end
+    end
+    for each prune_suffix in ["100", "200", "300", "400", "500"]
+        files.write(prune_path + ".corrupt." + prune_suffix, prune_suffix)
+    end
+    set pruned to sysmon_core.prune_quarantine(prune_path, 2)
+    expect pruned.ok to be yes
+    expect pruned.removed to be 3
+    expect files.exists(prune_path + ".corrupt.100") to be no
+    expect files.exists(prune_path + ".corrupt.200") to be no
+    expect files.exists(prune_path + ".corrupt.300") to be no
+    expect files.exists(prune_path + ".corrupt.400") to be yes
+    expect files.exists(prune_path + ".corrupt.500") to be yes
+    set pruned_again to sysmon_core.prune_quarantine(prune_path, 2)
+    expect pruned_again.removed to be 0
+    expect sysmon_core.prune_quarantine("", 2).ok to be no
+    expect sysmon_core.prune_quarantine("tests/fixtures/does-not-exist/tmp-none.ckpt", 2).removed to be 0
+    for each prune_name in path.list("tests/fixtures")
+        if text.starts_with(prune_name, prune_prefix) then
+            files.delete("tests/fixtures/" + prune_name)
+        end
+    end
+end
+test "sysmon: backup repair rewrites a corrupt primary atomically"
+    import sysmon_core
+    set repair_path to "tests/fixtures/tmp-sysmon-repair.ckpt"
+    set repair_prefix to "tmp-sysmon-repair.ckpt"
+    for each repair_name in path.list("tests/fixtures")
+        if text.starts_with(repair_name, repair_prefix) then
+            files.delete("tests/fixtures/" + repair_name)
+        end
+    end
+    set repair_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set repair_first to sysmon_core.initial_history(4)
+    set repair_first.session to "first"
+    expect sysmon_core.save_checkpoint(repair_path, repair_first, repair_options).ok to be yes
+    set repair_second to sysmon_core.initial_history(4)
+    set repair_second.session to "second"
+    expect sysmon_core.save_checkpoint(repair_path, repair_second, repair_options).ok to be yes
+    files.write(repair_path, "corrupt primary\n")
+    set repaired to sysmon_core.restore_backup(repair_path)
+    expect repaired.ok to be yes
+    expect repaired.restored to be yes
+    expect length(repaired.quarantined) > 0 to be yes
+    expect files.exists(repaired.quarantined) to be yes
+    set repair_loaded to sysmon_core.read_checkpoint(repair_path)
+    expect repair_loaded.ok to be yes
+    expect repair_loaded.history.session to be "first"
+    set repair_again to sysmon_core.restore_backup(repair_path)
+    expect repair_again.ok to be yes
+    expect repair_again.restored to be no
+    set repair_missing to sysmon_core.restore_backup("tests/fixtures/tmp-sysmon-repair-missing.ckpt")
+    expect repair_missing.ok to be no
+    for each repair_name in path.list("tests/fixtures")
+        if text.starts_with(repair_name, repair_prefix) then
+            files.delete("tests/fixtures/" + repair_name)
+        end
+    end
+    for each repair_name in path.list("tests/fixtures")
+        if text.starts_with(repair_name, "tmp-sysmon-repair-missing.ckpt") then
+            files.delete("tests/fixtures/" + repair_name)
+        end
+    end
+end
+test "sysmon: lock validation and heartbeats guard ownership"
+    import sysmon_core
+    expect sysmon_core.lock_valid({pid: 1, session: "s"}) to be yes
+    expect sysmon_core.lock_valid({pid: 0, session: "s"}) to be no
+    expect sysmon_core.lock_valid({pid: 1}) to be no
+    expect sysmon_core.lock_valid({pid: 1, session: "s", app: "other"}) to be no
+    expect sysmon_core.lock_valid({pid: 1, session: "s", beats: "many"}) to be no
+    expect sysmon_core.lock_valid("not a record") to be no
+    set heartbeat_path to "tests/fixtures/tmp-sysmon-heartbeat.lock"
+    if files.exists(heartbeat_path) is yes then
+        files.delete(heartbeat_path)
+    end
+    set acquired to sysmon_core.acquire_lock(heartbeat_path, 1, "session-one", "tests/fixtures/proc")
+    expect acquired.ok to be yes
+    set hb_one to sysmon_core.heartbeat_lock(heartbeat_path, 1, "session-one")
+    expect hb_one.updated to be yes
+    expect hb_one.beats to be 1
+    set hb_two to sysmon_core.heartbeat_lock(heartbeat_path, 1, "session-one")
+    expect hb_two.updated to be yes
+    expect hb_two.beats to be 2
+    sysmon_core.pulse_lock({use_lock: yes, lock_path: heartbeat_path, session: "session-one"}, 1)
+    expect sysmon_core.read_lock(heartbeat_path).owner.beats to be 3
+    set hb_foreign to sysmon_core.heartbeat_lock(heartbeat_path, 2, "session-one")
+    expect hb_foreign.updated to be no
+    set wrong_release to sysmon_core.release_lock_session(heartbeat_path, 1, "other-session")
+    expect wrong_release.ok to be no
+    expect wrong_release.released to be no
+    expect files.exists(heartbeat_path) to be yes
+    set correct_release to sysmon_core.release_lock_session(heartbeat_path, 1, "session-one")
+    expect correct_release.ok to be yes
+    expect correct_release.released to be yes
+    expect files.exists(heartbeat_path) to be no
+    expect sysmon_core.heartbeat_lock(heartbeat_path, 1, "session-one").updated to be no
+    files.write(heartbeat_path, "{\"session\": \"missing pid\"}\n")
+    expect sysmon_core.read_lock(heartbeat_path).ok to be no
+    files.delete(heartbeat_path)
+end
+test "sysmon: aged locks are reclaimable after a stale heartbeat"
+    import sysmon_core
+    set aged_path to "tests/fixtures/tmp-sysmon-aged.lock"
+    if files.exists(aged_path) is yes then
+        files.delete(aged_path)
+    end
+    set old_lock to sysmon_core.lock_payload(1, "old-session")
+    set old_lock.heartbeat to time.now().seconds - 1000
+    files.write(aged_path, json.stringify(old_lock) + "\n")
+    expect sysmon_core.lock_stale(aged_path, "tests/fixtures/proc") to be no
+    expect sysmon_core.lock_stale_aged(aged_path, "tests/fixtures/proc", 60) to be yes
+    set fresh_lock to sysmon_core.lock_payload(1, "fresh-session")
+    files.write(aged_path, json.stringify(fresh_lock) + "\n")
+    expect sysmon_core.lock_stale_aged(aged_path, "tests/fixtures/proc", 60) to be no
+    set dead_lock to sysmon_core.lock_payload(999999, "dead-session")
+    set dead_lock.heartbeat to time.now().seconds - 1000
+    files.write(aged_path, json.stringify(dead_lock) + "\n")
+    expect sysmon_core.lock_stale_aged(aged_path, "tests/fixtures/proc", 60) to be yes
+    files.delete(aged_path)
+end

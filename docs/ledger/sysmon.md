@@ -22,3 +22,12 @@ Checkpoint rotation to `FILE.bak`, backup restoration after primary corruption,
 oversized-line rejection, deeper envelope/config validation, process
 name/command/PID filtering, and row limits use the same existing APIs; the
 backup copy inherits the SYS-004 and SYS-005 durability and locking limits.
+
+Slice 3 hardening also used only existing core APIs: extended sort keys,
+state/UID filters, CSV output, effective-config dumping, chronological
+checkpoint validation, history summaries, unique quarantine names, quarantine
+pruning, on-demand backup repair, lock payload validation, session-checked
+release, owner heartbeats, and age-based stale detection. No new
+`[BLOCKED_BY_CORE]` items were introduced. Heartbeats and age-based staleness
+still inherit the SYS-005 cooperative-lock race, and backup repair inherits the
+SYS-004 durability limit.

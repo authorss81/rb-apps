@@ -600,6 +600,46 @@ to history_sample(view)
     set uptime to record_get(view, "uptime", {})
     give back {epoch: record_get(view, "epoch", 0), time_text: record_get(view, "time_text", ""), cpu_usage: record_get(view, "cpu_usage", 0), mem_percent: record_get(memory, "used_percent", 0), swap_percent: record_get(memory, "swap_percent", 0), used: record_get(memory, "used", 0), total: record_get(memory, "total", 0), load_one: record_get(load, "one", 0), uptime_seconds: record_get(uptime, "seconds", 0), processes: record_get(view, "total_processes", 0), degraded: record_get(view, "degraded", no)}
 end
+to history_summary(history)
+    set summary to {samples: 0, cpu_min: 0, cpu_max: 0, cpu_avg: 0, mem_min: 0, mem_max: 0, mem_avg: 0}
+    if not is_record(history) then
+        give back summary
+    end
+    set samples to record_get(history, "samples", [])
+    if not is_list(samples) then
+        give back summary
+    end
+    set count to length(samples)
+    if count is 0 then
+        give back summary
+    end
+    set cpu_min to 0
+    set cpu_max to 0
+    set cpu_sum to 0
+    set mem_min to 0
+    set mem_max to 0
+    set mem_sum to 0
+    set index to 0
+    for each sample in samples
+        set cpu to number_or(record_get(sample, "cpu_usage", 0), 0)
+        set mem to number_or(record_get(sample, "mem_percent", 0), 0)
+        if index is 0 then
+            set cpu_min to cpu
+            set cpu_max to cpu
+            set mem_min to mem
+            set mem_max to mem
+        else
+            set cpu_min to smaller(cpu_min, cpu)
+            set cpu_max to larger(cpu_max, cpu)
+            set mem_min to smaller(mem_min, mem)
+            set mem_max to larger(mem_max, mem)
+        end
+        set cpu_sum to cpu_sum + cpu
+        set mem_sum to mem_sum + mem
+        set index to index + 1
+    end
+    give back {samples: count, cpu_min: cpu_min, cpu_max: cpu_max, cpu_avg: cpu_sum / count, mem_min: mem_min, mem_max: mem_max, mem_avg: mem_sum / count}
+end
 to update_history(history, view, snapshot)
     set cap to number_or(record_get(history, "capacity", DEFAULT_HISTORY_CAPACITY), DEFAULT_HISTORY_CAPACITY)
     set cap to clamp(math.floor(cap), 1, MAX_HISTORY_CAPACITY)
@@ -693,6 +733,18 @@ to normalize_sort_field(field)
     if nsf_value is "name" or nsf_value is "command" then
         give back "name"
     end
+    if nsf_value is "threads" or nsf_value is "thread" or nsf_value is "thr" then
+        give back "threads"
+    end
+    if nsf_value is "state" then
+        give back "state"
+    end
+    if nsf_value is "ppid" or nsf_value is "parent" then
+        give back "ppid"
+    end
+    if nsf_value is "uid" or nsf_value is "user" then
+        give back "uid"
+    end
     give back ""
 end
 to baseline_valid(baseline)
@@ -743,6 +795,28 @@ to sample_valid(sample)
     end
     give back yes
 end
+to history_chronological(samples)
+    if not is_list(samples) then
+        give back no
+    end
+    set previous_epoch to nothing
+    for each sample in samples
+        if not is_record(sample) then
+            give back no
+        end
+        set epoch to record_get(sample, "epoch", nothing)
+        if not is_number(epoch) then
+            give back no
+        end
+        if previous_epoch is not nothing then
+            if epoch < previous_epoch then
+                give back no
+            end
+        end
+        set previous_epoch to epoch
+    end
+    give back yes
+end
 to checkpoint_valid(payload)
     if not is_record(payload) then
         give back no
@@ -781,6 +855,9 @@ to checkpoint_valid(payload)
         if sample_valid(sample) is no then
             give back no
         end
+    end
+    if history_chronological(samples) is no then
+        give back no
     end
     set baseline to record_get(inner, "baseline", nothing)
     if baseline is not nothing then
@@ -982,6 +1059,41 @@ end
 to load_checkpoint(path)
     give back read_checkpoint(path)
 end
+to base_name(value)
+    set trimmed_name to to_text(value)
+    while length(trimmed_name) > 1 and text.ends_with(trimmed_name, "/")
+        set trimmed_name to text.slice(trimmed_name, 0, length(trimmed_name) - 1)
+    end
+    set slash to text.last_index_of(trimmed_name, "/")
+    if slash is nothing then
+        give back trimmed_name
+    end
+    give back text.slice(trimmed_name, slash + 1, length(trimmed_name) - slash - 1)
+end
+to parent_dir(value)
+    set trimmed_dir to to_text(value)
+    while length(trimmed_dir) > 1 and text.ends_with(trimmed_dir, "/")
+        set trimmed_dir to text.slice(trimmed_dir, 0, length(trimmed_dir) - 1)
+    end
+    set slash to text.last_index_of(trimmed_dir, "/")
+    if slash is nothing then
+        give back "."
+    end
+    if slash is 0 then
+        give back "/"
+    end
+    give back text.slice(trimmed_dir, 0, slash)
+end
+to quarantine_target(path)
+    set base to path + ".corrupt." + to_text(time.now().seconds)
+    set candidate to base
+    set suffix to 0
+    while files.exists(candidate) is yes
+        set suffix to suffix + 1
+        set candidate to base + "." + to_text(suffix)
+    end
+    give back candidate
+end
 to quarantine_checkpoint(path)
     if not is_text(path) then
         give back ""
@@ -992,13 +1104,101 @@ to quarantine_checkpoint(path)
     if files.exists(path) is no then
         give back ""
     end
-    set backup to path + ".corrupt." + to_text(time.now().seconds)
+    set backup to quarantine_target(path)
     try
         files.rename(path, backup)
     catch error
         give back ""
     end
     give back backup
+end
+to quarantine_epoch(name, prefix)
+    if not text.starts_with(name, prefix) then
+        give back 0
+    end
+    set rest to text.slice(name, length(prefix), length(name) - length(prefix))
+    set dot to text.index_of(rest, ".")
+    set digits to rest
+    if dot is not nothing then
+        set digits to text.slice(rest, 0, dot)
+    end
+    give back number_or(digits, 0)
+end
+to prune_quarantine(path, keep)
+    if not is_text(path) then
+        give back {ok: no, removed: 0, message: "no checkpoint path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, removed: 0, message: "no checkpoint path given"}
+    end
+    set keep_count to larger(0, math.floor(number_or(keep, 0)))
+    set directory to parent_dir(path)
+    set prefix to base_name(path) + ".corrupt."
+    set names to []
+    try
+        set names to path.list(directory)
+    catch error of Error problem
+        give back {ok: no, removed: 0, message: "cannot list " + directory + ": " + problem.message}
+    end
+    set matches to []
+    for each name in names
+        if text.starts_with(name, prefix) then
+            set matches to push(matches, {name: name, epoch: quarantine_epoch(name, prefix), full: path.join(directory, name)})
+        end
+    end
+    set ordered to sort(matches, "epoch")
+    set removed to 0
+    set index to 0
+    set limit to length(ordered) - keep_count
+    while index < limit
+        try
+            files.delete(ordered[index].full)
+            set removed to removed + 1
+        catch error
+            set removed to removed
+        end
+        set index to index + 1
+    end
+    give back {ok: yes, removed: removed, message: ""}
+end
+to restore_backup(path)
+    if not is_text(path) then
+        give back {ok: no, restored: no, quarantined: "", message: "no checkpoint path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, restored: no, quarantined: "", message: "no checkpoint path given"}
+    end
+    set backup_path to path + BACKUP_SUFFIX
+    if files.exists(backup_path) is no then
+        give back {ok: no, restored: no, quarantined: "", message: "backup not found: " + backup_path}
+    end
+    set primary to read_checkpoint(path)
+    if primary.ok is yes then
+        give back {ok: yes, restored: no, quarantined: "", message: "primary checkpoint is valid"}
+    end
+    set backup to read_checkpoint(backup_path)
+    if backup.ok is no then
+        give back {ok: no, restored: no, quarantined: "", message: "backup is not valid: " + backup.message}
+    end
+    set content to read_text_status(backup_path)
+    if content.ok is no then
+        give back {ok: no, restored: no, quarantined: "", message: "cannot read backup: " + content.message}
+    end
+    set temporary to path + ".restore.tmp"
+    try
+        files.write(temporary, content.text)
+    catch error of Error problem
+        remove_file_quiet(temporary)
+        give back {ok: no, restored: no, quarantined: "", message: "cannot stage checkpoint repair: " + problem.message}
+    end
+    set quarantined to quarantine_checkpoint(path)
+    try
+        files.rename(temporary, path)
+    catch error of Error problem
+        remove_file_quiet(temporary)
+        give back {ok: no, restored: no, quarantined: quarantined, message: "cannot repair checkpoint: " + problem.message}
+    end
+    give back {ok: yes, restored: yes, quarantined: quarantined, message: ""}
 end
 to load_or_recover_checkpoint(path, capacity)
     if not is_text(path) then
@@ -1024,6 +1224,7 @@ to load_or_recover_checkpoint(path, capacity)
     set backup_path to path + BACKUP_SUFFIX
     set backup_loaded to read_checkpoint(backup_path)
     set backup to quarantine_checkpoint(path)
+    prune_quarantine(path, 5)
     if backup_loaded.ok is yes then
         set restored to backup_loaded.history
         set restored.corruptions to record_get(restored, "corruptions", 0) + 1
@@ -1033,6 +1234,7 @@ to load_or_recover_checkpoint(path, capacity)
     if backup_quarantine is not "" then
         set backup to backup_quarantine
     end
+    prune_quarantine(backup_path, 5)
     set recovered to initial_history(capacity)
     set recovered.corruptions to record_get(recovered, "corruptions", 0) + 1
     give back {ok: yes, history: recovered, recovered: yes, fresh: yes, backup: backup, backup_used: no, message: loaded.message}
@@ -1050,7 +1252,43 @@ to current_pid(root)
     give back 0
 end
 to lock_payload(pid, session)
-    give back {pid: pid, session: session, started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), app: SYSMON_NAME, version: SYSMON_VERSION}
+    set now to time.now().seconds
+    give back {pid: pid, session: session, started_at: time.format(now, "%Y-%m-%d %H:%M:%S"), started_epoch: now, heartbeat: now, beats: 0, app: SYSMON_NAME, version: SYSMON_VERSION}
+end
+to lock_valid(owner)
+    if not is_record(owner) then
+        give back no
+    end
+    set owner_pid to record_get(owner, "pid", nothing)
+    if not is_number(owner_pid) then
+        give back no
+    end
+    if owner_pid <= 0 then
+        give back no
+    end
+    if not is_text(record_get(owner, "session", nothing)) then
+        give back no
+    end
+    set owner_app to record_get(owner, "app", SYSMON_NAME)
+    if not is_text(owner_app) then
+        give back no
+    end
+    if owner_app is not "" and owner_app is not SYSMON_NAME then
+        give back no
+    end
+    set owner_version to record_get(owner, "version", "")
+    if not is_text(owner_version) then
+        give back no
+    end
+    set owner_beats to record_get(owner, "beats", 0)
+    if not is_number(owner_beats) then
+        give back no
+    end
+    set owner_heartbeat to record_get(owner, "heartbeat", 0)
+    if not is_number(owner_heartbeat) then
+        give back no
+    end
+    give back yes
 end
 to read_lock(path)
     set read to read_text_status(path)
@@ -1065,6 +1303,9 @@ to read_lock(path)
     end
     if not is_record(owner) then
         give back {ok: no, owner: nothing, message: "lock payload is not an object"}
+    end
+    if lock_valid(owner) is no then
+        give back {ok: no, owner: nothing, message: "lock payload is invalid"}
     end
     give back {ok: yes, owner: owner, message: ""}
 end
@@ -1085,6 +1326,25 @@ to lock_stale(path, root)
         give back yes
     end
     give back not pid_alive(owner_pid, root)
+end
+to lock_stale_aged(path, root, max_age)
+    if lock_stale(path, root) is yes then
+        give back yes
+    end
+    set current to read_lock(path)
+    if current.ok is no then
+        give back yes
+    end
+    set heartbeat to record_get(current.owner, "heartbeat", nothing)
+    if not is_number(heartbeat) then
+        give back no
+    end
+    set age_limit to number_or(max_age, 0)
+    if age_limit <= 0 then
+        give back no
+    end
+    set age to time.now().seconds - heartbeat
+    give back age > age_limit
 end
 to acquire_lock(path, pid, session, root)
     if not is_text(path) then
@@ -1143,6 +1403,66 @@ to release_lock(path, pid)
         give back {ok: no, message: "cannot remove lock " + path + ": " + problem.message}
     end
     give back {ok: yes, message: ""}
+end
+to release_lock_session(path, pid, session)
+    if not is_text(path) then
+        give back {ok: no, released: no, message: "no lock path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, released: no, message: "no lock path given"}
+    end
+    if files.exists(path) is no then
+        give back {ok: yes, released: no, message: ""}
+    end
+    set current to read_lock(path)
+    if current.ok is no then
+        give back {ok: no, released: no, message: "lock is not valid: " + current.message}
+    end
+    set owner_pid to number_or(record_get(current.owner, "pid", 0), 0)
+    set owner_session to to_text(record_get(current.owner, "session", ""))
+    if owner_pid is not pid or owner_session is not session then
+        give back {ok: no, released: no, message: "lock is owned by another session"}
+    end
+    try
+        files.delete(path)
+    catch error of Error problem
+        give back {ok: no, released: no, message: "cannot remove lock " + path + ": " + problem.message}
+    end
+    give back {ok: yes, released: yes, message: ""}
+end
+to heartbeat_lock(path, pid, session)
+    if not is_text(path) then
+        give back {ok: no, updated: no, owner: nothing, beats: 0, message: "no lock path given"}
+    end
+    if text.trim(path) is "" then
+        give back {ok: no, updated: no, owner: nothing, beats: 0, message: "no lock path given"}
+    end
+    if files.exists(path) is no then
+        give back {ok: no, updated: no, owner: nothing, beats: 0, message: "lock not found: " + path}
+    end
+    set current to read_lock(path)
+    if current.ok is no then
+        give back {ok: no, updated: no, owner: nothing, beats: 0, message: "lock is not valid: " + current.message}
+    end
+    set owner_pid to number_or(record_get(current.owner, "pid", 0), 0)
+    set owner_session to to_text(record_get(current.owner, "session", ""))
+    if owner_pid is not pid or owner_session is not session then
+        give back {ok: no, updated: no, owner: current.owner, beats: 0, message: "lock is owned by another session"}
+    end
+    set beats to number_or(record_get(current.owner, "beats", 0), 0) + 1
+    set updated to current.owner
+    set updated.heartbeat to time.now().seconds
+    set updated.updated_at to time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")
+    set updated.beats to beats
+    set temporary to path + ".tmp"
+    try
+        files.write(temporary, json.stringify(updated) + "\n")
+        files.rename(temporary, path)
+    catch error of Error problem
+        remove_file_quiet(temporary)
+        give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "cannot update lock " + path + ": " + problem.message}
+    end
+    give back {ok: yes, updated: yes, owner: updated, beats: beats, message: ""}
 end
 to default_lock_path(history_path)
     if not is_text(history_path) then
@@ -1341,6 +1661,62 @@ to filter_processes(processes, pattern)
     end
     give back fp_out
 end
+to state_matches(state_value, spec)
+    set wanted to text.uppercase(text.trim(to_text(spec)))
+    if wanted is "" then
+        give back yes
+    end
+    set state_text to text.uppercase(text.trim(to_text(state_value)))
+    if state_text is "" then
+        set state_text to "?"
+    end
+    for each part in text.split(wanted, ",")
+        set token to text.trim(part)
+        if token is not "" then
+            if state_text is token then
+                give back yes
+            end
+        end
+    end
+    give back no
+end
+to uid_matches(process, uid_filter)
+    set wanted to number_or(uid_filter, -1)
+    if wanted < 0 then
+        give back yes
+    end
+    set actual to number_or(record_get(process, "uid", -1), -1)
+    give back actual is math.floor(wanted)
+end
+to filter_processes_advanced(processes, pattern, state_filter, uid_filter)
+    if not is_list(processes) then
+        give back []
+    end
+    set advanced_pattern to text.lowercase(text.trim(to_text(pattern)))
+    set advanced_state to text.trim(to_text(state_filter))
+    set advanced_uid to number_or(uid_filter, -1)
+    if advanced_uid < 0 then
+        set advanced_uid to -1
+    else
+        set advanced_uid to math.floor(advanced_uid)
+    end
+    if advanced_pattern is "" and advanced_state is "" and advanced_uid < 0 then
+        give back processes
+    end
+    set advanced_out to []
+    for each candidate in processes
+        set pattern_ok to yes
+        if advanced_pattern is not "" then
+            set pattern_ok to process_matches_filter(candidate, advanced_pattern)
+        end
+        if pattern_ok is yes and state_matches(record_get(candidate, "state", ""), advanced_state) is yes then
+            if uid_matches(candidate, advanced_uid) is yes then
+                set advanced_out to push(advanced_out, candidate)
+            end
+        end
+    end
+    give back advanced_out
+end
 to limit_processes(processes, limit)
     if not is_list(processes) then
         give back []
@@ -1363,16 +1739,29 @@ to apply_process_options(view, options)
     if is_text(apo_filter_value) then
         set apo_filter to text.trim(apo_filter_value)
     end
+    set apo_state_value to record_get(options, "state_filter", "")
+    set apo_state to ""
+    if is_text(apo_state_value) then
+        set apo_state to text.trim(apo_state_value)
+    end
+    set apo_uid to number_or(record_get(options, "uid_filter", -1), -1)
+    if apo_uid < 0 then
+        set apo_uid to -1
+    else
+        set apo_uid to math.floor(apo_uid)
+    end
     set apo_limit to larger(0, math.floor(number_or(record_get(options, "limit", 0), 0)))
-    if apo_filter is "" and apo_limit is 0 then
+    if apo_filter is "" and apo_state is "" and apo_uid < 0 and apo_limit is 0 then
         give back view
     end
     set apo_processes to record_get(view, "processes", [])
-    set apo_filtered to filter_processes(apo_processes, apo_filter)
+    set apo_filtered to filter_processes_advanced(apo_processes, apo_filter, apo_state, apo_uid)
     set apo_sorted to sort_processes(apo_filtered, record_get(options, "sort_field", "cpu"), record_get(options, "sort_desc", yes))
     set apo_limited to limit_processes(apo_sorted, apo_limit)
     set view.processes to apo_limited
     set view.filter to apo_filter
+    set view.state_filter to apo_state
+    set view.uid_filter to apo_uid
     set view.limit to apo_limit
     set view.matched_processes to length(apo_filtered)
     set view.visible_processes to length(apo_limited)
@@ -1501,12 +1890,24 @@ to render_screen(view, state)
         if is_list(samples) and length(samples) > 0 then
             set lines to push(lines, "TREND  CPU [" + sparkline_values(history_values(samples, "cpu_usage"), 24) + "]  MEM [" + sparkline_values(history_values(samples, "mem_percent"), 24) + "]")
         end
+        set stats to history_summary(history)
+        if stats.samples > 0 then
+            set lines to push(lines, "STATS  n=" + to_text(stats.samples) + "  CPU " + format_decimal(stats.cpu_min, 1) + "/" + format_decimal(stats.cpu_avg, 1) + "/" + format_decimal(stats.cpu_max, 1) + "  MEM " + format_decimal(stats.mem_min, 1) + "/" + format_decimal(stats.mem_avg, 1) + "/" + format_decimal(stats.mem_max, 1))
+        end
     end
     set rs_sort_field to record_get(state, "sort_field", "cpu")
     set lines to push(lines, "SORT   " + rs_sort_field + "  (s cycles)")
     set rs_filter to record_get(view, "filter", "")
     if is_text(rs_filter) and rs_filter is not "" then
         set lines to push(lines, "FILTER " + sanitize_display(rs_filter, 40) + "  matched " + to_text(number_or(record_get(view, "matched_processes", 0), 0)) + " of " + to_text(rs_total))
+    end
+    set rs_state_filter to record_get(view, "state_filter", "")
+    if is_text(rs_state_filter) and rs_state_filter is not "" then
+        set lines to push(lines, "STATE  " + sanitize_display(rs_state_filter, 20))
+    end
+    set rs_uid_filter to number_or(record_get(view, "uid_filter", -1), -1)
+    if rs_uid_filter >= 0 then
+        set lines to push(lines, "UID    " + to_text(math.floor(rs_uid_filter)))
     end
     set rs_limit to number_or(record_get(view, "limit", 0), 0)
     if rs_limit > 0 then
@@ -1549,6 +1950,55 @@ to render_screen(view, state)
     end
     set lines to push(lines, "Selected " + to_text(rs_display_selected + 1) + " of " + to_text(rs_count) + "  " + sanitize_display(record_get(state, "message", ""), 120))
     give back text.join(lines, "\n")
+end
+to csv_field(value)
+    set base to sanitize_display(value, 0)
+    set escaped to text.replace(base, "\"", "\"\"")
+    if text.contains(base, ",") or text.contains(base, "\"") or text.contains(base, "\n") or text.contains(base, "\r") then
+        give back "\"" + escaped + "\""
+    end
+    give back escaped
+end
+to render_csv(view, options)
+    set csv_lines to ["pid,name,command,state,uid,threads,cpu_percent,mem_percent,rss_kb"]
+    set csv_processes to record_get(view, "processes", [])
+    set csv_ordered to sort_processes(csv_processes, record_get(options, "sort_field", "cpu"), record_get(options, "sort_desc", yes))
+    for each process in csv_ordered
+        set csv_line to csv_field(record_get(process, "pid", 0)) + "," + csv_field(record_get(process, "name", "")) + "," + csv_field(record_get(process, "command", "")) + "," + csv_field(record_get(process, "state", "")) + "," + csv_field(record_get(process, "uid", -1)) + "," + csv_field(record_get(process, "threads", 0)) + "," + csv_field(format_decimal(number_or(record_get(process, "cpu", 0), 0), 1)) + "," + csv_field(format_decimal(number_or(record_get(process, "mem_percent", 0), 0), 1)) + "," + csv_field(record_get(process, "rss_kb", 0))
+        set csv_lines to push(csv_lines, csv_line)
+    end
+    give back text.join(csv_lines, "\n")
+end
+to dump_config(options)
+    give back json.stringify({format: record_get(options, "format", "text"), once: record_get(options, "once", no), interval: record_get(options, "interval", 1), page_size: record_get(options, "page_size", DEFAULT_PAGE_SIZE), capacity: record_get(options, "capacity", DEFAULT_HISTORY_CAPACITY), sort_field: record_get(options, "sort_field", "cpu"), sort_desc: record_get(options, "sort_desc", yes), history: record_get(options, "history", nothing), no_history: record_get(options, "no_history", no), reset_history: record_get(options, "reset_history", no), repair: record_get(options, "repair", no), use_lock: record_get(options, "use_lock", yes), lock_path: record_get(options, "lock_path", nothing), proc_root: record_get(options, "proc_root", "/proc"), color: not record_get(options, "no_color", no), max_refreshes: record_get(options, "max_refreshes", 0), filter: record_get(options, "filter", ""), limit: record_get(options, "limit", 0), state_filter: record_get(options, "state_filter", ""), uid_filter: record_get(options, "uid_filter", -1)})
+end
+to repair_history(options)
+    if record_get(options, "repair", no) is no then
+        give back {ok: yes, restored: no, quarantined: "", message: ""}
+    end
+    set repair_path to record_get(options, "history", nothing)
+    give back restore_backup(repair_path)
+end
+to pulse_lock(options, pid)
+    if record_get(options, "use_lock", yes) is no then
+        give back nothing
+    end
+    set pulse_path to record_get(options, "lock_path", nothing)
+    if not is_text(pulse_path) then
+        give back nothing
+    end
+    if text.trim(pulse_path) is "" then
+        give back nothing
+    end
+    set pulse_session to record_get(options, "session", "")
+    if not is_text(pulse_session) then
+        give back nothing
+    end
+    if pulse_session is "" then
+        give back nothing
+    end
+    heartbeat_lock(pulse_path, pid, pulse_session)
+    give back nothing
 end
 // ---- CLI -----------------------------------------------------------------
 to cli_after(argument, prefix)
@@ -1594,11 +2044,13 @@ to parse_number_option(options, name, value)
         set options.max_refreshes to parsed
     else if name is "limit" then
         set options.limit to parsed
+    else if name is "uid" then
+        set options.uid_filter to parsed
     end
     give back options
 end
 to parse_args(arguments)
-    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, format: "text", format_explicit: no, errors: []}
+    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, state_filter: "", uid_filter: -1, format: "text", format_explicit: no, dump_config: no, repair: no, errors: []}
     set index to 0
     while index < length(arguments)
         set argument to arguments[index]
@@ -1618,6 +2070,14 @@ to parse_args(arguments)
             set options.json to yes
             set options.format to "json"
             set options.once to yes
+        else if argument is "--csv" then
+            set options.format to "csv"
+            set options.once to yes
+            set options.format_explicit to yes
+        else if argument is "--dump-config" then
+            set options.dump_config to yes
+        else if argument is "--repair" then
+            set options.repair to yes
         else if text.starts_with(argument, "--format=") then
             set options.format to text.lowercase(cli_after(argument, "--format="))
             set options.format_explicit to yes
@@ -1691,9 +2151,29 @@ to parse_args(arguments)
             else
                 set options.errors to push(options.errors, "missing value for " + argument)
             end
+        else if text.starts_with(argument, "--state=") then
+            set options.state_filter to cli_after(argument, "--state=")
+        else if argument is "--state" or argument is "-S" then
+            if has_next then
+                set options.state_filter to next_value
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--uid=") then
+            set options to parse_number_option(options, "uid", cli_after(argument, "--uid="))
+        else if argument is "--uid" or argument is "-u" then
+            if has_next then
+                set options to parse_number_option(options, "uid", next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
         else if text.starts_with(argument, "--limit=") then
             set options to parse_number_option(options, "limit", cli_after(argument, "--limit="))
-        else if argument is "--limit" or argument is "-n" then
+        else if text.starts_with(argument, "--top=") then
+            set options to parse_number_option(options, "limit", cli_after(argument, "--top="))
+        else if argument is "--limit" or argument is "-n" or argument is "--top" or argument is "-t" then
             if has_next then
                 set options to parse_number_option(options, "limit", next_value)
                 set index to index + 1
@@ -1757,17 +2237,39 @@ to parse_args(arguments)
     end
     set normalized_sort to normalize_sort_field(options.sort_field)
     if normalized_sort is "" then
-        set options.errors to push(options.errors, "invalid --sort: " + options.sort_field + " (expected cpu, mem, pid, or name)")
+        set options.errors to push(options.errors, "invalid --sort: " + options.sort_field + " (expected cpu, mem, pid, name, threads, state, ppid, or uid)")
         set options.sort_field to "cpu"
     else
         set options.sort_field to normalized_sort
+    end
+    set options.state_filter to text.uppercase(text.trim(to_text(options.state_filter)))
+    if options.state_filter is not "" then
+        set state_filter_valid to yes
+        for each state_part in text.split(options.state_filter, ",")
+            set state_token to text.trim(state_part)
+            if not regex.is_match(state_token, "^[A-Z]$") then
+                set state_filter_valid to no
+            end
+        end
+        if state_filter_valid is no then
+            set options.errors to push(options.errors, "invalid --state: " + options.state_filter + " (expected comma-separated single letters)")
+            set options.state_filter to ""
+        end
+    end
+    set options.uid_filter to number_or(options.uid_filter, -1)
+    if options.uid_filter < 0 then
+        set options.uid_filter to -1
+    else
+        set options.uid_filter to math.floor(options.uid_filter)
     end
     set options.format to text.lowercase(text.trim(to_text(options.format)))
     if options.format is "json" then
         set options.json to yes
         set options.once to yes
+    else if options.format is "csv" then
+        set options.once to yes
     else if options.format is not "text" then
-        set options.errors to push(options.errors, "invalid --format: " + options.format + " (expected text or json)")
+        set options.errors to push(options.errors, "invalid --format: " + options.format + " (expected text, json, or csv)")
         set options.format to "text"
     else if options.format_explicit is yes then
         set options.once to yes
@@ -1802,7 +2304,7 @@ to version_text()
     give back SYSMON_NAME + " " + SYSMON_VERSION
 end
 to help_text()
-    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         initial sort: cpu, mem, pid, name\n  rb run src/sysmon.rb --filter=python    show only matching name, command or pid\n  rb run src/sysmon.rb --limit=20         show at most N process rows\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; the previous\ngood checkpoint is kept as FILE.bak, and a corrupt primary is quarantined and\nreplaced from the backup (or a fresh history). Redblue has no fsync, file-lock,\nthread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --format=csv       one-shot CSV process table\n  rb run src/sysmon.rb --csv              alias for --format=csv\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --repair           restore a corrupt checkpoint from backup\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         sort: cpu, mem, pid, name, threads, state, ppid, uid\n  rb run src/sysmon.rb --filter=python    show only matching name, command or pid\n  rb run src/sysmon.rb --state=S          keep processes in the listed states\n  rb run src/sysmon.rb --uid=0            keep processes owned by a uid\n  rb run src/sysmon.rb --limit=20         show at most N process rows\n  rb run src/sysmon.rb --top=20           alias for --limit\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --dump-config      print the effective configuration\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; the previous\ngood checkpoint is kept as FILE.bak, and a corrupt primary is quarantined and\nreplaced from the backup (or a fresh history). Redblue has no fsync, file-lock,\nthread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
 end
 to state_from_options(options)
     set state to initial_state(options.page_size)
@@ -1921,6 +2423,10 @@ to run_tui(options)
             set tui_view to apply_process_options(tui_view, options)
             set tui_state to keep_visible(tui_state, length(tui_view.processes))
             set tui_refreshes to tui_refreshes + 1
+            set tui_pid to number_or(record_get(options, "pid", 0), 0)
+            if tui_pid > 0 then
+                pulse_lock(options, tui_pid)
+            end
         end
     end
     set tui_view to persist_view(options, tui_view)
@@ -1952,6 +2458,8 @@ to run_once(options)
     set view to persist_view(options, view)
     if options.json or record_get(options, "format", "text") is "json" then
         say json.stringify(view)
+    else if record_get(options, "format", "text") is "csv" then
+        say render_csv(view, options)
     else
         say render_once_text(view, options)
     end
@@ -2002,8 +2510,14 @@ to main()
         say "Run with --help for usage."
         give back nothing
     end
+    if options.dump_config then
+        say dump_config(options)
+        give back nothing
+    end
     set pid to current_pid(options.proc_root)
     set session to new_session(pid)
+    set options.pid to pid
+    set options.session to session
     set acquired to nothing
     if options.use_lock is yes and is_text(options.lock_path) then
         if text.trim(options.lock_path) is not "" then
@@ -2019,10 +2533,23 @@ to main()
         say "Error: " + reset.message
         if acquired is not nothing then
             if acquired.acquired is yes then
-                release_lock(options.lock_path, pid)
+                release_lock_session(options.lock_path, pid, session)
             end
         end
         give back nothing
+    end
+    set repair to repair_history(options)
+    if repair.ok is no then
+        say "Error: " + repair.message
+        if acquired is not nothing then
+            if acquired.acquired is yes then
+                release_lock_session(options.lock_path, pid, session)
+            end
+        end
+        give back nothing
+    end
+    if repair.restored is yes then
+        console.error("Recovered checkpoint from backup.")
     end
     try
         if options.once then
@@ -2035,7 +2562,7 @@ to main()
     end
     if acquired is not nothing then
         if acquired.acquired is yes then
-            release_lock(options.lock_path, pid)
+            release_lock_session(options.lock_path, pid, session)
         end
     end
 end

@@ -21,17 +21,24 @@ terminal output.
   only `r` takes a fresh sample, so navigation and help re-render cached data.
 - `/proc`-derived text is sanitized before rendering, so control bytes and
   terminal escape sequences cannot break the table or inject ANSI/OSC output.
-- One-shot text and JSON output for scripts and health checks.
+- One-shot text, JSON, and CSV output for scripts and health checks.
 - Rolling CPU/memory history persisted as a checksummed checkpoint, with a
   resumable process baseline so per-process CPU is meaningful across runs.
-- Single-instance locking so two monitors cannot write the same checkpoint.
+- Single-instance locking so two monitors cannot write the same checkpoint,
+  including owner heartbeats, session-checked release, and age-based stale
+  detection for wedged owners.
 - Degraded-mode collection: missing or malformed `/proc` files produce a
   zeroed snapshot plus a warning instead of crashing the monitor.
-- Process filtering by name, command, or PID and a row limit for focused views
-  and scripted one-shot output.
+- Process filtering by name, command, or PID, plus state and UID filters and a
+  row limit for focused views and scripted one-shot output.
 - Crash recovery: the previous good checkpoint is kept as `FILE.bak`; a corrupt,
   tampered, or old primary is quarantined and restored from the backup, and if
-  both are unusable the monitor starts fresh.
+  both are unusable the monitor starts fresh. Quarantine files are uniquely
+  named and pruned, and `--repair` restores a good backup on demand.
+- Checkpoints reject out-of-order samples, so resumed rolling windows stay
+  chronologically consistent.
+- Rolling history summaries (sample count and CPU/memory min/avg/max) appear in
+  the TUI trend section.
 
 ## Requirements
 
@@ -50,19 +57,27 @@ rb run src/sysmon.rb --interval=2
 rb run src/sysmon.rb --history state.ckpt
 rb run src/sysmon.rb --persist --sort=mem
 rb run src/sysmon.rb --once --filter=python --limit=10
+rb run src/sysmon.rb --once --state=R --uid=0
+rb run src/sysmon.rb --once --csv --top=20
+rb run src/sysmon.rb --repair --history state.ckpt
+rb run src/sysmon.rb --dump-config --sort=threads
 ```
 
 `--once` prints one snapshot. `--json` prints the same snapshot as JSON.
 `--format=json` is an alias for `--json`; `--format=text` forces one-shot text
-output. `--interval=N` sets the seconds between samples (fractions are allowed).
+output; `--csv` and `--format=csv` print a CSV process table. `--interval=N`
+sets the seconds between samples (fractions are allowed).
 `--history FILE` (or `--checkpoint FILE`) persists rolling samples and the
 process baseline. `--persist` uses `.sysmon.ckpt`; `--no-history` disables
-persistence; `--reset-history` discards the saved file and its backup first.
+persistence; `--reset-history` discards the saved file and its backup first;
+`--repair` restores the checkpoint from `FILE.bak` when the primary is invalid.
 `--filter=PATTERN` (or `-F`) keeps processes whose name, command, or PID matches
-case-insensitively; `--limit=N` (or `-n`) caps visible rows. `--sort`,
-`--page-size`, `--capacity`, `--proc-root`, `--lock`, `--no-lock`, `--no-color`,
-`--max-refreshes`, `--version`, and `--help` are also available. `--sort`
-accepts `cpu`, `mem`/`memory`/`rss`, `pid`, and `name`/`command`. Options accept
+case-insensitively; `--state=S,R` (or `-S`) keeps the listed process states;
+`--uid=N` (or `-u`) keeps one owner; `--limit=N`, `--top=N`, or `-n` caps
+visible rows. `--sort`, `--page-size`, `--capacity`, `--proc-root`, `--lock`,
+`--no-lock`, `--no-color`, `--max-refreshes`, `--dump-config`, `--version`, and
+`--help` are also available. `--sort` accepts `cpu`, `mem`/`memory`/`rss`,
+`pid`, `name`/`command`, `threads`, `state`, `ppid`, and `uid`. Options accept
 both `--flag=value` and `--flag value` forms.
 
 ## Persistence and concurrency
@@ -73,20 +88,26 @@ history window, the last collection baseline, and session counters. The file is
 a failed write removes its temporary file. Before replacing an existing
 checkpoint the previous good copy is written to `FILE.bak`. On startup the
 checksum, version, app name, envelope fields, capacity bounds, sample records,
-configuration, and baseline are validated. Oversized checkpoint lines and
-trailing data after the checkpoint line are rejected. A corrupt, tampered, or
-structurally invalid primary is renamed to `FILE.corrupt.<epoch>`; if a valid
-backup exists it is restored, and if both copies are unusable a fresh history is
-started, so corruption never blocks the monitor. An explicit `--capacity=N`
-overrides the window loaded from an existing checkpoint and trims older samples
-to fit; omitting it preserves the persisted capacity. If the final save fails,
-the TUI prints a warning before exiting so an unwritable history path is not
-mistaken for a successful save.
+configuration, baseline, and chronological sample order are validated.
+Oversized checkpoint lines and trailing data after the checkpoint line are
+rejected. A corrupt, tampered, or structurally invalid primary is renamed to a
+uniquely named `FILE.corrupt.<epoch>` file; if a valid backup exists it is
+restored, and if both copies are unusable a fresh history is started, so
+corruption never blocks the monitor. Quarantine files beyond the newest five
+are pruned. `--repair` can restore a valid backup over a corrupt primary on
+demand. An explicit `--capacity=N` overrides the window loaded from an existing
+checkpoint and trims older samples to fit; omitting it preserves the persisted
+capacity. If the final save fails, the TUI prints a warning before exiting so an
+unwritable history path is not mistaken for a successful save.
 
-A lock file (`FILE.lock` by default) records the owner PID, session, and start
-time. A live owner blocks a second monitor with a descriptive error; a stale
-lock whose PID is no longer present is reclaimed automatically. The lock must
-use a different path from the checkpoint, and the lock is released on exit.
+A lock file (`FILE.lock` by default) records the owner PID, session, start time,
+heartbeat, and heartbeat count. A live owner blocks a second monitor with a
+descriptive error; a stale lock whose PID is no longer present is reclaimed
+automatically. Lock payloads are validated before use, owner releases are
+session-checked, heartbeats refresh the lock while the monitor runs, and
+`lock_stale_aged` can reclaim a live-but-wedged owner whose heartbeat is older
+than a caller-supplied limit. The lock must use a different path from the
+checkpoint, and the lock is released on exit.
 Redblue has no atomic `O_EXCL`, advisory file lock, thread, or `fsync` API, so a
 narrow race remains and power-loss durability depends on the OS writeback
 policy; both are recorded in the findings ledger.
@@ -148,8 +169,13 @@ rejection, deep envelope/config schema validation, single-instance lock
 conflicts and stale-lock recovery, expanded long/short CLI forms, format
 aliases, sort synonyms, process name/command/PID filtering, row limits, option
 clamping and validation, lock/checkpoint collision rejection, load/uptime/swap
-parsing, and no-color trend rendering. It does not sleep or depend on specific
-live process values.
+parsing, and no-color trend rendering. Slice 3 adds extended sort keys, state
+and UID filters, CSV output, effective-config dumping, chronological checkpoint
+validation, history summaries, unique quarantine names, quarantine pruning,
+on-demand backup repair, lock payload validation, session-checked release,
+owner heartbeats, and age-based stale detection. It does not sleep or depend on
+specific live process values.
+
 
 ## Notes
 
