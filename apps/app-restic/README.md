@@ -20,10 +20,30 @@ upstream restic repository format.
 - HMAC-SHA256 keystream encryption with encrypt-then-MAC authentication for
   config keys, chunks, and snapshots.
 - Snapshot listing, restore, integrity checks, `find`, `diff`, `stats`,
-  `forget`, and unreferenced-chunk `prune`.
-- Dry-run backups, excludes, tags, parent snapshots, and host/time metadata.
+  `forget`, and unreferenced-chunk `prune`. Restore re-verifies every
+  decrypted chunk id and size before writing and rejects absolute or `..`
+  traversal paths, so tampered repositories fail cleanly instead of producing
+  corrupt or out-of-tree output.
+- Encrypted, content-addressed pack objects assembled with a bounded
+  `--pack-size` buffer in addition to per-chunk objects, so chunk and pack
+  integrity can be cross-checked.
+- Resumable pack uploads. A durable `upload-meta-<id>` journal records every
+  part hash; an interrupted upload is resumed from verified parts, and an
+  incomplete upload is reported as `partial_upload` instead of being mistaken
+  for a complete pack.
+- Crash-safe index and snapshot-list commits through pending objects and atomic
+  renames, with generation counters and SHA-256 checksums. `check` re-reads the
+  on-disk index/snapshot list instead of trusting a cached in-memory record.
+- Advisory repository locks with owner, PID, host, time, and release token.
+  Live foreign lock holders produce `lock_contention`; stale PIDs are
+  reclaimable; a mismatched release token is refused.
+- Actionable result codes such as `key_mismatch`, `tampered_pack`,
+  `partial_upload`, `lock_contention`, and `index_tampered`.
+- Dry-run backups, excludes, tags, parent snapshots, caller-supplied file
+  metadata, and host/time metadata.
 - Local repositories as an existing directory or as a flat file prefix.
-- Remote repositories over HTTP with a deterministic mirror transport for tests.
+- Remote repositories over HTTP/S3-compatible object URLs with a deterministic
+  mirror transport for tests.
 
 ## Layout
 
@@ -61,6 +81,9 @@ file. `--help` prints full usage.
 | `PREFIX` or `local:PREFIX` | Missing path: keys are written beside it as `PREFIX-config`, `PREFIX-chunk-<id>`, and so on. |
 | `remote:http://host/repo` | HTTP base URL without an extra scheme prefix. |
 | `http://host/repo` | HTTP base URL. |
+| `s3://bucket/prefix` | S3 object URL (`https://bucket.s3.amazonaws.com/prefix`). Signing is delegated to an S3 gateway or mirror. |
+| `s3+http://host/bucket` | Unencrypted S3-compatible endpoint. |
+| `s3+https://host/bucket` | TLS S3-compatible endpoint. |
 
 For remote stores, objects are read with `network.get(URL/key)` and written with
 `network.post(URL/key, body)`. Deletion uses `network.post(URL/delete/key, "")`.
@@ -73,13 +96,13 @@ remote repository are not supported.
 | Command | Description |
 | --- | --- |
 | `init [--iterations N] [--salt HEX] [--master-key HEX] [--created SECONDS]` | Create a repository. |
-| `backup PATH... [--tag TAG] [--host NAME] [--time SECONDS] [--parent ID] [--exclude TEXT] [--dry-run]` | Snapshot files and directories. |
+| `backup PATH... [--tag TAG] [--host NAME] [--time SECONDS] [--parent ID] [--exclude TEXT] [--dry-run] [--pack-size BYTES] [--part-size BYTES]` | Snapshot files and directories. Pack size bounds memory; part size controls resumable upload granularity (`0` disables part journaling). |
 | `snapshots` | List snapshots by time. |
 | `ls SNAPSHOT` | List files and sizes in a snapshot. |
 | `restore SNAPSHOT --target DIR [--flat]` | Restore a snapshot; `--flat` drops directory prefixes. |
-| `check` | Verify chunk decryption, ids, sizes, snapshots, and references. |
+| `check` | Verify chunk and pack decryption, ids, sizes, snapshot references, index/snapshot checksums, key id, lock ownership, incomplete uploads, and leftover pending writes. |
 | `forget SNAPSHOT [--prune] [--keep-file]` | Remove a snapshot from the list and delete it unless `--keep-file`. |
-| `prune` | Delete chunks not referenced by any snapshot. |
+| `prune` | Delete chunks and packs not referenced by any snapshot after verifying every referenced pack. |
 | `stats` | Show snapshot, file, byte, and chunk totals. |
 | `find PATTERN` | Find file paths containing a substring across snapshots. |
 | `diff SNAP1 SNAP2` | Show added, removed, and changed paths. |
@@ -117,12 +140,21 @@ Important functions:
 | `init_repo(store, password, options)` | `{ok, repo, message}` |
 | `open_repo(store, password)` | `{ok, repo, message}` |
 | `remove_repo(store)` | Deletes repository objects. |
-| `backup(repo, sources, options)` | `{ok, repo, snapshot, summary, errors, message}` |
+| `backup(repo, sources, options)` | `{ok, code, repo, snapshot, summary, errors, message}` |
+| `write_pack(store, master_key, chunks, options)` | Build and store one encrypted pack; uses the resumable journal when `part_size > 0`. |
+| `upload_begin(store, id, pack_key, text, part_size)` | Create a durable upload journal. |
+| `upload_write_part(store, id, index, text)` | Write one verified part, skipping it when the existing hash matches. |
+| `upload_status(store, id)` | `{present, missing, bad}` for an upload journal. |
+| `upload_finish(store, id)` | Assemble and verify a complete upload; returns `partial_upload` when parts are missing. |
+| `upload_pack_resumable(store, pack_key, text, part_size, id)` | Resume missing parts and commit the pack. |
+| `upload_abort(store, id)` | Delete an upload journal and its parts. |
+| `lock_acquire(store, options)`, `lock_guard(store, options)` | Acquire or test the advisory repository lock. |
+| `lock_inspect(store, options)`, `lock_release(store, token)`, `lock_force_release(store)` | Inspect staleness and release with token checking. |
 | `list_snapshots(repo)` | `{ok, snapshots, message}` |
 | `load_snapshot(repo, id)` | `{ok, id, snapshot, message}` |
 | `restore_snapshot(repo, id, target, options)` | `{ok, restored, errors, message}` |
-| `check_repo(repo)` | `{ok, chunks, snapshots, errors, message}` |
-| `prune_repo(repo)` | `{ok, repo, removed, kept, message}` |
+| `check_repo(repo)` | `{ok, code, chunks, snapshots, packs, pack_chunks, key_ok, auth_failures, partial_uploads, lock, locked, lock_stale, errors, message}` |
+| `prune_repo(repo)` | `{ok, code, repo, removed, kept, removed_packs, kept_packs, message}` |
 | `forget_snapshot(repo, id, options)` | `{ok, repo, message}` |
 | `stats_repo(repo)` | `{ok, snapshots, files, bytes, chunks, chunk_bytes, repo_id, errors, message}` |
 | `diff_snapshots(repo, first, second)` | `{ok, added, removed, changed, message}` |
@@ -137,10 +169,17 @@ Important functions:
 
 - `config` - salt, iteration count, chunker settings, repo id, and the sealed
   master key plus password check value.
-- `index` - plaintext mapping of chunk id to size. Chunk contents are encrypted.
-- `snapshots` - plaintext list of snapshot ids. Snapshot documents are
+- `index` - checksummed, generation-stamped mapping of chunk id to size and
+  pack id to its chunk list. Chunk and pack contents are encrypted.
+- `snapshots` - checksummed list of snapshot ids. Snapshot documents are
   encrypted.
 - `chunk-<sha256>` - encrypted, authenticated chunk data.
+- `pack-<sha256>` - encrypted, authenticated pack containing sealed chunks.
+- `upload-meta-<id>` and `upload-part-<id>-<n>` - resumable upload journal and
+  verified parts; both are removed after a successful pack commit.
+- `lock` - advisory owner/PID/token lock record.
+- `*.pending`, `*.pending-<random>` - atomic-commit scratch objects that are
+  removed after the final rename.
 - `snapshot-<id>` - encrypted snapshot metadata and file/chunk references.
 
 Snapshot ids are SHA-256 digests of the canonical snapshot fields. Each chunk
@@ -159,10 +198,17 @@ authentication.
   uses the `delete/<key>` POST convention.
 - Remote listing requires a mirror store; `prune` and `remove_repo` therefore
   need a local or mirrored repository.
-- The store is single-process; Redblue has no file-locking API.
+- Locks are advisory JSON records with stale-PID reclaim because Redblue has no
+  atomic exclusive-create or kernel file-locking API. Two processes can still
+  race between inspection and the atomic lock write.
+- S3 object URLs are supported, but request signing is delegated to an S3
+  gateway or mirror because the network API cannot set SigV4 headers.
+- File mode, mtime, and owner are not read automatically; callers can pass a
+  `metadata` record (or list of records keyed by `path`) to preserve them.
 
-Core limitations are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` as
-`RESTIC-001`, `RESTIC-002`, and `RESTIC-003`.
+Core limitations are recorded in `docs/ledger/app-restic.md` as
+`RESTIC-APP-001` through `RESTIC-APP-008`; the older shared summary entries
+remain `RESTIC-001`, `RESTIC-002`, and `RESTIC-003`.
 
 ## Test
 
@@ -175,4 +221,7 @@ rb test
 The suite covers PBKDF2 determinism, authenticated encryption and tamper
 rejection, chunking, init/open, deduplication, encrypted-at-rest storage,
 snapshot restore/stats/check/ls, corruption detection, forget/prune, diff/find,
-excludes, dry runs, remote mirror transport, URI handling, and the CLI.
+excludes, dry runs, remote mirror transport, URI handling, the CLI, pack
+integrity and tamper detection, index-checksum tamper detection, key-mismatch
+reporting, lock contention/stale reclaim, interrupted upload resume, metadata
+round-trips, and orphan-pack pruning.
