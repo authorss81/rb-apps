@@ -8,7 +8,10 @@ locking, backup and corruption recovery, a complete CLI, and hardened
 validation for malformed or tampered vault files. Slice 3 adds bounded vault
 reads, bulk JSON import, vault inspection, recovery of a deleted vault from its
 backup, lexical path-alias guards, and additional unicode and lock edge-case
-coverage.
+coverage. The latest hardening pass adds an optional per-entry URL field,
+look-alike character exclusion for generated passwords, password-file path and
+size guards, post-write lock verification, malformed-key-derivation rejection,
+and entry-order integrity coverage.
 
 ## Layout
 
@@ -23,6 +26,7 @@ apps/pass_manager/
   tests/pass_manager_hardening_test.rb   persistence, recovery, lock, and CLI tests
   tests/pass_manager_slice2_test.rb      search, duplicate, audit, and restore tests
   tests/pass_manager_slice3_test.rb      size limits, import/info, alias, and unicode tests
+  tests/pass_manager_slice3_extra_test.rb   URL, generator, lock, recovery, and CLI edge cases
 ```
 
 `import PassManager` resolves the module through `modules/PassManager.rb`, which
@@ -88,7 +92,9 @@ password was supplied.
 `acquire_lock`, `release_lock`, and `run_command` use a cooperative
 `<vault>.lock` file. A lock owned by a live process blocks another command;
 malformed locks and locks owned by dead or unknown processes are reclaimed.
-See `docs/ledger/pass_manager.md` for the remaining core-level limits.
+After writing a lock, the acquirer reads it back and confirms its own session
+before proceeding, so a racing writer cannot silently steal the lock. See
+`docs/ledger/pass_manager.md` for the remaining core-level limits.
 
 ## CLI
 
@@ -110,10 +116,18 @@ Commands: `init`, `check`, `add`, `import`, `get`, `list`, `search`,
 `help`. Global flags include
 `--file`, `--password`, `--password-file`, `--new-password`,
 `--new-password-file`, `--json`, `--quiet`, `--no-lock`, `--dry-run`, `--force`,
-`--iterations`, `--seed`, `--length`, `--notes`, `--username`, `--secret`, and
-`--` for literal dash-prefixed arguments. The default vault is
-`.pass_manager.vault.json`. Passwords are limited to 4096 characters and
-`--iterations` accepts 1 through 4096.
+`--iterations`, `--seed`, `--length`, `--notes`, `--username`, `--secret`,
+`--url`, `--no-lowercase`, `--no-uppercase`, `--no-digits`, `--no-symbols`,
+`--no-ambiguous`, and `--` for literal dash-prefixed arguments. The default
+vault is `.pass_manager.vault.json`. Passwords are limited to 4096 characters,
+`--iterations` accepts 1 through 4096, and password files must be regular files
+whose raw text is at most 4098 characters before trailing line endings are
+stripped.
+
+Entries may include an optional `url` alongside the name, username, password,
+and notes. The URL participates in case-insensitive search, survives rename,
+duplicate, import, export, save, and recovery, and is shown by `get` only when
+present, so existing entries keep their previous output.
 
 `search TEXT` matches case-insensitively against entry names, usernames, and
 notes without returning secrets. `duplicate OLD NEW` copies an entry under a new
@@ -232,8 +246,9 @@ sampling for unbiased indices, and shuffles with a random-key sort so long
 passwords stay near `O(n log n)`. The same seed and options produce the same
 password; different seeds, including seeds that previously collided in a
 31-bit Lehmer PRNG, produce different streams. When the requested length allows
-it, at least one character from every enabled class is included. The maximum
-length is 4096 characters.
+it, at least one character from every enabled class is included. `--no-ambiguous`
+removes `0`, `O`, `o`, `1`, `l`, and `I` from every enabled set for passwords
+that must be transcribed by hand. The maximum length is 4096 characters.
 
 ## Testing
 
@@ -257,4 +272,10 @@ cover the vault read-size ceiling, oversized entry fields and search queries,
 `info` output including lock owners, atomic `import` merges with `--force` and
 `--dry-run`, recovery of a missing vault from its backup, lexical path-alias
 rejection, lock status for free/held/stale/malformed locks, and unicode entry
-round trips.
+round trips. The extra Slice 3 suite covers URL metadata through every entry
+lifecycle and CLI path, ambiguous-character exclusion, password-file directory,
+device, size, and missing-path guards, malformed key-derivation inputs, blank,
+future, stale, and directory lock cases, failed recovery when both the primary
+and backup are corrupt, CLI aliases and JSON output for every command, argument
+overflow rejection, entry-order integrity binding, and URL persistence through
+atomic save, backup, BOM handling, and recovery.

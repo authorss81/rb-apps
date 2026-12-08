@@ -13,7 +13,8 @@ edited by the pass_manager slice.
 | PM-005 | [BLOCKED_BY_CORE] | pass_manager / stdlib files | No `stat`, `lstat`, inode, hardlink-identity, or permission API is exposed. pass_manager rejects directories and known special device trees and uses atomic sibling renames, but it cannot verify that a vault path is a regular file with restrictive permissions or detect a hardlink alias. |
 | PM-006 | [BLOCKED_BY_CORE] | pass_manager / stdin | Redblue exposes line-oriented `input()` but no hidden or raw terminal input API. The CLI therefore accepts the master password through `--password` or `--password-file`; it cannot prompt without echoing the password, so shell history, process arguments, and password-file contents remain disclosure risks. |
 | PM-007 | [BLOCKED_BY_CORE] | pass_manager / KDF work factor | The HMAC-SHA256 key-derivation loop is implemented in pure Redblue and consumes the interpreter step budget before reaching a modern PBKDF2 work factor. Benchmarks on this runtime took about 2.8s for 3000 rounds, 4.7s for 5000, and 9.3s for 10000, while 20000 rounds aborted at the 32,000,000-step budget. `derive_key` refuses rounds above 4096 and returns an empty key rather than hanging, so the default and maximum are capped at 4096. Reaching roughly 600,000 PBKDF2 rounds, or using a native constant-time KDF, requires core or stdlib support. |
-| PM-008 | [BLOCKED_BY_CORE] | pass_manager / stdlib files | No `stat`, file-size, or streaming/partial-read API is exposed, so the 64 MiB vault read ceiling and import-file ceiling are enforced after `files.read` has already allocated the whole file. The limits reject oversized payloads before JSON parsing or decryption, but cannot prevent the initial allocation, and a blocking special file that bypasses the known-device guard could still stall the read. |
+| PM-008 | [BLOCKED_BY_CORE] | pass_manager / stdlib files | No `stat`, file-size, or streaming/partial-read API is exposed, so the 64 MiB vault read ceiling, the 64 MiB import-file ceiling, and the 4098-character password-file ceiling are enforced after `files.read` has already allocated the whole file. The limits reject oversized payloads before JSON parsing, decryption, or password use, but cannot prevent the initial allocation, and a blocking special file that bypasses the known-device guard could still stall the read. |
+| PM-009 | [BLOCKED_BY_CORE] | pass_manager / cooperative lock | The `.lock` payload is read with the same unbounded `files.read` path as vaults. Directory and known special-device lock paths are now rejected before reading, but no `stat` or non-blocking/partial-read API exists to identify a FIFO or bound a regular lock file, so a FIFO or an oversized lock file at `<vault>.lock` can still stall or exhaust memory in `lock_status`/`acquire_lock`, including the passwordless `info` command. |
 
 Slice 2 hardening did not require new core features: schema validation,
 constant-work byte comparison, UTF-8 BOM tolerance, atomic temporary-file
@@ -48,3 +49,24 @@ inspection for free, held, stale, and malformed locks. These use only existing
 text, list, record, JSON, file, time, and math APIs; the only new limitation is
 PM-008, because the file-size and streaming-read APIs needed to reject an
 oversized file before reading it are still unavailable.
+
+The extra Slice 3 hardening pass adds an optional per-entry `url` field that is
+validated, searched, and preserved across add, update, rename, duplicate,
+import, export, save, backup, and recovery; `--no-ambiguous` password
+generation that removes `0Oo1lI`; password-file directory, device, missing-path,
+and size guards; malformed key-derivation input rejection; a post-write lock
+session verification to narrow the reclaim race; and entry-order binding in the
+integrity check. All of these use existing text, list, record, JSON, file, time,
+and math APIs, so no new `[BLOCKED_BY_CORE]` items were added. Password files
+inherit PM-008 because their size is checked after the read.
+
+The security review slice closes the plaintext-secret leak in `--json list`,
+`--json search`, and `--json update` by emitting only name/username/url
+summaries (the password is never serialized, and list/search also omit notes);
+rejects the remaining zero-width and bidi format characters (U+200C, U+200D,
+U+2060-U+206F, U+00AD) in labels; validates `new_vault`/`new_vault_with_salt`
+inputs so a bad password, salt, or iteration count returns `nothing` instead of
+an unopenable vault; rejects directory and known special-device lock paths
+before reading; and folds the previously ignored `.rbl` suite into the
+`rb test` discovery set as `pass_manager_slice3_extra_test.rb`. FIFO and
+oversized lock files still require core support and are tracked as PM-009.

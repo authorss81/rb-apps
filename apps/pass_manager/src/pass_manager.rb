@@ -18,6 +18,8 @@ module PassManager
     constant MAX_MASTER_PASSWORD_CHARS to 4096
     constant MAX_VAULT_CHARS to 67108864
     constant MAX_SEARCH_CHARS to 4096
+    constant MAX_PASSWORD_FILE_CHARS to 4098
+    constant AMBIGUOUS_CHARS to "0Oo1lI"
     constant WEAK_BITS to 60
     constant STRONG_BITS to 80
     to xor_byte(xb_a, xb_b)
@@ -96,19 +98,22 @@ module PassManager
             if csl_next >= 128 and csl_next <= 159 then
                 give back 2
             end
+            if csl_next is 173 then
+                give back 2
+            end
         end
         if csl_byte is 226 and csl_index + 2 < length(csl_bytes) then
             set csl_mid to csl_bytes[csl_index + 1]
             set csl_last to csl_bytes[csl_index + 2]
             if csl_mid is 128 then
-                if csl_last is 139 or csl_last is 142 or csl_last is 143 or csl_last is 168 or csl_last is 169 then
+                if csl_last is 139 or csl_last is 140 or csl_last is 141 or csl_last is 142 or csl_last is 143 or csl_last is 168 or csl_last is 169 then
                     give back 3
                 end
                 if csl_last >= 170 and csl_last <= 174 then
                     give back 3
                 end
             end
-            if csl_mid is 129 and csl_last >= 166 and csl_last <= 169 then
+            if csl_mid is 129 and csl_last >= 160 and csl_last <= 175 then
                 give back 3
             end
         end
@@ -317,6 +322,14 @@ module PassManager
             end
             if length(entry.notes) > MAX_ENTRY_FIELD_CHARS then
                 give back "entry notes is too long"
+            end
+        end
+        if "url" is in keys(entry) then
+            if not is_text(entry.url) then
+                give back "entry url must be text"
+            end
+            if length(entry.url) > MAX_ENTRY_FIELD_CHARS then
+                give back "entry url is too long"
             end
         end
         give back ""
@@ -557,6 +570,18 @@ module PassManager
         give back open(vt_key_hex, vt_token).ok
     end
     to derive_key(dk_password, dk_salt_hex, dk_iterations)
+        if not is_text(dk_password) then
+            give back ""
+        end
+        if not is_text(dk_salt_hex) then
+            give back ""
+        end
+        if length(dk_salt_hex) is not 32 or is_hex_text(dk_salt_hex) is no then
+            give back ""
+        end
+        if not is_number(dk_iterations) then
+            give back ""
+        end
         set dk_password_bytes to bytes.from_text(dk_password)
         set dk_rounds to floor(dk_iterations)
         if dk_rounds < 1 then
@@ -585,6 +610,30 @@ module PassManager
         give back {version: cv_vault.version, salt: cv_vault.salt, iterations: cv_vault.iterations, check: cv_vault.check, entries: cv_entries}
     end
     to new_vault_with_salt(nv_password, nv_salt_hex, nv_iterations)
+        if not is_text(nv_password) then
+            give back nothing
+        end
+        if length(nv_password) > MAX_MASTER_PASSWORD_CHARS then
+            give back nothing
+        end
+        if trim(nv_password) is "" then
+            give back nothing
+        end
+        if not is_text(nv_salt_hex) then
+            give back nothing
+        end
+        if length(nv_salt_hex) is not 32 or is_hex_text(nv_salt_hex) is no then
+            give back nothing
+        end
+        if not is_number(nv_iterations) then
+            give back nothing
+        end
+        if floor(nv_iterations) is not nv_iterations then
+            give back nothing
+        end
+        if nv_iterations < 1 or nv_iterations > MAX_ITERATIONS then
+            give back nothing
+        end
         set nv_key to derive_key(nv_password, nv_salt_hex, nv_iterations)
         set nv_check to seal_with_nonce(nv_key, "pass_manager:vault:v1", hex.encode(fresh_nonce()))
         give back {version: 1, salt: nv_salt_hex, iterations: nv_iterations, check: nv_check, entries: []}
@@ -832,6 +881,12 @@ module PassManager
                     end
                     set vu_entry.notes to vu_fields.notes
                 end
+                if "url" is in keys(vu_fields) then
+                    if not is_text(vu_fields.url) then
+                        give back {ok: no, error: "entry url must be text"}
+                    end
+                    set vu_entry.url to vu_fields.url
+                end
                 set vu_problem to entry_shape_error(vu_entry)
                 if vu_problem is not "" then
                     give back {ok: no, error: vu_problem}
@@ -894,6 +949,13 @@ module PassManager
         if "notes" is in keys(entry) then
             if is_text(entry.notes) then
                 if contains(lowercase(entry.notes), needle) is yes then
+                    give back yes
+                end
+            end
+        end
+        if "url" is in keys(entry) then
+            if is_text(entry.url) then
+                if contains(lowercase(entry.url), needle) is yes then
                     give back yes
                 end
             end
@@ -1129,6 +1191,9 @@ module PassManager
         end
         if "notes" is in keys(raw) then
             set ni_entry.notes to raw.notes
+        end
+        if "url" is in keys(raw) then
+            set ni_entry.url to raw.url
         end
         set ni_problem to entry_shape_error(ni_entry)
         if ni_problem is not "" then
@@ -1681,6 +1746,17 @@ module PassManager
         give back {pid: pid, session: session, epoch: lp_now, started_at: time.format(lp_now, "%Y-%m-%d %H:%M:%S"), app: APP_NAME, version: APP_VERSION}
     end
     to read_lock(path)
+        if is_blank_text(path) then
+            give back {ok: no, owner: nothing, message: "no lock path given"}
+        end
+        if files.exists(path) is yes then
+            if path_is_directory(path) is yes then
+                give back {ok: no, owner: nothing, message: "lock path is a directory"}
+            end
+            if path_is_special_device(path) is yes then
+                give back {ok: no, owner: nothing, message: "lock path is not a regular file"}
+            end
+        end
         set rl_read to read_text_status(path)
         if rl_read.ok is no then
             give back {ok: no, owner: nothing, message: rl_read.message}
@@ -1781,6 +1857,19 @@ module PassManager
             remove_file_quiet(al_temporary)
             give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "cannot write lock " + path + ": " + to_text(problem.message)}
         end
+        set al_verified to read_lock(path)
+        if al_verified.ok is no then
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "cannot verify lock " + path + ": " + al_verified.message}
+        end
+        set al_verified_session to ""
+        if is_record(al_verified.owner) then
+            if is_text(al_verified.owner.session) then
+                set al_verified_session to al_verified.owner.session
+            end
+        end
+        if al_verified_session is not session then
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_verified.owner, message: "another pass_manager command is already using " + path}
+        end
         give back {ok: yes, acquired: yes, stale: al_stale, owner: al_payload, message: ""}
     end
     to release_lock(path, pid)
@@ -1870,7 +1959,7 @@ module PassManager
         give back tc_out
     end
     to default_options()
-        give back {lowercase: yes, uppercase: yes, digits: yes, symbols: yes}
+        give back {lowercase: yes, uppercase: yes, digits: yes, symbols: yes, ambiguous: yes}
     end
     to enabled_sets(es_options)
         set es_sets to []
@@ -1885,6 +1974,25 @@ module PassManager
         end
         if es_options.symbols is yes then
             append("es_sets", "!@#$%^&*()-_=+[]{};:,.<>?")
+        end
+        set es_allow_ambiguous to yes
+        if "ambiguous" is in keys(es_options) then
+            if es_options.ambiguous is no then
+                set es_allow_ambiguous to no
+            end
+        end
+        if es_allow_ambiguous is no then
+            set es_filtered to []
+            for each es_set in es_sets
+                set es_clean to ""
+                for each es_char in text_chars(es_set)
+                    if contains(AMBIGUOUS_CHARS, es_char) is no then
+                        set es_clean to es_clean + es_char
+                    end
+                end
+                append("es_filtered", es_clean)
+            end
+            set es_sets to es_filtered
         end
         give back es_sets
     end
@@ -1917,6 +2025,9 @@ module PassManager
         end
         if gp_length > MAX_PASSWORD_LENGTH then
             give back {ok: no, error: "length must not exceed " + to_text(MAX_PASSWORD_LENGTH)}
+        end
+        if not is_record(gp_options) then
+            give back {ok: no, error: "generator options must be an object"}
         end
         set gp_seed_value to gp_seed
         if gp_seed_value is nothing then
@@ -2028,9 +2139,21 @@ module PassManager
         if is_blank_text(path) then
             give back {ok: no, value: "", message: label + " file path is required"}
         end
+        if files.exists(path) is no then
+            give back {ok: no, value: "", message: "cannot read " + label + " file: file not found"}
+        end
+        if path_is_directory(path) is yes then
+            give back {ok: no, value: "", message: "cannot read " + label + " file: path is a directory"}
+        end
+        if path_is_special_device(path) is yes then
+            give back {ok: no, value: "", message: "cannot read " + label + " file: path is not a regular file"}
+        end
         set rpf_read to read_text_status(path)
         if rpf_read.ok is no then
             give back {ok: no, value: "", message: "cannot read " + label + " file: " + rpf_read.message}
+        end
+        if length(rpf_read.text) > MAX_PASSWORD_FILE_CHARS then
+            give back {ok: no, value: "", message: label + " file is too large"}
         end
         set rpf_value to strip_line_endings(rpf_read.text)
         if trim(rpf_value) is "" then
@@ -2097,7 +2220,7 @@ module PassManager
         give back ""
     end
     to usage()
-        give back "pass_manager - encrypted vault manager with a password generator\n\nUsage:\n  rb run src/pass_manager.rb [--file VAULT] [--password MASTER] <command> [options]\n\nCommands:\n  init                                Create a new vault (requires --password)\n  check                               Verify the master password\n  add NAME [USERNAME] [SECRET]        Add an entry (or use --username/--secret/--notes)\n  import FILE [--force]               Merge entries from a JSON list into the vault\n  get NAME                            Show one entry\n  list                                List entry names\n  search TEXT                         Search names, usernames, and notes\n  duplicate OLD NEW                   Copy an entry under a new name\n  remove NAME                         Delete an entry\n  rename OLD NEW                      Rename an entry\n  update NAME [--username U] [--secret S] [--notes N]\n                                      Update selected entry fields\n  passwd [OLD] [NEW]                  Change the master password\n  stats                               Show the entry count\n  audit                               Report weak and reused passwords\n  export                              Print all decrypted entries as JSON\n  generate LENGTH [SEED]              Generate a password\n  info                                Show vault metadata and backup/lock state\n  backup [FILE]                       Copy the vault to FILE or VAULT.bak\n  recover                             Restore VAULT.bak if the vault is missing or corrupt\n  restore [FILE] [--force]            Restore FILE or VAULT.bak over the vault\n  version                             Show the version\n  help                                Show this help\n\nGlobal options:\n  --file VAULT | -f VAULT            Use VAULT instead of .pass_manager.vault.json\n  --password MASTER | -p MASTER      Master password\n  --password-file FILE               Read the master password from FILE\n  --new-password NEW                 New master password for passwd\n  --new-password-file FILE           Read the new master password from FILE\n  --json                             Machine-readable output for get/list/search/stats/audit/export/info/import\n  --quiet | -q                       Suppress normal output\n  --no-lock                          Skip the cooperative vault lock\n  --dry-run                          Validate a mutation without saving the vault\n  --force                            Replace an existing vault on init, overwrite imported entries, or restore over a valid vault\n  --iterations N                     PBKDF2-style rounds for init (default 4096, max 4096)\n  --seed N                           Deterministic seed for generate\n  --length N                         Alternate way to set generate length\n  --notes TEXT                       Entry notes\n  --username USER | -u USER          Entry username\n  --secret SECRET                    Entry password\n  --no-lowercase                     Disable lowercase characters in generate\n  --no-uppercase                     Disable uppercase characters in generate\n  --no-digits                        Disable digits in generate\n  --no-symbols                       Disable symbols in generate\n  --                                 End option parsing for literal dash arguments\n\nVault writes are atomic and guarded by a cooperative lock file, and the previous\nvault is kept as VAULT.bak for recovery. The default vault is\n.pass_manager.vault.json."
+        give back "pass_manager - encrypted vault manager with a password generator\n\nUsage:\n  rb run src/pass_manager.rb [--file VAULT] [--password MASTER] <command> [options]\n\nCommands:\n  init                                Create a new vault (requires --password)\n  check                               Verify the master password\n  add NAME [USERNAME] [SECRET]        Add an entry (or use --username/--secret/--notes/--url)\n  import FILE [--force]               Merge entries from a JSON list into the vault\n  get NAME                            Show one entry\n  list                                List entry names\n  search TEXT                         Search names, usernames, and notes\n  duplicate OLD NEW                   Copy an entry under a new name\n  remove NAME                         Delete an entry\n  rename OLD NEW                      Rename an entry\n  update NAME [--username U] [--secret S] [--notes N] [--url URL]\n                                      Update selected entry fields\n  passwd [OLD] [NEW]                  Change the master password\n  stats                               Show the entry count\n  audit                               Report weak and reused passwords\n  export                              Print all decrypted entries as JSON\n  generate LENGTH [SEED]              Generate a password\n  info                                Show vault metadata and backup/lock state\n  backup [FILE]                       Copy the vault to FILE or VAULT.bak\n  recover                             Restore VAULT.bak if the vault is missing or corrupt\n  restore [FILE] [--force]            Restore FILE or VAULT.bak over the vault\n  version                             Show the version\n  help                                Show this help\n\nGlobal options:\n  --file VAULT | -f VAULT            Use VAULT instead of .pass_manager.vault.json\n  --password MASTER | -p MASTER      Master password\n  --password-file FILE               Read the master password from FILE\n  --new-password NEW                 New master password for passwd\n  --new-password-file FILE           Read the new master password from FILE\n  --json                             Machine-readable output for get/list/search/stats/audit/export/info/import\n  --quiet | -q                       Suppress normal output\n  --no-lock                          Skip the cooperative vault lock\n  --dry-run                          Validate a mutation without saving the vault\n  --force                            Replace an existing vault on init, overwrite imported entries, or restore over a valid vault\n  --iterations N                     PBKDF2-style rounds for init (default 4096, max 4096)\n  --seed N                           Deterministic seed for generate\n  --length N                         Alternate way to set generate length\n  --notes TEXT                       Entry notes\n  --url URL                          Entry URL\n  --username USER | -u USER          Entry username\n  --secret SECRET                    Entry password\n  --no-lowercase                     Disable lowercase characters in generate\n  --no-uppercase                     Disable uppercase characters in generate\n  --no-digits                        Disable digits in generate\n  --no-symbols                       Disable symbols in generate\n  --no-ambiguous                     Exclude look-alike characters (0Oo1lI) in generate\n  --                                 End option parsing for literal dash arguments\n\nVault writes are atomic and guarded by a cooperative lock file, and the previous\nvault is kept as VAULT.bak for recovery. The default vault is\n.pass_manager.vault.json."
     end
     to command_error(vault, message)
         give back {ok: no, vault: vault, output: "", changed: no, warnings: [], message: message}
@@ -2117,6 +2240,11 @@ module PassManager
                 append("fe_lines", "password: " + sanitize_text(entry.password))
             end
         end
+        if "url" is in keys(entry) then
+            if is_text(entry.url) then
+                append("fe_lines", "url: " + sanitize_text(entry.url))
+            end
+        end
         if "notes" is in keys(entry) then
             if is_text(entry.notes) then
                 append("fe_lines", "notes: " + sanitize_text(entry.notes))
@@ -2130,6 +2258,46 @@ module PassManager
             append("en_names", sanitize_text(en_entry.name))
         end
         give back en_names
+    end
+    to entry_summary(entry)
+        set es_summary to {name: entry.name}
+        if "username" is in keys(entry) then
+            if is_text(entry.username) then
+                set es_summary.username to entry.username
+            end
+        end
+        if "url" is in keys(entry) then
+            if is_text(entry.url) then
+                set es_summary.url to entry.url
+            end
+        end
+        give back es_summary
+    end
+    to entry_summaries(entries)
+        set ess_summaries to []
+        for each ess_entry in entries
+            append("ess_summaries", entry_summary(ess_entry))
+        end
+        give back ess_summaries
+    end
+    to entry_without_password(entry)
+        set ewp_entry to {name: entry.name}
+        if "username" is in keys(entry) then
+            if is_text(entry.username) then
+                set ewp_entry.username to entry.username
+            end
+        end
+        if "notes" is in keys(entry) then
+            if is_text(entry.notes) then
+                set ewp_entry.notes to entry.notes
+            end
+        end
+        if "url" is in keys(entry) then
+            if is_text(entry.url) then
+                set ewp_entry.url to entry.url
+            end
+        end
+        give back ewp_entry
     end
     to parse_add_args(arguments, options)
         set paa_name to require_argument(arguments, 1, "entry name")
@@ -2162,6 +2330,9 @@ module PassManager
             set paa_notes to options.notes
         end
         set paa_entry to {name: paa_name.value, username: paa_username, password: paa_secret, notes: paa_notes}
+        if options.url is not nothing then
+            set paa_entry.url to options.url
+        end
         set paa_problem to entry_shape_error(paa_entry)
         if paa_problem is not "" then
             give back {ok: no, entry: nothing, message: paa_problem}
@@ -2186,8 +2357,11 @@ module PassManager
         if options.notes is not nothing then
             set pua_fields.notes to options.notes
         end
+        if options.url is not nothing then
+            set pua_fields.url to options.url
+        end
         if length(keys(pua_fields)) is 0 then
-            give back {ok: no, name: "", fields: nothing, message: "nothing to update (use --username, --secret, or --notes)"}
+            give back {ok: no, name: "", fields: nothing, message: "nothing to update (use --username, --secret, --notes, or --url)"}
         end
         give back {ok: yes, name: pua_name.value, fields: pua_fields, message: ""}
     end
@@ -2356,6 +2530,9 @@ module PassManager
             set hi_iterations to options.iterations
         end
         set hi_vault to new_vault_with_salt(hi_password.value, hex.encode(fresh_nonce()), hi_iterations)
+        if hi_vault is nothing then
+            give back command_error(nothing, "invalid vault parameters")
+        end
         if options.dry_run is yes then
             give back command_success(hi_vault, "Would create vault: " + path, no)
         end
@@ -2400,7 +2577,7 @@ module PassManager
         if hg_seed is nothing then
             set hg_seed to random_hex(32)
         end
-        set hg_options to {lowercase: options.lowercase, uppercase: options.uppercase, digits: options.digits, symbols: options.symbols}
+        set hg_options to {lowercase: options.lowercase, uppercase: options.uppercase, digits: options.digits, symbols: options.symbols, ambiguous: options.ambiguous}
         set hg_generated to generate_password_with_options(hg_length.value, hg_options, hg_seed)
         if hg_generated.ok is no then
             give back command_error(nothing, hg_generated.error)
@@ -2621,7 +2798,7 @@ module PassManager
                 give back command_error(vault, dl_listed.error)
             end
             if options.json is yes then
-                give back command_success(vault, json.stringify(dl_listed.entries), no)
+                give back command_success(vault, json.stringify(entry_summaries(dl_listed.entries)), no)
             end
             give back command_success(vault, join(entry_names(dl_listed.entries), "\n"), no)
         end
@@ -2644,7 +2821,7 @@ module PassManager
                 give back command_error(vault, dl_searched.error)
             end
             if options.json is yes then
-                give back command_success(vault, json.stringify(dl_searched.entries), no)
+                give back command_success(vault, json.stringify(entry_summaries(dl_searched.entries)), no)
             end
             give back command_success(vault, join(entry_names(dl_searched.entries), "\n"), no)
         end
@@ -2691,7 +2868,7 @@ module PassManager
             end
             set dl_output to "Updated entry: " + sanitize_text(dl_update_args.name)
             if options.json is yes then
-                set dl_output to json.stringify(dl_updated.entry)
+                set dl_output to json.stringify(entry_without_password(dl_updated.entry))
             end
             give back command_success(dl_updated.vault, dl_output, yes)
         end
@@ -2782,7 +2959,7 @@ module PassManager
         give back command_error(vault, "unknown command: " + dl_command + "\n\n" + usage())
     end
     to default_cli_options()
-        give back {file: nothing, password: nothing, password_file: nothing, new_password: nothing, new_password_file: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes}
+        give back {file: nothing, password: nothing, password_file: nothing, new_password: nothing, new_password_file: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: nothing, url: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes, ambiguous: yes}
     end
     to parse_cli_options(arguments)
         set pco_options to default_cli_options()
@@ -2895,6 +3072,15 @@ module PassManager
             else if starts_with(pco_token, "--notes=") then
                 set pco_options.notes to text.slice(pco_token, 8, length(pco_token) - 8)
                 set pco_index to pco_index + 1
+            else if pco_token is "--url" then
+                if pco_index + 1 >= length(arguments) then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: "--url needs a value."}
+                end
+                set pco_options.url to arguments[pco_index + 1]
+                set pco_index to pco_index + 2
+            else if starts_with(pco_token, "--url=") then
+                set pco_options.url to text.slice(pco_token, 6, length(pco_token) - 6)
+                set pco_index to pco_index + 1
             else if pco_token is "--username" or pco_token is "-u" then
                 if pco_index + 1 >= length(arguments) then
                     give back {ok: no, options: pco_options, args: pco_rest, message: "--username needs a value."}
@@ -2939,6 +3125,9 @@ module PassManager
                 set pco_index to pco_index + 1
             else if pco_token is "--no-symbols" then
                 set pco_options.symbols to no
+                set pco_index to pco_index + 1
+            else if pco_token is "--no-ambiguous" then
+                set pco_options.ambiguous to no
                 set pco_index to pco_index + 1
             else if pco_token is "--" then
                 set pco_options.literal to yes
