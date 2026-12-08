@@ -507,7 +507,7 @@ test "run_command handles help version unknown missing init and force"
     expect contains(t_help.output, "Usage:") to be yes
     set t_version to PassManager.run_command(t_path, ["version"], 1800000001)
     expect t_version.ok to be yes
-    expect contains(t_version.output, "0.2.0") to be yes
+    expect contains(t_version.output, "0.3.0") to be yes
     set t_missing to PassManager.run_command(t_path, ["--password", "master", "list"], 1800000002)
     expect t_missing.ok to be no
     expect contains(t_missing.message, "vault not found") to be yes

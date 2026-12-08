@@ -13,6 +13,7 @@ edited by the pass_manager slice.
 | PM-005 | [BLOCKED_BY_CORE] | pass_manager / stdlib files | No `stat`, `lstat`, inode, hardlink-identity, or permission API is exposed. pass_manager rejects directories and known special device trees and uses atomic sibling renames, but it cannot verify that a vault path is a regular file with restrictive permissions or detect a hardlink alias. |
 | PM-006 | [BLOCKED_BY_CORE] | pass_manager / stdin | Redblue exposes line-oriented `input()` but no hidden or raw terminal input API. The CLI therefore accepts the master password through `--password` or `--password-file`; it cannot prompt without echoing the password, so shell history, process arguments, and password-file contents remain disclosure risks. |
 | PM-007 | [BLOCKED_BY_CORE] | pass_manager / KDF work factor | The HMAC-SHA256 key-derivation loop is implemented in pure Redblue and consumes the interpreter step budget before reaching a modern PBKDF2 work factor. Benchmarks on this runtime took about 2.8s for 3000 rounds, 4.7s for 5000, and 9.3s for 10000, while 20000 rounds aborted at the 32,000,000-step budget. `derive_key` refuses rounds above 4096 and returns an empty key rather than hanging, so the default and maximum are capped at 4096. Reaching roughly 600,000 PBKDF2 rounds, or using a native constant-time KDF, requires core or stdlib support. |
+| PM-008 | [BLOCKED_BY_CORE] | pass_manager / stdlib files | No `stat`, file-size, or streaming/partial-read API is exposed, so the 64 MiB vault read ceiling and import-file ceiling are enforced after `files.read` has already allocated the whole file. The limits reject oversized payloads before JSON parsing or decryption, but cannot prevent the initial allocation, and a blocking special file that bypasses the known-device guard could still stall the read. |
 
 Slice 2 hardening did not require new core features: schema validation,
 constant-work byte comparison, UTF-8 BOM tolerance, atomic temporary-file
@@ -37,3 +38,13 @@ only existing text, list, record, JSON, and file APIs, so no new
 and process-argument exposure but cannot stop another process with read access
 from reading the password file itself; hidden terminal prompting remains
 unavailable under PM-006.
+
+Slice 3 hardening adds a bounded `load_vault_limited` read ceiling, per-field entry
+limits, a search-query cap, bulk JSON `import` with `--force` and `--dry-run`,
+an `info` command that reports metadata, backup presence, and lock ownership
+without secrets, recovery of a missing vault from its backup, lexical
+source/destination alias guards for backup, copy, and restore, and `lock_status`
+inspection for free, held, stale, and malformed locks. These use only existing
+text, list, record, JSON, file, time, and math APIs; the only new limitation is
+PM-008, because the file-size and streaming-read APIs needed to reject an
+oversized file before reading it are still unavailable.

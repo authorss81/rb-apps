@@ -3,9 +3,12 @@
 `pass_manager` is a pure Redblue encrypted vault manager. It derives a key from
 a master password and salt, seals every vault entry with an authenticated
 cipher, verifies the vault with HMAC-SHA256, and generates passwords with a
-deterministic seeded generator. Slice 2 adds atomic persistence, cooperative
+deterministic seeded generator. Slice 2 added atomic persistence, cooperative
 locking, backup and corruption recovery, a complete CLI, and hardened
-validation for malformed or tampered vault files.
+validation for malformed or tampered vault files. Slice 3 adds bounded vault
+reads, bulk JSON import, vault inspection, recovery of a deleted vault from its
+backup, lexical path-alias guards, and additional unicode and lock edge-case
+coverage.
 
 ## Layout
 
@@ -18,6 +21,8 @@ apps/pass_manager/
   modules/PassManager.rb                 import surface (symlink to the source file)
   tests/pass_manager_test.rb             unit and integration tests
   tests/pass_manager_hardening_test.rb   persistence, recovery, lock, and CLI tests
+  tests/pass_manager_slice2_test.rb      search, duplicate, audit, and restore tests
+  tests/pass_manager_slice3_test.rb      size limits, import/info, alias, and unicode tests
 ```
 
 `import PassManager` resolves the module through `modules/PassManager.rb`, which
@@ -64,7 +69,13 @@ paths return a structured `{ok, kind, vault, error}` result.
 `load_vault_with_recovery` quarantines a corrupt vault as
 `<vault>.corrupt.<epoch>-<nanoseconds>`, restores `<vault>.bak` when it is valid,
 and reports whether recovery happened. A vault with an unsupported future
-version is left untouched instead of being quarantined.
+version is left untouched instead of being quarantined. `recover` also restores
+a missing vault from `<vault>.bak`, and `recover --dry-run` reports the pending
+restore without writing anything.
+
+Backup, copy, and restore reject a source and destination that resolve to the
+same lexical path (for example `vault.json` and `./sub/../vault.json`), so an
+alias cannot silently overwrite the vault it is reading.
 
 `load_vault_with_recovery_auth` validates the primary check token and every
 entry with the supplied master password before accepting it, and only restores
@@ -93,9 +104,10 @@ rb run src/pass_manager.rb --file vault.json --password master audit
 rb run src/pass_manager.rb generate 20 --seed 42
 ```
 
-Commands: `init`, `check`, `add`, `get`, `list`, `search`, `duplicate`,
-`remove`, `rename`, `update`, `passwd`, `stats`, `audit`, `export`, `generate`,
-`backup`, `recover`, `restore`, `version`, and `help`. Global flags include
+Commands: `init`, `check`, `add`, `import`, `get`, `list`, `search`,
+`duplicate`, `remove`, `rename`, `update`, `passwd`, `stats`, `audit`,
+`export`, `generate`, `info`, `backup`, `recover`, `restore`, `version`, and
+`help`. Global flags include
 `--file`, `--password`, `--password-file`, `--new-password`,
 `--new-password-file`, `--json`, `--quiet`, `--no-lock`, `--dry-run`, `--force`,
 `--iterations`, `--seed`, `--length`, `--notes`, `--username`, `--secret`, and
@@ -106,7 +118,12 @@ Commands: `init`, `check`, `add`, `get`, `list`, `search`, `duplicate`,
 `search TEXT` matches case-insensitively against entry names, usernames, and
 notes without returning secrets. `duplicate OLD NEW` copies an entry under a new
 label. `audit` reports weak passwords and reused groups by name only, never by
-value. `restore [FILE]` replaces the vault from `FILE` (default `VAULT.bak`) and
+value. `info` reports vault metadata, backup presence, and lock state without
+requiring the master password or returning secret values. `import FILE` merges a
+JSON list of entries produced by `export`; duplicate labels are rejected unless
+`--force` is supplied, in which case they are overwritten. Imports validate
+every entry before writing, so a conflict never leaves a partial update, and
+`--dry-run` reports the planned new/updated counts. `restore [FILE]` replaces the vault from `FILE` (default `VAULT.bak`) and
 requires `--force` when the current vault is still valid; it validates the
 source and, when `--password` is supplied, authenticates every entry first.
 
@@ -235,4 +252,9 @@ separation, nonce and salt freshness, and password-generator bounds and
 classes. Slice 2 tests also cover case-insensitive search, entry duplication,
 password strength scoring, weak/reused-password audits, password files,
 explicit restore with `--force` and dry-run, malformed decrypted entries,
-directory and device-path rejection, and the new CLI commands.
+directory and device-path rejection, and the new CLI commands. Slice 3 tests
+cover the vault read-size ceiling, oversized entry fields and search queries,
+`info` output including lock owners, atomic `import` merges with `--force` and
+`--dry-run`, recovery of a missing vault from its backup, lexical path-alias
+rejection, lock status for free/held/stale/malformed locks, and unicode entry
+round trips.

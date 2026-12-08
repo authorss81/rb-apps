@@ -1,6 +1,6 @@
 module PassManager
     constant APP_NAME to "pass_manager"
-    constant APP_VERSION to "0.2.0"
+    constant APP_VERSION to "0.3.0"
     constant VAULT_VERSION to 1
     constant DEFAULT_ITERATIONS to 4096
     constant DEFAULT_VAULT_PATH to ".pass_manager.vault.json"
@@ -14,7 +14,10 @@ module PassManager
     constant MIN_TOKEN_BYTES to 48
     constant MAX_ENTRIES to 100000
     constant MAX_LABEL_CHARS to 1024
+    constant MAX_ENTRY_FIELD_CHARS to 65536
     constant MAX_MASTER_PASSWORD_CHARS to 4096
+    constant MAX_VAULT_CHARS to 67108864
+    constant MAX_SEARCH_CHARS to 4096
     constant WEAK_BITS to 60
     constant STRONG_BITS to 80
     to xor_byte(xb_a, xb_b)
@@ -296,15 +299,24 @@ module PassManager
             if not is_text(entry.username) then
                 give back "entry username must be text"
             end
+            if length(entry.username) > MAX_ENTRY_FIELD_CHARS then
+                give back "entry username is too long"
+            end
         end
         if "password" is in keys(entry) then
             if not is_text(entry.password) then
                 give back "entry password must be text"
             end
+            if length(entry.password) > MAX_ENTRY_FIELD_CHARS then
+                give back "entry password is too long"
+            end
         end
         if "notes" is in keys(entry) then
             if not is_text(entry.notes) then
                 give back "entry notes must be text"
+            end
+            if length(entry.notes) > MAX_ENTRY_FIELD_CHARS then
+                give back "entry notes is too long"
             end
         end
         give back ""
@@ -892,6 +904,9 @@ module PassManager
         if not is_text(query) then
             give back {ok: no, error: "search query is required"}
         end
+        if length(query) > MAX_SEARCH_CHARS then
+            give back {ok: no, error: "search query is too long"}
+        end
         set vs_needle to lowercase(trim(query))
         if vs_needle is "" then
             give back {ok: no, error: "search query is required"}
@@ -1098,6 +1113,93 @@ module PassManager
         set dup_updated.entries to dup_entries
         give back {ok: yes, vault: dup_updated, entry: dup_entry}
     end
+    to normalize_entry(raw)
+        if not is_record(raw) then
+            give back {ok: no, entry: nothing, error: "entry must be an object"}
+        end
+        if not ("name" is in keys(raw)) then
+            give back {ok: no, entry: nothing, error: "entry name is required"}
+        end
+        set ni_entry to {name: raw.name, username: "", password: "", notes: ""}
+        if "username" is in keys(raw) then
+            set ni_entry.username to raw.username
+        end
+        if "password" is in keys(raw) then
+            set ni_entry.password to raw.password
+        end
+        if "notes" is in keys(raw) then
+            set ni_entry.notes to raw.notes
+        end
+        set ni_problem to entry_shape_error(ni_entry)
+        if ni_problem is not "" then
+            give back {ok: no, entry: nothing, error: ni_problem}
+        end
+        give back {ok: yes, entry: ni_entry, error: ""}
+    end
+    to list_label_index(items, label)
+        set lli_index to 0
+        while lli_index < length(items)
+            if items[lli_index].label is label then
+                give back lli_index
+            end
+            set lli_index to lli_index + 1
+        end
+        give back -1
+    end
+    to vault_import(vault, password, imports, overwrite)
+        if not is_list(imports) then
+            give back {ok: no, error: "import must be a list of entries"}
+        end
+        set vim_normalized to []
+        set vim_seen to []
+        set vim_index to 0
+        for each vim_raw in imports
+            set vim_norm to normalize_entry(vim_raw)
+            if vim_norm.ok is no then
+                give back {ok: no, error: "import entry " + to_text(vim_index) + ": " + vim_norm.error}
+            end
+            if vim_norm.entry.name is in vim_seen then
+                give back {ok: no, error: "import has duplicate entry: " + sanitize_text(vim_norm.entry.name)}
+            end
+            append("vim_seen", vim_norm.entry.name)
+            append("vim_normalized", vim_norm.entry)
+            set vim_index to vim_index + 1
+        end
+        set vim_checked to check_vault(vault, password)
+        if vim_checked.ok is no then
+            give back vim_checked
+        end
+        set vim_entries_error to entries_parse_error(vim_checked.key, vault.entries)
+        if vim_entries_error is not "" then
+            give back {ok: no, error: vim_entries_error}
+        end
+        set vim_entries to []
+        for each vim_item in vault.entries
+            append("vim_entries", vim_item)
+        end
+        set vim_added to 0
+        set vim_updated to 0
+        for each vim_entry in vim_normalized
+            set vim_slot to list_label_index(vim_entries, vim_entry.name)
+            set vim_sealed to {label: vim_entry.name, blob: seal(vim_checked.key, json.stringify(vim_entry))}
+            if vim_slot >= 0 then
+                if overwrite is no then
+                    give back {ok: no, error: "entry already exists: " + sanitize_text(vim_entry.name)}
+                end
+                set vim_entries to list_with(vim_entries, vim_slot, vim_sealed)
+                set vim_updated to vim_updated + 1
+            else
+                append("vim_entries", vim_sealed)
+                set vim_added to vim_added + 1
+            end
+        end
+        if length(vim_entries) > MAX_ENTRIES then
+            give back {ok: no, error: "vault has too many entries"}
+        end
+        set vim_changed to copy_vault(vault)
+        set vim_changed.entries to vim_entries
+        give back {ok: yes, vault: vim_changed, added: vim_added, updated: vim_updated}
+    end
     to vault_change_password(vp_vault, vp_old_password, vp_new_password)
         if not is_text(vp_new_password) then
             give back {ok: no, error: "new master password must be text"}
@@ -1221,6 +1323,21 @@ module PassManager
         end
         give back no
     end
+    to same_path(left, right)
+        if not is_text(left) or not is_text(right) then
+            give back no
+        end
+        set sp_left to to_text(path.normalize(left))
+        set sp_right to to_text(path.normalize(right))
+        try
+            set sp_left to to_text(path.resolve(left))
+            set sp_right to to_text(path.resolve(right))
+        catch error
+            set sp_left to to_text(path.normalize(left))
+            set sp_right to to_text(path.normalize(right))
+        end
+        give back sp_left is sp_right
+    end
     to remove_file_quiet(path)
         if not is_text(path) then
             give back nothing
@@ -1318,6 +1435,9 @@ module PassManager
             give back {ok: no, path: "", error: "cannot back up vault: " + bvf_read.message}
         end
         set bvf_destination to path + BACKUP_SUFFIX
+        if same_path(path, bvf_destination) is yes then
+            give back {ok: no, path: "", error: "cannot back up vault: backup path is the vault path"}
+        end
         set bvf_written to write_text_atomic(bvf_destination, bvf_read.text)
         if bvf_written.ok is no then
             give back {ok: no, path: "", error: bvf_written.error}
@@ -1339,6 +1459,9 @@ module PassManager
         end
         if path_is_special_device(source) is yes then
             give back {ok: no, path: "", error: "cannot back up vault: path is not a regular file"}
+        end
+        if same_path(source, destination) is yes then
+            give back {ok: no, path: "", error: "cannot copy vault: source and destination are the same path"}
         end
         set cvf_read to read_text_status(source)
         if cvf_read.ok is no then
@@ -1385,42 +1508,50 @@ module PassManager
         end
         give back qv_backup
     end
-    to load_vault(lv_path)
-        if is_blank_text(lv_path) then
+    to load_vault_limited(lvv_path, lvv_maximum)
+        if is_blank_text(lvv_path) then
             give back {ok: no, kind: "missing", vault: nothing, error: "no vault path given"}
         end
-        if files.exists(lv_path) is no then
-            give back {ok: no, kind: "missing", vault: nothing, error: "vault not found: " + lv_path}
+        if files.exists(lvv_path) is no then
+            give back {ok: no, kind: "missing", vault: nothing, error: "vault not found: " + lvv_path}
         end
-        if path_is_directory(lv_path) is yes then
+        if path_is_directory(lvv_path) is yes then
             give back {ok: no, kind: "io", vault: nothing, error: "cannot read vault: path is a directory"}
         end
-        if path_is_special_device(lv_path) is yes then
+        if path_is_special_device(lvv_path) is yes then
             give back {ok: no, kind: "io", vault: nothing, error: "cannot read vault: path is not a regular file"}
         end
-        set lv_read to read_text_status(lv_path)
-        if lv_read.ok is no then
-            give back {ok: no, kind: "io", vault: nothing, error: "cannot read vault: " + lv_read.message}
+        set lvv_read to read_text_status(lvv_path)
+        if lvv_read.ok is no then
+            give back {ok: no, kind: "io", vault: nothing, error: "cannot read vault: " + lvv_read.message}
         end
-        set lv_text to lv_read.text
-        set lv_bom to bytes.text([239, 187, 191])
-        if starts_with(lv_text, lv_bom) then
-            set lv_text to text.slice(lv_text, 1, length(lv_text) - 1)
+        set lvv_text to lvv_read.text
+        if is_number(lvv_maximum) then
+            if length(lvv_text) > lvv_maximum then
+                give back {ok: no, kind: "schema", vault: nothing, error: "vault file is too large: " + lvv_path}
+            end
         end
-        if trim(lv_text) is "" then
-            give back {ok: no, kind: "parse", vault: nothing, error: "vault is empty: " + lv_path}
+        set lvv_bom to bytes.text([239, 187, 191])
+        if starts_with(lvv_text, lvv_bom) then
+            set lvv_text to text.slice(lvv_text, 1, length(lvv_text) - 1)
         end
-        set lv_raw to nothing
+        if trim(lvv_text) is "" then
+            give back {ok: no, kind: "parse", vault: nothing, error: "vault is empty: " + lvv_path}
+        end
+        set lvv_raw to nothing
         try
-            set lv_raw to json.parse(lv_text)
+            set lvv_raw to json.parse(lvv_text)
         catch error of Error problem
             give back {ok: no, kind: "parse", vault: nothing, error: "cannot read vault: " + to_text(problem.message)}
         end
-        set lv_shape to vault_shape(lv_raw)
-        if lv_shape.ok is no then
-            give back {ok: no, kind: lv_shape.kind, vault: nothing, error: "cannot read vault: " + lv_shape.error}
+        set lvv_shape to vault_shape(lvv_raw)
+        if lvv_shape.ok is no then
+            give back {ok: no, kind: lvv_shape.kind, vault: nothing, error: "cannot read vault: " + lvv_shape.error}
         end
-        give back {ok: yes, kind: "", vault: lv_shape.vault, error: ""}
+        give back {ok: yes, kind: "", vault: lvv_shape.vault, error: ""}
+    end
+    to load_vault(lv_path)
+        give back load_vault_limited(lv_path, MAX_VAULT_CHARS)
     end
     to load_vault_with_recovery(path)
         set lvwr_primary to load_vault(path)
@@ -1510,6 +1641,9 @@ module PassManager
         if files.exists(source) is no then
             give back {ok: no, path: "", error: "backup not found: " + source}
         end
+        if same_path(source, destination) is yes then
+            give back {ok: no, path: "", error: "cannot restore: backup and vault paths are the same"}
+        end
         set rvf_loaded to load_vault(source)
         if rvf_loaded.ok is no then
             give back {ok: no, path: "", error: "cannot restore: " + rvf_loaded.error}
@@ -1592,6 +1726,22 @@ module PassManager
             give back no
         end
         give back yes
+    end
+    to lock_status(path, root)
+        if is_blank_text(path) then
+            give back {held: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if files.exists(path) is no then
+            give back {held: no, stale: no, owner: nothing, message: ""}
+        end
+        set lstat_current to read_lock(path)
+        if lstat_current.ok is no then
+            give back {held: no, stale: yes, owner: nothing, message: lstat_current.message}
+        end
+        if lock_stale(path, root) is yes then
+            give back {held: no, stale: yes, owner: lstat_current.owner, message: ""}
+        end
+        give back {held: yes, stale: no, owner: lstat_current.owner, message: ""}
     end
     to acquire_lock(path, pid, session, root)
         if is_blank_text(path) then
@@ -1947,7 +2097,7 @@ module PassManager
         give back ""
     end
     to usage()
-        give back "pass_manager - encrypted vault manager with a password generator\n\nUsage:\n  rb run src/pass_manager.rb [--file VAULT] [--password MASTER] <command> [options]\n\nCommands:\n  init                                Create a new vault (requires --password)\n  check                               Verify the master password\n  add NAME [USERNAME] [SECRET]        Add an entry (or use --username/--secret/--notes)\n  get NAME                            Show one entry\n  list                                List entry names\n  search TEXT                         Search names, usernames, and notes\n  duplicate OLD NEW                   Copy an entry under a new name\n  remove NAME                         Delete an entry\n  rename OLD NEW                      Rename an entry\n  update NAME [--username U] [--secret S] [--notes N]\n                                      Update selected entry fields\n  passwd [OLD] [NEW]                  Change the master password\n  stats                               Show the entry count\n  audit                               Report weak and reused passwords\n  export                              Print all decrypted entries as JSON\n  generate LENGTH [SEED]              Generate a password\n  backup [FILE]                       Copy the vault to FILE or VAULT.bak\n  recover                             Restore VAULT.bak if the vault is corrupt\n  restore [FILE] [--force]            Restore FILE or VAULT.bak over the vault\n  version                             Show the version\n  help                                Show this help\n\nGlobal options:\n  --file VAULT | -f VAULT            Use VAULT instead of .pass_manager.vault.json\n  --password MASTER | -p MASTER      Master password\n  --password-file FILE               Read the master password from FILE\n  --new-password NEW                 New master password for passwd\n  --new-password-file FILE           Read the new master password from FILE\n  --json                             Machine-readable output for get/list/search/stats/audit/export\n  --quiet | -q                       Suppress normal output\n  --no-lock                          Skip the cooperative vault lock\n  --dry-run                          Validate a mutation without saving the vault\n  --force                            Replace an existing vault on init\n  --iterations N                     PBKDF2-style rounds for init (default 4096, max 4096)\n  --seed N                           Deterministic seed for generate\n  --length N                         Alternate way to set generate length\n  --notes TEXT                       Entry notes\n  --username USER | -u USER          Entry username\n  --secret SECRET                    Entry password\n  --no-lowercase                     Disable lowercase characters in generate\n  --no-uppercase                     Disable uppercase characters in generate\n  --no-digits                        Disable digits in generate\n  --no-symbols                       Disable symbols in generate\n  --                                 End option parsing for literal dash arguments\n\nVault writes are atomic and guarded by a cooperative lock file, and the previous\nvault is kept as VAULT.bak for recovery. The default vault is\n.pass_manager.vault.json."
+        give back "pass_manager - encrypted vault manager with a password generator\n\nUsage:\n  rb run src/pass_manager.rb [--file VAULT] [--password MASTER] <command> [options]\n\nCommands:\n  init                                Create a new vault (requires --password)\n  check                               Verify the master password\n  add NAME [USERNAME] [SECRET]        Add an entry (or use --username/--secret/--notes)\n  import FILE [--force]               Merge entries from a JSON list into the vault\n  get NAME                            Show one entry\n  list                                List entry names\n  search TEXT                         Search names, usernames, and notes\n  duplicate OLD NEW                   Copy an entry under a new name\n  remove NAME                         Delete an entry\n  rename OLD NEW                      Rename an entry\n  update NAME [--username U] [--secret S] [--notes N]\n                                      Update selected entry fields\n  passwd [OLD] [NEW]                  Change the master password\n  stats                               Show the entry count\n  audit                               Report weak and reused passwords\n  export                              Print all decrypted entries as JSON\n  generate LENGTH [SEED]              Generate a password\n  info                                Show vault metadata and backup/lock state\n  backup [FILE]                       Copy the vault to FILE or VAULT.bak\n  recover                             Restore VAULT.bak if the vault is missing or corrupt\n  restore [FILE] [--force]            Restore FILE or VAULT.bak over the vault\n  version                             Show the version\n  help                                Show this help\n\nGlobal options:\n  --file VAULT | -f VAULT            Use VAULT instead of .pass_manager.vault.json\n  --password MASTER | -p MASTER      Master password\n  --password-file FILE               Read the master password from FILE\n  --new-password NEW                 New master password for passwd\n  --new-password-file FILE           Read the new master password from FILE\n  --json                             Machine-readable output for get/list/search/stats/audit/export/info/import\n  --quiet | -q                       Suppress normal output\n  --no-lock                          Skip the cooperative vault lock\n  --dry-run                          Validate a mutation without saving the vault\n  --force                            Replace an existing vault on init, overwrite imported entries, or restore over a valid vault\n  --iterations N                     PBKDF2-style rounds for init (default 4096, max 4096)\n  --seed N                           Deterministic seed for generate\n  --length N                         Alternate way to set generate length\n  --notes TEXT                       Entry notes\n  --username USER | -u USER          Entry username\n  --secret SECRET                    Entry password\n  --no-lowercase                     Disable lowercase characters in generate\n  --no-uppercase                     Disable uppercase characters in generate\n  --no-digits                        Disable digits in generate\n  --no-symbols                       Disable symbols in generate\n  --                                 End option parsing for literal dash arguments\n\nVault writes are atomic and guarded by a cooperative lock file, and the previous\nvault is kept as VAULT.bak for recovery. The default vault is\n.pass_manager.vault.json."
     end
     to command_error(vault, message)
         give back {ok: no, vault: vault, output: "", changed: no, warnings: [], message: message}
@@ -2040,6 +2190,155 @@ module PassManager
             give back {ok: no, name: "", fields: nothing, message: "nothing to update (use --username, --secret, or --notes)"}
         end
         give back {ok: yes, name: pua_name.value, fields: pua_fields, message: ""}
+    end
+    to vault_info(path, root)
+        set vi_info to {path: path, exists: no, version: nothing, iterations: nothing, entries: nothing, backup: no, lock: no, lock_owner: nothing, error: ""}
+        if files.exists(path) is no then
+            set vi_info.error to "vault not found"
+            if files.exists(path + BACKUP_SUFFIX) is yes then
+                set vi_info.backup to yes
+            end
+            give back vi_info
+        end
+        set vi_info.exists to yes
+        set vi_loaded to load_vault(path)
+        if vi_loaded.ok is yes then
+            set vi_info.version to vi_loaded.vault.version
+            set vi_info.iterations to vi_loaded.vault.iterations
+            set vi_info.entries to length(vi_loaded.vault.entries)
+        else
+            set vi_info.error to vi_loaded.error
+        end
+        if files.exists(path + BACKUP_SUFFIX) is yes then
+            set vi_info.backup to yes
+        end
+        set vi_lock to lock_status(default_lock_path(path), root)
+        if vi_lock.held is yes then
+            set vi_info.lock to yes
+            set vi_info.lock_owner to vi_lock.owner
+        end
+        give back vi_info
+    end
+    to format_vault_info(info)
+        set fvi_lines to ["Path: " + sanitize_text(info.path)]
+        if info.exists is no then
+            append("fvi_lines", "Status: missing")
+        else
+            append("fvi_lines", "Status: present")
+            if info.error is not "" then
+                append("fvi_lines", "Problem: " + sanitize_text(info.error))
+            else
+                append("fvi_lines", "Version: " + to_text(info.version))
+                append("fvi_lines", "Iterations: " + to_text(info.iterations))
+                append("fvi_lines", "Entries: " + to_text(info.entries))
+            end
+        end
+        if info.backup is yes then
+            append("fvi_lines", "Backup: present")
+        else
+            append("fvi_lines", "Backup: absent")
+        end
+        if info.lock is yes then
+            set fvi_owner to ""
+            if is_record(info.lock_owner) then
+                if is_number(info.lock_owner.pid) then
+                    set fvi_owner to to_text(math.floor(info.lock_owner.pid))
+                end
+            end
+            if fvi_owner is "" then
+                append("fvi_lines", "Lock: held")
+            else
+                append("fvi_lines", "Lock: held by pid " + fvi_owner)
+            end
+        else
+            append("fvi_lines", "Lock: free")
+        end
+        give back join(fvi_lines, "\n")
+    end
+    to read_import_text(path)
+        if is_blank_text(path) then
+            give back {ok: no, text: "", message: "import file path is required"}
+        end
+        if files.exists(path) is no then
+            give back {ok: no, text: "", message: "import file not found: " + path}
+        end
+        if path_is_directory(path) is yes then
+            give back {ok: no, text: "", message: "cannot read import file: path is a directory"}
+        end
+        if path_is_special_device(path) is yes then
+            give back {ok: no, text: "", message: "cannot read import file: path is not a regular file"}
+        end
+        set rit_read to read_text_status(path)
+        if rit_read.ok is no then
+            give back {ok: no, text: "", message: "cannot read import file: " + rit_read.message}
+        end
+        set rit_text to rit_read.text
+        if length(rit_text) > MAX_VAULT_CHARS then
+            give back {ok: no, text: "", message: "import file is too large: " + path}
+        end
+        set rit_bom to bytes.text([239, 187, 191])
+        if starts_with(rit_text, rit_bom) then
+            set rit_text to text.slice(rit_text, 1, length(rit_text) - 1)
+        end
+        give back {ok: yes, text: rit_text, message: ""}
+    end
+    to handle_info(path, arguments, options)
+        if length(arguments) > 1 then
+            give back command_error(nothing, "info takes no arguments")
+        end
+        set hi_info to vault_info(path, "/proc")
+        if options.json is yes then
+            give back command_success(nothing, json.stringify(hi_info), no)
+        end
+        give back command_success(nothing, format_vault_info(hi_info), no)
+    end
+    to handle_import(vault, arguments, options)
+        if length(arguments) > 2 then
+            give back command_error(nothing, "import takes a single file argument")
+        end
+        set hi_name to require_argument(arguments, 1, "import file")
+        if hi_name.ok is no then
+            give back command_error(nothing, hi_name.message)
+        end
+        if options.literal is no then
+            set hi_option_error to reject_option_tokens(arguments, 2, "import")
+            if hi_option_error is not "" then
+                give back command_error(nothing, hi_option_error)
+            end
+        end
+        set hi_password to cli_password(options)
+        if hi_password.ok is no then
+            give back command_error(nothing, hi_password.message)
+        end
+        set hi_read to read_import_text(hi_name.value)
+        if hi_read.ok is no then
+            give back command_error(nothing, hi_read.message)
+        end
+        set hi_raw to nothing
+        try
+            set hi_raw to json.parse(hi_read.text)
+        catch error of Error problem
+            give back command_error(nothing, "cannot import: " + to_text(problem.message))
+        end
+        if not is_list(hi_raw) then
+            give back command_error(nothing, "cannot import: file must contain a JSON list of entries")
+        end
+        set hi_imported to vault_import(vault, hi_password.value, hi_raw, options.force)
+        if hi_imported.ok is no then
+            give back command_error(nothing, hi_imported.error)
+        end
+        set hi_output to "Imported " + to_text(length(hi_raw)) + " entries (" + to_text(hi_imported.added) + " new, " + to_text(hi_imported.updated) + " updated)"
+        if options.dry_run is yes then
+            set hi_output to "Would import " + to_text(length(hi_raw)) + " entries (" + to_text(hi_imported.added) + " new, " + to_text(hi_imported.updated) + " updated)"
+        end
+        if options.json is yes then
+            set hi_output to json.stringify({ok: yes, added: hi_imported.added, updated: hi_imported.updated, total: length(hi_imported.vault.entries)})
+        end
+        set hi_changed to no
+        if hi_imported.added + hi_imported.updated > 0 then
+            set hi_changed to yes
+        end
+        give back command_success(hi_imported.vault, hi_output, hi_changed)
     end
     to handle_init(path, arguments, options)
         if length(arguments) > 1 then
@@ -2158,7 +2457,21 @@ module PassManager
             if hr_primary.kind is "parse" or hr_primary.kind is "schema" or hr_primary.kind is "integrity" then
                 give back command_success(nothing, "Would quarantine corrupt vault: " + path, no)
             end
+            if hr_primary.kind is "missing" then
+                if files.exists(path + BACKUP_SUFFIX) is yes then
+                    give back command_success(nothing, "Would restore missing vault from " + path + BACKUP_SUFFIX, no)
+                end
+            end
             give back command_error(nothing, hr_primary.error)
+        end
+        if files.exists(path) is no then
+            if files.exists(path + BACKUP_SUFFIX) is yes then
+                set hr_restored to restore_vault_file(path + BACKUP_SUFFIX, path, options.password)
+                if hr_restored.ok is no then
+                    give back command_error(nothing, hr_restored.error)
+                end
+                give back command_success(nothing, "Recovered vault from backup to " + path, yes)
+            end
         end
         set hr_loaded to load_vault_with_recovery(path)
         if options.password is not nothing then
@@ -2243,6 +2556,9 @@ module PassManager
                 give back command_error(vault, dl_checked.error)
             end
             give back command_success(vault, "Vault is valid.", no)
+        end
+        if dl_command is "import" then
+            give back handle_import(vault, arguments, options)
         end
         if dl_command is "add" then
             set dl_added_args to parse_add_args(arguments, options)
@@ -2661,6 +2977,9 @@ module PassManager
         if rcl_command is "restore" then
             give back handle_restore(path, arguments, options)
         end
+        if rcl_command is "info" then
+            give back handle_info(path, arguments, options)
+        end
         set rcl_loaded to load_vault_with_recovery(path)
         if rcl_loaded.ok is no then
             set rcl_message to rcl_loaded.message
@@ -2710,6 +3029,9 @@ module PassManager
             set rcw_use_lock to no
         end
         if rcw_command is "generate" then
+            set rcw_use_lock to no
+        end
+        if rcw_command is "info" then
             set rcw_use_lock to no
         end
         if rcw_use_lock is yes then
