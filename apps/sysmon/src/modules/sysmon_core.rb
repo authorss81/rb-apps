@@ -325,11 +325,11 @@ to proc_root_path(root)
     give back clean
 end
 to proc_file(root, name)
-    set base to proc_root_path(root)
-    if base is "/" then
+    set pf_base to proc_root_path(root)
+    if pf_base is "/" then
         give back "/" + name
     end
-    give back base + "/" + name
+    give back pf_base + "/" + name
 end
 to read_process_from(root, pid)
     set rpf_pid to to_text(pid)
@@ -375,6 +375,17 @@ to read_process_from(root, pid)
 end
 to read_process(pid)
     give back read_process_from("/proc", pid)
+end
+to current_pid(root)
+    set read to read_text_status(proc_file(root, "self/stat"))
+    if read.ok is yes then
+        set words to split_words(read.text)
+        set pid to number_or(text_at(words, 0, "0"), 0)
+        if pid > 0 then
+            give back pid
+        end
+    end
+    give back 0
 end
 to list_processes_checked(root)
     set processes to []
@@ -642,12 +653,6 @@ to history_summary(history)
     end
     give back {samples: count, cpu_min: cpu_min, cpu_max: cpu_max, cpu_avg: cpu_sum / count, mem_min: mem_min, mem_max: mem_max, mem_avg: mem_sum / count}
 end
-to update_history(history, view, snapshot)
-    set cap to number_or(record_get(history, "capacity", DEFAULT_HISTORY_CAPACITY), DEFAULT_HISTORY_CAPACITY)
-    set cap to clamp(math.floor(cap), 1, MAX_HISTORY_CAPACITY)
-    set samples to append_sample(record_get(history, "samples", []), history_sample(view), cap)
-    give back {capacity: cap, samples: samples, baseline: snapshot_payload(snapshot), saves: record_get(history, "saves", 0), errors: record_get(history, "errors", 0), loads: record_get(history, "loads", 0), corruptions: record_get(history, "corruptions", 0), session: record_get(history, "session", ""), started_at: record_get(history, "started_at", time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"))}
-end
 to snapshot_payload(snapshot)
     set processes to []
     if is_list(snapshot.processes) then
@@ -656,6 +661,12 @@ to snapshot_payload(snapshot)
         end
     end
     give back {cpu: snapshot.cpu, cpu_count: snapshot.cpu_count, memory: snapshot.memory, load: record_get(snapshot, "load", {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}), uptime: record_get(snapshot, "uptime", {seconds: 0, days: 0, hours: 0, minutes: 0, text: "0s"}), processes: processes, time_text: snapshot.time_text, epoch: record_get(snapshot, "epoch", 0), proc_root: record_get(snapshot, "proc_root", "/proc"), degraded: record_get(snapshot, "degraded", no), errors: record_get(snapshot, "errors", [])}
+end
+to update_history(history, view, snapshot)
+    set cap to number_or(record_get(history, "capacity", DEFAULT_HISTORY_CAPACITY), DEFAULT_HISTORY_CAPACITY)
+    set cap to clamp(math.floor(cap), 1, MAX_HISTORY_CAPACITY)
+    set samples to append_sample(record_get(history, "samples", []), history_sample(view), cap)
+    give back {capacity: cap, samples: samples, baseline: snapshot_payload(snapshot), saves: record_get(history, "saves", 0), errors: record_get(history, "errors", 0), loads: record_get(history, "loads", 0), corruptions: record_get(history, "corruptions", 0), session: record_get(history, "session", ""), started_at: record_get(history, "started_at", time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"))}
 end
 to previous_snapshot_for(history, root)
     if is_record(history) then
@@ -691,22 +702,46 @@ to format_checkpoint(payload)
     set body to json.stringify(payload)
     give back hash_sha256(body) + " " + body + "\n"
 end
+to strip_encoding_noise(value)
+    if not is_text(value) then
+        give back value
+    end
+    set sen_text to value
+    set sen_bytes to bytes.from_text(sen_text)
+    if length(sen_bytes) >= 3 then
+        if sen_bytes[0] is 239 and sen_bytes[1] is 187 and sen_bytes[2] is 191 then
+            set sen_text to text.slice(sen_text, 1, length(sen_text) - 1)
+        end
+    end
+    set sen_done to no
+    while sen_done is no and length(sen_text) > 0
+        if text.ends_with(sen_text, "\r") then
+            set sen_text to text.slice(sen_text, 0, length(sen_text) - 1)
+        else if text.ends_with(sen_text, "\n") then
+            set sen_text to text.slice(sen_text, 0, length(sen_text) - 1)
+        else
+            set sen_done to yes
+        end
+    end
+    give back sen_text
+end
 to load_payload(line)
     if not is_text(line) then
         give back {ok: no, payload: nothing, message: "checkpoint is empty"}
     end
-    if text.trim(line) is "" then
+    set lp_line to strip_encoding_noise(line)
+    if text.trim(lp_line) is "" then
         give back {ok: no, payload: nothing, message: "checkpoint is empty"}
     end
-    if length(line) > MAX_CHECKPOINT_BYTES then
+    if length(lp_line) > MAX_CHECKPOINT_BYTES then
         give back {ok: no, payload: nothing, message: "checkpoint is too large"}
     end
-    set separator to text.index_of(line, " ")
+    set separator to text.index_of(lp_line, " ")
     if separator is nothing or separator is 0 then
         give back {ok: no, payload: nothing, message: "checkpoint has no checksum"}
     end
-    set checksum to text.slice(line, 0, separator)
-    set body to text.slice(line, separator + 1, length(line) - separator - 1)
+    set checksum to text.slice(lp_line, 0, separator)
+    set body to text.slice(lp_line, separator + 1, length(lp_line) - separator - 1)
     if hash_sha256(body) is not checksum then
         give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
     end
@@ -971,19 +1006,20 @@ to remove_file_quiet(path)
     give back nothing
 end
 to unique_temp_path(base, tag)
-    if not is_text(base) then
+    set utp_base to base
+    if not is_text(utp_base) then
         give back ""
     end
-    if text.trim(base) is "" then
+    if text.trim(utp_base) is "" then
         give back ""
     end
     set utp_now to time.now()
     set utp_pid to current_pid("/proc")
     set utp_counter to 0
-    set utp_candidate to base + "." + to_text(tag) + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
+    set utp_candidate to utp_base + "." + to_text(tag) + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
     while files.exists(utp_candidate) and utp_counter < 100
         set utp_counter to utp_counter + 1
-        set utp_candidate to base + "." + to_text(tag) + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds) + "." + to_text(utp_counter)
+        set utp_candidate to utp_base + "." + to_text(tag) + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds) + "." + to_text(utp_counter)
     end
     if files.exists(utp_candidate) then
         give back ""
@@ -1328,17 +1364,6 @@ to load_or_recover_checkpoint(path, capacity)
     give back {ok: yes, history: recovered, recovered: yes, fresh: yes, backup: backup, backup_used: no, message: loaded.message}
 end
 // ---- Single-instance lock -----------------------------------------------
-to current_pid(root)
-    set read to read_text_status(proc_file(root, "self/stat"))
-    if read.ok is yes then
-        set words to split_words(read.text)
-        set pid to number_or(text_at(words, 0, "0"), 0)
-        if pid > 0 then
-            give back pid
-        end
-    end
-    give back 0
-end
 to lock_payload(pid, session)
     set now to time.now().seconds
     give back {pid: pid, session: session, started_at: time.format(now, "%Y-%m-%d %H:%M:%S"), started_epoch: now, heartbeat: now, beats: 0, app: SYSMON_NAME, version: SYSMON_VERSION}
@@ -1459,11 +1484,15 @@ to acquire_lock(path, pid, session, root)
         end
     end
     set payload to lock_payload(pid, session)
-    set temporary to path + ".tmp"
+    set temporary to unique_temp_path(path, "lock")
+    if temporary is "" then
+        give back {ok: no, acquired: no, stale: stale, owner: payload, message: "cannot choose a lock temporary path for " + path}
+    end
     try
         files.write(temporary, json.stringify(payload) + "\n")
         files.rename(temporary, path)
     catch error of Error problem
+        remove_file_quiet(temporary)
         give back {ok: no, acquired: no, stale: stale, owner: payload, message: "cannot write lock " + path + ": " + problem.message}
     end
     give back {ok: yes, acquired: yes, stale: stale, owner: payload, message: ""}
@@ -1539,10 +1568,18 @@ to heartbeat_lock(path, pid, session)
     end
     set beats to number_or(record_get(current.owner, "beats", 0), 0) + 1
     set updated to current.owner
-    set updated.heartbeat to time.now().seconds
-    set updated.updated_at to time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")
+    set hb_now to time.now().seconds
+    set hb_previous to number_or(record_get(current.owner, "heartbeat", 0), 0)
+    if hb_now < hb_previous then
+        set hb_now to hb_previous
+    end
+    set updated.heartbeat to hb_now
+    set updated.updated_at to time.format(hb_now, "%Y-%m-%d %H:%M:%S")
     set updated.beats to beats
-    set temporary to path + ".tmp"
+    set temporary to unique_temp_path(path, "lock")
+    if temporary is "" then
+        give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "cannot choose a lock temporary path for " + path}
+    end
     try
         files.write(temporary, json.stringify(updated) + "\n")
         files.rename(temporary, path)
@@ -2115,6 +2152,22 @@ to paths_collide(left, right)
     end
     give back normalized_path(pc_left_text) is normalized_path(pc_right_text)
 end
+to note_format(options, name)
+    set nf_name to text.lowercase(text.trim(to_text(name)))
+    if nf_name is "" then
+        give back options
+    end
+    set nf_choice to record_get(options, "format_choice", "")
+    if not is_text(nf_choice) then
+        set nf_choice to ""
+    end
+    if nf_choice is "" then
+        set options.format_choice to nf_name
+    else if nf_choice is not nf_name then
+        set options.format_conflict to yes
+    end
+    give back options
+end
 to parse_number_option(options, name, value)
     set parsed to number_or(value, nothing)
     if parsed is nothing then
@@ -2138,7 +2191,7 @@ to parse_number_option(options, name, value)
     give back options
 end
 to parse_args(arguments)
-    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, state_filter: "", uid_filter: -1, format: "text", format_explicit: no, dump_config: no, repair: no, errors: []}
+    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, state_filter: "", uid_filter: -1, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, repair: no, errors: []}
     set index to 0
     while index < length(arguments)
         set argument to arguments[index]
@@ -2158,10 +2211,12 @@ to parse_args(arguments)
             set options.json to yes
             set options.format to "json"
             set options.once to yes
+            set options to note_format(options, "json")
         else if argument is "--csv" then
             set options.format to "csv"
             set options.once to yes
             set options.format_explicit to yes
+            set options to note_format(options, "csv")
         else if argument is "--dump-config" then
             set options.dump_config to yes
         else if argument is "--repair" then
@@ -2169,10 +2224,12 @@ to parse_args(arguments)
         else if text.starts_with(argument, "--format=") then
             set options.format to text.lowercase(cli_after(argument, "--format="))
             set options.format_explicit to yes
+            set options to note_format(options, options.format)
         else if argument is "--format" or argument is "-f" then
             if has_next then
                 set options.format to text.lowercase(next_value)
                 set options.format_explicit to yes
+                set options to note_format(options, options.format)
                 set index to index + 1
             else
                 set options.errors to push(options.errors, "missing value for " + argument)
@@ -2348,9 +2405,17 @@ to parse_args(arguments)
     if options.uid_filter < 0 then
         set options.uid_filter to -1
     else
-        set options.uid_filter to math.floor(options.uid_filter)
+        if math.floor(options.uid_filter) is not options.uid_filter then
+            set options.errors to push(options.errors, "invalid --uid: must be an integer")
+            set options.uid_filter to -1
+        else
+            set options.uid_filter to math.floor(options.uid_filter)
+        end
     end
     set options.format to text.lowercase(text.trim(to_text(options.format)))
+    if options.format_conflict is yes then
+        set options.errors to push(options.errors, "conflicting output formats requested; choose one of text, json, or csv")
+    end
     if options.format is "json" then
         set options.json to yes
         set options.once to yes
@@ -2384,6 +2449,9 @@ to parse_args(arguments)
     if options.use_lock is yes and is_text(options.history) and is_text(options.lock_path) then
         if paths_collide(options.history, options.lock_path) is yes then
             set options.errors to push(options.errors, "--lock must differ from --history")
+        end
+        if paths_collide(options.history + BACKUP_SUFFIX, options.lock_path) is yes then
+            set options.errors to push(options.errors, "--lock must differ from the checkpoint backup")
         end
     end
     give back options

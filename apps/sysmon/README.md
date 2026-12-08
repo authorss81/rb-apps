@@ -37,8 +37,15 @@ terminal output.
   named and pruned, and `--repair` restores a good backup on demand.
 - Checkpoints reject out-of-order samples, so resumed rolling windows stay
   chronologically consistent.
+- Checkpoints tolerate a UTF-8 BOM and CRLF line endings, so files copied from
+  editors or other platforms still load without a false corruption report.
 - Rolling history summaries (sample count and CPU/memory min/avg/max) appear in
   the TUI trend section.
+- CLI completeness guards: conflicting output formats (`--json` with `--csv`),
+  non-integer `--uid` values, and a `--lock` that aliases the checkpoint backup
+  are rejected with descriptive errors before any collector runs.
+- Lock heartbeats are monotonic under clock skew, and lock writes use a unique
+  temporary file so a stale `.tmp` never blocks or corrupts ownership.
 
 ## Requirements
 
@@ -90,24 +97,33 @@ checkpoint the previous good copy is written to `FILE.bak`. On startup the
 checksum, version, app name, envelope fields, capacity bounds, sample records,
 configuration, baseline, and chronological sample order are validated.
 Oversized checkpoint lines and trailing data after the checkpoint line are
-rejected. A corrupt, tampered, or structurally invalid primary is renamed to a
-uniquely named `FILE.corrupt.<epoch>` file; if a valid backup exists it is
-restored, and if both copies are unusable a fresh history is started, so
-corruption never blocks the monitor. Quarantine files beyond the newest five
-are pruned. `--repair` can restore a valid backup over a corrupt primary on
-demand. An explicit `--capacity=N` overrides the window loaded from an existing
-checkpoint and trims older samples to fit; omitting it preserves the persisted
-capacity. If the final save fails, the TUI prints a warning before exiting so an
-unwritable history path is not mistaken for a successful save.
+rejected. A leading UTF-8 BOM and CRLF line endings are normalized before the
+checksum is verified, so portable/edited copies load cleanly. A corrupt,
+tampered, or structurally invalid primary is renamed to a uniquely named
+`FILE.corrupt.<epoch>` file; if a valid backup exists it is restored, and if
+both copies are unusable a fresh history is started, so corruption never blocks
+the monitor. Quarantine files beyond the newest five are pruned. `--repair` can
+restore a valid backup over a corrupt primary on demand. An explicit
+`--capacity=N` overrides the window loaded from an existing checkpoint and trims
+older samples to fit; omitting it preserves the persisted capacity. If the final
+save fails, the TUI prints a warning before exiting so an unwritable history
+path is not mistaken for a successful save.
+
+The CLI rejects conflicting output formats, non-integer `--uid` filters, and a
+lock path that aliases either the checkpoint or its `FILE.bak` backup, so a run
+cannot silently destroy the durable copy it is about to write.
 
 A lock file (`FILE.lock` by default) records the owner PID, session, start time,
 heartbeat, and heartbeat count. A live owner blocks a second monitor with a
 descriptive error; a stale lock whose PID is no longer present is reclaimed
 automatically. Lock payloads are validated before use, owner releases are
 session-checked, heartbeats refresh the lock while the monitor runs, and
-`lock_stale_aged` can reclaim a live-but-wedged owner whose heartbeat is older
-than a caller-supplied limit. The lock must use a different path from the
-checkpoint, and the lock is released on exit.
+heartbeat timestamps never move backwards if the system clock steps back.
+Locks are staged through a unique temporary file before the rename, so two
+runs cannot clobber a shared `.tmp` name. `lock_stale_aged` can reclaim a
+live-but-wedged owner whose heartbeat is older than a caller-supplied limit.
+The lock must use a different path from the checkpoint and its backup, and the
+lock is released on exit.
 Redblue has no atomic `O_EXCL`, advisory file lock, thread, or `fsync` API, so a
 narrow race remains and power-loss durability depends on the OS writeback
 policy; both are recorded in the findings ledger.
@@ -141,6 +157,10 @@ line, so a blank line quits instead of triggering an endless refresh loop; use
   history/checkpoint and lock handling, navigation state, and renderer.
 - `tests/sysmon_test.rb` — fixed-fixture unit tests plus live `/proc`
   integration tests.
+- `tests/sysmon_hardening_test.rbl` — canonical-Redblue regression tests for
+  BOM/CRLF checkpoint tolerance, output-format conflicts, strict `--uid`
+  validation, lock/backup collision rejection, clock-skew-safe heartbeats, and
+  backup repair after encoding normalization.
 - `tests/fixtures/proc/` — a deterministic `/proc` tree (`stat`, `meminfo`,
   `loadavg`, `uptime`, and process entries) used by collector, history, lock,
   and recovery tests.
@@ -174,7 +194,11 @@ and UID filters, CSV output, effective-config dumping, chronological checkpoint
 validation, history summaries, unique quarantine names, quarantine pruning,
 on-demand backup repair, lock payload validation, session-checked release,
 owner heartbeats, and age-based stale detection. It does not sleep or depend on
-specific live process values.
+specific live process values. `tests/sysmon_hardening_test.rbl` adds Slice 3
+completion coverage: UTF-8 BOM and CRLF checkpoint loading, conflicting
+`--json`/`--csv` rejection, integer-only `--uid` validation, lock aliasing of
+the checkpoint backup, monotonic heartbeats under clock skew, unique lock
+temporary files, and backup repair followed by reload.
 
 
 ## Notes

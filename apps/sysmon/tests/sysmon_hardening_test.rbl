@@ -1,0 +1,126 @@
+// Sysmon Slice 3 hardening regression tests.
+//
+// These tests cover checkpoint encoding tolerance (UTF-8 BOM and CRLF),
+// conflicting CLI output formats, strict UID validation, lock/backup path
+// collisions, and clock-skew-safe lock heartbeats. They are deterministic and
+// only touch the fixed fixtures tree.
+test "sysmon hardening: checkpoints tolerate a UTF-8 BOM and trailing carriage returns"
+    import sysmon_core
+    set enc_bom to bytes.text([239, 187, 191])
+    set enc_history to sysmon_core.initial_history(4)
+    set enc_history.session to "encoded"
+    set enc_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set enc_body to sysmon_core.format_checkpoint(sysmon_core.checkpoint_payload(enc_history, enc_options))
+    set enc_path to "tests/fixtures/tmp-sysmon-encoding.ckpt"
+    if files.exists(enc_path) is yes then
+        files.delete(enc_path)
+    end
+    files.write(enc_path, enc_bom + enc_body)
+    set enc_loaded to sysmon_core.read_checkpoint(enc_path)
+    expect enc_loaded.ok to be yes
+    expect enc_loaded.history.session to be "encoded"
+    set enc_line to text.slice(enc_body, 0, length(enc_body) - 1) + "\r"
+    expect sysmon_core.load_payload(enc_line).ok to be yes
+    expect sysmon_core.strip_encoding_noise(enc_bom + "body\r\n") to be "body"
+    set enc_crlf to text.replace(enc_body, "\n", "\r\n")
+    files.write(enc_path, enc_crlf)
+    set enc_crlf_loaded to sysmon_core.read_checkpoint(enc_path)
+    expect enc_crlf_loaded.ok to be yes
+    expect enc_crlf_loaded.history.session to be "encoded"
+    files.delete(enc_path)
+end
+test "sysmon hardening: conflicting output formats are rejected"
+    import sysmon_core
+    set fmt_json_csv to sysmon_core.parse_args(["--json", "--csv"])
+    expect fmt_json_csv.format_conflict to be yes
+    expect text.contains(text.join(fmt_json_csv.errors, "; "), "conflicting output format") to be yes
+    set fmt_equals to sysmon_core.parse_args(["--format=json", "--csv"])
+    expect text.contains(text.join(fmt_equals.errors, "; "), "conflicting output format") to be yes
+    set fmt_repeat to sysmon_core.parse_args(["--json", "--format=json", "--csv", "--format=csv"])
+    expect fmt_repeat.format_conflict to be yes
+    set fmt_same to sysmon_core.parse_args(["--json", "--format=json"])
+    expect fmt_same.format_conflict to be no
+    expect length(fmt_same.errors) to be 0
+    expect fmt_same.format to be "json"
+    expect fmt_same.once to be yes
+    set fmt_csv_same to sysmon_core.parse_args(["--csv", "--format=csv"])
+    expect length(fmt_csv_same.errors) to be 0
+    expect fmt_csv_same.format to be "csv"
+    set fmt_text_only to sysmon_core.parse_args(["--format=text"])
+    expect fmt_text_only.format_conflict to be no
+    expect length(fmt_text_only.errors) to be 0
+end
+test "sysmon hardening: uid filters must be integers"
+    import sysmon_core
+    expect sysmon_core.parse_args(["--uid=1000"]).uid_filter to be 1000
+    expect sysmon_core.parse_args(["--uid=0"]).uid_filter to be 0
+    expect sysmon_core.parse_args(["--uid=-1"]).uid_filter to be -1
+    set uid_bad to sysmon_core.parse_args(["--uid=1.5"])
+    expect uid_bad.uid_filter to be -1
+    expect text.contains(text.join(uid_bad.errors, "; "), "invalid --uid") to be yes
+    set uid_bad_space to sysmon_core.parse_args(["--uid", "2.25"])
+    expect uid_bad_space.uid_filter to be -1
+    expect text.contains(text.join(uid_bad_space.errors, "; "), "invalid --uid") to be yes
+end
+test "sysmon hardening: the lock path cannot alias the checkpoint backup"
+    import sysmon_core
+    set lb_backup to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "state.ckpt.bak"])
+    expect text.contains(text.join(lb_backup.errors, "; "), "checkpoint backup") to be yes
+    set lb_aliased to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "./state.ckpt.bak"])
+    expect text.contains(text.join(lb_aliased.errors, "; "), "checkpoint backup") to be yes
+    set lb_distinct to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "state.lock"])
+    expect length(lb_distinct.errors) to be 0
+    set lb_no_lock to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "state.ckpt.bak", "--no-lock"])
+    expect text.contains(text.join(lb_no_lock.errors, "; "), "checkpoint backup") to be no
+end
+test "sysmon hardening: heartbeats never move backwards under clock skew"
+    import sysmon_core
+    set hb_path to "tests/fixtures/tmp-sysmon-slew.lock"
+    if files.exists(hb_path) is yes then
+        files.delete(hb_path)
+    end
+    set hb_acquired to sysmon_core.acquire_lock(hb_path, 1, "slew-session", "tests/fixtures/proc")
+    expect hb_acquired.ok to be yes
+    expect files.exists(hb_path + ".tmp") to be no
+    set hb_owner to sysmon_core.read_lock(hb_path).owner
+    set hb_future to time.now().seconds + 1000
+    set hb_owner.heartbeat to hb_future
+    files.write(hb_path, json.stringify(hb_owner) + "\n")
+    set hb_beat to sysmon_core.heartbeat_lock(hb_path, 1, "slew-session")
+    expect hb_beat.updated to be yes
+    expect hb_beat.beats to be 1
+    expect hb_beat.owner.heartbeat to be hb_future
+    expect files.exists(hb_path + ".tmp") to be no
+    set hb_release to sysmon_core.release_lock_session(hb_path, 1, "slew-session")
+    expect hb_release.released to be yes
+    expect files.exists(hb_path) to be no
+end
+test "sysmon hardening: a repaired checkpoint remains readable after encoding tolerance"
+    import sysmon_core
+    set rep_path to "tests/fixtures/tmp-sysmon-encoding-repair.ckpt"
+    set rep_prefix to "tmp-sysmon-encoding-repair.ckpt"
+    for each rep_name in path.list("tests/fixtures")
+        if text.starts_with(rep_name, rep_prefix) then
+            files.delete("tests/fixtures/" + rep_name)
+        end
+    end
+    set rep_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set rep_first to sysmon_core.initial_history(3)
+    set rep_first.session to "first"
+    expect sysmon_core.save_checkpoint(rep_path, rep_first, rep_options).ok to be yes
+    set rep_second to sysmon_core.initial_history(3)
+    set rep_second.session to "second"
+    expect sysmon_core.save_checkpoint(rep_path, rep_second, rep_options).ok to be yes
+    files.write(rep_path, "corrupt\n")
+    set rep_fixed to sysmon_core.restore_backup(rep_path)
+    expect rep_fixed.ok to be yes
+    expect rep_fixed.restored to be yes
+    set rep_loaded to sysmon_core.read_checkpoint(rep_path)
+    expect rep_loaded.ok to be yes
+    expect rep_loaded.history.session to be "first"
+    for each rep_name in path.list("tests/fixtures")
+        if text.starts_with(rep_name, rep_prefix) then
+            files.delete("tests/fixtures/" + rep_name)
+        end
+    end
+end

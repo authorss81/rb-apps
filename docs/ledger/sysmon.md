@@ -31,3 +31,17 @@ release, owner heartbeats, and age-based stale detection. No new
 `[BLOCKED_BY_CORE]` items were introduced. Heartbeats and age-based staleness
 still inherit the SYS-005 cooperative-lock race, and backup repair inherits the
 SYS-004 durability limit.
+
+Slice 3 completion added no new core blockers. Three core semantics shaped the
+work and are recorded here for future slices: (1) functions in an imported
+module must be defined before they are called, so helpers used by checkpoint
+and lock code are ordered topologically; (2) variables are dynamically scoped
+across calls, so each function keeps a unique local-name prefix to avoid
+clobbering a caller's parameters (for example `proc_file` now uses `pf_base`
+and `unique_temp_path` uses `utp_base`); and (3) `files.lines` can preserve a
+UTF-8 BOM or trailing carriage return, so checkpoint reads normalize both before
+verifying the checksum. The new behavior (BOM/CRLF tolerance, conflicting
+format detection, integer-only `--uid`, lock/backup collision rejection,
+monotonic heartbeats, and unique lock temporary files) is covered by
+`tests/sysmon_hardening_test.rbl`.
+
