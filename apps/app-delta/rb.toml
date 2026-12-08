@@ -1,0 +1,4 @@
+[package]
+name = "app-delta"
+version = "1.0.0"
+description = "Side-by-side git diff pager with syntax highlighting, hunk navigation and line gutters"
