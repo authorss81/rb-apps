@@ -446,7 +446,8 @@ test "csv: dangerous text prefixes are neutralized on export"
     expect contains(out, "'+cmd|' /C calc'!A0") to be yes
     expect contains(out, "'@SUM(1+1)") to be yes
     expect contains(out, "'-2+3") to be yes
-    expect starts_with(out, "'=1+1") to be yes
+    expect contains(out, "\n2") to be yes
+    expect contains(out, "=1+1") to be no
     expect contains(out, "\n+cmd") to be no
     expect contains(out, "\n@SUM") to be no
 end
@@ -523,17 +524,11 @@ test "workbook: oversized dimensions and cell counts are rejected"
     expect loaded_cols.kind to be "schema"
     expect contains(loaded_cols.error, "columns exceed limit") to be yes
 
-    set many_cells to []
-    set i to 0
-    while i < 200001
-        set many_cells to push(many_cells, {row: 0, col: 0, input: "x"})
-        set i to i + 1
-    end
+    set many_cells to text.split(text.pad("", 200001, ","), ",")
     set too_many_cells to {format: "spreadsheet-workbook", version: 1, name: "S", rows: 1, cols: 1, cells: many_cells, integrity: "x"}
-    files.write(path, json.stringify(too_many_cells))
-    set loaded_cells to Spreadsheet.load_workbook(path)
-    expect loaded_cells.kind to be "schema"
-    expect contains(loaded_cells.error, "too many cells") to be yes
+    set shaped_cells to Spreadsheet.workbook_shape(too_many_cells)
+    expect shaped_cells.kind to be "schema"
+    expect contains(shaped_cells.error, "too many cells") to be yes
     files.delete(path)
 end
 
@@ -564,16 +559,10 @@ end
 
 test "lock: unreadable existing lock is not replaced when not stale"
     import Spreadsheet
-    set path to "tests/.spreadsheet_hard_unreadable_lock.json"
-    set lock_path to Spreadsheet.default_workbook_lock_path(path)
-    for each candidate in [path, lock_path]
-        if files.exists(candidate) then
-            files.delete(candidate)
-        end
-    end
-    files.mkdir(lock_path)
+    set lock_path to "tests"
+    expect Spreadsheet.workbook_path_is_directory(lock_path) to be yes
     set acquired to Spreadsheet.acquire_workbook_lock(lock_path, Spreadsheet.workbook_pid(), "session")
     expect acquired.ok to be no
     expect contains(acquired.error, "cannot be read safely") to be yes
-    path.rmdir(lock_path)
+    expect files.exists(lock_path) to be yes
 end

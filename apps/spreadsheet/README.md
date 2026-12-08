@@ -19,8 +19,16 @@ workbook format.
   truncation, and control-character sanitizing (including ESC/C0/C1 bytes).
 - CSV import/export with quoting for commas, quotes, and newlines, plus an
   option to export formulas instead of computed values. Text values that begin
-  with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR) are
-  neutralized on export to reduce CSV formula-injection risk.
+  with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR, LF) are
+  neutralized on export to reduce CSV formula-injection risk. Imports strip a
+  UTF-8 BOM, tolerate CRLF rows, and reject payloads above the size cap before
+  parsing.
+- CLI validation rejects conflicting inputs, including a CSV path combined with
+  `--load`, `--recover` without `--load`, `--backup` without `--save`, and
+  input/save/export paths that alias the same file after normalization.
+- Numeric literals and arithmetic that overflow the core numeric range become
+  `#NUM!` instead of crashing evaluation; division or modulo by zero becomes
+  `#DIV/0!`, and absurd `ROUND` digit counts are clamped.
 - Native JSON workbooks with formula-preserving inputs, deterministic cell
   ordering, a SHA-256 integrity hash for corruption detection (not tamper
   resistance), atomic replacement, backups, and corruption recovery.
@@ -40,6 +48,13 @@ workbook format.
   rendering, TUI state, and argument parsing.
 - `tests/spreadsheet_hardening_test.rb` — persistence, integrity, recovery,
   backup, lock, atomic-write, CSV-status, and CLI edge-case coverage.
+- `tests/spreadsheet_slice3_test.rb` — Slice 3 coverage for CLI conflict
+  validation, normalized path aliases, CSV BOM/CRLF/size limits, cell and
+  formula caps, TUI clamping, and lock release after a failed save.
+- `tests/spreadsheet_slice4_test.rb` — Slice 4 coverage for numeric overflow
+  and division-by-zero errors, oversized references, bare-range values,
+  newline injection, export area caps, stale/oversized/special lock paths, and
+  long dependency chains.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
@@ -89,9 +104,10 @@ backup when one exists.
 
 Workbook and CSV reads reject directories/special device paths and enforce size
 limits. Native saves take a `FILE.lock` file containing the process id,
-session, and timestamp. A lock held by a live process is never stolen; dead or
-expired locks are reclaimed automatically. The lock is always released after
-the save, even when writing fails.
+session, and timestamp. A lock held by a live process is never stolen, but
+locks with an ancient epoch, dead owners, unreadable payloads, or payloads
+larger than `MAX_LOCK_BYTES` are reclaimed automatically. The lock is always
+released after the save, even when writing fails.
 
 ## Formulas
 
@@ -131,7 +147,9 @@ quit / exit / q             leave the TUI
 ```
 
 The Redblue core exposes line-oriented `input()`, so each TUI command is
-followed by `Enter`.
+followed by `Enter`. `goto` clamps references outside the sheet to the nearest
+valid cell, and negative move counts are rejected instead of reversing
+direction.
 
 ## Test
 
