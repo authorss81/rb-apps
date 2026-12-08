@@ -146,6 +146,60 @@ module Fd
         give back fd_split_list__result
     end
 
+    to fd_split_brace_list(value)
+        set fd_split_brace_list__source to to_text(value)
+        set fd_split_brace_list__result to []
+        set fd_split_brace_list__current to ""
+        set fd_split_brace_list__index to 0
+        set fd_split_brace_list__depth to 0
+        set fd_split_brace_list__in_class to no
+        while fd_split_brace_list__index < length(fd_split_brace_list__source)
+            set fd_split_brace_list__char to fd_char(fd_split_brace_list__source, fd_split_brace_list__index)
+            if fd_split_brace_list__char is "\\" then
+                if fd_split_brace_list__index + 1 < length(fd_split_brace_list__source) then
+                    set fd_split_brace_list__current to fd_split_brace_list__current + fd_split_brace_list__char + fd_char(fd_split_brace_list__source, fd_split_brace_list__index + 1)
+                    set fd_split_brace_list__index to fd_split_brace_list__index + 2
+                else
+                    set fd_split_brace_list__current to fd_split_brace_list__current + fd_split_brace_list__char
+                    set fd_split_brace_list__index to fd_split_brace_list__index + 1
+                end
+            else if fd_split_brace_list__char is "[" and fd_split_brace_list__in_class is no then
+                set fd_split_brace_list__in_class to yes
+                set fd_split_brace_list__current to fd_split_brace_list__current + fd_split_brace_list__char
+                set fd_split_brace_list__index to fd_split_brace_list__index + 1
+            else if fd_split_brace_list__char is "]" and fd_split_brace_list__in_class is yes then
+                set fd_split_brace_list__in_class to no
+                set fd_split_brace_list__current to fd_split_brace_list__current + fd_split_brace_list__char
+                set fd_split_brace_list__index to fd_split_brace_list__index + 1
+            else if fd_split_brace_list__char is "{" and fd_split_brace_list__in_class is no then
+                set fd_split_brace_list__depth to fd_split_brace_list__depth + 1
+                set fd_split_brace_list__current to fd_split_brace_list__current + fd_split_brace_list__char
+                set fd_split_brace_list__index to fd_split_brace_list__index + 1
+            else if fd_split_brace_list__char is "}" and fd_split_brace_list__in_class is no then
+                if fd_split_brace_list__depth > 0 then
+                    set fd_split_brace_list__depth to fd_split_brace_list__depth - 1
+                end
+                set fd_split_brace_list__current to fd_split_brace_list__current + fd_split_brace_list__char
+                set fd_split_brace_list__index to fd_split_brace_list__index + 1
+            else if fd_split_brace_list__char is "," and fd_split_brace_list__depth is 0 and fd_split_brace_list__in_class is no then
+                set fd_split_brace_list__clean to text.trim(fd_split_brace_list__current)
+                if fd_split_brace_list__clean is not "" and contains(fd_split_brace_list__result, fd_split_brace_list__clean) is no then
+                    set fd_split_brace_list__result to push(fd_split_brace_list__result, fd_split_brace_list__clean)
+                end
+                set fd_split_brace_list__current to ""
+                set fd_split_brace_list__index to fd_split_brace_list__index + 1
+            else
+                set fd_split_brace_list__current to fd_split_brace_list__current + fd_split_brace_list__char
+                set fd_split_brace_list__index to fd_split_brace_list__index + 1
+            end
+        end
+        set fd_split_brace_list__clean to text.trim(fd_split_brace_list__current)
+        if fd_split_brace_list__clean is not "" and contains(fd_split_brace_list__result, fd_split_brace_list__clean) is no then
+            set fd_split_brace_list__result to push(fd_split_brace_list__result, fd_split_brace_list__clean)
+        end
+        give back fd_split_brace_list__result
+    end
+
     to fd_append_list(current, extra)
         set fd_append_list__result to current
         for each fd_append_list__value in extra
@@ -177,7 +231,7 @@ module Fd
     end
 
     to fd_default_options()
-        give back {pattern: "", paths: [], pattern_set: no, glob: no, fixed: no, case_mode: "smart", full_path: no, hidden: no, no_ignore: no, follow: no, excludes: [], exclude_files: [], types: [], extensions: [], sizes: [], min_size: nothing, max_size: nothing, changed_within: nothing, changed_before: nothing, now: nothing, min_depth: 0, max_depth: nothing, exact_depth: nothing, absolute: no, print0: no, threads: FD_DEFAULT_THREADS, sort: "none", sort_desc: no, exec_mode: nothing, exec_command: [], max_results: nothing, color: no, help: no, version: no, errors: [], metadata: nothing, runner: nothing, base: nothing, ignore_files: yes, strip_cwd: no}
+        give back {pattern: "", paths: [], pattern_set: no, glob: no, fixed: no, case_mode: "smart", full_path: no, hidden: no, no_ignore: no, no_ignore_vcs: no, follow: no, excludes: [], exclude_files: [], types: [], extensions: [], sizes: [], min_size: nothing, max_size: nothing, changed_within: nothing, changed_before: nothing, now: nothing, min_depth: 0, max_depth: nothing, exact_depth: nothing, absolute: no, print0: no, threads: FD_DEFAULT_THREADS, sort: "none", sort_desc: no, exec_mode: nothing, exec_command: [], max_results: nothing, color: no, help: no, version: no, errors: [], metadata: nothing, runner: nothing, base: nothing, ignore_files: yes, strip_cwd: no}
     end
 
     to fd_add_error(options, message)
@@ -736,11 +790,6 @@ module Fd
         end
     end
 
-    to fd_glob_match(pattern, value, sensitive)
-        set fd_glob_match__matcher to fd_compile_glob_matcher(pattern, sensitive)
-        give back fd_glob_match_compiled(fd_glob_match__matcher, value)
-    end
-
     to fd_compile_glob_matcher(pattern, sensitive)
         set fd_compile_glob_matcher__pattern to to_text(pattern)
         set fd_compile_glob_matcher__validation to fd_glob_validate(fd_compile_glob_matcher__pattern)
@@ -768,6 +817,11 @@ module Fd
         catch fd_glob_match_compiled__problem
             give back no
         end
+    end
+
+    to fd_glob_match(pattern, value, sensitive)
+        set fd_glob_match__matcher to fd_compile_glob_matcher(pattern, sensitive)
+        give back fd_glob_match_compiled(fd_glob_match__matcher, value)
     end
 
     to fd_relative_from(base, full)
@@ -1192,10 +1246,18 @@ module Fd
         give back yes
     end
 
+    to fd_normalize_exclude(pattern)
+        set fd_normalize_exclude__text to to_text(pattern)
+        while length(fd_normalize_exclude__text) > 1 and text.ends_with(fd_normalize_exclude__text, "/")
+            set fd_normalize_exclude__text to text.slice(fd_normalize_exclude__text, 0, length(fd_normalize_exclude__text) - 1)
+        end
+        give back fd_normalize_exclude__text
+    end
+
     to fd_compile_excludes(patterns)
         set fd_compile_excludes__matchers to []
         for each fd_compile_excludes__pattern in patterns
-            set fd_compile_excludes__matchers to push(fd_compile_excludes__matchers, fd_compile_glob_matcher(fd_compile_excludes__pattern, yes))
+            set fd_compile_excludes__matchers to push(fd_compile_excludes__matchers, fd_compile_glob_matcher(fd_normalize_exclude(fd_compile_excludes__pattern), yes))
         end
         give back fd_compile_excludes__matchers
     end
@@ -1203,7 +1265,7 @@ module Fd
     to fd_validate_excludes(patterns)
         set fd_validate_excludes__errors to []
         for each fd_validate_excludes__pattern in patterns
-            set fd_validate_excludes__matcher to fd_compile_glob_matcher(fd_validate_excludes__pattern, yes)
+            set fd_validate_excludes__matcher to fd_compile_glob_matcher(fd_normalize_exclude(fd_validate_excludes__pattern), yes)
             if fd_validate_excludes__matcher.ok is no then
                 set fd_validate_excludes__errors to push(fd_validate_excludes__errors, "invalid value for --exclude: " + to_text(fd_validate_excludes__pattern))
             end
@@ -1623,7 +1685,8 @@ module Fd
     end
 
     to fd_token_has_placeholder(token)
-        for each fd_token_has_placeholder__placeholder in ["{//}", "{/.}", "{path}", "{basename}", "{dir}", "{stem}", "{.}", "{/}", "{}"]
+        set fd_token_has_placeholder__tokens to ["{//}", "{/.}", "{" + "path" + "}", "{" + "basename" + "}", "{" + "dir" + "}", "{" + "stem" + "}", "{.}", "{/}", "{}"]
+        for each fd_token_has_placeholder__placeholder in fd_token_has_placeholder__tokens
             if text.contains(token, fd_token_has_placeholder__placeholder) then
                 give back yes
             end
@@ -1660,14 +1723,19 @@ module Fd
                     set fd_build_exec_batches__paths to push(fd_build_exec_batches__paths, fd_build_exec_batches__result.path)
                 end
                 if length(fd_build_exec_batches__paths) > 0 then
-                    set fd_build_exec_batches__batches to push(fd_build_exec_batches__batches, {index: 0, commands: [fd_append_list(command, fd_build_exec_batches__paths)], paths: fd_build_exec_batches__paths})
+                    set fd_build_exec_batches__batches to push(fd_build_exec_batches__batches, {index: 0, commands: [fd_concat_list(command, fd_build_exec_batches__paths)], paths: fd_build_exec_batches__paths})
                 end
             end
             give back fd_build_exec_batches__batches
         end
         set fd_build_exec_batches__index to 0
+        set fd_build_exec_batches__has_placeholder to fd_command_has_placeholder(command)
         for each fd_build_exec_batches__result in results
-            set fd_build_exec_batches__batches to push(fd_build_exec_batches__batches, {index: fd_build_exec_batches__index, commands: [fd_expand_command(command, fd_build_exec_batches__result.path)], paths: [fd_build_exec_batches__result.path]})
+            set fd_build_exec_batches__one to fd_expand_command(command, fd_build_exec_batches__result.path)
+            if fd_build_exec_batches__has_placeholder is no then
+                set fd_build_exec_batches__one to fd_concat_list(fd_build_exec_batches__one, [fd_build_exec_batches__result.path])
+            end
+            set fd_build_exec_batches__batches to push(fd_build_exec_batches__batches, {index: fd_build_exec_batches__index, commands: [fd_build_exec_batches__one], paths: [fd_build_exec_batches__result.path]})
             set fd_build_exec_batches__index to fd_build_exec_batches__index + 1
         end
         give back fd_build_exec_batches__batches
@@ -1859,15 +1927,15 @@ module Fd
         for each fd_normalize_types__value in values
             set fd_normalize_types__lower to text.lowercase(text.trim(fd_normalize_types__value))
             set fd_normalize_types__mapped to fd_normalize_types__lower
-            if fd_normalize_types__lower is "f" then
+            if fd_normalize_types__lower is "f" or fd_normalize_types__lower is "file" then
                 set fd_normalize_types__mapped to "file"
-            else if fd_normalize_types__lower is "d" then
+            else if fd_normalize_types__lower is "d" or fd_normalize_types__lower is "dir" or fd_normalize_types__lower is "directory" then
                 set fd_normalize_types__mapped to "directory"
-            else if fd_normalize_types__lower is "l" then
+            else if fd_normalize_types__lower is "l" or fd_normalize_types__lower is "link" or fd_normalize_types__lower is "symlink" then
                 set fd_normalize_types__mapped to "symlink"
-            else if fd_normalize_types__lower is "e" then
+            else if fd_normalize_types__lower is "e" or fd_normalize_types__lower is "empty" then
                 set fd_normalize_types__mapped to "empty"
-            else if fd_normalize_types__lower is "x" then
+            else if fd_normalize_types__lower is "x" or fd_normalize_types__lower is "executable" then
                 set fd_normalize_types__mapped to "executable"
             end
             set fd_normalize_types__result to push(fd_normalize_types__result, fd_normalize_types__mapped)
@@ -1875,12 +1943,26 @@ module Fd
         give back fd_normalize_types__result
     end
 
+    to fd_normalize_extensions(values)
+        set fd_normalize_extensions__result to []
+        for each fd_normalize_extensions__value in values
+            set fd_normalize_extensions__lower to text.lowercase(text.trim(fd_normalize_extensions__value))
+            if text.starts_with(fd_normalize_extensions__lower, ".") then
+                set fd_normalize_extensions__lower to text.slice(fd_normalize_extensions__lower, 1, length(fd_normalize_extensions__lower) - 1)
+            end
+            if fd_normalize_extensions__lower is not "" then
+                set fd_normalize_extensions__result to push(fd_normalize_extensions__result, fd_normalize_extensions__lower)
+            end
+        end
+        give back fd_normalize_extensions__result
+    end
+
     to fd_apply_sort(options, value)
         if value is "path" or value is "name" or value is "size" or value is "time" or value is "newest" or value is "oldest" or value is "depth" or value is "none" then
             set options.sort to value
             if value is "newest" then
                 set options.sort_desc to yes
-            else if value is "oldest" or value is "path" or value is "name" or value is "none" then
+            else
                 set options.sort_desc to no
             end
         else
@@ -1934,7 +2016,7 @@ module Fd
     end
 
     to fd_help_text()
-        give back FD_APP_NAME + " " + FD_APP_VERSION + " - parallel filesystem finder with regex, glob and type filters\n\nUsage:\n  rb run src/app-fd.rb [options] [pattern] [paths...]\n\nMatching:\n  -g, --glob             match a glob instead of a regular expression\n  -F, --fixed-strings    match the pattern literally\n      --full-path        match the whole path instead of the file name\n  -i, --ignore-case      always ignore case\n  -s, --case-sensitive   never ignore case\n      --smart-case       ignore case unless the pattern has uppercase (default)\n\nFilters:\n  -H, --hidden           include hidden files and directories\n  -I, --no-ignore        do not read .gitignore, .ignore or .fdignore\n  -u, --unrestricted     include hidden files and disable ignore files\n  -E, --exclude GLOB     skip matching paths (repeatable)\n      --exclude-from F   read extra exclude patterns from F\n  -t, --type TYPE        file, directory, symlink, empty or executable (repeatable)\n  -e, --extension EXT    match a file extension (repeatable)\n  -S, --size SPEC        size filter such as +1k, -10M or 0\n      --min-size N       minimum file size (non-negative, optional unit)\n      --max-size N       maximum file size (non-negative, optional unit)\n      --changed-within T include entries changed within T (for example 7d)\n      --changed-before T include entries changed before T\n  -d, --max-depth N      do not descend deeper than N levels\n      --min-depth N      only report entries at least N levels deep\n      --exact-depth N    only report entries exactly N levels deep\n      --max-results N    stop after N results\n\nTraversal and output:\n  -L, --follow           follow symlinked directories (cycle-safe when detected)\n  -a, --absolute-path    print absolute paths\n  -0, --print0           separate results with NUL bytes (no trailing newline)\n      --strip-cwd-prefix remove the leading ./ from relative results\n  -j, --threads N        worker count for deterministic traversal batches\n      --sort FIELD       sort by path, name, size, time, newest, oldest or depth\n      --now SECONDS      injected clock for deterministic time filters\n      --color/--no-color accepted; output remains plain text\n\nExecution:\n  -x, --exec CMD...      build one command per result\n  -X, --exec-batch CMD... build one command with every result\n      placeholders: {} {/} {//} {.} {/.} " + "{" + "path" + "} " + "{" + "basename" + "} " + "{" + "dir" + "} " + "{" + "stem" + "}" + "\n\nOther:\n  -h, --help             show this help\n  -V, --version          show the version\n\nRegexes use smart case, globs support *, ?, **, classes and braces, and\n.gitignore files are honoured unless --no-ignore is given. Redblue exposes no\nprocess-spawn API, so --exec builds deterministic batches and requires an\ninjected runner; see docs/ledger/app-fd.md."
+        give back FD_APP_NAME + " " + FD_APP_VERSION + " - parallel filesystem finder with regex, glob and type filters\n\nUsage:\n  rb run src/app-fd.rb [options] [pattern] [paths...]\n\nMatching:\n  -g, --glob             match a glob instead of a regular expression\n  -F, --fixed-strings    match the pattern literally\n      --full-path        match the whole path instead of the file name\n  -i, --ignore-case      always ignore case\n  -s, --case-sensitive   never ignore case\n      --smart-case       ignore case unless the pattern has uppercase (default)\n\nFilters:\n  -H, --hidden           include hidden files and directories\n  -I, --no-ignore        do not read .gitignore, .ignore or .fdignore\n      --no-ignore-vcs    do not read .gitignore (keep .ignore and .fdignore)\n  -u, --unrestricted     include hidden files and disable ignore files\n  -E, --exclude GLOB     skip matching paths (repeatable)\n      --exclude-from F   read extra exclude patterns from F\n  -t, --type TYPE        file, directory, symlink, empty or executable (repeatable)\n  -e, --extension EXT    match a file extension (repeatable)\n  -S, --size SPEC        size filter such as +1k, -10M or 0\n      --min-size N       minimum file size (non-negative, optional unit)\n      --max-size N       maximum file size (non-negative, optional unit)\n      --changed-within T include entries changed within T (for example 7d)\n      --changed-before T include entries changed before T\n  -d, --max-depth N      do not descend deeper than N levels\n      --min-depth N      only report entries at least N levels deep\n      --exact-depth N    only report entries exactly N levels deep\n      --max-results N    stop after N results\n\nTraversal and output:\n  -L, --follow           follow symlinked directories (cycle-safe when detected)\n  -a, --absolute-path    print absolute paths\n  -0, --print0           separate results with NUL bytes (no trailing newline)\n      --strip-cwd-prefix remove the leading ./ from relative results\n  -j, --threads N        worker count for deterministic traversal batches\n      --sort FIELD       sort by path, name, size, time, newest, oldest or depth\n      --now SECONDS      injected clock for deterministic time filters\n      --color/--no-color accepted; output remains plain text\n\nExecution:\n  -x, --exec CMD...      build one command per result\n  -X, --exec-batch CMD... build one command with every result\n      placeholders: {} {/} {//} {.} {/.} " + "{" + "path" + "} " + "{" + "basename" + "} " + "{" + "dir" + "} " + "{" + "stem" + "}" + "\n\nOther:\n  -h, --help             show this help\n  -V, --version          show the version\n\nRegexes use smart case, globs support *, ?, **, classes and braces, and\n.gitignore files are honoured unless --no-ignore is given. Redblue exposes no\nprocess-spawn API, so --exec builds deterministic batches and requires an\ninjected runner; see docs/ledger/app-fd.md."
     end
 
     to fd_type_is_known(value)
@@ -1982,7 +2064,9 @@ module Fd
             else if fd_parse_args__argument is "--ignore" then
                 set fd_parse_args__options.no_ignore to no
             else if fd_parse_args__argument is "--no-ignore-vcs" then
-                set fd_parse_args__options.no_ignore to yes
+                set fd_parse_args__options.no_ignore_vcs to yes
+            else if fd_parse_args__argument is "--ignore-vcs" then
+                set fd_parse_args__options.no_ignore_vcs to no
             else if fd_parse_args__argument is "--unrestricted" or fd_parse_args__argument is "-u" then
                 set fd_parse_args__options.hidden to yes
                 set fd_parse_args__options.no_ignore to yes
@@ -2144,21 +2228,21 @@ module Fd
             else if fd_parse_args__argument is "--extension" or fd_parse_args__argument is "-e" then
                 if fd_option_value_present(arguments, fd_parse_args__index) is yes then
                     set fd_parse_args__index to fd_parse_args__index + 1
-                    set fd_parse_args__options.extensions to fd_append_list(fd_parse_args__options.extensions, fd_split_list(arguments[fd_parse_args__index]))
+                    set fd_parse_args__options.extensions to fd_append_list(fd_parse_args__options.extensions, fd_normalize_extensions(fd_split_list(arguments[fd_parse_args__index])))
                 else
                     set fd_parse_args__options.errors to push(fd_parse_args__options.errors, fd_parse_args__argument + " needs a value")
                 end
             else if text.starts_with(fd_parse_args__argument, "--extension=") then
-                set fd_parse_args__options.extensions to fd_append_list(fd_parse_args__options.extensions, fd_split_list(text.slice(fd_parse_args__argument, 12, length(fd_parse_args__argument) - 12)))
+                set fd_parse_args__options.extensions to fd_append_list(fd_parse_args__options.extensions, fd_normalize_extensions(fd_split_list(text.slice(fd_parse_args__argument, 12, length(fd_parse_args__argument) - 12))))
             else if fd_parse_args__argument is "--exclude" or fd_parse_args__argument is "-E" then
                 if fd_option_value_present(arguments, fd_parse_args__index) is yes then
                     set fd_parse_args__index to fd_parse_args__index + 1
-                    set fd_parse_args__options.excludes to fd_append_list(fd_parse_args__options.excludes, fd_split_list(arguments[fd_parse_args__index]))
+                    set fd_parse_args__options.excludes to fd_append_list(fd_parse_args__options.excludes, fd_split_brace_list(arguments[fd_parse_args__index]))
                 else
                     set fd_parse_args__options.errors to push(fd_parse_args__options.errors, fd_parse_args__argument + " needs a value")
                 end
             else if text.starts_with(fd_parse_args__argument, "--exclude=") then
-                set fd_parse_args__options.excludes to fd_append_list(fd_parse_args__options.excludes, fd_split_list(text.slice(fd_parse_args__argument, 10, length(fd_parse_args__argument) - 10)))
+                set fd_parse_args__options.excludes to fd_append_list(fd_parse_args__options.excludes, fd_split_brace_list(text.slice(fd_parse_args__argument, 10, length(fd_parse_args__argument) - 10)))
             else if fd_parse_args__argument is "--exclude-from" then
                 if fd_option_value_present(arguments, fd_parse_args__index) is yes then
                     set fd_parse_args__index to fd_parse_args__index + 1

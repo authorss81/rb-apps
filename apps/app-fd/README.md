@@ -56,11 +56,12 @@ default to `.`. Use `--` before a pattern or path that starts with `-`.
 | `--smart-case` | Ignore case unless the pattern contains uppercase. |
 | `-H, --hidden` | Include hidden entries. |
 | `-I, --no-ignore` | Do not read ignore files. |
+| `--no-ignore-vcs` | Do not read `.gitignore`; keep `.ignore` and `.fdignore`. |
 | `-u, --unrestricted` | Include hidden entries and disable ignore files. |
 | `-E, --exclude GLOB` | Exclude matching names or paths. Repeatable. |
 | `--exclude-from FILE` | Read additional excludes from a file. |
 | `-t, --type TYPE` | Match `file`, `directory`, `symlink`, `empty`, or `executable`. Repeatable. |
-| `-e, --extension EXT` | Match an extension. Repeatable. |
+| `-e, --extension EXT` | Match an extension; a leading dot is accepted. Repeatable. |
 | `-S, --size SPEC` | Size filter such as `+1k`, `-10M`, or `0`. |
 | `--min-size N` | Minimum file size (non-negative; no `+`/`-` comparator). |
 | `--max-size N` | Maximum file size (non-negative; no `+`/`-` comparator). |
@@ -86,7 +87,8 @@ default to `.`. Use `--` before a pattern or path that starts with `-`.
 Execution placeholders are `{}` and `{path}` for the full path, `{/}` and
 `{basename}` for the basename, `{//}` and `{dir}` for the parent directory,
 `{.}` for the path without its final extension, `{/.}` and `{stem}` for the
-basename without its final extension.
+basename without its final extension. Commands without a placeholder get the
+matching path appended, matching fd's `-x` and `-X` behavior.
 
 ## Output and exit status
 

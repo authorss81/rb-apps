@@ -945,3 +945,174 @@ test "fd: regular exclude files still contribute ignore rules"
     expect contains(paths, "tests/fixtures/tree/skip.log") to be no
     expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
 end
+test "fd: exec without placeholders appends each result path"
+    import fd_core
+    set results to [{path: "one.txt"}, {path: "dir/two.rb"}]
+    set single to fd_core.fd_build_exec_batches(results, "exec", ["echo", "-n"])
+    expect length(single) to be 2
+    expect single[0].commands[0] to be ["echo", "-n", "one.txt"]
+    expect single[1].commands[0] to be ["echo", "-n", "dir/two.rb"]
+    set batch to fd_core.fd_build_exec_batches(results, "batch", ["wc", "-l"])
+    expect length(batch) to be 1
+    expect batch[0].commands[0] to be ["wc", "-l", "one.txt", "dir/two.rb"]
+end
+test "fd: sort modes reset direction and keep deterministic ties"
+    import fd_core
+    set options to fd_core.fd_parse_args(["--sort", "newest", "--sort", "size"])
+    expect options.sort to be "size"
+    expect options.sort_desc to be no
+    set newest to fd_core.fd_parse_args(["--sort=size", "--sort=newest"])
+    expect newest.sort to be "newest"
+    expect newest.sort_desc to be yes
+    set results to [{path: "c", size: 2, depth: 2, mtime: 1}, {path: "a", size: 2, depth: 1, mtime: 3}, {path: "b", size: 1, depth: 3, mtime: 2}]
+    set sort_options to fd_core.fd_default_options()
+    set sort_options.sort to "size"
+    set by_size to fd_core.fd_sort_results(results, sort_options)
+    expect by_size[0].path to be "b"
+    expect by_size[1].path to be "a"
+    expect by_size[2].path to be "c"
+    set sort_options.sort to "newest"
+    set by_newest to fd_core.fd_sort_results(results, sort_options)
+    expect by_newest[0].path to be "a"
+    expect by_newest[1].path to be "b"
+    expect by_newest[2].path to be "c"
+    set sort_options.sort to "oldest"
+    set by_oldest to fd_core.fd_sort_results(results, sort_options)
+    expect by_oldest[0].path to be "c"
+    expect by_oldest[1].path to be "b"
+    expect by_oldest[2].path to be "a"
+    set sort_options.sort to "depth"
+    set by_depth to fd_core.fd_sort_results(results, sort_options)
+    expect by_depth[0].path to be "a"
+    expect by_depth[1].path to be "c"
+    expect by_depth[2].path to be "b"
+end
+test "fd: no-ignore-vcs disables only git ignore files"
+    import fd_core
+    set default_run to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/ignore_vcs"])
+    set default_paths to []
+    for each entry in default_run.results
+        set default_paths to push(default_paths, entry.path)
+    end
+    expect contains(default_paths, "tests/fixtures/ignore_vcs/a.txt") to be yes
+    expect contains(default_paths, "tests/fixtures/ignore_vcs/x.gitlog") to be no
+    expect contains(default_paths, "tests/fixtures/ignore_vcs/y.ignored") to be no
+    expect contains(default_paths, "tests/fixtures/ignore_vcs/z.fdignore") to be no
+    set vcs_run to fd_core.fd_run_command(["--sort", "path", "--no-ignore-vcs", "", "tests/fixtures/ignore_vcs"])
+    set vcs_paths to []
+    for each entry in vcs_run.results
+        set vcs_paths to push(vcs_paths, entry.path)
+    end
+    expect contains(vcs_paths, "tests/fixtures/ignore_vcs/x.gitlog") to be yes
+    expect contains(vcs_paths, "tests/fixtures/ignore_vcs/y.ignored") to be no
+    expect contains(vcs_paths, "tests/fixtures/ignore_vcs/z.fdignore") to be no
+    set open_run to fd_core.fd_run_command(["--sort", "path", "--no-ignore", "", "tests/fixtures/ignore_vcs"])
+    set open_paths to []
+    for each entry in open_run.results
+        set open_paths to push(open_paths, entry.path)
+    end
+    expect contains(open_paths, "tests/fixtures/ignore_vcs/x.gitlog") to be yes
+    expect contains(open_paths, "tests/fixtures/ignore_vcs/y.ignored") to be yes
+    expect contains(open_paths, "tests/fixtures/ignore_vcs/z.fdignore") to be yes
+    set ignore_vcs_again to fd_core.fd_run_command(["--sort", "path", "--no-ignore-vcs", "--ignore-vcs", "", "tests/fixtures/ignore_vcs"])
+    set again_paths to []
+    for each entry in ignore_vcs_again.results
+        set again_paths to push(again_paths, entry.path)
+    end
+    expect contains(again_paths, "tests/fixtures/ignore_vcs/x.gitlog") to be no
+    expect contains(again_paths, "tests/fixtures/ignore_vcs/y.ignored") to be no
+end
+test "fd: extension and type aliases normalize before matching"
+    import fd_core
+    set options to fd_core.fd_parse_args(["-e", ".RB", "-e", ".txt", "-t", "dir", "-t", "link"])
+    expect options.extensions to be ["rb", "txt"]
+    expect options.types to be ["directory", "symlink"]
+    set result to fd_core.fd_run_command(["--sort", "path", "--extension", ".TXT", "", "tests/fixtures/tree"])
+    set paths to []
+    for each entry in result.results
+        set paths to push(paths, entry.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/dir1/c.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/dir2/zero.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/b.rb") to be no
+end
+test "fd: depth type and exclusion filters compose for links and files"
+    import fd_core
+    set shallow_links to fd_core.fd_run_command(["--sort", "path", "--type", "symlink", "--max-depth", "1", "", "tests/fixtures/tree"])
+    expect length(shallow_links.results) to be 1
+    expect shallow_links.results[0].path to be "tests/fixtures/tree/dangling"
+    set deep_links to fd_core.fd_run_command(["--type", "symlink", "--min-depth", "2", "", "tests/fixtures/tree"])
+    expect length(deep_links.results) to be 0
+    set composed to fd_core.fd_run_command(["--sort", "path", "--type", "file", "--extension", "txt", "--max-depth", "2", "--exclude", "a.txt", "", "tests/fixtures/tree"])
+    set paths to []
+    for each entry in composed.results
+        set paths to push(paths, entry.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/dir1/c.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/dir2/zero.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be no
+    expect contains(paths, "tests/fixtures/tree/b.rb") to be no
+end
+test "fd: excessive glob expansion is rejected before matching"
+    import fd_core
+    set pattern to "*.{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"
+    set options to fd_core.fd_default_options()
+    set options.glob to yes
+    set matcher to fd_core.fd_compile_matcher(pattern, options)
+    expect matcher.ok to be no
+    expect text.contains(matcher.error, "expansion") to be yes
+    set result to fd_core.fd_run_command(["--glob", pattern, "tests/fixtures/tree"])
+    expect result.ok to be no
+    expect result.exit_code to be 2
+end
+test "fd: ignore rules support escaped literals and negated nested files"
+    import fd_core
+    set rules to fd_core.fd_parse_ignore("\\#hash\n\\!bang\nlogs/**\n!logs/keep.txt\n", "base")
+    expect rules[0].pattern to be "#hash"
+    expect rules[1].pattern to be "!bang"
+    expect fd_core.fd_is_ignored("base/#hash", no, rules) to be yes
+    expect fd_core.fd_is_ignored("base/!bang", no, rules) to be yes
+    expect fd_core.fd_is_ignored("base/logs/deep.txt", no, rules) to be yes
+    expect fd_core.fd_is_ignored("base/logs/keep.txt", no, rules) to be no
+end
+test "fd: multiple roots sort deterministically across repeated runs"
+    import fd_core
+    set first to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/tree", "tests/fixtures/ignored"])
+    set first_paths to []
+    for each entry in first.results
+        set first_paths to push(first_paths, entry.path)
+    end
+    expect length(first_paths) > 10 to be yes
+    set sorted to sort(first_paths)
+    expect first_paths to be sorted
+    set second to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/tree", "tests/fixtures/ignored"])
+    set second_paths to []
+    for each entry in second.results
+        set second_paths to push(second_paths, entry.path)
+    end
+    expect second_paths to be first_paths
+end
+test "fd: exclude lists keep brace alternatives intact"
+    import fd_core
+    set options to fd_core.fd_parse_args(["--exclude=*.{log,tmp},dist"])
+    expect options.excludes to be ["*.{log,tmp}", "dist"]
+    set result to fd_core.fd_run_command(["--sort", "path", "--exclude", "*.{log,tmp}", "", "tests/fixtures/tree"])
+    set paths to []
+    for each entry in result.results
+        set paths to push(paths, entry.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/skip.log") to be no
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+end
+test "fd: directory exclude patterns accept a trailing slash"
+    import fd_core
+    set result to fd_core.fd_run_command(["--sort", "path", "--exclude", "dir1/", "", "tests/fixtures/tree"])
+    set paths to []
+    for each entry in result.results
+        set paths to push(paths, entry.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/dir1") to be no
+    expect contains(paths, "tests/fixtures/tree/dir1/c.txt") to be no
+    expect contains(paths, "tests/fixtures/tree/dir2/zero.txt") to be yes
+end
