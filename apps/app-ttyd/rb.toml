@@ -1,0 +1,4 @@
+[package]
+name = "app-ttyd"
+version = "0.2.0"
+description = "HTTP/WebSocket terminal server with token auth, origin policy, session limits and a deterministic PTY bridge"
