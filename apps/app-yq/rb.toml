@@ -1,0 +1,4 @@
+[package]
+name = "app-yq"
+version = "0.1.0"
+description = "Multi-format YAML, JSON and XML query engine with jq-style expressions, merging and atomic in-place edits"
