@@ -2,44 +2,44 @@ module CsvInspector
 
     constant DEFAULT_MAX_WIDTH to 24
     constant APP_NAME to "csv_inspector"
-    constant APP_VERSION to "0.2.0"
+    constant APP_VERSION to "0.3.0"
     constant SNAPSHOT_VERSION to 1
     constant DEFAULT_LOCK_SUFFIX to ".lock"
+    constant DETECT_SAMPLE_CHARS to 262144
+    constant LOOP_CHUNK to 200000
+    constant SCAN_CHUNK to 400000
+    constant MAX_LOCK_WAIT to 5
+    constant MIN_LOCK_POLL to 0.001
+    constant MAX_LOCK_ATTEMPTS to 5000
+    constant UNSAFE_TEXT_PATTERN to "[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB]"
+
+    set ci_build_state to {index: 0, width: 0, skip_header: no, skip_blank: yes, report_ragged: yes, row_number: 0}
+    set ci_count_state to {index: 0, has_header: yes}
 
     to parse(f0_text)
         if is_text(f0_text) is no then
             give back {headers: [], rows: []}
         end
-        set f0_ci_cleaned to CsvInspector.strip_bom(f0_text)
-        set f0_ci_raw to csv.parse(f0_ci_cleaned)
-        if length(f0_ci_raw) is 0 then
+        set f0_ci_table to nothing
+        try
+            set f0_ci_table to CsvInspector.parse_with_options(f0_text, {delimiter: ","})
+        catch error
             give back {headers: [], rows: []}
         end
-        set f0_ci_raw_headers to f0_ci_raw[0]
-        set f0_ci_data_rows to []
-        set f0_ci_i to 1
-        while f0_ci_i < length(f0_ci_raw)
-            if CsvInspector.is_blank_row(f0_ci_raw[f0_ci_i]) is no then
-                append("f0_ci_data_rows", f0_ci_raw[f0_ci_i])
-            end
-            set f0_ci_i to f0_ci_i + 1
+        if f0_ci_table is nothing or f0_ci_table.ok is no then
+            give back {headers: [], rows: []}
         end
-        set f0_ci_width to length(f0_ci_raw_headers)
-        for each f0_row in f0_ci_data_rows
-            if length(f0_row) > f0_ci_width then
-                set f0_ci_width to length(f0_row)
-            end
-        end
-        set f0_ci_headers to CsvInspector.normalize_headers(f0_ci_raw_headers, f0_ci_width)
-        set f0_ci_rows to []
-        for each f0_row in f0_ci_data_rows
-            append("f0_ci_rows", CsvInspector.normalize_row(f0_row, f0_ci_width))
-        end
-        give back {headers: f0_ci_headers, rows: f0_ci_rows}
+        give back {headers: f0_ci_table.headers, rows: f0_ci_table.rows}
     end
 
     to load(f1_path)
-        give back CsvInspector.parse(files.read(f1_path))
+        set f1_ci_text to ""
+        try
+            set f1_ci_text to files.read(f1_path)
+        catch error of Error f1_ci_problem
+            give back {headers: [], rows: []}
+        end
+        give back CsvInspector.parse(f1_ci_text)
     end
 
     to strip_bom(f2_text)
@@ -182,12 +182,22 @@ module CsvInspector
             end
         end
         set f11_ci_rows to []
-        for each f11_row in f11_ci_table.rows
-            set f11_ci_out to []
-            for each f11_ci_index in f11_ci_indexes
-                append("f11_ci_out", CsvInspector.cell(f11_row, f11_ci_index))
+        set f11_ci_total to length(f11_ci_table.rows)
+        set f11_ci_i to 0
+        while f11_ci_i < f11_ci_total
+            set f11_ci_stop to f11_ci_i + LOOP_CHUNK
+            if f11_ci_stop > f11_ci_total then
+                set f11_ci_stop to f11_ci_total
             end
-            append("f11_ci_rows", f11_ci_out)
+            while f11_ci_i < f11_ci_stop
+                set f11_row to f11_ci_table.rows[f11_ci_i]
+                set f11_ci_out to []
+                for each f11_ci_index in f11_ci_indexes
+                    append("f11_ci_out", CsvInspector.cell(f11_row, f11_ci_index))
+                end
+                append("f11_ci_rows", f11_ci_out)
+                set f11_ci_i to f11_ci_i + 1
+            end
         end
         give back {headers: f11_ci_headers, rows: f11_ci_rows}
     end
@@ -214,11 +224,21 @@ module CsvInspector
         if f13_ci_count < 0 then
             set f13_ci_count to 0
         end
+        set f13_ci_total to length(f13_ci_table.rows)
+        if f13_ci_count > f13_ci_total then
+            set f13_ci_count to f13_ci_total
+        end
         set f13_ci_out to []
         set f13_ci_i to 0
-        while f13_ci_i < length(f13_ci_table.rows) and f13_ci_i < f13_ci_count
-            append("f13_ci_out", f13_ci_table.rows[f13_ci_i])
-            set f13_ci_i to f13_ci_i + 1
+        while f13_ci_i < f13_ci_count
+            set f13_ci_stop to f13_ci_i + LOOP_CHUNK
+            if f13_ci_stop > f13_ci_count then
+                set f13_ci_stop to f13_ci_count
+            end
+            while f13_ci_i < f13_ci_stop
+                append("f13_ci_out", f13_ci_table.rows[f13_ci_i])
+                set f13_ci_i to f13_ci_i + 1
+            end
         end
         give back {headers: f13_ci_table.headers, rows: f13_ci_out}
     end
@@ -231,9 +251,19 @@ module CsvInspector
         set f14_ci_op to CsvInspector.normalize_operator(f14_ci_operator)
         set f14_ci_wanted to to_text(f14_ci_value)
         set f14_ci_out to []
-        for each f14_row in f14_ci_table.rows
-            if CsvInspector.row_matches(CsvInspector.cell(f14_row, f14_ci_index), f14_ci_op, f14_ci_wanted) then
-                append("f14_ci_out", f14_row)
+        set f14_ci_total to length(f14_ci_table.rows)
+        set f14_ci_i to 0
+        while f14_ci_i < f14_ci_total
+            set f14_ci_stop to f14_ci_i + LOOP_CHUNK
+            if f14_ci_stop > f14_ci_total then
+                set f14_ci_stop to f14_ci_total
+            end
+            while f14_ci_i < f14_ci_stop
+                set f14_row to f14_ci_table.rows[f14_ci_i]
+                if CsvInspector.row_matches(CsvInspector.cell(f14_row, f14_ci_index), f14_ci_op, f14_ci_wanted) then
+                    append("f14_ci_out", f14_row)
+                end
+                set f14_ci_i to f14_ci_i + 1
             end
         end
         give back {headers: f14_ci_table.headers, rows: f14_ci_out}
@@ -703,85 +733,102 @@ module CsvInspector
         give back f32_ci_out
     end
 
+    to escape_for_terminal(f32_ci_value)
+        give back CsvInspector.sanitize_control_text(to_text(f32_ci_value))
+    end
+
     to sanitize_control_text(f32_ci_text)
         if is_text(f32_ci_text) is no then
             give back to_text(f32_ci_text)
+        end
+        try
+            if regex.is_match(f32_ci_text, UNSAFE_TEXT_PATTERN) is no then
+                give back f32_ci_text
+            end
+        catch error
+            set f32_ci_regex_problem to nothing
         end
         set f32_ci_bytes to bytes.from_text(f32_ci_text)
         set f32_ci_length to length(f32_ci_bytes)
         set f32_ci_out to []
         set f32_ci_index to 0
         while f32_ci_index < f32_ci_length
-            set f32_ci_byte to f32_ci_bytes[f32_ci_index]
-            set f32_ci_width to 1
-            set f32_ci_keep to yes
-            set f32_ci_replace to no
-            if f32_ci_byte < 32 then
-                set f32_ci_replace to yes
-            else if f32_ci_byte is 127 then
-                set f32_ci_keep to no
-            else if f32_ci_byte is 194 then
-                set f32_ci_width to 2
-                if f32_ci_index + 1 < f32_ci_length then
-                    set f32_ci_next to f32_ci_bytes[f32_ci_index + 1]
-                    if f32_ci_next >= 128 and f32_ci_next <= 159 then
-                        set f32_ci_keep to no
-                    end
-                end
-            else if f32_ci_byte is 216 then
-                set f32_ci_width to 2
-                if f32_ci_index + 1 < f32_ci_length then
-                    if f32_ci_bytes[f32_ci_index + 1] is 156 then
-                        set f32_ci_keep to no
-                    end
-                end
-            else if f32_ci_byte is 226 then
-                set f32_ci_width to 3
-                if f32_ci_index + 2 < f32_ci_length then
-                    set f32_ci_second to f32_ci_bytes[f32_ci_index + 1]
-                    set f32_ci_third to f32_ci_bytes[f32_ci_index + 2]
-                    if CsvInspector.is_bidi_or_separator(f32_ci_second, f32_ci_third) is yes then
-                        set f32_ci_keep to no
-                    end
-                end
-            else if f32_ci_byte is 239 then
-                set f32_ci_width to 3
-                if f32_ci_index + 2 < f32_ci_length then
-                    if f32_ci_bytes[f32_ci_index + 1] is 187 then
-                        if f32_ci_bytes[f32_ci_index + 2] is 191 then
+            set f32_ci_chunk_stop to f32_ci_index + SCAN_CHUNK
+            if f32_ci_chunk_stop > f32_ci_length then
+                set f32_ci_chunk_stop to f32_ci_length
+            end
+            while f32_ci_index < f32_ci_chunk_stop
+                set f32_ci_byte to f32_ci_bytes[f32_ci_index]
+                set f32_ci_width to 1
+                set f32_ci_keep to yes
+                set f32_ci_replace to no
+                if f32_ci_byte < 32 then
+                    set f32_ci_replace to yes
+                else if f32_ci_byte is 127 then
+                    set f32_ci_keep to no
+                else if f32_ci_byte is 194 then
+                    set f32_ci_width to 2
+                    if f32_ci_index + 1 < f32_ci_length then
+                        set f32_ci_next to f32_ci_bytes[f32_ci_index + 1]
+                        if f32_ci_next >= 128 and f32_ci_next <= 159 then
                             set f32_ci_keep to no
                         end
                     end
-                end
-            else if f32_ci_byte >= 240 then
-                if f32_ci_byte <= 244 then
-                    set f32_ci_width to 4
-                else
+                else if f32_ci_byte is 216 then
+                    set f32_ci_width to 2
+                    if f32_ci_index + 1 < f32_ci_length then
+                        if f32_ci_bytes[f32_ci_index + 1] is 156 then
+                            set f32_ci_keep to no
+                        end
+                    end
+                else if f32_ci_byte is 226 then
+                    set f32_ci_width to 3
+                    if f32_ci_index + 2 < f32_ci_length then
+                        set f32_ci_second to f32_ci_bytes[f32_ci_index + 1]
+                        set f32_ci_third to f32_ci_bytes[f32_ci_index + 2]
+                        if CsvInspector.is_bidi_or_separator(f32_ci_second, f32_ci_third) is yes then
+                            set f32_ci_keep to no
+                        end
+                    end
+                else if f32_ci_byte is 239 then
+                    set f32_ci_width to 3
+                    if f32_ci_index + 2 < f32_ci_length then
+                        if f32_ci_bytes[f32_ci_index + 1] is 187 then
+                            if f32_ci_bytes[f32_ci_index + 2] is 191 then
+                                set f32_ci_keep to no
+                            end
+                        end
+                    end
+                else if f32_ci_byte >= 240 then
+                    if f32_ci_byte <= 244 then
+                        set f32_ci_width to 4
+                    else
+                        set f32_ci_keep to no
+                    end
+                else if f32_ci_byte >= 224 then
+                    set f32_ci_width to 3
+                else if f32_ci_byte >= 192 then
+                    set f32_ci_width to 2
+                else if f32_ci_byte >= 128 then
                     set f32_ci_keep to no
                 end
-            else if f32_ci_byte >= 224 then
-                set f32_ci_width to 3
-            else if f32_ci_byte >= 192 then
-                set f32_ci_width to 2
-            else if f32_ci_byte >= 128 then
-                set f32_ci_keep to no
-            end
-            if f32_ci_index + f32_ci_width > f32_ci_length then
-                set f32_ci_keep to no
-                set f32_ci_width to f32_ci_length - f32_ci_index
-            end
-            if f32_ci_replace is yes then
-                append("f32_ci_out", 32)
-                set f32_ci_index to f32_ci_index + 1
-            else
-                if f32_ci_keep is yes then
-                    set f32_ci_j to 0
-                    while f32_ci_j < f32_ci_width
-                        append("f32_ci_out", f32_ci_bytes[f32_ci_index + f32_ci_j])
-                        set f32_ci_j to f32_ci_j + 1
-                    end
+                if f32_ci_index + f32_ci_width > f32_ci_length then
+                    set f32_ci_keep to no
+                    set f32_ci_width to f32_ci_length - f32_ci_index
                 end
-                set f32_ci_index to f32_ci_index + f32_ci_width
+                if f32_ci_replace is yes then
+                    append("f32_ci_out", 32)
+                    set f32_ci_index to f32_ci_index + 1
+                else
+                    if f32_ci_keep is yes then
+                        set f32_ci_j to 0
+                        while f32_ci_j < f32_ci_width
+                            append("f32_ci_out", f32_ci_bytes[f32_ci_index + f32_ci_j])
+                            set f32_ci_j to f32_ci_j + 1
+                        end
+                    end
+                    set f32_ci_index to f32_ci_index + f32_ci_width
+                end
             end
         end
         give back bytes.text(f32_ci_out)
@@ -789,6 +836,9 @@ module CsvInspector
 
     to is_bidi_or_separator(f32_ci_second, f32_ci_third)
         if f32_ci_second is 128 then
+            if f32_ci_third is 139 or f32_ci_third is 140 or f32_ci_third is 141 then
+                give back yes
+            end
             if f32_ci_third is 142 or f32_ci_third is 143 then
                 give back yes
             end
@@ -797,7 +847,7 @@ module CsvInspector
             end
         end
         if f32_ci_second is 129 then
-            if f32_ci_third >= 166 and f32_ci_third <= 169 then
+            if f32_ci_third >= 160 and f32_ci_third <= 169 then
                 give back yes
             end
         end
@@ -882,7 +932,13 @@ module CsvInspector
     end
 
     to inspect_file(f40_path, f40_ci_options)
-        give back CsvInspector.inspect_text(files.read(f40_path), f40_ci_options)
+        set f40_ci_text to ""
+        try
+            set f40_ci_text to files.read(f40_path)
+        catch error of Error f40_ci_problem
+            give back "Error: cannot read " + CsvInspector.escape_for_terminal(f40_path) + ": " + CsvInspector.escape_for_terminal(f40_ci_problem.message)
+        end
+        give back CsvInspector.inspect_text(f40_ci_text, f40_ci_options)
     end
 
     to usage()
@@ -892,6 +948,7 @@ module CsvInspector
             "  --filter col op val  keep rows matching a column filter",
             "  --sort col           sort rows by a column",
             "  --desc               sort descending",
+            "  --asc                sort ascending",
             "  --limit n            show at most n rows",
             "  --stats              print a stats summary",
             "  --max-width n        cap each rendered column width",
@@ -907,7 +964,11 @@ module CsvInspector
             "  --load FILE          read a checksummed snapshot",
             "  --lock FILE          lock file used while saving",
             "  --no-lock            skip the cooperative save lock",
-            "  --sanitize-csv       prefix spreadsheet formula cells on CSV export",
+            "  --lock-timeout s     wait up to s seconds for the save lock",
+            "  --lock-poll s        seconds between save lock attempts",
+            "  --no-backup          keep the existing .bak instead of rotating it",
+            "  --sanitize-csv       prefix spreadsheet formula cells on CSV export (default)",
+            "  --no-sanitize-csv    export CSV cells exactly as parsed",
             "  --version            print the version",
             "  --help               show this help"
         ]
@@ -917,7 +978,7 @@ module CsvInspector
     to parse_arguments(f42_arguments)
         set f42_arguments to CsvInspector.expand_option_equals(f42_arguments)
         set f42_ci_result to {path: nothing, options: nothing, error: nothing}
-        set f42_ci_options to {filters: [], delimiter: nothing, has_header: yes, output: "text", count_only: no, errors_only: no, unique_column: nothing, offset: 0, snapshot_save: nothing, snapshot_load: nothing, lock_path: nothing, use_lock: yes, strict: no, show_stats: no, max_width: nothing, limit: nothing, columns: nothing, sort_column: nothing, descending: nothing, filter_column: nothing, filter_operator: nothing, filter_value: nothing, sanitize_csv: no}
+        set f42_ci_options to {filters: [], delimiter: nothing, has_header: yes, output: "text", count_only: no, errors_only: no, unique_column: nothing, offset: 0, snapshot_save: nothing, snapshot_load: nothing, lock_path: nothing, use_lock: yes, lock_timeout: 0, lock_poll: 0.05, no_backup: no, strict: no, show_stats: no, max_width: nothing, limit: nothing, columns: nothing, sort_column: nothing, descending: nothing, filter_column: nothing, filter_operator: nothing, filter_value: nothing, sanitize_csv: yes}
         if length(f42_arguments) is 0 then
             set f42_ci_result.error to "No CSV file given."
             give back f42_ci_result
@@ -1061,8 +1122,31 @@ module CsvInspector
             else if f42_ci_argument is "--no-lock" then
                 set f42_ci_options.use_lock to no
                 set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--lock-timeout" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--lock-timeout needs a number."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.lock_timeout to CsvInspector.to_number_or(f42_arguments[f42_ci_i + 1], 0)
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--lock-poll" then
+                if f42_ci_i + 1 >= length(f42_arguments) then
+                    set f42_ci_result.error to "--lock-poll needs a number."
+                    give back f42_ci_result
+                end
+                set f42_ci_options.lock_poll to CsvInspector.to_number_or(f42_arguments[f42_ci_i + 1], 0.05)
+                set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--no-backup" then
+                set f42_ci_options.no_backup to yes
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--backup" then
+                set f42_ci_options.no_backup to no
+                set f42_ci_i to f42_ci_i + 1
             else if f42_ci_argument is "--sanitize-csv" or f42_ci_argument is "--safe-csv" then
                 set f42_ci_options.sanitize_csv to yes
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--no-sanitize-csv" or f42_ci_argument is "--unsafe-csv" then
+                set f42_ci_options.sanitize_csv to no
                 set f42_ci_i to f42_ci_i + 1
             else if f42_ci_argument is "--" then
                 if f42_ci_i + 1 < length(f42_arguments) then
@@ -1082,7 +1166,7 @@ module CsvInspector
                 set f42_ci_result.error to "help"
                 give back f42_ci_result
             else
-                set f42_ci_result.error to "Unknown option: " + f42_ci_argument
+                set f42_ci_result.error to "Unknown option: " + CsvInspector.escape_for_terminal(f42_ci_argument)
                 give back f42_ci_result
             end
         end
@@ -1091,13 +1175,13 @@ module CsvInspector
         end
         set f42_ci_resolved_delimiter to CsvInspector.resolve_delimiter(f42_ci_options.delimiter)
         if f42_ci_resolved_delimiter is "" then
-            set f42_ci_result.error to "Invalid delimiter: " + to_text(f42_ci_options.delimiter)
+            set f42_ci_result.error to "Invalid delimiter: " + CsvInspector.escape_for_terminal(f42_ci_options.delimiter)
             give back f42_ci_result
         end
         set f42_ci_options.delimiter to f42_ci_resolved_delimiter
         set f42_ci_options.output to lowercase(trim(to_text(f42_ci_options.output)))
         if f42_ci_options.output is not "text" and f42_ci_options.output is not "json" and f42_ci_options.output is not "csv" then
-            set f42_ci_result.error to "Invalid output: " + f42_ci_options.output + " (expected text, json or csv)"
+            set f42_ci_result.error to "Invalid output: " + CsvInspector.escape_for_terminal(f42_ci_options.output) + " (expected text, json or csv)"
             give back f42_ci_result
         end
         if f42_ci_options.snapshot_save is not nothing and f42_ci_options.lock_path is not nothing then
@@ -1105,6 +1189,12 @@ module CsvInspector
                 set f42_ci_result.error to "--lock must not be the same file as --save."
                 give back f42_ci_result
             end
+        end
+        if f42_ci_options.lock_timeout < 0 then
+            set f42_ci_options.lock_timeout to 0
+        end
+        if f42_ci_options.lock_poll <= 0 then
+            set f42_ci_options.lock_poll to 0.05
         end
         set f42_ci_result.options to f42_ci_options
         give back f42_ci_result
@@ -1144,7 +1234,11 @@ module CsvInspector
         if h2_raw is " " or h2_raw is "\t" or h2_raw is "," or h2_raw is ";" or h2_raw is "|" then
             give back h2_raw
         end
-        set h2_text to lowercase(trim(h2_raw))
+        set h2_trimmed to trim(h2_raw)
+        if length(h2_trimmed) is 1 then
+            give back h2_trimmed
+        end
+        set h2_text to lowercase(h2_trimmed)
         if h2_text is "" or h2_text is "auto" then
             give back "auto"
         end
@@ -1171,10 +1265,16 @@ module CsvInspector
 
     to detect_delimiter(h2_text)
         set h2_candidates to [",", ";", "\t", "|"]
+        set h2_sample to h2_text
+        if is_text(h2_text) is no then
+            set h2_sample to ""
+        else if length(h2_text) > DETECT_SAMPLE_CHARS then
+            set h2_sample to text.slice(h2_text, 0, DETECT_SAMPLE_CHARS)
+        end
         set h2_best to ","
         set h2_best_score to -1
         for each h2_candidate in h2_candidates
-            set h2_records to CsvInspector.scan_records(h2_text, h2_candidate)
+            set h2_records to CsvInspector.scan_records(h2_sample, h2_candidate)
             set h2_score to CsvInspector.delimiter_score(h2_records)
             if h2_score > h2_best_score then
                 set h2_best to h2_candidate
@@ -1218,6 +1318,46 @@ module CsvInspector
     end
 
     to scan_records(h2_text, h2_delimiter)
+        if is_text(h2_text) is no then
+            give back []
+        end
+        if length(h2_text) is 0 then
+            give back []
+        end
+        if contains(h2_text, "\"") is no then
+            give back CsvInspector.scan_records_unquoted(h2_text, h2_delimiter)
+        end
+        give back CsvInspector.scan_records_quoted(h2_text, h2_delimiter)
+    end
+
+    to scan_records_unquoted(h2_text, h2_delimiter)
+        set h2_normalized to text.replace(h2_text, "\r\n", "\n")
+        set h2_normalized to text.replace(h2_normalized, "\r", "\n")
+        set h2_lines to text.split(h2_normalized, "\n")
+        set h2_total to length(h2_lines)
+        if h2_total is 0 then
+            give back []
+        end
+        set h2_count to h2_total
+        if h2_lines[h2_total - 1] is "" then
+            set h2_count to h2_total - 1
+        end
+        set h2_records to []
+        set h2_i to 0
+        while h2_i < h2_count
+            set h2_stop to h2_i + LOOP_CHUNK
+            if h2_stop > h2_count then
+                set h2_stop to h2_count
+            end
+            while h2_i < h2_stop
+                append("h2_records", text.split(h2_lines[h2_i], h2_delimiter))
+                set h2_i to h2_i + 1
+            end
+        end
+        give back h2_records
+    end
+
+    to scan_records_quoted(h2_text, h2_delimiter)
         set h2_records to []
         set h2_fields to []
         set h2_parts to []
@@ -1226,58 +1366,64 @@ module CsvInspector
         set h2_index to 0
         set h2_size to length(h2_text)
         while h2_index < h2_size
-            set h2_char to text.slice(h2_text, h2_index, 1)
-            if h2_in_quotes is yes then
-                if h2_char is "\"" then
-                    if h2_index + 1 < h2_size then
-                        if text.slice(h2_text, h2_index + 1, 1) is "\"" then
-                            append("h2_parts", "\"")
-                            set h2_index to h2_index + 2
+            set h2_chunk_stop to h2_index + SCAN_CHUNK
+            if h2_chunk_stop > h2_size then
+                set h2_chunk_stop to h2_size
+            end
+            while h2_index < h2_chunk_stop
+                set h2_char to text.slice(h2_text, h2_index, 1)
+                if h2_in_quotes is yes then
+                    if h2_char is "\"" then
+                        if h2_index + 1 < h2_size then
+                            if text.slice(h2_text, h2_index + 1, 1) is "\"" then
+                                append("h2_parts", "\"")
+                                set h2_index to h2_index + 2
+                            else
+                                set h2_in_quotes to no
+                                set h2_index to h2_index + 1
+                            end
                         else
                             set h2_in_quotes to no
                             set h2_index to h2_index + 1
                         end
                     else
-                        set h2_in_quotes to no
+                        append("h2_parts", h2_char)
                         set h2_index to h2_index + 1
                     end
                 else
-                    append("h2_parts", h2_char)
-                    set h2_index to h2_index + 1
-                end
-            else
-                if h2_char is "\"" and length(h2_parts) is 0 then
-                    set h2_in_quotes to yes
-                    set h2_started to yes
-                    set h2_index to h2_index + 1
-                else if h2_char is h2_delimiter then
-                    append("h2_fields", text.join(h2_parts, ""))
-                    set h2_parts to []
-                    set h2_started to yes
-                    set h2_index to h2_index + 1
-                else if h2_char is "\r" then
-                    append("h2_fields", text.join(h2_parts, ""))
-                    append("h2_records", h2_fields)
-                    set h2_fields to []
-                    set h2_parts to []
-                    set h2_started to no
-                    set h2_index to h2_index + 1
-                    if h2_index < h2_size then
-                        if text.slice(h2_text, h2_index, 1) is "\n" then
-                            set h2_index to h2_index + 1
+                    if h2_char is "\"" and length(h2_parts) is 0 then
+                        set h2_in_quotes to yes
+                        set h2_started to yes
+                        set h2_index to h2_index + 1
+                    else if h2_char is h2_delimiter then
+                        append("h2_fields", text.join(h2_parts, ""))
+                        set h2_parts to []
+                        set h2_started to yes
+                        set h2_index to h2_index + 1
+                    else if h2_char is "\r" then
+                        append("h2_fields", text.join(h2_parts, ""))
+                        append("h2_records", h2_fields)
+                        set h2_fields to []
+                        set h2_parts to []
+                        set h2_started to no
+                        set h2_index to h2_index + 1
+                        if h2_index < h2_size then
+                            if text.slice(h2_text, h2_index, 1) is "\n" then
+                                set h2_index to h2_index + 1
+                            end
                         end
+                    else if h2_char is "\n" then
+                        append("h2_fields", text.join(h2_parts, ""))
+                        append("h2_records", h2_fields)
+                        set h2_fields to []
+                        set h2_parts to []
+                        set h2_started to no
+                        set h2_index to h2_index + 1
+                    else
+                        append("h2_parts", h2_char)
+                        set h2_started to yes
+                        set h2_index to h2_index + 1
                     end
-                else if h2_char is "\n" then
-                    append("h2_fields", text.join(h2_parts, ""))
-                    append("h2_records", h2_fields)
-                    set h2_fields to []
-                    set h2_parts to []
-                    set h2_started to no
-                    set h2_index to h2_index + 1
-                else
-                    append("h2_parts", h2_char)
-                    set h2_started to yes
-                    set h2_index to h2_index + 1
                 end
             end
         end
@@ -1297,12 +1443,60 @@ module CsvInspector
 
     to raw_tail(h2_values)
         set h2_out to []
+        set h2_total to length(h2_values)
         set h2_index to 1
-        while h2_index < length(h2_values)
-            append("h2_out", h2_values[h2_index])
-            set h2_index to h2_index + 1
+        while h2_index < h2_total
+            set h2_stop to h2_index + LOOP_CHUNK
+            if h2_stop > h2_total then
+                set h2_stop to h2_total
+            end
+            while h2_index < h2_stop
+                append("h2_out", h2_values[h2_index])
+                set h2_index to h2_index + 1
+            end
         end
         give back h2_out
+    end
+
+    to build_data_row_keep(bd_row)
+        set ci_build_state.index to ci_build_state.index + 1
+        if ci_build_state.skip_header is yes and ci_build_state.index is 1 then
+            give back no
+        end
+        if ci_build_state.skip_blank is yes and CsvInspector.is_blank_row(bd_row) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to build_width_step(bw_acc, bw_row)
+        set bw_row_width to length(bw_row)
+        if bw_row_width > ci_build_state.width then
+            set ci_build_state.width to bw_row_width
+        end
+        give back bw_acc
+    end
+
+    to build_prepare_row(bp_row)
+        set ci_build_state.row_number to ci_build_state.row_number + 1
+        set bp_error to nothing
+        if ci_build_state.report_ragged is yes and length(bp_row) is not ci_build_state.width then
+            set bp_error to {row: ci_build_state.row_number, message: "ragged row has " + to_text(length(bp_row)) + " fields, expected " + to_text(ci_build_state.width)}
+        end
+        set bp_normalized to CsvInspector.normalize_row(bp_row, ci_build_state.width)
+        give back {row: bp_normalized, error: bp_error}
+    end
+
+    to build_prepared_row(bp_item)
+        give back bp_item.row
+    end
+
+    to build_prepared_has_error(bp_item)
+        give back bp_item.error is not nothing
+    end
+
+    to build_prepared_error(bp_item)
+        give back bp_item.error
     end
 
     to build_table_from_raw(h2_raw, h2_opts)
@@ -1311,28 +1505,20 @@ module CsvInspector
             give back h2_result
         end
         set h2_raw_headers to []
-        set h2_data to h2_raw
-        if h2_opts.has_header is yes then
-            set h2_raw_headers to h2_raw[0]
-            set h2_data to CsvInspector.raw_tail(h2_raw)
-        end
-        set h2_clean to []
-        for each h2_row in h2_data
-            if CsvInspector.is_blank_row(h2_row) is yes and h2_opts.skip_blank is yes then
-                set h2_row to h2_row
-            else
-                append("h2_clean", h2_row)
-            end
-        end
         set h2_width to 0
         if h2_opts.has_header is yes then
+            set h2_raw_headers to h2_raw[0]
             set h2_width to length(h2_raw_headers)
         end
-        for each h2_row in h2_clean
-            if length(h2_row) > h2_width then
-                set h2_width to length(h2_row)
-            end
-        end
+        set ci_build_state.index to 0
+        set ci_build_state.width to h2_width
+        set ci_build_state.skip_header to h2_opts.has_header
+        set ci_build_state.skip_blank to h2_opts.skip_blank
+        set ci_build_state.report_ragged to h2_opts.report_ragged
+        set ci_build_state.row_number to 0
+        set h2_data to filter(h2_raw, build_data_row_keep)
+        set h2_width_seen to reduce(h2_data, build_width_step, 0)
+        set h2_width to ci_build_state.width
         if h2_opts.has_header is no then
             set h2_raw_headers to []
             set h2_index to 0
@@ -1342,16 +1528,9 @@ module CsvInspector
             end
         end
         set h2_headers to CsvInspector.normalize_headers(h2_raw_headers, h2_width)
-        set h2_rows to []
-        set h2_errors to []
-        set h2_row_number to 0
-        for each h2_row in h2_clean
-            set h2_row_number to h2_row_number + 1
-            if h2_opts.report_ragged is yes and length(h2_row) is not h2_width then
-                append("h2_errors", {row: h2_row_number, message: "ragged row has " + to_text(length(h2_row)) + " fields, expected " + to_text(h2_width)})
-            end
-            append("h2_rows", CsvInspector.normalize_row(h2_row, h2_width))
-        end
+        set h2_prepared to map(h2_data, build_prepare_row)
+        set h2_rows to map(h2_prepared, build_prepared_row)
+        set h2_errors to map(filter(h2_prepared, build_prepared_has_error), build_prepared_error)
         set h2_result.headers to h2_headers
         set h2_result.rows to h2_rows
         set h2_result.errors to h2_errors
@@ -1413,13 +1592,23 @@ module CsvInspector
         if h2_start < 0 then
             set h2_start to 0
         end
+        set h2_total to length(h2_table.rows)
+        if h2_start > h2_total then
+            set h2_start to h2_total
+        end
         set h2_out to []
         set h2_index to 0
-        while h2_index < length(h2_table.rows)
-            if h2_index >= h2_start then
-                append("h2_out", h2_table.rows[h2_index])
+        while h2_index < h2_total
+            set h2_stop to h2_index + LOOP_CHUNK
+            if h2_stop > h2_total then
+                set h2_stop to h2_total
             end
-            set h2_index to h2_index + 1
+            while h2_index < h2_stop
+                if h2_index >= h2_start then
+                    append("h2_out", h2_table.rows[h2_index])
+                end
+                set h2_index to h2_index + 1
+            end
         end
         give back {headers: h2_table.headers, rows: h2_out}
     end
@@ -1446,34 +1635,54 @@ module CsvInspector
         end
         set h2_keyed to []
         set h2_row_index to 0
-        for each h2_row in h2_table.rows
-            set h2_key to ""
-            if h2_whole_row is yes then
-                set h2_key to json.stringify(h2_row)
-            else
-                set h2_key to CsvInspector.cell(h2_row, h2_index)
+        set h2_rows_total to length(h2_table.rows)
+        set h2_cursor to 0
+        while h2_cursor < h2_rows_total
+            set h2_cursor_stop to h2_cursor + LOOP_CHUNK
+            if h2_cursor_stop > h2_rows_total then
+                set h2_cursor_stop to h2_rows_total
             end
-            append("h2_keyed", {key: h2_key, index: h2_row_index})
-            set h2_row_index to h2_row_index + 1
+            while h2_cursor < h2_cursor_stop
+                set h2_row to h2_table.rows[h2_cursor]
+                set h2_key to ""
+                if h2_whole_row is yes then
+                    set h2_key to json.stringify(h2_row)
+                else
+                    set h2_key to CsvInspector.cell(h2_row, h2_index)
+                end
+                append("h2_keyed", {key: h2_key, index: h2_row_index})
+                set h2_row_index to h2_row_index + 1
+                set h2_cursor to h2_cursor + 1
+            end
         end
         set h2_ordered to sort(h2_keyed, "key")
         set h2_selected to []
         set h2_have_group to no
         set h2_group_key to ""
         set h2_group_min to 0
-        for each h2_item in h2_ordered
-            if h2_have_group is no then
-                set h2_group_key to h2_item.key
-                set h2_group_min to h2_item.index
-                set h2_have_group to yes
-            else if h2_item.key is h2_group_key then
-                if h2_item.index < h2_group_min then
+        set h2_ordered_total to length(h2_ordered)
+        set h2_cursor to 0
+        while h2_cursor < h2_ordered_total
+            set h2_cursor_stop to h2_cursor + LOOP_CHUNK
+            if h2_cursor_stop > h2_ordered_total then
+                set h2_cursor_stop to h2_ordered_total
+            end
+            while h2_cursor < h2_cursor_stop
+                set h2_item to h2_ordered[h2_cursor]
+                if h2_have_group is no then
+                    set h2_group_key to h2_item.key
+                    set h2_group_min to h2_item.index
+                    set h2_have_group to yes
+                else if h2_item.key is h2_group_key then
+                    if h2_item.index < h2_group_min then
+                        set h2_group_min to h2_item.index
+                    end
+                else
+                    append("h2_selected", h2_group_min)
+                    set h2_group_key to h2_item.key
                     set h2_group_min to h2_item.index
                 end
-            else
-                append("h2_selected", h2_group_min)
-                set h2_group_key to h2_item.key
-                set h2_group_min to h2_item.index
+                set h2_cursor to h2_cursor + 1
             end
         end
         if h2_have_group is yes then
@@ -1481,8 +1690,17 @@ module CsvInspector
         end
         set h2_selected to sort(h2_selected)
         set h2_out to []
-        for each h2_pick in h2_selected
-            append("h2_out", h2_table.rows[h2_pick])
+        set h2_selected_total to length(h2_selected)
+        set h2_cursor to 0
+        while h2_cursor < h2_selected_total
+            set h2_cursor_stop to h2_cursor + LOOP_CHUNK
+            if h2_cursor_stop > h2_selected_total then
+                set h2_cursor_stop to h2_selected_total
+            end
+            while h2_cursor < h2_cursor_stop
+                append("h2_out", h2_table.rows[h2_selected[h2_cursor]])
+                set h2_cursor to h2_cursor + 1
+            end
         end
         give back {headers: h2_table.headers, rows: h2_out}
     end
@@ -1530,8 +1748,21 @@ module CsvInspector
         if length(h2_text) is 0 then
             give back h2_text
         end
-        set h2_first to text.slice(h2_text, 0, 1)
-        if h2_first is "=" or h2_first is "+" or h2_first is "-" or h2_first is "@" or h2_first is "\t" or h2_first is "\r" then
+        set h2_dangerous to no
+        try
+            if regex.is_match(h2_text, "^[ \t\r\n\u000B\u000C\uFEFF]*[=+@-]") is yes then
+                set h2_dangerous to yes
+            end
+        catch error
+            set h2_first to text.slice(h2_text, 0, 1)
+            if h2_first is "=" or h2_first is "+" or h2_first is "-" or h2_first is "@" then
+                set h2_dangerous to yes
+            end
+        end
+        if starts_with(h2_text, "\t") or starts_with(h2_text, "\r") then
+            set h2_dangerous to yes
+        end
+        if h2_dangerous is yes then
             give back "'" + h2_text
         end
         give back h2_text
@@ -1557,10 +1788,10 @@ module CsvInspector
     end
 
     to render_csv_with_options(h2_table, h2_options)
-        set h2_sanitize to no
+        set h2_sanitize to yes
         if h2_options is not nothing then
-            if h2_options.sanitize_csv is yes then
-                set h2_sanitize to yes
+            if h2_options.sanitize_csv is no then
+                set h2_sanitize to no
             end
         end
         set h2_lines to []
@@ -1569,12 +1800,22 @@ module CsvInspector
             append("h2_header_cells", CsvInspector.csv_export_cell(h2_header, h2_sanitize))
         end
         append("h2_lines", text.join(h2_header_cells, ","))
-        for each h2_row in h2_table.rows
-            set h2_cells to []
-            for each h2_cell in h2_row
-                append("h2_cells", CsvInspector.csv_export_cell(h2_cell, h2_sanitize))
+        set h2_rows_total to length(h2_table.rows)
+        set h2_row_index to 0
+        while h2_row_index < h2_rows_total
+            set h2_row_stop to h2_row_index + LOOP_CHUNK
+            if h2_row_stop > h2_rows_total then
+                set h2_row_stop to h2_rows_total
             end
-            append("h2_lines", text.join(h2_cells, ","))
+            while h2_row_index < h2_row_stop
+                set h2_row to h2_table.rows[h2_row_index]
+                set h2_cells to []
+                for each h2_cell in h2_row
+                    append("h2_cells", CsvInspector.csv_export_cell(h2_cell, h2_sanitize))
+                end
+                append("h2_lines", text.join(h2_cells, ","))
+                set h2_row_index to h2_row_index + 1
+            end
         end
         give back text.join(h2_lines, "\n")
     end
@@ -1634,6 +1875,100 @@ module CsvInspector
     end
 
     // ---- crash-safe snapshots ---------------------------------------------
+    to snapshot_table(h2_table)
+        set h2_raw_headers to []
+        for each h2_header in h2_table.headers
+            append("h2_raw_headers", to_text(h2_header))
+        end
+        set h2_width to length(h2_raw_headers)
+        for each h2_row in h2_table.rows
+            if length(h2_row) > h2_width then
+                set h2_width to length(h2_row)
+            end
+        end
+        set h2_headers to CsvInspector.normalize_headers(h2_raw_headers, h2_width)
+        set h2_rows to []
+        for each h2_row in h2_table.rows
+            append("h2_rows", CsvInspector.normalize_row(h2_row, h2_width))
+        end
+        give back {headers: h2_headers, rows: h2_rows}
+    end
+
+    to snapshot_options(h2_options)
+        set h2_out to {}
+        if h2_options is nothing then
+            give back h2_out
+        end
+        if h2_options.filters is not nothing then
+            set h2_out.filters to h2_options.filters
+        end
+        if h2_options.delimiter is not nothing then
+            set h2_out.delimiter to h2_options.delimiter
+        end
+        if h2_options.has_header is not nothing then
+            set h2_out.has_header to h2_options.has_header
+        end
+        if h2_options.output is not nothing then
+            set h2_out.output to h2_options.output
+        end
+        if h2_options.count_only is not nothing then
+            set h2_out.count_only to h2_options.count_only
+        end
+        if h2_options.errors_only is not nothing then
+            set h2_out.errors_only to h2_options.errors_only
+        end
+        if h2_options.unique_column is not nothing then
+            set h2_out.unique_column to h2_options.unique_column
+        end
+        if h2_options.offset is not nothing then
+            set h2_out.offset to h2_options.offset
+        end
+        if h2_options.limit is not nothing then
+            set h2_out.limit to h2_options.limit
+        end
+        if h2_options.sort_column is not nothing then
+            set h2_out.sort_column to h2_options.sort_column
+        end
+        if h2_options.descending is not nothing then
+            set h2_out.descending to h2_options.descending
+        end
+        if h2_options.columns is not nothing then
+            set h2_out.columns to h2_options.columns
+        end
+        if h2_options.strict is not nothing then
+            set h2_out.strict to h2_options.strict
+        end
+        if h2_options.show_stats is not nothing then
+            set h2_out.show_stats to h2_options.show_stats
+        end
+        if h2_options.max_width is not nothing then
+            set h2_out.max_width to h2_options.max_width
+        end
+        if h2_options.sanitize_csv is not nothing then
+            set h2_out.sanitize_csv to h2_options.sanitize_csv
+        end
+        if h2_options.no_backup is not nothing then
+            set h2_out.no_backup to h2_options.no_backup
+        end
+        if h2_options.lock_timeout is not nothing then
+            set h2_out.lock_timeout to h2_options.lock_timeout
+        end
+        if h2_options.lock_poll is not nothing then
+            set h2_out.lock_poll to h2_options.lock_poll
+        end
+        give back h2_out
+    end
+
+    to backup_wanted(h2_options)
+        if h2_options is nothing then
+            give back yes
+        end
+        if h2_options.no_backup is yes then
+            give back no
+        end
+        give back yes
+    end
+
     to snapshot_payload(h2_table, h2_meta)
         set h2_source to ""
         set h2_delimiter to ","
@@ -1653,7 +1988,7 @@ module CsvInspector
                 set h2_saved_options to h2_meta.saved_options
             end
         end
-        set h2_table_payload to {headers: h2_table.headers, rows: h2_table.rows}
+        set h2_table_payload to CsvInspector.snapshot_table(h2_table)
         give back {version: SNAPSHOT_VERSION, app: APP_NAME, app_version: APP_VERSION, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), source: h2_source, source_hash: hash_sha256(json.stringify(h2_table_payload)), delimiter: h2_delimiter, has_header: h2_has_header, table: h2_table_payload, options: h2_saved_options}
     end
 
@@ -1677,9 +2012,53 @@ module CsvInspector
         give back h2_candidate
     end
 
+    to remove_file_quiet(h2_path)
+        if not is_text(h2_path) then
+            give back nothing
+        end
+        if trim(h2_path) is "" then
+            give back nothing
+        end
+        if files.exists(h2_path) is no then
+            give back nothing
+        end
+        try
+            files.delete(h2_path)
+        catch error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to unique_quarantine_path(h2_base)
+        if not is_text(h2_base) or trim(h2_base) is "" then
+            give back ""
+        end
+        if files.exists(h2_base) is no then
+            give back h2_base
+        end
+        set h2_now to time.now()
+        set h2_candidate to h2_base + "." + to_text(h2_now.nanoseconds)
+        set h2_counter to 0
+        while files.exists(h2_candidate) and h2_counter < 1000
+            set h2_counter to h2_counter + 1
+            set h2_candidate to h2_base + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter)
+        end
+        if files.exists(h2_candidate) then
+            give back ""
+        end
+        give back h2_candidate
+    end
+
     to save_snapshot(h2_path, h2_table, h2_meta)
         if not is_text(h2_path) or trim(h2_path) is "" then
             give back {ok: no, message: "no snapshot path given"}
+        end
+        set h2_make_backup to yes
+        if h2_meta is not nothing then
+            if h2_meta.backup is no then
+                set h2_make_backup to no
+            end
         end
         set h2_content to CsvInspector.format_snapshot(CsvInspector.snapshot_payload(h2_table, h2_meta))
         set h2_backup to h2_path + ".bak"
@@ -1689,14 +2068,18 @@ module CsvInspector
             give back {ok: no, message: "cannot choose a snapshot temporary path for " + h2_path}
         end
         try
-            if files.exists(h2_path) is yes then
-                set h2_old to files.read(h2_path)
-                files.write(h2_backup_temporary, h2_old)
-                files.rename(h2_backup_temporary, h2_backup)
+            if h2_make_backup is yes and files.exists(h2_path) is yes then
+                if CsvInspector.read_snapshot_file(h2_path).ok is yes then
+                    set h2_old to files.read(h2_path)
+                    files.write(h2_backup_temporary, h2_old)
+                    files.rename(h2_backup_temporary, h2_backup)
+                end
             end
             files.write(h2_temporary, h2_content)
             files.rename(h2_temporary, h2_path)
         catch error of Error h2_problem
+            CsvInspector.remove_file_quiet(h2_temporary)
+            CsvInspector.remove_file_quiet(h2_backup_temporary)
             give back {ok: no, message: "cannot write snapshot " + h2_path + ": " + h2_problem.message}
         end
         give back {ok: yes, message: ""}
@@ -1743,9 +2126,26 @@ module CsvInspector
         if not is_list(h2_payload.table.headers) or not is_list(h2_payload.table.rows) then
             give back no
         end
+        set h2_header_count to length(h2_payload.table.headers)
+        for each h2_header in h2_payload.table.headers
+            if not is_text(h2_header) then
+                give back no
+            end
+            if trim(h2_header) is "" then
+                give back no
+            end
+        end
         for each h2_row in h2_payload.table.rows
             if not is_list(h2_row) then
                 give back no
+            end
+            if length(h2_row) is not h2_header_count then
+                give back no
+            end
+            for each h2_cell in h2_row
+                if not is_text(h2_cell) then
+                    give back no
+                end
             end
         end
         give back yes
@@ -1827,10 +2227,28 @@ module CsvInspector
             give back no
         end
         set h2_body to text.slice(h2_first, 65, length(h2_first) - 65)
-        if contains(h2_body, "\"csv_inspector\"") or contains(h2_body, "\"table\"") or contains(h2_body, "\"version\"") then
-            give back yes
+        set h2_payload to nothing
+        try
+            set h2_payload to json.parse(h2_body)
+        catch error
+            give back no
         end
-        give back no
+        if is_record(h2_payload) is no then
+            give back no
+        end
+        if is_number(h2_payload.version) is no or h2_payload.version is not SNAPSHOT_VERSION then
+            give back no
+        end
+        if is_text(h2_payload.app) is no or h2_payload.app is not APP_NAME then
+            give back no
+        end
+        if is_record(h2_payload.table) is no then
+            give back no
+        end
+        if is_list(h2_payload.table.headers) is no or is_list(h2_payload.table.rows) is no then
+            give back no
+        end
+        give back yes
     end
 
     to quarantine_snapshot(h2_path)
@@ -1843,7 +2261,10 @@ module CsvInspector
         if CsvInspector.looks_like_snapshot(h2_path) is no then
             give back ""
         end
-        set h2_backup to h2_path + ".corrupt." + to_text(time.now().seconds)
+        set h2_backup to CsvInspector.unique_quarantine_path(h2_path + ".corrupt." + to_text(time.now().seconds))
+        if h2_backup is "" then
+            give back ""
+        end
         try
             files.rename(h2_path, h2_backup)
         catch error
@@ -2026,13 +2447,56 @@ module CsvInspector
         end
         set h2_payload to CsvInspector.lock_payload(h2_pid, h2_session)
         set h2_temporary to CsvInspector.unique_temp_path(h2_path, "lock")
+        if h2_temporary is "" then
+            give back {ok: no, acquired: no, stale: h2_stale, owner: h2_payload, message: "cannot choose a lock temporary path for " + h2_path}
+        end
         try
             files.write(h2_temporary, json.stringify(h2_payload) + "\n")
             files.rename(h2_temporary, h2_path)
         catch error of Error h2_problem
+            CsvInspector.remove_file_quiet(h2_temporary)
             give back {ok: no, acquired: no, stale: h2_stale, owner: h2_payload, message: "cannot write lock " + h2_path + ": " + h2_problem.message}
         end
         give back {ok: yes, acquired: yes, stale: h2_stale, owner: h2_payload, message: ""}
+    end
+
+    to acquire_lock_wait(h2_path, h2_pid, h2_session, h2_root, h2_timeout, h2_poll)
+        set h2_wait to CsvInspector.to_number_or(h2_timeout, 0)
+        if h2_wait <= 0 then
+            give back CsvInspector.acquire_lock(h2_path, h2_pid, h2_session, h2_root)
+        end
+        if h2_wait > MAX_LOCK_WAIT then
+            set h2_wait to MAX_LOCK_WAIT
+        end
+        set h2_interval to CsvInspector.to_number_or(h2_poll, 0.05)
+        if h2_interval <= 0 then
+            set h2_interval to 0.05
+        end
+        if h2_interval < MIN_LOCK_POLL then
+            set h2_interval to MIN_LOCK_POLL
+        end
+        set h2_attempts to math.floor(h2_wait / h2_interval)
+        if h2_attempts < 1 then
+            set h2_attempts to 1
+        end
+        if h2_attempts > MAX_LOCK_ATTEMPTS then
+            set h2_attempts to MAX_LOCK_ATTEMPTS
+            set h2_interval to h2_wait / h2_attempts
+        end
+        set h2_result to CsvInspector.acquire_lock(h2_path, h2_pid, h2_session, h2_root)
+        set h2_tries to 1
+        while h2_result.acquired is no and h2_tries < h2_attempts
+            if starts_with(to_text(h2_result.message), "cannot ") then
+                give back h2_result
+            end
+            time.sleep(h2_interval)
+            set h2_result to CsvInspector.acquire_lock(h2_path, h2_pid, h2_session, h2_root)
+            set h2_tries to h2_tries + 1
+        end
+        if h2_result.acquired is no and h2_result.ok is no then
+            set h2_result.message to h2_result.message + " (waited " + to_text(h2_wait) + "s)"
+        end
+        give back h2_result
     end
 
     to release_lock(h2_path, h2_pid)
@@ -2057,8 +2521,54 @@ module CsvInspector
         give back {ok: yes, message: ""}
     end
 
+    to count_keep_row(ck_row)
+        set ci_count_state.index to ci_count_state.index + 1
+        if ci_count_state.has_header is yes and ci_count_state.index is 1 then
+            give back no
+        end
+        give back not CsvInspector.is_blank_row(ck_row)
+    end
+
+    to plain_count_options(po_options)
+        if po_options.count_only is no then
+            give back no
+        end
+        if po_options.errors_only is yes then
+            give back no
+        end
+        if po_options.strict is yes then
+            give back no
+        end
+        if po_options.snapshot_save is not nothing then
+            give back no
+        end
+        if po_options.filters is not nothing and length(po_options.filters) > 0 then
+            give back no
+        end
+        if po_options.sort_column is not nothing or po_options.unique_column is not nothing then
+            give back no
+        end
+        if po_options.limit is not nothing or po_options.columns is not nothing then
+            give back no
+        end
+        if po_options.offset is not nothing and CsvInspector.to_number_or(po_options.offset, 0) > 0 then
+            give back no
+        end
+        give back yes
+    end
+
     // ---- command runner ----------------------------------------------------
     to run_cli(h2_arguments)
+        try
+            give back CsvInspector.run_cli_inner(h2_arguments)
+        catch error of Error h2_problem
+            set h2_failure to "unexpected failure: " + to_text(h2_problem.message)
+            console.error("Error: " + CsvInspector.escape_for_terminal(h2_failure))
+            give back {ok: no, message: h2_failure, output: ""}
+        end
+    end
+
+    to run_cli_inner(h2_arguments)
         set h2_parsed to CsvInspector.parse_arguments(h2_arguments)
         if h2_parsed.error is "help" then
             set h2_help_text to CsvInspector.usage()
@@ -2071,7 +2581,7 @@ module CsvInspector
             give back {ok: yes, message: "", output: h2_version_text}
         end
         if h2_parsed.error is not nothing then
-            console.error("Error: " + to_text(h2_parsed.error))
+            console.error("Error: " + CsvInspector.escape_for_terminal(h2_parsed.error))
             console.error(CsvInspector.usage())
             give back {ok: no, message: to_text(h2_parsed.error), output: ""}
         end
@@ -2084,11 +2594,11 @@ module CsvInspector
             set h2_input_path to h2_options.snapshot_load
             set h2_loaded to CsvInspector.load_or_recover_snapshot(h2_options.snapshot_load)
             if h2_loaded.ok is no then
-                console.error("Error: " + to_text(h2_loaded.message))
+                console.error("Error: " + CsvInspector.escape_for_terminal(h2_loaded.message))
                 give back {ok: no, message: h2_loaded.message, output: ""}
             end
             if h2_loaded.recovered is yes then
-                console.error("Warning: recovered snapshot after error: " + to_text(h2_loaded.message))
+                console.error("Warning: recovered snapshot after error: " + CsvInspector.escape_for_terminal(h2_loaded.message))
             end
             set h2_table to h2_loaded.table
             set h2_loaded_delimiter to h2_loaded.payload.delimiter
@@ -2114,13 +2624,33 @@ module CsvInspector
                 set h2_read_problem to h2_problem.message
             end
             if h2_read_problem is not nothing then
-                console.error("Error: cannot read " + to_text(h2_parsed.path) + ": " + to_text(h2_read_problem))
-                give back {ok: no, message: "cannot read " + to_text(h2_parsed.path) + ": " + to_text(h2_read_problem), output: ""}
+                set h2_read_message to "cannot read " + to_text(h2_parsed.path) + ": " + to_text(h2_read_problem)
+                console.error("Error: " + CsvInspector.escape_for_terminal(h2_read_message))
+                give back {ok: no, message: CsvInspector.escape_for_terminal(h2_read_message), output: ""}
+            end
+            if CsvInspector.plain_count_options(h2_options) is yes then
+                set ci_count_body to h2_text
+                set ci_count_delimiter to CsvInspector.resolve_delimiter(h2_options.delimiter)
+                if ci_count_delimiter is "auto" then
+                    set ci_count_delimiter to CsvInspector.detect_delimiter(ci_count_body)
+                end
+                set ci_count_raw to []
+                try
+                    set ci_count_raw to CsvInspector.parse_raw_text(ci_count_body, ci_count_delimiter)
+                catch error
+                    set ci_count_raw to []
+                end
+                set ci_count_state.index to 0
+                set ci_count_state.has_header to h2_options.has_header
+                set ci_count_clean to filter(ci_count_raw, count_keep_row)
+                set ci_count_text to to_text(length(ci_count_clean))
+                say ci_count_text
+                give back {ok: yes, message: "", output: ci_count_text}
             end
             set h2_parsed_table to CsvInspector.parse_with_options(h2_text, h2_options)
             if h2_parsed_table.ok is no then
                 for each h2_error in h2_parsed_table.errors
-                    console.error("Error: row " + to_text(h2_error.row) + ": " + to_text(h2_error.message))
+                    console.error("Error: row " + CsvInspector.escape_for_terminal(h2_error.row) + ": " + CsvInspector.escape_for_terminal(h2_error.message))
                 end
                 give back {ok: no, message: h2_parsed_table.message, output: ""}
             end
@@ -2128,6 +2658,8 @@ module CsvInspector
             set h2_errors to h2_parsed_table.errors
             set h2_meta to {source: h2_parsed.path, delimiter: h2_parsed_table.delimiter, has_header: h2_options.has_header, saved_options: {}}
         end
+        set h2_meta.saved_options to CsvInspector.snapshot_options(h2_options)
+        set h2_meta.backup to CsvInspector.backup_wanted(h2_options)
         if h2_options.snapshot_save is not nothing then
             set h2_lock_path to h2_options.lock_path
             if h2_lock_path is nothing then
@@ -2151,9 +2683,9 @@ module CsvInspector
             end
             set h2_pid to CsvInspector.current_pid()
             if h2_options.use_lock is yes then
-                set h2_acquired to CsvInspector.acquire_lock(h2_lock_path, h2_pid, CsvInspector.new_session(h2_pid), "/proc")
+                set h2_acquired to CsvInspector.acquire_lock_wait(h2_lock_path, h2_pid, CsvInspector.new_session(h2_pid), "/proc", h2_options.lock_timeout, h2_options.lock_poll)
                 if h2_acquired.acquired is no then
-                    console.error("Error: " + to_text(h2_acquired.message))
+                    console.error("Error: " + CsvInspector.escape_for_terminal(h2_acquired.message))
                     give back {ok: no, message: h2_acquired.message, output: ""}
                 end
             end
@@ -2161,11 +2693,11 @@ module CsvInspector
             if h2_options.use_lock is yes then
                 set h2_released to CsvInspector.release_lock(h2_lock_path, h2_pid)
                 if h2_released.ok is no then
-                    console.error("Warning: " + to_text(h2_released.message))
+                    console.error("Warning: " + CsvInspector.escape_for_terminal(h2_released.message))
                 end
             end
             if h2_saved.ok is no then
-                console.error("Error: " + to_text(h2_saved.message))
+                console.error("Error: " + CsvInspector.escape_for_terminal(h2_saved.message))
                 give back {ok: no, message: h2_saved.message, output: ""}
             end
         end

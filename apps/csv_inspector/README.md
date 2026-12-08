@@ -40,6 +40,10 @@ be loaded without a CSV path. Use `--` before a filename that starts with `-`.
 | `--load FILE` | Read a snapshot instead of a CSV file. |
 | `--lock FILE` | Lock path used while saving (default `FILE.lock`). |
 | `--no-lock` | Skip the cooperative lock when saving. |
+| `--lock-timeout s` | Wait up to `s` seconds for the save lock (default 0). |
+| `--lock-poll s` | Seconds between lock attempts while waiting (default 0.05). |
+| `--no-backup` | Keep the existing `FILE.bak` instead of rotating in the current snapshot. |
+| `--backup` | Re-enable backup rotation (the default). |
 | `--help` | Print usage. |
 | `--version` | Print the application version. |
 
@@ -81,22 +85,30 @@ for a single-column file.
 
 ## Snapshots and persistence
 
-`--save FILE` serializes the parsed table as JSON, prefixes it with a SHA-256
-checksum, writes a unique temporary file (PID, time, and counter), and renames
-it over `FILE`. Before replacing an existing snapshot, the previous content is
-copied to `FILE.bak` through its own unique temporary file. The writer never
-reuses a fixed `FILE.tmp` name, so a planted symlink at that name is not
-followed, and an existing candidate path is skipped rather than overwritten.
+`--save FILE` normalizes the table to a rectangular text shape, serializes it as
+JSON, prefixes it with a SHA-256 checksum, writes a unique temporary file (PID,
+time, and counter), and renames it over `FILE`. Before replacing an existing
+snapshot, the previous content is copied to `FILE.bak` through its own unique
+temporary file only when the existing main file is itself a valid snapshot, so a
+corrupt main file cannot overwrite the last known-good backup. `--no-backup`
+keeps an existing backup untouched, and a failed save removes its temporary
+files instead of leaving debris. The writer never reuses a fixed `FILE.tmp`
+name, so a planted symlink at that name is not followed, and an existing
+candidate path is skipped rather than overwritten.
 
 On load, the checksum, version, application name, table shape, `source_hash`,
-and trailing-data rules are validated. If the main file is corrupt, it is
-quarantined as `FILE.corrupt.<epoch>`, `FILE.bak` is tried, and a warning is
+and trailing-data rules are validated. Headers must be non-blank text, every row
+must be a list of text cells whose width matches the header count, and rows that
+are not rectangular are rejected before rendering. If the main file is corrupt,
+it is quarantined as `FILE.corrupt.<epoch>` (with nanosecond and counter
+suffixes when that name is already taken), `FILE.bak` is tried, and a warning is
 printed when the backup is used. A missing main file also falls back to
 `FILE.bak`. Only files that look like snapshots (64 hex characters, a space, and
 a snapshot-shaped body) are quarantined; `--load` never renames an arbitrary
-non-snapshot file. Snapshots preserve headers, rows, source path, delimiter, and
-header mode. The checksum is an unkeyed SHA-256: it detects accidental
-corruption but not deliberate forgery (see the ledger).
+non-snapshot file. Snapshots preserve headers, rows, source path, delimiter,
+header mode, and a JSON summary of the options used to create them. The checksum
+is an unkeyed SHA-256: it detects accidental corruption but not deliberate
+forgery (see the ledger).
 
 Because Redblue exposes no `fsync`, the final rename is atomic with respect to
 other processes but cannot be forced to stable storage before the command
@@ -109,9 +121,11 @@ Saving uses a cooperative single-writer lock (default `SNAPSHOT.lock`). The lock
 records the owner PID, session, start time, application, and version. A second
 writer fails with a clear diagnostic while the owner is alive; a stale owner is
 reclaimed. `--lock FILE` overrides the path and `--no-lock` disables locking.
-The lock path must not alias the snapshot, its `.bak`, or the input/source path,
-and a failed release prints a warning. Lock files are written through a unique
-temporary file and renamed into place.
+`--lock-timeout` and `--lock-poll` retry acquisition for a bounded time before
+reporting the live owner. The lock path must not alias the snapshot, its `.bak`,
+or the input/source path, and a failed release prints a warning. Lock files are
+written through a unique temporary file and renamed into place; a failed lock or
+snapshot rename removes its temporary file.
 
 Redblue has no advisory file lock, atomic exclusive-create, thread, or select
 API, so a race remains between the stale-owner check and the rename. The
@@ -147,7 +161,11 @@ headers, 3,000-row sorting, 30,000-row unique reduction, whole-row separator
 collisions, space delimiters, fractional limits, non-text parsing, formula
 sanitization, non-snapshot load preservation, symlinked temp resistance, lock
 aliasing rejection, source-hash verification, and output assertions for CLI
-paths.
+paths. The slice 3 suite adds snapshot normalization and rectangular-shape
+validation, last-known-good backup preservation, `--no-backup` behavior, unique
+quarantine names, temporary-file cleanup after failed saves and locks, bounded
+lock waiting with stale reclamation, snapshot option metadata, and CLI coverage
+for the new flags.
 
 ## Redblue core limitations
 

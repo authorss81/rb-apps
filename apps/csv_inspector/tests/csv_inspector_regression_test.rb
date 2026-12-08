@@ -99,22 +99,24 @@ test "regression: delimiter space and fractional limits are honored"
     expect CsvInspector.inspect_text("v\n1\n", {limit: 2.9}) to be "v\n-\n1"
 end
 
-test "regression: csv export neutralizes spreadsheet formulas on request"
+test "regression: csv export neutralizes spreadsheet formulas by default"
     import CsvInspector
-    set table to {headers: ["a"], rows: [["=1+1"], ["+1"], ["-1"], ["@x"], ["\t=1"], ["\r=1"], ["safe"]]}
+    set table to {headers: ["a"], rows: [["=1+1"], ["+1"], ["-1"], ["@x"], ["\t=1"], ["\r=1"], ["\uFEFF=1"], ["safe"]]}
     set raw to CsvInspector.render_csv(table)
-    expect contains(raw, "'=1+1") to be no
-    set safe to CsvInspector.render_csv_with_options(table, {sanitize_csv: yes})
-    expect contains(safe, "'=1+1") to be yes
-    expect contains(safe, "'+1") to be yes
-    expect contains(safe, "'-1") to be yes
-    expect contains(safe, "'@x") to be yes
-    expect contains(safe, "'\t=1") to be yes
-    expect contains(safe, "'\r=1") to be yes
-    expect contains(safe, "\nsafe") to be yes
+    expect contains(raw, "'=1+1") to be yes
+    expect contains(raw, "'+1") to be yes
+    expect contains(raw, "'-1") to be yes
+    expect contains(raw, "'@x") to be yes
+    expect contains(raw, "'\t=1") to be yes
+    expect contains(raw, "'\r=1") to be yes
+    expect contains(raw, "'\uFEFF=1") to be yes
+    expect contains(raw, "\nsafe") to be yes
+    set unsafe to CsvInspector.render_csv_with_options(table, {sanitize_csv: no})
+    expect contains(unsafe, "'=1+1") to be no
+    expect contains(unsafe, "\n=1+1") to be yes
 end
 
-test "regression: run_cli exports sanitized csv on request"
+test "regression: run_cli sanitizes csv by default and can opt out"
     import CsvInspector
     set path to "tests/csv_inspector_regression_formula.csv"
     if files.exists(path) then
@@ -126,7 +128,11 @@ test "regression: run_cli exports sanitized csv on request"
     expect contains(exported.output, "'=1+1") to be yes
     set plain to CsvInspector.run_cli([path, "--output", "csv"])
     expect plain.ok to be yes
-    expect contains(plain.output, "'=1+1") to be no
+    expect contains(plain.output, "'=1+1") to be yes
+    set unsafe to CsvInspector.run_cli([path, "--no-sanitize-csv", "--output", "csv"])
+    expect unsafe.ok to be yes
+    expect contains(unsafe.output, "'=1+1") to be no
+    expect contains(unsafe.output, "\n=1+1") to be yes
     files.delete(path)
 end
 

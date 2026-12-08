@@ -225,7 +225,7 @@ test "hardening: snapshot backup recovers a corrupt main file and quarantines it
     expect CsvInspector.save_snapshot(path, first, {}).ok to be yes
     expect CsvInspector.save_snapshot(path, second, {}).ok to be yes
     expect files.exists(path + ".bak") to be yes
-    set corrupt to "0000000000000000000000000000000000000000000000000000000000000000 {\"app\": \"csv_inspector\", \"table\": {}}\n"
+    set corrupt to "0000000000000000000000000000000000000000000000000000000000000000 {\"version\": 1, \"app\": \"csv_inspector\", \"table\": {\"headers\": [\"a\", \"b\"], \"rows\": [[\"9\", \"9\"]]}}\n"
     files.write(path, corrupt)
     set loaded to CsvInspector.load_or_recover_snapshot(path)
     expect loaded.ok to be yes
