@@ -1,1 +1,1 @@
-ignored output
+out
