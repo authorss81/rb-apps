@@ -1,4 +1,77 @@
 module ApiRequests
+    constant MAX_REQUEST_RETRIES to 10
+    constant MAX_REQUEST_RETRY_DELAY to 60
+    constant MAX_SUITE_FILE_BYTES to 8388608
+    constant MAX_SUITE_REQUESTS to 100000
+    to code_unit(code_value)
+        if is_number(code_value) is no then
+            give back 0
+        end
+        give back math.floor(code_value)
+    end
+    to utf8_codepoint(uc_value)
+        set uc_bytes to bytes.from_text(to_text(uc_value))
+        set uc_count to length(uc_bytes)
+        if uc_count <= 0 then
+            give back 0
+        end
+        if uc_count is 1 then
+            give back uc_bytes[0]
+        end
+        if uc_count is 2 then
+            give back uc_bytes[0] % 32 * 64 + uc_bytes[1] % 64
+        end
+        if uc_count is 3 then
+            give back uc_bytes[0] % 16 * 4096 + uc_bytes[1] % 64 * 64 + uc_bytes[2] % 64
+        end
+        if uc_count is 4 then
+            give back uc_bytes[0] % 8 * 262144 + uc_bytes[1] % 64 * 4096 + uc_bytes[2] % 64 * 64 + uc_bytes[3] % 64
+        end
+        give back 0
+    end
+    to unsafe_url_codepoint(uc_value)
+        set uu_code to code_unit(uc_value)
+        if uu_code <= 32 then
+            give back yes
+        end
+        if uu_code is 127 then
+            give back yes
+        end
+        if uu_code >= 128 and uu_code <= 159 then
+            give back yes
+        end
+        if uu_code is 173 or uu_code is 1564 then
+            give back yes
+        end
+        if uu_code >= 8203 and uu_code <= 8207 then
+            give back yes
+        end
+        if uu_code >= 8232 and uu_code <= 8238 then
+            give back yes
+        end
+        if uu_code >= 8288 and uu_code <= 8297 then
+            give back yes
+        end
+        if uu_code is 65279 then
+            give back yes
+        end
+        if uu_code >= 65529 and uu_code <= 65531 then
+            give back yes
+        end
+        give back no
+    end
+    to url_has_forbidden_characters(uh_value)
+        set uh_source to to_text(uh_value)
+        set uh_index to 0
+        while uh_index < length(uh_source)
+            set uh_char to text.slice(uh_source, uh_index, 1)
+            if unsafe_url_codepoint(utf8_codepoint(uh_char)) is yes then
+                give back yes
+            end
+            set uh_index to uh_index + 1
+        end
+        give back no
+    end
     to normalize_method(rm_method)
         if rm_method is nothing then
             give back "GET"
@@ -21,6 +94,25 @@ module ApiRequests
         end
         give back to_text(rb_body)
     end
+    to clamp_request_retries(cr_value)
+        set cr_number to code_unit(cr_value)
+        if cr_number < 0 then
+            give back 0
+        end
+        if cr_number > MAX_REQUEST_RETRIES then
+            give back MAX_REQUEST_RETRIES
+        end
+        give back cr_number
+    end
+    to clamp_request_retry_delay(crd_value)
+        if crd_value < 0 then
+            give back 0
+        end
+        if crd_value > MAX_REQUEST_RETRY_DELAY then
+            give back MAX_REQUEST_RETRY_DELAY
+        end
+        give back crd_value
+    end
     to optional_count(oc_value, oc_label, oc_index)
         if oc_value is nothing then
             give back {ok: yes, value: nothing, error: nothing}
@@ -30,10 +122,16 @@ module ApiRequests
             if oc_number < 0 then
                 give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " must not be negative"}
             end
-            give back {ok: yes, value: oc_number, error: nothing}
+            give back {ok: yes, value: clamp_request_retries(oc_number), error: nothing}
         end
         if is_text(oc_value) and regex.is_match(trim(oc_value), "^[0-9]+$") then
-            give back {ok: yes, value: to_number(trim(oc_value)), error: nothing}
+            set oc_number to nothing
+            try
+                set oc_number to to_number(trim(oc_value))
+            catch oc_error
+                give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " is too large"}
+            end
+            give back {ok: yes, value: clamp_request_retries(oc_number), error: nothing}
         end
         give back {ok: no, value: nothing, error: "request " + to_text(oc_index) + " " + oc_label + " must be a whole number"}
     end
@@ -45,10 +143,16 @@ module ApiRequests
             if od_value < 0 then
                 give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " must not be negative"}
             end
-            give back {ok: yes, value: od_value, error: nothing}
+            give back {ok: yes, value: clamp_request_retry_delay(od_value), error: nothing}
         end
         if is_text(od_value) and regex.is_match(trim(od_value), "^[0-9]+(\\.[0-9]+)?$") then
-            give back {ok: yes, value: to_number(trim(od_value)), error: nothing}
+            set od_number to nothing
+            try
+                set od_number to to_number(trim(od_value))
+            catch od_error
+                give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " is too large"}
+            end
+            give back {ok: yes, value: clamp_request_retry_delay(od_number), error: nothing}
         end
         give back {ok: no, value: nothing, error: "request " + to_text(od_index) + " " + od_label + " must be a number"}
     end
@@ -87,12 +191,12 @@ module ApiRequests
         if is_text(vu_value) is no then
             give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must be text"}
         end
-        set vu_url to trim(vu_value)
+        if url_has_forbidden_characters(vu_value) is yes then
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must not contain whitespace or control characters"}
+        end
+        set vu_url to vu_value
         if vu_url is "" then
             give back {ok: no, url: "", error: "request " + to_text(vu_index) + " has an empty URL"}
-        end
-        if regex.is_match(vu_url, "[\\x00-\\x20\\x7F]") then
-            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must not contain whitespace or control characters"}
         end
         set vu_lower to lowercase(vu_url)
         set vu_rest to ""
@@ -182,7 +286,35 @@ module ApiRequests
         end
         give back {ok: yes, request: {id: pr_id, name: pr_name, method: pr_method, url: pr_url, body: pr_body, assertions: pr_assertions, tags: pr_tags_parsed.tags, retries: pr_retries_parsed.value, retry_delay: pr_delay_parsed.value}, error: nothing}
     end
-    to parse_suite(ps_raw)
+    to request_matches_selector(rms_request, rms_filter_text, rms_tag_text)
+        if is_record(rms_request) is no then
+            give back no
+        end
+        set rms_filter to lowercase(trim(to_text(rms_filter_text)))
+        set rms_tag to lowercase(trim(to_text(rms_tag_text)))
+        if rms_filter is not "" then
+            set rms_haystack to lowercase(to_text(rms_request.name) + " " + to_text(rms_request.url))
+            if contains(rms_haystack, rms_filter) is no then
+                give back no
+            end
+        end
+        if rms_tag is not "" then
+            set rms_tags to rms_request.tags
+            set rms_found to no
+            if is_list(rms_tags) then
+                for each rms_item in rms_tags
+                    if lowercase(trim(to_text(rms_item))) is rms_tag then
+                        set rms_found to yes
+                    end
+                end
+            end
+            if rms_found is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to parse_suite_limited(ps_raw, ps_max, ps_filter, ps_tag, ps_prefilter)
         set ps_name to "api_tester"
         set ps_source to nothing
         if is_list(ps_raw) then
@@ -205,32 +337,86 @@ module ApiRequests
         if is_list(ps_source) is no then
             give back {ok: no, suite: nothing, error: "suite requests must be a list"}
         end
+        if length(ps_source) > MAX_SUITE_REQUESTS then
+            give back {ok: no, suite: nothing, error: "suite has too many requests: " + to_text(length(ps_source)) + " (max " + to_text(MAX_SUITE_REQUESTS) + ")"}
+        end
+        set ps_limit to 0
+        if is_number(ps_max) then
+            set ps_limit to math.floor(ps_max)
+            if ps_limit < 0 then
+                set ps_limit to 0
+            end
+        end
         set ps_requests to []
+        set ps_filtered_out to 0
+        set ps_limited_out to 0
+        set ps_truncated to no
+        set ps_scanned to 0
         set ps_i to 0
         while ps_i < length(ps_source)
+            set ps_scanned to ps_scanned + 1
             set ps_parsed to parse_request(ps_source[ps_i], ps_i + 1)
             if ps_parsed.ok is no then
                 give back {ok: no, suite: nothing, error: ps_parsed.error}
             end
-            append("ps_requests", ps_parsed.request)
+            if ps_prefilter is yes then
+                if request_matches_selector(ps_parsed.request, ps_filter, ps_tag) is no then
+                    set ps_filtered_out to ps_filtered_out + 1
+                else if ps_limit > 0 and length(ps_requests) >= ps_limit then
+                    set ps_limited_out to ps_limited_out + 1
+                    set ps_truncated to yes
+                else
+                    append("ps_requests", ps_parsed.request)
+                end
+            else
+                append("ps_requests", ps_parsed.request)
+            end
             set ps_i to ps_i + 1
         end
-        give back {ok: yes, suite: {name: ps_name, requests: ps_requests}, error: nothing}
+        set ps_suite to {name: ps_name, requests: ps_requests}
+        if ps_prefilter is yes then
+            set ps_suite.prefiltered to yes
+            set ps_suite.scanned to ps_scanned
+            set ps_suite.filtered_out to ps_filtered_out
+            set ps_suite.limited_out to ps_limited_out
+            set ps_suite.truncated to ps_truncated
+        end
+        give back {ok: yes, suite: ps_suite, error: nothing}
+    end
+    to parse_suite(ps_raw)
+        give back parse_suite_limited(ps_raw, 0, "", "", no)
+    end
+    to load_suite_raw(lsr_path)
+        set lsr_text to ""
+        try
+            set lsr_text to files.read(lsr_path)
+        catch lsr_read_error
+            give back {ok: no, raw: nothing, error: "cannot read suite: " + to_text(lsr_read_error)}
+        end
+        if length(bytes.from_text(lsr_text)) > MAX_SUITE_FILE_BYTES then
+            give back {ok: no, raw: nothing, error: "suite file is too large: " + to_text(length(bytes.from_text(lsr_text))) + " bytes (max " + to_text(MAX_SUITE_FILE_BYTES) + ")"}
+        end
+        set lsr_raw to nothing
+        try
+            set lsr_raw to json.parse(request_text_without_bom(lsr_text))
+        catch lsr_json_error
+            give back {ok: no, raw: nothing, error: "cannot parse suite JSON: " + to_text(lsr_json_error)}
+        end
+        give back {ok: yes, raw: lsr_raw, error: nothing}
     end
     to load_suite(ls_path)
-        set ls_text to ""
-        try
-            set ls_text to files.read(ls_path)
-        catch ls_read_error
-            give back {ok: no, suite: nothing, error: "cannot read suite: " + to_text(ls_read_error)}
+        set ls_loaded to load_suite_raw(ls_path)
+        if ls_loaded.ok is no then
+            give back {ok: no, suite: nothing, error: ls_loaded.error}
         end
-        set ls_raw to nothing
-        try
-            set ls_raw to json.parse(request_text_without_bom(ls_text))
-        catch ls_json_error
-            give back {ok: no, suite: nothing, error: "cannot parse suite JSON: " + to_text(ls_json_error)}
+        give back parse_suite(ls_loaded.raw)
+    end
+    to load_suite_limited(ls_path, ls_max, ls_filter, ls_tag)
+        set lsl_loaded to load_suite_raw(ls_path)
+        if lsl_loaded.ok is no then
+            give back {ok: no, suite: nothing, error: lsl_loaded.error}
         end
-        give back parse_suite(ls_raw)
+        give back parse_suite_limited(lsl_loaded.raw, ls_max, ls_filter, ls_tag, yes)
     end
     to default_transport(dt_request)
         try

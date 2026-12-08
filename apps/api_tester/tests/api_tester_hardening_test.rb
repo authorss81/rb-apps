@@ -519,13 +519,20 @@ test "state: oversized history files and lines are rejected"
     set long_line to text.pad("", 70000, "x")
     files.write(path, long_line + "\n")
     set too_long to ApiState.load_history(path)
-    expect too_long.ok to be no
-    expect contains(too_long.error, "exceeds") to be yes
+    expect too_long.ok to be yes
+    expect too_long.valid to be 0
+    expect too_long.invalid to be 1
     set before_length to length(files.read(path))
     set entry to ApiState.history_entry({name: "demo", requests: [{name: "one", ok: yes, passed: 1, failed: 0}], ok: yes}, 1)
     set appended to ApiState.append_history(path, entry, 10)
-    expect appended.ok to be no
-    expect length(files.read(path)) to be before_length
+    expect appended.ok to be yes
+    expect appended.appended to be yes
+    expect appended.repaired to be 1
+    expect length(files.read(path)) < before_length to be yes
+    set after_append to ApiState.load_history(path)
+    expect after_append.ok to be yes
+    expect after_append.valid to be 1
+    expect after_append.invalid to be 0
     set chunks to []
     set chunk_index to 0
     while chunk_index < 9

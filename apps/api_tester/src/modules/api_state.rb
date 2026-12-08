@@ -7,6 +7,7 @@ constant MAX_HISTORY_LIMIT to 5000
 constant MAX_HISTORY_FILE_LINES to 10000
 constant MAX_HISTORY_LINE_BYTES to 65536
 constant MAX_STATE_FILE_BYTES to 8388608
+constant MAX_HISTORY_READ_BYTES to 8650752
 to as_text(at_value)
     if at_value is nothing then
         give back ""
@@ -18,6 +19,21 @@ to as_blank(ab_value)
         give back yes
     end
     give back trim(ab_value) is ""
+end
+to as_list_slice(als_items, als_start, als_count)
+    set als_out to []
+    if is_list(als_items) is no then
+        give back als_out
+    end
+    set als_i to als_start
+    set als_end to als_start + als_count
+    while als_i < als_end and als_i < length(als_items)
+        if als_i >= 0 then
+            append("als_out", als_items[als_i])
+        end
+        set als_i to als_i + 1
+    end
+    give back als_out
 end
 to as_record_get(arg_record, arg_name, arg_fallback)
     if is_record(arg_record) is no then
@@ -70,6 +86,22 @@ to as_clamp(ac_value, ac_low, ac_high)
         give back ac_high
     end
     give back ac_value
+end
+to current_pid()
+    try
+        set cp_stat to files.read("/proc/self/stat")
+        for each cp_word in text.split(cp_stat, " ")
+            if cp_word is not "" then
+                set cp_pid to as_number_or(cp_word, 0)
+                if cp_pid > 0 then
+                    give back cp_pid
+                end
+            end
+        end
+    catch cp_error
+        give back 0
+    end
+    give back 0
 end
 to normalize_path(np_path)
     if is_text(np_path) is no then
@@ -156,9 +188,9 @@ to atomic_write(aw_path, aw_content, aw_label)
         give back {ok: no, path: "", backup: "", error: "no " + as_text(aw_label) + " path given"}
     end
     set aw_text to as_text(aw_content)
-    set aw_temporary to aw_path + ".tmp"
+    set aw_temporary to aw_path + ".tmp." + to_text(time.now().seconds) + "." + to_text(current_pid())
     set aw_backup to aw_path + BACKUP_SUFFIX
-    set aw_backup_temporary to aw_backup + ".tmp"
+    set aw_backup_temporary to aw_backup + ".tmp." + to_text(time.now().seconds) + "." + to_text(current_pid())
     try
         if files.exists(aw_path) is yes then
             set aw_current to files.read(aw_path)
@@ -174,25 +206,28 @@ to atomic_write(aw_path, aw_content, aw_label)
     end
     give back {ok: yes, path: aw_path, backup: aw_backup, error: nothing}
 end
-to read_text_file(rtf_path)
-    if is_text(rtf_path) is no then
+to read_text_file_limited(rtl_path, rtl_limit)
+    if is_text(rtl_path) is no then
         give back {ok: no, text: "", error: "no file path given"}
     end
-    if trim(rtf_path) is "" then
+    if trim(rtl_path) is "" then
         give back {ok: no, text: "", error: "no file path given"}
     end
-    if files.exists(rtf_path) is no then
-        give back {ok: no, text: "", error: "file not found: " + rtf_path}
+    if files.exists(rtl_path) is no then
+        give back {ok: no, text: "", error: "file not found: " + rtl_path}
     end
     try
-        set rtf_text to files.read(rtf_path)
-        if length(bytes.from_text(rtf_text)) > MAX_STATE_FILE_BYTES then
-            give back {ok: no, text: "", error: "file is too large: " + rtf_path}
+        set rtl_text to files.read(rtl_path)
+        if length(bytes.from_text(rtl_text)) > rtl_limit then
+            give back {ok: no, text: "", error: "file is too large: " + rtl_path}
         end
-        give back {ok: yes, text: rtf_text, error: nothing}
-    catch error of Error rtf_problem
-        give back {ok: no, text: "", error: "cannot read " + rtf_path + ": " + as_text(rtf_problem.message)}
+        give back {ok: yes, text: rtl_text, error: nothing}
+    catch error of Error rtl_problem
+        give back {ok: no, text: "", error: "cannot read " + rtl_path + ": " + as_text(rtl_problem.message)}
     end
+end
+to read_text_file(rtf_path)
+    give back read_text_file_limited(rtf_path, MAX_STATE_FILE_BYTES)
 end
 to strip_bom(sb_text)
     if is_text(sb_text) is no then
@@ -231,6 +266,30 @@ to save_baseline(svb_path, svb_report)
     set svb_content to json.stringify(svb_report) + "\n"
     give back atomic_write(svb_path, svb_content, "baseline")
 end
+to validate_report_structure(vr_report)
+    if is_record(vr_report) is no then
+        give back {ok: no, error: "report is not a JSON object"}
+    end
+    if is_text(as_record_get(vr_report, "name", "")) is no then
+        give back {ok: no, error: "report name must be text"}
+    end
+    set vr_ok to as_record_get(vr_report, "ok", yes)
+    if vr_ok is not yes and vr_ok is not no then
+        give back {ok: no, error: "report ok must be a boolean"}
+    end
+    set vr_requests to as_record_get(vr_report, "requests", [])
+    if is_list(vr_requests) is no then
+        give back {ok: no, error: "report requests must be a list"}
+    end
+    set vr_index to 0
+    for each vr_entry in vr_requests
+        if is_record(vr_entry) is no then
+            give back {ok: no, error: "report request " + to_text(vr_index + 1) + " must be an object"}
+        end
+        set vr_index to vr_index + 1
+    end
+    give back {ok: yes, error: nothing}
+end
 to load_report(lr_path)
     set lr_loaded to read_text_file(lr_path)
     if lr_loaded.ok is no then
@@ -244,6 +303,10 @@ to load_report(lr_path)
     end
     if is_record(lr_parsed) is no then
         give back {ok: no, report: nothing, error: "report is not a JSON object"}
+    end
+    set lr_valid to validate_report_structure(lr_parsed)
+    if lr_valid.ok is no then
+        give back {ok: no, report: nothing, error: "report has an invalid structure: " + lr_valid.error}
     end
     give back {ok: yes, report: lr_parsed, error: nothing}
 end
@@ -265,33 +328,299 @@ to quarantine(qt_path)
     end
     give back qt_backup
 end
+to restore_report(rsr_path, rsr_report, rsr_label)
+    set rsr_content to json.stringify(rsr_report) + "\n"
+    give back atomic_write(rsr_path, rsr_content, rsr_label)
+end
 to recover_report(rr_path)
     if is_text(rr_path) is no then
-        give back {ok: no, report: nothing, backup: "", backup_used: no, recovered: no, fresh: no, error: "no report path given"}
+        give back {ok: no, report: nothing, backup: "", backup_used: no, recovered: no, restored: no, fresh: no, error: "no report path given"}
     end
     if trim(rr_path) is "" then
-        give back {ok: no, report: nothing, backup: "", backup_used: no, recovered: no, fresh: no, error: "no report path given"}
+        give back {ok: no, report: nothing, backup: "", backup_used: no, recovered: no, restored: no, fresh: no, error: "no report path given"}
     end
     set rr_backup_path to rr_path + BACKUP_SUFFIX
     if files.exists(rr_path) is no then
         if files.exists(rr_backup_path) is yes then
             set rr_backup_loaded to load_report(rr_backup_path)
             if rr_backup_loaded.ok is yes then
-                give back {ok: yes, report: rr_backup_loaded.report, backup: "", backup_used: yes, recovered: no, fresh: no, error: "report missing; used backup"}
+                set rr_restored to no
+                set rr_restore to restore_report(rr_path, rr_backup_loaded.report, "report")
+                if rr_restore.ok is yes then
+                    set rr_restored to yes
+                    give back {ok: yes, report: rr_backup_loaded.report, backup: "", backup_used: yes, recovered: no, restored: yes, fresh: no, error: "report missing; used backup"}
+                end
+                give back {ok: no, report: rr_backup_loaded.report, backup: "", backup_used: yes, recovered: no, restored: no, fresh: no, error: "report missing; used backup but could not restore primary: " + as_text(rr_restore.error)}
             end
         end
-        give back {ok: no, report: nothing, backup: "", backup_used: no, recovered: no, fresh: yes, error: "report not found: " + rr_path}
+        give back {ok: no, report: nothing, backup: "", backup_used: no, recovered: no, restored: no, fresh: yes, error: "report not found: " + rr_path}
     end
     set rr_loaded to load_report(rr_path)
     if rr_loaded.ok is yes then
-        give back {ok: yes, report: rr_loaded.report, backup: "", backup_used: no, recovered: no, fresh: no, error: nothing}
+        give back {ok: yes, report: rr_loaded.report, backup: "", backup_used: no, recovered: no, restored: no, fresh: no, error: nothing}
     end
     set rr_quarantined to quarantine(rr_path)
     set rr_backup_loaded to load_report(rr_backup_path)
     if rr_backup_loaded.ok is yes then
-        give back {ok: yes, report: rr_backup_loaded.report, backup: rr_quarantined, backup_used: yes, recovered: yes, fresh: no, error: rr_loaded.error}
+        set rr_restored to no
+        set rr_restore to restore_report(rr_path, rr_backup_loaded.report, "report")
+        if rr_restore.ok is yes then
+            set rr_restored to yes
+            give back {ok: yes, report: rr_backup_loaded.report, backup: rr_quarantined, backup_used: yes, recovered: yes, restored: yes, fresh: no, error: rr_loaded.error}
+        end
+        give back {ok: no, report: rr_backup_loaded.report, backup: rr_quarantined, backup_used: yes, recovered: yes, restored: no, fresh: no, error: as_text(rr_loaded.error) + "; could not restore primary: " + as_text(rr_restore.error)}
     end
-    give back {ok: no, report: nothing, backup: rr_quarantined, backup_used: no, recovered: yes, fresh: yes, error: rr_loaded.error}
+    give back {ok: no, report: nothing, backup: rr_quarantined, backup_used: no, recovered: yes, restored: no, fresh: yes, error: rr_loaded.error}
+end
+to redact_query_value(rqv_part)
+    if rqv_part is "" then
+        give back ""
+    end
+    set rqv_equal to text.index_of(rqv_part, "=")
+    if rqv_equal is nothing then
+        give back rqv_part + "=REDACTED"
+    end
+    give back text.slice(rqv_part, 0, rqv_equal) + "=REDACTED"
+end
+to redact_query(rq_query)
+    set rq_out to []
+    for each rq_part in text.split(rq_query, "&")
+        if rq_part is not "" then
+            append("rq_out", redact_query_value(rq_part))
+        end
+    end
+    give back join(rq_out, "&")
+end
+to redact_url(ru_url)
+    if is_text(ru_url) is no then
+        give back ru_url
+    end
+    set ru_value to ru_url
+    set ru_fragment to text.index_of(ru_value, "#")
+    if ru_fragment is not nothing then
+        set ru_value to text.slice(ru_value, 0, ru_fragment)
+    end
+    set ru_query to ""
+    set ru_mark to text.index_of(ru_value, "?")
+    if ru_mark is not nothing then
+        set ru_query to text.slice(ru_value, ru_mark + 1, length(ru_value) - ru_mark - 1)
+        set ru_value to text.slice(ru_value, 0, ru_mark)
+    end
+    set ru_prefix to ""
+    set ru_start to 0
+    set ru_scheme to text.index_of(ru_value, "://")
+    if ru_scheme is not nothing then
+        set ru_prefix to text.slice(ru_value, 0, ru_scheme + 3)
+        set ru_start to ru_scheme + 3
+    end
+    set ru_tail to text.slice(ru_value, ru_start, length(ru_value) - ru_start)
+    set ru_slash to text.index_of(ru_tail, "/")
+    set ru_authority_end to length(ru_value)
+    if ru_slash is not nothing then
+        set ru_authority_end to ru_start + ru_slash
+    end
+    set ru_authority to text.slice(ru_value, ru_start, ru_authority_end - ru_start)
+    set ru_at to nothing
+    set ru_i to 0
+    while ru_i < length(ru_authority)
+        if text.slice(ru_authority, ru_i, 1) is "@" then
+            set ru_at to ru_i
+        end
+        set ru_i to ru_i + 1
+    end
+    if ru_at is not nothing then
+        set ru_authority to text.slice(ru_authority, ru_at + 1, length(ru_authority) - ru_at - 1)
+    end
+    set ru_out to ru_prefix + ru_authority + text.slice(ru_value, ru_authority_end, length(ru_value) - ru_authority_end)
+    if ru_query is not "" then
+        set ru_out to ru_out + "?" + redact_query(ru_query)
+    end
+    give back ru_out
+end
+to is_url_scheme_char(ius_value)
+    if is_text(ius_value) is no then
+        give back no
+    end
+    if length(ius_value) is not 1 then
+        give back no
+    end
+    if regex.is_match(ius_value, "^[A-Za-z]$") then
+        give back yes
+    end
+    if ius_value is "+" or ius_value is "-" or ius_value is "." then
+        give back yes
+    end
+    give back no
+end
+to is_url_token_delimiter(uit_value)
+    if uit_value is " " or uit_value is "\n" or uit_value is "\r" or uit_value is "\t" then
+        give back yes
+    end
+    if uit_value is "\"" or uit_value is "'" or uit_value is "<" or uit_value is ">" then
+        give back yes
+    end
+    if uit_value is ")" or uit_value is "]" or uit_value is "}" or uit_value is "," or uit_value is ";" or uit_value is "`" then
+        give back yes
+    end
+    give back no
+end
+to redact_text(rt_text)
+    if is_text(rt_text) is no then
+        give back rt_text
+    end
+    set rt_out to rt_text
+    set rt_search to 0
+    while rt_search < length(rt_out)
+        set rt_rel to text.index_of(text.slice(rt_out, rt_search, length(rt_out) - rt_search), "://")
+        if rt_rel is nothing then
+            give back rt_out
+        end
+        set rt_mark to rt_search + rt_rel
+        set rt_start to rt_mark
+        while rt_start > 0
+            if is_url_scheme_char(text.slice(rt_out, rt_start - 1, 1)) then
+                set rt_start to rt_start - 1
+            else
+                break
+            end
+        end
+        set rt_scheme to lowercase(text.slice(rt_out, rt_start, rt_mark - rt_start))
+        if rt_scheme is not "http" and rt_scheme is not "https" then
+            set rt_search to rt_mark + 3
+        else
+            set rt_end to rt_mark + 3
+            while rt_end < length(rt_out)
+                if is_url_token_delimiter(text.slice(rt_out, rt_end, 1)) then
+                    break
+                end
+                set rt_end to rt_end + 1
+            end
+            set rt_token to text.slice(rt_out, rt_start, rt_end - rt_start)
+            set rt_replacement to redact_url(rt_token)
+            set rt_out to text.slice(rt_out, 0, rt_start) + rt_replacement + text.slice(rt_out, rt_end, length(rt_out) - rt_end)
+            set rt_search to rt_start + length(rt_replacement)
+        end
+    end
+    give back rt_out
+end
+to record_has_key(rhk_record, rhk_name)
+    if is_record(rhk_record) is no then
+        give back no
+    end
+    for each rhk_key in keys(rhk_record)
+        if rhk_key is rhk_name then
+            give back yes
+        end
+    end
+    give back no
+end
+to redact_request_like(rrl_record)
+    if is_record(rrl_record) is no then
+        give back nothing
+    end
+    if record_has_key(rrl_record, "url") and is_text(rrl_record.url) then
+        set rrl_record.url to redact_url(rrl_record.url)
+    end
+    if record_has_key(rrl_record, "name") and is_text(rrl_record.name) then
+        set rrl_record.name to redact_text(rrl_record.name)
+    end
+    if record_has_key(rrl_record, "key") and is_text(rrl_record.key) then
+        set rrl_record.key to redact_text(rrl_record.key)
+    end
+    if record_has_key(rrl_record, "body") and is_text(rrl_record.body) then
+        set rrl_record.body to redact_text(rrl_record.body)
+    end
+    if record_has_key(rrl_record, "error") and is_text(rrl_record.error) then
+        set rrl_record.error to redact_text(rrl_record.error)
+    end
+    if record_has_key(rrl_record, "message") and is_text(rrl_record.message) then
+        set rrl_record.message to redact_text(rrl_record.message)
+    end
+    if record_has_key(rrl_record, "expected") and is_text(rrl_record.expected) then
+        set rrl_record.expected to redact_text(rrl_record.expected)
+    end
+    if record_has_key(rrl_record, "actual") and is_text(rrl_record.actual) then
+        set rrl_record.actual to redact_text(rrl_record.actual)
+    end
+    if record_has_key(rrl_record, "request") then
+        set rrl_record.request to redact_request_like(rrl_record.request)
+    end
+    if record_has_key(rrl_record, "response") then
+        set rrl_record.response to redact_request_like(rrl_record.response)
+    end
+    if record_has_key(rrl_record, "assertions") and is_list(rrl_record.assertions) then
+        set rrl_assertions to []
+        for each rrl_assertion in rrl_record.assertions
+            append("rrl_assertions", redact_request_like(rrl_assertion))
+        end
+        set rrl_record.assertions to rrl_assertions
+    end
+    if record_has_key(rrl_record, "retry_errors") and is_list(rrl_record.retry_errors) then
+        set rrl_errors to []
+        for each rrl_error in rrl_record.retry_errors
+            if is_text(rrl_error) then
+                append("rrl_errors", redact_text(rrl_error))
+            else
+                append("rrl_errors", rrl_error)
+            end
+        end
+        set rrl_record.retry_errors to rrl_errors
+    end
+    give back rrl_record
+end
+to redact_status_list(rsl_list)
+    set rsl_out to []
+    if is_list(rsl_list) is no then
+        give back rsl_out
+    end
+    for each rsl_item in rsl_list
+        append("rsl_out", redact_request_like(rsl_item))
+    end
+    give back rsl_out
+end
+to redact_report(rp_report)
+    if is_record(rp_report) is no then
+        give back rp_report
+    end
+    set rp_out to json.parse(json.stringify(rp_report))
+    if record_has_key(rp_out, "name") and is_text(rp_out.name) then
+        set rp_out.name to redact_text(rp_out.name)
+    end
+    set rp_requests to as_record_get(rp_out, "requests", [])
+    if is_list(rp_requests) then
+        set rp_new_requests to []
+        for each rp_entry in rp_requests
+            append("rp_new_requests", redact_request_like(rp_entry))
+        end
+        set rp_out.requests to rp_new_requests
+    end
+    set rp_comparison to as_record_get(rp_out, "comparison", nothing)
+    if is_record(rp_comparison) then
+        set rp_comparison.regressions to redact_status_list(as_record_get(rp_comparison, "regressions", []))
+        set rp_comparison.fixed to redact_status_list(as_record_get(rp_comparison, "fixed", []))
+        set rp_comparison.new to redact_status_list(as_record_get(rp_comparison, "new", []))
+        set rp_comparison.removed to redact_status_list(as_record_get(rp_comparison, "removed", []))
+        set rp_out.comparison to rp_comparison
+    end
+    give back rp_out
+end
+to redact_suite(rs_suite)
+    if is_record(rs_suite) is no then
+        give back rs_suite
+    end
+    set rs_out to json.parse(json.stringify(rs_suite))
+    if record_has_key(rs_out, "name") and is_text(rs_out.name) then
+        set rs_out.name to redact_text(rs_out.name)
+    end
+    set rs_requests to as_record_get(rs_out, "requests", [])
+    if is_list(rs_requests) then
+        set rs_new_requests to []
+        for each rs_request in rs_requests
+            append("rs_new_requests", redact_request_like(rs_request))
+        end
+        set rs_out.requests to rs_new_requests
+    end
+    give back rs_out
 end
 to request_identity(ri_entry, ri_index)
     set ri_request to as_record_get(ri_entry, "request", {})
@@ -352,26 +681,65 @@ to history_entry(hie_report, hie_epoch)
     for each hie_status in hie_statuses
         append("hie_records", {key: hie_status.key, name: hie_status.name, ok: hie_status.ok, passed: hie_status.passed, failed: hie_status.failed, attempts: hie_status.attempts, skipped: hie_status.skipped})
     end
-    give back {version: STATE_VERSION, epoch: hie_epoch, name: as_record_get(hie_report, "name", "api_tester"), ok: as_record_get(hie_report, "ok", no), total_requests: as_record_get(hie_report, "total_requests", 0), passed_requests: as_record_get(hie_report, "passed_requests", 0), failed_requests: as_record_get(hie_report, "failed_requests", 0), total_assertions: as_record_get(hie_report, "total_assertions", 0), passed_assertions: as_record_get(hie_report, "passed_assertions", 0), failed_assertions: as_record_get(hie_report, "failed_assertions", 0), requests: hie_records}
+    set hie_regressed to no
+    if as_record_get(as_record_get(hie_report, "comparison", nothing), "regressed", no) is yes then
+        set hie_regressed to yes
+    end
+    if as_record_get(hie_report, "regressed", no) is yes then
+        set hie_regressed to yes
+    end
+    give back {version: STATE_VERSION, epoch: hie_epoch, name: as_record_get(hie_report, "name", "api_tester"), ok: as_record_get(hie_report, "ok", no), regressed: hie_regressed, dry_run: as_record_get(hie_report, "dry_run", no), filtered_out: as_record_get(hie_report, "filtered_out", 0), not_run: as_record_get(hie_report, "not_run", 0), total_requests: as_record_get(hie_report, "total_requests", 0), passed_requests: as_record_get(hie_report, "passed_requests", 0), failed_requests: as_record_get(hie_report, "failed_requests", 0), total_assertions: as_record_get(hie_report, "total_assertions", 0), passed_assertions: as_record_get(hie_report, "passed_assertions", 0), failed_assertions: as_record_get(hie_report, "failed_assertions", 0), requests: hie_records}
+end
+to read_process_env(rpe_name)
+    try
+        set rpe_raw to files.read("/proc/self/environ")
+        for each rpe_entry in text.split(rpe_raw, "\u0000")
+            if starts_with(rpe_entry, rpe_name + "=") then
+                give back text.slice(rpe_entry, length(rpe_name) + 1, length(rpe_entry) - length(rpe_name) - 1)
+            end
+        end
+    catch rpe_error
+        give back ""
+    end
+    give back ""
+end
+to history_checksum_key()
+    give back trim(read_process_env("API_TESTER_HISTORY_KEY"))
+end
+to history_checksum(hc_body)
+    set hc_key to history_checksum_key()
+    if hc_key is "" then
+        give back hash_sha256(hc_body)
+    end
+    give back hash_sha256(hc_key + "\n" + hc_body)
+end
+to history_checksum_matches(hcm_body, hcm_checksum)
+    set hcm_key to history_checksum_key()
+    if hcm_key is "" then
+        give back hash_sha256(hcm_body) is hcm_checksum
+    end
+    give back hash_sha256(hcm_key + "\n" + hcm_body) is hcm_checksum
 end
 to encode_history_line(ehl_entry)
     set ehl_body to json.stringify(ehl_entry)
-    give back hash_sha256(ehl_body) + " " + ehl_body
+    give back history_checksum(ehl_body) + " " + ehl_body
 end
 to history_text_stats(hts_text)
     set hts_count to 0
+    set hts_oversized to 0
     for each hts_line in text.split(strip_bom(hts_text), "\n")
         if trim(hts_line) is not "" then
-            if length(bytes.from_text(hts_line)) > MAX_HISTORY_LINE_BYTES then
-                give back {ok: no, count: 0, error: "history line exceeds " + to_text(MAX_HISTORY_LINE_BYTES) + " bytes"}
-            end
             set hts_count to hts_count + 1
+            if length(bytes.from_text(hts_line)) > MAX_HISTORY_LINE_BYTES then
+                set hts_oversized to hts_oversized + 1
+            end
         end
     end
+    set hts_too_many to no
     if hts_count > MAX_HISTORY_FILE_LINES then
-        give back {ok: no, count: hts_count, error: "history has too many entries: " + to_text(hts_count)}
+        set hts_too_many to yes
     end
-    give back {ok: yes, count: hts_count, error: nothing}
+    give back {ok: yes, count: hts_count, oversized: hts_oversized, too_many: hts_too_many, error: nothing}
 end
 to parse_history_text(pht_text)
     set pht_entries to []
@@ -390,7 +758,7 @@ to parse_history_text(pht_text)
                 else
                     set pht_checksum to text.slice(pht_line, 0, pht_separator)
                     set pht_body to text.slice(pht_line, pht_separator + 1, length(pht_line) - pht_separator - 1)
-                    if hash_sha256(pht_body) is not pht_checksum then
+                    if history_checksum_matches(pht_body, pht_checksum) is no then
                         set pht_invalid to pht_invalid + 1
                     else
                         set pht_parsed to nothing
@@ -421,13 +789,13 @@ to load_history(lh_path)
     if files.exists(lh_path) is no then
         give back {ok: yes, entries: [], valid: 0, invalid: 0, recovered: no, fresh: yes, error: nothing}
     end
-    set lh_loaded to read_text_file(lh_path)
+    set lh_loaded to read_text_file_limited(lh_path, MAX_HISTORY_READ_BYTES)
     if lh_loaded.ok is no then
         give back {ok: no, entries: [], valid: 0, invalid: 0, recovered: no, fresh: no, error: lh_loaded.error}
     end
     set lh_stats to history_text_stats(lh_loaded.text)
-    if lh_stats.ok is no then
-        give back {ok: no, entries: [], valid: 0, invalid: 0, recovered: no, fresh: no, error: lh_stats.error}
+    if lh_stats.too_many is yes then
+        give back {ok: no, entries: [], valid: 0, invalid: lh_stats.oversized, recovered: no, fresh: no, error: "history has too many entries: " + to_text(lh_stats.count)}
     end
     set lh_parsed to parse_history_text(lh_loaded.text)
     set lh_recovered to no
@@ -446,23 +814,42 @@ to history_content(hc_entries)
     end
     give back join(hc_lines, "\n") + "\n"
 end
-to as_not_empty(anf_value)
-    give back anf_value is not ""
-end
-to current_pid()
-    try
-        set cp_stat to files.read("/proc/self/stat")
-        set cp_words to filter(text.split(cp_stat, " "), as_not_empty)
-        if length(cp_words) > 0 then
-            set cp_pid to as_number_or(cp_words[0], 0)
-            if cp_pid > 0 then
-                give back cp_pid
-            end
-        end
-    catch cp_error
-        give back 0
+to history_plan(hp_entries, hp_limit)
+    set hp_lines to []
+    set hp_sizes to []
+    for each hp_entry in hp_entries
+        set hp_line to encode_history_line(hp_entry)
+        append("hp_lines", hp_line)
+        append("hp_sizes", length(bytes.from_text(hp_line)))
     end
-    give back 0
+    set hp_start to 0
+    if hp_limit > 0 and length(hp_lines) > hp_limit then
+        set hp_start to length(hp_lines) - hp_limit
+    end
+    set hp_total to 0
+    set hp_i to hp_start
+    while hp_i < length(hp_lines)
+        set hp_total to hp_total + hp_sizes[hp_i]
+        set hp_i to hp_i + 1
+    end
+    if length(hp_lines) - hp_start > 0 then
+        set hp_total to hp_total + length(hp_lines) - hp_start - 1 + 1
+    end
+    while hp_total > MAX_STATE_FILE_BYTES and hp_start < length(hp_lines) - 1
+        set hp_total to hp_total - hp_sizes[hp_start] - 1
+        set hp_start to hp_start + 1
+    end
+    set hp_kept_entries to as_list_slice(hp_entries, hp_start, length(hp_entries) - hp_start)
+    set hp_kept_lines to as_list_slice(hp_lines, hp_start, length(hp_lines) - hp_start)
+    set hp_content to ""
+    if length(hp_kept_lines) > 0 then
+        set hp_content to join(hp_kept_lines, "\n") + "\n"
+    end
+    set hp_ok to yes
+    if hp_total > MAX_STATE_FILE_BYTES then
+        set hp_ok to no
+    end
+    give back {ok: hp_ok, entries: hp_kept_entries, content: hp_content, dropped: hp_start, bytes: hp_total}
 end
 to pid_alive(pa_pid)
     set pa_number to as_number_or(pa_pid, 0)
@@ -551,78 +938,138 @@ to default_lock_path(dlp_path)
     end
     give back dlp_path + LOCK_SUFFIX
 end
+to load_history_relaxed(lhr_path)
+    if is_text(lhr_path) is no then
+        give back {ok: no, entries: [], valid: 0, invalid: 0, count: 0, size: 0, recovered: no, fresh: no, error: "no history path given"}
+    end
+    if trim(lhr_path) is "" then
+        give back {ok: no, entries: [], valid: 0, invalid: 0, count: 0, size: 0, recovered: no, fresh: no, error: "no history path given"}
+    end
+    if files.exists(lhr_path) is no then
+        give back {ok: yes, entries: [], valid: 0, invalid: 0, count: 0, size: 0, recovered: no, fresh: yes, error: nothing}
+    end
+    set lhr_loaded to read_text_file_limited(lhr_path, MAX_HISTORY_READ_BYTES)
+    if lhr_loaded.ok is no then
+        give back {ok: no, entries: [], valid: 0, invalid: 0, count: 0, size: 0, recovered: no, fresh: no, error: lhr_loaded.error}
+    end
+    set lhr_stats to history_text_stats(lhr_loaded.text)
+    set lhr_parsed to parse_history_text(lhr_loaded.text)
+    set lhr_recovered to no
+    if lhr_parsed.invalid > 0 then
+        set lhr_recovered to yes
+    end
+    give back {ok: yes, entries: lhr_parsed.entries, valid: lhr_parsed.valid, invalid: lhr_parsed.invalid, count: lhr_stats.count, size: length(bytes.from_text(lhr_loaded.text)), recovered: lhr_recovered, fresh: no, error: nothing}
+end
 to append_history(ah_path, ah_entry, ah_limit)
     if is_text(ah_path) is no then
-        give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: "no history path given"}
+        give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: "no history path given"}
     end
     if trim(ah_path) is "" then
-        give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: "no history path given"}
+        give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: "no history path given"}
     end
     if is_record(ah_entry) is no then
-        give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: "history entry must be an object"}
+        give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: "history entry must be an object"}
     end
     set ah_wanted_limit to as_number_or(ah_limit, DEFAULT_HISTORY_LIMIT)
     set ah_wanted_limit to as_clamp(ah_wanted_limit, 0, MAX_HISTORY_LIMIT)
     set ah_pid to current_pid()
     set ah_lock_path to default_lock_path(ah_path)
     if paths_alias(ah_path, ah_lock_path) then
-        give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: "history and lock paths must be different files"}
+        give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: "history and lock paths must be different files"}
     end
-    if files.exists(ah_path) then
-        set ah_existing to read_text_file(ah_path)
-        if ah_existing.ok is no then
-            give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: ah_existing.error}
-        end
-        set ah_existing_stats to history_text_stats(ah_existing.text)
-        if ah_existing_stats.ok is no then
-            give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: ah_existing_stats.error}
-        end
-        if ah_existing_stats.count >= MAX_HISTORY_FILE_LINES then
-            give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: "history is full: " + to_text(ah_existing_stats.count) + " entries"}
-        end
+    set ah_line to encode_history_line(ah_entry)
+    if length(bytes.from_text(ah_line)) > MAX_HISTORY_LINE_BYTES then
+        give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: "history entry is too large: " + to_text(length(bytes.from_text(ah_line))) + " bytes (max " + to_text(MAX_HISTORY_LINE_BYTES) + ")"}
     end
     set ah_acquired to acquire_lock(ah_lock_path, ah_pid)
     if ah_acquired.ok is no then
-        give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: ah_acquired.error}
+        give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: ah_acquired.error}
     end
-    set ah_appended to no
-    set ah_pruned to 0
-    set ah_recovered to no
-    set ah_line to encode_history_line(ah_entry)
-    try
-        files.append(ah_path, ah_line + "\n")
-        set ah_appended to yes
-    catch error of Error ah_problem
-        release_lock(ah_lock_path, ah_pid)
-        give back {ok: no, appended: no, count: 0, pruned: 0, recovered: no, error: "cannot append history: " + as_text(ah_problem.message)}
-    end
-    set ah_loaded to load_history(ah_path)
-    if ah_loaded.ok is no then
-        release_lock(ah_lock_path, ah_pid)
-        give back {ok: no, appended: ah_appended, count: 0, pruned: 0, recovered: no, error: ah_loaded.error}
-    end
-    set ah_count to ah_loaded.valid
-    if ah_loaded.recovered is yes then
-        set ah_recovered to yes
-    end
-    if ah_wanted_limit > 0 and ah_loaded.valid > ah_wanted_limit then
-        set ah_kept to []
-        set ah_keep_index to ah_loaded.valid - ah_wanted_limit
-        while ah_keep_index < ah_loaded.valid
-            append("ah_kept", ah_loaded.entries[ah_keep_index])
-            set ah_keep_index to ah_keep_index + 1
-        end
-        set ah_rewritten to atomic_write(ah_path, history_content(ah_kept), "history")
-        if ah_rewritten.ok is no then
+    set ah_existing_entries to []
+    set ah_existing_invalid to 0
+    if files.exists(ah_path) is yes then
+        set ah_existing to read_text_file_limited(ah_path, MAX_HISTORY_READ_BYTES)
+        if ah_existing.ok is no then
             release_lock(ah_lock_path, ah_pid)
-            give back {ok: no, appended: ah_appended, count: ah_loaded.valid, pruned: 0, recovered: ah_recovered, error: ah_rewritten.error}
+            give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: ah_existing.error}
         end
-        set ah_pruned to ah_loaded.valid - ah_wanted_limit
-        set ah_count to ah_wanted_limit
-        set ah_recovered to yes
+        set ah_existing_stats to history_text_stats(ah_existing.text)
+        if ah_existing_stats.too_many is yes and ah_wanted_limit is 0 then
+            release_lock(ah_lock_path, ah_pid)
+            give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: "history has too many entries: " + to_text(ah_existing_stats.count)}
+        end
+        set ah_existing_parsed to parse_history_text(ah_existing.text)
+        set ah_existing_entries to ah_existing_parsed.entries
+        set ah_existing_invalid to ah_existing_parsed.invalid
+    end
+    if length(ah_existing_entries) >= MAX_HISTORY_FILE_LINES and ah_wanted_limit is 0 then
+        release_lock(ah_lock_path, ah_pid)
+        give back {ok: no, appended: no, count: length(ah_existing_entries), pruned: 0, repaired: 0, recovered: no, error: "history is full: " + to_text(length(ah_existing_entries)) + " entries"}
+    end
+    set ah_all to as_list_slice(ah_existing_entries, 0, length(ah_existing_entries))
+    append("ah_all", ah_entry)
+    set ah_plan to history_plan(ah_all, ah_wanted_limit)
+    if ah_plan.ok is no then
+        release_lock(ah_lock_path, ah_pid)
+        give back {ok: no, appended: no, count: length(ah_existing_entries), pruned: 0, repaired: 0, recovered: no, error: "history entry would exceed the " + to_text(MAX_STATE_FILE_BYTES) + " byte history limit"}
+    end
+    set ah_written to atomic_write(ah_path, ah_plan.content, "history")
+    if ah_written.ok is no then
+        release_lock(ah_lock_path, ah_pid)
+        give back {ok: no, appended: no, count: length(ah_existing_entries), pruned: 0, repaired: 0, recovered: no, error: ah_written.error}
     end
     release_lock(ah_lock_path, ah_pid)
-    give back {ok: yes, appended: ah_appended, count: ah_count, pruned: ah_pruned, recovered: ah_recovered, error: nothing}
+    set ah_pruned to length(ah_existing_entries) + 1 - length(ah_plan.entries)
+    set ah_repaired to ah_existing_invalid
+    set ah_recovered to no
+    if ah_pruned > 0 or ah_repaired > 0 then
+        set ah_recovered to yes
+    end
+    give back {ok: yes, appended: yes, count: length(ah_plan.entries), pruned: ah_pruned, repaired: ah_repaired, recovered: ah_recovered, error: nothing}
+end
+to repair_history(rh_path)
+    if is_text(rh_path) is no then
+        give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: "no history path given"}
+    end
+    if trim(rh_path) is "" then
+        give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: "no history path given"}
+    end
+    if files.exists(rh_path) is no then
+        give back {ok: yes, repaired: 0, valid: 0, invalid: 0, fresh: yes, backup: "", error: nothing}
+    end
+    set rh_loaded to load_history_relaxed(rh_path)
+    if rh_loaded.ok is no then
+        give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: rh_loaded.error}
+    end
+    if rh_loaded.invalid is 0 and rh_loaded.size <= MAX_STATE_FILE_BYTES and rh_loaded.count <= MAX_HISTORY_FILE_LINES then
+        give back {ok: yes, repaired: 0, valid: rh_loaded.valid, invalid: 0, fresh: no, backup: "", error: nothing}
+    end
+    set rh_pid to current_pid()
+    set rh_lock_path to default_lock_path(rh_path)
+    if paths_alias(rh_path, rh_lock_path) then
+        give back {ok: no, repaired: 0, valid: rh_loaded.valid, invalid: rh_loaded.invalid, fresh: no, backup: "", error: "history and lock paths must be different files"}
+    end
+    set rh_acquired to acquire_lock(rh_lock_path, rh_pid)
+    if rh_acquired.ok is no then
+        give back {ok: no, repaired: 0, valid: rh_loaded.valid, invalid: rh_loaded.invalid, fresh: no, backup: "", error: rh_acquired.error}
+    end
+    set rh_reloaded to load_history_relaxed(rh_path)
+    if rh_reloaded.ok is no then
+        release_lock(rh_lock_path, rh_pid)
+        give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: rh_reloaded.error}
+    end
+    set rh_plan to history_plan(rh_reloaded.entries, MAX_HISTORY_FILE_LINES)
+    if rh_plan.ok is no then
+        release_lock(rh_lock_path, rh_pid)
+        give back {ok: no, repaired: 0, valid: rh_reloaded.valid, invalid: rh_reloaded.invalid, fresh: no, backup: "", error: "history is too large to repair"}
+    end
+    set rh_written to atomic_write(rh_path, rh_plan.content, "history")
+    release_lock(rh_lock_path, rh_pid)
+    if rh_written.ok is no then
+        give back {ok: no, repaired: 0, valid: rh_reloaded.valid, invalid: rh_reloaded.invalid, fresh: no, backup: "", error: rh_written.error}
+    end
+    set rh_repaired to rh_reloaded.invalid + rh_plan.dropped
+    give back {ok: yes, repaired: rh_repaired, valid: length(rh_plan.entries), invalid: 0, fresh: no, backup: rh_written.backup, error: nothing}
 end
 to flaky_names(fn_entries)
     set fn_seen to as_map_new()

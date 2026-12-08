@@ -18,15 +18,27 @@ bodies, and checks declarative assertions.
   the written output file.
 - Persist reports, rolling history, and baselines with checksummed JSON-lines
   history, atomic backups, corrupt-file quarantine, and recovery from `.bak`.
+  Recovered reports are written back to the primary path, corrupt history lines
+  are repaired automatically on append (or explicitly with `--repair-history`),
+  and the history retention limit is configurable with `--history-limit`.
+  History writes are bounded by a per-entry byte cap, a line-count cap, and a
+  projected file-size cap that drops the oldest entries before rewriting.
   Requested output, history, or `--update-baseline` write failures fail the run.
 - Detect flaky requests and regressions against a saved baseline using stable
   request keys, so reordering or inserting requests does not hide regressions.
 - Validate URLs as text with an `http`/`https` scheme and reject embedded
-  whitespace or control characters before any network call.
+  whitespace, C0/C1 control characters, bidi controls, U+2028/U+2029, and BOM
+  characters before any network call.
+- Hide URL credentials, query values, and fragments in reports, list output,
+  and history with `--redact-urls`.
+- Sanitize control characters in text, JSON, TAP, and JUnit output, and bound
+  pretty-printing to keep hostile response bodies from expanding work.
 - Plan request batches with `--concurrency`, and retry transient failures with
   `--retries` and `--retry-delay`.
 - Filter by name/URL or tag, cap work with `--max-requests`, stop early with
-  `--fail-fast`, and plan without network calls with `--dry-run`.
+  `--fail-fast`, fail an empty selection with `--fail-empty`, and plan without
+  network calls with `--dry-run`. Reports expose the selected count and the
+  deterministic batch plan.
 - Deterministic test suite with injected fake transports; no live network is
   required for `rb test`.
 
@@ -44,16 +56,20 @@ apps/api_tester/
   src/modules/api_format.rb      JSON pretty printing and report rendering
   src/modules/api_runner.rb      filtering, batching, retries, suite execution
   src/modules/api_state.rb       persistence, history, baselines, locks, recovery
-  modules/                       import surface for tests and the entry point
+  modules -> src/modules         import surface for tests and the entry point
   tests/api_tester_test.rb       unit and integration tests
   tests/api_tester_hardening_test.rb  persistence, retry, CLI, and format tests
+  tests/api_tester_review_regression_test.rb  bounds, redaction, and sanitization tests
   tests/api_tester_fixtures.rb   deterministic fake transports
+  src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
 
 `import ApiRequests`, `import ApiAssertions`, `import ApiFormat`, `import
-ApiRunner`, `import ApiState`, and `import ApiTester` resolve through the
-`modules/` directory. The `src/modules/` directory also exposes CamelCase names
-so `rb run src/api_tester.rb` can resolve the same modules.
+ApiRunner`, `import ApiState`, `import ApiTester`, and `import
+ApiTesterFixtures` resolve through the `modules/` symlink. The same files are
+available under `src/modules/`; lowercase implementation files and CamelCase
+symlink aliases keep both import spellings working for `rb run src/api_tester.rb`
+and `rb test`.
 
 ## Run
 
@@ -69,8 +85,12 @@ rb run src/api_tester.rb suite.json --format junit
 rb run src/api_tester.rb suite.json --tag smoke --fail-fast --max-requests 20
 rb run src/api_tester.rb suite.json --retries 2 --retry-delay 0.5 --concurrency 4
 rb run src/api_tester.rb suite.json --output report.json --history history.jsonl
+rb run src/api_tester.rb suite.json --history history.jsonl --history-limit 100 --repair-history
+rb run src/api_tester.rb --history history.jsonl --history-summary
+rb run src/api_tester.rb suite.json --filter smoke --fail-empty
 rb run src/api_tester.rb suite.json --baseline baseline.json --update-baseline
 rb run src/api_tester.rb suite.json --baseline baseline.json
+rb run src/api_tester.rb suite.json --history history.jsonl --redact-urls
 rb run src/api_tester.rb suite.json --list
 rb run src/api_tester.rb suite.json --dry-run
 ```
@@ -88,8 +108,12 @@ rb run src/api_tester.rb suite.json --dry-run
 | `--format text\|json\|tap\|junit` | Output format. |
 | `--output PATH`, `-o` | Atomically write the report, keeping `PATH.bak`. |
 | `--history PATH` | Append a checksummed history entry and prune old entries. |
+| `--history-limit N` | Keep the newest `N` history entries (default 200, max 5000). |
+| `--repair-history` | Rewrite the history with only its valid checksummed lines. |
+| `--history-summary` | Print run/flaky statistics from `--history` without running requests. |
 | `--baseline PATH` | Compare against a saved report; recovers a corrupt primary from `.bak`. |
 | `--update-baseline` | Save the current report as the baseline; requires `--baseline`. |
+| `--redact-urls`, `--redact` | Remove URL userinfo, replace all query values with `REDACTED`, and drop fragments in report/list/history output. |
 | `--retries N`, `--retry N` | Retry transient transport failures. |
 | `--retry-delay SECONDS` | Linear backoff delay per attempt. |
 | `--concurrency N`, `--workers N` | Plan batches of up to `N` requests; execution stays serial. |
@@ -97,6 +121,7 @@ rb run src/api_tester.rb suite.json --dry-run
 | `--tag TAG` | Match a request tag. |
 | `--max-requests N` | Cap selected requests. |
 | `--fail-fast` | Stop after the first failed request. |
+| `--fail-empty` | Fail the run when no requests are selected. |
 | `--dry-run` | Build the plan and skip transport calls/assertions. |
 | `--list` | List selected requests without running them. |
 | `--quiet` | Print only `Result: PASS` or `Result: FAIL`. |
@@ -116,10 +141,14 @@ request object with a `url` field is also accepted. Each request may contain:
 | `url` | Required request URL. |
 | `body` | POST body. Records and lists are serialized as JSON. |
 | `tags` | List of text tags used by `--tag`. |
-| `retries` | Per-request retry override; non-negative integer. |
-| `retry_delay` | Per-request linear backoff override in seconds. |
+| `retries` | Per-request retry override; clamped to 0-10. |
+| `retry_delay` | Per-request linear backoff override in seconds; clamped to 0-60. |
 | `id` | Optional stable identity used for baseline comparison. |
 | `assertions` | List of assertion objects. |
+
+Suite files are capped at 8 MiB and 100,000 requests. Strings that parse as
+numbers but overflow core numeric limits are rejected with an `is too large`
+diagnostic instead of silently wrapping.
 
 ```json
 {
@@ -159,6 +188,10 @@ Paths:
 - `json.items[0].name`, `json.items.0.name`, and `json.items[-1]` walk lists.
 - `body.length`, `json.items.length`, and `json.foo.size` return lengths.
 
+Record paths match keys exactly and are case-sensitive. The synthetic
+`length`/`size` aliases are used only when no field with that name exists, so a
+field literally named `length` or `size` is no longer shadowed.
+
 Operators:
 
 | Operator | Aliases | Meaning |
@@ -170,6 +203,9 @@ Operators:
 | `starts with` | `prefix` | Text prefix. |
 | `ends with` | `suffix` | Text suffix. |
 | `matches` | `regex`, `match` | Regular-expression match. |
+| `not matches` | `not match`, `does not match` | Negated regular-expression match. |
+| `in` | `in list`, `one of` | Value is in the expected list, or text contains the value. |
+| `not in` | `not in list` | Value is not in the expected list. |
 | `greater than` | `>`, `gt` | Numeric or text ordering. |
 | `less than` | `<`, `lt` | Numeric or text ordering. |
 | `greater or equal` | `>=`, `gte` | Numeric or text ordering. |
@@ -199,52 +235,67 @@ rb test
 
 The suite covers request and suite parsing, file loading, URL type/scheme and
 control-character validation, transport wrapping and error handling, path
-resolution, every assertion family, JSON/TAP/JUnit formatting including baseline
-markers, report rendering, CLI argument parsing, retries, batching, filtering,
-dry-run planning with persistence, atomic report/baseline writes, checksummed
-history, state-file caps, corrupt report recovery, path-alias rejection, stale
-lock takeover with environment-independent PID discovery, reordered baseline
-comparison, and end-to-end suite execution through the production runner with
-fake transports.
+resolution, every assertion family (including `not matches`, `in`, and
+`not in`), JSON/TAP/JUnit formatting including baseline markers, report
+rendering, CLI argument parsing, retries, batching and batch-size reporting,
+filtering, empty-selection policy, dry-run planning with persistence, atomic
+report/baseline writes, checksummed history, configurable history limits,
+automatic and explicit history repair, history summaries, state-file caps, corrupt report
+quarantine plus primary restoration, path-alias rejection, stale lock takeover
+with environment-independent PID discovery, reordered baseline comparison,
+suite byte/request caps, history projected-size pruning, overlong-line repair,
+control-character sanitization in every output format, URL redaction in reports
+and history, exact-key path lookup, and end-to-end suite execution through the
+production runner with fake transports.
 
 ## Persistence and recovery
 
 Reports and baselines are written through a temporary sibling followed by a
 rename. When the destination already exists, the previous content is copied to
-`PATH.bak` before replacement. Report loading accepts a stripped UTF-8 BOM;
-corrupt JSON is quarantined as `PATH.corrupt.<epoch>` and recovered from
-`PATH.bak` when available.
+`PATH.bak` before replacement. Report loading accepts a stripped UTF-8 BOM and
+validates the top-level structure; corrupt JSON is quarantined as
+`PATH.corrupt.<epoch>`, recovered from `PATH.bak` when available, and written
+back to the primary path so later runs do not depend on the backup.
 
-History is append-only JSON-lines. Each line is `sha256(payload) + " " + payload`;
-loading skips lines with invalid JSON or checksum mismatches. Appends use a
-best-effort PID lock and prune to the requested limit. The CLI defaults to the
-last 200 entries and caps at 5000. To bound work, state files are capped at
-8 MiB, history lines at 64 KiB, and history files at 10,000 lines before
-parsing. A requested output, history, or baseline write that fails makes the
-run return `ok: no` and write a deterministic `Error:` diagnostic.
+History is checksummed JSON-lines. Each line is `sha256(payload) + " " + payload`;
+if `API_TESTER_HISTORY_KEY` is set, the checksum is keyed with that value.
+Loading skips lines with invalid JSON, oversized lines, or checksum mismatches.
+Appends use a best-effort PID lock, re-read the history under the lock, skip
+invalid lines, and atomically rewrite the file. The rewrite keeps the newest
+`--history-limit` entries (default 200, max 5000) and drops the oldest entries
+until the projected bytes fit the 8 MiB state cap. `--repair-history` explicitly
+compacts a history, including files that exceed the line or byte cap, before the
+new entry is appended. History lines are capped at 64 KiB, history files at
+10,000 lines, and history reads at 8.25 MiB. A requested output, history, repair,
+or baseline write that fails makes the run return `ok: no` and write a
+deterministic `Error:` diagnostic.
 
 All persistence paths are normalized and compared before any write. The CLI
 rejects identical or lexically aliased suite input, output, history, baseline,
 lock, backup, and temporary paths (for example `x` and `./x`, or `a/../x`).
-Symlink and hardlink identity remain unavailable in core; see API-006 in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+Temporary siblings include a timestamp and PID suffix instead of a predictable
+`.tmp` name. Symlink and hardlink identity remain unavailable in core; see
+API-006 in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 
 ## URL policy
 
 A request URL must be text and must use an explicit `http://` or `https://`
-scheme. Embedded spaces, tabs, CR/LF, and other control characters are rejected
-before the network layer is called. Other schemes such as `file:` and `ftp:`
-are rejected. `api_tester` intentionally still permits `localhost`, private
-addresses, and cloud metadata endpoints so operators can test local and
-internal services; do not run untrusted suite files, because this is an SSRF
-surface by design.
+scheme. Embedded spaces, tabs, CR/LF, C0/C1 controls, bidi controls,
+U+2028/U+2029, BOM characters, and other unsafe code points are rejected before
+the network layer is called, including when they appear only at the edges of the
+string. Other schemes such as `file:` and `ftp:` are rejected. `--redact-urls`
+removes userinfo, replaces every query value with `REDACTED`, and drops
+fragments in report, list, and history output. `api_tester` intentionally still
+permits `localhost`, private addresses, and cloud metadata endpoints so
+operators can test local and internal services; do not run untrusted suite
+files, because this is an SSRF surface by design.
 
 ## Concurrency limitation
 
 Redblue exposes no thread, async, timer, select, or poll API. `--concurrency`
-therefore plans deterministic batches and reports the requested width, but
-requests still execute serially. Retry sleeps use the injected sleeper (real
-`time.sleep` in the CLI) and remain deterministic in tests.
+therefore plans deterministic batches, reports the requested width and batch
+sizes, but requests still execute serially. Retry sleeps use the injected
+sleeper (real `time.sleep` in the CLI) and remain deterministic in tests.
 
 ## HTTP metadata limitation
 

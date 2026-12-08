@@ -71,7 +71,7 @@ to ar_bool(ab_value, ab_fallback)
     give back ab_fallback
 end
 to normalize_options(nrm_raw)
-    set nrm_options to {retries: DEFAULT_RETRIES, retry_delay: DEFAULT_RETRY_DELAY, concurrency: DEFAULT_CONCURRENCY, fail_fast: no, dry_run: no, filter: "", tag: "", max_requests: DEFAULT_MAX_REQUESTS}
+    set nrm_options to {retries: DEFAULT_RETRIES, retry_delay: DEFAULT_RETRY_DELAY, concurrency: DEFAULT_CONCURRENCY, fail_fast: no, dry_run: no, fail_empty: no, filter: "", tag: "", max_requests: DEFAULT_MAX_REQUESTS}
     if is_record(nrm_raw) is no then
         give back nrm_options
     end
@@ -80,6 +80,7 @@ to normalize_options(nrm_raw)
     set nrm_options.concurrency to ar_clamp(ar_int(ar_record_get(nrm_raw, "concurrency", DEFAULT_CONCURRENCY), DEFAULT_CONCURRENCY), 1, MAX_CONCURRENCY)
     set nrm_options.fail_fast to ar_bool(ar_record_get(nrm_raw, "fail_fast", no), no)
     set nrm_options.dry_run to ar_bool(ar_record_get(nrm_raw, "dry_run", no), no)
+    set nrm_options.fail_empty to ar_bool(ar_record_get(nrm_raw, "fail_empty", no), no)
     set nrm_options.filter to ar_text(ar_record_get(nrm_raw, "filter", ""))
     set nrm_options.tag to ar_text(ar_record_get(nrm_raw, "tag", ""))
     set nrm_options.max_requests to ar_clamp(ar_int(ar_record_get(nrm_raw, "max_requests", DEFAULT_MAX_REQUESTS), DEFAULT_MAX_REQUESTS), 0, MAX_REQUESTS_LIMIT)
@@ -195,20 +196,31 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     if is_list(rsx_all) is no then
         give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: [], total_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, concurrency: rsx_options.concurrency, ok: no, dry_run: rsx_options.dry_run, error: "suite requests must be a list"}
     end
-    set rsx_selected to filter_requests(rsx_all, rsx_options.filter, rsx_options.tag)
-    set rsx_filtered_out to length(rsx_all) - length(rsx_selected)
+    set rsx_selected to rsx_all
+    set rsx_filtered_out to 0
     set rsx_limited_out to 0
-    if rsx_options.max_requests > 0 and length(rsx_selected) > rsx_options.max_requests then
-        set rsx_limited to []
-        set rsx_limit_index to 0
-        while rsx_limit_index < rsx_options.max_requests
-            append("rsx_limited", rsx_selected[rsx_limit_index])
-            set rsx_limit_index to rsx_limit_index + 1
+    if ar_record_get(rsx_suite, "prefiltered", no) is yes then
+        set rsx_filtered_out to ar_record_get(rsx_suite, "filtered_out", 0)
+        set rsx_limited_out to ar_record_get(rsx_suite, "limited_out", 0)
+    else
+        set rsx_selected to filter_requests(rsx_all, rsx_options.filter, rsx_options.tag)
+        set rsx_filtered_out to length(rsx_all) - length(rsx_selected)
+        if rsx_options.max_requests > 0 and length(rsx_selected) > rsx_options.max_requests then
+            set rsx_limited to []
+            set rsx_limit_index to 0
+            while rsx_limit_index < rsx_options.max_requests
+                append("rsx_limited", rsx_selected[rsx_limit_index])
+                set rsx_limit_index to rsx_limit_index + 1
+            end
+            set rsx_limited_out to length(rsx_selected) - rsx_options.max_requests
+            set rsx_selected to rsx_limited
         end
-        set rsx_limited_out to length(rsx_selected) - rsx_options.max_requests
-        set rsx_selected to rsx_limited
     end
     set rsx_batches to schedule_batches(rsx_selected, rsx_options.concurrency)
+    set rsx_batch_sizes to []
+    for each rsx_planned_batch in rsx_batches
+        append("rsx_batch_sizes", length(rsx_planned_batch))
+    end
     set rsx_entries to []
     set rsx_total_assertions to 0
     set rsx_passed_assertions to 0
@@ -274,10 +286,17 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
         set rsx_batch_index to rsx_batch_index + 1
     end
     set rsx_not_run to length(rsx_selected) - length(rsx_entries)
+    set rsx_empty to no
+    if length(rsx_entries) is 0 then
+        set rsx_empty to yes
+    end
     set rsx_ok to no
     if rsx_failed_requests is 0 and rsx_not_run is 0 then
         set rsx_ok to yes
     end
-    give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: rsx_entries, total_requests: length(rsx_entries), passed_requests: rsx_passed_requests, failed_requests: rsx_failed_requests, skipped_requests: rsx_skipped_requests, not_run: rsx_not_run, filtered_out: rsx_filtered_out + rsx_limited_out, total_assertions: rsx_total_assertions, passed_assertions: rsx_passed_assertions, failed_assertions: rsx_failed_assertions, retries_used: rsx_retries_used, batches: length(rsx_batches), concurrency: rsx_options.concurrency, ok: rsx_ok, dry_run: rsx_options.dry_run, error: nothing}
+    if rsx_options.fail_empty is yes and rsx_empty is yes then
+        set rsx_ok to no
+    end
+    give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: rsx_entries, total_requests: length(rsx_entries), selected_requests: length(rsx_selected), passed_requests: rsx_passed_requests, failed_requests: rsx_failed_requests, skipped_requests: rsx_skipped_requests, not_run: rsx_not_run, filtered_out: rsx_filtered_out + rsx_limited_out, total_assertions: rsx_total_assertions, passed_assertions: rsx_passed_assertions, failed_assertions: rsx_failed_assertions, retries_used: rsx_retries_used, batches: length(rsx_batches), batch_sizes: rsx_batch_sizes, concurrency: rsx_options.concurrency, empty: rsx_empty, fail_empty: rsx_options.fail_empty, ok: rsx_ok, dry_run: rsx_options.dry_run, error: nothing}
 end
 export all

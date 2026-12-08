@@ -2,7 +2,7 @@
 
 This file records api_tester-specific `[BLOCKED_BY_CORE]` items. The shared
 `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` is the cross-app index and now mirrors
-the API-003 through API-010 entries below.
+the API-003 through API-011 entries below.
 
 | ID | Status | Target | Summary |
 |---|---|---|---|
@@ -15,6 +15,7 @@ the API-003 through API-010 entries below.
 | API-007 | [BLOCKED_BY_CORE] | api_tester / stdlib files | No directory-creation API is exposed. Output, history, baseline, and lock paths must have existing parent directories; `files.write` reports a failure that api_tester now surfaces as a hard run failure for requested output, history, and baseline persistence. |
 | API-008 | [BLOCKED_BY_CORE] | api_tester / core numeric and JSON | Core JSON parsing and `to_number` use IEEE-754 doubles, so integers above 2^53 lose precision. `9007199254740993` parses as `9007199254740992`, so an `equals` assertion can pass against the wrong literal and `greater than` can report false. The limitation is documented with a regression test pending exact integer/decimal support in core. |
 | API-009 | [BLOCKED_BY_CORE] | api_tester / stdlib files | No `stat`, file-size, pre-read limit, or streaming-read API is exposed. State loads read the whole baseline/report/history before api_tester enforces its 8 MiB file cap, 64 KiB history-line cap, and 10,000-line history cap, so the caps prevent oversized parsing but not the initial allocation. |
+| API-011 | [BLOCKED_BY_CORE] | api_tester / core environment | No process-environment API is exposed. `API_TESTER_HISTORY_KEY` is read by parsing `/proc/self/environ`, which is Linux-specific; on other hosts or restricted containers the history checksum silently falls back to the unkeyed SHA-256 form. |
 | API-010 | [BLOCKED_BY_CORE] | api_tester / stdlib process | No portable process-id or process-liveness API is exposed. `current_pid()` reads Linux `/proc/self/stat` and returns `0` when `/proc` is unavailable; the lock tests skip the live-owner assertion when PID identity is unavailable instead of assuming the runner is not PID 1. |
 
 Slice 2 hardening did not require new core features: atomic report/baseline
@@ -32,4 +33,29 @@ errors, lexical path-alias rejection across suite/output/history/baseline/lock
 siblings, keyed state lookups, state/history size caps, text-only http/https URL
 validation, and environment-independent lock tests. The backup, lock, history,
 numeric, pre-read, and canonical-file-identity guarantees inherit the API-003
-through API-010 limits above.
+through API-011 limits above.
+
+The follow-up review-hardening pass added bounded suite loading (8 MiB and
+100,000 requests), projected-size history pruning with per-line and line-count
+caps, overlong-line tolerance, unique temporary siblings, keyed history
+checksums through `API_TESTER_HISTORY_KEY`, tolerant recovery failure reporting,
+C1/U+2028/U+2029 URL rejection, URL redaction in reports/lists/history, bounded
+pretty-printing, control-character sanitization in every output format, exact
+case-sensitive record path lookup before synthetic `length`/`size` aliases, and
+delegation of `ApiTester.run_suite` to the production `ApiRunner`. The
+environment lookup and pre-read/full-read limits inherit API-009 and API-011.
+
+Slice 3 hardening added no new `[BLOCKED_BY_CORE]` entries. Configurable history
+retention (`--history-limit`), explicit and automatic history repair, primary
+report restoration after `.bak` recovery, report-shape validation, the
+`--fail-empty` selection policy, deterministic batch-size reporting, and the
+`not matches`, `in`, and `not in` assertion operators are implemented with the
+existing Redblue text, record, list, JSON, hashing, time, regular-expression,
+and file APIs. The durability, concurrency, locking, canonical-file-identity,
+numeric-precision, pre-read-size, process-liveness, and exit-status limits
+recorded as API-003 through API-010 still apply to these features.
+
+Slice 3 also wired the existing history statistics helper into a read-only
+`--history-summary` action (text or JSON) so operators can inspect run counts,
+pass rates, and flaky request names without executing a suite. It uses the same
+checksummed history loader and therefore inherits the API-009 pre-read cap.

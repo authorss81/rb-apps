@@ -1,26 +1,34 @@
 module ApiFormat
+    constant MAX_PRETTY_BYTES to 262144
+    constant MAX_PRETTY_DEPTH to 128
     to indent_text(it_level)
-        set it_out to ""
+        set it_parts to []
         set it_i to 0
         while it_i < it_level
-            set it_out to it_out + "  "
+            append("it_parts", "  ")
             set it_i to it_i + 1
         end
-        give back it_out
+        give back join(it_parts, "")
     end
     to pretty_json(pj_value, pj_level)
         give back ApiFormat.pretty_text(json.stringify(pj_value), pj_level)
     end
     to pretty_text(pt_text, pt_level)
-        set pt_out to ""
+        if length(bytes.from_text(pt_text)) > MAX_PRETTY_BYTES then
+            give back pt_text
+        end
+        set pt_parts to []
         set pt_depth to pt_level
+        if pt_depth > MAX_PRETTY_DEPTH then
+            give back pt_text
+        end
         set pt_in_string to no
         set pt_escaped to no
         set pt_i to 0
         while pt_i < length(pt_text)
             set pt_char to text.slice(pt_text, pt_i, 1)
             if pt_in_string is yes then
-                set pt_out to pt_out + pt_char
+                append("pt_parts", pt_char)
                 if pt_escaped is yes then
                     set pt_escaped to no
                 else if pt_char is "\\" then
@@ -30,40 +38,122 @@ module ApiFormat
                 end
             else if pt_char is "\"" then
                 set pt_in_string to yes
-                set pt_out to pt_out + pt_char
+                append("pt_parts", pt_char)
             else if pt_char is "{" or pt_char is "[" then
-                set pt_out to pt_out + pt_char
+                append("pt_parts", pt_char)
                 set pt_depth to pt_depth + 1
+                if pt_depth > MAX_PRETTY_DEPTH then
+                    give back pt_text
+                end
                 set pt_next to ""
                 if pt_i + 1 < length(pt_text) then
                     set pt_next to text.slice(pt_text, pt_i + 1, 1)
                 end
                 if pt_char is "{" and pt_next is "}" or pt_char is "[" and pt_next is "]" then
-                    set pt_out to pt_out + pt_next
+                    append("pt_parts", pt_next)
                     set pt_depth to pt_depth - 1
                     set pt_i to pt_i + 1
                 else
-                    set pt_out to pt_out + "\n" + indent_text(pt_depth)
+                    append("pt_parts", "\n")
+                    append("pt_parts", indent_text(pt_depth))
                 end
             else if pt_char is "}" or pt_char is "]" then
                 set pt_depth to pt_depth - 1
-                set pt_out to pt_out + "\n" + indent_text(pt_depth) + pt_char
+                append("pt_parts", "\n")
+                append("pt_parts", indent_text(pt_depth))
+                append("pt_parts", pt_char)
             else if pt_char is "," then
-                set pt_out to pt_out + ",\n" + indent_text(pt_depth)
+                append("pt_parts", ",\n")
+                append("pt_parts", indent_text(pt_depth))
             else if pt_char is ":" then
-                set pt_out to pt_out + ": "
+                append("pt_parts", ": ")
             else if pt_char is " " or pt_char is "\t" or pt_char is "\n" or pt_char is "\r" then
-                set pt_out to pt_out
+                set pt_parts to pt_parts
             else
-                set pt_out to pt_out + pt_char
+                append("pt_parts", pt_char)
             end
             set pt_i to pt_i + 1
         end
-        give back pt_out
+        give back join(pt_parts, "")
+    end
+    to char_codepoint(cc_value)
+        set cc_bytes to bytes.from_text(to_text(cc_value))
+        set cc_count to length(cc_bytes)
+        if cc_count <= 0 then
+            give back 0
+        end
+        if cc_count is 1 then
+            give back cc_bytes[0]
+        end
+        if cc_count is 2 then
+            give back cc_bytes[0] % 32 * 64 + cc_bytes[1] % 64
+        end
+        if cc_count is 3 then
+            give back cc_bytes[0] % 16 * 4096 + cc_bytes[1] % 64 * 64 + cc_bytes[2] % 64
+        end
+        if cc_count is 4 then
+            give back cc_bytes[0] % 8 * 262144 + cc_bytes[1] % 64 * 4096 + cc_bytes[2] % 64 * 64 + cc_bytes[3] % 64
+        end
+        give back 0
+    end
+    to unsafe_output_codepoint(uo_value)
+        set uo_code to math.floor(uo_value)
+        if uo_code is 9 or uo_code is 10 or uo_code is 13 then
+            give back no
+        end
+        if uo_code < 32 then
+            give back yes
+        end
+        if uo_code is 127 then
+            give back yes
+        end
+        if uo_code >= 128 and uo_code <= 159 then
+            give back yes
+        end
+        if uo_code is 173 or uo_code is 1564 then
+            give back yes
+        end
+        if uo_code >= 8203 and uo_code <= 8207 then
+            give back yes
+        end
+        if uo_code >= 8232 and uo_code <= 8238 then
+            give back yes
+        end
+        if uo_code >= 8288 and uo_code <= 8297 then
+            give back yes
+        end
+        if uo_code is 65279 then
+            give back yes
+        end
+        if uo_code >= 65529 and uo_code <= 65531 then
+            give back yes
+        end
+        give back no
+    end
+    to sanitize_text(sa_value)
+        set sa_source to to_text(sa_value)
+        set sa_parts to []
+        set sa_i to 0
+        while sa_i < length(sa_source)
+            set sa_char to text.slice(sa_source, sa_i, 1)
+            set sa_code to char_codepoint(sa_char)
+            if sa_code is 9 or sa_code is 10 or sa_code is 13 then
+                append("sa_parts", " ")
+            else if unsafe_output_codepoint(sa_code) is yes then
+                append("sa_parts", "?")
+            else
+                append("sa_parts", sa_char)
+            end
+            set sa_i to sa_i + 1
+        end
+        give back join(sa_parts, "")
     end
     to format_body(fb_body)
         set fb_text to to_text(fb_body)
         if trim(fb_text) is "" then
+            give back fb_text
+        end
+        if length(bytes.from_text(fb_text)) > MAX_PRETTY_BYTES then
             give back fb_text
         end
         try
@@ -97,20 +187,20 @@ module ApiFormat
         if fa_result.passed is no and fa_result.message is not "" then
             set fa_line to fa_line + " (" + fa_result.message + ")"
         end
-        give back fa_line
+        give back sanitize_text(fa_line)
     end
     to format_entry(fe_entry)
         set fe_status to "FAIL"
         if fe_entry.ok is yes then
             set fe_status to "PASS"
         end
-        set fe_lines to [fe_status + " " + fe_entry.request.method + " " + fe_entry.request.url]
+        set fe_lines to [fe_status + " " + sanitize_text(fe_entry.request.method) + " " + sanitize_text(fe_entry.request.url)]
         if fe_entry.response.ok is no then
-            set fe_lines to push(fe_lines, "  transport error: " + to_text(fe_entry.response.error))
+            set fe_lines to push(fe_lines, "  transport error: " + sanitize_text(fe_entry.response.error))
         else
             set fe_body to format_body(fe_entry.response.body)
             for each fe_body_line in text.split(fe_body, "\n")
-                set fe_lines to push(fe_lines, "  " + fe_body_line)
+                set fe_lines to push(fe_lines, "  " + sanitize_text(fe_body_line))
             end
         end
         if length(fe_entry.assertions) is 0 then
@@ -123,7 +213,7 @@ module ApiFormat
         give back join(fe_lines, "\n")
     end
     to format_report(fr_report)
-        set fr_lines to ["API Tester: " + fr_report.name, ""]
+        set fr_lines to ["API Tester: " + sanitize_text(fr_report.name), ""]
         for each fr_entry in fr_report.requests
             set fr_lines to push(fr_lines, format_entry(fr_entry))
             set fr_lines to push(fr_lines, "")
@@ -153,14 +243,14 @@ module ApiFormat
         give back fallback
     end
     to one_line(fo_value)
-        set fo_text to to_text(fo_value)
+        set fo_text to sanitize_text(fo_value)
         set fo_text to text.replace(fo_text, "\r", " ")
         set fo_text to text.replace(fo_text, "\n", " ")
         set fo_text to text.replace(fo_text, "\t", " ")
         give back fo_text
     end
     to xml_escape(xe_value)
-        set xe_text to to_text(xe_value)
+        set xe_text to sanitize_text(xe_value)
         set xe_text to text.replace(xe_text, "&", "&amp;")
         set xe_text to text.replace(xe_text, "<", "&lt;")
         set xe_text to text.replace(xe_text, ">", "&gt;")
@@ -171,7 +261,7 @@ module ApiFormat
     to format_list(fl_suite)
         set fl_name to af_record_get(fl_suite, "name", "api_tester")
         set fl_requests to af_record_get(fl_suite, "requests", [])
-        set fl_lines to ["Suite: " + to_text(fl_name)]
+        set fl_lines to ["Suite: " + sanitize_text(fl_name)]
         if is_list(fl_requests) is no then
             set fl_requests to []
         end
@@ -184,7 +274,7 @@ module ApiFormat
                 if to_text(fl_label) is "" then
                     set fl_label to to_text(af_record_get(fl_request, "method", "GET")) + " " + to_text(af_record_get(fl_request, "url", ""))
                 end
-                set fl_lines to push(fl_lines, to_text(fl_index + 1) + ". " + to_text(fl_label))
+                set fl_lines to push(fl_lines, to_text(fl_index + 1) + ". " + sanitize_text(fl_label))
                 set fl_index to fl_index + 1
             end
         end
@@ -335,16 +425,16 @@ module ApiFormat
         set fc_removed to af_record_get(fc_comparison, "removed", [])
         set fc_lines to ["Baseline: " + to_text(length(fc_regressions)) + " regressions, " + to_text(length(fc_fixed)) + " fixed, " + to_text(length(fc_new)) + " new, " + to_text(length(fc_removed)) + " removed, " + to_text(af_record_get(fc_comparison, "unchanged", 0)) + " unchanged"]
         for each fc_item in fc_regressions
-            set fc_lines to push(fc_lines, "REGRESSION " + to_text(af_record_get(fc_item, "name", "")))
+            set fc_lines to push(fc_lines, "REGRESSION " + sanitize_text(af_record_get(fc_item, "name", "")))
         end
         for each fc_item in fc_fixed
-            set fc_lines to push(fc_lines, "FIXED " + to_text(af_record_get(fc_item, "name", "")))
+            set fc_lines to push(fc_lines, "FIXED " + sanitize_text(af_record_get(fc_item, "name", "")))
         end
         for each fc_item in fc_new
-            set fc_lines to push(fc_lines, "NEW " + to_text(af_record_get(fc_item, "name", "")))
+            set fc_lines to push(fc_lines, "NEW " + sanitize_text(af_record_get(fc_item, "name", "")))
         end
         for each fc_item in fc_removed
-            set fc_lines to push(fc_lines, "REMOVED " + to_text(af_record_get(fc_item, "name", "")))
+            set fc_lines to push(fc_lines, "REMOVED " + sanitize_text(af_record_get(fc_item, "name", "")))
         end
         give back join(fc_lines, "\n")
     end
@@ -352,7 +442,7 @@ module ApiFormat
         set fh_flaky to af_record_get(fh_summary, "flaky", [])
         set fh_lines to ["History: " + to_text(af_record_get(fh_summary, "runs", 0)) + " runs, " + to_text(af_record_get(fh_summary, "passed_runs", 0)) + " passed, " + to_text(af_record_get(fh_summary, "failed_runs", 0)) + " failed, " + to_text(af_record_get(fh_summary, "pass_rate", 0)) + "% pass rate"]
         if is_list(fh_flaky) and length(fh_flaky) > 0 then
-            set fh_lines to push(fh_lines, "Flaky: " + join(fh_flaky, ", "))
+            set fh_lines to push(fh_lines, "Flaky: " + sanitize_text(join(fh_flaky, ", ")))
         end
         give back join(fh_lines, "\n")
     end

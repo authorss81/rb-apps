@@ -28,6 +28,15 @@ module ApiAssertions
         if ao_op is "matches" or ao_op is "match" or ao_op is "regex" then
             give back "matches"
         end
+        if ao_op is "not matches" or ao_op is "not match" or ao_op is "does not match" then
+            give back "not matches"
+        end
+        if ao_op is "in" or ao_op is "in list" or ao_op is "one of" then
+            give back "in"
+        end
+        if ao_op is "not in" or ao_op is "not in list" then
+            give back "not in"
+        end
         if ao_op is ">" or ao_op is "gt" or ao_op is "greater than" then
             give back "greater than"
         end
@@ -102,13 +111,13 @@ module ApiAssertions
     to child_value(cv_value, cv_token)
         set cv_lower to lowercase(cv_token)
         if is_record(cv_value) then
-            if cv_lower is "length" or cv_lower is "size" then
-                give back {ok: yes, value: length(keys(cv_value)), error: nothing}
-            end
             for each cv_key in keys(cv_value)
-                if cv_key is cv_token or lowercase(cv_key) is cv_lower then
+                if cv_key is cv_token then
                     give back {ok: yes, value: collections.field(cv_value, cv_key), error: nothing}
                 end
+            end
+            if cv_lower is "length" or cv_lower is "size" then
+                give back {ok: yes, value: length(keys(cv_value)), error: nothing}
             end
             give back {ok: no, value: nothing, error: "field not found: " + cv_token}
         end
@@ -270,6 +279,20 @@ module ApiAssertions
         end
         give back no
     end
+    to value_in(vi_actual, vi_expected)
+        if is_list(vi_expected) then
+            for each vi_item in vi_expected
+                if values_equal(vi_actual, vi_item) is yes then
+                    give back yes
+                end
+            end
+            give back no
+        end
+        if is_text(vi_expected) and is_text(vi_actual) then
+            give back contains(vi_expected, vi_actual)
+        end
+        give back no
+    end
     to boolean_text_equals(bt_text, bt_value)
         set bt_lower to lowercase(trim(bt_text))
         if bt_value is yes then
@@ -345,6 +368,19 @@ module ApiAssertions
             catch ev_regex_error
                 give back {ok: no, passed: no, error: "invalid regular expression: " + to_text(ev_regex_error)}
             end
+        end
+        if ev_op is "not matches" then
+            try
+                give back {ok: yes, passed: not regex.is_match(to_text(ev_actual), to_text(ev_expected)), error: nothing}
+            catch ev_not_regex_error
+                give back {ok: no, passed: no, error: "invalid regular expression: " + to_text(ev_not_regex_error)}
+            end
+        end
+        if ev_op is "in" then
+            give back {ok: yes, passed: value_in(ev_actual, ev_expected), error: nothing}
+        end
+        if ev_op is "not in" then
+            give back {ok: yes, passed: not value_in(ev_actual, ev_expected), error: nothing}
         end
         if ev_op is "greater than" or ev_op is "less than" or ev_op is "greater or equal" or ev_op is "less or equal" then
             set ev_order to compare_values(ev_actual, ev_expected)
