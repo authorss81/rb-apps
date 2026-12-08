@@ -6,9 +6,7 @@ import jq_core
 // dynamically scoped: a nested call that reuses a name would otherwise
 // overwrite its caller's loop counter.
 module JqFilter
-    constant FILTER_APP_NAME to "app-jq"
-    constant FILTER_APP_VERSION to "0.1.0"
-    constant FILTER_MAX_STEPS to 2000000
+    constant FILTER_MAX_CHARS to 65536
     constant FILTER_MAX_TOKENS to 8192
     constant FILTER_MAX_NESTING to 128
 
@@ -84,6 +82,7 @@ module JqFilter
     end
     to lx_read_string(lxs_text, lxs_at)
         import jq_filter
+        import jq_core
         set lxs_scan to jq_filter.jq_scan_string(lxs_text, lxs_at)
         if lxs_scan.ok is no then
             set lxs_problem to jq_filter.jq_error_at(lxs_text, lxs_at, lxs_scan.message)
@@ -94,19 +93,26 @@ module JqFilter
         try
             set lxs_value to json.parse(lxs_raw)
         catch error of Error lxs_problem2
-            give back {ok: no, token: nothing, next: lxs_at, message: "invalid string literal: " + lxs_problem2.message}
+            give back {ok: no, token: nothing, next: lxs_at, message: "invalid string literal: " + jq_core.jq_clean_problem(lxs_problem2.message)}
         end
         give back {ok: yes, token: {kind: "string", text: lxs_value, raw: lxs_raw, pos: lxs_at}, next: lxs_scan.next, message: ""}
     end
     to lx_read_number(lxn_text, lxn_at)
         import jq_filter
+        import jq_core
         set lxn_scan to jq_filter.jq_scan_number(lxn_text, lxn_at)
         if lxn_scan.ok is no then
             set lxn_problem to jq_filter.jq_error_at(lxn_text, lxn_at, lxn_scan.message)
             give back {ok: no, token: nothing, next: lxn_at, message: lxn_problem.message}
         end
         set lxn_raw to text.slice(lxn_text, lxn_at, lxn_scan.next - lxn_at)
-        give back {ok: yes, token: {kind: "number", text: to_number(lxn_raw), raw: lxn_raw, pos: lxn_at}, next: lxn_scan.next, message: ""}
+        set lxn_value to nothing
+        try
+            set lxn_value to to_number(lxn_raw)
+        catch error of Error lxn_problem2
+            give back {ok: no, token: nothing, next: lxn_at, message: "invalid number literal: " + jq_core.jq_clean_problem(lxn_problem2.message)}
+        end
+        give back {ok: yes, token: {kind: "number", text: lxn_value, raw: lxn_raw, pos: lxn_at}, next: lxn_scan.next, message: ""}
     end
     to lx_read_ident(lxi_text, lxi_at)
         import jq_filter
@@ -121,8 +127,8 @@ module JqFilter
         if not is_text(lx_text) then
             give back {ok: no, tokens: [], message: "filter must be text"}
         end
-        if length(lx_text) > 65536 then
-            give back {ok: no, tokens: [], message: "filter is larger than " + to_text(65536) + " characters"}
+        if length(lx_text) > FILTER_MAX_CHARS then
+            give back {ok: no, tokens: [], message: "filter is larger than " + to_text(FILTER_MAX_CHARS) + " characters"}
         end
         set lx_tokens to []
         set lx_i to 0
@@ -196,7 +202,7 @@ module JqFilter
         end
         give back pt_tokens[pt_i]
     end
-    to perr(pe_nodes, pe_at, pe_message)
+    to perr(pe_at, pe_message)
         import jq_filter
         give back {ok: no, ast: nothing, next: pe_at, message: pe_message, offset: pe_at}
     end
@@ -206,6 +212,9 @@ module JqFilter
         set fn_depth to 0
         set fn_max to 0
         set fn_run to 0
+        set fn_if_depth to 0
+        set fn_if_max to 0
+        set fn_pipes to 0
         for each fn_tok in fn_tokens
             set fn_is_prefix to no
             if fn_tok.kind is "punct" then
@@ -220,9 +229,22 @@ module JqFilter
                     end
                 else if fn_tok.text is "-" then
                     set fn_is_prefix to yes
+                else if fn_tok.text is "|" then
+                    set fn_pipes to fn_pipes + 1
                 end
-            else if fn_tok.kind is "ident" and fn_tok.text is "not" then
-                set fn_is_prefix to yes
+            else if fn_tok.kind is "ident" then
+                if fn_tok.text is "not" then
+                    set fn_is_prefix to yes
+                else if fn_tok.text is "if" then
+                    set fn_if_depth to fn_if_depth + 1
+                    if fn_if_depth > fn_if_max then
+                        set fn_if_max to fn_if_depth
+                    end
+                else if fn_tok.text is "end" then
+                    if fn_if_depth > 0 then
+                        set fn_if_depth to fn_if_depth - 1
+                    end
+                end
             end
             if fn_is_prefix is yes then
                 set fn_run to fn_run + 1
@@ -233,7 +255,7 @@ module JqFilter
                 set fn_run to 0
             end
         end
-        if fn_max > FILTER_MAX_NESTING then
+        if fn_max > FILTER_MAX_NESTING or fn_if_max > FILTER_MAX_NESTING or fn_pipes > FILTER_MAX_NESTING then
             give back {ok: no, message: "filter nesting exceeds the maximum depth of " + to_text(FILTER_MAX_NESTING)}
         end
         give back {ok: yes, message: ""}
@@ -724,7 +746,7 @@ module JqFilter
                 give back {ok: yes, ast: {kind: "literal", value: nothing, pos: py_tok.pos}, next: py_i + 1, message: "", offset: 0}
             end
             if py_tok.text is "nan" then
-                give back {ok: yes, ast: {kind: "literal", value: 0, pos: py_tok.pos}, next: py_i + 1, message: "", offset: 0}
+                give back {ok: yes, ast: {kind: "literal", value: nothing, pos: py_tok.pos}, next: py_i + 1, message: "", offset: 0}
             end
             if py_tok.text is "reduce" then
                 jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})

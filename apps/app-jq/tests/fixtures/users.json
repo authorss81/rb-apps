@@ -1,0 +1,5 @@
+[
+  {"name": "Ada", "age": 36, "active": true, "tags": ["math", "code"], "address": {"city": "London"}},
+  {"name": "Grace", "age": 45, "active": false, "tags": ["navy", "code"], "address": {"city": "New York"}},
+  {"name": "Linus", "age": 54, "active": true, "tags": ["kernel"], "address": {}}
+]

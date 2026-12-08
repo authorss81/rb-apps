@@ -1,3 +1,5 @@
+import jq_cli
+
 module AppJq
     to helper(aj_x)
         give back aj_x + 1
@@ -25,3 +27,5 @@ module AppJq
     end
     export all
 end
+
+jq_cli.main(sys.argv())

@@ -10,13 +10,9 @@
 // variables with a function-specific tag. That convention keeps nested calls
 // from clobbering their caller's loop counters.
 module Jq
-    constant APP_NAME to "app-jq"
-    constant APP_VERSION to "0.1.0"
     constant MAX_JSON_DEPTH to 128
-    constant MAX_EVAL_DEPTH to 256
-    constant MAX_FILTER_CHARS to 65536
     constant MAX_VALUE_CHARS to 16777216
-    constant UNSAFE_CONTROL_PATTERN to "[\u0000-\u0008\u000b-\u001f\u007f]"
+    constant MAX_INPUT_BYTES to 16777216
     constant HEX_DIGITS to "0123456789abcdefABCDEF"
 
     // ---- Small generic helpers -------------------------------------------
@@ -306,6 +302,9 @@ module Jq
             give back {ok: no, text: "", message: "bytes must be a list", offset: 0}
         end
         set jqpb_total to length(jqpb_raw)
+        if jqpb_total > MAX_INPUT_BYTES then
+            give back {ok: no, text: "", message: "byte input is larger than " + to_text(MAX_INPUT_BYTES) + " bytes", offset: 0}
+        end
         set jqpb_i to 0
         while jqpb_i < jqpb_total
             set jqpb_b0 to jqpb_raw[jqpb_i]
@@ -357,226 +356,439 @@ module Jq
         try
             set jqpb_decoded to bytes.text(jqpb_raw)
         catch error of Error jqpb_problem
-            give back {ok: no, text: "", message: "invalid UTF-8: " + jqpb_problem.message, offset: 0}
+            give back {ok: no, text: "", message: "invalid UTF-8: " + jq_clean_problem(jqpb_problem.message), offset: 0}
         end
         give back {ok: yes, text: jqpb_decoded, message: "", offset: 0}
     end
 
     // ---- JSON scanner ----------------------------------------------------
-    to jq_scan_digits(jsd_text, jsd_index)
-        set jsd_i to jsd_index
-        while jq_is_digit_char(jq_char_at(jsd_text, jsd_i)) is yes
-            set jsd_i to jsd_i + 1
+    //
+    // The hot path scans the UTF-8 bytes once and indexes a list of integers.
+    // The previous text scanner re-sliced and re-decoded every character, which
+    // made large strings and arrays quadratic in practice. Byte-indexed scans
+    // stay linear and also let callers recover both byte and character offsets.
+    to jq_clean_problem(jqcp_message)
+        if not is_text(jqcp_message) then
+            give back ""
         end
-        give back jsd_i
-    end
-    to jq_scan_hex4(jsh_text, jsh_index)
-        set jsh_i to jsh_index
-        set jsh_n to 0
-        while jsh_n < 4
-            if jq_is_hex_char(jq_char_at(jsh_text, jsh_i)) is no then
-                give back {ok: no, next: jsh_i, message: "incomplete unicode escape"}
-            end
-            set jsh_i to jsh_i + 1
-            set jsh_n to jsh_n + 1
+        set jqcp_text to jqcp_message
+        set jqcp_cut to text.index_of(jqcp_text, "\n")
+        if jqcp_cut is not nothing then
+            set jqcp_text to text.slice(jqcp_text, 0, jqcp_cut)
         end
-        give back {ok: yes, next: jsh_i, message: ""}
+        if text.starts_with(jqcp_text, "RuntimeError: ") then
+            set jqcp_text to text.slice(jqcp_text, 14, length(jqcp_text) - 14)
+        else if text.starts_with(jqcp_text, "Error: ") then
+            set jqcp_text to text.slice(jqcp_text, 7, length(jqcp_text) - 7)
+        end
+        if text.contains(jqcp_text, "infinity is not a finite number") or text.contains(jqcp_text, "not a finite number") then
+            give back "number is out of range"
+        end
+        give back jqcp_text
     end
-    to jq_scan_string(jss_text, jss_index)
-        set jss_i to jss_index + 1
-        while jss_i < length(jss_text)
-            set jss_ch to jq_char_at(jss_text, jss_i)
-            if jss_ch is "\"" then
-                give back {ok: yes, next: jss_i + 1, message: ""}
+    to jq_is_ws_byte(jqwb_b)
+        if not is_number(jqwb_b) then
+            give back no
+        end
+        give back jqwb_b is 32 or jqwb_b is 9 or jqwb_b is 13 or jqwb_b is 10
+    end
+    to jq_is_digit_byte(jqdb_b)
+        if not is_number(jqdb_b) then
+            give back no
+        end
+        give back jqdb_b >= 48 and jqdb_b <= 57
+    end
+    to jq_is_hex_byte(jqhb_b)
+        if not is_number(jqhb_b) then
+            give back no
+        end
+        if jqhb_b >= 48 and jqhb_b <= 57 then
+            give back yes
+        end
+        if jqhb_b >= 65 and jqhb_b <= 70 then
+            give back yes
+        end
+        if jqhb_b >= 97 and jqhb_b <= 102 then
+            give back yes
+        end
+        give back no
+    end
+    to jq_is_utf8_continuation(jqiuc_b)
+        give back is_number(jqiuc_b) and jqiuc_b >= 128 and jqiuc_b < 192
+    end
+    to jq_byte_is_ws(jqbw_raw, jqbw_index)
+        if jqbw_index < 0 or jqbw_index >= length(jqbw_raw) then
+            give back no
+        end
+        give back jq_is_ws_byte(jqbw_raw[jqbw_index])
+    end
+    to jq_byte_is_digit(jqbd_raw, jqbd_index)
+        if jqbd_index < 0 or jqbd_index >= length(jqbd_raw) then
+            give back no
+        end
+        give back jq_is_digit_byte(jqbd_raw[jqbd_index])
+    end
+    to jq_byte_is_hex(jqbh_raw, jqbh_index)
+        if jqbh_index < 0 or jqbh_index >= length(jqbh_raw) then
+            give back no
+        end
+        give back jq_is_hex_byte(jqbh_raw[jqbh_index])
+    end
+    to jq_byte_equals(jqbe_raw, jqbe_index, jqbe_value)
+        if jqbe_index < 0 or jqbe_index >= length(jqbe_raw) then
+            give back no
+        end
+        give back jqbe_raw[jqbe_index] is jqbe_value
+    end
+    to jq_advance_bytes(jqab_raw, jqab_from, jqab_to, jqab_line, jqab_column)
+        set jqab_i to jqab_from
+        set jqab_l to jqab_line
+        set jqab_c to jqab_column
+        if jqab_to > length(jqab_raw) then
+            set jqab_to to length(jqab_raw)
+        end
+        while jqab_i < jqab_to
+            set jqab_b to jqab_raw[jqab_i]
+            if jqab_b is 10 then
+                set jqab_l to jqab_l + 1
+                set jqab_c to 1
+            else if jq_is_utf8_continuation(jqab_b) is no then
+                set jqab_c to jqab_c + 1
             end
-            if jss_ch is "\\" then
-                set jss_esc to jq_char_at(jss_text, jss_i + 1)
-                if jss_esc is "" then
-                    give back {ok: no, next: jss_i, message: "unterminated string escape"}
+            set jqab_i to jqab_i + 1
+        end
+        give back {byte: jqab_i, line: jqab_l, column: jqab_c}
+    end
+    to jq_next_line_byte(jqnlb_raw, jqnlb_index)
+        set jqnlb_i to jqnlb_index
+        while jqnlb_i < length(jqnlb_raw)
+            if jqnlb_raw[jqnlb_i] is 10 then
+                give back jqnlb_i + 1
+            end
+            set jqnlb_i to jqnlb_i + 1
+        end
+        give back length(jqnlb_raw)
+    end
+    to jq_advance_char_bytes(jqacb_raw, jqacb_char, jqacb_from, jqacb_to)
+        set jqacb_i to jqacb_from
+        set jqacb_c to jqacb_char
+        if jqacb_to > length(jqacb_raw) then
+            set jqacb_to to length(jqacb_raw)
+        end
+        while jqacb_i < jqacb_to
+            if jq_is_utf8_continuation(jqacb_raw[jqacb_i]) is no then
+                set jqacb_c to jqacb_c + 1
+            end
+            set jqacb_i to jqacb_i + 1
+        end
+        give back jqacb_c
+    end
+    to jq_error_at_bytes(jqeab_text, jqeab_byte, jqeab_char, jqeab_msg)
+        set jqeab_lc to jq_line_column(jqeab_text, jqeab_char)
+        give back {ok: no, message: jqeab_msg + " at byte " + to_text(jqeab_byte) + " (line " + to_text(jqeab_lc.line) + ", column " + to_text(jqeab_lc.column) + ")", offset: jqeab_byte, line: jqeab_lc.line, column: jqeab_lc.column}
+    end
+    to jq_scan_hex4_bytes(jshb_raw, jshb_index)
+        set jshb_i to jshb_index
+        set jshb_n to 0
+        while jshb_n < 4
+            if jq_byte_is_hex(jshb_raw, jshb_i) is no then
+                give back {ok: no, next: jshb_i, message: "incomplete unicode escape"}
+            end
+            set jshb_i to jshb_i + 1
+            set jshb_n to jshb_n + 1
+        end
+        give back {ok: yes, next: jshb_i, message: ""}
+    end
+    to jq_scan_string_bytes(jssb_text, jssb_raw, jssb_index, jssb_char)
+        set jssb_n to length(jssb_raw)
+        set jssb_i to jssb_index + 1
+        set jssb_ci to jssb_char + 1
+        while jssb_i < jssb_n
+            set jssb_b to jssb_raw[jssb_i]
+            if jssb_b is 34 then
+                give back {ok: yes, next: jssb_i + 1, char_next: jssb_ci + 1, message: ""}
+            end
+            if jssb_b is 92 then
+                if jssb_i + 1 >= jssb_n then
+                    give back {ok: no, next: jssb_i, char_next: jssb_ci, message: "unterminated string escape"}
                 end
-                if jss_esc is "\"" or jss_esc is "\\" or jss_esc is "/" or jss_esc is "b" or jss_esc is "f" or jss_esc is "n" or jss_esc is "r" or jss_esc is "t" then
-                    set jss_i to jss_i + 2
-                else if jss_esc is "u" then
-                    set jss_hex to jq_scan_hex4(jss_text, jss_i + 2)
-                    if jss_hex.ok is no then
-                        give back {ok: no, next: jss_hex.next, message: jss_hex.message}
+                set jssb_esc to jssb_raw[jssb_i + 1]
+                if jssb_esc is 34 or jssb_esc is 92 or jssb_esc is 47 or jssb_esc is 98 or jssb_esc is 102 or jssb_esc is 110 or jssb_esc is 114 or jssb_esc is 116 then
+                    set jssb_i to jssb_i + 2
+                    set jssb_ci to jssb_ci + 2
+                else if jssb_esc is 117 then
+                    set jssb_hex to jq_scan_hex4_bytes(jssb_raw, jssb_i + 2)
+                    if jssb_hex.ok is no then
+                        give back {ok: no, next: jssb_hex.next, char_next: jssb_ci + (jssb_hex.next - jssb_i), message: jssb_hex.message}
                     end
-                    set jss_i to jss_hex.next
+                    set jssb_ci to jssb_ci + (jssb_hex.next - jssb_i)
+                    set jssb_i to jssb_hex.next
                 else
-                    give back {ok: no, next: jss_i + 1, message: "invalid string escape"}
+                    give back {ok: no, next: jssb_i + 1, char_next: jssb_ci + 1, message: "invalid string escape"}
                 end
             else
-                if jq_codepoint(jss_ch) < 32 then
-                    give back {ok: no, next: jss_i, message: "control character in string is not allowed"}
+                if jssb_b < 32 then
+                    give back {ok: no, next: jssb_i, char_next: jssb_ci, message: "control character in string is not allowed"}
                 end
-                set jss_i to jss_i + 1
+                if jq_is_utf8_continuation(jssb_b) is no then
+                    set jssb_ci to jssb_ci + 1
+                end
+                set jssb_i to jssb_i + 1
             end
         end
-        give back {ok: no, next: jss_i, message: "unterminated string"}
+        give back {ok: no, next: jssb_i, char_next: jssb_ci, message: "unterminated string"}
+    end
+    to jq_scan_number_bytes(jsnb_raw, jsnb_index, jsnb_char)
+        set jsnb_n to length(jsnb_raw)
+        set jsnb_i to jsnb_index
+        if jq_byte_equals(jsnb_raw, jsnb_i, 45) is yes then
+            set jsnb_i to jsnb_i + 1
+        end
+        if jsnb_i >= jsnb_n then
+            give back {ok: no, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: "invalid number"}
+        end
+        set jsnb_ch to jsnb_raw[jsnb_i]
+        if jsnb_ch is 48 then
+            set jsnb_i to jsnb_i + 1
+        else if jq_is_digit_byte(jsnb_ch) is yes then
+            while jq_byte_is_digit(jsnb_raw, jsnb_i) is yes
+                set jsnb_i to jsnb_i + 1
+            end
+        else
+            give back {ok: no, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: "invalid number"}
+        end
+        if jq_byte_equals(jsnb_raw, jsnb_i, 46) is yes then
+            set jsnb_i to jsnb_i + 1
+            if jq_byte_is_digit(jsnb_raw, jsnb_i) is no then
+                give back {ok: no, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: "invalid number fraction"}
+            end
+            while jq_byte_is_digit(jsnb_raw, jsnb_i) is yes
+                set jsnb_i to jsnb_i + 1
+            end
+        end
+        if jq_byte_equals(jsnb_raw, jsnb_i, 101) is yes or jq_byte_equals(jsnb_raw, jsnb_i, 69) is yes then
+            set jsnb_i to jsnb_i + 1
+            if jq_byte_equals(jsnb_raw, jsnb_i, 43) is yes or jq_byte_equals(jsnb_raw, jsnb_i, 45) is yes then
+                set jsnb_i to jsnb_i + 1
+            end
+            if jq_byte_is_digit(jsnb_raw, jsnb_i) is no then
+                give back {ok: no, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: "invalid number exponent"}
+            end
+            while jq_byte_is_digit(jsnb_raw, jsnb_i) is yes
+                set jsnb_i to jsnb_i + 1
+            end
+        end
+        give back {ok: yes, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: ""}
+    end
+    to jq_scan_literal_bytes(jslb_raw, jslb_index, jslb_char, jslb_literal, jslb_kind)
+        set jslb_bytes to bytes.from_text(jslb_literal)
+        if jslb_index + length(jslb_bytes) > length(jslb_raw) then
+            give back {ok: no, next: jslb_index, char_next: jslb_char, message: "invalid literal"}
+        end
+        set jslb_k to 0
+        while jslb_k < length(jslb_bytes)
+            if jslb_raw[jslb_index + jslb_k] is not jslb_bytes[jslb_k] then
+                give back {ok: no, next: jslb_index, char_next: jslb_char, message: "invalid literal"}
+            end
+            set jslb_k to jslb_k + 1
+        end
+        give back {ok: yes, next: jslb_index + length(jslb_bytes), char_next: jslb_char + length(jslb_bytes), kind: jslb_kind, message: ""}
+    end
+    to jq_scan_value_bytes(jsvb_text, jsvb_raw, jsvb_index, jsvb_char, jsvb_depth)
+        import jq_core
+        if jsvb_depth > MAX_JSON_DEPTH then
+            give back {ok: no, next: jsvb_index, char_next: jsvb_char, message: "JSON nesting exceeds the maximum depth of " + to_text(MAX_JSON_DEPTH)}
+        end
+        set jsvb_n to length(jsvb_raw)
+        set jsvb_i to jsvb_index
+        set jsvb_ci to jsvb_char
+        while jq_byte_is_ws(jsvb_raw, jsvb_i) is yes
+            set jsvb_i to jsvb_i + 1
+            set jsvb_ci to jsvb_ci + 1
+        end
+        if jsvb_i >= jsvb_n then
+            give back {ok: no, next: jsvb_i, char_next: jsvb_ci, message: "unexpected end of input"}
+        end
+        set jsvb_b to jsvb_raw[jsvb_i]
+        if jsvb_b is 34 then
+            set jsvb_scanned to jq_scan_string_bytes(jsvb_text, jsvb_raw, jsvb_i, jsvb_ci)
+            if jsvb_scanned.ok is no then
+                give back {ok: no, next: jsvb_scanned.next, char_next: jsvb_scanned.char_next, message: jsvb_scanned.message}
+            end
+            give back {ok: yes, next: jsvb_scanned.next, char_next: jsvb_scanned.char_next, kind: "string", message: ""}
+        end
+        if jsvb_b is 91 then
+            set jsvb_j to jsvb_i + 1
+            set jsvb_cj to jsvb_ci + 1
+            while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
+                set jsvb_j to jsvb_j + 1
+                set jsvb_cj to jsvb_cj + 1
+            end
+            if jq_byte_equals(jsvb_raw, jsvb_j, 93) is yes then
+                give back {ok: yes, next: jsvb_j + 1, char_next: jsvb_cj + 1, kind: "array", message: ""}
+            end
+            while yes
+                set jsvb_child to jq_core.jq_scan_value_bytes(jsvb_text, jsvb_raw, jsvb_j, jsvb_cj, jsvb_depth + 1)
+                if jsvb_child.ok is no then
+                    give back {ok: no, next: jsvb_child.next, char_next: jsvb_child.char_next, message: jsvb_child.message}
+                end
+                set jsvb_j to jsvb_child.next
+                set jsvb_cj to jsvb_child.char_next
+                while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
+                    set jsvb_j to jsvb_j + 1
+                    set jsvb_cj to jsvb_cj + 1
+                end
+                if jsvb_j >= jsvb_n then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "unterminated array"}
+                end
+                if jsvb_raw[jsvb_j] is 93 then
+                    give back {ok: yes, next: jsvb_j + 1, char_next: jsvb_cj + 1, kind: "array", message: ""}
+                end
+                if jsvb_raw[jsvb_j] is not 44 then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "expected ',' or ']' in array"}
+                end
+                set jsvb_j to jsvb_j + 1
+                set jsvb_cj to jsvb_cj + 1
+                while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
+                    set jsvb_j to jsvb_j + 1
+                    set jsvb_cj to jsvb_cj + 1
+                end
+                if jq_byte_equals(jsvb_raw, jsvb_j, 93) is yes then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "trailing comma in array"}
+                end
+            end
+        end
+        if jsvb_b is 123 then
+            set jsvb_j to jsvb_i + 1
+            set jsvb_cj to jsvb_ci + 1
+            while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
+                set jsvb_j to jsvb_j + 1
+                set jsvb_cj to jsvb_cj + 1
+            end
+            if jq_byte_equals(jsvb_raw, jsvb_j, 125) is yes then
+                give back {ok: yes, next: jsvb_j + 1, char_next: jsvb_cj + 1, kind: "object", message: ""}
+            end
+            while yes
+                if jsvb_j >= jsvb_n then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "unterminated object"}
+                end
+                if jsvb_raw[jsvb_j] is not 34 then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "object key must be a string"}
+                end
+                set jsvb_key to jq_scan_string_bytes(jsvb_text, jsvb_raw, jsvb_j, jsvb_cj)
+                if jsvb_key.ok is no then
+                    give back {ok: no, next: jsvb_key.next, char_next: jsvb_key.char_next, message: jsvb_key.message}
+                end
+                set jsvb_j to jsvb_key.next
+                set jsvb_cj to jsvb_key.char_next
+                while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
+                    set jsvb_j to jsvb_j + 1
+                    set jsvb_cj to jsvb_cj + 1
+                end
+                if jsvb_j >= jsvb_n or jsvb_raw[jsvb_j] is not 58 then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "expected ':' after object key"}
+                end
+                set jsvb_j to jsvb_j + 1
+                set jsvb_cj to jsvb_cj + 1
+                set jsvb_child to jq_core.jq_scan_value_bytes(jsvb_text, jsvb_raw, jsvb_j, jsvb_cj, jsvb_depth + 1)
+                if jsvb_child.ok is no then
+                    give back {ok: no, next: jsvb_child.next, char_next: jsvb_child.char_next, message: jsvb_child.message}
+                end
+                set jsvb_j to jsvb_child.next
+                set jsvb_cj to jsvb_child.char_next
+                while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
+                    set jsvb_j to jsvb_j + 1
+                    set jsvb_cj to jsvb_cj + 1
+                end
+                if jsvb_j >= jsvb_n then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "unterminated object"}
+                end
+                if jsvb_raw[jsvb_j] is 125 then
+                    give back {ok: yes, next: jsvb_j + 1, char_next: jsvb_cj + 1, kind: "object", message: ""}
+                end
+                if jsvb_raw[jsvb_j] is not 44 then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "expected ',' or '}' in object"}
+                end
+                set jsvb_j to jsvb_j + 1
+                set jsvb_cj to jsvb_cj + 1
+                while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
+                    set jsvb_j to jsvb_j + 1
+                    set jsvb_cj to jsvb_cj + 1
+                end
+                if jq_byte_equals(jsvb_raw, jsvb_j, 125) is yes then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "trailing comma in object"}
+                end
+            end
+        end
+        if jsvb_b is 116 then
+            give back jq_scan_literal_bytes(jsvb_raw, jsvb_i, jsvb_ci, "true", "boolean")
+        end
+        if jsvb_b is 102 then
+            give back jq_scan_literal_bytes(jsvb_raw, jsvb_i, jsvb_ci, "false", "boolean")
+        end
+        if jsvb_b is 110 then
+            give back jq_scan_literal_bytes(jsvb_raw, jsvb_i, jsvb_ci, "null", "null")
+        end
+        if jsvb_b is 45 or jq_is_digit_byte(jsvb_b) is yes then
+            set jsvb_scanned to jq_scan_number_bytes(jsvb_raw, jsvb_i, jsvb_ci)
+            if jsvb_scanned.ok is no then
+                give back {ok: no, next: jsvb_scanned.next, char_next: jsvb_scanned.char_next, message: jsvb_scanned.message}
+            end
+            give back {ok: yes, next: jsvb_scanned.next, char_next: jsvb_scanned.char_next, kind: "number", message: ""}
+        end
+        set jsvb_shown to text.slice(jsvb_text, jsvb_ci, 1)
+        if jsvb_shown is "" then
+            set jsvb_shown to "?"
+        end
+        give back {ok: no, next: jsvb_i, char_next: jsvb_ci, message: "unexpected character '" + jsvb_shown + "'"}
+    end
+    to jq_scan_string(jss_text, jss_index)
+        import jq_core
+        if not is_text(jss_text) then
+            give back {ok: no, next: jss_index, message: "string input must be text"}
+        end
+        set jss_raw to bytes.from_text(jss_text)
+        set jss_byte to jq_byte_offset(jss_text, jss_index)
+        set jss_scan to jq_scan_string_bytes(jss_text, jss_raw, jss_byte, jss_index)
+        give back {ok: jss_scan.ok, next: jss_scan.char_next, message: jss_scan.message}
     end
     to jq_scan_number(jsn_text, jsn_index)
-        set jsn_i to jsn_index
-        if jq_char_at(jsn_text, jsn_i) is "-" then
-            set jsn_i to jsn_i + 1
+        import jq_core
+        if not is_text(jsn_text) then
+            give back {ok: no, next: jsn_index, message: "number input must be text"}
         end
-        set jsn_ch to jq_char_at(jsn_text, jsn_i)
-        if jsn_ch is "" then
-            give back {ok: no, next: jsn_i, message: "invalid number"}
-        end
-        if jsn_ch is "0" then
-            set jsn_i to jsn_i + 1
-        else if jq_is_digit_char(jsn_ch) is yes then
-            set jsn_i to jq_scan_digits(jsn_text, jsn_i)
-        else
-            give back {ok: no, next: jsn_i, message: "invalid number"}
-        end
-        if jq_char_at(jsn_text, jsn_i) is "." then
-            set jsn_i to jsn_i + 1
-            if jq_is_digit_char(jq_char_at(jsn_text, jsn_i)) is no then
-                give back {ok: no, next: jsn_i, message: "invalid number fraction"}
-            end
-            set jsn_i to jq_scan_digits(jsn_text, jsn_i)
-        end
-        if jq_char_at(jsn_text, jsn_i) is "e" or jq_char_at(jsn_text, jsn_i) is "E" then
-            set jsn_i to jsn_i + 1
-            if jq_char_at(jsn_text, jsn_i) is "+" or jq_char_at(jsn_text, jsn_i) is "-" then
-                set jsn_i to jsn_i + 1
-            end
-            if jq_is_digit_char(jq_char_at(jsn_text, jsn_i)) is no then
-                give back {ok: no, next: jsn_i, message: "invalid number exponent"}
-            end
-            set jsn_i to jq_scan_digits(jsn_text, jsn_i)
-        end
-        give back {ok: yes, next: jsn_i, message: ""}
-    end
-    to jq_scan_literal(jsl_text, jsl_index, jsl_literal, jsl_kind)
-        if jq_starts_at(jsl_text, jsl_index, jsl_literal) is no then
-            give back {ok: no, next: jsl_index, message: "invalid literal"}
-        end
-        give back {ok: yes, next: jsl_index + length(jsl_literal), kind: jsl_kind, message: ""}
+        set jsn_raw to bytes.from_text(jsn_text)
+        set jsn_byte to jq_byte_offset(jsn_text, jsn_index)
+        set jsn_scan to jq_scan_number_bytes(jsn_raw, jsn_byte, jsn_index)
+        give back {ok: jsn_scan.ok, next: jsn_scan.char_next, message: jsn_scan.message}
     end
     to jq_scan_value(jsv_text, jsv_index, jsv_depth)
         import jq_core
-        if jsv_depth > MAX_JSON_DEPTH then
-            give back {ok: no, next: jsv_index, message: "JSON nesting exceeds the maximum depth of " + to_text(MAX_JSON_DEPTH)}
+        if not is_text(jsv_text) then
+            give back {ok: no, next: jsv_index, message: "JSON input must be text"}
         end
-        set jsv_i to jsv_index
-        while jq_is_ws_char(jq_char_at(jsv_text, jsv_i))
-            set jsv_i to jsv_i + 1
+        set jsv_raw to bytes.from_text(jsv_text)
+        set jsv_byte to jq_byte_offset(jsv_text, jsv_index)
+        set jsv_scan to jq_scan_value_bytes(jsv_text, jsv_raw, jsv_byte, jsv_index, jsv_depth)
+        if jsv_scan.ok is yes then
+            give back {ok: yes, next: jsv_scan.char_next, kind: jsv_scan.kind, message: ""}
         end
-        set jsv_ch to jq_char_at(jsv_text, jsv_i)
-        if jsv_ch is "" then
-            give back {ok: no, next: jsv_i, message: "unexpected end of input"}
+        give back {ok: no, next: jsv_scan.char_next, message: jsv_scan.message}
+    end
+    to jq_parse_json_trusted(jpt_text, jpt_base)
+        if not is_text(jpt_text) then
+            give back {ok: no, value: nothing, message: "JSON input must be text", offset: jpt_base, next: 0}
         end
-        if jsv_ch is "\"" then
-            set jsv_scanned to jq_scan_string(jsv_text, jsv_i)
-            if jsv_scanned.ok is no then
-                give back {ok: no, next: jsv_scanned.next, message: jsv_scanned.message}
-            end
-            give back {ok: yes, next: jsv_scanned.next, kind: "string", message: ""}
+        if length(jpt_text) > MAX_VALUE_CHARS then
+            give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: jpt_base, next: 0}
         end
-        if jsv_ch is "[" then
-            set jsv_j to jsv_i + 1
-            while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
-                set jsv_j to jsv_j + 1
-            end
-            if jq_char_at(jsv_text, jsv_j) is "]" then
-                give back {ok: yes, next: jsv_j + 1, kind: "array", message: ""}
-            end
-            while yes
-                set jsv_value_scan to jq_core.jq_scan_value(jsv_text, jsv_j, jsv_depth + 1)
-                if jsv_value_scan.ok is no then
-                    give back {ok: no, next: jsv_value_scan.next, message: jsv_value_scan.message}
-                end
-                set jsv_j to jsv_value_scan.next
-                while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
-                    set jsv_j to jsv_j + 1
-                end
-                if jq_char_at(jsv_text, jsv_j) is "" then
-                    give back {ok: no, next: jsv_j, message: "unterminated array"}
-                end
-                if jq_char_at(jsv_text, jsv_j) is "]" then
-                    give back {ok: yes, next: jsv_j + 1, kind: "array", message: ""}
-                end
-                if jq_char_at(jsv_text, jsv_j) is not "," then
-                    give back {ok: no, next: jsv_j, message: "expected ',' or ']' in array"}
-                end
-                set jsv_j to jsv_j + 1
-                while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
-                    set jsv_j to jsv_j + 1
-                end
-                if jq_char_at(jsv_text, jsv_j) is "]" then
-                    give back {ok: no, next: jsv_j, message: "trailing comma in array"}
-                end
-            end
+        set jpt_parsed to nothing
+        try
+            set jpt_parsed to json.parse(jpt_text)
+        catch error of Error jpt_problem
+            give back {ok: no, value: nothing, message: "invalid JSON: " + jq_clean_problem(jpt_problem.message), offset: jpt_base, next: 0}
         end
-        if jsv_ch is "{" then
-            set jsv_j to jsv_i + 1
-            while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
-                set jsv_j to jsv_j + 1
-            end
-            if jq_char_at(jsv_text, jsv_j) is "}" then
-                give back {ok: yes, next: jsv_j + 1, kind: "object", message: ""}
-            end
-            while yes
-                if jq_char_at(jsv_text, jsv_j) is not "\"" then
-                    give back {ok: no, next: jsv_j, message: "object key must be a string"}
-                end
-                set jsv_key_scan to jq_scan_string(jsv_text, jsv_j)
-                if jsv_key_scan.ok is no then
-                    give back {ok: no, next: jsv_key_scan.next, message: jsv_key_scan.message}
-                end
-                set jsv_j to jsv_key_scan.next
-                while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
-                    set jsv_j to jsv_j + 1
-                end
-                if jq_char_at(jsv_text, jsv_j) is not ":" then
-                    give back {ok: no, next: jsv_j, message: "expected ':' after object key"}
-                end
-                set jsv_j to jsv_j + 1
-                set jsv_value_scan to jq_core.jq_scan_value(jsv_text, jsv_j, jsv_depth + 1)
-                if jsv_value_scan.ok is no then
-                    give back {ok: no, next: jsv_value_scan.next, message: jsv_value_scan.message}
-                end
-                set jsv_j to jsv_value_scan.next
-                while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
-                    set jsv_j to jsv_j + 1
-                end
-                if jq_char_at(jsv_text, jsv_j) is "" then
-                    give back {ok: no, next: jsv_j, message: "unterminated object"}
-                end
-                if jq_char_at(jsv_text, jsv_j) is "}" then
-                    give back {ok: yes, next: jsv_j + 1, kind: "object", message: ""}
-                end
-                if jq_char_at(jsv_text, jsv_j) is not "," then
-                    give back {ok: no, next: jsv_j, message: "expected ',' or '}' in object"}
-                end
-                set jsv_j to jsv_j + 1
-                while jq_is_ws_char(jq_char_at(jsv_text, jsv_j))
-                    set jsv_j to jsv_j + 1
-                end
-                if jq_char_at(jsv_text, jsv_j) is "}" then
-                    give back {ok: no, next: jsv_j, message: "trailing comma in object"}
-                end
-            end
-        end
-        if jsv_ch is "t" then
-            give back jq_scan_literal(jsv_text, jsv_i, "true", "boolean")
-        end
-        if jsv_ch is "f" then
-            give back jq_scan_literal(jsv_text, jsv_i, "false", "boolean")
-        end
-        if jsv_ch is "n" then
-            give back jq_scan_literal(jsv_text, jsv_i, "null", "null")
-        end
-        if jsv_ch is "-" or jq_is_digit_char(jsv_ch) is yes then
-            set jsv_scanned to jq_scan_number(jsv_text, jsv_i)
-            if jsv_scanned.ok is no then
-                give back {ok: no, next: jsv_scanned.next, message: jsv_scanned.message}
-            end
-            give back {ok: yes, next: jsv_scanned.next, kind: "number", message: ""}
-        end
-        give back {ok: no, next: jsv_i, message: "unexpected character '" + jsv_ch + "'"}
+        give back {ok: yes, value: jpt_parsed, message: "", offset: jpt_base, next: length(jpt_text)}
     end
     to jq_parse_json_value(jpv_text, jpv_base)
         if not is_text(jpv_text) then
@@ -585,26 +797,24 @@ module Jq
         if length(jpv_text) > MAX_VALUE_CHARS then
             give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: jpv_base, next: 0}
         end
-        set jpv_scan to jq_scan_value(jpv_text, 0, 1)
+        set jpv_raw to bytes.from_text(jpv_text)
+        set jpv_scan to jq_scan_value_bytes(jpv_text, jpv_raw, 0, 0, 1)
         if jpv_scan.ok is no then
-            set jpv_problem to jq_error_at(jpv_text, jpv_scan.next, jpv_scan.message)
-            give back {ok: no, value: nothing, message: jpv_problem.message, offset: jpv_base + jpv_problem.offset, next: jpv_scan.next}
+            set jpv_problem to jq_error_at_bytes(jpv_text, jpv_scan.next, jpv_scan.char_next, jpv_scan.message)
+            give back {ok: no, value: nothing, message: jpv_problem.message, offset: jpv_base + jpv_problem.offset, next: jpv_scan.char_next}
         end
         set jpv_i to jpv_scan.next
-        while jq_is_ws_char(jq_char_at(jpv_text, jpv_i))
+        set jpv_ci to jpv_scan.char_next
+        while jq_byte_is_ws(jpv_raw, jpv_i) is yes
             set jpv_i to jpv_i + 1
+            set jpv_ci to jpv_ci + 1
         end
-        if jpv_i < length(jpv_text) then
-            set jpv_problem to jq_error_at(jpv_text, jpv_i, "unexpected trailing data")
-            give back {ok: no, value: nothing, message: jpv_problem.message, offset: jpv_base + jpv_problem.offset, next: jpv_i}
+        if jpv_i < length(jpv_raw) then
+            set jpv_problem to jq_error_at_bytes(jpv_text, jpv_i, jpv_ci, "unexpected trailing data")
+            give back {ok: no, value: nothing, message: jpv_problem.message, offset: jpv_base + jpv_problem.offset, next: jpv_ci}
         end
-        set jpv_parsed to nothing
-        try
-            set jpv_parsed to json.parse(jq_trim_json_ws(jpv_text))
-        catch error of Error jpv_problem2
-            give back {ok: no, value: nothing, message: "invalid JSON: " + jpv_problem2.message, offset: jpv_base, next: jpv_scan.next}
-        end
-        give back {ok: yes, value: jpv_parsed, message: "", offset: jpv_base, next: jpv_scan.next}
+        set jpv_parsed to jq_parse_json_trusted(jpv_text, jpv_base)
+        give back {ok: jpv_parsed.ok, value: jpv_parsed.value, message: jpv_parsed.message, offset: jpv_parsed.offset, next: jpv_scan.char_next}
     end
     to jq_parse_json(jpj_text)
         if not is_text(jpj_text) then
@@ -633,8 +843,8 @@ module Jq
         if length(jps_text) > MAX_VALUE_CHARS then
             give back {ok: no, values: [], records: [], errors: [{message: "input is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}]}
         end
+        set jps_raw to bytes.from_text(jps_text)
         set jps_i to 0
-        set jps_pos to 0
         set jps_byte to 0
         set jps_line to 1
         set jps_column to 1
@@ -643,26 +853,35 @@ module Jq
         set jps_errors to []
         set jps_index to 0
         while jps_i < length(jps_text)
-            while jq_is_ws_char(jq_char_at(jps_text, jps_i))
-                set jps_i to jps_i + 1
+            set jps_skipping to yes
+            while jps_skipping is yes
+                if jps_byte >= length(jps_raw) then
+                    set jps_skipping to no
+                else if jq_is_ws_byte(jps_raw[jps_byte]) is yes then
+                    if jps_raw[jps_byte] is 10 then
+                        set jps_line to jps_line + 1
+                        set jps_column to 1
+                    else
+                        set jps_column to jps_column + 1
+                    end
+                    set jps_byte to jps_byte + 1
+                    set jps_i to jps_i + 1
+                else
+                    set jps_skipping to no
+                end
             end
-            set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_i, jps_byte, jps_line, jps_column)
-            set jps_pos to jps_cursor.index
-            set jps_byte to jps_cursor.byte
-            set jps_line to jps_cursor.line
-            set jps_column to jps_cursor.column
             if jps_i >= length(jps_text) then
                 set jps_i to length(jps_text)
             else
                 set jps_start_byte to jps_byte
                 set jps_start_line to jps_line
                 set jps_start_column to jps_column
-                set jps_scan to jq_scan_value(jps_text, jps_i, 1)
+                set jps_scan to jq_scan_value_bytes(jps_text, jps_raw, jps_byte, jps_i, 1)
                 if jps_scan.ok is yes then
-                    set jps_piece to text.slice(jps_text, jps_i, jps_scan.next - jps_i)
-                    set jps_parsed to jq_parse_json_value(jps_piece, jps_start_byte)
-                    set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_scan.next, jps_byte, jps_line, jps_column)
-                    set jps_pos to jps_cursor.index
+                    set jps_char_next to jps_scan.char_next
+                    set jps_piece to text.slice(jps_text, jps_i, jps_char_next - jps_i)
+                    set jps_parsed to jq_parse_json_trusted(jps_piece, jps_start_byte)
+                    set jps_cursor to jq_advance_bytes(jps_raw, jps_byte, jps_scan.next, jps_line, jps_column)
                     set jps_byte to jps_cursor.byte
                     set jps_line to jps_cursor.line
                     set jps_column to jps_cursor.column
@@ -670,21 +889,23 @@ module Jq
                         set jps_records to push(jps_records, {ok: yes, value: jps_parsed.value, index: jps_index, start: jps_start_byte, finish: jps_byte, line: jps_start_line, column: jps_start_column, message: ""})
                         set jps_values to push(jps_values, jps_parsed.value)
                         set jps_index to jps_index + 1
-                        set jps_i to jps_scan.next
+                        set jps_i to jps_char_next
                     else
                         set jps_records to push(jps_records, {ok: no, value: nothing, index: jps_index, start: jps_start_byte, finish: jps_start_byte, line: jps_start_line, column: jps_start_column, message: jps_parsed.message})
                         set jps_errors to push(jps_errors, {message: jps_parsed.message, offset: jps_parsed.offset, line: jps_start_line, column: jps_start_column})
                         set jps_index to jps_index + 1
-                        set jps_i to jq_next_line_index(jps_text, jps_scan.next)
-                        set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_i, jps_byte, jps_line, jps_column)
-                        set jps_pos to jps_cursor.index
+                        set jps_next_byte to jq_next_line_byte(jps_raw, jps_byte)
+                        set jps_next_char to jq_advance_char_bytes(jps_raw, jps_char_next, jps_byte, jps_next_byte)
+                        set jps_cursor to jq_advance_bytes(jps_raw, jps_byte, jps_next_byte, jps_line, jps_column)
                         set jps_byte to jps_cursor.byte
                         set jps_line to jps_cursor.line
                         set jps_column to jps_cursor.column
+                        set jps_i to jps_next_char
                     end
                 else
-                    set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_scan.next, jps_byte, jps_line, jps_column)
-                    set jps_pos to jps_cursor.index
+                    set jps_err_byte to jps_scan.next
+                    set jps_err_char to jps_scan.char_next
+                    set jps_cursor to jq_advance_bytes(jps_raw, jps_byte, jps_err_byte, jps_line, jps_column)
                     set jps_byte to jps_cursor.byte
                     set jps_line to jps_cursor.line
                     set jps_column to jps_cursor.column
@@ -692,12 +913,13 @@ module Jq
                     set jps_records to push(jps_records, {ok: no, value: nothing, index: jps_index, start: jps_start_byte, finish: jps_start_byte, line: jps_start_line, column: jps_start_column, message: jps_problem_text})
                     set jps_errors to push(jps_errors, {message: jps_problem_text, offset: jps_byte, line: jps_line, column: jps_column})
                     set jps_index to jps_index + 1
-                    set jps_i to jq_next_line_index(jps_text, jps_scan.next)
-                    set jps_cursor to jq_advance_pos(jps_text, jps_pos, jps_i, jps_byte, jps_line, jps_column)
-                    set jps_pos to jps_cursor.index
+                    set jps_next_byte to jq_next_line_byte(jps_raw, jps_err_byte)
+                    set jps_next_char to jq_advance_char_bytes(jps_raw, jps_err_char, jps_err_byte, jps_next_byte)
+                    set jps_cursor to jq_advance_bytes(jps_raw, jps_err_byte, jps_next_byte, jps_line, jps_column)
                     set jps_byte to jps_cursor.byte
                     set jps_line to jps_cursor.line
                     set jps_column to jps_cursor.column
+                    set jps_i to jps_next_char
                 end
             end
         end
