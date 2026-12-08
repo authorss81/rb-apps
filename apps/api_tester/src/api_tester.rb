@@ -554,6 +554,15 @@ module ApiTester
             give back rc_result
         end
         if rc_parsed.history_summary is yes then
+            if rc_parsed.repair_history is yes then
+                set rc_summary_repair to ApiState.repair_history(rc_parsed.history)
+                set rc_result.history_repair to rc_summary_repair
+                if rc_summary_repair.ok is no then
+                    set rc_result.error to rc_summary_repair.error
+                    give back rc_result
+                end
+                set rc_result.history_repaired to rc_summary_repair.repaired
+            end
             set rc_history_loaded to ApiState.load_history(rc_parsed.history)
             if rc_history_loaded.ok is no then
                 set rc_result.error to rc_history_loaded.error

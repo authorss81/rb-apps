@@ -20,15 +20,18 @@ bodies, and checks declarative assertions.
   history, atomic backups, corrupt-file quarantine, and recovery from `.bak`.
   Recovered reports are written back to the primary path, corrupt history lines
   are repaired automatically on append (or explicitly with `--repair-history`),
-  and the history retention limit is configurable with `--history-limit`.
+  CRLF history lines are accepted, and the history retention limit is
+  configurable with `--history-limit`.
   History writes are bounded by a per-entry byte cap, a line-count cap, and a
   projected file-size cap that drops the oldest entries before rewriting.
   Requested output, history, or `--update-baseline` write failures fail the run.
 - Detect flaky requests and regressions against a saved baseline using stable
   request keys, so reordering or inserting requests does not hide regressions.
 - Validate URLs as text with an `http`/`https` scheme and reject embedded
-  whitespace, C0/C1 control characters, bidi controls, U+2028/U+2029, and BOM
-  characters before any network call.
+  whitespace, backslashes, C0/C1 control characters, bidi controls, U+2028/U+2029,
+  and BOM characters before any network call. URL authorities must contain a
+  host, bracketed IPv6 hosts must be closed, and explicit ports must be numeric
+  and between 1 and 65535.
 - Hide URL credentials, query values, and fragments in reports, list output,
   and history with `--redact-urls`.
 - Sanitize control characters in text, JSON, TAP, and JUnit output, and bound
@@ -60,6 +63,7 @@ apps/api_tester/
   tests/api_tester_test.rb       unit and integration tests
   tests/api_tester_hardening_test.rb  persistence, retry, CLI, and format tests
   tests/api_tester_review_regression_test.rb  bounds, redaction, and sanitization tests
+  tests/api_tester_hardening_edge_test.rbl  canonical-Redblue Slice 3 edge tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
@@ -186,6 +190,9 @@ Paths:
 - `json` selects the parsed JSON body.
 - `json.foo.bar` walks object fields.
 - `json.items[0].name`, `json.items.0.name`, and `json.items[-1]` walk lists.
+- `json["a.b"]`, `json['a.b']`, and `json.'a.b'` quote keys that contain dots.
+  Bracketed quoted keys such as `json["items"][0]["x.y"]` and escaped quotes
+  inside keys are preserved instead of being split.
 - `body.length`, `json.items.length`, and `json.foo.size` return lengths.
 
 Record paths match keys exactly and are case-sensitive. The synthetic
@@ -219,7 +226,7 @@ Operators:
 | `not empty` | `is not empty`, `present` | Non-empty value. |
 | `exists` | `exist` | Path resolves. |
 | `missing` | `absent` | Path does not resolve. |
-| `type is` | `type` | Type such as `text`, `number`, `list`, `record`, `boolean`, `nothing`. |
+| `type is` | `type` | Type such as `text`, `number`, `integer` (`int`, `whole`), `float` (`decimal`, `double`), `list`, `record`, `boolean`, `nothing`. |
 | `json equals` | `json is` | Parse the expected value as JSON, then compare. |
 
 `--assert` values on the command line are text. Use a suite file when an
@@ -231,16 +238,22 @@ From `apps/api_tester`:
 
 ```sh
 rb test
+rb test tests/api_tester_hardening_edge_test.rbl
 ```
 
-The suite covers request and suite parsing, file loading, URL type/scheme and
-control-character validation, transport wrapping and error handling, path
-resolution, every assertion family (including `not matches`, `in`, and
-`not in`), JSON/TAP/JUnit formatting including baseline markers, report
+`rb test` discovers the existing `.rb` suites; the canonical-Redblue edge suite
+is run explicitly here and by `ops-core/verify.sh`.
+
+The suite covers request and suite parsing, file loading, URL type/scheme,
+authority host/port, backslash, and control-character validation, transport
+wrapping and error handling, quoted and escaped path resolution, every
+assertion family (including `not matches`, `in`, and `not in`), integer and
+float type aliases, JSON/TAP/JUnit formatting including baseline markers, report
 rendering, CLI argument parsing, retries, batching and batch-size reporting,
 filtering, empty-selection policy, dry-run planning with persistence, atomic
-report/baseline writes, checksummed history, configurable history limits,
-automatic and explicit history repair, history summaries, state-file caps, corrupt report
+report/baseline writes, checksummed history with CRLF tolerance, configurable
+history limits, automatic, explicit, and summary-time history repair,
+run-scoped deterministic flaky detection, state-file caps, corrupt report
 quarantine plus primary restoration, path-alias rejection, stale lock takeover
 with environment-independent PID discovery, reordered baseline comparison,
 suite byte/request caps, history projected-size pruning, overlong-line repair,

@@ -59,3 +59,12 @@ Slice 3 also wired the existing history statistics helper into a read-only
 `--history-summary` action (text or JSON) so operators can inspect run counts,
 pass rates, and flaky request names without executing a suite. It uses the same
 checksummed history loader and therefore inherits the API-009 pre-read cap.
+
+The Slice 3 completion pass added stricter URL authority checks (missing host,
+unclosed or empty bracketed IPv6 hosts, extra colons, non-numeric and
+out-of-range ports, and backslashes), quoted assertion path keys with dots and
+escaped quotes, integer/float type aliases, CRLF-tolerant history loading,
+constant-time checksum comparison, run-scoped deterministic flaky detection,
+strict text request ids, and `--history-summary --repair-history` repair before
+reporting. These use only existing Redblue APIs and added no new
+`[BLOCKED_BY_CORE]` entries; the API-003 through API-011 limits remain.

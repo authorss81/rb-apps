@@ -72,6 +72,110 @@ module ApiRequests
         end
         give back no
     end
+    to url_first_index(ufi_text, ufi_needles, ufi_fallback)
+        set ufi_best to ufi_fallback
+        for each ufi_needle in ufi_needles
+            set ufi_found to text.index_of(ufi_text, ufi_needle)
+            if ufi_found is not nothing then
+                if ufi_found < ufi_best then
+                    set ufi_best to ufi_found
+                end
+            end
+        end
+        give back ufi_best
+    end
+    to url_port_valid(upv_port)
+        if upv_port is "" then
+            give back no
+        end
+        if regex.is_match(upv_port, "^[0-9]+$") is no then
+            give back no
+        end
+        set upv_number to nothing
+        try
+            set upv_number to to_number(upv_port)
+        catch upv_error
+            give back no
+        end
+        if upv_number < 1 or upv_number > 65535 then
+            give back no
+        end
+        give back yes
+    end
+    to url_host_valid(uhv_host)
+        if uhv_host is "" then
+            give back no
+        end
+        if regex.is_match(uhv_host, "^[.]+$") then
+            give back no
+        end
+        set uhv_i to 0
+        while uhv_i < length(uhv_host)
+            set uhv_char to text.slice(uhv_host, uhv_i, 1)
+            if uhv_char is "\\" or uhv_char is "\"" or uhv_char is "'" or uhv_char is "<" or uhv_char is ">" or uhv_char is "`" or uhv_char is "{" or uhv_char is "}" or uhv_char is "|" or uhv_char is "^" or uhv_char is "[" or uhv_char is "]" then
+                give back no
+            end
+            set uhv_i to uhv_i + 1
+        end
+        give back yes
+    end
+    to url_authority_checked(uac_rest, uac_index)
+        set uac_end to url_first_index(uac_rest, ["/", "?", "#"], length(uac_rest))
+        set uac_authority to text.slice(uac_rest, 0, uac_end)
+        if uac_authority is "" then
+            give back {ok: no, error: "request " + to_text(uac_index) + " url must include a host"}
+        end
+        set uac_hostport to uac_authority
+        set uac_search to 0
+        while uac_search < length(uac_authority)
+            set uac_rel to text.index_of(text.slice(uac_authority, uac_search, length(uac_authority) - uac_search), "@")
+            if uac_rel is nothing then
+                break
+            end
+            set uac_search to uac_search + uac_rel + 1
+            set uac_hostport to text.slice(uac_authority, uac_search, length(uac_authority) - uac_search)
+        end
+        if uac_hostport is "" then
+            give back {ok: no, error: "request " + to_text(uac_index) + " url must include a host"}
+        end
+        set uac_host to uac_hostport
+        set uac_port to ""
+        set uac_port_present to no
+        if starts_with(uac_hostport, "[") then
+            set uac_close to text.index_of(uac_hostport, "]")
+            if uac_close is nothing then
+                give back {ok: no, error: "request " + to_text(uac_index) + " url has an invalid host"}
+            end
+            set uac_host to text.slice(uac_hostport, 1, uac_close - 1)
+            set uac_after to text.slice(uac_hostport, uac_close + 1, length(uac_hostport) - uac_close - 1)
+            if uac_after is not "" then
+                if starts_with(uac_after, ":") is no then
+                    give back {ok: no, error: "request " + to_text(uac_index) + " url has an invalid host"}
+                end
+                set uac_port to text.slice(uac_after, 1, length(uac_after) - 1)
+                set uac_port_present to yes
+            end
+        else
+            set uac_colon to text.index_of(uac_hostport, ":")
+            if uac_colon is not nothing then
+                set uac_host to text.slice(uac_hostport, 0, uac_colon)
+                set uac_port to text.slice(uac_hostport, uac_colon + 1, length(uac_hostport) - uac_colon - 1)
+                set uac_port_present to yes
+                if text.index_of(uac_port, ":") is not nothing then
+                    give back {ok: no, error: "request " + to_text(uac_index) + " url has an invalid host"}
+                end
+            end
+        end
+        if url_host_valid(uac_host) is no then
+            give back {ok: no, error: "request " + to_text(uac_index) + " url has an invalid host"}
+        end
+        if uac_port_present is yes then
+            if url_port_valid(uac_port) is no then
+                give back {ok: no, error: "request " + to_text(uac_index) + " url has an invalid port"}
+            end
+        end
+        give back {ok: yes, error: nothing}
+    end
     to normalize_method(rm_method)
         if rm_method is nothing then
             give back "GET"
@@ -194,6 +298,9 @@ module ApiRequests
         if url_has_forbidden_characters(vu_value) is yes then
             give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must not contain whitespace or control characters"}
         end
+        if contains(vu_value, "\\") then
+            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must not contain backslashes"}
+        end
         set vu_url to vu_value
         if vu_url is "" then
             give back {ok: no, url: "", error: "request " + to_text(vu_index) + " has an empty URL"}
@@ -207,16 +314,9 @@ module ApiRequests
         else
             give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url scheme must be http or https"}
         end
-        if vu_rest is "" then
-            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must include a host"}
-        end
-        set vu_slash to text.index_of(vu_rest, "/")
-        set vu_host to vu_rest
-        if vu_slash is not nothing then
-            set vu_host to text.slice(vu_rest, 0, vu_slash)
-        end
-        if vu_host is "" then
-            give back {ok: no, url: "", error: "request " + to_text(vu_index) + " url must include a host"}
+        set vu_checked to url_authority_checked(vu_rest, vu_index)
+        if vu_checked.ok is no then
+            give back {ok: no, url: "", error: vu_checked.error}
         end
         give back {ok: yes, url: vu_url, error: nothing}
     end
@@ -242,7 +342,10 @@ module ApiRequests
         end
         set pr_url to pr_url_checked.url
         set pr_id to nothing
-        if is_text(pr_raw.id) then
+        if pr_raw.id is not nothing then
+            if is_text(pr_raw.id) is no then
+                give back {ok: no, request: nothing, error: "request " + to_text(pr_index) + " id must be text"}
+            end
             if trim(pr_raw.id) is not "" then
                 set pr_id to trim(pr_raw.id)
             end

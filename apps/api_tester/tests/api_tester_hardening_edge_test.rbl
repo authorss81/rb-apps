@@ -1,0 +1,124 @@
+test "requests: URL authority rejects empty hosts bad ports and backslashes"
+    import ApiRequests
+    set edge_bad_urls to ["http://", "http://?q=1", "http://#frag", "http://@", "http://user@", "http://:80/x", "http://[::1/x", "http://[]/x", "http://example.test:abc/x", "http://example.test:0/x", "http://example.test:65536/x", "http://example.test\\evil/x", "http://example.test/x\\evil"]
+    for each edge_bad in edge_bad_urls
+        set edge_parsed to ApiRequests.parse_request({url: edge_bad}, 1)
+        expect edge_parsed.ok to be no
+        expect contains(edge_parsed.error, "url") to be yes
+    end
+    set edge_good_urls to ["http://example.test", "http://example.test?x=1", "http://example.test#frag", "http://example.test?next=/a#frag", "http://user:pass@example.test:8443/path?x=1#f", "http://@example.test/x", "http://[::1]/x", "http://[2001:db8::1]:8080/x", "https://127.0.0.1:8443/x", "http://169.254.169.254/latest/meta-data"]
+    for each edge_good in edge_good_urls
+        expect ApiRequests.parse_request({url: edge_good}, 1).ok to be yes
+    end
+end
+test "assertions: quoted path keys preserve dots and escaped quotes"
+    import ApiAssertions
+    set edge_response to {ok: yes, body: "{\"a.b\": 1, \"items\": [{\"x.y\": 2}], \"a\\\"b\": 3, \"first name\": 4, \"a]b\": 5, \"a[b\": 6}", error: nothing}
+    expect json.stringify(ApiAssertions.path_tokens("json[\"a.b\"]")) to be "[\"json\", \"a.b\"]"
+    expect json.stringify(ApiAssertions.path_tokens("json['a.b']")) to be "[\"json\", \"a.b\"]"
+    expect json.stringify(ApiAssertions.path_tokens("json.'a.b'")) to be "[\"json\", \"a.b\"]"
+    expect json.stringify(ApiAssertions.path_tokens("json[\"items\"][0][\"x.y\"]")) to be "[\"json\", \"items\", \"0\", \"x.y\"]"
+    expect json.stringify(ApiAssertions.path_tokens("json[\"first name\"]")) to be "[\"json\", \"first name\"]"
+    expect ApiAssertions.resolve(edge_response, "json[\"a.b\"]").value to be 1
+    expect ApiAssertions.resolve(edge_response, "json['a.b']").value to be 1
+    expect ApiAssertions.resolve(edge_response, "json[\"items\"][0][\"x.y\"]").value to be 2
+    expect ApiAssertions.resolve(edge_response, "json.items[0][\"x.y\"]").value to be 2
+    expect ApiAssertions.resolve(edge_response, "json[\"first name\"]").value to be 4
+    expect ApiAssertions.resolve(edge_response, "json[\"a\\\"b\"]").value to be 3
+    expect ApiAssertions.resolve(edge_response, "json[\"a]b\"]").value to be 5
+    expect ApiAssertions.resolve(edge_response, "json[\"a[b\"]").value to be 6
+    expect ApiAssertions.run_assertion(edge_response, {path: "json[\"a.b\"]", operator: "equals", value: 1}).passed to be yes
+    expect ApiAssertions.run_assertion(edge_response, {path: "json[\"items\"][0][\"x.y\"]", operator: "greater than", value: 1}).passed to be yes
+end
+test "assertions: integer and float type aliases distinguish whole numbers"
+    import ApiAssertions
+    set edge_numbers to {ok: yes, body: "{\"i\": 2, \"f\": 2.5, \"s\": \"2\"}", error: nothing}
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.i", operator: "type is", value: "integer"}).passed to be yes
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.i", operator: "type is", value: "int"}).passed to be yes
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.i", operator: "type is", value: "whole"}).passed to be yes
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.f", operator: "type is", value: "integer"}).passed to be no
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.s", operator: "type is", value: "integer"}).passed to be no
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.i", operator: "type is", value: "float"}).passed to be yes
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.f", operator: "type is", value: "decimal"}).passed to be yes
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.f", operator: "type is", value: "double"}).passed to be yes
+    expect ApiAssertions.run_assertion(edge_numbers, {path: "json.i", operator: "type is", value: "number"}).passed to be yes
+end
+test "state: history parsing accepts CRLF and compares checksums without shortcuts"
+    import ApiState
+    set edge_path to "tests/.at_edge_crlf.jsonl"
+    for each edge_item in [edge_path, edge_path + ".bak", edge_path + ".tmp", edge_path + ".lock", edge_path + ".lock.bak", edge_path + ".lock.tmp"]
+        if files.exists(edge_item) then
+            files.delete(edge_item)
+        end
+    end
+    set edge_first to ApiState.history_entry({name: "crlf", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 10)
+    set edge_second to ApiState.history_entry({name: "crlf", requests: [{name: "alpha", ok: no, passed: 0, failed: 1}], ok: no}, 20)
+    files.write(edge_path, ApiState.encode_history_line(edge_first) + "\r\n" + ApiState.encode_history_line(edge_second) + "\r\n")
+    set edge_loaded to ApiState.load_history(edge_path)
+    expect edge_loaded.ok to be yes
+    expect edge_loaded.valid to be 2
+    expect edge_loaded.invalid to be 0
+    set edge_third to ApiState.history_entry({name: "crlf", requests: [{name: "beta", ok: yes, passed: 1, failed: 0}], ok: yes}, 30)
+    set edge_appended to ApiState.append_history(edge_path, edge_third, 3)
+    expect edge_appended.ok to be yes
+    expect edge_appended.count to be 3
+    set edge_after to ApiState.load_history(edge_path)
+    expect edge_after.valid to be 3
+    expect edge_after.invalid to be 0
+    expect ApiState.constant_time_equal("abc", "abc") to be yes
+    expect ApiState.constant_time_equal("abc", "abd") to be no
+    expect ApiState.constant_time_equal("abc", "ab") to be no
+    expect ApiState.constant_time_equal(nothing, "abc") to be no
+    for each edge_item in [edge_path, edge_path + ".bak", edge_path + ".tmp", edge_path + ".lock", edge_path + ".lock.bak", edge_path + ".lock.tmp"]
+        if files.exists(edge_item) then
+            files.delete(edge_item)
+        end
+    end
+end
+test "state: flaky names are run scoped and deterministic"
+    import ApiState
+    set edge_summary to ApiState.history_summary([{name: "run1", requests: [{name: "zeta", ok: yes}, {name: "alpha", ok: no}]}, {name: "run2", requests: [{name: "zeta", ok: no}, {name: "alpha", ok: yes}]}, {name: "run3", requests: [{name: "beta", ok: yes}, {name: "beta", ok: no}]}])
+    expect edge_summary.runs to be 3
+    expect edge_summary.flaky to be ["alpha", "zeta"]
+    set edge_repeat to ApiState.history_summary([{name: "run1", requests: [{name: "zeta", ok: yes}, {name: "alpha", ok: no}]}, {name: "run2", requests: [{name: "zeta", ok: no}, {name: "alpha", ok: yes}]}, {name: "run3", requests: [{name: "beta", ok: yes}, {name: "beta", ok: no}]}])
+    expect edge_repeat.flaky to be edge_summary.flaky
+end
+test "tester: history summary can repair and then report"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set edge_path to "tests/.at_edge_summary_repair.jsonl"
+    for each edge_item in [edge_path, edge_path + ".bak", edge_path + ".tmp", edge_path + ".lock", edge_path + ".lock.bak", edge_path + ".lock.tmp"]
+        if files.exists(edge_item) then
+            files.delete(edge_item)
+        end
+    end
+    set edge_entry to ApiState.history_entry({name: "repair", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set edge_bad_checksum to "0000000000000000000000000000000000000000000000000000000000000000 {\"name\":\"bad\"}"
+    files.write(edge_path, ApiState.encode_history_line(edge_entry) + "\nnot a valid history line\n" + edge_bad_checksum + "\n")
+    set edge_result to ApiTesterFixtures.run_cli_sample(["--history", edge_path, "--history-summary", "--repair-history", "--format", "json"])
+    expect edge_result.ok to be yes
+    expect edge_result.action to be "history"
+    expect edge_result.history_repaired to be 2
+    expect edge_result.history_summary.runs to be 1
+    set edge_loaded to ApiState.load_history(edge_path)
+    expect edge_loaded.valid to be 1
+    expect edge_loaded.invalid to be 0
+    for each edge_item in [edge_path, edge_path + ".bak", edge_path + ".tmp", edge_path + ".lock", edge_path + ".lock.bak", edge_path + ".lock.tmp"]
+        if files.exists(edge_item) then
+            files.delete(edge_item)
+        end
+    end
+end
+test "requests: explicit request ids must be text"
+    import ApiRequests
+    set edge_bad to ApiRequests.parse_request({url: "http://example.test/x", id: 7}, 1)
+    expect edge_bad.ok to be no
+    expect contains(edge_bad.error, "id must be text") to be yes
+    set edge_good to ApiRequests.parse_request({url: "http://example.test/x", id: " stable "}, 1)
+    expect edge_good.ok to be yes
+    expect edge_good.request.id to be "stable"
+    set edge_empty to ApiRequests.parse_request({url: "http://example.test/x", id: ""}, 1)
+    expect edge_empty.ok to be yes
+    expect edge_empty.request.id is nothing to be yes
+end

@@ -85,13 +85,104 @@ module ApiAssertions
         give back ao_op
     end
     to path_tokens(pt_path)
-        set pt_normalized to text.replace(to_text(pt_path), "[", ".")
-        set pt_normalized to text.replace(pt_normalized, "]", "")
-        set pt_normalized to text.replace(pt_normalized, "\"", "")
-        set pt_normalized to text.replace(pt_normalized, "'", "")
+        set pt_source to to_text(pt_path)
         set pt_out to []
-        for each pt_part in text.split(pt_normalized, ".")
-            set pt_clean to trim(pt_part)
+        set pt_current to ""
+        set pt_have to no
+        set pt_i to 0
+        while pt_i < length(pt_source)
+            set pt_char to text.slice(pt_source, pt_i, 1)
+            if pt_char is "." then
+                if pt_have is yes then
+                    set pt_clean to trim(pt_current)
+                    if pt_clean is not "" then
+                        append("pt_out", pt_clean)
+                    end
+                end
+                set pt_current to ""
+                set pt_have to no
+                set pt_i to pt_i + 1
+            else if pt_char is "[" then
+                if pt_have is yes then
+                    set pt_clean to trim(pt_current)
+                    if pt_clean is not "" then
+                        append("pt_out", pt_clean)
+                    end
+                end
+                set pt_current to ""
+                set pt_have to no
+                set pt_i to pt_i + 1
+                set pt_bracket to ""
+                set pt_quote to ""
+                while pt_i < length(pt_source)
+                    set pt_inner to text.slice(pt_source, pt_i, 1)
+                    if pt_quote is not "" then
+                        if pt_inner is "\\" and pt_i + 1 < length(pt_source) then
+                            set pt_bracket to pt_bracket + text.slice(pt_source, pt_i + 1, 1)
+                            set pt_i to pt_i + 2
+                        else if pt_inner is pt_quote then
+                            set pt_quote to ""
+                            set pt_i to pt_i + 1
+                        else
+                            set pt_bracket to pt_bracket + pt_inner
+                            set pt_i to pt_i + 1
+                        end
+                    else if pt_inner is "\"" or pt_inner is "'" then
+                        if trim(pt_bracket) is "" then
+                            set pt_bracket to ""
+                            set pt_quote to pt_inner
+                        else
+                            set pt_bracket to pt_bracket + pt_inner
+                        end
+                        set pt_i to pt_i + 1
+                    else if pt_inner is "]" then
+                        set pt_i to pt_i + 1
+                        break
+                    else
+                        set pt_bracket to pt_bracket + pt_inner
+                        set pt_i to pt_i + 1
+                    end
+                end
+                set pt_clean to trim(pt_bracket)
+                if pt_clean is not "" then
+                    append("pt_out", pt_clean)
+                end
+            else if pt_char is "]" then
+                if pt_have is yes then
+                    set pt_clean to trim(pt_current)
+                    if pt_clean is not "" then
+                        append("pt_out", pt_clean)
+                    end
+                end
+                set pt_current to ""
+                set pt_have to no
+                set pt_i to pt_i + 1
+            else if pt_char is "\"" or pt_char is "'" then
+                set pt_quote to pt_char
+                set pt_i to pt_i + 1
+                while pt_i < length(pt_source)
+                    set pt_inner to text.slice(pt_source, pt_i, 1)
+                    if pt_inner is "\\" and pt_i + 1 < length(pt_source) then
+                        set pt_current to pt_current + text.slice(pt_source, pt_i + 1, 1)
+                        set pt_have to yes
+                        set pt_i to pt_i + 2
+                    else if pt_inner is pt_quote then
+                        set pt_i to pt_i + 1
+                        break
+                    else
+                        set pt_current to pt_current + pt_inner
+                        set pt_have to yes
+                        set pt_i to pt_i + 1
+                    end
+                end
+            else
+                set pt_current to pt_current + pt_char
+                set pt_have to yes
+                set pt_i to pt_i + 1
+            end
+        end
+        if pt_have is yes then
+            set pt_clean to trim(pt_current)
             if pt_clean is not "" then
                 append("pt_out", pt_clean)
             end
@@ -337,8 +428,14 @@ module ApiAssertions
         if tm_wanted is "string" then
             set tm_wanted to "text"
         end
-        if tm_wanted is "int" or tm_wanted is "integer" or tm_wanted is "float" then
-            set tm_wanted to "number"
+        if tm_wanted is "int" or tm_wanted is "integer" or tm_wanted is "whole" then
+            if is_number(tm_actual) is no then
+                give back no
+            end
+            give back math.floor(tm_actual) is tm_actual
+        end
+        if tm_wanted is "float" or tm_wanted is "decimal" or tm_wanted is "double" then
+            give back is_number(tm_actual)
         end
         give back type_of(tm_actual) is tm_wanted
     end

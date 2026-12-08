@@ -713,12 +713,29 @@ to history_checksum(hc_body)
     end
     give back hash_sha256(hc_key + "\n" + hc_body)
 end
+to constant_time_equal(cte_left, cte_right)
+    if is_text(cte_left) is no or is_text(cte_right) is no then
+        give back no
+    end
+    if length(cte_left) is not length(cte_right) then
+        give back no
+    end
+    set cte_difference to 0
+    set cte_i to 0
+    while cte_i < length(cte_left)
+        if text.slice(cte_left, cte_i, 1) is not text.slice(cte_right, cte_i, 1) then
+            set cte_difference to 1
+        end
+        set cte_i to cte_i + 1
+    end
+    give back cte_difference is 0
+end
 to history_checksum_matches(hcm_body, hcm_checksum)
     set hcm_key to history_checksum_key()
     if hcm_key is "" then
-        give back hash_sha256(hcm_body) is hcm_checksum
+        give back constant_time_equal(hash_sha256(hcm_body), hcm_checksum)
     end
-    give back hash_sha256(hcm_key + "\n" + hcm_body) is hcm_checksum
+    give back constant_time_equal(hash_sha256(hcm_key + "\n" + hcm_body), hcm_checksum)
 end
 to encode_history_line(ehl_entry)
     set ehl_body to json.stringify(ehl_entry)
@@ -728,6 +745,7 @@ to history_text_stats(hts_text)
     set hts_count to 0
     set hts_oversized to 0
     for each hts_line in text.split(strip_bom(hts_text), "\n")
+        set hts_line to text.replace(hts_line, "\r", "")
         if trim(hts_line) is not "" then
             set hts_count to hts_count + 1
             if length(bytes.from_text(hts_line)) > MAX_HISTORY_LINE_BYTES then
@@ -746,6 +764,7 @@ to parse_history_text(pht_text)
     set pht_invalid to 0
     set pht_normalized to strip_bom(pht_text)
     for each pht_line in text.split(pht_normalized, "\n")
+        set pht_line to text.replace(pht_line, "\r", "")
         if trim(pht_line) is not "" then
             if length(bytes.from_text(pht_line)) > MAX_HISTORY_LINE_BYTES then
                 set pht_invalid to pht_invalid + 1
@@ -1076,28 +1095,39 @@ to flaky_names(fn_entries)
     set fn_names to []
     for each fn_entry in fn_entries
         set fn_requests to as_record_get(fn_entry, "requests", [])
+        set fn_run to as_map_new()
         if is_list(fn_requests) then
             for each fn_request in fn_requests
                 set fn_name to as_text(as_record_get(fn_request, "name", ""))
                 if fn_name is not "" then
-                    set fn_current to as_map_get(fn_seen, fn_name, {passed: no, failed: no})
+                    set fn_current to as_map_get(fn_run, fn_name, {passed: no, failed: no})
                     if as_record_get(fn_request, "ok", no) is yes then
                         set fn_current.passed to yes
                     else
                         set fn_current.failed to yes
                     end
-                    set fn_seen to as_map_put(fn_seen, fn_name, fn_current)
+                    set fn_run to as_map_put(fn_run, fn_name, fn_current)
                 end
             end
         end
+        for each fn_pair in fn_run.entries
+            set fn_flags to fn_pair[1]
+            set fn_totals to as_map_get(fn_seen, fn_pair[0], {passed_runs: 0, failed_runs: 0})
+            if as_record_get(fn_flags, "failed", no) is yes then
+                set fn_totals.failed_runs to fn_totals.failed_runs + 1
+            else if as_record_get(fn_flags, "passed", no) is yes then
+                set fn_totals.passed_runs to fn_totals.passed_runs + 1
+            end
+            set fn_seen to as_map_put(fn_seen, fn_pair[0], fn_totals)
+        end
     end
     for each fn_pair in fn_seen.entries
-        set fn_flags to fn_pair[1]
-        if as_record_get(fn_flags, "passed", no) is yes and as_record_get(fn_flags, "failed", no) is yes then
+        set fn_totals to fn_pair[1]
+        if as_record_get(fn_totals, "passed_runs", 0) > 0 and as_record_get(fn_totals, "failed_runs", 0) > 0 then
             append("fn_names", fn_pair[0])
         end
     end
-    give back fn_names
+    give back sort(fn_names)
 end
 to history_summary(hs_entries)
     set hs_runs to 0
