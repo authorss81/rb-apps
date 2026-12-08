@@ -1,0 +1,8 @@
+// Sysmon canonical-Redblue entry point.
+//
+// The production implementation lives in src/modules/sysmon_core.rb, which
+// remains the importable module used by both entries and the test harness.
+// src/sysmon.rb is kept for older tooling; this .rbl entry is the canonical
+// path for new runs.
+import sysmon_core
+sysmon_core.main()

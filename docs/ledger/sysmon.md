@@ -45,3 +45,18 @@ format detection, integer-only `--uid`, lock/backup collision rejection,
 monotonic heartbeats, and unique lock temporary files) is covered by
 `tests/sysmon_hardening_test.rbl`.
 
+
+Resilience hardening added no new `[BLOCKED_BY_CORE]` items. PID-reuse-safe CPU
+attribution uses the `starttime` field already present in `/proc/<pid>/stat`;
+monotonic history epochs and pre-write checkpoint validation reuse the existing
+JSON, hashing, and file APIs; and `--lock-stale-age=N` exposes the existing
+age-based lock probe through the CLI. Two more core semantics shaped the
+layout: `.rbl` files cannot be imported as modules, so the shared
+implementation stays in `src/modules/sysmon_core.rb` while
+`src/sysmon.rbl` is the canonical executable entry; and `rb test`
+auto-discovery walks `*_test.rb` files only, so the canonical
+`tests/sysmon_resilience_test.rbl` has a byte-identical `.rb` mirror to ensure
+the normal test command exercises the same assertions, while
+`rb test <file>.rbl` still runs the canonical file directly. Age-based takeover continues to inherit
+the SYS-005 cooperative-lock race, and pre-write validation inherits the SYS-004
+durability limit.

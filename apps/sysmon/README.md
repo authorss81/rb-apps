@@ -16,7 +16,8 @@ terminal output.
 - Process list from `/proc/<pid>/{stat,status,cmdline}`, including PID, state,
   resident memory, thread count, UID, and the full command line.
 - Per-process CPU percentage from `/proc/<pid>/stat` tick deltas, scaled by the
-  number of online CPUs.
+  number of online CPUs. Baselines record each process start time, so a reused
+  PID cannot inherit the previous owner's ticks and report a false CPU spike.
 - Keyboard-driven navigation, paging, sorting, and help inside the terminal;
   only `r` takes a fresh sample, so navigation and help re-render cached data.
 - `/proc`-derived text is sanitized before rendering, so control bytes and
@@ -26,7 +27,8 @@ terminal output.
   resumable process baseline so per-process CPU is meaningful across runs.
 - Single-instance locking so two monitors cannot write the same checkpoint,
   including owner heartbeats, session-checked release, and age-based stale
-  detection for wedged owners.
+  detection for wedged owners; `--lock-stale-age=N` exposes the takeover limit
+  to the CLI.
 - Degraded-mode collection: missing or malformed `/proc` files produce a
   zeroed snapshot plus a warning instead of crashing the monitor.
 - Process filtering by name, command, or PID, plus state and UID filters and a
@@ -36,7 +38,9 @@ terminal output.
   both are unusable the monitor starts fresh. Quarantine files are uniquely
   named and pruned, and `--repair` restores a good backup on demand.
 - Checkpoints reject out-of-order samples, so resumed rolling windows stay
-  chronologically consistent.
+  chronologically consistent. New samples are clamped to the newest retained
+  epoch, so a system clock step backwards during a run cannot poison the next
+  load, and every checkpoint is schema-validated before it is written.
 - Checkpoints tolerate a UTF-8 BOM and CRLF line endings, so files copied from
   editors or other platforms still load without a false corruption report.
 - Rolling history summaries (sample count and CPU/memory min/avg/max) appear in
@@ -67,8 +71,12 @@ rb run src/sysmon.rb --once --filter=python --limit=10
 rb run src/sysmon.rb --once --state=R --uid=0
 rb run src/sysmon.rb --once --csv --top=20
 rb run src/sysmon.rb --repair --history state.ckpt
+rb run src/sysmon.rb --persist --lock-stale-age=300
 rb run src/sysmon.rb --dump-config --sort=threads
 ```
+
+Both `rb run src/sysmon.rbl` (canonical) and `rb run src/sysmon.rb` (legacy
+path) start the same implementation.
 
 `--once` prints one snapshot. `--json` prints the same snapshot as JSON.
 `--format=json` is an alias for `--json`; `--format=text` forces one-shot text
@@ -82,10 +90,12 @@ persistence; `--reset-history` discards the saved file and its backup first;
 case-insensitively; `--state=S,R` (or `-S`) keeps the listed process states;
 `--uid=N` (or `-u`) keeps one owner; `--limit=N`, `--top=N`, or `-n` caps
 visible rows. `--sort`, `--page-size`, `--capacity`, `--proc-root`, `--lock`,
-`--no-lock`, `--no-color`, `--max-refreshes`, `--dump-config`, `--version`, and
-`--help` are also available. `--sort` accepts `cpu`, `mem`/`memory`/`rss`,
-`pid`, `name`/`command`, `threads`, `state`, `ppid`, and `uid`. Options accept
-both `--flag=value` and `--flag value` forms.
+`--lock-stale-age=N`, `--no-lock`, `--no-color`, `--max-refreshes`,
+`--dump-config`, `--version`, and `--help` are also available.
+`--lock-stale-age=N` reclaims a lock whose live owner has not sent a heartbeat
+for more than `N` seconds (0 disables takeover). `--sort` accepts `cpu`,
+`mem`/`memory`/`rss`, `pid`, `name`/`command`, `threads`, `state`, `ppid`, and
+`uid`. Options accept both `--flag=value` and `--flag value` forms.
 
 ## Persistence and concurrency
 
@@ -105,9 +115,15 @@ both copies are unusable a fresh history is started, so corruption never blocks
 the monitor. Quarantine files beyond the newest five are pruned. `--repair` can
 restore a valid backup over a corrupt primary on demand. An explicit
 `--capacity=N` overrides the window loaded from an existing checkpoint and trims
-older samples to fit; omitting it preserves the persisted capacity. If the final
-save fails, the TUI prints a warning before exiting so an unwritable history
-path is not mistaken for a successful save.
+older samples to fit; omitting it preserves the persisted capacity. Before any
+write the in-memory payload is checked against the same schema the loader
+enforces, so a faulty baseline or sample is rejected instead of replacing a
+good checkpoint. Appended samples also clamp their epoch to the newest retained
+sample, keeping the window chronological across a backwards clock step. The
+resumable baseline stores each process start time so CPU deltas are not
+misattributed after PID reuse. If the final save fails, the TUI prints a warning
+before exiting so an unwritable history path is not mistaken for a successful
+save.
 
 The CLI rejects conflicting output formats, non-integer `--uid` filters, and a
 lock path that aliases either the checkpoint or its `FILE.bak` backup, so a run
@@ -120,10 +136,11 @@ automatically. Lock payloads are validated before use, owner releases are
 session-checked, heartbeats refresh the lock while the monitor runs, and
 heartbeat timestamps never move backwards if the system clock steps back.
 Locks are staged through a unique temporary file before the rename, so two
-runs cannot clobber a shared `.tmp` name. `lock_stale_aged` can reclaim a
-live-but-wedged owner whose heartbeat is older than a caller-supplied limit.
-The lock must use a different path from the checkpoint and its backup, and the
-lock is released on exit.
+runs cannot clobber a shared `.tmp` name. `lock_stale_aged` and the
+`--lock-stale-age=N` CLI option can reclaim a live-but-wedged owner whose
+heartbeat is older than the caller-supplied limit; a fresh live owner still
+blocks normally. The lock must use a different path from the checkpoint and its
+backup, and the lock is released on exit.
 Redblue has no atomic `O_EXCL`, advisory file lock, thread, or `fsync` API, so a
 narrow race remains and power-loss durability depends on the OS writeback
 policy; both are recorded in the findings ledger.
@@ -152,7 +169,9 @@ line, so a blank line quits instead of triggering an endless refresh loop; use
 
 ## Layout
 
-- `src/sysmon.rb` — entry point; imports the core and starts the CLI.
+- `src/sysmon.rbl` — canonical-Redblue entry point; imports the core and starts
+  the CLI.
+- `src/sysmon.rb` — legacy entry point with the same behavior.
 - `src/modules/sysmon_core.rb` — `/proc` parsers, collectors, view model,
   history/checkpoint and lock handling, navigation state, and renderer.
 - `tests/sysmon_test.rb` — fixed-fixture unit tests plus live `/proc`
@@ -161,6 +180,10 @@ line, so a blank line quits instead of triggering an endless refresh loop; use
   BOM/CRLF checkpoint tolerance, output-format conflicts, strict `--uid`
   validation, lock/backup collision rejection, clock-skew-safe heartbeats, and
   backup repair after encoding normalization.
+- `tests/sysmon_resilience_test.rbl` — Slice 3 resilience tests for PID-reuse
+  CPU attribution, monotonic history epochs, pre-write checkpoint validation,
+  and age-based lock takeover; `tests/sysmon_resilience_test.rb` mirrors it so
+  the current `rb test` discovery also runs the same assertions.
 - `tests/fixtures/proc/` — a deterministic `/proc` tree (`stat`, `meminfo`,
   `loadavg`, `uptime`, and process entries) used by collector, history, lock,
   and recovery tests.
@@ -199,6 +222,11 @@ completion coverage: UTF-8 BOM and CRLF checkpoint loading, conflicting
 `--json`/`--csv` rejection, integer-only `--uid` validation, lock aliasing of
 the checkpoint backup, monotonic heartbeats under clock skew, unique lock
 temporary files, and backup repair followed by reload.
+`tests/sysmon_resilience_test.rbl` (mirrored as `.rb` for discovery) covers
+PID-reuse-safe CPU attribution through baseline start times, monotonic epochs
+after a clock step backwards, rejection of invalid checkpoints before they are
+written, `--lock-stale-age` parsing and clamping, and reclaiming an aged live
+lock while a fresh live owner still blocks.
 
 
 ## Notes

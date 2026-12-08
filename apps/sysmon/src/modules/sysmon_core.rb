@@ -543,10 +543,27 @@ to find_process(processes, pid)
     end
     give back nothing
 end
+// PID reuse guard: a baseline entry with a different starttime belongs to an
+// earlier process that happened to share the same pid, so its tick counters
+// must not be charged to the new process. Older baselines lack starttime and
+// keep the original pid-only behavior.
+to same_process_identity(process, prior)
+    if prior is nothing then
+        give back no
+    end
+    set spi_current to record_get(process, "starttime", nothing)
+    set spi_prior to record_get(prior, "starttime", nothing)
+    if is_number(spi_current) and is_number(spi_prior) then
+        if spi_current > 0 and spi_prior > 0 and spi_current is not spi_prior then
+            give back no
+        end
+    end
+    give back yes
+end
 to decorate_process(process, previous_processes, elapsed_ticks, total_memory, cpu_count)
     set prior to find_process(previous_processes, process.pid)
     set tick_delta to 0
-    if prior is not nothing then
+    if same_process_identity(process, prior) is yes then
         set tick_delta to process.cpu_ticks - prior.cpu_ticks
         if tick_delta < 0 then
             set tick_delta to 0
@@ -560,7 +577,7 @@ to decorate_process(process, previous_processes, elapsed_ticks, total_memory, cp
     if total_memory > 0 then
         set memory_percent to process.rss_kb / total_memory * 100
     end
-    give back {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: process.rss_kb, cpu_ticks: process.cpu_ticks, cpu: clamp(cpu, 0, 100 * cpu_count), mem_percent: clamp(memory_percent, 0, 100)}
+    give back {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: process.rss_kb, cpu_ticks: process.cpu_ticks, starttime: record_get(process, "starttime", 0), cpu: clamp(cpu, 0, 100 * cpu_count), mem_percent: clamp(memory_percent, 0, 100)}
 end
 to build_view(previous, current)
     set elapsed_ticks to current.cpu.total - previous.cpu.total
@@ -657,15 +674,40 @@ to snapshot_payload(snapshot)
     set processes to []
     if is_list(snapshot.processes) then
         for each process in snapshot.processes
-            set processes to push(processes, {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: process.rss_kb, cpu_ticks: process.cpu_ticks})
+            set processes to push(processes, {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: process.rss_kb, cpu_ticks: process.cpu_ticks, starttime: record_get(process, "starttime", 0)})
         end
     end
     give back {cpu: snapshot.cpu, cpu_count: snapshot.cpu_count, memory: snapshot.memory, load: record_get(snapshot, "load", {one: 0, five: 0, fifteen: 0, running: 0, total_tasks: 0, last_pid: 0}), uptime: record_get(snapshot, "uptime", {seconds: 0, days: 0, hours: 0, minutes: 0, text: "0s"}), processes: processes, time_text: snapshot.time_text, epoch: record_get(snapshot, "epoch", 0), proc_root: record_get(snapshot, "proc_root", "/proc"), degraded: record_get(snapshot, "degraded", no), errors: record_get(snapshot, "errors", [])}
 end
+// Clamp a new sample's epoch to the newest sample already retained. A system
+// clock step backwards must not make the rolling window non-chronological,
+// because the checkpoint loader rejects out-of-order samples and would
+// quarantine an otherwise healthy file on the next start.
+to monotonic_sample(samples, sample)
+    set ms_sample to sample
+    if not is_record(ms_sample) then
+        give back sample
+    end
+    if is_list(samples) and length(samples) > 0 then
+        set ms_last to samples[length(samples) - 1]
+        if is_record(ms_last) then
+            set ms_last_epoch to record_get(ms_last, "epoch", nothing)
+            if is_number(ms_last_epoch) then
+                set ms_epoch to number_or(record_get(ms_sample, "epoch", 0), 0)
+                if ms_epoch < ms_last_epoch then
+                    set ms_sample.epoch to ms_last_epoch
+                end
+            end
+        end
+    end
+    give back ms_sample
+end
 to update_history(history, view, snapshot)
     set cap to number_or(record_get(history, "capacity", DEFAULT_HISTORY_CAPACITY), DEFAULT_HISTORY_CAPACITY)
     set cap to clamp(math.floor(cap), 1, MAX_HISTORY_CAPACITY)
-    set samples to append_sample(record_get(history, "samples", []), history_sample(view), cap)
+    set uh_samples to record_get(history, "samples", [])
+    set uh_sample to monotonic_sample(uh_samples, history_sample(view))
+    set samples to append_sample(uh_samples, uh_sample, cap)
     give back {capacity: cap, samples: samples, baseline: snapshot_payload(snapshot), saves: record_get(history, "saves", 0), errors: record_get(history, "errors", 0), loads: record_get(history, "loads", 0), corruptions: record_get(history, "corruptions", 0), session: record_get(history, "session", ""), started_at: record_get(history, "started_at", time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"))}
 end
 to previous_snapshot_for(history, root)
@@ -809,6 +851,10 @@ to baseline_valid(baseline)
             give back no
         end
         if not is_number(record_get(process, "cpu_ticks", nothing)) then
+            give back no
+        end
+        set bv_starttime to record_get(process, "starttime", nothing)
+        if bv_starttime is not nothing and not is_number(bv_starttime) then
             give back no
         end
     end
@@ -1104,7 +1150,13 @@ to save_checkpoint(path, history, options)
     if text.trim(path) is "" then
         give back {ok: no, history: history, message: "no checkpoint path given"}
     end
-    set saved to write_checkpoint(path, checkpoint_payload(history, options))
+    set payload to checkpoint_payload(history, options)
+    if checkpoint_valid(payload) is no then
+        set invalid to history
+        set invalid.errors to record_get(history, "errors", 0) + 1
+        give back {ok: no, history: invalid, message: "refusing to write an invalid checkpoint"}
+    end
+    set saved to write_checkpoint(path, payload)
     if saved.ok is no then
         set failed to history
         set failed.errors to record_get(history, "errors", 0) + 1
@@ -1397,8 +1449,14 @@ to lock_valid(owner)
     if not is_number(owner_beats) then
         give back no
     end
+    if owner_beats < 0 then
+        give back no
+    end
     set owner_heartbeat to record_get(owner, "heartbeat", 0)
     if not is_number(owner_heartbeat) then
+        give back no
+    end
+    if owner_heartbeat < 0 then
         give back no
     end
     give back yes
@@ -1459,43 +1517,57 @@ to lock_stale_aged(path, root, max_age)
     set age to time.now().seconds - heartbeat
     give back age > age_limit
 end
-to acquire_lock(path, pid, session, root)
+to acquire_lock_internal(path, pid, session, root, max_age)
     if not is_text(path) then
         give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
     end
     if text.trim(path) is "" then
         give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
     end
-    set stale to no
+    set ali_stale to no
     if files.exists(path) is yes then
-        set current to read_lock(path)
-        if current.ok is yes then
-            set owner_pid to number_or(record_get(current.owner, "pid", 0), 0)
-            if owner_pid > 0 and owner_pid is not pid then
-                if pid_alive(owner_pid, root) is yes then
-                    give back {ok: no, acquired: no, stale: no, owner: current.owner, message: "another sysmon is already running (pid " + to_text(owner_pid) + ")"}
+        set ali_current to read_lock(path)
+        if ali_current.ok is yes then
+            set ali_owner_pid to number_or(record_get(ali_current.owner, "pid", 0), 0)
+            if ali_owner_pid > 0 and ali_owner_pid is not pid then
+                if pid_alive(ali_owner_pid, root) is yes then
+                    set ali_reclaim to no
+                    if number_or(max_age, 0) > 0 then
+                        set ali_reclaim to lock_stale_aged(path, root, max_age)
+                    end
+                    if ali_reclaim is no then
+                        give back {ok: no, acquired: no, stale: no, owner: ali_current.owner, message: "another sysmon is already running (pid " + to_text(ali_owner_pid) + ")"}
+                    end
+                    set ali_stale to yes
+                else
+                    set ali_stale to yes
                 end
-            end
-            if owner_pid is not pid then
-                set stale to yes
+            else if ali_owner_pid is not pid then
+                set ali_stale to yes
             end
         else
-            set stale to yes
+            set ali_stale to yes
         end
     end
-    set payload to lock_payload(pid, session)
-    set temporary to unique_temp_path(path, "lock")
-    if temporary is "" then
-        give back {ok: no, acquired: no, stale: stale, owner: payload, message: "cannot choose a lock temporary path for " + path}
+    set ali_payload to lock_payload(pid, session)
+    set ali_temporary to unique_temp_path(path, "lock")
+    if ali_temporary is "" then
+        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot choose a lock temporary path for " + path}
     end
     try
-        files.write(temporary, json.stringify(payload) + "\n")
-        files.rename(temporary, path)
+        files.write(ali_temporary, json.stringify(ali_payload) + "\n")
+        files.rename(ali_temporary, path)
     catch error of Error problem
-        remove_file_quiet(temporary)
-        give back {ok: no, acquired: no, stale: stale, owner: payload, message: "cannot write lock " + path + ": " + problem.message}
+        remove_file_quiet(ali_temporary)
+        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + path + ": " + problem.message}
     end
-    give back {ok: yes, acquired: yes, stale: stale, owner: payload, message: ""}
+    give back {ok: yes, acquired: yes, stale: ali_stale, owner: ali_payload, message: ""}
+end
+to acquire_lock(path, pid, session, root)
+    give back acquire_lock_internal(path, pid, session, root, 0)
+end
+to acquire_lock_aged(path, pid, session, root, max_age)
+    give back acquire_lock_internal(path, pid, session, root, max_age)
 end
 to release_lock(path, pid)
     if not is_text(path) then
@@ -2095,7 +2167,7 @@ to render_csv(view, options)
     give back text.join(csv_lines, "\n")
 end
 to dump_config(options)
-    give back json.stringify({format: record_get(options, "format", "text"), once: record_get(options, "once", no), interval: record_get(options, "interval", 1), page_size: record_get(options, "page_size", DEFAULT_PAGE_SIZE), capacity: record_get(options, "capacity", DEFAULT_HISTORY_CAPACITY), sort_field: record_get(options, "sort_field", "cpu"), sort_desc: record_get(options, "sort_desc", yes), history: record_get(options, "history", nothing), no_history: record_get(options, "no_history", no), reset_history: record_get(options, "reset_history", no), repair: record_get(options, "repair", no), use_lock: record_get(options, "use_lock", yes), lock_path: record_get(options, "lock_path", nothing), proc_root: record_get(options, "proc_root", "/proc"), color: not record_get(options, "no_color", no), max_refreshes: record_get(options, "max_refreshes", 0), filter: record_get(options, "filter", ""), limit: record_get(options, "limit", 0), state_filter: record_get(options, "state_filter", ""), uid_filter: record_get(options, "uid_filter", -1)})
+    give back json.stringify({format: record_get(options, "format", "text"), once: record_get(options, "once", no), interval: record_get(options, "interval", 1), page_size: record_get(options, "page_size", DEFAULT_PAGE_SIZE), capacity: record_get(options, "capacity", DEFAULT_HISTORY_CAPACITY), sort_field: record_get(options, "sort_field", "cpu"), sort_desc: record_get(options, "sort_desc", yes), history: record_get(options, "history", nothing), no_history: record_get(options, "no_history", no), reset_history: record_get(options, "reset_history", no), repair: record_get(options, "repair", no), use_lock: record_get(options, "use_lock", yes), lock_path: record_get(options, "lock_path", nothing), lock_stale_age: record_get(options, "lock_stale_age", 0), proc_root: record_get(options, "proc_root", "/proc"), color: not record_get(options, "no_color", no), max_refreshes: record_get(options, "max_refreshes", 0), filter: record_get(options, "filter", ""), limit: record_get(options, "limit", 0), state_filter: record_get(options, "state_filter", ""), uid_filter: record_get(options, "uid_filter", -1)})
 end
 to repair_history(options)
     if record_get(options, "repair", no) is no then
@@ -2187,11 +2259,13 @@ to parse_number_option(options, name, value)
         set options.limit to parsed
     else if name is "uid" then
         set options.uid_filter to parsed
+    else if name is "lock-stale-age" then
+        set options.lock_stale_age to parsed
     end
     give back options
 end
 to parse_args(arguments)
-    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, state_filter: "", uid_filter: -1, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, repair: no, errors: []}
+    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, lock_stale_age: 0, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, state_filter: "", uid_filter: -1, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, repair: no, errors: []}
     set index to 0
     while index < length(arguments)
         set argument to arguments[index]
@@ -2356,6 +2430,15 @@ to parse_args(arguments)
             else
                 set options.errors to push(options.errors, "missing value for " + argument)
             end
+        else if text.starts_with(argument, "--lock-stale-age=") then
+            set options to parse_number_option(options, "lock-stale-age", cli_after(argument, "--lock-stale-age="))
+        else if argument is "--lock-stale-age" then
+            if has_next then
+                set options to parse_number_option(options, "lock-stale-age", next_value)
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
         else if text.starts_with(argument, "--proc-root=") then
             set options.proc_root to cli_after(argument, "--proc-root=")
         else if argument is "--proc-root" or argument is "-P" then
@@ -2412,6 +2495,17 @@ to parse_args(arguments)
             set options.uid_filter to math.floor(options.uid_filter)
         end
     end
+    set options.lock_stale_age to number_or(options.lock_stale_age, 0)
+    if options.lock_stale_age < 0 then
+        set options.lock_stale_age to 0
+    else
+        if math.floor(options.lock_stale_age) is not options.lock_stale_age then
+            set options.errors to push(options.errors, "invalid --lock-stale-age: must be an integer")
+            set options.lock_stale_age to 0
+        else
+            set options.lock_stale_age to clamp(math.floor(options.lock_stale_age), 0, MAX_LOCK_STALE_AGE)
+        end
+    end
     set options.format to text.lowercase(text.trim(to_text(options.format)))
     if options.format_conflict is yes then
         set options.errors to push(options.errors, "conflicting output formats requested; choose one of text, json, or csv")
@@ -2460,7 +2554,7 @@ to version_text()
     give back SYSMON_NAME + " " + SYSMON_VERSION
 end
 to help_text()
-    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --format=csv       one-shot CSV process table\n  rb run src/sysmon.rb --csv              alias for --format=csv\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --repair           restore a corrupt checkpoint from backup\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         sort: cpu, mem, pid, name, threads, state, ppid, uid\n  rb run src/sysmon.rb --filter=python    show only matching name, command or pid\n  rb run src/sysmon.rb --state=S          keep processes in the listed states\n  rb run src/sysmon.rb --uid=0            keep processes owned by a uid\n  rb run src/sysmon.rb --limit=20         show at most N process rows\n  rb run src/sysmon.rb --top=20           alias for --limit\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --dump-config      print the effective configuration\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; the previous\ngood checkpoint is kept as FILE.bak, and a corrupt primary is quarantined and\nreplaced from the backup (or a fresh history). Redblue has no fsync, file-lock,\nthread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --format=csv       one-shot CSV process table\n  rb run src/sysmon.rb --csv              alias for --format=csv\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --repair           restore a corrupt checkpoint from backup\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         sort: cpu, mem, pid, name, threads, state, ppid, uid\n  rb run src/sysmon.rb --filter=python    show only matching name, command or pid\n  rb run src/sysmon.rb --state=S          keep processes in the listed states\n  rb run src/sysmon.rb --uid=0            keep processes owned by a uid\n  rb run src/sysmon.rb --limit=20         show at most N process rows\n  rb run src/sysmon.rb --top=20           alias for --limit\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --lock-stale-age=N reclaim a live lock older than N seconds\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --dump-config      print the effective configuration\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; the previous\ngood checkpoint is kept as FILE.bak, and a corrupt primary is quarantined and\nreplaced from the backup (or a fresh history). Redblue has no fsync, file-lock,\nthread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
 end
 to state_from_options(options)
     set state to initial_state(options.page_size)
@@ -2677,7 +2771,11 @@ to main()
     set acquired to nothing
     if options.use_lock is yes and is_text(options.lock_path) then
         if text.trim(options.lock_path) is not "" then
-            set acquired to acquire_lock(options.lock_path, pid, session, options.proc_root)
+            if options.lock_stale_age > 0 then
+                set acquired to acquire_lock_aged(options.lock_path, pid, session, options.proc_root, options.lock_stale_age)
+            else
+                set acquired to acquire_lock(options.lock_path, pid, session, options.proc_root)
+            end
             if acquired.ok is no then
                 say "Error: " + acquired.message
                 give back nothing
