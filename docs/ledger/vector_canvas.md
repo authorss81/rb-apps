@@ -1,0 +1,23 @@
+# vector_canvas findings ledger
+
+This file records vector_canvas-specific `[BLOCKED_BY_CORE]` items. The shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by the vector_canvas slice.
+
+| ID | Status | Target | Summary |
+|---|---|---|---|
+| VC-001 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | No `fsync`, `fdatasync`, or explicit flush API exists. Diagram saves are written to a unique temporary sibling and atomically renamed, so an interrupted command leaves the previous diagram intact, but the rename cannot be forced to stable storage before success; power-loss durability depends on the operating system writeback policy. |
+| VC-002 | [BLOCKED_BY_CORE] | vector_canvas / core concurrency | No file-locking, atomic exclusive-create, thread, async, timer, select, or poll API exists. vector_canvas uses a cooperative `<diagram>.lock` file and reclaims locks whose owner PID is no longer alive (or whose unknown-owner epoch is older than the stale timeout), but two processes can still race between the stale check and the atomic rename. |
+| VC-003 | [BLOCKED_BY_CORE] | vector_canvas / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI validates commands, paths, ids, coordinates, backups, and recovery state and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so automation must inspect stderr or call `run` and check `ok`. |
+| VC-004 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | No `stat`, `lstat`, `readlink`, `realpath`, inode, or hardlink-identity API is exposed. Paths inside `/dev`, `/proc`, and `/sys` are rejected and directories are detected with `path.list`, but an arbitrary FIFO outside those trees is indistinguishable from a regular file and `files.read` blocks until a writer appears; a symlink or hardlink that names the same file as a lock or backup also remains undetectable. |
+| VC-005 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | No directory-creation API is exposed. Diagram, backup, lock, and quarantine paths must have existing parent directories; a missing parent makes the atomic write and lock acquisition fail with a descriptive error instead of creating nested folders. |
+| VC-006 | [BLOCKED_BY_CORE] | vector_canvas / stdlib files | No `stat`, file-size, or streaming-read API exists, so `load_document` must read the whole file before it can classify or validate the content. Labels, node dimensions, coordinates, and rendered canvas cells are bounded after reading, but an extremely large regular file is still allocated before those bounds apply. |
+| VC-007 | [BLOCKED_BY_CORE] | vector_canvas / stdlib process | No portable process-id or process-liveness API is exposed. `current_pid` reads Linux `/proc/self/stat` and returns `0` when `/proc` is unavailable, while lock staleness probes `/proc/<pid>`; on non-Linux hosts or restricted containers the lock degrades to a best-effort file and logs a warning instead of proving ownership. |
+
+Slice 2 hardening did not require new core features: atomic temporary-file
+writes, `.bak` backups, corrupt-file quarantine and restore, a two-pass parser
+that allows forward edge references, UTF-8 BOM tolerance, structural validation,
+statistics, duplication, retitling, strict end-of-options and version flags,
+cooperative PID-aware locks with stale-owner reclamation, bounded labels and
+node sizes, coordinate clamping, and an oversized-canvas guard all use existing
+Redblue text, record, regex, time, JSON, and file APIs.

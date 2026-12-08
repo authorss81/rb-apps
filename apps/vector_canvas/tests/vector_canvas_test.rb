@@ -321,7 +321,7 @@ end
 
 test "parse skips incomplete node and edge lines"
     import VectorCanvas
-    set doc to VectorCanvas.parse("title T\nnode broken 1 2\nedge onlyone\n")
+    set doc to VectorCanvas.parse("title T\nnode broken 1\nedge onlyone\n")
     expect doc.title to be "T"
     expect length(doc.nodes) to be 0
     expect length(doc.edges) to be 0

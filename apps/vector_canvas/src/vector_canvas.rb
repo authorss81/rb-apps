@@ -8,6 +8,23 @@ module VectorCanvas
     constant MIN_NODE_WIDTH to 7
     constant NODE_HEIGHT to 3
     constant CELL_SIZE to 40
+    constant APP_NAME to "vector_canvas"
+    constant APP_VERSION to "0.2.0"
+    constant LOCK_SUFFIX to ".lock"
+    constant BACKUP_SUFFIX to ".bak"
+    constant LOCK_STALE_SECONDS to 300
+    constant MAX_LABEL_CHARS to 4096
+    constant MAX_NODE_DIMENSION to 4096
+    constant MAX_COORD to 1000000
+    constant MAX_NODES to 4096
+    constant MAX_EDGES to 8192
+    constant MAX_LINES to 20000
+    constant MAX_ID_CHARS to 64
+    constant MAX_CANVAS_WIDTH to 4096
+    constant MAX_CANVAS_HEIGHT to 4096
+    constant MAX_CANVAS_CELLS to 1000000
+    constant MAX_DRAW_CELLS to 2000000
+    constant CELL_KEY_BASE to 4000000
 
     // ---- small shared helpers -------------------------------------------
     to smaller(f0_left, f0_right)
@@ -40,6 +57,32 @@ module VectorCanvas
         give back f2_fallback
     end
 
+    to is_not_empty(f2a_value)
+        give back f2a_value is not ""
+    end
+
+    to clamp_coord(f2b_value, f2b_fallback)
+        set f2b_clean to to_int_or(f2b_value, f2b_fallback)
+        if f2b_clean < -MAX_COORD then
+            give back -MAX_COORD
+        end
+        if f2b_clean > MAX_COORD then
+            give back MAX_COORD
+        end
+        give back f2b_clean
+    end
+
+    to clamp_dimension(f2c_value, f2c_fallback)
+        set f2c_clean to to_int_or(f2c_value, f2c_fallback)
+        if f2c_clean < 1 then
+            give back f2c_fallback
+        end
+        if f2c_clean > MAX_NODE_DIMENSION then
+            give back MAX_NODE_DIMENSION
+        end
+        give back f2c_clean
+    end
+
     to spaces(f3_count)
         set f3_out to ""
         set f3_i to 0
@@ -58,6 +101,35 @@ module VectorCanvas
         give back f4_out
     end
 
+    // Remove C0 controls, DEL, and the UTF-8 encoded C1 range (U+0080..U+009F)
+    // so labels cannot inject terminal escape sequences or invalid XML.
+    to strip_control_chars(f5a_value)
+        set f5a_raw to bytes.from_text(to_text(f5a_value))
+        set f5a_out to []
+        set f5a_i to 0
+        while f5a_i < length(f5a_raw)
+            set f5a_byte to f5a_raw[f5a_i]
+            if f5a_byte < 32 or f5a_byte is 127 then
+                // drop the control byte
+            else if f5a_byte is 194 then
+                if f5a_i + 1 < length(f5a_raw) then
+                    set f5a_next to f5a_raw[f5a_i + 1]
+                    if f5a_next >= 128 and f5a_next <= 159 then
+                        set f5a_i to f5a_i + 1
+                    else
+                        set f5a_out to push(f5a_out, f5a_byte)
+                    end
+                else
+                    set f5a_out to push(f5a_out, f5a_byte)
+                end
+            else
+                set f5a_out to push(f5a_out, f5a_byte)
+            end
+            set f5a_i to f5a_i + 1
+        end
+        give back bytes.text(f5a_out)
+    end
+
     to sanitize_label(f5_value)
         if f5_value is nothing then
             give back ""
@@ -66,7 +138,1291 @@ module VectorCanvas
         set f5_out to text.replace(f5_out, "\r", " ")
         set f5_out to text.replace(f5_out, "\n", " ")
         set f5_out to text.replace(f5_out, "\t", " ")
-        give back trim(f5_out)
+        set f5_out to strip_control_chars(f5_out)
+        set f5_out to trim(f5_out)
+        if length(f5_out) > MAX_LABEL_CHARS then
+            set f5_out to text.slice(f5_out, 0, MAX_LABEL_CHARS)
+        end
+        give back f5_out
+    end
+
+    to sanitize_id(f5b_value)
+        if f5b_value is nothing then
+            give back ""
+        end
+        set f5b_out to trim(strip_control_chars(to_text(f5b_value)))
+        if length(f5b_out) > MAX_ID_CHARS then
+            set f5b_out to text.slice(f5b_out, 0, MAX_ID_CHARS)
+        end
+        set f5b_out to regex.replace(f5b_out, "[^A-Za-z0-9_-]", "_")
+        if f5b_out is "_" then
+            set f5b_out to ""
+        end
+        give back f5b_out
+    end
+
+    to is_integer_text(f5c_value)
+        if not is_text(f5c_value) then
+            give back no
+        end
+        set f5c_clean to trim(f5c_value)
+        if f5c_clean is "" then
+            give back no
+        end
+        give back regex.is_match(f5c_clean, "^-?[0-9]+$")
+    end
+
+    to utf8_char_list(f5d_value)
+        set f5d_raw to bytes.from_text(to_text(f5d_value))
+        set f5d_out to []
+        set f5d_i to 0
+        while f5d_i < length(f5d_raw)
+            set f5d_byte to f5d_raw[f5d_i]
+            set f5d_size to 1
+            if f5d_byte >= 240 then
+                set f5d_size to 4
+            else if f5d_byte >= 224 then
+                set f5d_size to 3
+            else if f5d_byte >= 192 then
+                set f5d_size to 2
+            end
+            set f5d_chunk to []
+            set f5d_k to 0
+            while f5d_k < f5d_size and f5d_i + f5d_k < length(f5d_raw)
+                set f5d_chunk to push(f5d_chunk, f5d_raw[f5d_i + f5d_k])
+                set f5d_k to f5d_k + 1
+            end
+            try
+                set f5d_out to push(f5d_out, bytes.text(f5d_chunk))
+            catch f5d_text_error
+                set f5d_out to push(f5d_out, "?")
+            end
+            set f5d_i to f5d_i + f5d_size
+        end
+        give back f5d_out
+    end
+
+    to codepoint_of_char(f5e_value)
+        set f5e_raw to bytes.from_text(to_text(f5e_value))
+        set f5e_n to length(f5e_raw)
+        if f5e_n <= 0 then
+            give back 0
+        end
+        set f5e_b0 to f5e_raw[0]
+        if f5e_n is 1 then
+            give back f5e_b0
+        end
+        if f5e_n is 2 then
+            give back f5e_b0 % 32 * 64 + f5e_raw[1] % 64
+        end
+        if f5e_n is 3 then
+            give back f5e_b0 % 16 * 4096 + f5e_raw[1] % 64 * 64 + f5e_raw[2] % 64
+        end
+        if f5e_n is 4 then
+            give back f5e_b0 % 8 * 262144 + f5e_raw[1] % 64 * 4096 + f5e_raw[2] % 64 * 64 + f5e_raw[3] % 64
+        end
+        give back 0
+    end
+
+    to is_combining_codepoint(f5f_cp)
+        if f5f_cp >= 768 and f5f_cp <= 879 then
+            give back yes
+        end
+        if f5f_cp >= 1155 and f5f_cp <= 1161 then
+            give back yes
+        end
+        if f5f_cp >= 1425 and f5f_cp <= 1469 then
+            give back yes
+        end
+        if f5f_cp >= 1471 and f5f_cp <= 1471 then
+            give back yes
+        end
+        if f5f_cp >= 1473 and f5f_cp <= 1474 then
+            give back yes
+        end
+        if f5f_cp >= 1476 and f5f_cp <= 1477 then
+            give back yes
+        end
+        if f5f_cp >= 1479 and f5f_cp <= 1479 then
+            give back yes
+        end
+        if f5f_cp >= 1552 and f5f_cp <= 1562 then
+            give back yes
+        end
+        if f5f_cp >= 1611 and f5f_cp <= 1631 then
+            give back yes
+        end
+        if f5f_cp >= 1648 and f5f_cp <= 1648 then
+            give back yes
+        end
+        if f5f_cp >= 1750 and f5f_cp <= 1756 then
+            give back yes
+        end
+        if f5f_cp >= 1759 and f5f_cp <= 1764 then
+            give back yes
+        end
+        if f5f_cp >= 1767 and f5f_cp <= 1768 then
+            give back yes
+        end
+        if f5f_cp >= 1770 and f5f_cp <= 1773 then
+            give back yes
+        end
+        if f5f_cp >= 1809 and f5f_cp <= 1809 then
+            give back yes
+        end
+        if f5f_cp >= 1840 and f5f_cp <= 1866 then
+            give back yes
+        end
+        if f5f_cp >= 1958 and f5f_cp <= 1968 then
+            give back yes
+        end
+        if f5f_cp >= 2027 and f5f_cp <= 2035 then
+            give back yes
+        end
+        if f5f_cp >= 2045 and f5f_cp <= 2045 then
+            give back yes
+        end
+        if f5f_cp >= 2070 and f5f_cp <= 2073 then
+            give back yes
+        end
+        if f5f_cp >= 2075 and f5f_cp <= 2083 then
+            give back yes
+        end
+        if f5f_cp >= 2085 and f5f_cp <= 2087 then
+            give back yes
+        end
+        if f5f_cp >= 2089 and f5f_cp <= 2093 then
+            give back yes
+        end
+        if f5f_cp >= 2137 and f5f_cp <= 2139 then
+            give back yes
+        end
+        if f5f_cp >= 2200 and f5f_cp <= 2207 then
+            give back yes
+        end
+        if f5f_cp >= 2250 and f5f_cp <= 2273 then
+            give back yes
+        end
+        if f5f_cp >= 2275 and f5f_cp <= 2303 then
+            give back yes
+        end
+        if f5f_cp >= 2304 and f5f_cp <= 2307 then
+            give back yes
+        end
+        if f5f_cp >= 2364 and f5f_cp <= 2364 then
+            give back yes
+        end
+        if f5f_cp >= 2366 and f5f_cp <= 2383 then
+            give back yes
+        end
+        if f5f_cp >= 2385 and f5f_cp <= 2391 then
+            give back yes
+        end
+        if f5f_cp >= 2402 and f5f_cp <= 2403 then
+            give back yes
+        end
+        if f5f_cp >= 2433 and f5f_cp <= 2435 then
+            give back yes
+        end
+        if f5f_cp >= 2492 and f5f_cp <= 2492 then
+            give back yes
+        end
+        if f5f_cp >= 2494 and f5f_cp <= 2500 then
+            give back yes
+        end
+        if f5f_cp >= 2503 and f5f_cp <= 2504 then
+            give back yes
+        end
+        if f5f_cp >= 2507 and f5f_cp <= 2509 then
+            give back yes
+        end
+        if f5f_cp >= 2519 and f5f_cp <= 2519 then
+            give back yes
+        end
+        if f5f_cp >= 2530 and f5f_cp <= 2531 then
+            give back yes
+        end
+        if f5f_cp >= 2561 and f5f_cp <= 2563 then
+            give back yes
+        end
+        if f5f_cp >= 2620 and f5f_cp <= 2620 then
+            give back yes
+        end
+        if f5f_cp >= 2622 and f5f_cp <= 2626 then
+            give back yes
+        end
+        if f5f_cp >= 2631 and f5f_cp <= 2632 then
+            give back yes
+        end
+        if f5f_cp >= 2635 and f5f_cp <= 2637 then
+            give back yes
+        end
+        if f5f_cp >= 2641 and f5f_cp <= 2641 then
+            give back yes
+        end
+        if f5f_cp >= 2672 and f5f_cp <= 2673 then
+            give back yes
+        end
+        if f5f_cp >= 2677 and f5f_cp <= 2677 then
+            give back yes
+        end
+        if f5f_cp >= 2689 and f5f_cp <= 2691 then
+            give back yes
+        end
+        if f5f_cp >= 2748 and f5f_cp <= 2748 then
+            give back yes
+        end
+        if f5f_cp >= 2750 and f5f_cp <= 2757 then
+            give back yes
+        end
+        if f5f_cp >= 2759 and f5f_cp <= 2761 then
+            give back yes
+        end
+        if f5f_cp >= 2763 and f5f_cp <= 2765 then
+            give back yes
+        end
+        if f5f_cp >= 2786 and f5f_cp <= 2787 then
+            give back yes
+        end
+        if f5f_cp >= 2810 and f5f_cp <= 2815 then
+            give back yes
+        end
+        if f5f_cp >= 2817 and f5f_cp <= 2817 then
+            give back yes
+        end
+        if f5f_cp >= 2819 and f5f_cp <= 2819 then
+            give back yes
+        end
+        if f5f_cp >= 2821 and f5f_cp <= 2828 then
+            give back yes
+        end
+        if f5f_cp >= 2831 and f5f_cp <= 2832 then
+            give back yes
+        end
+        if f5f_cp >= 2835 and f5f_cp <= 2835 then
+            give back yes
+        end
+        if f5f_cp >= 2837 and f5f_cp <= 2837 then
+            give back yes
+        end
+        if f5f_cp >= 2856 and f5f_cp <= 2856 then
+            give back yes
+        end
+        if f5f_cp >= 2858 and f5f_cp <= 2864 then
+            give back yes
+        end
+        if f5f_cp >= 2866 and f5f_cp <= 2867 then
+            give back yes
+        end
+        if f5f_cp >= 2869 and f5f_cp <= 2873 then
+            give back yes
+        end
+        if f5f_cp >= 2876 and f5f_cp <= 2876 then
+            give back yes
+        end
+        if f5f_cp >= 2878 and f5f_cp <= 2884 then
+            give back yes
+        end
+        if f5f_cp >= 2887 and f5f_cp <= 2888 then
+            give back yes
+        end
+        if f5f_cp >= 2891 and f5f_cp <= 2893 then
+            give back yes
+        end
+        if f5f_cp >= 2901 and f5f_cp <= 2903 then
+            give back yes
+        end
+        if f5f_cp >= 2908 and f5f_cp <= 2909 then
+            give back yes
+        end
+        if f5f_cp >= 2911 and f5f_cp <= 2915 then
+            give back yes
+        end
+        if f5f_cp >= 2918 and f5f_cp <= 2927 then
+            give back yes
+        end
+        if f5f_cp >= 2946 and f5f_cp <= 2946 then
+            give back yes
+        end
+        if f5f_cp >= 2948 and f5f_cp <= 2948 then
+            give back yes
+        end
+        if f5f_cp >= 2951 and f5f_cp <= 2954 then
+            give back yes
+        end
+        if f5f_cp >= 2958 and f5f_cp <= 2960 then
+            give back yes
+        end
+        if f5f_cp >= 2962 and f5f_cp <= 2965 then
+            give back yes
+        end
+        if f5f_cp >= 2969 and f5f_cp <= 2970 then
+            give back yes
+        end
+        if f5f_cp >= 2972 and f5f_cp <= 2972 then
+            give back yes
+        end
+        if f5f_cp >= 2974 and f5f_cp <= 2975 then
+            give back yes
+        end
+        if f5f_cp >= 2979 and f5f_cp <= 2980 then
+            give back yes
+        end
+        if f5f_cp >= 2984 and f5f_cp <= 2986 then
+            give back yes
+        end
+        if f5f_cp >= 2990 and f5f_cp <= 3001 then
+            give back yes
+        end
+        if f5f_cp >= 3006 and f5f_cp <= 3010 then
+            give back yes
+        end
+        if f5f_cp >= 3014 and f5f_cp <= 3016 then
+            give back yes
+        end
+        if f5f_cp >= 3018 and f5f_cp <= 3021 then
+            give back yes
+        end
+        if f5f_cp >= 3024 and f5f_cp <= 3024 then
+            give back yes
+        end
+        if f5f_cp >= 3031 and f5f_cp <= 3031 then
+            give back yes
+        end
+        if f5f_cp >= 3072 and f5f_cp <= 3072 then
+            give back yes
+        end
+        if f5f_cp >= 3073 and f5f_cp <= 3073 then
+            give back yes
+        end
+        if f5f_cp >= 3076 and f5f_cp <= 3076 then
+            give back yes
+        end
+        if f5f_cp >= 3134 and f5f_cp <= 3136 then
+            give back yes
+        end
+        if f5f_cp >= 3137 and f5f_cp <= 3140 then
+            give back yes
+        end
+        if f5f_cp >= 3142 and f5f_cp <= 3144 then
+            give back yes
+        end
+        if f5f_cp >= 3146 and f5f_cp <= 3149 then
+            give back yes
+        end
+        if f5f_cp >= 3157 and f5f_cp <= 3158 then
+            give back yes
+        end
+        if f5f_cp >= 3170 and f5f_cp <= 3171 then
+            give back yes
+        end
+        if f5f_cp >= 3201 and f5f_cp <= 3201 then
+            give back yes
+        end
+        if f5f_cp >= 3202 and f5f_cp <= 3203 then
+            give back yes
+        end
+        if f5f_cp >= 3260 and f5f_cp <= 3260 then
+            give back yes
+        end
+        if f5f_cp >= 3262 and f5f_cp <= 3268 then
+            give back yes
+        end
+        if f5f_cp >= 3270 and f5f_cp <= 3272 then
+            give back yes
+        end
+        if f5f_cp >= 3274 and f5f_cp <= 3277 then
+            give back yes
+        end
+        if f5f_cp >= 3285 and f5f_cp <= 3286 then
+            give back yes
+        end
+        if f5f_cp >= 3298 and f5f_cp <= 3299 then
+            give back yes
+        end
+        if f5f_cp >= 3328 and f5f_cp <= 3331 then
+            give back yes
+        end
+        if f5f_cp >= 3387 and f5f_cp <= 3388 then
+            give back yes
+        end
+        if f5f_cp >= 3390 and f5f_cp <= 3396 then
+            give back yes
+        end
+        if f5f_cp >= 3398 and f5f_cp <= 3400 then
+            give back yes
+        end
+        if f5f_cp >= 3402 and f5f_cp <= 3405 then
+            give back yes
+        end
+        if f5f_cp >= 3415 and f5f_cp <= 3415 then
+            give back yes
+        end
+        if f5f_cp >= 3426 and f5f_cp <= 3427 then
+            give back yes
+        end
+        if f5f_cp >= 3458 and f5f_cp <= 3459 then
+            give back yes
+        end
+        if f5f_cp >= 3530 and f5f_cp <= 3530 then
+            give back yes
+        end
+        if f5f_cp >= 3535 and f5f_cp <= 3540 then
+            give back yes
+        end
+        if f5f_cp >= 3542 and f5f_cp <= 3542 then
+            give back yes
+        end
+        if f5f_cp >= 3544 and f5f_cp <= 3551 then
+            give back yes
+        end
+        if f5f_cp >= 3570 and f5f_cp <= 3571 then
+            give back yes
+        end
+        if f5f_cp >= 3633 and f5f_cp <= 3633 then
+            give back yes
+        end
+        if f5f_cp >= 3636 and f5f_cp <= 3642 then
+            give back yes
+        end
+        if f5f_cp >= 3655 and f5f_cp <= 3662 then
+            give back yes
+        end
+        if f5f_cp >= 3761 and f5f_cp <= 3761 then
+            give back yes
+        end
+        if f5f_cp >= 3764 and f5f_cp <= 3769 then
+            give back yes
+        end
+        if f5f_cp >= 3771 and f5f_cp <= 3772 then
+            give back yes
+        end
+        if f5f_cp >= 3784 and f5f_cp <= 3789 then
+            give back yes
+        end
+        if f5f_cp >= 3864 and f5f_cp <= 3865 then
+            give back yes
+        end
+        if f5f_cp >= 3893 and f5f_cp <= 3893 then
+            give back yes
+        end
+        if f5f_cp >= 3895 and f5f_cp <= 3895 then
+            give back yes
+        end
+        if f5f_cp >= 3897 and f5f_cp <= 3897 then
+            give back yes
+        end
+        if f5f_cp >= 3953 and f5f_cp <= 3972 then
+            give back yes
+        end
+        if f5f_cp >= 3974 and f5f_cp <= 3975 then
+            give back yes
+        end
+        if f5f_cp >= 3981 and f5f_cp <= 3991 then
+            give back yes
+        end
+        if f5f_cp >= 3993 and f5f_cp <= 4028 then
+            give back yes
+        end
+        if f5f_cp >= 4038 and f5f_cp <= 4038 then
+            give back yes
+        end
+        if f5f_cp >= 4141 and f5f_cp <= 4144 then
+            give back yes
+        end
+        if f5f_cp >= 4146 and f5f_cp <= 4151 then
+            give back yes
+        end
+        if f5f_cp >= 4153 and f5f_cp <= 4154 then
+            give back yes
+        end
+        if f5f_cp >= 4157 and f5f_cp <= 4158 then
+            give back yes
+        end
+        if f5f_cp >= 4184 and f5f_cp <= 4185 then
+            give back yes
+        end
+        if f5f_cp >= 4190 and f5f_cp <= 4192 then
+            give back yes
+        end
+        if f5f_cp >= 4209 and f5f_cp <= 4212 then
+            give back yes
+        end
+        if f5f_cp >= 4226 and f5f_cp <= 4226 then
+            give back yes
+        end
+        if f5f_cp >= 4229 and f5f_cp <= 4230 then
+            give back yes
+        end
+        if f5f_cp >= 4237 and f5f_cp <= 4237 then
+            give back yes
+        end
+        if f5f_cp >= 4253 and f5f_cp <= 4253 then
+            give back yes
+        end
+        if f5f_cp >= 4957 and f5f_cp <= 4959 then
+            give back yes
+        end
+        if f5f_cp >= 5906 and f5f_cp <= 5908 then
+            give back yes
+        end
+        if f5f_cp >= 5938 and f5f_cp <= 5940 then
+            give back yes
+        end
+        if f5f_cp >= 5970 and f5f_cp <= 5971 then
+            give back yes
+        end
+        if f5f_cp >= 6002 and f5f_cp <= 6003 then
+            give back yes
+        end
+        if f5f_cp >= 6068 and f5f_cp <= 6099 then
+            give back yes
+        end
+        if f5f_cp >= 6109 and f5f_cp <= 6109 then
+            give back yes
+        end
+        if f5f_cp >= 6155 and f5f_cp <= 6157 then
+            give back yes
+        end
+        if f5f_cp >= 6277 and f5f_cp <= 6278 then
+            give back yes
+        end
+        if f5f_cp >= 6313 and f5f_cp <= 6313 then
+            give back yes
+        end
+        if f5f_cp >= 6432 and f5f_cp <= 6434 then
+            give back yes
+        end
+        if f5f_cp >= 6439 and f5f_cp <= 6440 then
+            give back yes
+        end
+        if f5f_cp >= 6450 and f5f_cp <= 6450 then
+            give back yes
+        end
+        if f5f_cp >= 6457 and f5f_cp <= 6459 then
+            give back yes
+        end
+        if f5f_cp >= 6679 and f5f_cp <= 6680 then
+            give back yes
+        end
+        if f5f_cp >= 6683 and f5f_cp <= 6683 then
+            give back yes
+        end
+        if f5f_cp >= 6742 and f5f_cp <= 6742 then
+            give back yes
+        end
+        if f5f_cp >= 6744 and f5f_cp <= 6750 then
+            give back yes
+        end
+        if f5f_cp >= 6752 and f5f_cp <= 6752 then
+            give back yes
+        end
+        if f5f_cp >= 6754 and f5f_cp <= 6754 then
+            give back yes
+        end
+        if f5f_cp >= 6757 and f5f_cp <= 6764 then
+            give back yes
+        end
+        if f5f_cp >= 6771 and f5f_cp <= 6780 then
+            give back yes
+        end
+        if f5f_cp >= 6783 and f5f_cp <= 6783 then
+            give back yes
+        end
+        if f5f_cp >= 6912 and f5f_cp <= 6915 then
+            give back yes
+        end
+        if f5f_cp >= 6964 and f5f_cp <= 6964 then
+            give back yes
+        end
+        if f5f_cp >= 6966 and f5f_cp <= 6970 then
+            give back yes
+        end
+        if f5f_cp >= 6972 and f5f_cp <= 6972 then
+            give back yes
+        end
+        if f5f_cp >= 6978 and f5f_cp <= 6978 then
+            give back yes
+        end
+        if f5f_cp >= 7019 and f5f_cp <= 7027 then
+            give back yes
+        end
+        if f5f_cp >= 7040 and f5f_cp <= 7041 then
+            give back yes
+        end
+        if f5f_cp >= 7074 and f5f_cp <= 7077 then
+            give back yes
+        end
+        if f5f_cp >= 7080 and f5f_cp <= 7081 then
+            give back yes
+        end
+        if f5f_cp >= 7083 and f5f_cp <= 7085 then
+            give back yes
+        end
+        if f5f_cp >= 7142 and f5f_cp <= 7142 then
+            give back yes
+        end
+        if f5f_cp >= 7144 and f5f_cp <= 7145 then
+            give back yes
+        end
+        if f5f_cp >= 7149 and f5f_cp <= 7149 then
+            give back yes
+        end
+        if f5f_cp >= 7151 and f5f_cp <= 7153 then
+            give back yes
+        end
+        if f5f_cp >= 7212 and f5f_cp <= 7219 then
+            give back yes
+        end
+        if f5f_cp >= 7222 and f5f_cp <= 7223 then
+            give back yes
+        end
+        if f5f_cp >= 7376 and f5f_cp <= 7378 then
+            give back yes
+        end
+        if f5f_cp >= 7380 and f5f_cp <= 7392 then
+            give back yes
+        end
+        if f5f_cp >= 7394 and f5f_cp <= 7400 then
+            give back yes
+        end
+        if f5f_cp >= 7405 and f5f_cp <= 7405 then
+            give back yes
+        end
+        if f5f_cp >= 7412 and f5f_cp <= 7412 then
+            give back yes
+        end
+        if f5f_cp >= 7416 and f5f_cp <= 7417 then
+            give back yes
+        end
+        if f5f_cp >= 7616 and f5f_cp <= 7679 then
+            give back yes
+        end
+        if f5f_cp >= 8203 and f5f_cp <= 8207 then
+            give back yes
+        end
+        if f5f_cp >= 8234 and f5f_cp <= 8238 then
+            give back yes
+        end
+        if f5f_cp >= 8288 and f5f_cp <= 8292 then
+            give back yes
+        end
+        if f5f_cp >= 8294 and f5f_cp <= 8303 then
+            give back yes
+        end
+        if f5f_cp >= 8400 and f5f_cp <= 8432 then
+            give back yes
+        end
+        if f5f_cp >= 11503 and f5f_cp <= 11505 then
+            give back yes
+        end
+        if f5f_cp >= 11647 and f5f_cp <= 11647 then
+            give back yes
+        end
+        if f5f_cp >= 11744 and f5f_cp <= 11775 then
+            give back yes
+        end
+        if f5f_cp >= 12330 and f5f_cp <= 12333 then
+            give back yes
+        end
+        if f5f_cp >= 12334 and f5f_cp <= 12335 then
+            give back yes
+        end
+        if f5f_cp >= 12441 and f5f_cp <= 12442 then
+            give back yes
+        end
+        if f5f_cp >= 42607 and f5f_cp <= 42610 then
+            give back yes
+        end
+        if f5f_cp >= 42612 and f5f_cp <= 42621 then
+            give back yes
+        end
+        if f5f_cp >= 42654 and f5f_cp <= 42655 then
+            give back yes
+        end
+        if f5f_cp >= 42736 and f5f_cp <= 42737 then
+            give back yes
+        end
+        if f5f_cp >= 43010 and f5f_cp <= 43010 then
+            give back yes
+        end
+        if f5f_cp >= 43014 and f5f_cp <= 43014 then
+            give back yes
+        end
+        if f5f_cp >= 43019 and f5f_cp <= 43019 then
+            give back yes
+        end
+        if f5f_cp >= 43045 and f5f_cp <= 43046 then
+            give back yes
+        end
+        if f5f_cp >= 43052 and f5f_cp <= 43052 then
+            give back yes
+        end
+        if f5f_cp >= 43204 and f5f_cp <= 43205 then
+            give back yes
+        end
+        if f5f_cp >= 43232 and f5f_cp <= 43249 then
+            give back yes
+        end
+        if f5f_cp >= 43263 and f5f_cp <= 43263 then
+            give back yes
+        end
+        if f5f_cp >= 43302 and f5f_cp <= 43309 then
+            give back yes
+        end
+        if f5f_cp >= 43335 and f5f_cp <= 43345 then
+            give back yes
+        end
+        if f5f_cp >= 43392 and f5f_cp <= 43394 then
+            give back yes
+        end
+        if f5f_cp >= 43443 and f5f_cp <= 43443 then
+            give back yes
+        end
+        if f5f_cp >= 43446 and f5f_cp <= 43449 then
+            give back yes
+        end
+        if f5f_cp >= 43452 and f5f_cp <= 43453 then
+            give back yes
+        end
+        if f5f_cp >= 43493 and f5f_cp <= 43493 then
+            give back yes
+        end
+        if f5f_cp >= 43561 and f5f_cp <= 43566 then
+            give back yes
+        end
+        if f5f_cp >= 43569 and f5f_cp <= 43570 then
+            give back yes
+        end
+        if f5f_cp >= 43573 and f5f_cp <= 43574 then
+            give back yes
+        end
+        if f5f_cp >= 43587 and f5f_cp <= 43587 then
+            give back yes
+        end
+        if f5f_cp >= 43596 and f5f_cp <= 43596 then
+            give back yes
+        end
+        if f5f_cp >= 43600 and f5f_cp <= 43600 then
+            give back yes
+        end
+        if f5f_cp >= 43696 and f5f_cp <= 43696 then
+            give back yes
+        end
+        if f5f_cp >= 43698 and f5f_cp <= 43700 then
+            give back yes
+        end
+        if f5f_cp >= 43703 and f5f_cp <= 43704 then
+            give back yes
+        end
+        if f5f_cp >= 43710 and f5f_cp <= 43711 then
+            give back yes
+        end
+        if f5f_cp >= 43713 and f5f_cp <= 43713 then
+            give back yes
+        end
+        if f5f_cp >= 43756 and f5f_cp <= 43757 then
+            give back yes
+        end
+        if f5f_cp >= 43766 and f5f_cp <= 43766 then
+            give back yes
+        end
+        if f5f_cp >= 44005 and f5f_cp <= 44005 then
+            give back yes
+        end
+        if f5f_cp >= 44008 and f5f_cp <= 44008 then
+            give back yes
+        end
+        if f5f_cp >= 44013 and f5f_cp <= 44013 then
+            give back yes
+        end
+        if f5f_cp >= 64286 and f5f_cp <= 64286 then
+            give back yes
+        end
+        if f5f_cp >= 65024 and f5f_cp <= 65039 then
+            give back yes
+        end
+        if f5f_cp >= 65056 and f5f_cp <= 65071 then
+            give back yes
+        end
+        if f5f_cp >= 65438 and f5f_cp <= 65439 then
+            give back yes
+        end
+        if f5f_cp >= 66045 and f5f_cp <= 66045 then
+            give back yes
+        end
+        if f5f_cp >= 66272 and f5f_cp <= 66272 then
+            give back yes
+        end
+        if f5f_cp >= 66422 and f5f_cp <= 66426 then
+            give back yes
+        end
+        if f5f_cp >= 68097 and f5f_cp <= 68099 then
+            give back yes
+        end
+        if f5f_cp >= 68101 and f5f_cp <= 68102 then
+            give back yes
+        end
+        if f5f_cp >= 68108 and f5f_cp <= 68111 then
+            give back yes
+        end
+        if f5f_cp >= 68152 and f5f_cp <= 68154 then
+            give back yes
+        end
+        if f5f_cp >= 68159 and f5f_cp <= 68159 then
+            give back yes
+        end
+        if f5f_cp >= 68325 and f5f_cp <= 68326 then
+            give back yes
+        end
+        if f5f_cp >= 68900 and f5f_cp <= 68903 then
+            give back yes
+        end
+        if f5f_cp >= 69291 and f5f_cp <= 69292 then
+            give back yes
+        end
+        if f5f_cp >= 69373 and f5f_cp <= 69375 then
+            give back yes
+        end
+        if f5f_cp >= 69446 and f5f_cp <= 69456 then
+            give back yes
+        end
+        if f5f_cp >= 69506 and f5f_cp <= 69509 then
+            give back yes
+        end
+        if f5f_cp >= 69633 and f5f_cp <= 69633 then
+            give back yes
+        end
+        if f5f_cp >= 69688 and f5f_cp <= 69702 then
+            give back yes
+        end
+        if f5f_cp >= 69744 and f5f_cp <= 69744 then
+            give back yes
+        end
+        if f5f_cp >= 69747 and f5f_cp <= 69748 then
+            give back yes
+        end
+        if f5f_cp >= 69759 and f5f_cp <= 69759 then
+            give back yes
+        end
+        if f5f_cp >= 69817 and f5f_cp <= 69818 then
+            give back yes
+        end
+        if f5f_cp >= 69888 and f5f_cp <= 69890 then
+            give back yes
+        end
+        if f5f_cp >= 69927 and f5f_cp <= 69931 then
+            give back yes
+        end
+        if f5f_cp >= 69933 and f5f_cp <= 69940 then
+            give back yes
+        end
+        if f5f_cp >= 70003 and f5f_cp <= 70003 then
+            give back yes
+        end
+        if f5f_cp >= 70016 and f5f_cp <= 70017 then
+            give back yes
+        end
+        if f5f_cp >= 70070 and f5f_cp <= 70078 then
+            give back yes
+        end
+        if f5f_cp >= 70089 and f5f_cp <= 70092 then
+            give back yes
+        end
+        if f5f_cp >= 70191 and f5f_cp <= 70193 then
+            give back yes
+        end
+        if f5f_cp >= 70196 and f5f_cp <= 70196 then
+            give back yes
+        end
+        if f5f_cp >= 70198 and f5f_cp <= 70199 then
+            give back yes
+        end
+        if f5f_cp >= 70206 and f5f_cp <= 70206 then
+            give back yes
+        end
+        if f5f_cp >= 70209 and f5f_cp <= 70209 then
+            give back yes
+        end
+        if f5f_cp >= 70367 and f5f_cp <= 70367 then
+            give back yes
+        end
+        if f5f_cp >= 70371 and f5f_cp <= 70378 then
+            give back yes
+        end
+        if f5f_cp >= 70400 and f5f_cp <= 70401 then
+            give back yes
+        end
+        if f5f_cp >= 70459 and f5f_cp <= 70460 then
+            give back yes
+        end
+        if f5f_cp >= 70462 and f5f_cp <= 70464 then
+            give back yes
+        end
+        if f5f_cp >= 70487 and f5f_cp <= 70487 then
+            give back yes
+        end
+        if f5f_cp >= 70502 and f5f_cp <= 70508 then
+            give back yes
+        end
+        if f5f_cp >= 70512 and f5f_cp <= 70516 then
+            give back yes
+        end
+        if f5f_cp >= 70712 and f5f_cp <= 70719 then
+            give back yes
+        end
+        if f5f_cp >= 70722 and f5f_cp <= 70724 then
+            give back yes
+        end
+        if f5f_cp >= 70726 and f5f_cp <= 70726 then
+            give back yes
+        end
+        if f5f_cp >= 70750 and f5f_cp <= 70750 then
+            give back yes
+        end
+        if f5f_cp >= 70832 and f5f_cp <= 70832 then
+            give back yes
+        end
+        if f5f_cp >= 70835 and f5f_cp <= 70840 then
+            give back yes
+        end
+        if f5f_cp >= 70842 and f5f_cp <= 70842 then
+            give back yes
+        end
+        if f5f_cp >= 70845 and f5f_cp <= 70845 then
+            give back yes
+        end
+        if f5f_cp >= 70847 and f5f_cp <= 70848 then
+            give back yes
+        end
+        if f5f_cp >= 70850 and f5f_cp <= 70851 then
+            give back yes
+        end
+        if f5f_cp >= 71087 and f5f_cp <= 71087 then
+            give back yes
+        end
+        if f5f_cp >= 71090 and f5f_cp <= 71093 then
+            give back yes
+        end
+        if f5f_cp >= 71100 and f5f_cp <= 71101 then
+            give back yes
+        end
+        if f5f_cp >= 71103 and f5f_cp <= 71104 then
+            give back yes
+        end
+        if f5f_cp >= 71132 and f5f_cp <= 71133 then
+            give back yes
+        end
+        if f5f_cp >= 71219 and f5f_cp <= 71226 then
+            give back yes
+        end
+        if f5f_cp >= 71229 and f5f_cp <= 71229 then
+            give back yes
+        end
+        if f5f_cp >= 71231 and f5f_cp <= 71232 then
+            give back yes
+        end
+        if f5f_cp >= 71339 and f5f_cp <= 71339 then
+            give back yes
+        end
+        if f5f_cp >= 71341 and f5f_cp <= 71341 then
+            give back yes
+        end
+        if f5f_cp >= 71344 and f5f_cp <= 71349 then
+            give back yes
+        end
+        if f5f_cp >= 71351 and f5f_cp <= 71351 then
+            give back yes
+        end
+        if f5f_cp >= 71453 and f5f_cp <= 71453 then
+            give back yes
+        end
+        if f5f_cp >= 71455 and f5f_cp <= 71455 then
+            give back yes
+        end
+        if f5f_cp >= 71458 and f5f_cp <= 71461 then
+            give back yes
+        end
+        if f5f_cp >= 71463 and f5f_cp <= 71467 then
+            give back yes
+        end
+        if f5f_cp >= 71724 and f5f_cp <= 71724 then
+            give back yes
+        end
+        if f5f_cp >= 71727 and f5f_cp <= 71735 then
+            give back yes
+        end
+        if f5f_cp >= 71737 and f5f_cp <= 71738 then
+            give back yes
+        end
+        if f5f_cp >= 71984 and f5f_cp <= 71984 then
+            give back yes
+        end
+        if f5f_cp >= 71995 and f5f_cp <= 71998 then
+            give back yes
+        end
+        if f5f_cp >= 72000 and f5f_cp <= 72000 then
+            give back yes
+        end
+        if f5f_cp >= 72002 and f5f_cp <= 72003 then
+            give back yes
+        end
+        if f5f_cp >= 72145 and f5f_cp <= 72145 then
+            give back yes
+        end
+        if f5f_cp >= 72148 and f5f_cp <= 72151 then
+            give back yes
+        end
+        if f5f_cp >= 72154 and f5f_cp <= 72155 then
+            give back yes
+        end
+        if f5f_cp >= 72160 and f5f_cp <= 72160 then
+            give back yes
+        end
+        if f5f_cp >= 72164 and f5f_cp <= 72164 then
+            give back yes
+        end
+        if f5f_cp >= 72193 and f5f_cp <= 72198 then
+            give back yes
+        end
+        if f5f_cp >= 72202 and f5f_cp <= 72202 then
+            give back yes
+        end
+        if f5f_cp >= 72243 and f5f_cp <= 72249 then
+            give back yes
+        end
+        if f5f_cp >= 72251 and f5f_cp <= 72254 then
+            give back yes
+        end
+        if f5f_cp >= 72263 and f5f_cp <= 72263 then
+            give back yes
+        end
+        if f5f_cp >= 72273 and f5f_cp <= 72278 then
+            give back yes
+        end
+        if f5f_cp >= 72281 and f5f_cp <= 72283 then
+            give back yes
+        end
+        if f5f_cp >= 72330 and f5f_cp <= 72342 then
+            give back yes
+        end
+        if f5f_cp >= 72344 and f5f_cp <= 72345 then
+            give back yes
+        end
+        if f5f_cp >= 72752 and f5f_cp <= 72758 then
+            give back yes
+        end
+        if f5f_cp >= 72760 and f5f_cp <= 72765 then
+            give back yes
+        end
+        if f5f_cp >= 72767 and f5f_cp <= 72767 then
+            give back yes
+        end
+        if f5f_cp >= 72850 and f5f_cp <= 72871 then
+            give back yes
+        end
+        if f5f_cp >= 72874 and f5f_cp <= 72880 then
+            give back yes
+        end
+        if f5f_cp >= 72882 and f5f_cp <= 72883 then
+            give back yes
+        end
+        if f5f_cp >= 72885 and f5f_cp <= 72886 then
+            give back yes
+        end
+        if f5f_cp >= 73009 and f5f_cp <= 73014 then
+            give back yes
+        end
+        if f5f_cp >= 73018 and f5f_cp <= 73018 then
+            give back yes
+        end
+        if f5f_cp >= 73020 and f5f_cp <= 73021 then
+            give back yes
+        end
+        if f5f_cp >= 73023 and f5f_cp <= 73029 then
+            give back yes
+        end
+        if f5f_cp >= 73031 and f5f_cp <= 73031 then
+            give back yes
+        end
+        if f5f_cp >= 73098 and f5f_cp <= 73102 then
+            give back yes
+        end
+        if f5f_cp >= 73104 and f5f_cp <= 73105 then
+            give back yes
+        end
+        if f5f_cp >= 73107 and f5f_cp <= 73110 then
+            give back yes
+        end
+        if f5f_cp >= 73111 and f5f_cp <= 73111 then
+            give back yes
+        end
+        if f5f_cp >= 73459 and f5f_cp <= 73462 then
+            give back yes
+        end
+        if f5f_cp >= 73472 and f5f_cp <= 73473 then
+            give back yes
+        end
+        if f5f_cp >= 73526 and f5f_cp <= 73530 then
+            give back yes
+        end
+        if f5f_cp >= 73536 and f5f_cp <= 73536 then
+            give back yes
+        end
+        if f5f_cp >= 73538 and f5f_cp <= 73538 then
+            give back yes
+        end
+        if f5f_cp >= 73562 and f5f_cp <= 73562 then
+            give back yes
+        end
+        if f5f_cp >= 73648 and f5f_cp <= 73648 then
+            give back yes
+        end
+        if f5f_cp >= 78912 and f5f_cp <= 78912 then
+            give back yes
+        end
+        if f5f_cp >= 78919 and f5f_cp <= 78933 then
+            give back yes
+        end
+        if f5f_cp >= 90398 and f5f_cp <= 90415 then
+            give back yes
+        end
+        if f5f_cp >= 92160 and f5f_cp <= 92160 then
+            give back yes
+        end
+        if f5f_cp >= 119143 and f5f_cp <= 119145 then
+            give back yes
+        end
+        if f5f_cp >= 119163 and f5f_cp <= 119170 then
+            give back yes
+        end
+        if f5f_cp >= 119173 and f5f_cp <= 119179 then
+            give back yes
+        end
+        if f5f_cp >= 119210 and f5f_cp <= 119213 then
+            give back yes
+        end
+        if f5f_cp >= 119362 and f5f_cp <= 119364 then
+            give back yes
+        end
+        if f5f_cp >= 917760 and f5f_cp <= 917999 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_wide_codepoint(f5g_cp)
+        if f5g_cp >= 4352 and f5g_cp <= 4447 then
+            give back yes
+        end
+        if f5g_cp >= 9001 and f5g_cp <= 9002 then
+            give back yes
+        end
+        if f5g_cp >= 11904 and f5g_cp <= 12350 then
+            give back yes
+        end
+        if f5g_cp >= 12353 and f5g_cp <= 13311 then
+            give back yes
+        end
+        if f5g_cp >= 13312 and f5g_cp <= 19903 then
+            give back yes
+        end
+        if f5g_cp >= 19968 and f5g_cp <= 40959 then
+            give back yes
+        end
+        if f5g_cp >= 40960 and f5g_cp <= 42191 then
+            give back yes
+        end
+        if f5g_cp >= 43360 and f5g_cp <= 43391 then
+            give back yes
+        end
+        if f5g_cp >= 44032 and f5g_cp <= 55215 then
+            give back yes
+        end
+        if f5g_cp >= 63744 and f5g_cp <= 64255 then
+            give back yes
+        end
+        if f5g_cp >= 65040 and f5g_cp <= 65049 then
+            give back yes
+        end
+        if f5g_cp >= 65072 and f5g_cp <= 65103 then
+            give back yes
+        end
+        if f5g_cp >= 65280 and f5g_cp <= 65376 then
+            give back yes
+        end
+        if f5g_cp >= 65504 and f5g_cp <= 65510 then
+            give back yes
+        end
+        if f5g_cp >= 126976 and f5g_cp <= 127231 then
+            give back yes
+        end
+        if f5g_cp >= 127232 and f5g_cp <= 127487 then
+            give back yes
+        end
+        if f5g_cp >= 127744 and f5g_cp <= 128511 then
+            give back yes
+        end
+        if f5g_cp >= 128512 and f5g_cp <= 128767 then
+            give back yes
+        end
+        if f5g_cp >= 128768 and f5g_cp <= 129023 then
+            give back yes
+        end
+        if f5g_cp >= 129024 and f5g_cp <= 129279 then
+            give back yes
+        end
+        if f5g_cp >= 129280 and f5g_cp <= 129535 then
+            give back yes
+        end
+        if f5g_cp >= 129536 and f5g_cp <= 129791 then
+            give back yes
+        end
+        if f5g_cp >= 131072 and f5g_cp <= 262141 then
+            give back yes
+        end
+        give back no
+    end
+
+    to char_display_width(f5h_value)
+        set f5h_cp to codepoint_of_char(f5h_value)
+        if f5h_cp is 0 then
+            give back 0
+        end
+        if f5h_cp < 32 or (f5h_cp >= 127 and f5h_cp < 160) then
+            give back 0
+        end
+        if is_combining_codepoint(f5h_cp) is yes then
+            give back 0
+        end
+        if is_wide_codepoint(f5h_cp) is yes then
+            give back 2
+        end
+        give back 1
+    end
+
+    to display_chunks(f5i_value)
+        set f5i_out to []
+        for each f5i_char in utf8_char_list(f5i_value)
+            set f5i_width to char_display_width(f5i_char)
+            if f5i_width is 0 then
+                if length(f5i_out) > 0 then
+                    set f5i_last to f5i_out[length(f5i_out) - 1]
+                    set f5i_out to list_replace(f5i_out, length(f5i_out) - 1, {text: f5i_last.text + f5i_char, width: f5i_last.width})
+                end
+            else
+                set f5i_out to push(f5i_out, {text: f5i_char, width: f5i_width})
+            end
+        end
+        give back f5i_out
+    end
+
+    to text_display_width(f5j_value)
+        set f5j_total to 0
+        for each f5j_chunk in display_chunks(f5j_value)
+            set f5j_total to f5j_total + f5j_chunk.width
+        end
+        give back f5j_total
     end
 
     to split_ws(f6_value)
@@ -124,14 +1480,24 @@ module VectorCanvas
         if f10_width <= 0 then
             give back ""
         end
-        set f10_clean to to_text(f10_value)
-        if length(f10_clean) > f10_width then
-            set f10_clean to text.slice(f10_clean, 0, f10_width)
+        set f10_chunks to display_chunks(to_text(f10_value))
+        set f10_kept to []
+        set f10_used to 0
+        set f10_i to 0
+        while f10_i < length(f10_chunks)
+            set f10_chunk to f10_chunks[f10_i]
+            if f10_used + f10_chunk.width > f10_width then
+                set f10_i to length(f10_chunks)
+            else
+                set f10_kept to push(f10_kept, f10_chunk.text)
+                set f10_used to f10_used + f10_chunk.width
+                set f10_i to f10_i + 1
+            end
         end
-        set f10_padding to f10_width - length(f10_clean)
+        set f10_padding to f10_width - f10_used
         set f10_left to floor(f10_padding / 2)
         set f10_right to f10_padding - f10_left
-        give back spaces(f10_left) + f10_clean + spaces(f10_right)
+        give back spaces(f10_left) + text.join(f10_kept, "") + spaces(f10_right)
     end
 
     // ---- document model --------------------------------------------------
@@ -144,9 +1510,12 @@ module VectorCanvas
     end
 
     to node_width_for(f12_label)
-        set f12_width to length(sanitize_label(f12_label)) + 4
+        set f12_width to text_display_width(sanitize_label(f12_label)) + 4
         if f12_width < MIN_NODE_WIDTH then
             set f12_width to MIN_NODE_WIDTH
+        end
+        if f12_width > MAX_NODE_DIMENSION then
+            set f12_width to MAX_NODE_DIMENSION
         end
         give back f12_width
     end
@@ -189,6 +1558,20 @@ module VectorCanvas
         give back f16_doc.edges[f16_index]
     end
 
+    to node_map(f16a_doc)
+        set f16a_map to collections.defaultdict(nothing)
+        for each f16a_node in f16a_doc.nodes
+            set f16a_slot to collections.get(f16a_map, f16a_node.id)
+            set f16a_map to collections.put(f16a_slot.dict, f16a_node.id, f16a_node)
+        end
+        give back f16a_map
+    end
+
+    to node_from_map(f16b_map, f16b_id)
+        set f16b_slot to collections.get(f16b_map, f16b_id)
+        give back f16b_slot.value
+    end
+
     to node_at(f17_doc, f17_x, f17_y)
         set f17_i to length(f17_doc.nodes) - 1
         while f17_i >= 0
@@ -211,9 +1594,13 @@ module VectorCanvas
             set f19_rest to text.slice(f19_id, length(f19_prefix), length(f19_id) - length(f19_prefix))
         end
         if f19_rest is not "" and regex.is_match(f19_rest, "^[0-9]+$") then
-            set f19_number to to_number(f19_rest)
-            if f19_number >= f19_current then
-                give back floor(f19_number) + 1
+            try
+                set f19_number to to_number(f19_rest)
+                if f19_number >= f19_current then
+                    give back floor(f19_number) + 1
+                end
+            catch f19_number_error
+                give back f19_current
             end
         end
         give back f19_current
@@ -245,8 +1632,8 @@ module VectorCanvas
         set f22_node to {
             id: f22_fresh.id,
             label: f22_clean_label,
-            x: to_int_or(f22_x, 0),
-            y: to_int_or(f22_y, 0),
+            x: clamp_coord(f22_x, 0),
+            y: clamp_coord(f22_y, 0),
             width: node_width_for(f22_clean_label),
             height: NODE_HEIGHT
         }
@@ -262,8 +1649,8 @@ module VectorCanvas
         set f23_node to {
             id: f23_clean_id,
             label: f23_clean_label,
-            x: to_int_or(f23_x, 0),
-            y: to_int_or(f23_y, 0),
+            x: clamp_coord(f23_x, 0),
+            y: clamp_coord(f23_y, 0),
             width: node_width_for(f23_clean_label),
             height: NODE_HEIGHT
         }
@@ -287,7 +1674,7 @@ module VectorCanvas
         if f25_node is nothing then
             give back f25_doc
         end
-        set f25_moved to {id: f25_node.id, label: f25_node.label, x: to_int_or(f25_x, f25_node.x), y: to_int_or(f25_y, f25_node.y), width: f25_node.width, height: f25_node.height}
+        set f25_moved to {id: f25_node.id, label: f25_node.label, x: clamp_coord(f25_x, f25_node.x), y: clamp_coord(f25_y, f25_node.y), width: f25_node.width, height: f25_node.height}
         give back replace_node(f25_doc, f25_id, f25_moved)
     end
 
@@ -314,8 +1701,8 @@ module VectorCanvas
         if f28_node is nothing then
             give back f28_doc
         end
-        set f28_new_width to larger(MIN_NODE_WIDTH, to_int_or(f28_width, f28_node.width))
-        set f28_new_height to larger(NODE_HEIGHT, to_int_or(f28_height, f28_node.height))
+        set f28_new_width to larger(MIN_NODE_WIDTH, clamp_dimension(f28_width, f28_node.width))
+        set f28_new_height to larger(NODE_HEIGHT, clamp_dimension(f28_height, f28_node.height))
         set f28_resized to {id: f28_node.id, label: f28_node.label, x: f28_node.x, y: f28_node.y, width: f28_new_width, height: f28_new_height}
         give back replace_node(f28_doc, f28_id, f28_resized)
     end
@@ -405,8 +1792,12 @@ module VectorCanvas
     end
 
     to edge_path(f33_doc, f33_edge)
-        set f33_source to find_node(f33_doc, f33_edge.source)
-        set f33_target to find_node(f33_doc, f33_edge.target)
+        give back edge_path_map(f33_doc, f33_edge, node_map(f33_doc))
+    end
+
+    to edge_path_map(f33_doc, f33_edge, f33_map)
+        set f33_source to node_from_map(f33_map, f33_edge.source)
+        set f33_target to node_from_map(f33_map, f33_edge.target)
         if f33_source is nothing or f33_target is nothing then
             give back []
         end
@@ -486,6 +1877,10 @@ module VectorCanvas
     end
 
     to canvas_bounds(f35_doc)
+        give back canvas_bounds_map(f35_doc, node_map(f35_doc))
+    end
+
+    to canvas_bounds_map(f35_doc, f35_map)
         set f35_min_x to 0
         set f35_min_y to 0
         set f35_max_x to 0
@@ -497,7 +1892,7 @@ module VectorCanvas
             set f35_max_y to larger(f35_max_y, f35_node.y + f35_node.height)
         end
         for each f35_edge in f35_doc.edges
-            for each f35_point in edge_path(f35_doc, f35_edge)
+            for each f35_point in edge_path_map(f35_doc, f35_edge, f35_map)
                 set f35_min_x to smaller(f35_min_x, f35_point.x)
                 set f35_min_y to smaller(f35_min_y, f35_point.y)
                 set f35_max_x to larger(f35_max_x, f35_point.x + 1)
@@ -627,28 +2022,163 @@ module VectorCanvas
         give back f40_rows
     end
 
+    to canvas_renderable(f41a_bounds)
+        if f41a_bounds.width > MAX_CANVAS_WIDTH or f41a_bounds.height > MAX_CANVAS_HEIGHT then
+            give back no
+        end
+        if f41a_bounds.width * f41a_bounds.height > MAX_CANVAS_CELLS then
+            give back no
+        end
+        give back yes
+    end
+
+    to cell_add(f41b_cells, f41b_x, f41b_y, f41b_ch, f41b_width, f41b_layer)
+        set f41b_key to (f41b_y * CELL_KEY_BASE + f41b_x) * 100 + (99 - f41b_layer)
+        give back push(f41b_cells, {x: f41b_x, y: f41b_y, ch: f41b_ch, width: f41b_width, key: f41b_key})
+    end
+
+    to segment_cells(f41c_cells, f41c_start, f41c_finish, f41c_layer)
+        set f41c_out to f41c_cells
+        if f41c_start.y is f41c_finish.y then
+            set f41c_first to smaller(f41c_start.x, f41c_finish.x)
+            set f41c_last to larger(f41c_start.x, f41c_finish.x)
+            set f41c_x to f41c_first
+            while f41c_x <= f41c_last
+                set f41c_out to cell_add(f41c_out, f41c_x, f41c_start.y, "-", 1, f41c_layer)
+                set f41c_x to f41c_x + 1
+            end
+            give back f41c_out
+        end
+        if f41c_start.x is f41c_finish.x then
+            set f41c_first to smaller(f41c_start.y, f41c_finish.y)
+            set f41c_last to larger(f41c_start.y, f41c_finish.y)
+            set f41c_y to f41c_first
+            while f41c_y <= f41c_last
+                set f41c_out to cell_add(f41c_out, f41c_start.x, f41c_y, "|", 1, f41c_layer)
+                set f41c_y to f41c_y + 1
+            end
+        end
+        give back f41c_out
+    end
+
+    to path_cells(f41d_cells, f41d_points, f41d_arrow, f41d_layer)
+        set f41d_out to f41d_cells
+        set f41d_i to 0
+        while f41d_i < length(f41d_points) - 1
+            set f41d_out to segment_cells(f41d_out, f41d_points[f41d_i], f41d_points[f41d_i + 1], f41d_layer)
+            set f41d_i to f41d_i + 1
+        end
+        set f41d_i to 1
+        while f41d_i < length(f41d_points) - 1
+            set f41d_out to cell_add(f41d_out, f41d_points[f41d_i].x, f41d_points[f41d_i].y, "+", 1, f41d_layer + 1)
+            set f41d_i to f41d_i + 1
+        end
+        set f41d_last to f41d_points[length(f41d_points) - 1]
+        set f41d_out to cell_add(f41d_out, f41d_last.x, f41d_last.y, f41d_arrow, 1, f41d_layer + 2)
+        give back f41d_out
+    end
+
+    to box_cells(f41e_cells, f41e_node, f41e_offset_x, f41e_offset_y)
+        set f41e_out to f41e_cells
+        set f41e_left to f41e_node.x + f41e_offset_x
+        set f41e_top to f41e_node.y + f41e_offset_y
+        set f41e_width to f41e_node.width
+        set f41e_height to f41e_node.height
+        set f41e_x to 0
+        while f41e_x < f41e_width
+            set f41e_edge to "-"
+            if f41e_x is 0 or f41e_x is f41e_width - 1 then
+                set f41e_edge to "+"
+            end
+            set f41e_out to cell_add(f41e_out, f41e_left + f41e_x, f41e_top, f41e_edge, 1, 20)
+            set f41e_out to cell_add(f41e_out, f41e_left + f41e_x, f41e_top + f41e_height - 1, f41e_edge, 1, 20)
+            set f41e_x to f41e_x + 1
+        end
+        set f41e_y to 1
+        while f41e_y < f41e_height - 1
+            set f41e_out to cell_add(f41e_out, f41e_left, f41e_top + f41e_y, "|", 1, 20)
+            set f41e_out to cell_add(f41e_out, f41e_left + f41e_width - 1, f41e_top + f41e_y, "|", 1, 20)
+            set f41e_x to 1
+            while f41e_x < f41e_width - 1
+                set f41e_out to cell_add(f41e_out, f41e_left + f41e_x, f41e_top + f41e_y, " ", 1, 21)
+                set f41e_x to f41e_x + 1
+            end
+            set f41e_y to f41e_y + 1
+        end
+        set f41e_label to center_text(f41e_node.label, f41e_width - 2)
+        set f41e_middle_y to f41e_top + floor(f41e_height / 2)
+        set f41e_offset to 0
+        for each f41e_chunk in display_chunks(f41e_label)
+            if f41e_chunk.width > 0 then
+                set f41e_out to cell_add(f41e_out, f41e_left + 1 + f41e_offset, f41e_middle_y, f41e_chunk.text, f41e_chunk.width, 22)
+                set f41e_offset to f41e_offset + f41e_chunk.width
+            end
+        end
+        give back f41e_out
+    end
+
+    to row_from_chunks(f41f_chunks)
+        give back trim_right(text.join(f41f_chunks, ""))
+    end
+
     to render_ascii(f41_doc)
         if length(f41_doc.nodes) is 0 and length(f41_doc.edges) is 0 then
             give back ""
         end
-        set f41_bounds to canvas_bounds(f41_doc)
-        set f41_rows to blank_grid(f41_bounds.width, f41_bounds.height)
+        set f41_map to node_map(f41_doc)
+        set f41_bounds to canvas_bounds_map(f41_doc, f41_map)
+        if canvas_renderable(f41_bounds) is no then
+            give back ""
+        end
+        set f41_cells to []
         for each f41_edge in f41_doc.edges
-            set f41_points to edge_path(f41_doc, f41_edge)
+            set f41_points to edge_path_map(f41_doc, f41_edge, f41_map)
             if length(f41_points) >= 2 then
                 set f41_translated to []
                 for each f41_point in f41_points
                     set f41_translated to push(f41_translated, {x: f41_point.x + f41_bounds.offset_x, y: f41_point.y + f41_bounds.offset_y})
                 end
-                set f41_rows to draw_path(f41_rows, f41_translated, arrow_for(f41_translated))
+                set f41_cells to path_cells(f41_cells, f41_translated, arrow_for(f41_translated), 10)
+                if length(f41_cells) > MAX_DRAW_CELLS then
+                    give back ""
+                end
             end
         end
         for each f41_node in f41_doc.nodes
-            set f41_rows to draw_box(f41_rows, f41_node, f41_bounds.offset_x, f41_bounds.offset_y)
+            set f41_cells to box_cells(f41_cells, f41_node, f41_bounds.offset_x, f41_bounds.offset_y)
+            if length(f41_cells) > MAX_DRAW_CELLS then
+                give back ""
+            end
         end
+        set f41_cells to sort(f41_cells, "key")
         set f41_lines to []
-        for each f41_row in f41_rows
-            set f41_lines to push(f41_lines, trim_right(f41_row))
+        set f41_current_y to -1
+        set f41_cursor to 0
+        set f41_chunks to []
+        for each f41_cell in f41_cells
+            if f41_cell.y is not f41_current_y then
+                if f41_current_y >= 0 then
+                    set f41_lines to push(f41_lines, row_from_chunks(f41_chunks))
+                end
+                set f41_gap to f41_current_y + 1
+                while f41_gap < f41_cell.y
+                    set f41_lines to push(f41_lines, "")
+                    set f41_gap to f41_gap + 1
+                end
+                set f41_current_y to f41_cell.y
+                set f41_cursor to 0
+                set f41_chunks to []
+            end
+            if f41_cell.x >= f41_cursor then
+                if f41_cell.x > f41_cursor then
+                    set f41_chunks to push(f41_chunks, spaces(f41_cell.x - f41_cursor))
+                end
+                set f41_chunks to push(f41_chunks, f41_cell.ch)
+                set f41_cursor to f41_cell.x + f41_cell.width
+            end
+        end
+        if f41_current_y >= 0 then
+            set f41_lines to push(f41_lines, row_from_chunks(f41_chunks))
         end
         set f41_done to no
         while length(f41_lines) > 0 and f41_done is no
@@ -664,7 +2194,7 @@ module VectorCanvas
 
     // ---- SVG export ------------------------------------------------------
     to escape_xml(f42_value)
-        set f42_out to to_text(f42_value)
+        set f42_out to strip_control_chars(to_text(f42_value))
         set f42_out to text.replace(f42_out, "&", "&amp;")
         set f42_out to text.replace(f42_out, "<", "&lt;")
         set f42_out to text.replace(f42_out, ">", "&gt;")
@@ -685,7 +2215,11 @@ module VectorCanvas
     end
 
     to to_svg(f45_doc)
-        set f45_bounds to canvas_bounds(f45_doc)
+        set f45_map to node_map(f45_doc)
+        set f45_bounds to canvas_bounds_map(f45_doc, f45_map)
+        if canvas_renderable(f45_bounds) is no then
+            give back ""
+        end
         set f45_width to f45_bounds.width * CELL_SIZE
         set f45_height to f45_bounds.height * CELL_SIZE
         set f45_lines to []
@@ -697,7 +2231,7 @@ module VectorCanvas
         set f45_lines to push(f45_lines, "    </marker>")
         set f45_lines to push(f45_lines, "  </defs>")
         for each f45_edge in f45_doc.edges
-            set f45_points to edge_path(f45_doc, f45_edge)
+            set f45_points to edge_path_map(f45_doc, f45_edge, f45_map)
             if length(f45_points) >= 2 then
                 set f45_coordinates to []
                 for each f45_point in f45_points
@@ -730,63 +2264,694 @@ module VectorCanvas
     to serialize(f46_doc)
         set f46_lines to ["title " + f46_doc.title]
         for each f46_node in f46_doc.nodes
-            set f46_lines to push(f46_lines, "node " + f46_node.id + " " + to_text(f46_node.x) + " " + to_text(f46_node.y) + " " + f46_node.label)
+            set f46_node_line to "node " + f46_node.id + " " + to_text(f46_node.x) + " " + to_text(f46_node.y)
+            if f46_node.label is not "" then
+                set f46_node_line to f46_node_line + " " + f46_node.label
+            end
+            set f46_lines to push(f46_lines, f46_node_line)
+            if f46_node.width is not node_width_for(f46_node.label) or f46_node.height is not NODE_HEIGHT then
+                set f46_lines to push(f46_lines, "size " + f46_node.id + " " + to_text(f46_node.width) + " " + to_text(f46_node.height))
+            end
         end
         for each f46_edge in f46_doc.edges
-            set f46_lines to push(f46_lines, "edge " + f46_edge.source + " " + f46_edge.target + " " + f46_edge.label)
+            set f46_edge_line to "edge " + f46_edge.source + " " + f46_edge.target
+            if f46_edge.label is not "" then
+                set f46_edge_line to f46_edge_line + " " + f46_edge.label
+            end
+            set f46_lines to push(f46_lines, f46_edge_line)
         end
         give back text.join(f46_lines, "\n")
     end
 
-    to parse(f47_value)
+    to parse_report(f47_value)
+        set f47_text to to_text(f47_value)
+        set f47_bom to bytes.text([239, 187, 191])
+        if starts_with(f47_text, f47_bom) then
+            set f47_text to text.slice(f47_text, 1, length(f47_text) - 1)
+        end
         set f47_doc to new_document("Untitled")
-        for each f47_line in text.split(to_text(f47_value), "\n")
-            set f47_clean to trim(f47_line)
-            if f47_clean is not "" and not starts_with(f47_clean, "#") then
-                set f47_words to split_ws(f47_clean)
-                if length(f47_words) > 0 then
-                    set f47_keyword to lowercase(f47_words[0])
-                    if f47_keyword is "title" then
-                        set f47_title to join_range(f47_words, 1, length(f47_words))
-                        if f47_title is not "" then
-                            set f47_doc.title to f47_title
-                        end
-                    else if f47_keyword is "node" then
-                        if length(f47_words) >= 5 then
-                            set f47_doc to add_node_id(f47_doc, f47_words[1], join_range(f47_words, 4, length(f47_words)), to_int_or(f47_words[2], 0), to_int_or(f47_words[3], 0))
-                        end
-                    else if f47_keyword is "edge" then
-                        if length(f47_words) >= 3 then
-                            set f47_doc to connect(f47_doc, f47_words[1], f47_words[2], join_range(f47_words, 3, length(f47_words)))
+        set f47_pending_nodes to []
+        set f47_pending_edges to []
+        set f47_sizes to collections.defaultdict(nothing)
+        set f47_warnings to []
+        set f47_recognized to 0
+        set f47_content to 0
+        set f47_line_number to 0
+        set f47_lines to text.split(f47_text, "\n")
+        set f47_line_index to 0
+        while f47_line_index < length(f47_lines)
+            set f47_line_number to f47_line_index + 1
+            if f47_line_number > MAX_LINES then
+                if f47_line_number is MAX_LINES + 1 then
+                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": too many lines; ignoring the rest")
+                end
+                set f47_line_index to length(f47_lines)
+            else
+                set f47_clean to trim(f47_lines[f47_line_index])
+                if f47_clean is not "" and not starts_with(f47_clean, "#") then
+                    set f47_content to f47_content + 1
+                    set f47_words to split_ws(f47_clean)
+                    if length(f47_words) > 0 then
+                        set f47_keyword to lowercase(f47_words[0])
+                        if f47_keyword is "title" then
+                            set f47_recognized to f47_recognized + 1
+                            set f47_title to join_range(f47_words, 1, length(f47_words))
+                            if f47_title is not "" then
+                                set f47_clean_title to sanitize_label(f47_title)
+                                if f47_clean_title is "" then
+                                    set f47_clean_title to "Untitled"
+                                end
+                                set f47_doc to {title: f47_clean_title, nodes: f47_doc.nodes, edges: f47_doc.edges, next_node: f47_doc.next_node, next_edge: f47_doc.next_edge}
+                            end
+                        else if f47_keyword is "node" then
+                            if length(f47_words) >= 4 then
+                                set f47_recognized to f47_recognized + 1
+                                set f47_raw_id to f47_words[1]
+                                if length(f47_raw_id) > MAX_ID_CHARS or regex.is_match(f47_raw_id, "^[A-Za-z0-9_-]+$") is no then
+                                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": node id is invalid; skipping node")
+                                else if length(f47_pending_nodes) >= MAX_NODES then
+                                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": too many nodes; ignoring extra node")
+                                else
+                                    set f47_x to 0
+                                    set f47_y to 0
+                                    if is_integer_text(f47_words[2]) is yes then
+                                        set f47_x to clamp_coord(f47_words[2], 0)
+                                    else
+                                        set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": invalid x coordinate " + f47_words[2] + "; using 0")
+                                    end
+                                    if is_integer_text(f47_words[3]) is yes then
+                                        set f47_y to clamp_coord(f47_words[3], 0)
+                                    else
+                                        set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": invalid y coordinate " + f47_words[3] + "; using 0")
+                                    end
+                                    set f47_pending_nodes to push(f47_pending_nodes, {
+                                        id: f47_raw_id,
+                                        x: f47_x,
+                                        y: f47_y,
+                                        label: join_range(f47_words, 4, length(f47_words)),
+                                        line: f47_line_number
+                                    })
+                                end
+                            else
+                                set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": node needs <id> <x> <y> [label]")
+                            end
+                        else if f47_keyword is "size" then
+                            if length(f47_words) >= 4 then
+                                set f47_size_id to f47_words[1]
+                                if length(f47_size_id) > MAX_ID_CHARS or regex.is_match(f47_size_id, "^[A-Za-z0-9_-]+$") is no then
+                                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": size id is invalid; ignoring size")
+                                else if is_integer_text(f47_words[2]) is no or is_integer_text(f47_words[3]) is no then
+                                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": size needs whole-number <width> <height>")
+                                else
+                                    set f47_size_slot to collections.get(f47_sizes, f47_size_id)
+                                    set f47_sizes to collections.put(f47_size_slot.dict, f47_size_id, {width: to_int_or(f47_words[2], 0), height: to_int_or(f47_words[3], 0), line: f47_line_number})
+                                end
+                            else
+                                set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": size needs <id> <width> <height>")
+                            end
+                        else if f47_keyword is "edge" then
+                            if length(f47_words) >= 3 then
+                                set f47_recognized to f47_recognized + 1
+                                if length(f47_pending_edges) >= MAX_EDGES then
+                                    set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": too many edges; ignoring extra edge")
+                                else
+                                    set f47_pending_edges to push(f47_pending_edges, {
+                                        source: f47_words[1],
+                                        target: f47_words[2],
+                                        label: join_range(f47_words, 3, length(f47_words)),
+                                        line: f47_line_number
+                                    })
+                                end
+                            else
+                                set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": edge needs <from> <to> [label]")
+                            end
+                        else
+                            set f47_warnings to push(f47_warnings, "line " + to_text(f47_line_number) + ": unknown directive " + f47_words[0])
                         end
                     end
                 end
+                set f47_line_index to f47_line_index + 1
             end
         end
-        give back f47_doc
+        set f47_seen to collections.defaultdict(0)
+        set f47_nodes to []
+        set f47_next_node to 1
+        for each f47_node in f47_pending_nodes
+            set f47_slot to collections.get(f47_seen, f47_node.id)
+            if f47_slot.value > 0 then
+                set f47_warnings to push(f47_warnings, "line " + to_text(f47_node.line) + ": duplicate node id " + f47_node.id)
+            end
+            set f47_seen to collections.put(f47_slot.dict, f47_node.id, f47_slot.value + 1)
+            set f47_label to sanitize_label(f47_node.label)
+            set f47_width to node_width_for(f47_label)
+            set f47_height to NODE_HEIGHT
+            set f47_size_slot to collections.get(f47_sizes, f47_node.id)
+            if f47_size_slot.value is not nothing then
+                set f47_width to larger(MIN_NODE_WIDTH, clamp_dimension(f47_size_slot.value.width, f47_width))
+                set f47_height to larger(NODE_HEIGHT, clamp_dimension(f47_size_slot.value.height, f47_height))
+            end
+            set f47_nodes to push(f47_nodes, {
+                id: f47_node.id,
+                label: f47_label,
+                x: f47_node.x,
+                y: f47_node.y,
+                width: f47_width,
+                height: f47_height
+            })
+            set f47_next_node to bump_next(f47_next_node, f47_node.id, "n")
+        end
+        set f47_edges to []
+        set f47_next_edge to 1
+        for each f47_edge in f47_pending_edges
+            if collections.get(f47_seen, f47_edge.source).value is 0 or collections.get(f47_seen, f47_edge.target).value is 0 then
+                set f47_warnings to push(f47_warnings, "line " + to_text(f47_edge.line) + ": edge " + f47_edge.source + " -> " + f47_edge.target + ": unknown node")
+            else
+                set f47_edges to push(f47_edges, {
+                    id: "e" + to_text(f47_next_edge),
+                    source: f47_edge.source,
+                    target: f47_edge.target,
+                    label: sanitize_label(f47_edge.label)
+                })
+                set f47_next_edge to f47_next_edge + 1
+            end
+        end
+        set f47_final to {title: f47_doc.title, nodes: f47_nodes, edges: f47_edges, next_node: f47_next_node, next_edge: f47_next_edge}
+        give back {doc: f47_final, warnings: f47_warnings, recognized: f47_recognized, content: f47_content, error: ""}
+    end
+
+    to parse(f47_value)
+        give back parse_report(f47_value).doc
+    end
+
+    to set_document_title(doc, title)
+        set sdt_clean to sanitize_label(title)
+        if sdt_clean is "" then
+            set sdt_clean to "Untitled"
+        end
+        give back {title: sdt_clean, nodes: doc.nodes, edges: doc.edges, next_node: doc.next_node, next_edge: doc.next_edge}
+    end
+
+    to duplicate_node(doc, id, x, y, label)
+        set dn_source to find_node(doc, id)
+        if dn_source is nothing then
+            give back {doc: doc, node: nothing}
+        end
+        set dn_label to sanitize_label(label)
+        if dn_label is "" then
+            set dn_label to dn_source.label
+        end
+        set dn_doc to add_node(doc, dn_label, x, y)
+        give back {doc: dn_doc, node: dn_doc.nodes[length(dn_doc.nodes) - 1]}
+    end
+
+    to validate_document(doc)
+        set vd_issues to []
+        set vd_seen to collections.defaultdict(0)
+        for each vd_node in doc.nodes
+            if trim(vd_node.label) is "" then
+                set vd_issues to push(vd_issues, "node " + vd_node.id + " has an empty label")
+            end
+            if vd_node.width < MIN_NODE_WIDTH or vd_node.height < NODE_HEIGHT then
+                set vd_issues to push(vd_issues, "node " + vd_node.id + " is smaller than the minimum box size")
+            end
+            if vd_node.x < -MAX_COORD or vd_node.x > MAX_COORD or vd_node.y < -MAX_COORD or vd_node.y > MAX_COORD then
+                set vd_issues to push(vd_issues, "node " + vd_node.id + " is outside the supported coordinate range")
+            end
+            set vd_slot to collections.get(vd_seen, vd_node.id)
+            if vd_slot.value > 0 then
+                set vd_issues to push(vd_issues, "duplicate node id " + vd_node.id)
+            end
+            set vd_seen to collections.put(vd_slot.dict, vd_node.id, vd_slot.value + 1)
+        end
+        for each vd_edge in doc.edges
+            if collections.get(vd_seen, vd_edge.source).value is 0 then
+                set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has unknown source " + vd_edge.source)
+            end
+            if collections.get(vd_seen, vd_edge.target).value is 0 then
+                set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has unknown target " + vd_edge.target)
+            end
+        end
+        give back vd_issues
+    end
+
+    to stats_document(doc)
+        set sd_bounds to canvas_bounds(doc)
+        set sd_lines to [
+            "title: " + doc.title,
+            "nodes: " + to_text(length(doc.nodes)),
+            "edges: " + to_text(length(doc.edges)),
+            "canvas: " + to_text(sd_bounds.width) + "x" + to_text(sd_bounds.height)
+        ]
+        if length(doc.nodes) > 0 then
+            set sd_self_loops to 0
+            for each sd_edge in doc.edges
+                if sd_edge.source is sd_edge.target then
+                    set sd_self_loops to sd_self_loops + 1
+                end
+            end
+            set sd_lines to push(sd_lines, "self-loops: " + to_text(sd_self_loops))
+        end
+        give back text.join(sd_lines, "\n")
     end
 
     // ---- file helpers ----------------------------------------------------
-    to load_document(f48_path)
-        if not files.exists(f48_path) then
-            give back {ok: no, doc: new_document("Untitled"), error: "No such file: " + to_text(f48_path)}
+    to vc_is_blank_text(value)
+        if not is_text(value) then
+            give back yes
         end
-        set f48_raw to ""
+        give back trim(value) is ""
+    end
+
+    to vc_path_is_directory(value)
+        if not is_text(value) then
+            give back no
+        end
+        if files.exists(value) is no then
+            give back no
+        end
         try
-            set f48_raw to files.read(f48_path)
-        catch f48_read_error
-            give back {ok: no, doc: new_document("Untitled"), error: to_text(f48_read_error)}
+            path.list(value)
+            give back yes
+        catch error
+            give back no
         end
-        give back {ok: yes, doc: parse(f48_raw), error: ""}
+    end
+
+    to vc_path_is_special_device(value)
+        if not is_text(value) then
+            give back no
+        end
+        set vc_resolved to to_text(path.normalize(value))
+        try
+            set vc_resolved to to_text(path.resolve(value))
+        catch error
+            set vc_resolved to to_text(path.normalize(value))
+        end
+        if vc_resolved is "/dev" or starts_with(vc_resolved, "/dev/") then
+            give back yes
+        end
+        if vc_resolved is "/proc" or starts_with(vc_resolved, "/proc/") then
+            give back yes
+        end
+        if vc_resolved is "/sys" or starts_with(vc_resolved, "/sys/") then
+            give back yes
+        end
+        give back no
+    end
+
+    to vc_same_path(left, right)
+        if not is_text(left) or not is_text(right) then
+            give back no
+        end
+        set vs_left to to_text(path.normalize(left))
+        set vs_right to to_text(path.normalize(right))
+        try
+            set vs_left to to_text(path.resolve(left))
+            set vs_right to to_text(path.resolve(right))
+        catch error
+            set vs_left to to_text(path.normalize(left))
+            set vs_right to to_text(path.normalize(right))
+        end
+        give back vs_left is vs_right
+    end
+
+    to vc_read_text_status(value)
+        set vc_result to {ok: no, text: "", message: ""}
+        try
+            set vc_result to {ok: yes, text: files.read(value), message: ""}
+        catch error of Error problem
+            set vc_result to {ok: no, text: "", message: to_text(problem.message)}
+        end
+        give back vc_result
+    end
+
+    to vc_remove_quiet(value)
+        if not is_text(value) then
+            give back nothing
+        end
+        if trim(value) is "" then
+            give back nothing
+        end
+        if files.exists(value) is no then
+            give back nothing
+        end
+        try
+            files.delete(value)
+        catch error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to vc_proc_root(root)
+        set vc_clean to "/proc"
+        if is_text(root) then
+            set vc_clean to trim(root)
+            if vc_clean is "" then
+                set vc_clean to "/proc"
+            end
+        end
+        while length(vc_clean) > 1 and text.ends_with(vc_clean, "/")
+            set vc_clean to text.slice(vc_clean, 0, length(vc_clean) - 1)
+        end
+        give back vc_clean
+    end
+
+    to vc_proc_file(root, name)
+        set vc_base to vc_proc_root(root)
+        if vc_base is "/" then
+            give back "/" + name
+        end
+        give back vc_base + "/" + name
+    end
+
+    to current_pid()
+        set cp_read to vc_read_text_status(vc_proc_file("/proc", "self/stat"))
+        if cp_read.ok is yes then
+            set cp_words to filter(text.split(cp_read.text, " "), is_not_empty)
+            if length(cp_words) > 0 then
+                set cp_pid to to_int_or(cp_words[0], 0)
+                if cp_pid > 0 then
+                    give back cp_pid
+                end
+            end
+        end
+        give back 0
+    end
+
+    to pid_alive(pid, root)
+        set pa_number to to_int_or(pid, 0)
+        if pa_number <= 0 then
+            give back no
+        end
+        give back files.exists(vc_proc_file(root, to_text(pa_number)))
+    end
+
+    to unique_temp_path(value, suffix)
+        set utp_now to time.now()
+        set utp_pid to current_pid()
+        set utp_base to value + suffix + "." + to_text(utp_pid) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
+        set utp_candidate to utp_base
+        set utp_attempt to 0
+        while files.exists(utp_candidate) and utp_attempt < 100
+            set utp_attempt to utp_attempt + 1
+            set utp_candidate to utp_base + "-" + to_text(utp_attempt)
+        end
+        if files.exists(utp_candidate) then
+            give back nothing
+        end
+        give back utp_candidate
+    end
+
+    to write_text_atomic(value, body)
+        if vc_is_blank_text(value) then
+            give back {ok: no, error: "no diagram path given"}
+        end
+        if vc_path_is_directory(value) is yes then
+            give back {ok: no, error: "cannot write " + to_text(value) + ": path is a directory"}
+        end
+        if vc_path_is_special_device(value) is yes then
+            give back {ok: no, error: "cannot write " + to_text(value) + ": path is not a regular file"}
+        end
+        set wta_temporary to unique_temp_path(value, ".tmp")
+        if wta_temporary is nothing then
+            give back {ok: no, error: "cannot write " + to_text(value) + ": no unique temporary path available"}
+        end
+        try
+            files.write(wta_temporary, body)
+            files.rename(wta_temporary, value)
+        catch error of Error problem
+            vc_remove_quiet(wta_temporary)
+            give back {ok: no, error: "cannot write " + to_text(value) + ": " + to_text(problem.message)}
+        end
+        give back {ok: yes, error: ""}
+    end
+
+    to load_document(f48_path)
+        if vc_is_blank_text(f48_path) then
+            give back {ok: no, kind: "missing", doc: new_document("Untitled"), error: "No such file: " + to_text(f48_path), warnings: []}
+        end
+        if files.exists(f48_path) is no then
+            give back {ok: no, kind: "missing", doc: new_document("Untitled"), error: "No such file: " + to_text(f48_path), warnings: []}
+        end
+        if vc_path_is_directory(f48_path) is yes then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: path is a directory", warnings: []}
+        end
+        if vc_path_is_special_device(f48_path) is yes then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: path is not a regular file", warnings: []}
+        end
+        set f48_read to vc_read_text_status(f48_path)
+        if f48_read.ok is no then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: " + f48_read.message, warnings: []}
+        end
+        set f48_report to parse_report(f48_read.text)
+        if f48_report.recognized is 0 and f48_report.content > 0 then
+            give back {ok: no, kind: "parse", doc: new_document("Untitled"), error: "Cannot read diagram: no valid title, node, or edge lines", warnings: f48_report.warnings}
+        end
+        give back {ok: yes, kind: "", doc: f48_report.doc, error: "", warnings: f48_report.warnings}
     end
 
     to save_document(f49_path, f49_doc)
-        try
-            files.write(f49_path, serialize(f49_doc))
-        catch f49_write_error
-            give back {ok: no, error: to_text(f49_write_error)}
+        give back write_text_atomic(f49_path, serialize(f49_doc))
+    end
+
+    to backup_document(path)
+        if vc_is_blank_text(path) then
+            give back {ok: no, path: "", error: "no diagram path given"}
         end
-        give back {ok: yes, error: ""}
+        if files.exists(path) is no then
+            give back {ok: yes, path: "", error: ""}
+        end
+        if vc_path_is_directory(path) is yes then
+            give back {ok: no, path: "", error: "cannot back up diagram: path is a directory"}
+        end
+        if vc_path_is_special_device(path) is yes then
+            give back {ok: no, path: "", error: "cannot back up diagram: path is not a regular file"}
+        end
+        set bd_read to vc_read_text_status(path)
+        if bd_read.ok is no then
+            give back {ok: no, path: "", error: "cannot back up diagram: " + bd_read.message}
+        end
+        set bd_report to parse_report(bd_read.text)
+        if bd_report.recognized is 0 and bd_report.content > 0 then
+            give back {ok: no, path: "", error: "cannot back up diagram: existing file is not a valid diagram"}
+        end
+        set bd_destination to path + BACKUP_SUFFIX
+        set bd_written to write_text_atomic(bd_destination, bd_read.text)
+        if bd_written.ok is no then
+            give back {ok: no, path: "", error: bd_written.error}
+        end
+        give back {ok: yes, path: bd_destination, error: ""}
+    end
+
+    to save_document_with_backup(path, doc)
+        set sdb_backup to backup_document(path)
+        if sdb_backup.ok is no then
+            give back {ok: no, error: sdb_backup.error, backup: ""}
+        end
+        set sdb_saved to save_document(path, doc)
+        if sdb_saved.ok is no then
+            give back {ok: no, error: sdb_saved.error, backup: sdb_backup.path}
+        end
+        give back {ok: yes, error: "", backup: sdb_backup.path}
+    end
+
+    to unique_quarantine_path(path)
+        set uqp_now to time.now()
+        set uqp_base to path + ".corrupt." + to_text(uqp_now.seconds) + "-" + to_text(uqp_now.nanoseconds)
+        set uqp_candidate to uqp_base
+        set uqp_attempt to 0
+        while files.exists(uqp_candidate) and uqp_attempt < 100
+            set uqp_attempt to uqp_attempt + 1
+            set uqp_candidate to uqp_base + "-" + to_text(uqp_attempt)
+        end
+        if files.exists(uqp_candidate) then
+            give back ""
+        end
+        give back uqp_candidate
+    end
+
+    to quarantine_document(path)
+        if vc_is_blank_text(path) then
+            give back ""
+        end
+        if files.exists(path) is no then
+            give back ""
+        end
+        if vc_path_is_directory(path) is yes then
+            give back ""
+        end
+        if vc_path_is_special_device(path) is yes then
+            give back ""
+        end
+        set qd_destination to unique_quarantine_path(path)
+        if qd_destination is "" then
+            give back ""
+        end
+        try
+            files.rename(path, qd_destination)
+        catch error
+            give back ""
+        end
+        give back qd_destination
+    end
+
+    to load_or_recover_document(path)
+        set lor_primary to load_document(path)
+        if lor_primary.ok is yes then
+            give back {ok: yes, doc: lor_primary.doc, recovered: no, source: "primary", quarantine: "", backup: "", message: "", warnings: lor_primary.warnings}
+        end
+        if lor_primary.kind is not "parse" then
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error, warnings: lor_primary.warnings}
+        end
+        set lor_quarantine to quarantine_document(path)
+        if lor_quarantine is "" then
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error + " (cannot quarantine the corrupt diagram)", warnings: lor_primary.warnings}
+        end
+        set lor_backup_path to path + BACKUP_SUFFIX
+        set lor_backup to load_document(lor_backup_path)
+        if lor_backup.ok is yes then
+            set lor_restored to save_document(path, lor_backup.doc)
+            if lor_restored.ok is yes then
+                give back {ok: yes, doc: lor_backup.doc, recovered: yes, source: "backup", quarantine: lor_quarantine, backup: lor_backup_path, message: "recovered from backup", warnings: lor_backup.warnings}
+            end
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "backup", quarantine: lor_quarantine, backup: lor_backup_path, message: "recovered a backup but cannot restore the diagram: " + lor_restored.error, warnings: lor_primary.warnings}
+        end
+        set lor_fresh to new_document("Untitled")
+        set lor_fresh_saved to save_document(path, lor_fresh)
+        if lor_fresh_saved.ok is no then
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "quarantine", quarantine: lor_quarantine, backup: lor_backup_path, message: lor_primary.error + " (quarantined but cannot write a fresh diagram: " + lor_fresh_saved.error + ")", warnings: lor_primary.warnings}
+        end
+        give back {ok: yes, doc: lor_fresh, recovered: yes, source: "quarantine", quarantine: lor_quarantine, backup: lor_backup_path, message: lor_primary.error, warnings: lor_primary.warnings}
+    end
+
+    // ---- cooperative locking --------------------------------------------
+    to default_lock_path(value)
+        if vc_is_blank_text(value) then
+            give back ""
+        end
+        give back value + LOCK_SUFFIX
+    end
+
+    to new_session(pid)
+        give back to_text(pid) + "-" + to_text(time.now().seconds)
+    end
+
+    to lock_payload(pid, session)
+        set lp_now to time.now().seconds
+        give back {pid: pid, session: session, epoch: lp_now, started_at: time.format(lp_now, "%Y-%m-%d %H:%M:%S"), app: APP_NAME, version: APP_VERSION}
+    end
+
+    to read_lock(path)
+        set rl_read to vc_read_text_status(path)
+        if rl_read.ok is no then
+            give back {ok: no, owner: nothing, message: rl_read.message}
+        end
+        set rl_owner to nothing
+        try
+            set rl_owner to json.parse(trim(rl_read.text))
+        catch error
+            give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
+        end
+        if not is_record(rl_owner) then
+            give back {ok: no, owner: nothing, message: "lock payload is not an object"}
+        end
+        give back {ok: yes, owner: rl_owner, message: ""}
+    end
+
+    to lock_epoch_recent(value, now)
+        set ler_epoch to to_int_or(value, 0)
+        if ler_epoch <= 0 then
+            give back no
+        end
+        if ler_epoch > now + LOCK_STALE_SECONDS then
+            give back no
+        end
+        if now - ler_epoch <= LOCK_STALE_SECONDS then
+            give back yes
+        end
+        give back no
+    end
+
+    to lock_stale(path, root)
+        set ls_current to read_lock(path)
+        if ls_current.ok is no then
+            give back yes
+        end
+        set ls_owner_pid to to_int_or(ls_current.owner.pid, 0)
+        if ls_owner_pid > 0 then
+            if pid_alive(ls_owner_pid, root) is yes and lock_epoch_recent(ls_current.owner.epoch, time.now().seconds) is yes then
+                give back no
+            end
+            give back yes
+        end
+        if lock_epoch_recent(ls_current.owner.epoch, time.now().seconds) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to acquire_lock(path, pid, session, root)
+        if vc_is_blank_text(path) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        set al_stale to no
+        if files.exists(path) is yes then
+            set al_current to read_lock(path)
+            if al_current.ok is yes then
+                set al_owner_pid to to_int_or(al_current.owner.pid, 0)
+                if al_owner_pid > 0 then
+                    if al_owner_pid is not pid then
+                        if pid_alive(al_owner_pid, root) is yes and lock_epoch_recent(al_current.owner.epoch, time.now().seconds) is yes then
+                            give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "another vector_canvas command is already using " + to_text(path) + " (pid " + to_text(al_owner_pid) + ")"}
+                        end
+                        set al_stale to yes
+                    end
+                else
+                    if lock_stale(path, root) is no then
+                        give back {ok: no, acquired: no, stale: no, owner: al_current.owner, message: "diagram lock " + to_text(path) + " is held by an unknown process"}
+                    end
+                    set al_stale to yes
+                end
+            else
+                set al_stale to yes
+            end
+        end
+        set al_payload to lock_payload(pid, session)
+        set al_written to write_text_atomic(path, json.stringify(al_payload) + "\n")
+        if al_written.ok is no then
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "cannot write lock " + to_text(path) + ": " + al_written.error}
+        end
+        set al_verify to read_lock(path)
+        if al_verify.ok is no then
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, message: "lock " + to_text(path) + " could not be verified after writing"}
+        end
+        if to_text(al_verify.owner.session) is not to_text(session) or to_int_or(al_verify.owner.pid, 0) is not pid then
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_verify.owner, message: "lock " + to_text(path) + " was taken by another process while acquiring it"}
+        end
+        give back {ok: yes, acquired: yes, stale: al_stale, owner: al_payload, message: ""}
+    end
+
+    to release_lock(path, pid)
+        if vc_is_blank_text(path) then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if files.exists(path) is no then
+            give back {ok: yes, message: ""}
+        end
+        set rel_current to read_lock(path)
+        if rel_current.ok is yes then
+            set rel_owner_pid to to_int_or(rel_current.owner.pid, 0)
+            if rel_owner_pid > 0 and rel_owner_pid is not pid then
+                give back {ok: no, message: "lock is owned by pid " + to_text(rel_owner_pid)}
+            end
+        end
+        try
+            files.delete(path)
+        catch error of Error problem
+            give back {ok: no, message: "cannot remove lock " + to_text(path) + ": " + to_text(problem.message)}
+        end
+        give back {ok: yes, message: ""}
     end
 
     // ---- command line ----------------------------------------------------
@@ -805,7 +2970,20 @@ module VectorCanvas
             "  rb run src/main.rb connect <diagram.txt> <from> <to> [label]",
             "  rb run src/main.rb disconnect <diagram.txt> <edge-id>",
             "  rb run src/main.rb list <diagram.txt>",
+            "  rb run src/main.rb title <diagram.txt> <new title>",
+            "  rb run src/main.rb duplicate <diagram.txt> <id> <x> <y> [label]",
+            "  rb run src/main.rb validate <diagram.txt>",
+            "  rb run src/main.rb stats <diagram.txt>",
+            "  rb run src/main.rb backup <diagram.txt>",
+            "  rb run src/main.rb restore <diagram.txt>",
+            "  rb run src/main.rb recover <diagram.txt>",
+            "  rb run src/main.rb version",
             "  rb run src/main.rb help",
+            "",
+            "Global flags:",
+            "  --help, -h        Print this reference.",
+            "  --version, -V     Print the application version.",
+            "  --               End option parsing before a command.",
             "",
             "Diagram format:",
             "  title <title>",
@@ -816,11 +2994,11 @@ module VectorCanvas
     end
 
     to ok_result(f51_output)
-        give back {ok: yes, output: f51_output, error: ""}
+        give back {ok: yes, output: f51_output, error: "", warnings: []}
     end
 
     to error_result(f52_message)
-        give back {ok: no, output: "", error: f52_message}
+        give back {ok: no, output: "", error: f52_message, warnings: []}
     end
 
     to list_document(f53_doc)
@@ -841,7 +3019,7 @@ module VectorCanvas
         give back text.join(f53_lines, "\n")
     end
 
-    to run(f54_arguments)
+    to run_unlocked(f54_arguments)
         if length(f54_arguments) is 0 then
             give back error_result("No command given.")
         end
@@ -871,7 +3049,9 @@ module VectorCanvas
             if f54_loaded.ok is no then
                 give back error_result(f54_loaded.error)
             end
-            give back ok_result(render_ascii(f54_loaded.doc))
+            set f54_report to ok_result(render_ascii(f54_loaded.doc))
+            set f54_report.warnings to f54_loaded.warnings
+            give back f54_report
         end
         if f54_command is "svg" then
             if length(f54_arguments) < 2 then
@@ -882,15 +3062,24 @@ module VectorCanvas
                 give back error_result(f54_loaded.error)
             end
             set f54_markup to to_svg(f54_loaded.doc)
-            if length(f54_arguments) > 2 then
-                try
-                    files.write(f54_arguments[2], f54_markup)
-                catch f54_write_error
-                    give back error_result(to_text(f54_write_error))
-                end
-                give back ok_result("Wrote " + f54_arguments[2])
+            if f54_markup is "" and (length(f54_loaded.doc.nodes) > 0 or length(f54_loaded.doc.edges) > 0) then
+                give back error_result("diagram is too large to export as SVG")
             end
-            give back ok_result(f54_markup)
+            if length(f54_arguments) > 2 then
+                if vc_same_path(f54_arguments[1], f54_arguments[2]) is yes then
+                    give back error_result("svg output must not overwrite the input diagram")
+                end
+                set f54_saved to write_text_atomic(f54_arguments[2], f54_markup)
+                if f54_saved.ok is no then
+                    give back error_result(f54_saved.error)
+                end
+                set f54_report to ok_result("Wrote " + f54_arguments[2])
+                set f54_report.warnings to f54_loaded.warnings
+                give back f54_report
+            end
+            set f54_report to ok_result(f54_markup)
+            set f54_report.warnings to f54_loaded.warnings
+            give back f54_report
         end
         if f54_command is "list" then
             if length(f54_arguments) < 2 then
@@ -900,7 +3089,9 @@ module VectorCanvas
             if f54_loaded.ok is no then
                 give back error_result(f54_loaded.error)
             end
-            give back ok_result(list_document(f54_loaded.doc))
+            set f54_report to ok_result(list_document(f54_loaded.doc))
+            set f54_report.warnings to f54_loaded.warnings
+            give back f54_report
         end
         if f54_command is "add" then
             if length(f54_arguments) < 5 then
@@ -1015,17 +3206,208 @@ module VectorCanvas
             end
             give back ok_result("Disconnected " + f54_arguments[2])
         end
+        if f54_command is "title" then
+            if length(f54_arguments) < 3 then
+                give back error_result("title needs <file> <new title>.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            set f54_title to join_range(f54_arguments, 2, length(f54_arguments))
+            set f54_doc to set_document_title(f54_loaded.doc, f54_title)
+            set f54_saved to save_document(f54_arguments[1], f54_doc)
+            if f54_saved.ok is no then
+                give back error_result(f54_saved.error)
+            end
+            give back ok_result("Title set to " + f54_doc.title)
+        end
+        if f54_command is "duplicate" then
+            if length(f54_arguments) < 5 then
+                give back error_result("duplicate needs <file> <id> <x> <y> [label].")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            if find_node(f54_loaded.doc, f54_arguments[2]) is nothing then
+                give back error_result("Unknown node: " + f54_arguments[2])
+            end
+            set f54_label to join_range(f54_arguments, 5, length(f54_arguments))
+            set f54_duplicated to duplicate_node(f54_loaded.doc, f54_arguments[2], f54_arguments[3], f54_arguments[4], f54_label)
+            set f54_saved to save_document(f54_arguments[1], f54_duplicated.doc)
+            if f54_saved.ok is no then
+                give back error_result(f54_saved.error)
+            end
+            give back ok_result("Duplicated " + f54_arguments[2] + " as " + f54_duplicated.node.id)
+        end
+        if f54_command is "validate" then
+            if length(f54_arguments) < 2 then
+                give back error_result("validate needs a file path.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            set f54_issues to validate_document(f54_loaded.doc)
+            if length(f54_issues) is 0 then
+                set f54_report to ok_result("Valid diagram: " + to_text(length(f54_loaded.doc.nodes)) + " node(s), " + to_text(length(f54_loaded.doc.edges)) + " edge(s)")
+                set f54_report.warnings to f54_loaded.warnings
+                give back f54_report
+            end
+            set f54_lines to ["Diagram has " + to_text(length(f54_issues)) + " issue(s):"]
+            for each f54_issue in f54_issues
+                set f54_lines to push(f54_lines, "warning: " + f54_issue)
+            end
+            set f54_report to ok_result(text.join(f54_lines, "\n"))
+            set f54_report.warnings to chain(f54_loaded.warnings, f54_issues)
+            give back f54_report
+        end
+        if f54_command is "stats" then
+            if length(f54_arguments) < 2 then
+                give back error_result("stats needs a file path.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            set f54_report to ok_result(stats_document(f54_loaded.doc))
+            set f54_report.warnings to f54_loaded.warnings
+            give back f54_report
+        end
+        if f54_command is "backup" then
+            if length(f54_arguments) < 2 then
+                give back error_result("backup needs a file path.")
+            end
+            if files.exists(f54_arguments[1]) is no then
+                give back error_result("No such file: " + f54_arguments[1])
+            end
+            set f54_backed to backup_document(f54_arguments[1])
+            if f54_backed.ok is no then
+                give back error_result(f54_backed.error)
+            end
+            give back ok_result("Backed up to " + f54_backed.path)
+        end
+        if f54_command is "restore" then
+            if length(f54_arguments) < 2 then
+                give back error_result("restore needs a file path.")
+            end
+            set f54_backup_path to f54_arguments[1] + BACKUP_SUFFIX
+            if files.exists(f54_backup_path) is no then
+                give back error_result("No backup found: " + f54_backup_path)
+            end
+            set f54_backup to load_document(f54_backup_path)
+            if f54_backup.ok is no then
+                give back error_result("Cannot restore: " + f54_backup.error)
+            end
+            set f54_saved to save_document(f54_arguments[1], f54_backup.doc)
+            if f54_saved.ok is no then
+                give back error_result(f54_saved.error)
+            end
+            give back ok_result("Restored " + f54_arguments[1] + " from " + f54_backup_path)
+        end
+        if f54_command is "recover" then
+            if length(f54_arguments) < 2 then
+                give back error_result("recover needs a file path.")
+            end
+            set f54_recovered to load_or_recover_document(f54_arguments[1])
+            if f54_recovered.ok is no then
+                give back error_result(f54_recovered.message)
+            end
+            if f54_recovered.recovered is no then
+                give back ok_result("Diagram is intact: " + f54_arguments[1])
+            end
+            set f54_message to "Recovered " + f54_arguments[1]
+            if f54_recovered.source is "backup" then
+                set f54_message to f54_message + " from " + f54_recovered.backup
+            end
+            if f54_recovered.quarantine is not "" then
+                set f54_message to f54_message + " (quarantined to " + f54_recovered.quarantine + ")"
+            end
+            set f54_report to ok_result(f54_message)
+            set f54_report.warnings to f54_recovered.warnings
+            give back f54_report
+        end
         give back error_result("Unknown command: " + f54_arguments[0])
+    end
+
+    to run(f54_arguments)
+        if not is_list(f54_arguments) then
+            give back error_result("No command given.")
+        end
+        set rv_args to f54_arguments
+        if length(rv_args) is 0 then
+            give back error_result("No command given.")
+        end
+        if rv_args[0] is "--" then
+            set rv_args to skip(rv_args, 1)
+        end
+        if length(rv_args) is 0 then
+            give back error_result("No command given.")
+        end
+        set rv_command to lowercase(rv_args[0])
+        if rv_command is "version" or rv_command is "--version" or rv_command is "-V" or rv_command is "-v" then
+            give back ok_result(APP_NAME + " " + APP_VERSION)
+        end
+        set rv_mutating to no
+        if rv_command is in ["init", "add", "move", "rename", "remove", "connect", "disconnect", "title", "duplicate", "backup", "recover", "restore"] then
+            set rv_mutating to yes
+        end
+        if rv_mutating is no or length(rv_args) < 2 then
+            give back run_unlocked(rv_args)
+        end
+        set rv_path to to_text(rv_args[1])
+        set rv_pid to current_pid()
+        set rv_lock_path to default_lock_path(rv_path)
+        set rv_acquired to acquire_lock(rv_lock_path, rv_pid, new_session(rv_pid), "/proc")
+        if rv_acquired.ok is no then
+            give back error_result(rv_acquired.message)
+        end
+        set rv_warnings to []
+        if rv_command is not "recover" and rv_command is not "restore" and rv_command is not "backup" and files.exists(rv_path) is yes then
+            set rv_probe to load_document(rv_path)
+            if rv_probe.ok is no and rv_probe.kind is "parse" then
+                set rv_recovery to load_or_recover_document(rv_path)
+                if rv_recovery.ok is no then
+                    release_lock(rv_lock_path, rv_pid)
+                    give back error_result(rv_recovery.message)
+                end
+                set rv_advisory to "Recovered from a corrupt diagram."
+                if rv_recovery.quarantine is not "" then
+                    set rv_advisory to rv_advisory + " Backup saved to " + rv_recovery.quarantine + "."
+                end
+                if rv_recovery.source is "backup" then
+                    set rv_advisory to rv_advisory + " Restored from " + rv_recovery.backup + "."
+                end
+                set rv_warnings to push(rv_warnings, rv_advisory)
+            end
+            if rv_probe.ok is yes then
+                set rv_warnings to chain(rv_warnings, rv_probe.warnings)
+            end
+        end
+        set rv_result to run_unlocked(rv_args)
+        set rv_released to release_lock(rv_lock_path, rv_pid)
+        if rv_released.ok is no then
+            set rv_warnings to push(rv_warnings, rv_released.message)
+        end
+        set rv_result.warnings to chain(rv_warnings, rv_result.warnings)
+        give back rv_result
     end
 
     to main(f55_arguments)
         set f55_result to run(f55_arguments)
         if f55_result.ok is no then
             console.error("Error: " + f55_result.error)
+            for each f55_warning in f55_result.warnings
+                console.error("Warning: " + f55_warning)
+            end
             give back nothing
         end
         if f55_result.output is not "" then
             say f55_result.output
+        end
+        for each f55_warning in f55_result.warnings
+            console.error("Warning: " + f55_warning)
         end
         give back nothing
     end

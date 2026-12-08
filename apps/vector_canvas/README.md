@@ -11,6 +11,13 @@ in version control.
 - Render a deterministic ASCII/Box diagram.
 - Export the same diagram as a standalone SVG flowchart.
 - Load and save a simple line-oriented diagram format.
+- Validate, summarize, duplicate, retitle, back up, and restore diagrams.
+- Write atomically through unique temporary siblings, keep `.bak` copies, and
+  quarantine corrupt files before recovering them.
+- Use a cooperative per-file lock with stale-owner reclamation so concurrent
+  commands do not silently overwrite each other.
+- Bound labels, node sizes, coordinates, and rendered canvas size to keep
+  hostile or accidental input from exhausting memory.
 
 ## Usage
 
@@ -32,7 +39,18 @@ rb run src/main.rb <command> [arguments]
 | `connect <diagram.txt> <from> <to> [label]` | Add a directed edge. |
 | `disconnect <diagram.txt> <edge-id>` | Remove an edge. |
 | `list <diagram.txt>` | Show the title, boxes, and edges. |
+| `title <diagram.txt> <new title>` | Replace the diagram title. |
+| `duplicate <diagram.txt> <id> <x> <y> [label]` | Clone a box at a new position. |
+| `validate <diagram.txt>` | Report structural problems without writing. |
+| `stats <diagram.txt>` | Show node, edge, self-loop, and canvas counts. |
+| `backup <diagram.txt>` | Copy the diagram to `<diagram.txt>.bak`. |
+| `restore <diagram.txt>` | Restore the diagram from its `.bak` copy. |
+| `recover <diagram.txt>` | Quarantine a corrupt diagram and restore or recreate it. |
+| `version` | Print the application version. |
 | `help` | Print the command reference. |
+
+A leading `--` ends option parsing, so a command name can be stated literally.
+`--version`/`-V` print the version and `--help`/`-h` print the reference.
 
 ## Diagram format
 
@@ -47,7 +65,21 @@ edge check done no
 
 `node` lines are `<id> <x> <y> <label>`. `edge` lines are
 `<from-id> <to-id> [label]`. Blank lines and lines beginning with `#` are
-ignored. Labels may contain spaces.
+ignored. Labels may contain spaces. A UTF-8 byte order mark is tolerated, and
+edge lines may appear before the node lines they reference.
+
+## Reliability
+
+- Saves are written to a unique temporary sibling and atomically renamed, so a
+  failed write leaves the previous diagram intact and no `*.tmp.*` files behind.
+- Mutating commands take a cooperative `<diagram.txt>.lock` file. Locks owned by
+  dead processes or unknown owners older than five minutes are reclaimed.
+- Corrupt diagrams (files with content but no valid `title`, `node`, or `edge`
+  line) are quarantined to `<diagram.txt>.corrupt.<seconds>-<nanos>`. If a
+  `.bak` copy is valid it is restored; otherwise a fresh empty diagram is
+  written so the command can continue.
+- `load_document` and `save_document` reject directories and known special
+  device trees instead of reading or writing them.
 
 ## Example
 
