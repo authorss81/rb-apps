@@ -1,7 +1,8 @@
 # spreadsheet
 
 A pure-Redblue spreadsheet with a sparse grid model, a topological formula
-evaluator, a line-oriented terminal UI, and CSV import/export.
+evaluator, a line-oriented terminal UI, CSV import/export, and a durable native
+workbook format.
 
 ## Features
 
@@ -15,9 +16,16 @@ evaluator, a line-oriented terminal UI, and CSV import/export.
   `#CYCLE!` without blocking unrelated formulas.
 - Functions for aggregation, math, text, logic, and error handling.
 - Deterministic rendering with cursor highlighting, scrolling, column sizing,
-  truncation, and control-character sanitizing.
+  truncation, and control-character sanitizing (including ESC/C0/C1 bytes).
 - CSV import/export with quoting for commas, quotes, and newlines, plus an
-  option to export formulas instead of computed values.
+  option to export formulas instead of computed values. Text values that begin
+  with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR) are
+  neutralized on export to reduce CSV formula-injection risk.
+- Native JSON workbooks with formula-preserving inputs, deterministic cell
+  ordering, a SHA-256 integrity hash for corruption detection (not tamper
+  resistance), atomic replacement, backups, and corruption recovery.
+- Single-writer locking with live-owner detection and stale-lock reclamation,
+  so concurrent saves cannot silently overwrite each other.
 - Line-oriented TUI for navigation, editing, importing, exporting, and
   rendering.
 
@@ -30,6 +38,8 @@ evaluator, a line-oriented terminal UI, and CSV import/export.
 - `tests/spreadsheet_test.rb` — unit and integration coverage for references,
   tokenizing, evaluation, dependency ordering, cycles, functions, CSV,
   rendering, TUI state, and argument parsing.
+- `tests/spreadsheet_hardening_test.rb` — persistence, integrity, recovery,
+  backup, lock, atomic-write, CSV-status, and CLI edge-case coverage.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
@@ -37,10 +47,12 @@ evaluator, a line-oriented terminal UI, and CSV import/export.
 From `apps/spreadsheet`:
 
 ```sh
-rb run src/spreadsheet.rb
-rb run src/spreadsheet.rb data.csv
-rb run src/spreadsheet.rb data.csv --interactive
-rb run src/spreadsheet.rb --set 'A1=5' --set 'A2=6' --set 'A3==SUM(A1:A2)' --export out.csv
+rb run src/main.rb
+rb run src/main.rb data.csv
+rb run src/main.rb data.csv --interactive
+rb run src/main.rb --set 'A1=5' --set 'A2=6' --set 'A3==SUM(A1:A2)' --export out.csv
+rb run src/main.rb data.csv --set 'C2==A2*B2' --save book.json --backup
+rb run src/main.rb --load book.json --recover --export out.csv
 ```
 
 ## CLI options
@@ -49,10 +61,37 @@ rb run src/spreadsheet.rb --set 'A1=5' --set 'A2=6' --set 'A3==SUM(A1:A2)' --exp
 | --- | --- |
 | `--interactive`, `-i` | Open the line-oriented TUI. |
 | `--set REF=VALUE` | Set a cell before rendering or exporting. Repeatable. |
-| `--export FILE` | Write the sheet to a CSV file. |
+| `--export FILE` | Write the sheet to a CSV file atomically. |
+| `--load FILE` | Load a native workbook instead of a CSV file. |
+| `--save FILE` | Save a native workbook atomically. |
+| `--backup` | Keep the previous workbook as `FILE.bak` when saving. |
+| `--recover` | Quarantine a corrupt workbook and restore it from `FILE.bak`. |
 | `--width N` | Number of columns to render (default 6). |
 | `--height N` | Number of rows to render (default 10). |
+| `--version`, `-V` | Show the spreadsheet version. |
 | `--help`, `-h` | Show usage. |
+
+## Persistence and recovery
+
+Native workbooks are JSON documents with a format marker, version, sheet name,
+dimensions, sorted cell inputs, and a `sha256:` integrity hash. The hash is
+used for accidental-corruption detection only; it is not a keyed MAC. Saves
+write to a unique temporary file and rename it into place, so a crash cannot
+leave a partially written workbook. `--save --backup` validates the existing
+primary before copying it to `FILE.bak`, so a corrupt primary does not replace
+the last good backup.
+
+`--load --recover` classifies missing, empty, malformed, schema-invalid,
+unsupported-version, and integrity-mismatched files. A recoverable corrupt file
+is moved aside as `FILE.corrupt.<timestamp>` and the backup is validated before
+it replaces the primary file. Missing primaries are restored from a valid
+backup when one exists.
+
+Workbook and CSV reads reject directories/special device paths and enforce size
+limits. Native saves take a `FILE.lock` file containing the process id,
+session, and timestamp. A lock held by a live process is never stolen; dead or
+expired locks are reclaimed automatically. The lock is always released after
+the save, even when writing fails.
 
 ## Formulas
 
@@ -102,5 +141,5 @@ From `apps/spreadsheet`:
 rb test
 ```
 
-The suite is deterministic and writes only temporary CSV files under `tests/`,
-which it removes afterward.
+The suite is deterministic and writes only temporary workbook, CSV, backup, and
+lock files under `tests/`, which it removes afterward.
