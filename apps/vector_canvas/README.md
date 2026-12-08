@@ -11,11 +11,14 @@ in version control.
 - Render a deterministic ASCII/Box diagram.
 - Export the same diagram as a standalone SVG flowchart.
 - Load and save a simple line-oriented diagram format.
-- Validate, summarize, duplicate, retitle, back up, and restore diagrams.
+- Validate, summarize, duplicate, re-id, relabel, retitle, copy, back up, and
+  restore diagrams.
+- Detect cycles and print a deterministic topological order for DAG flows.
 - Write atomically through unique temporary siblings, keep `.bak` copies, and
   quarantine corrupt files before recovering them.
 - Use a cooperative per-file lock with stale-owner reclamation so concurrent
-  commands do not silently overwrite each other.
+  commands do not silently overwrite each other, and inspect it with
+  `lock-status`.
 - Bound labels, node sizes, coordinates, and rendered canvas size to keep
   hostile or accidental input from exhausting memory.
 
@@ -34,20 +37,31 @@ rb run src/main.rb <command> [arguments]
 | `init <diagram.txt> [title]` | Create a new diagram file. |
 | `add <diagram.txt> <label> <x> <y>` | Add a box and print its generated id. |
 | `move <diagram.txt> <id> <x> <y>` | Move a box to a new grid position. |
+| `resize <diagram.txt> <id> <width> <height>` | Resize a box, clamped to safe limits. |
 | `rename <diagram.txt> <id> <label>` | Rename a box and resize it to fit. |
+| `rename-id <diagram.txt> <old id> <new id>` | Change a box id and update its edges. |
 | `remove <diagram.txt> <id>` | Remove a box and every edge touching it. |
 | `connect <diagram.txt> <from> <to> [label]` | Add a directed edge. |
 | `disconnect <diagram.txt> <edge-id>` | Remove an edge. |
+| `label-edge <diagram.txt> <edge-id> <label>` | Replace an edge label. |
+| `clear <diagram.txt> [title]` | Remove every box and edge. |
+| `copy <source> <destination>` | Atomically copy a diagram. |
 | `list <diagram.txt>` | Show the title, boxes, and edges. |
 | `title <diagram.txt> <new title>` | Replace the diagram title. |
 | `duplicate <diagram.txt> <id> <x> <y> [label]` | Clone a box at a new position. |
 | `validate <diagram.txt>` | Report structural problems without writing. |
 | `stats <diagram.txt>` | Show node, edge, self-loop, and canvas counts. |
+| `topo <diagram.txt>` | Print a topological order or report a cycle. |
 | `backup <diagram.txt>` | Copy the diagram to `<diagram.txt>.bak`. |
 | `restore <diagram.txt>` | Restore the diagram from its `.bak` copy. |
 | `recover <diagram.txt>` | Quarantine a corrupt diagram and restore or recreate it. |
+| `lock-status <diagram.txt>` | Report the cooperative lock owner and staleness. |
 | `version` | Print the application version. |
-| `help` | Print the command reference. |
+| `help [command]` | Print the command reference, optionally for one command. |
+
+Aliases: `new`=`init`, `mv`=`move`, `rm`/`del`=`remove`, `ls`=`list`,
+`cat`/`show`=`render`, `check`=`validate`, `export`=`svg`,
+`relabel`=`rename`, and `order`/`toposort`=`topo`.
 
 A leading `--` ends option parsing, so a command name can be stated literally.
 `--version`/`-V` print the version and `--help`/`-h` print the reference.
@@ -77,9 +91,16 @@ edge lines may appear before the node lines they reference.
 - Corrupt diagrams (files with content but no valid `title`, `node`, or `edge`
   line) are quarantined to `<diagram.txt>.corrupt.<seconds>-<nanos>`. If a
   `.bak` copy is valid it is restored; otherwise a fresh empty diagram is
-  written so the command can continue.
+  written so the command can continue. Unreadable regular files are recovered
+  the same way, while directories and special devices are refused.
+- Explicit node ids are trimmed, control-stripped, bounded, and restricted to
+  `[A-Za-z0-9_-]` before they are stored, so every id can round-trip through
+  the text format. Renaming an id rewrites all incident edges.
 - `load_document` and `save_document` reject directories and known special
   device trees instead of reading or writing them.
+- `lock-status` reports whether a lock is absent, corrupt, stale, or live with
+  its owner pid and session. A failed mutating command always releases its
+  cooperative lock, including unexpected runtime failures.
 
 ## Example
 

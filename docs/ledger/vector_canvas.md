@@ -21,3 +21,12 @@ statistics, duplication, retitling, strict end-of-options and version flags,
 cooperative PID-aware locks with stale-owner reclamation, bounded labels and
 node sizes, coordinate clamping, and an oversized-canvas guard all use existing
 Redblue text, record, regex, time, JSON, and file APIs.
+
+Slice 3 hardening also required no new core features. It added id sanitization
+for explicit and renamed nodes, edge relabeling, atomic whole-document copy,
+document clearing, a deterministic topological-order/cycle detector,
+`lock-status` inspection, CRLF/BOM and duplicate-size parser coverage,
+unreadable-regular-file recovery through the existing quarantine/backup path,
+stricter validation (invalid ids, duplicate edge ids, empty endpoints), command
+help, filename-independent command aliases, and guaranteed lock release after
+unexpected failures. All of it builds on the same existing stdlib surface.

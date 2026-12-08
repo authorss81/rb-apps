@@ -1641,7 +1641,7 @@ module VectorCanvas
     end
 
     to add_node_id(f23_doc, f23_id, f23_label, f23_x, f23_y)
-        set f23_clean_id to trim(to_text(f23_id))
+        set f23_clean_id to sanitize_id(f23_id)
         if f23_clean_id is "" then
             give back add_node(f23_doc, f23_label, f23_x, f23_y)
         end
@@ -2464,10 +2464,134 @@ module VectorCanvas
         give back {doc: dn_doc, node: dn_doc.nodes[length(dn_doc.nodes) - 1]}
     end
 
+    to rename_node_id(doc, old_id, new_id)
+        set rni_old to trim(to_text(old_id))
+        set rni_new to sanitize_id(new_id)
+        if find_node(doc, rni_old) is nothing then
+            give back {doc: doc, ok: no, error: "Unknown node: " + rni_old}
+        end
+        if rni_new is "" then
+            give back {doc: doc, ok: no, error: "New node id is empty."}
+        end
+        if rni_new is rni_old then
+            give back {doc: doc, ok: yes, error: ""}
+        end
+        if find_node(doc, rni_new) is not nothing then
+            give back {doc: doc, ok: no, error: "Node id already exists: " + rni_new}
+        end
+        set rni_nodes to []
+        for each rni_node in doc.nodes
+            if rni_node.id is rni_old then
+                set rni_nodes to push(rni_nodes, {id: rni_new, label: rni_node.label, x: rni_node.x, y: rni_node.y, width: rni_node.width, height: rni_node.height})
+            else
+                set rni_nodes to push(rni_nodes, rni_node)
+            end
+        end
+        set rni_edges to []
+        for each rni_edge in doc.edges
+            set rni_source to rni_edge.source
+            if rni_source is rni_old then
+                set rni_source to rni_new
+            end
+            set rni_target to rni_edge.target
+            if rni_target is rni_old then
+                set rni_target to rni_new
+            end
+            set rni_edges to push(rni_edges, {id: rni_edge.id, source: rni_source, target: rni_target, label: rni_edge.label})
+        end
+        set rni_doc to {title: doc.title, nodes: rni_nodes, edges: rni_edges, next_node: bump_next(doc.next_node, rni_new, "n"), next_edge: doc.next_edge}
+        give back {doc: rni_doc, ok: yes, error: ""}
+    end
+
+    to relabel_edge(doc, edge_id, label)
+        set rle_index to edge_index(doc, edge_id)
+        if rle_index < 0 then
+            give back {doc: doc, ok: no, error: "Unknown edge: " + to_text(edge_id)}
+        end
+        set rle_old to doc.edges[rle_index]
+        set rle_new to {id: rle_old.id, source: rle_old.source, target: rle_old.target, label: sanitize_label(label)}
+        give back {doc: {title: doc.title, nodes: doc.nodes, edges: list_replace(doc.edges, rle_index, rle_new), next_node: doc.next_node, next_edge: doc.next_edge}, ok: yes, error: ""}
+    end
+
+    to clear_document(doc)
+        give back {title: doc.title, nodes: [], edges: [], next_node: 1, next_edge: 1}
+    end
+
+    to copy_document(source, destination)
+        if vc_is_blank_text(source) then
+            give back {ok: no, error: "no source diagram path given", warnings: []}
+        end
+        if vc_is_blank_text(destination) then
+            give back {ok: no, error: "no destination diagram path given", warnings: []}
+        end
+        if vc_same_path(source, destination) is yes then
+            give back {ok: no, error: "source and destination are the same path", warnings: []}
+        end
+        set cpy_loaded to load_document(source)
+        if cpy_loaded.ok is no then
+            give back {ok: no, error: cpy_loaded.error, warnings: cpy_loaded.warnings}
+        end
+        set cpy_saved to save_document(destination, cpy_loaded.doc)
+        if cpy_saved.ok is no then
+            give back {ok: no, error: cpy_saved.error, warnings: cpy_loaded.warnings}
+        end
+        give back {ok: yes, error: "", warnings: cpy_loaded.warnings}
+    end
+
+    to topological_order(doc)
+        set tpo_indegree to collections.defaultdict(0)
+        for each tpo_node in doc.nodes
+            set tpo_slot to collections.get(tpo_indegree, tpo_node.id)
+            set tpo_indegree to collections.put(tpo_slot.dict, tpo_node.id, 0)
+        end
+        for each tpo_edge in doc.edges
+            if find_node(doc, tpo_edge.source) is not nothing and find_node(doc, tpo_edge.target) is not nothing then
+                set tpo_slot to collections.get(tpo_indegree, tpo_edge.target)
+                set tpo_indegree to collections.put(tpo_slot.dict, tpo_edge.target, tpo_slot.value + 1)
+            end
+        end
+        set tpo_queue to []
+        for each tpo_node in doc.nodes
+            if collections.get(tpo_indegree, tpo_node.id).value is 0 then
+                set tpo_queue to push(tpo_queue, tpo_node.id)
+            end
+        end
+        set tpo_order to []
+        set tpo_i to 0
+        while tpo_i < length(tpo_queue)
+            set tpo_id to tpo_queue[tpo_i]
+            set tpo_order to push(tpo_order, tpo_id)
+            for each tpo_edge in doc.edges
+                if tpo_edge.source is tpo_id and find_node(doc, tpo_edge.target) is not nothing then
+                    set tpo_slot to collections.get(tpo_indegree, tpo_edge.target)
+                    set tpo_remaining to tpo_slot.value - 1
+                    set tpo_indegree to collections.put(tpo_slot.dict, tpo_edge.target, tpo_remaining)
+                    if tpo_remaining is 0 then
+                        set tpo_queue to push(tpo_queue, tpo_edge.target)
+                    end
+                end
+            end
+            set tpo_i to tpo_i + 1
+        end
+        if length(tpo_order) < length(doc.nodes) then
+            set tpo_remaining_ids to []
+            for each tpo_node in doc.nodes
+                if not (tpo_node.id is in tpo_order) then
+                    set tpo_remaining_ids to push(tpo_remaining_ids, tpo_node.id)
+                end
+            end
+            give back {ok: no, order: tpo_order, cycle: tpo_remaining_ids}
+        end
+        give back {ok: yes, order: tpo_order, cycle: []}
+    end
+
     to validate_document(doc)
         set vd_issues to []
         set vd_seen to collections.defaultdict(0)
         for each vd_node in doc.nodes
+            if trim(vd_node.id) is "" or length(vd_node.id) > MAX_ID_CHARS or regex.is_match(vd_node.id, "^[A-Za-z0-9_-]+$") is no then
+                set vd_issues to push(vd_issues, "node " + vd_node.id + " has an invalid id")
+            end
             if trim(vd_node.label) is "" then
                 set vd_issues to push(vd_issues, "node " + vd_node.id + " has an empty label")
             end
@@ -2483,7 +2607,16 @@ module VectorCanvas
             end
             set vd_seen to collections.put(vd_slot.dict, vd_node.id, vd_slot.value + 1)
         end
+        set vd_edges_seen to collections.defaultdict(0)
         for each vd_edge in doc.edges
+            set vd_edge_slot to collections.get(vd_edges_seen, vd_edge.id)
+            if vd_edge_slot.value > 0 then
+                set vd_issues to push(vd_issues, "duplicate edge id " + vd_edge.id)
+            end
+            set vd_edges_seen to collections.put(vd_edge_slot.dict, vd_edge.id, vd_edge_slot.value + 1)
+            if trim(vd_edge.source) is "" or trim(vd_edge.target) is "" then
+                set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has an empty endpoint")
+            end
             if collections.get(vd_seen, vd_edge.source).value is 0 then
                 set vd_issues to push(vd_issues, "edge " + vd_edge.id + " has unknown source " + vd_edge.source)
             end
@@ -2801,7 +2934,14 @@ module VectorCanvas
         if lor_primary.ok is yes then
             give back {ok: yes, doc: lor_primary.doc, recovered: no, source: "primary", quarantine: "", backup: "", message: "", warnings: lor_primary.warnings}
         end
-        if lor_primary.kind is not "parse" then
+        set lor_recoverable to no
+        if lor_primary.kind is "parse" then
+            set lor_recoverable to yes
+        end
+        if lor_primary.kind is "io" and files.exists(path) is yes and vc_path_is_directory(path) is no and vc_path_is_special_device(path) is no then
+            set lor_recoverable to yes
+        end
+        if lor_recoverable is no then
             give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error, warnings: lor_primary.warnings}
         end
         set lor_quarantine to quarantine_document(path)
@@ -2954,7 +3094,146 @@ module VectorCanvas
         give back {ok: yes, message: ""}
     end
 
+    to lock_status(path, root)
+        if vc_is_blank_text(path) then
+            give back {exists: no, ok: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if files.exists(path) is no then
+            give back {exists: no, ok: yes, stale: no, owner: nothing, message: ""}
+        end
+        if vc_path_is_directory(path) is yes then
+            give back {exists: yes, ok: no, stale: no, owner: nothing, message: "lock path is a directory"}
+        end
+        set lks_current to read_lock(path)
+        if lks_current.ok is no then
+            give back {exists: yes, ok: yes, stale: yes, owner: nothing, message: lks_current.message}
+        end
+        set lks_stale to lock_stale(path, root)
+        give back {exists: yes, ok: yes, stale: lks_stale, owner: lks_current.owner, message: ""}
+    end
+
     // ---- command line ----------------------------------------------------
+    to canonical_command(value)
+        set cc_name to lowercase(trim(to_text(value)))
+        if cc_name is "new" then
+            give back "init"
+        end
+        if cc_name is "mv" then
+            give back "move"
+        end
+        if cc_name is "rm" or cc_name is "del" or cc_name is "delete" then
+            give back "remove"
+        end
+        if cc_name is "ls" then
+            give back "list"
+        end
+        if cc_name is "cat" or cc_name is "show" then
+            give back "render"
+        end
+        if cc_name is "check" then
+            give back "validate"
+        end
+        if cc_name is "export" then
+            give back "svg"
+        end
+        if cc_name is "relabel" or cc_name is "set-label" then
+            give back "rename"
+        end
+        if cc_name is "rename-id" or cc_name is "node-id" or cc_name is "reid" then
+            give back "rename-id"
+        end
+        if cc_name is "label-edge" or cc_name is "relabel-edge" or cc_name is "edge-label" then
+            give back "label-edge"
+        end
+        if cc_name is "order" or cc_name is "toposort" then
+            give back "topo"
+        end
+        give back cc_name
+    end
+
+    to command_help(value)
+        set ch_name to canonical_command(value)
+        if ch_name is "render" then
+            give back "render <diagram.txt> - print the ASCII/Box rendering"
+        end
+        if ch_name is "svg" then
+            give back "svg <diagram.txt> [out.svg] - write or print SVG"
+        end
+        if ch_name is "init" then
+            give back "init <diagram.txt> [title] - create a new diagram"
+        end
+        if ch_name is "add" then
+            give back "add <diagram.txt> <label> <x> <y> - add a labelled box"
+        end
+        if ch_name is "move" then
+            give back "move <diagram.txt> <id> <x> <y> - move a box"
+        end
+        if ch_name is "resize" then
+            give back "resize <diagram.txt> <id> <width> <height> - resize a box"
+        end
+        if ch_name is "rename" then
+            give back "rename <diagram.txt> <id> <label> - rename and resize a box"
+        end
+        if ch_name is "rename-id" then
+            give back "rename-id <diagram.txt> <old id> <new id> - change a box id"
+        end
+        if ch_name is "remove" then
+            give back "remove <diagram.txt> <id> - remove a box and its edges"
+        end
+        if ch_name is "connect" then
+            give back "connect <diagram.txt> <from> <to> [label] - add an edge"
+        end
+        if ch_name is "disconnect" then
+            give back "disconnect <diagram.txt> <edge-id> - remove an edge"
+        end
+        if ch_name is "label-edge" then
+            give back "label-edge <diagram.txt> <edge-id> <label> - relabel an edge"
+        end
+        if ch_name is "clear" then
+            give back "clear <diagram.txt> [title] - remove every box and edge"
+        end
+        if ch_name is "copy" then
+            give back "copy <source> <destination> - copy a diagram atomically"
+        end
+        if ch_name is "list" then
+            give back "list <diagram.txt> - show the title, boxes and edges"
+        end
+        if ch_name is "title" then
+            give back "title <diagram.txt> <new title> - replace the diagram title"
+        end
+        if ch_name is "duplicate" then
+            give back "duplicate <diagram.txt> <id> <x> <y> [label] - clone a box"
+        end
+        if ch_name is "validate" then
+            give back "validate <diagram.txt> - report structural problems"
+        end
+        if ch_name is "stats" then
+            give back "stats <diagram.txt> - show node, edge and canvas counts"
+        end
+        if ch_name is "topo" then
+            give back "topo <diagram.txt> - show a topological order or cycle"
+        end
+        if ch_name is "backup" then
+            give back "backup <diagram.txt> - copy the diagram to <diagram.txt>.bak"
+        end
+        if ch_name is "restore" then
+            give back "restore <diagram.txt> - restore the diagram from its .bak copy"
+        end
+        if ch_name is "recover" then
+            give back "recover <diagram.txt> - quarantine corruption and recover"
+        end
+        if ch_name is "lock-status" then
+            give back "lock-status <diagram.txt> - report the cooperative lock state"
+        end
+        if ch_name is "version" then
+            give back "version - print the application version"
+        end
+        if ch_name is "help" then
+            give back "help [command] - print the command reference"
+        end
+        give back ""
+    end
+
     to usage()
         set f50_lines to [
             "vector_canvas - ASCII/Box diagram editor and SVG flowchart exporter",
@@ -2965,20 +3244,31 @@ module VectorCanvas
             "  rb run src/main.rb init <diagram.txt> [title]",
             "  rb run src/main.rb add <diagram.txt> <label> <x> <y>",
             "  rb run src/main.rb move <diagram.txt> <id> <x> <y>",
+            "  rb run src/main.rb resize <diagram.txt> <id> <width> <height>",
             "  rb run src/main.rb rename <diagram.txt> <id> <label>",
+            "  rb run src/main.rb rename-id <diagram.txt> <old id> <new id>",
             "  rb run src/main.rb remove <diagram.txt> <id>",
             "  rb run src/main.rb connect <diagram.txt> <from> <to> [label]",
             "  rb run src/main.rb disconnect <diagram.txt> <edge-id>",
+            "  rb run src/main.rb label-edge <diagram.txt> <edge-id> <label>",
+            "  rb run src/main.rb clear <diagram.txt> [title]",
+            "  rb run src/main.rb copy <source> <destination>",
             "  rb run src/main.rb list <diagram.txt>",
             "  rb run src/main.rb title <diagram.txt> <new title>",
             "  rb run src/main.rb duplicate <diagram.txt> <id> <x> <y> [label]",
             "  rb run src/main.rb validate <diagram.txt>",
             "  rb run src/main.rb stats <diagram.txt>",
+            "  rb run src/main.rb topo <diagram.txt>",
             "  rb run src/main.rb backup <diagram.txt>",
             "  rb run src/main.rb restore <diagram.txt>",
             "  rb run src/main.rb recover <diagram.txt>",
+            "  rb run src/main.rb lock-status <diagram.txt>",
             "  rb run src/main.rb version",
-            "  rb run src/main.rb help",
+            "  rb run src/main.rb help [command]",
+            "",
+            "Aliases:",
+            "  new=init, mv=move, rm/del=remove, ls=list, cat/show=render,",
+            "  check=validate, export=svg, relabel=rename, order/toposort=topo.",
             "",
             "Global flags:",
             "  --help, -h        Print this reference.",
@@ -3023,10 +3313,17 @@ module VectorCanvas
         if length(f54_arguments) is 0 then
             give back error_result("No command given.")
         end
-        set f54_command to lowercase(f54_arguments[0])
-        if f54_command is "help" or f54_command is "--help" or f54_command is "-h" then
+        set f54_raw to lowercase(f54_arguments[0])
+        if f54_raw is "help" or f54_raw is "--help" or f54_raw is "-h" then
+            if length(f54_arguments) > 1 then
+                set f54_detail to command_help(f54_arguments[1])
+                if f54_detail is not "" then
+                    give back ok_result(usage() + "\n\n" + f54_detail)
+                end
+            end
             give back ok_result(usage())
         end
+        set f54_command to canonical_command(f54_arguments[0])
         if f54_command is "init" then
             if length(f54_arguments) < 2 then
                 give back error_result("init needs a file path.")
@@ -3165,6 +3462,96 @@ module VectorCanvas
             end
             give back ok_result("Removed " + f54_arguments[2])
         end
+        if f54_command is "resize" then
+            if length(f54_arguments) < 5 then
+                give back error_result("resize needs <file> <id> <width> <height>.")
+            end
+            if is_integer_text(f54_arguments[3]) is no or is_integer_text(f54_arguments[4]) is no then
+                give back error_result("resize needs whole-number <width> <height>.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            if find_node(f54_loaded.doc, f54_arguments[2]) is nothing then
+                give back error_result("Unknown node: " + f54_arguments[2])
+            end
+            set f54_doc to resize_node(f54_loaded.doc, f54_arguments[2], f54_arguments[3], f54_arguments[4])
+            set f54_saved to save_document(f54_arguments[1], f54_doc)
+            if f54_saved.ok is no then
+                give back error_result(f54_saved.error)
+            end
+            set f54_resized to find_node(f54_doc, f54_arguments[2])
+            give back ok_result("Resized " + f54_arguments[2] + " to " + to_text(f54_resized.width) + "x" + to_text(f54_resized.height))
+        end
+        if f54_command is "rename-id" then
+            if length(f54_arguments) < 4 then
+                give back error_result("rename-id needs <file> <old id> <new id>.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            set f54_renamed to rename_node_id(f54_loaded.doc, f54_arguments[2], f54_arguments[3])
+            if f54_renamed.ok is no then
+                give back error_result(f54_renamed.error)
+            end
+            set f54_saved to save_document(f54_arguments[1], f54_renamed.doc)
+            if f54_saved.ok is no then
+                give back error_result(f54_saved.error)
+            end
+            set f54_new_node to find_node(f54_renamed.doc, sanitize_id(f54_arguments[3]))
+            give back ok_result("Renamed node " + f54_arguments[2] + " to " + f54_new_node.id)
+        end
+        if f54_command is "label-edge" then
+            if length(f54_arguments) < 4 then
+                give back error_result("label-edge needs <file> <edge-id> <label>.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            set f54_label to join_range(f54_arguments, 3, length(f54_arguments))
+            set f54_relabeled to relabel_edge(f54_loaded.doc, f54_arguments[2], f54_label)
+            if f54_relabeled.ok is no then
+                give back error_result(f54_relabeled.error)
+            end
+            set f54_saved to save_document(f54_arguments[1], f54_relabeled.doc)
+            if f54_saved.ok is no then
+                give back error_result(f54_saved.error)
+            end
+            give back ok_result("Relabeled edge " + f54_arguments[2])
+        end
+        if f54_command is "clear" then
+            if length(f54_arguments) < 2 then
+                give back error_result("clear needs a file path.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            set f54_doc to clear_document(f54_loaded.doc)
+            if length(f54_arguments) > 2 then
+                set f54_doc to set_document_title(f54_doc, join_range(f54_arguments, 2, length(f54_arguments)))
+            end
+            set f54_saved to save_document(f54_arguments[1], f54_doc)
+            if f54_saved.ok is no then
+                give back error_result(f54_saved.error)
+            end
+            give back ok_result("Cleared " + f54_arguments[1])
+        end
+        if f54_command is "copy" then
+            if length(f54_arguments) < 3 then
+                give back error_result("copy needs <source> <destination>.")
+            end
+            set f54_copied to copy_document(f54_arguments[1], f54_arguments[2])
+            if f54_copied.ok is no then
+                give back error_result(f54_copied.error)
+            end
+            set f54_report to ok_result("Copied " + f54_arguments[1] + " to " + f54_arguments[2])
+            set f54_report.warnings to f54_copied.warnings
+            give back f54_report
+        end
         if f54_command is "connect" then
             if length(f54_arguments) < 4 then
                 give back error_result("connect needs <file> <from> <to> [label].")
@@ -3275,6 +3662,46 @@ module VectorCanvas
             set f54_report.warnings to f54_loaded.warnings
             give back f54_report
         end
+        if f54_command is "topo" then
+            if length(f54_arguments) < 2 then
+                give back error_result("topo needs a file path.")
+            end
+            set f54_loaded to load_document(f54_arguments[1])
+            if f54_loaded.ok is no then
+                give back error_result(f54_loaded.error)
+            end
+            set f54_order to topological_order(f54_loaded.doc)
+            if f54_order.ok is no then
+                give back error_result("Diagram has a cycle involving: " + text.join(f54_order.cycle, ", "))
+            end
+            if length(f54_order.order) is 0 then
+                give back ok_result("(empty diagram)")
+            end
+            give back ok_result(text.join(f54_order.order, " -> "))
+        end
+        if f54_command is "lock-status" then
+            if length(f54_arguments) < 2 then
+                give back error_result("lock-status needs a file path.")
+            end
+            set f54_lock_path to default_lock_path(f54_arguments[1])
+            set f54_status to lock_status(f54_lock_path, "/proc")
+            if f54_status.ok is no then
+                give back error_result(f54_status.message)
+            end
+            if f54_status.exists is no then
+                give back ok_result("No lock for " + f54_arguments[1])
+            end
+            if f54_status.owner is nothing then
+                give back ok_result("Lock " + f54_lock_path + " is unreadable and reclaimable")
+            end
+            set f54_label to "Lock " + f54_lock_path + " held by pid " + to_text(f54_status.owner.pid) + " session " + to_text(f54_status.owner.session)
+            if f54_status.stale is yes then
+                set f54_label to f54_label + " (stale)"
+            else
+                set f54_label to f54_label + " (live)"
+            end
+            give back ok_result(f54_label)
+        end
         if f54_command is "backup" then
             if length(f54_arguments) < 2 then
                 give back error_result("backup needs a file path.")
@@ -3349,22 +3776,31 @@ module VectorCanvas
         if rv_command is "version" or rv_command is "--version" or rv_command is "-V" or rv_command is "-v" then
             give back ok_result(APP_NAME + " " + APP_VERSION)
         end
+        set rv_command to canonical_command(rv_args[0])
         set rv_mutating to no
-        if rv_command is in ["init", "add", "move", "rename", "remove", "connect", "disconnect", "title", "duplicate", "backup", "recover", "restore"] then
+        if rv_command is in ["init", "add", "move", "resize", "rename", "rename-id", "remove", "connect", "disconnect", "label-edge", "clear", "copy", "title", "duplicate", "backup", "recover", "restore"] then
             set rv_mutating to yes
         end
         if rv_mutating is no or length(rv_args) < 2 then
             give back run_unlocked(rv_args)
         end
         set rv_path to to_text(rv_args[1])
+        set rv_lock_target to rv_path
+        if rv_command is "copy" and length(rv_args) > 2 then
+            set rv_lock_target to to_text(rv_args[2])
+        end
         set rv_pid to current_pid()
-        set rv_lock_path to default_lock_path(rv_path)
+        set rv_lock_path to default_lock_path(rv_lock_target)
         set rv_acquired to acquire_lock(rv_lock_path, rv_pid, new_session(rv_pid), "/proc")
         if rv_acquired.ok is no then
             give back error_result(rv_acquired.message)
         end
         set rv_warnings to []
-        if rv_command is not "recover" and rv_command is not "restore" and rv_command is not "backup" and files.exists(rv_path) is yes then
+        set rv_probe_source to yes
+        if rv_command is "copy" or rv_command is "recover" or rv_command is "restore" or rv_command is "backup" then
+            set rv_probe_source to no
+        end
+        if rv_probe_source is yes and files.exists(rv_path) is yes then
             set rv_probe to load_document(rv_path)
             if rv_probe.ok is no and rv_probe.kind is "parse" then
                 set rv_recovery to load_or_recover_document(rv_path)
@@ -3385,7 +3821,12 @@ module VectorCanvas
                 set rv_warnings to chain(rv_warnings, rv_probe.warnings)
             end
         end
-        set rv_result to run_unlocked(rv_args)
+        set rv_result to {ok: no, output: "", error: "", warnings: []}
+        try
+            set rv_result to run_unlocked(rv_args)
+        catch error of Error rv_problem
+            set rv_result to error_result("Unexpected failure: " + to_text(rv_problem.message))
+        end
         set rv_released to release_lock(rv_lock_path, rv_pid)
         if rv_released.ok is no then
             set rv_warnings to push(rv_warnings, rv_released.message)
