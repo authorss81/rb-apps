@@ -2606,6 +2606,9 @@ module PassManager
             if path_is_special_device(hb_source) is yes then
                 give back command_error(nothing, "cannot back up vault: path is not a regular file")
             end
+            if same_path(hb_source, hb_destination) is yes then
+                give back command_error(nothing, "cannot copy vault: source and destination are the same path")
+            end
             give back command_success(nothing, "Would back up " + hb_source + " to " + hb_destination, no)
         end
         set hb_result to nothing
@@ -2687,6 +2690,9 @@ module PassManager
             give back command_error(nothing, "vault is intact: " + path + " (use --force to restore over it)")
         end
         if options.dry_run is yes then
+            if same_path(hres_source, path) is yes then
+                give back command_error(nothing, "cannot restore: backup and vault paths are the same")
+            end
             set hres_loaded to load_vault(hres_source)
             if hres_loaded.ok is no then
                 give back command_error(nothing, "cannot restore: " + hres_loaded.error)
@@ -3191,6 +3197,23 @@ module PassManager
             if rcl_saved.ok is no then
                 give back {ok: no, vault: rcl_result.vault, output: rcl_result.output, changed: yes, warnings: rcl_warnings, message: rcl_saved.error}
             end
+            if options.lock is yes then
+                if "lock_session" is in keys(options) then
+                    set rcl_lock_now to read_lock(default_lock_path(path))
+                    if rcl_lock_now.ok is no then
+                        give back {ok: no, vault: rcl_result.vault, output: rcl_result.output, changed: yes, warnings: rcl_warnings, message: "lock was lost before save completed"}
+                    end
+                    set rcl_lock_session to ""
+                    if is_record(rcl_lock_now.owner) then
+                        if is_text(rcl_lock_now.owner.session) then
+                            set rcl_lock_session to rcl_lock_now.owner.session
+                        end
+                    end
+                    if rcl_lock_session is not options.lock_session then
+                        give back {ok: no, vault: rcl_result.vault, output: rcl_result.output, changed: yes, warnings: rcl_warnings, message: "lock was lost before save completed"}
+                    end
+                end
+            end
         end
         set rcl_result.warnings to chain(rcl_warnings, rcl_result.warnings)
         give back rcl_result
@@ -3223,11 +3246,13 @@ module PassManager
         if rcw_command is "info" then
             set rcw_use_lock to no
         end
+        set rcw_session to new_session(rcw_pid)
         if rcw_use_lock is yes then
-            set rcw_acquired to acquire_lock(rcw_lock_path, rcw_pid, new_session(rcw_pid), "/proc")
+            set rcw_acquired to acquire_lock(rcw_lock_path, rcw_pid, rcw_session, "/proc")
             if rcw_acquired.ok is no then
                 give back {ok: no, vault: nothing, output: "", changed: no, warnings: [], message: rcw_acquired.message}
             end
+            set options.lock_session to rcw_session
         end
         set rcw_result to nothing
         try

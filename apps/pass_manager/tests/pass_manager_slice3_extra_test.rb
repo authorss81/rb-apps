@@ -481,3 +481,80 @@ test "lock inspection rejects a directory path without blocking"
     set t_status to PassManager.lock_status("tests", "/proc")
     expect t_status.stale to be yes
 end
+test "backup dry-run rejects alias destination and restore dry-run rejects alias source"
+    import PassManager
+    set t_path to "tests/.pm_s3x_alias.json"
+    set t_alias to "tests/../tests/.pm_s3x_alias.json"
+    set t_backup to t_path + ".bak"
+    for each t_file in [t_path, t_backup, t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    expect PassManager.run_command(t_path, ["--password", "master", "--iterations", "4", "init"], 1800000200).ok to be yes
+    set t_backup_dry to PassManager.run_command(t_path, ["backup", t_alias, "--dry-run"], 1800000201)
+    expect t_backup_dry.ok to be no
+    expect contains(t_backup_dry.message, "same path") to be yes
+    set t_backup_real to PassManager.run_command(t_path, ["backup", t_alias], 1800000201)
+    expect t_backup_real.ok to be no
+    expect contains(t_backup_real.message, "same path") to be yes
+    expect PassManager.run_command(t_path, ["--password", "master", "add", "a", "u", "p"], 1800000202).ok to be yes
+    set t_restore_dry to PassManager.run_command(t_path, ["--password", "master", "restore", t_alias, "--force", "--dry-run"], 1800000203)
+    expect t_restore_dry.ok to be no
+    expect contains(t_restore_dry.message, "same") to be yes
+    set t_restore_real to PassManager.run_command(t_path, ["--password", "master", "restore", t_alias, "--force"], 1800000203)
+    expect t_restore_real.ok to be no
+    expect contains(t_restore_real.message, "same") to be yes
+    for each t_file in [t_path, t_backup, t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
+test "locked mutation releases lock and persists entry"
+    import PassManager
+    set t_path to "tests/.pm_s3x_lockmut.json"
+    set t_backup to t_path + ".bak"
+    set t_lock to t_path + ".lock"
+    for each t_file in [t_path, t_backup, t_lock]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    expect PassManager.run_command(t_path, ["--password", "master", "--iterations", "4", "init"], 1800000300).ok to be yes
+    set t_result to PassManager.run_command(t_path, ["--password", "master", "add", "alpha", "a", "1"], 1800000301)
+    expect t_result.ok to be yes
+    expect files.exists(t_lock) to be no
+    set t_loaded to PassManager.load_vault(t_path)
+    expect PassManager.vault_get(t_loaded.vault, "master", "alpha").ok to be yes
+    for each t_file in [t_path, t_backup, t_lock]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
+test "run_command_locked detects a stolen lock session after save"
+    import PassManager
+    set t_path to "tests/.pm_s3x_stolen2.json"
+    set t_backup to t_path + ".bak"
+    set t_lock to t_path + ".lock"
+    for each t_file in [t_path, t_backup, t_lock]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    expect PassManager.run_command(t_path, ["--password", "master", "--iterations", "4", "init"], 1800000400).ok to be yes
+    set t_pid to PassManager.current_pid()
+    expect PassManager.acquire_lock(t_lock, t_pid, "session-a", "/proc").ok to be yes
+    files.write(t_lock, json.stringify({pid: t_pid, session: "session-b", epoch: time.now().seconds, app: "pass_manager", version: "0.3.0"}))
+    set t_options to {file: t_path, password: "master", password_file: nothing, new_password: nothing, new_password_file: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: nothing, url: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes, ambiguous: yes, lock_session: "session-a"}
+    set t_result to PassManager.run_command_locked(t_path, ["add", "alpha", "a", "1"], 1800000401, t_options)
+    expect t_result.ok to be no
+    expect contains(t_result.message, "lock was lost") to be yes
+    expect PassManager.release_lock(t_lock, t_pid).ok to be yes
+    for each t_file in [t_path, t_backup, t_lock]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
