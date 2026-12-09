@@ -336,7 +336,7 @@ module AppDeltaCli
 
     to dc_process(content, options, env, tty)
         if options.raw is yes then
-            give back {ok: yes, output: content, files: [], status: 0, message: "", profile: "none", theme: nothing, mode: "raw", crlf: text.contains(content, "\r\n")}
+            give back {ok: yes, output: content, files: [], status: 0, message: "", profile: "none", theme: nothing, mode: "raw", width: options.width, crlf: text.contains(content, "\r\n")}
         end
         set pr_options to dc_apply_env_width(options, env)
         set pr_profile to app_delta_util.du_color_profile(pr_options.color, env, tty)
@@ -348,7 +348,7 @@ module AppDeltaCli
         set pr_mode to dc_resolve_mode(pr_options, tty)
         set pr_parsed to app_delta_diff.dd_parse_diff(content)
         if pr_parsed.ok is no then
-            give back {ok: no, output: "", files: [], status: 1, message: pr_parsed.message, profile: pr_profile, theme: pr_theme, mode: pr_mode, crlf: pr_parsed.crlf}
+            give back {ok: no, output: "", files: [], status: 1, message: pr_parsed.message, profile: pr_profile, theme: pr_theme, mode: pr_mode, width: pr_options.width, crlf: pr_parsed.crlf}
         end
         set pr_options.mode to pr_mode
         set pr_lines to app_delta_render.dr_render(pr_parsed.files, pr_options, pr_theme, pr_profile)
@@ -356,7 +356,7 @@ module AppDeltaCli
         if length(pr_lines) > 0 then
             set pr_output to text.join(pr_lines, "\n") + "\n"
         end
-        give back {ok: yes, output: pr_output, files: pr_parsed.files, status: 0, message: "", profile: pr_profile, theme: pr_theme, mode: pr_mode, crlf: pr_parsed.crlf}
+        give back {ok: yes, output: pr_output, files: pr_parsed.files, status: 0, message: "", profile: pr_profile, theme: pr_theme, mode: pr_mode, width: pr_options.width, crlf: pr_parsed.crlf}
     end
 
     to dc_main(arguments)

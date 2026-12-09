@@ -225,11 +225,39 @@ module app_delta_util
         give back bytes.text(bt_parts)
     end
 
+    to du_utf8_byte_len(data, index)
+        if index < 0 or index >= length(data) then
+            give back 1
+        end
+        set ub_byte to data[index]
+        if ub_byte < 128 then
+            give back 1
+        end
+        if ub_byte >= 192 and ub_byte < 224 and index + 1 < length(data) then
+            give back 2
+        end
+        if ub_byte >= 224 and ub_byte < 240 and index + 2 < length(data) then
+            give back 3
+        end
+        if ub_byte >= 240 and ub_byte < 248 and index + 3 < length(data) then
+            give back 4
+        end
+        give back 1
+    end
+
     to du_bytes_char(data, index)
         if index < 0 or index >= length(data) then
             give back ""
         end
-        give back bytes.text([data[index]])
+        set bc_byte to data[index]
+        if bc_byte < 128 then
+            give back bytes.text([bc_byte])
+        end
+        set bc_len to du_utf8_byte_len(data, index)
+        if bc_len > 1 then
+            give back du_bytes_text(data, index, index + bc_len)
+        end
+        give back "\uFFFD"
     end
 
     to du_bytes_starts_pre(data, index, prefix)
@@ -1165,7 +1193,7 @@ module app_delta_util
             if bnn_ch is not " " and bnn_ch is not "\t" then
                 give back bnn_ch
             end
-            set bnn_at to bnn_at + 1
+            set bnn_at to bnn_at + du_utf8_byte_len(data, bnn_at)
         end
         give back ""
     end
@@ -1181,10 +1209,10 @@ module app_delta_util
             else if bss_ch is "\\" then
                 set bss_escaped to yes
             else if bss_ch is quote then
-                set bss_at to bss_at + 1
+                set bss_at to bss_at + du_utf8_byte_len(data, bss_at)
                 give back {text: du_bytes_text(data, bss_start, bss_at), index: bss_at}
             end
-            set bss_at to bss_at + 1
+            set bss_at to bss_at + du_utf8_byte_len(data, bss_at)
         end
         give back {text: du_bytes_text(data, bss_start, length(data)), index: length(data)}
     end
@@ -1366,7 +1394,7 @@ module app_delta_util
                         set hg_at to hg_j
                     else
                         append("hg_tokens", {text: hg_ch, style: "plain"})
-                        set hg_at to hg_at + 1
+                        set hg_at to hg_at + du_utf8_byte_len(hg_data, hg_at)
                     end
                 end
             end
@@ -1462,10 +1490,10 @@ module app_delta_util
                     if hm_scan is "`" or hm_scan is "[" then
                         break
                     end
-                    set hm_j to hm_j + 1
+                    set hm_j to hm_j + du_utf8_byte_len(hm_data, hm_j)
                 end
                 if hm_j is hm_at then
-                    set hm_j to hm_at + 1
+                    set hm_j to hm_at + du_utf8_byte_len(hm_data, hm_at)
                 end
                 append("hm_tokens", {text: du_bytes_text(hm_data, hm_at, hm_j), style: "plain"})
                 set hm_at to hm_j
@@ -1534,7 +1562,7 @@ module app_delta_util
                 set ht_at to ht_j
             else
                 append("ht_tokens", {text: ht_ch, style: "punctuation"})
-                set ht_at to ht_at + 1
+                set ht_at to ht_at + du_utf8_byte_len(data, ht_at)
             end
         end
         give back {tokens: ht_tokens, index: ht_at}
@@ -1603,10 +1631,10 @@ module app_delta_util
                     if hl_ch is "<" or hl_ch is "&" then
                         break
                     end
-                    set hl_j to hl_j + 1
+                    set hl_j to hl_j + du_utf8_byte_len(hl_data, hl_j)
                 end
                 if hl_j is hl_at then
-                    set hl_j to hl_at + 1
+                    set hl_j to hl_at + du_utf8_byte_len(hl_data, hl_at)
                 end
                 append("hl_tokens", {text: du_bytes_text(hl_data, hl_at, hl_j), style: "plain"})
                 set hl_at to hl_j

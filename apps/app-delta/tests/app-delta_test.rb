@@ -558,7 +558,9 @@ test "delta: wide gutters fit side by side and narrow layouts degrade to unified
     set narrow_options.width to 20
     set narrow_lines to app_delta_render.dr_side_lines(huge_parsed.files, narrow_options, theme, "none")
     set narrow_joined to text.join(narrow_lines, "\n")
-    expect text.contains(narrow_joined, " | ") to be no
+    expect text.contains(narrow_joined, "123456789           - ") to be yes
+    expect text.contains(narrow_joined, "          123456789 + ") to be yes
+    expect text.contains(narrow_joined, " | +") to be no
     expect text.contains(narrow_joined, "@@ -123456789") to be yes
 end
 
@@ -632,20 +634,22 @@ test "delta: COLUMNS is used only when width is not explicit"
     set options.mode to "unified"
     set result to app_delta_cli.dc_process(sample, options, env, no)
     expect result.ok to be yes
-    expect options.width to be 55
+    expect result.width to be 55
+    set updated_options to app_delta_cli.dc_apply_env_width(options, env)
+    expect updated_options.width to be 55
     set explicit to app_delta_cli.dc_default_options()
     set explicit.mode to "unified"
     set explicit.width to 90
     set explicit.width_explicit to yes
     set explicit_result to app_delta_cli.dc_process(sample, explicit, env, no)
     expect explicit_result.ok to be yes
-    expect explicit.width to be 90
+    expect explicit_result.width to be 90
     set tiny_env to {term: "dumb", colorterm: "", colorfgbg: "", bat_theme: "", delta_theme: "", no_color: "", force_color: "", columns: "5", home: ""}
     set tiny to app_delta_cli.dc_default_options()
     set tiny.mode to "unified"
     set tiny_result to app_delta_cli.dc_process(sample, tiny, tiny_env, no)
     expect tiny_result.ok to be yes
-    expect tiny.width to be 20
+    expect tiny_result.width to be 20
 end
 
 test "delta: max bytes rejects oversized files and special paths load safely"
