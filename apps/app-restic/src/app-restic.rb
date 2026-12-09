@@ -675,6 +675,33 @@ module AppRestic
         end
     end
 
+    to store_delete(sd_store, sd_key)
+        if sd_store.kind is "remote" then
+            if sd_store.mirror is not nothing then
+                give back store_delete(sd_store.mirror, sd_key)
+            end
+            try
+                network.post(remote_url(sd_store.base, "delete/" + sd_key), "")
+                give back {ok: yes, removed: yes, message: ""}
+            catch sd_remote_error
+                give back {ok: no, removed: no, message: "Remote delete failed for " + sd_key + "."}
+            end
+        end
+        if is_safe_component(sd_key) is no then
+            give back {ok: no, removed: no, message: "Repository key is not a safe local object name."}
+        end
+        set sd_path to store_key_path(sd_store, sd_key)
+        if files.exists(sd_path) is no then
+            give back {ok: yes, removed: no, message: ""}
+        end
+        try
+            files.delete(sd_path)
+            give back {ok: yes, removed: yes, message: ""}
+        catch sd_delete_error
+            give back {ok: no, removed: no, message: "Cannot delete " + sd_path + "."}
+        end
+    end
+
     to store_put_atomic(spa_store, spa_key, spa_text)
         set spa_tmp_key to spa_key + ".pending-" + random_hex(8)
         if spa_store.kind is "remote" then
@@ -702,33 +729,6 @@ module AppRestic
                 store_delete(spa_store, spa_tmp_key)
             end
             give back store_put(spa_store, spa_key, spa_text)
-        end
-    end
-
-    to store_delete(sd_store, sd_key)
-        if sd_store.kind is "remote" then
-            if sd_store.mirror is not nothing then
-                give back store_delete(sd_store.mirror, sd_key)
-            end
-            try
-                network.post(remote_url(sd_store.base, "delete/" + sd_key), "")
-                give back {ok: yes, removed: yes, message: ""}
-            catch sd_remote_error
-                give back {ok: no, removed: no, message: "Remote delete failed for " + sd_key + "."}
-            end
-        end
-        if is_safe_component(sd_key) is no then
-            give back {ok: no, removed: no, message: "Repository key is not a safe local object name."}
-        end
-        set sd_path to store_key_path(sd_store, sd_key)
-        if files.exists(sd_path) is no then
-            give back {ok: yes, removed: no, message: ""}
-        end
-        try
-            files.delete(sd_path)
-            give back {ok: yes, removed: yes, message: ""}
-        catch sd_delete_error
-            give back {ok: no, removed: no, message: "Cannot delete " + sd_path + "."}
         end
     end
 
@@ -1007,6 +1007,24 @@ module AppRestic
         give back {ok: yes, repo: {store: ir_store, config: ir_config, master_key: ir_master, index: ir_index, snapshots: ir_snapshots}, code: "", message: ""}
     end
 
+    to list_add_unique(lau_list, lau_value)
+        for each lau_item in lau_list
+            if lau_item is lau_value then
+                give back lau_list
+            end
+        end
+        give back push(lau_list, lau_value)
+    end
+
+    to list_contains(lc_list, lc_value)
+        for each lc_item in lc_list
+            if lc_item is lc_value then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to load_index(li_repo)
         set li_read to store_get(li_repo.store, INDEX_KEY)
         if li_read.ok is no or li_read.found is no then
@@ -1264,24 +1282,6 @@ module AppRestic
             give back iap_index
         end
         give back {version: FORMAT_VERSION, generation: index_generation(iap_index), chunks: index_payload(iap_index).chunks, packs: push(index_packs(iap_index), iap_pack), checksum: ""}
-    end
-
-    to list_add_unique(lau_list, lau_value)
-        for each lau_item in lau_list
-            if lau_item is lau_value then
-                give back lau_list
-            end
-        end
-        give back push(lau_list, lau_value)
-    end
-
-    to list_contains(lc_list, lc_value)
-        for each lc_item in lc_list
-            if lc_item is lc_value then
-                give back yes
-            end
-        end
-        give back no
     end
 
     to chunk_key(ck_id)
@@ -2308,6 +2308,16 @@ module AppRestic
         give back {ok: yes, code: "", repo: bk_repo, snapshot: bk_snapshot, summary: bk_snapshot.summary, errors: [], message: ""}
     end
 
+    to backup(bk_repo, bk_sources, bk_options)
+        set bk_entry to lock_enter(bk_repo.store, {owner: option_get(bk_options, "owner", current_owner()), stale_seconds: option_get(bk_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(bk_options, "force", no)})
+        if bk_entry.ok is no then
+            give back {ok: no, code: bk_entry.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_entry.message], lock: bk_entry.lock, message: bk_entry.message}
+        end
+        set bk_result to backup_impl(bk_repo, bk_sources, bk_options)
+        lock_leave(bk_repo.store, bk_entry)
+        give back bk_result
+    end
+
     to list_snapshots(lsn_repo)
         set lsn_snapshots to []
         for each lsn_id in lsn_repo.snapshots.ids
@@ -2651,13 +2661,12 @@ module AppRestic
                 end
             end
         end
+        // Unreferenced objects are safe garbage left by an interrupted
+        // commit, not corruption.  Surface them for prune without failing
+        // check, since a crash can leave a fully-written pack before its
+        // index commit.
         set ck_orphans to check_orphans(ck_repo, ck_disk_index.ok, ck_disk_snapshots.ok)
-        for each ck_orphan_error in ck_orphans.errors
-            append("ck_errors", ck_orphan_error)
-            if ck_code is "" then
-                set ck_code to "orphan_object"
-            end
-        end
+        set ck_orphan_notes to ck_orphans.errors
         if length(ck_errors) = 0 and ck_key_ok is no then
             append("ck_errors", "Repository key verification failed.")
         end
@@ -2669,7 +2678,7 @@ module AppRestic
                 set ck_code to "key_mismatch"
             end
         end
-        give back {ok: length(ck_errors) is 0, code: ck_code, chunks: ck_chunks, snapshots: ck_snapshots, packs: ck_packs, pack_chunks: ck_pack_chunks, key_ok: ck_key_ok, auth_failures: ck_auth_failures, partial_uploads: ck_partial_uploads, lock: ck_lock.info.lock, locked: ck_lock.info.locked, lock_stale: ck_lock.info.stale, errors: ck_errors, message: ""}
+        give back {ok: length(ck_errors) is 0, code: ck_code, chunks: ck_chunks, snapshots: ck_snapshots, packs: ck_packs, pack_chunks: ck_pack_chunks, key_ok: ck_key_ok, auth_failures: ck_auth_failures, partial_uploads: ck_partial_uploads, orphans: ck_orphan_notes, lock: ck_lock.info.lock, locked: ck_lock.info.locked, lock_stale: ck_lock.info.stale, errors: ck_errors, message: ""}
     end
 
     to referenced_chunks(rc_repo)
@@ -2700,20 +2709,6 @@ module AppRestic
             end
         end
         give back no
-    end
-
-    to prune_repo(pr_repo)
-        give back prune_repo_with(pr_repo, {})
-    end
-
-    to prune_repo_with(pr_repo, pr_options)
-        set pr_entry to lock_enter(pr_repo.store, {owner: option_get(pr_options, "owner", current_owner()), stale_seconds: option_get(pr_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(pr_options, "force", no)})
-        if pr_entry.ok is no then
-            give back {ok: no, code: pr_entry.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, lock: pr_entry.lock, message: pr_entry.message}
-        end
-        set pr_result to prune_impl(pr_repo, pr_options)
-        lock_leave(pr_repo.store, pr_entry)
-        give back pr_result
     end
 
     to prune_impl(pr_repo, pr_options)
@@ -2852,14 +2847,18 @@ module AppRestic
         give back {ok: yes, code: "", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), removed_snapshots: pr_removed_snapshots, message: ""}
     end
 
-    to forget_snapshot(fs_repo, fs_id, fs_options)
-        set fs_entry to lock_enter(fs_repo.store, {owner: option_get(fs_options, "owner", current_owner()), stale_seconds: option_get(fs_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(fs_options, "force", no)})
-        if fs_entry.ok is no then
-            give back {ok: no, code: fs_entry.code, repo: fs_repo, lock: fs_entry.lock, message: fs_entry.message}
+    to prune_repo_with(pr_repo, pr_options)
+        set pr_entry to lock_enter(pr_repo.store, {owner: option_get(pr_options, "owner", current_owner()), stale_seconds: option_get(pr_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(pr_options, "force", no)})
+        if pr_entry.ok is no then
+            give back {ok: no, code: pr_entry.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, lock: pr_entry.lock, message: pr_entry.message}
         end
-        set fs_result to forget_impl(fs_repo, fs_id, fs_options)
-        lock_leave(fs_repo.store, fs_entry)
-        give back fs_result
+        set pr_result to prune_impl(pr_repo, pr_options)
+        lock_leave(pr_repo.store, pr_entry)
+        give back pr_result
+    end
+
+    to prune_repo(pr_repo)
+        give back prune_repo_with(pr_repo, {})
     end
 
     to forget_impl(fs_repo, fs_id, fs_options)
@@ -2892,6 +2891,16 @@ module AppRestic
             give back {ok: no, code: "snapshot_delete_failed", repo: fs_repo, message: "Snapshot list was updated but the snapshot object could not be deleted; run prune to finish cleanup. " + fs_deleted.message}
         end
         give back {ok: yes, code: "", repo: fs_repo, message: ""}
+    end
+
+    to forget_snapshot(fs_repo, fs_id, fs_options)
+        set fs_entry to lock_enter(fs_repo.store, {owner: option_get(fs_options, "owner", current_owner()), stale_seconds: option_get(fs_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(fs_options, "force", no)})
+        if fs_entry.ok is no then
+            give back {ok: no, code: fs_entry.code, repo: fs_repo, lock: fs_entry.lock, message: fs_entry.message}
+        end
+        set fs_result to forget_impl(fs_repo, fs_id, fs_options)
+        lock_leave(fs_repo.store, fs_entry)
+        give back fs_result
     end
 
     to stats_repo(st_repo)

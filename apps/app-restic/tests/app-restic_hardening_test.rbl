@@ -90,3 +90,46 @@ test "lock contention and partial uploads surface actionable codes"
     expect AppRestic.upload_status(t_store, "partial-check").ok to be no
     AppRestic.remove_repo(t_store)
 end
+
+test "interrupted upload leaves index intact and repo remains usable after cleanup"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_hardening_partial_index").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    files.write("tests/restic_hardening_partial.txt", "baseline snapshot content\n")
+    set t_first to AppRestic.backup(t_repo, ["tests/restic_hardening_partial.txt"], {time: 32000, host: "partial"})
+    expect t_first.ok to be yes
+    expect AppRestic.check_repo(t_first.repo).ok to be yes
+
+    set t_pack_text to "interrupted upload payload that should not corrupt index\n"
+    set t_pack_key to "pack-" + hash.sha256(t_pack_text)
+    set t_begin to AppRestic.upload_begin(t_store, "partial-index", t_pack_key, t_pack_text, 8)
+    expect t_begin.ok to be yes
+    expect AppRestic.upload_write_part(t_store, "partial-index", 0, t_pack_text).ok to be yes
+
+    set t_checked to AppRestic.check_repo(t_first.repo)
+    expect t_checked.ok to be no
+    expect t_checked.code to be "partial_upload"
+    expect t_checked.snapshots to be 1
+    expect length(t_first.repo.snapshots.ids) to be 1
+
+    set t_restored to AppRestic.restore_snapshot(t_first.repo, t_first.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read("tests/fixtures/restore/restic_hardening_partial.txt") to be "baseline snapshot content\n"
+    files.delete("tests/fixtures/restore/restic_hardening_partial.txt")
+
+    expect AppRestic.upload_abort(t_store, "partial-index").ok to be yes
+    set t_clean to AppRestic.check_repo(t_first.repo)
+    expect t_clean.ok to be yes
+    expect length(t_clean.partial_uploads) to be 0
+
+    files.write("tests/restic_hardening_partial.txt", "baseline snapshot content v2\n")
+    set t_second to AppRestic.backup(t_first.repo, ["tests/restic_hardening_partial.txt"], {time: 32001, host: "partial", parent: t_first.snapshot.id})
+    expect t_second.ok to be yes
+    expect length(t_second.repo.snapshots.ids) to be 2
+    expect AppRestic.check_repo(t_second.repo).ok to be yes
+
+    files.delete("tests/restic_hardening_partial.txt")
+    AppRestic.remove_repo(t_store)
+end
