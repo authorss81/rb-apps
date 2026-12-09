@@ -21,8 +21,10 @@ normalization, ragged-row padding and diagnostics, strict mode, case-insensitive
 filters, stable sorting, numeric statistics (signs, leading zeros, scientific
 notation, non-finite text exclusion), unique/offset/limit/column composition,
 text/JSON/CSV rendering, control-character and bidirectional-text sanitization,
-CSV formula neutralization, checksum/version/shape/source-hash/trailing-data
-snapshot validation, non-snapshot load preservation, unique snapshot temp names,
-backup recovery, sparse large-magnitude statistics, and lock ownership and
-alias checks are implemented with existing Redblue text, list, record, JSON,
-path, file, and hashing APIs and do not require new core features.
+CSV formula neutralization, checksum/version/shape/metadata/source-hash/
+trailing-data snapshot validation, duplicate-header and zero-width-row
+rejection, non-snapshot load preservation, unique snapshot temp names, backup
+recovery with `--no-recover` override, sparse large-magnitude statistics, and
+lock ownership, session and alias checks are implemented with existing Redblue
+text, list, record, JSON, path, file, and hashing APIs and do not require new
+core features.

@@ -1,0 +1,176 @@
+test "slice3h: snapshot metadata headers and shape are strictly validated"
+    import CsvInspector
+    set prefix to "csv_inspector_slice3h_meta"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set path to "tests/" + prefix + ".json"
+    set good_table to {headers: ["a"], rows: [["1"]]}
+    set bad_payloads to [
+        {version: 1, app: "csv_inspector", saved_at: 7, table: good_table},
+        {version: 1, app: "csv_inspector", app_version: no, table: good_table},
+        {version: 1, app: "csv_inspector", source: [], table: good_table},
+        {version: 1, app: "csv_inspector", delimiter: 3, table: good_table},
+        {version: 1, app: "csv_inspector", has_header: "yes", table: good_table},
+        {version: 1, app: "csv_inspector", options: "nope", table: good_table},
+        {version: 1, app: "csv_inspector", source_hash: "abcd", table: good_table},
+        {version: 1, app: "csv_inspector", source_hash: 12345, table: good_table},
+        {version: 1, app: "csv_inspector", table: {headers: ["A", "a"], rows: [["1", "2"]]}},
+        {version: 1, app: "csv_inspector", table: {headers: [], rows: [[]]}}
+    ]
+    for each bad_payload in bad_payloads
+        files.write(path, CsvInspector.format_snapshot(bad_payload))
+        set loaded to CsvInspector.load_snapshot(path)
+        expect loaded.ok to be no
+        expect contains(loaded.message, "valid") to be yes
+    end
+    set good_payload to {version: 1, app: "csv_inspector", app_version: "0.3.0", saved_at: "2026-01-01 00:00:00", source: "people.csv", delimiter: ",", has_header: yes, options: {limit: 1}, source_hash: hash_sha256(json.stringify(good_table)), table: good_table}
+    files.write(path, CsvInspector.format_snapshot(good_payload))
+    set loaded_good to CsvInspector.load_snapshot(path)
+    expect loaded_good.ok to be yes
+    expect loaded_good.table.headers to be ["a"]
+    expect loaded_good.table.rows to be [["1"]]
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "slice3h: no-recover disables backup fallback and quarantine"
+    import CsvInspector
+    set prefix to "csv_inspector_slice3h_recover"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set path to "tests/" + prefix + ".json"
+    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
+    set corrupt to "0000000000000000000000000000000000000000000000000000000000000000 {\"version\": 1, \"app\": \"csv_inspector\", \"table\": {\"headers\": [\"a\"], \"rows\": [[\"9\"]]}}\n"
+    files.write(path, corrupt)
+    set strict to CsvInspector.run_cli(["--load", path, "--no-recover", "--count"])
+    expect strict.ok to be no
+    expect files.exists(path) to be yes
+    expect files.read(path) to be corrupt
+    expect CsvInspector.parse_arguments(["x.csv", "--no-recover"]).options.recover to be no
+    expect CsvInspector.parse_arguments(["x.csv", "--recover"]).options.recover to be yes
+    expect contains(CsvInspector.usage(), "--no-recover") to be yes
+    set recovered to CsvInspector.run_cli(["--load", path, "--count"])
+    expect recovered.ok to be yes
+    expect recovered.output to be "1"
+    expect files.exists(path) to be no
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "slice3h: no-recover does not use a backup when the main file is missing"
+    import CsvInspector
+    set prefix to "csv_inspector_slice3h_missing"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set path to "tests/" + prefix + ".json"
+    files.write(path + ".bak", CsvInspector.format_snapshot({version: 1, app: "csv_inspector", table: {headers: ["a"], rows: [["7"]]}}))
+    set strict to CsvInspector.run_cli(["--load", path, "--no-recover", "--count"])
+    expect strict.ok to be no
+    expect contains(strict.message, "not found") to be yes
+    set recovered to CsvInspector.run_cli(["--load", path, "--count"])
+    expect recovered.ok to be yes
+    expect recovered.output to be "1"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "slice3h: lock release verifies both pid and session"
+    import CsvInspector
+    set lock_path to "tests/csv_inspector_slice3h_session.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to CsvInspector.current_pid()
+    expect pid > 0 to be yes
+    expect CsvInspector.acquire_lock(lock_path, pid, "session-a", "/proc").acquired to be yes
+    expect CsvInspector.release_lock_session(lock_path, pid + 1, "session-a").ok to be no
+    expect files.exists(lock_path) to be yes
+    expect CsvInspector.release_lock_session(lock_path, pid, "session-b").ok to be no
+    expect contains(CsvInspector.release_lock_session(lock_path, pid, "session-b").message, "session") to be yes
+    expect files.exists(lock_path) to be yes
+    expect CsvInspector.release_lock_session(lock_path, pid, "session-a").ok to be yes
+    expect files.exists(lock_path) to be no
+    expect CsvInspector.release_lock_session(lock_path, pid, "session-a").ok to be yes
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+end
+
+test "slice3h: count fast path agrees with full parsing across delimiters"
+    import CsvInspector
+    set prefix to "csv_inspector_slice3h_count"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set path to "tests/" + prefix + ".csv"
+    files.write(path, "a;b\r\n1;2\r\n\r\n3;4\r\n")
+    set auto to CsvInspector.run_cli([path, "--count"])
+    expect auto.ok to be yes
+    expect auto.output to be "2"
+    set explicit to CsvInspector.run_cli([path, "--delimiter", ";", "--count"])
+    expect explicit.ok to be yes
+    expect explicit.output to be "2"
+    set headerless to CsvInspector.run_cli([path, "--delimiter", ";", "--no-header", "--count"])
+    expect headerless.ok to be yes
+    expect headerless.output to be "3"
+    set full to CsvInspector.run_cli([path, "--delimiter", ";", "--no-header", "--output", "json"])
+    expect json.parse(full.output).count to be 3
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "slice3h: run_cli roundtrips delimiter no-header options and unicode"
+    import CsvInspector
+    set prefix to "csv_inspector_slice3h_roundtrip"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set csv_path to "tests/" + prefix + ".csv"
+    set snapshot_path to "tests/" + prefix + ".json"
+    files.write(csv_path, "α;β\n1;\"café\"\n2;\"x;y\"\n")
+    set saved to CsvInspector.run_cli([csv_path, "--delimiter", ";", "--save", snapshot_path, "--count"])
+    expect saved.ok to be yes
+    expect saved.output to be "2"
+    set payload to CsvInspector.load_snapshot(snapshot_path).payload
+    expect payload.delimiter to be ";"
+    expect payload.has_header to be yes
+    expect payload.options.delimiter to be ";"
+    expect payload.options.has_header to be yes
+    set rendered to CsvInspector.run_cli(["--load", snapshot_path, "--columns", "β", "--output", "json"])
+    expect rendered.ok to be yes
+    set parsed to json.parse(rendered.output)
+    expect parsed.headers to be ["β"]
+    expect parsed.rows[0][0] to be "café"
+    expect parsed.rows[1][0] to be "x;y"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end

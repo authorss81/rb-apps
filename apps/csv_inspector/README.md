@@ -44,6 +44,8 @@ be loaded without a CSV path. Use `--` before a filename that starts with `-`.
 | `--lock-poll s` | Seconds between lock attempts while waiting (default 0.05). |
 | `--no-backup` | Keep the existing `FILE.bak` instead of rotating in the current snapshot. |
 | `--backup` | Re-enable backup rotation (the default). |
+| `--no-recover` | Fail on a corrupt snapshot instead of using `FILE.bak` or quarantining the main file. |
+| `--recover` | Enable automatic backup recovery (the default). |
 | `--help` | Print usage. |
 | `--version` | Print the application version. |
 
@@ -96,19 +98,24 @@ files instead of leaving debris. The writer never reuses a fixed `FILE.tmp`
 name, so a planted symlink at that name is not followed, and an existing
 candidate path is skipped rather than overwritten.
 
-On load, the checksum, version, application name, table shape, `source_hash`,
-and trailing-data rules are validated. Headers must be non-blank text, every row
-must be a list of text cells whose width matches the header count, and rows that
-are not rectangular are rejected before rendering. If the main file is corrupt,
-it is quarantined as `FILE.corrupt.<epoch>` (with nanosecond and counter
-suffixes when that name is already taken), `FILE.bak` is tried, and a warning is
-printed when the backup is used. A missing main file also falls back to
-`FILE.bak`. Only files that look like snapshots (64 hex characters, a space, and
-a snapshot-shaped body) are quarantined; `--load` never renames an arbitrary
-non-snapshot file. Snapshots preserve headers, rows, source path, delimiter,
-header mode, and a JSON summary of the options used to create them. The checksum
-is an unkeyed SHA-256: it detects accidental corruption but not deliberate
-forgery (see the ledger).
+On load, the checksum, version, application name, table shape, metadata types,
+`source_hash`, and trailing-data rules are validated. headers must be unique,
+non-blank text; `saved_at`, `source`, `delimiter`, and `app_version` must be text
+when present; `has_header` must be a boolean; `options` must be an object; and a
+`source_hash` must be a 64-character hexadecimal digest. Every row must be a list
+of text cells whose width matches the header count, a zero-column table cannot
+carry rows, and rows that are not rectangular are rejected before rendering. If
+the main file is corrupt, it is quarantined as `FILE.corrupt.<epoch>` (with
+nanosecond and counter suffixes when that name is already taken), `FILE.bak` is
+tried, and a warning is printed when the backup is used. A missing main file also
+falls back to `FILE.bak`. `--no-recover` disables both fallback and quarantine so
+an operator can inspect the damaged file, and the default `--recover` restores
+the old behavior. Only files that look like snapshots (64 hex characters, a
+space, and a snapshot-shaped body) are quarantined; `--load` never renames an
+arbitrary non-snapshot file. Snapshots preserve headers, rows, source path,
+delimiter, header mode, and a JSON summary of the options used to create them.
+The checksum is an unkeyed SHA-256: it detects accidental corruption but not
+deliberate forgery (see the ledger).
 
 Because Redblue exposes no `fsync`, the final rename is atomic with respect to
 other processes but cannot be forced to stable storage before the command
@@ -165,7 +172,9 @@ paths. The slice 3 suite adds snapshot normalization and rectangular-shape
 validation, last-known-good backup preservation, `--no-backup` behavior, unique
 quarantine names, temporary-file cleanup after failed saves and locks, bounded
 lock waiting with stale reclamation, snapshot option metadata, and CLI coverage
-for the new flags.
+for the new flags. The slice 3 hardening suite adds metadata-type and duplicate
+header rejection, `--no-recover` fallback control, session-aware lock release,
+and count/round-trip checks for delimited and Unicode input.
 
 ## Redblue core limitations
 

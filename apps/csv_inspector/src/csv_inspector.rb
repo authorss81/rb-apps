@@ -967,6 +967,7 @@ module CsvInspector
             "  --lock-timeout s     wait up to s seconds for the save lock",
             "  --lock-poll s        seconds between save lock attempts",
             "  --no-backup          keep the existing .bak instead of rotating it",
+            "  --no-recover         do not fall back to .bak or quarantine a corrupt snapshot",
             "  --sanitize-csv       prefix spreadsheet formula cells on CSV export (default)",
             "  --no-sanitize-csv    export CSV cells exactly as parsed",
             "  --version            print the version",
@@ -978,7 +979,7 @@ module CsvInspector
     to parse_arguments(f42_arguments)
         set f42_arguments to CsvInspector.expand_option_equals(f42_arguments)
         set f42_ci_result to {path: nothing, options: nothing, error: nothing}
-        set f42_ci_options to {filters: [], delimiter: nothing, has_header: yes, output: "text", count_only: no, errors_only: no, unique_column: nothing, offset: 0, snapshot_save: nothing, snapshot_load: nothing, lock_path: nothing, use_lock: yes, lock_timeout: 0, lock_poll: 0.05, no_backup: no, strict: no, show_stats: no, max_width: nothing, limit: nothing, columns: nothing, sort_column: nothing, descending: nothing, filter_column: nothing, filter_operator: nothing, filter_value: nothing, sanitize_csv: yes}
+        set f42_ci_options to {filters: [], delimiter: nothing, has_header: yes, output: "text", count_only: no, errors_only: no, unique_column: nothing, offset: 0, snapshot_save: nothing, snapshot_load: nothing, lock_path: nothing, use_lock: yes, lock_timeout: 0, lock_poll: 0.05, no_backup: no, recover: yes, strict: no, show_stats: no, max_width: nothing, limit: nothing, columns: nothing, sort_column: nothing, descending: nothing, filter_column: nothing, filter_operator: nothing, filter_value: nothing, sanitize_csv: yes}
         if length(f42_arguments) is 0 then
             set f42_ci_result.error to "No CSV file given."
             give back f42_ci_result
@@ -1141,6 +1142,12 @@ module CsvInspector
                 set f42_ci_i to f42_ci_i + 1
             else if f42_ci_argument is "--backup" then
                 set f42_ci_options.no_backup to no
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--no-recover" then
+                set f42_ci_options.recover to no
+                set f42_ci_i to f42_ci_i + 1
+            else if f42_ci_argument is "--recover" then
+                set f42_ci_options.recover to yes
                 set f42_ci_i to f42_ci_i + 1
             else if f42_ci_argument is "--sanitize-csv" or f42_ci_argument is "--safe-csv" then
                 set f42_ci_options.sanitize_csv to yes
@@ -2110,6 +2117,64 @@ module CsvInspector
         give back {ok: yes, payload: h2_payload, message: ""}
     end
 
+    to is_sha256_hex(sv_text)
+        if not is_text(sv_text) then
+            give back no
+        end
+        if length(sv_text) is not 64 then
+            give back no
+        end
+        try
+            if regex.is_match(sv_text, "^[0-9a-fA-F]+$") is yes then
+                give back yes
+            end
+        catch error
+            give back no
+        end
+        give back no
+    end
+
+    to snapshot_headers_unique(sv_headers)
+        set sv_seen to collections.defaultdict(no)
+        for each sv_header in sv_headers
+            set sv_key to lowercase(sv_header)
+            if collections.get(sv_seen, sv_key).value is yes then
+                give back no
+            end
+            set sv_seen to collections.put(sv_seen, sv_key, yes)
+        end
+        give back yes
+    end
+
+    to optional_snapshot_fields_valid(h2_payload)
+        if h2_payload.app_version is not nothing and not is_text(h2_payload.app_version) then
+            give back no
+        end
+        if h2_payload.saved_at is not nothing and not is_text(h2_payload.saved_at) then
+            give back no
+        end
+        if h2_payload.source is not nothing and not is_text(h2_payload.source) then
+            give back no
+        end
+        if h2_payload.delimiter is not nothing and not is_text(h2_payload.delimiter) then
+            give back no
+        end
+        if h2_payload.has_header is not nothing then
+            if h2_payload.has_header is not yes and h2_payload.has_header is not no then
+                give back no
+            end
+        end
+        if h2_payload.options is not nothing and not is_record(h2_payload.options) then
+            give back no
+        end
+        if h2_payload.source_hash is not nothing then
+            if CsvInspector.is_sha256_hex(h2_payload.source_hash) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to snapshot_valid(h2_payload)
         if not is_record(h2_payload) then
             give back no
@@ -2118,6 +2183,9 @@ module CsvInspector
             give back no
         end
         if not is_text(h2_payload.app) or h2_payload.app is not APP_NAME then
+            give back no
+        end
+        if CsvInspector.optional_snapshot_fields_valid(h2_payload) is no then
             give back no
         end
         if not is_record(h2_payload.table) then
@@ -2134,6 +2202,12 @@ module CsvInspector
             if trim(h2_header) is "" then
                 give back no
             end
+        end
+        if CsvInspector.snapshot_headers_unique(h2_payload.table.headers) is no then
+            give back no
+        end
+        if h2_header_count is 0 and length(h2_payload.table.rows) > 0 then
+            give back no
         end
         for each h2_row in h2_payload.table.rows
             if not is_list(h2_row) then
@@ -2521,6 +2595,37 @@ module CsvInspector
         give back {ok: yes, message: ""}
     end
 
+    to release_lock_session(h2_path, h2_pid, h2_session)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if files.exists(h2_path) is no then
+            give back {ok: yes, message: ""}
+        end
+        set h2_current to CsvInspector.read_lock(h2_path)
+        if h2_current.ok is yes then
+            set h2_owner_pid to math.floor(CsvInspector.to_number_or(h2_current.owner.pid, 0))
+            if h2_owner_pid is not h2_pid then
+                give back {ok: no, message: "lock is owned by pid " + to_text(h2_owner_pid)}
+            end
+            if h2_session is not nothing then
+                set h2_wanted_session to trim(to_text(h2_session))
+                if h2_wanted_session is not "" then
+                    set h2_owner_session to trim(to_text(h2_current.owner.session))
+                    if h2_owner_session is not h2_wanted_session then
+                        give back {ok: no, message: "lock is owned by another session"}
+                    end
+                end
+            end
+        end
+        try
+            files.delete(h2_path)
+        catch error of Error h2_problem
+            give back {ok: no, message: "cannot remove lock " + h2_path + ": " + h2_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to count_keep_row(ck_row)
         set ci_count_state.index to ci_count_state.index + 1
         if ci_count_state.has_header is yes and ci_count_state.index is 1 then
@@ -2592,7 +2697,11 @@ module CsvInspector
         set h2_input_path to nothing
         if h2_options.snapshot_load is not nothing then
             set h2_input_path to h2_options.snapshot_load
-            set h2_loaded to CsvInspector.load_or_recover_snapshot(h2_options.snapshot_load)
+            if h2_options.recover is no then
+                set h2_loaded to CsvInspector.read_snapshot_file(h2_options.snapshot_load)
+            else
+                set h2_loaded to CsvInspector.load_or_recover_snapshot(h2_options.snapshot_load)
+            end
             if h2_loaded.ok is no then
                 console.error("Error: " + CsvInspector.escape_for_terminal(h2_loaded.message))
                 give back {ok: no, message: h2_loaded.message, output: ""}
@@ -2682,8 +2791,9 @@ module CsvInspector
                 end
             end
             set h2_pid to CsvInspector.current_pid()
+            set h2_session to CsvInspector.new_session(h2_pid)
             if h2_options.use_lock is yes then
-                set h2_acquired to CsvInspector.acquire_lock_wait(h2_lock_path, h2_pid, CsvInspector.new_session(h2_pid), "/proc", h2_options.lock_timeout, h2_options.lock_poll)
+                set h2_acquired to CsvInspector.acquire_lock_wait(h2_lock_path, h2_pid, h2_session, "/proc", h2_options.lock_timeout, h2_options.lock_poll)
                 if h2_acquired.acquired is no then
                     console.error("Error: " + CsvInspector.escape_for_terminal(h2_acquired.message))
                     give back {ok: no, message: h2_acquired.message, output: ""}
@@ -2691,7 +2801,7 @@ module CsvInspector
             end
             set h2_saved to CsvInspector.save_snapshot(h2_options.snapshot_save, h2_table, h2_meta)
             if h2_options.use_lock is yes then
-                set h2_released to CsvInspector.release_lock(h2_lock_path, h2_pid)
+                set h2_released to CsvInspector.release_lock_session(h2_lock_path, h2_pid, h2_session)
                 if h2_released.ok is no then
                     console.error("Warning: " + CsvInspector.escape_for_terminal(h2_released.message))
                 end
