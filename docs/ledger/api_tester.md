@@ -113,3 +113,16 @@ expression, and file APIs and add no new `[BLOCKED_BY_CORE]` entries. The
 durability, concurrency, locking, canonical-file-identity, numeric-precision,
 pre-read-size, process-liveness, and exit-status limits recorded as API-003
 through API-011 still apply.
+
+The Slice 3 history-import pass added a standalone `--history-import PATH`
+action that merges checksummed JSONL produced by `--history-export` or a plain
+JSON array into the active history. Import runs under the same history PID lock,
+restores a missing primary from `.bak` before merging, re-checksums every
+accepted entry, skips corrupt, non-object, and oversized candidates, reports
+imported/invalid/dropped counts, and applies `--history-limit` to the combined
+file. It honors `--output` and is mutually exclusive with the clear, summary,
+repair, export, and verify actions. These use only existing Redblue text,
+record, list, JSON, hashing, time, regular-expression, and file APIs and add no
+new `[BLOCKED_BY_CORE]` entries. The durability, concurrency, locking,
+canonical-file-identity, numeric-precision, pre-read-size, process-liveness, and
+exit-status limits recorded as API-003 through API-011 still apply.

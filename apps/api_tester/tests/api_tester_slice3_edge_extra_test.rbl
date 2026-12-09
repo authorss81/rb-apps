@@ -1,0 +1,132 @@
+test "cli: version help and end-of-options parsing"
+    import ApiTester
+    set version to ApiTester.parse_arguments(["--version"])
+    expect version.error is nothing to be yes
+    expect version.version to be yes
+    set help to ApiTester.parse_arguments(["--help"])
+    expect help.error is nothing to be yes
+    expect help.help to be yes
+    set endopt to ApiTester.parse_arguments(["--", "--not-a-flag.json"])
+    expect endopt.error is nothing to be yes
+    expect endopt.suite_path to be "--not-a-flag.json"
+    set after to ApiTester.parse_arguments(["--url", "http://example.test/text", "--"])
+    expect after.error is nothing to be yes
+    expect after.url to be "http://example.test/text"
+end
+
+test "cli: rejects bad numeric and format values with clear errors"
+    import ApiTester
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--retries", "-1"]).error, "whole number") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--retry-delay", "1.2.3"]).error, "must be a number") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--concurrency", "0"]).error, "between 1 and 64") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--max-requests", "0"]).error, "between 1 and 100000") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--history-limit", "0"]).error, "between 1 and 5000") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--format", "yaml"]).error, "text, json, tap or junit") to be yes
+    expect contains(ApiTester.parse_arguments(["--url", "http://x", "--unknown"]).error, "Unknown option") to be yes
+end
+
+test "runner: dry-run with filter max-requests and fail-empty reports selection"
+    import ApiTesterFixtures
+    set suite to {name: "plan", requests: [
+        {name: "alpha", method: "GET", url: "http://example.test/text", assertions: [{path: "body", operator: "contains", value: "hello"}], tags: ["smoke"]},
+        {name: "beta", method: "GET", url: "http://example.test/json", assertions: [], tags: ["smoke"]},
+        {name: "gamma", method: "GET", url: "http://example.test/text", assertions: [], tags: ["other"]}
+    ]}
+    set report to ApiTesterFixtures.run_suite_options(suite, {dry_run: yes, filter: "a", max_requests: 1, fail_empty: yes, concurrency: 2}, nothing)
+    expect report.ok to be yes
+    expect report.dry_run to be yes
+    expect report.total_requests to be 1
+    expect report.selected_requests to be 1
+    expect report.filtered_out to be 2
+    expect report.skipped_requests to be 1
+    expect report.not_run to be 0
+    expect report.batches to be 1
+    expect report.batch_sizes to be [1]
+    expect report.requests[0].skipped to be yes
+    expect report.requests[0].response.attempts to be 0
+    set empty to ApiTesterFixtures.run_suite_options(suite, {dry_run: yes, filter: "missing", fail_empty: yes}, nothing)
+    expect empty.ok to be no
+    expect empty.empty to be yes
+    expect empty.selected_requests to be 0
+    expect empty.filtered_out to be 3
+end
+
+test "cli: dry-run can persist report baseline and history atomically"
+    import ApiTesterFixtures
+    import ApiState
+    set suite to "tests/.at_s3x_dry_suite.json"
+    set report_path to "tests/.at_s3x_dry_report.json"
+    set baseline to "tests/.at_s3x_dry_baseline.json"
+    set history to "tests/.at_s3x_dry_history.jsonl"
+    set cleanup to [suite, report_path, baseline, history, report_path + ".bak", report_path + ".tmp", baseline + ".bak", baseline + ".tmp", history + ".bak", history + ".lock", history + ".lock.bak", history + ".lock.tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    files.write(suite, json.stringify({name: "dry", requests: [{name: "alpha", url: "http://example.test/text", assertions: [{path: "body", operator: "contains", value: "hello"}]}]}))
+    set result to ApiTesterFixtures.run_cli_sample([suite, "--dry-run", "--output", report_path, "--baseline", baseline, "--update-baseline", "--history", history, "--format", "json"])
+    expect result.ok to be yes
+    expect result.output_saved to be yes
+    expect result.baseline_saved to be yes
+    expect result.history_appended to be yes
+    expect result.report.dry_run to be yes
+    expect result.report.skipped_requests to be 1
+    expect result.report.total_assertions to be 0
+    expect files.exists(report_path) to be yes
+    expect files.exists(baseline) to be yes
+    set loaded_history to ApiState.load_history(history)
+    expect loaded_history.ok to be yes
+    expect loaded_history.valid to be 1
+    expect loaded_history.entries[0].dry_run to be yes
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+
+test "cli: history clear honors output and leaves empty history"
+    import ApiTesterFixtures
+    import ApiState
+    set history to "tests/.at_s3x_clear.jsonl"
+    set output to "tests/.at_s3x_clear_out.txt"
+    set cleanup to [history, output, history + ".bak", history + ".lock", history + ".lock.bak", history + ".lock.tmp", output + ".bak", output + ".tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set entry to ApiState.history_entry({name: "c", requests: [{name: "a", ok: yes, passed: 1, failed: 0}], ok: yes}, 1)
+    files.write(history, ApiState.encode_history_line(entry) + "\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", history, "--history-clear", "--output", output])
+    expect result.ok to be yes
+    expect result.action to be "clear-history"
+    expect result.output_saved to be yes
+    expect files.read(history) to be ""
+    expect contains(files.read(output), "History cleared: 1 entries removed") to be yes
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+
+test "requests: parse rejects unsafe urls and invalid ids"
+    import ApiRequests
+    expect ApiRequests.parse_request({url: "ftp://example.test/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://exa mple.test/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://example.test\\x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://user:pass@example.test/x"}, 1).ok to be yes
+    expect ApiRequests.parse_request({url: "http://example.test:99999/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://[::1/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "https://[::1]:8443/x"}, 1).ok to be yes
+    set bad_id to ApiRequests.parse_request({url: "http://example.test/x", id: 7}, 1)
+    expect bad_id.ok to be no
+    expect contains(bad_id.error, "id must be text") to be yes
+    set tagged to ApiRequests.parse_request({url: "http://example.test/x", tags: ["smoke", " api "]}, 1)
+    expect tagged.ok to be yes
+    expect tagged.request.tags to be ["smoke", "api"]
+    set bad_tag to ApiRequests.parse_request({url: "http://example.test/x", tags: [1]}, 1)
+    expect bad_tag.ok to be no
+end

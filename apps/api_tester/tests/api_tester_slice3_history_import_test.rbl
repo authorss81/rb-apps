@@ -1,0 +1,220 @@
+test "tester: history import validates CLI arguments and usage"
+    import ApiTester
+    set parsed to ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import", "src.jsonl"])
+    expect parsed.error is nothing to be yes
+    expect parsed.history_import to be "src.jsonl"
+    expect parsed.history to be "h.jsonl"
+    expect contains(ApiTester.parse_arguments(["--history-import", "src.jsonl"]).error, "needs --history") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import", "src.jsonl", "suite.json"]).error, "without a suite") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import", "src.jsonl", "--history-export"]).error, "only history action") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import", "src.jsonl", "--history-summary"]).error, "only history action") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import", "src.jsonl", "--history-clear"]).error, "only history action") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import", "src.jsonl", "--history-verify"]).error, "only history action") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import", ""]).error, "non-empty") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", "h.jsonl", "--history-import"]).error, "needs a value") to be yes
+    expect contains(ApiTester.usage(), "--history-import") to be yes
+end
+test "state: import merges exported JSONL and applies the history window"
+    import ApiState
+    import ApiTester
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ii_merge.jsonl"
+    set source to "tests/.at_s3ii_merge_source.jsonl"
+    set out to "tests/.at_s3ii_merge_out.json"
+    set cleanup to [path, source, out, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp", source + ".bak", out + ".bak"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set existing_first to ApiState.history_entry({name: "import", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set existing_second to ApiState.history_entry({name: "import", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 200)
+    set imported_first to ApiState.history_entry({name: "import", requests: [{name: "gamma", ok: yes, passed: 2, failed: 0}], ok: yes}, 300)
+    set imported_second to ApiState.history_entry({name: "import", requests: [{name: "delta", ok: yes, passed: 1, failed: 0}], ok: yes}, 400)
+    set imported_third to ApiState.history_entry({name: "import", requests: [{name: "epsilon", ok: no, passed: 0, failed: 1}], ok: no}, 500)
+    files.write(path, ApiState.encode_history_line(existing_first) + "\n" + ApiState.encode_history_line(existing_second) + "\n")
+    files.write(source, ApiState.encode_history_line(imported_first) + "\n" + ApiState.encode_history_line(imported_second) + "\n" + ApiState.encode_history_line(imported_third) + "\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--history-limit", "4", "--format", "json", "--output", out])
+    expect result.ok to be yes
+    expect result.action to be "import-history"
+    expect result.output_saved to be yes
+    expect result.history_import.imported to be 3
+    expect result.history_import.invalid to be 0
+    expect result.history_import.total to be 3
+    expect result.history_import.existing to be 2
+    expect result.history_import.count to be 4
+    expect result.history_import.dropped to be 1
+    expect result.history_import.limit to be 4
+    set summary to json.parse(result.text)
+    expect summary.imported to be 3
+    expect summary.count to be 4
+    set loaded to ApiState.load_history(path)
+    expect loaded.ok to be yes
+    expect loaded.valid to be 4
+    expect loaded.entries[0].epoch to be 200
+    expect loaded.entries[1].epoch to be 300
+    expect loaded.entries[2].epoch to be 400
+    expect loaded.entries[3].epoch to be 500
+    expect files.exists(out) to be yes
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: import accepts JSON arrays and rejects empty or mixed sources"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ii_array.jsonl"
+    set source to "tests/.at_s3ii_array_source.json"
+    set cleanup to [path, source, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "array", requests: [{name: "one", ok: yes, passed: 1, failed: 0}], ok: yes}, 700)
+    set second to ApiState.history_entry({name: "array", requests: [{name: "two", ok: yes, passed: 1, failed: 0}], ok: yes}, 800)
+    files.write(source, json.stringify([first, second]))
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--history-limit", "1"])
+    expect result.ok to be yes
+    expect result.action to be "import-history"
+    expect result.history_import.imported to be 2
+    expect result.history_import.invalid to be 0
+    expect result.history_import.count to be 1
+    expect result.history_import.dropped to be 1
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 1
+    expect loaded.entries[0].epoch to be 800
+    files.write(source, json.stringify([first, "not an entry", 5]))
+    set mixed to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--history-limit", "5"])
+    expect mixed.ok to be yes
+    expect mixed.history_import.imported to be 1
+    expect mixed.history_import.invalid to be 2
+    expect mixed.history_import.total to be 3
+    files.write(source, "")
+    set empty to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source])
+    expect empty.ok to be no
+    expect contains(empty.error, "no history entries") to be yes
+    files.write(source, "not json at all\n")
+    set invalid to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source])
+    expect invalid.ok to be no
+    expect contains(invalid.error, "no valid history entries") to be yes
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: import skips tampered checksums oversized lines and non-object JSON"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ii_corrupt.jsonl"
+    set source to "tests/.at_s3ii_corrupt_source.jsonl"
+    set cleanup to [path, source, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "corrupt", requests: [{name: "one", ok: yes, passed: 1, failed: 0}], ok: yes}, 900)
+    set second to ApiState.history_entry({name: "corrupt", requests: [{name: "two", ok: yes, passed: 1, failed: 0}], ok: yes}, 950)
+    set good_line to ApiState.encode_history_line(first)
+    set tampered to ApiState.encode_history_line(second)
+    set replacement to "0"
+    if text.slice(tampered, 0, 1) is "0" then
+        set replacement to "1"
+    end
+    set tampered to replacement + text.slice(tampered, 1, length(tampered) - 1)
+    set oversized to text.pad("", 70000, "x")
+    set plain_json to json.stringify(second)
+    files.write(source, good_line + "\n" + tampered + "\n" + plain_json + "\n" + oversized + "\n[]\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--history-limit", "5"])
+    expect result.ok to be yes
+    expect result.action to be "import-history"
+    expect result.history_import.imported to be 2
+    expect result.history_import.invalid to be 3
+    expect result.history_import.total to be 5
+    expect result.history_import.count to be 2
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 2
+    expect loaded.entries[0].epoch to be 900
+    expect loaded.entries[1].epoch to be 950
+    set oversized_entry to ApiState.history_entry({name: text.pad("", 70000, "x"), requests: [], ok: yes}, 960)
+    files.write(source, json.stringify([oversized_entry, first]))
+    set array_result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--history-limit", "5"])
+    expect array_result.ok to be yes
+    expect array_result.history_import.imported to be 1
+    expect array_result.history_import.invalid to be 1
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: import rejects aliases and missing sources without destroying history"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ii_alias.jsonl"
+    set source to "tests/.at_s3ii_alias_source.jsonl"
+    set cleanup to [path, source, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set entry to ApiState.history_entry({name: "alias", requests: [{name: "one", ok: yes, passed: 1, failed: 0}], ok: yes}, 1000)
+    files.write(path, ApiState.encode_history_line(entry) + "\n")
+    set before to files.read(path)
+    set same to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", path])
+    expect same.ok to be no
+    expect contains(same.error, "distinct") to be yes
+    set aliased to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", "tests/./.at_s3ii_alias.jsonl"])
+    expect aliased.ok to be no
+    expect contains(aliased.error, "distinct") to be yes
+    set source_alias to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--output", source])
+    expect source_alias.ok to be no
+    expect contains(source_alias.error, "distinct") to be yes
+    set missing to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source])
+    expect missing.ok to be no
+    expect contains(missing.error, "not found") to be yes
+    expect files.read(path) to be before
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: import restores a missing primary from backup before merging"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ii_recover.jsonl"
+    set source to "tests/.at_s3ii_recover_source.jsonl"
+    set cleanup to [path, source, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "recover", requests: [{name: "one", ok: yes, passed: 1, failed: 0}], ok: yes}, 10)
+    set second to ApiState.history_entry({name: "recover", requests: [{name: "two", ok: no, passed: 0, failed: 1}], ok: no}, 20)
+    set third to ApiState.history_entry({name: "recover", requests: [{name: "three", ok: yes, passed: 1, failed: 0}], ok: yes}, 30)
+    files.write(path + ".bak", ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n")
+    files.write(source, ApiState.encode_history_line(third) + "\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--history-limit", "5"])
+    expect result.ok to be yes
+    expect result.history_import.recovered to be yes
+    expect result.history_import.existing to be 2
+    expect result.history_import.imported to be 1
+    expect result.history_import.count to be 3
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 3
+    expect loaded.entries[0].epoch to be 10
+    expect loaded.entries[1].epoch to be 20
+    expect loaded.entries[2].epoch to be 30
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end

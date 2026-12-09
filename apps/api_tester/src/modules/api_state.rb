@@ -1390,6 +1390,167 @@ to repair_history(rh_path)
     set rh_repaired to rh_reloaded.invalid + rh_plan.dropped
     give back {ok: yes, repaired: rh_repaired, valid: length(rh_plan.entries), invalid: 0, fresh: no, backup: rh_written.backup, error: nothing}
 end
+to import_entry_valid(iev_entry)
+    if is_record(iev_entry) is no then
+        give back no
+    end
+    set iev_line to encode_history_line(iev_entry)
+    if length(bytes.from_text(iev_line)) > MAX_HISTORY_LINE_BYTES then
+        give back no
+    end
+    give back yes
+end
+to parse_import_line(pil_line)
+    if length(bytes.from_text(pil_line)) > MAX_HISTORY_LINE_BYTES then
+        give back nothing
+    end
+    set pil_checksummed to no
+    if length(pil_line) > 64 then
+        set pil_separator to text.index_of(pil_line, " ")
+        if pil_separator is 64 then
+            if regex.is_match(text.slice(pil_line, 0, 64), "^[0-9a-fA-F]+$") then
+                set pil_checksummed to yes
+            end
+        end
+    end
+    if pil_checksummed is yes then
+        set pil_separator to text.index_of(pil_line, " ")
+        set pil_checksum to text.slice(pil_line, 0, pil_separator)
+        set pil_body to text.slice(pil_line, pil_separator + 1, length(pil_line) - pil_separator - 1)
+        if history_checksum_matches(pil_body, pil_checksum) is no then
+            give back nothing
+        end
+        set pil_parsed to nothing
+        try
+            set pil_parsed to json.parse(pil_body)
+        catch pil_error
+            set pil_parsed to nothing
+        end
+        if import_entry_valid(pil_parsed) is yes then
+            give back pil_parsed
+        end
+        give back nothing
+    end
+    set pil_parsed to nothing
+    try
+        set pil_parsed to json.parse(pil_line)
+    catch pil_error
+        set pil_parsed to nothing
+    end
+    if import_entry_valid(pil_parsed) is yes then
+        give back pil_parsed
+    end
+    give back nothing
+end
+to parse_import_text(pit_text)
+    set pit_entries to []
+    set pit_invalid to 0
+    set pit_total to 0
+    set pit_clean to strip_bom(pit_text)
+    if starts_with(trim(pit_clean), "[") then
+        set pit_parsed to nothing
+        try
+            set pit_parsed to json.parse(pit_clean)
+        catch pit_error
+            set pit_parsed to nothing
+        end
+        if is_list(pit_parsed) is no then
+            give back {entries: [], invalid: 1, total: 1}
+        end
+        for each pit_item in pit_parsed
+            set pit_total to pit_total + 1
+            if import_entry_valid(pit_item) is yes then
+                append("pit_entries", pit_item)
+            else
+                set pit_invalid to pit_invalid + 1
+            end
+        end
+        give back {entries: pit_entries, invalid: pit_invalid, total: pit_total}
+    end
+    for each pit_line in text.split(pit_clean, "\n")
+        set pit_line to text.replace(pit_line, "\r", "")
+        if trim(pit_line) is not "" then
+            set pit_total to pit_total + 1
+            set pit_entry to parse_import_line(pit_line)
+            if pit_entry is nothing then
+                set pit_invalid to pit_invalid + 1
+            else
+                append("pit_entries", pit_entry)
+            end
+        end
+    end
+    give back {entries: pit_entries, invalid: pit_invalid, total: pit_total}
+end
+to import_history(ih_target, ih_source, ih_limit)
+    if is_text(ih_target) is no or trim(ih_target) is "" then
+        give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: as_text(ih_source), target: as_text(ih_target), recovered: no, backup: "", error: "no history path given"}
+    end
+    if is_text(ih_source) is no or trim(ih_source) is "" then
+        give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: as_text(ih_source), target: ih_target, recovered: no, backup: "", error: "no import source path given"}
+    end
+    if paths_alias(ih_target, ih_source) then
+        give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: ih_source, target: ih_target, recovered: no, backup: "", error: "history and import source must be different files"}
+    end
+    if files.exists(ih_source) is no then
+        give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: ih_source, target: ih_target, recovered: no, backup: "", error: "import source not found: " + ih_source}
+    end
+    set ih_loaded to read_text_file_limited(ih_source, MAX_HISTORY_READ_BYTES)
+    if ih_loaded.ok is no then
+        give back {ok: no, imported: 0, invalid: 0, total: 0, existing: 0, count: 0, dropped: 0, limit: 0, source: ih_source, target: ih_target, recovered: no, backup: "", error: ih_loaded.error}
+    end
+    set ih_parsed to parse_import_text(ih_loaded.text)
+    if length(ih_parsed.entries) is 0 then
+        set ih_problem to "import source has no history entries"
+        if ih_parsed.invalid > 0 then
+            set ih_problem to "import source has no valid history entries: " + to_text(ih_parsed.invalid) + " invalid"
+        end
+        give back {ok: no, imported: 0, invalid: ih_parsed.invalid, total: ih_parsed.total, existing: 0, count: 0, dropped: 0, limit: 0, source: ih_source, target: ih_target, recovered: no, backup: "", error: ih_problem}
+    end
+    set ih_wanted_limit to as_clamp(as_number_or(ih_limit, DEFAULT_HISTORY_LIMIT), 0, MAX_HISTORY_LIMIT)
+    set ih_pid to current_pid()
+    set ih_lock_path to default_lock_path(ih_target)
+    if paths_alias(ih_target, ih_lock_path) then
+        give back {ok: no, imported: 0, invalid: ih_parsed.invalid, total: ih_parsed.total, existing: 0, count: 0, dropped: 0, limit: ih_wanted_limit, source: ih_source, target: ih_target, recovered: no, backup: "", error: "history and lock paths must be different files"}
+    end
+    set ih_acquired to acquire_lock(ih_lock_path, ih_pid)
+    if ih_acquired.ok is no then
+        give back {ok: no, imported: 0, invalid: ih_parsed.invalid, total: ih_parsed.total, existing: 0, count: 0, dropped: 0, limit: ih_wanted_limit, source: ih_source, target: ih_target, recovered: no, backup: "", error: ih_acquired.error}
+    end
+    set ih_recovered to no
+    set ih_existing_entries to []
+    if files.exists(ih_target) is yes or files.exists(ih_target + BACKUP_SUFFIX) is yes then
+        set ih_existing to recover_history(ih_target)
+        if ih_existing.ok is no then
+            release_lock(ih_lock_path, ih_pid)
+            give back {ok: no, imported: 0, invalid: ih_parsed.invalid, total: ih_parsed.total, existing: 0, count: 0, dropped: 0, limit: ih_wanted_limit, source: ih_source, target: ih_target, recovered: no, backup: "", error: ih_existing.error}
+        end
+        if ih_existing.restored is yes or ih_existing.recovered is yes then
+            set ih_recovered to yes
+        end
+        set ih_existing_entries to ih_existing.entries
+    end
+    set ih_existing_count to length(ih_existing_entries)
+    set ih_all to as_list_slice(ih_existing_entries, 0, ih_existing_count)
+    for each ih_entry in ih_parsed.entries
+        append("ih_all", ih_entry)
+    end
+    set ih_plan to history_plan(ih_all, ih_wanted_limit)
+    if ih_plan.ok is no then
+        release_lock(ih_lock_path, ih_pid)
+        give back {ok: no, imported: 0, invalid: ih_parsed.invalid, total: ih_parsed.total, existing: ih_existing_count, count: ih_existing_count, dropped: 0, limit: ih_wanted_limit, source: ih_source, target: ih_target, recovered: ih_recovered, backup: "", error: "import would exceed the " + to_text(MAX_STATE_FILE_BYTES) + " byte history limit"}
+    end
+    set ih_written to atomic_write(ih_target, ih_plan.content, "history")
+    if ih_written.ok is no then
+        release_lock(ih_lock_path, ih_pid)
+        give back {ok: no, imported: 0, invalid: ih_parsed.invalid, total: ih_parsed.total, existing: ih_existing_count, count: ih_existing_count, dropped: 0, limit: ih_wanted_limit, source: ih_source, target: ih_target, recovered: ih_recovered, backup: "", error: ih_written.error}
+    end
+    release_lock(ih_lock_path, ih_pid)
+    set ih_dropped to ih_existing_count + length(ih_parsed.entries) - length(ih_plan.entries)
+    if ih_dropped < 0 then
+        set ih_dropped to 0
+    end
+    give back {ok: yes, imported: length(ih_parsed.entries), invalid: ih_parsed.invalid, total: ih_parsed.total, existing: ih_existing_count, count: length(ih_plan.entries), dropped: ih_dropped, limit: ih_wanted_limit, source: ih_source, target: ih_target, recovered: ih_recovered, backup: ih_written.backup, error: nothing}
+end
 to flaky_names(fn_entries)
     set fn_seen to as_map_new()
     set fn_names to []
