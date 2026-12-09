@@ -30,7 +30,7 @@ module ApiTester
         give back ApiRunner.run_suite(rso_suite, rso_transport, rso_options, rso_sleeper)
     end
     to usage()
-        set us_lines to ["api_tester - run HTTP requests, format responses and check assertions", "", "Usage:", "  rb run src/api_tester.rb <suite.json> [options]", "  rb run src/api_tester.rb --url URL [options]", "", "Options:", "  --url URL              request a single URL with GET", "  --method METHOD        GET or POST (default GET)", "  --data BODY, -d BODY   request body for POST", "  --assert PATH OP VALUE add an assertion; repeatable", "  --json                 print the report as JSON", "  --format FORMAT        text, json, tap or junit (default text)", "  --output PATH, -o PATH write output (report or action) to PATH", "  --history PATH         append this run to a checksummed history", "  --history-limit N      keep the newest N history entries (default 200)", "  --repair-history       drop corrupt history lines before appending", "  --history-clear        remove all history entries and the backup copy", "  --history-summary      print history statistics without running", "  --baseline PATH        compare this run with a saved baseline", "  --update-baseline      save this run as the baseline after comparing",
+        set us_lines to ["api_tester - run HTTP requests, format responses and check assertions", "", "Usage:", "  rb run src/api_tester.rb <suite.json> [options]", "  rb run src/api_tester.rb --url URL [options]", "", "Options:", "  --url URL              request a single URL with GET", "  --method METHOD        GET or POST (default GET)", "  --data BODY, -d BODY   request body for POST", "  --assert PATH OP VALUE add an assertion; repeatable", "  --json                 print the report as JSON", "  --format FORMAT        text, json, tap or junit (default text)", "  --output PATH, -o PATH write output (report or action) to PATH", "  --history PATH         append this run to a checksummed history", "  --history-limit N      keep the newest N history entries (default 200)", "  --repair-history       drop corrupt history lines before appending", "  --history-clear        remove all history entries and the backup copy", "  --history-summary      print history statistics without running", "  --history-export       export history entries as JSONL (or JSON with --format json)", "  --history-verify       check history checksums and size limits without writing", "  --baseline PATH        compare this run with a saved baseline", "  --update-baseline      save this run as the baseline after comparing",
         "  --redact-urls          hide URL credentials, query values and fragments", "  --fail-on-regression   fail when --baseline reports a regression", "  --fail-on-baseline-change  fail when --baseline gains, loses or fixes requests", "  --retries N, --retry N retry failed requests up to N times", "  --retry-delay SECONDS  delay between retries (default 0)", "  --concurrency N, --workers N  bound the request batch size (default 1)", "  --max-requests N       run at most N selected requests", "  --filter TEXT          only run requests matching name or URL", "  --tag TAG              only run requests with this tag", "  --fail-fast            stop after the first failing request", "  --fail-empty           fail when no requests are selected", "  --dry-run              list the execution plan without requests", "  --list                 list suite requests without running", "  --quiet                print only the final result line", "  --version, -V          show the version", "  --help, -h             show this help", "", "Suite files are JSON objects with a name and a requests list.", "Each request has name, method, url, body, tags, retries, retry_delay", "and assertions fields.", "Assertion paths may be body, json, json.items[0].name or body.length.", "Operators include equals, not equals, contains, starts with, ends with,", "matches, not matches, in, not in, greater than, less than, length equals,", "empty, exists, type is and json equals.", "", "The Redblue network API returns only the response body, so status codes", "and headers cannot be inspected; see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."]
         give back join(us_lines, "\n")
     end
@@ -80,7 +80,7 @@ module ApiTester
         give back no
     end
     to parse_arguments(pa_arguments)
-        set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, history_limit: 200, history_limit_set: no, repair_history: no, history_clear: no, history_summary: no, baseline: nothing, update_baseline: no, fail_on_regression: no, fail_on_baseline_change: no, redact_urls: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, fail_empty: no, dry_run: no, filter: "", tag: "", max_requests: 0, list: no, quiet: no, error: nothing}
+        set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, history_limit: 200, history_limit_set: no, repair_history: no, history_clear: no, history_summary: no, history_export: no, history_verify: no, baseline: nothing, update_baseline: no, fail_on_regression: no, fail_on_baseline_change: no, redact_urls: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, fail_empty: no, dry_run: no, filter: "", tag: "", max_requests: 0, list: no, quiet: no, error: nothing}
         set pa_assertions to []
         set pa_i to 0
         set pa_end_options to no
@@ -133,6 +133,12 @@ module ApiTester
                 set pa_i to pa_i + 1
             else if pa_arg is "--history-summary" or pa_arg is "--history-report" then
                 set pa_result.history_summary to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--history-export" or pa_arg is "--export-history" then
+                set pa_result.history_export to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--history-verify" or pa_arg is "--verify-history" then
+                set pa_result.history_verify to yes
                 set pa_i to pa_i + 1
             else if pa_arg is "--dry-run" then
                 set pa_result.dry_run to yes
@@ -439,6 +445,30 @@ module ApiTester
             set pa_result.error to "use --history-summary without a suite file or --url."
             give back pa_result
         end
+        if pa_result.history_export is yes and pa_result.history is nothing then
+            set pa_result.error to "--history-export needs --history."
+            give back pa_result
+        end
+        if pa_result.history_verify is yes and pa_result.history is nothing then
+            set pa_result.error to "--history-verify needs --history."
+            give back pa_result
+        end
+        if pa_result.history_export is yes and (pa_result.suite_path is not nothing or pa_result.url is not nothing) then
+            set pa_result.error to "use --history-export without a suite file or --url."
+            give back pa_result
+        end
+        if pa_result.history_verify is yes and (pa_result.suite_path is not nothing or pa_result.url is not nothing) then
+            set pa_result.error to "use --history-verify without a suite file or --url."
+            give back pa_result
+        end
+        if pa_result.history_export is yes and (pa_result.history_summary is yes or pa_result.history_clear is yes or pa_result.repair_history is yes or pa_result.history_verify is yes) then
+            set pa_result.error to "use --history-export as the only history action."
+            give back pa_result
+        end
+        if pa_result.history_verify is yes and (pa_result.history_summary is yes or pa_result.history_clear is yes or pa_result.repair_history is yes) then
+            set pa_result.error to "use --history-verify as the only history action."
+            give back pa_result
+        end
         if pa_result.output is not nothing then
             if trim(to_text(pa_result.output)) is "" then
                 set pa_result.error to "--output needs a non-empty path."
@@ -458,10 +488,10 @@ module ApiTester
             end
         end
         set pa_repair_only to no
-        if pa_result.repair_history is yes and pa_result.history is not nothing and pa_result.suite_path is nothing and pa_result.url is nothing and pa_result.history_summary is no then
+        if pa_result.repair_history is yes and pa_result.history is not nothing and pa_result.suite_path is nothing and pa_result.url is nothing and pa_result.history_summary is no and pa_result.history_export is no and pa_result.history_verify is no then
             set pa_repair_only to yes
         end
-        if pa_result.suite_path is nothing and pa_result.url is nothing and pa_result.history_summary is no and pa_repair_only is no and pa_result.history_clear is no then
+        if pa_result.suite_path is nothing and pa_result.url is nothing and pa_result.history_summary is no and pa_repair_only is no and pa_result.history_clear is no and pa_result.history_export is no and pa_result.history_verify is no then
             set pa_result.error to "provide a suite file or --url."
             give back pa_result
         end
@@ -591,7 +621,7 @@ module ApiTester
         import ApiFormat
         import ApiRunner
         import ApiState
-        set rc_result to {ok: no, action: "none", text: nothing, report: nothing, error: nothing, warnings: [], comparison: nothing, output_path: nothing, output_saved: no, history_path: nothing, history_appended: no, history_repaired: 0, history_repair: nothing, history_cleared: 0, history_clear: nothing, history_summary: nothing, baseline_path: nothing, baseline_saved: no, baseline_recovery: nothing, regressed: no}
+        set rc_result to {ok: no, action: "none", text: nothing, report: nothing, error: nothing, warnings: [], comparison: nothing, output_path: nothing, output_saved: no, history_path: nothing, history_appended: no, history_repaired: 0, history_repair: nothing, history_cleared: 0, history_clear: nothing, history_summary: nothing, history_export: nothing, history_verify: nothing, baseline_path: nothing, baseline_saved: no, baseline_recovery: nothing, regressed: no}
         set rc_parsed to parse_arguments(rc_arguments)
         if rc_parsed.help is yes then
             set rc_result.ok to yes
@@ -673,6 +703,64 @@ module ApiTester
             else
                 set rc_result.text to ApiFormat.format_history_summary(rc_summary)
             end
+            set rc_result to action_output(rc_result, rc_parsed.output, rc_result.text)
+            give back rc_result
+        end
+        if rc_parsed.history_export is yes then
+            set rc_export_loaded to ApiState.load_history(rc_parsed.history)
+            if rc_export_loaded.ok is no then
+                set rc_result.error to rc_export_loaded.error
+                give back rc_result
+            end
+            set rc_export_entries to rc_export_loaded.entries
+            set rc_export_total to length(rc_export_entries)
+            set rc_export_limit to 0
+            if rc_parsed.history_limit_set is yes then
+                set rc_export_limit to rc_parsed.history_limit
+                if length(rc_export_entries) > rc_export_limit then
+                    set rc_export_entries to ApiState.as_list_slice(rc_export_entries, length(rc_export_entries) - rc_export_limit, rc_export_limit)
+                end
+            end
+            if rc_parsed.redact_urls is yes then
+                set rc_export_safe to []
+                for each rc_export_entry in rc_export_entries
+                    append("rc_export_safe", ApiState.redact_history_entry(rc_export_entry))
+                end
+                set rc_export_entries to rc_export_safe
+            end
+            set rc_export to {format: "jsonl", total_entries: rc_export_total, exported_entries: length(rc_export_entries), limit: rc_export_limit}
+            if rc_parsed.format is "json" then
+                set rc_export.format to "json"
+                set rc_result.text to json.stringify(rc_export_entries)
+            else
+                set rc_export_lines to []
+                for each rc_export_entry in rc_export_entries
+                    append("rc_export_lines", ApiState.encode_history_line(rc_export_entry))
+                end
+                if length(rc_export_lines) is 0 then
+                    set rc_result.text to ""
+                else
+                    set rc_result.text to join(rc_export_lines, "\n") + "\n"
+                end
+            end
+            set rc_result.ok to yes
+            set rc_result.action to "export-history"
+            set rc_result.history_path to rc_parsed.history
+            set rc_result.history_export to rc_export
+            set rc_result to action_output(rc_result, rc_parsed.output, rc_result.text)
+            give back rc_result
+        end
+        if rc_parsed.history_verify is yes then
+            set rc_verified to ApiState.verify_history(rc_parsed.history)
+            set rc_result.history_verify to rc_verified
+            set rc_result.history_path to rc_parsed.history
+            if rc_parsed.format is "json" then
+                set rc_result.text to json.stringify(rc_verified)
+            else
+                set rc_result.text to ApiFormat.format_history_verification(rc_verified)
+            end
+            set rc_result.action to "verify-history"
+            set rc_result.ok to rc_verified.ok
             set rc_result to action_output(rc_result, rc_parsed.output, rc_result.text)
             give back rc_result
         end

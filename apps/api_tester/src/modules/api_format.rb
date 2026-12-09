@@ -464,5 +464,21 @@ module ApiFormat
         end
         give back join(fh_lines, "\n")
     end
+    to format_history_verification(fv_verify)
+        set fv_state to "OK"
+        if af_record_get(fv_verify, "ok", no) is no then
+            set fv_state to "FAILED"
+        end
+        set fv_lines to ["History verification: " + fv_state]
+        set fv_lines to push(fv_lines, "Valid: " + to_text(af_record_get(fv_verify, "valid", 0)) + ", invalid: " + to_text(af_record_get(fv_verify, "invalid", 0)) + ", lines: " + to_text(af_record_get(fv_verify, "count", 0)) + ", bytes: " + to_text(af_record_get(fv_verify, "size", 0)))
+        if af_record_get(fv_verify, "fresh", no) is yes then
+            set fv_lines to push(fv_lines, "History file does not exist yet.")
+        end
+        set fv_error to af_record_get(fv_verify, "error", nothing)
+        if is_text(fv_error) and fv_error is not "" then
+            set fv_lines to push(fv_lines, "Error: " + sanitize_text(fv_error))
+        end
+        give back join(fv_lines, "\n")
+    end
     export all
 end

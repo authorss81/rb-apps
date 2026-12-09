@@ -31,6 +31,11 @@ bodies, and checks declarative assertions.
   `--history-clear` resets the active history and removes its `.bak` copy so a
   cleared file cannot be silently restored, and the list, history-summary,
   standalone repair, and clear actions all honor `--output`.
+  `--history-export` windows the newest entries with `--history-limit` and
+  writes canonical checksummed JSONL (or a JSON array with `--format json`)
+  that round-trips through the loader, while `--history-verify` checks
+  checksums, line sizes, and line counts without modifying the file. Both
+  actions honor `--redact-urls` and `--output`.
 - Detect flaky requests and regressions against a saved baseline using stable
   request keys, so reordering or inserting requests does not hide regressions.
   `--fail-on-regression` and `--fail-on-baseline-change` turn comparison results
@@ -77,6 +82,7 @@ apps/api_tester/
   tests/api_tester_hardening_edge_test.rbl  canonical-Redblue Slice 3 edge tests
   tests/api_tester_slice3_persistence_test.rbl  canonical-Redblue persistence, recovery, and CLI policy tests
   tests/api_tester_slice3_cli_completion_test.rbl  canonical-Redblue clear, output, schema, and redaction tests
+  tests/api_tester_slice3_history_export_verify_test.rbl  canonical-Redblue history export and read-only verification tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
@@ -107,6 +113,9 @@ rb run src/api_tester.rb --history history.jsonl --repair-history
 rb run src/api_tester.rb --history history.jsonl --history-clear
 rb run src/api_tester.rb --history history.jsonl --history-summary
 rb run src/api_tester.rb --history history.jsonl --history-summary --history-limit 20 --format json --output summary.json
+rb run src/api_tester.rb --history history.jsonl --history-export --history-limit 20 --output recent.jsonl
+rb run src/api_tester.rb --history history.jsonl --history-export --format json --redact-urls
+rb run src/api_tester.rb --history history.jsonl --history-verify
 rb run src/api_tester.rb suite.json --filter smoke --fail-empty
 rb run src/api_tester.rb suite.json --baseline baseline.json --update-baseline
 rb run src/api_tester.rb suite.json --baseline baseline.json

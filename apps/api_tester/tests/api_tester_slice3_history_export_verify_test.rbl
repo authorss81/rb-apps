@@ -1,0 +1,175 @@
+test "state: verify_history reports healthy corrupt oversized and missing files"
+    import ApiState
+    set path to "tests/.at_s3ev_verify.jsonl"
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "verify", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "verify", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 200)
+    files.write(path, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n")
+    set healthy to ApiState.verify_history(path)
+    expect healthy.ok to be yes
+    expect healthy.valid to be 2
+    expect healthy.invalid to be 0
+    expect healthy.count to be 2
+    expect healthy.oversized to be 0
+    expect healthy.too_many to be no
+    expect healthy.fresh to be no
+    expect healthy.size > 0 to be yes
+    files.write(path, ApiState.encode_history_line(first) + "\nbroken line\n" + ApiState.encode_history_line(second) + "\n")
+    set corrupt to ApiState.verify_history(path)
+    expect corrupt.ok to be no
+    expect corrupt.valid to be 2
+    expect corrupt.invalid to be 1
+    expect corrupt.count to be 3
+    expect contains(corrupt.error, "failed verification") to be yes
+    set oversized_line to text.pad("", 70000, "x")
+    files.write(path, ApiState.encode_history_line(first) + "\n" + oversized_line + "\n")
+    set oversized to ApiState.verify_history(path)
+    expect oversized.ok to be no
+    expect oversized.valid to be 1
+    expect oversized.invalid >= 1 to be yes
+    expect oversized.oversized to be 1
+    files.delete(path)
+    set missing to ApiState.verify_history(path)
+    expect missing.ok to be yes
+    expect missing.fresh to be yes
+    expect missing.valid to be 0
+    expect ApiState.verify_history("").ok to be no
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: redact_history_entry hides names and nested request names"
+    import ApiState
+    set entry to {version: 1, epoch: 10, name: "http://user:secret@example.test/x?token=abc#frag", requests: [{name: "http://user:secret@example.test/y?key=zzz", ok: yes}]}
+    set safe to ApiState.redact_history_entry(entry)
+    expect contains(to_text(safe.name), "secret") to be no
+    expect contains(to_text(safe.name), "token=abc") to be no
+    expect contains(to_text(safe.name), "token=REDACTED") to be yes
+    expect contains(to_text(safe.requests[0].name), "key=zzz") to be no
+    expect contains(to_text(safe.requests[0].name), "key=REDACTED") to be yes
+    expect contains(to_text(entry.name), "secret") to be yes
+end
+test "tester: history export writes JSON windows and round-trips JSONL"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ev_export.jsonl"
+    set out to "tests/.at_s3ev_export_out.jsonl"
+    set cleanup to [path, out, out + ".bak", out + ".tmp", path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "export", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "export", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 200)
+    set third to ApiState.history_entry({name: "export", requests: [{name: "gamma", ok: yes, passed: 1, failed: 0}], ok: yes}, 300)
+    files.write(path, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n" + ApiState.encode_history_line(third) + "\n")
+    set json_result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-export", "--history-limit", "2", "--format", "json"])
+    expect json_result.ok to be yes
+    expect json_result.action to be "export-history"
+    expect json_result.history_export.exported_entries to be 2
+    expect json_result.history_export.total_entries to be 3
+    expect json_result.history_export.limit to be 2
+    set parsed to json.parse(json_result.text)
+    expect length(parsed) to be 2
+    expect parsed[0].epoch to be 200
+    expect parsed[1].epoch to be 300
+    set jsonl_result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-export", "--history-limit", "2", "--output", out])
+    expect jsonl_result.ok to be yes
+    expect jsonl_result.action to be "export-history"
+    expect jsonl_result.output_saved to be yes
+    expect jsonl_result.history_export.format to be "jsonl"
+    set round_trip to ApiState.load_history(out)
+    expect round_trip.ok to be yes
+    expect round_trip.valid to be 2
+    expect round_trip.entries[0].epoch to be 200
+    expect round_trip.entries[1].epoch to be 300
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "tester: history export supports redaction and bounded empty exports"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ev_export_redact.jsonl"
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set leaky to {version: 1, epoch: 400, name: "http://user:secret@example.test/x?token=abc", requests: [{name: "http://user:secret@example.test/y?key=zzz", ok: yes}]}
+    files.write(path, ApiState.encode_history_line(leaky) + "\n")
+    set redacted to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-export", "--format", "json", "--redact-urls"])
+    expect redacted.ok to be yes
+    expect redacted.action to be "export-history"
+    expect contains(redacted.text, "secret") to be no
+    expect contains(redacted.text, "token=abc") to be no
+    expect contains(redacted.text, "key=zzz") to be no
+    expect contains(redacted.text, "REDACTED") to be yes
+    files.delete(path)
+    set empty to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-export"])
+    expect empty.ok to be yes
+    expect empty.history_export.exported_entries to be 0
+    expect empty.text is "" to be yes
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "tester: history verify is read-only and reports corrupt entries"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3ev_verify_cli.jsonl"
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set parsed to ApiTester.parse_arguments(["--history", path, "--history-verify"])
+    expect parsed.error is nothing to be yes
+    expect parsed.history_verify to be yes
+    expect contains(ApiTester.parse_arguments(["--history-verify"]).error, "needs --history") to be yes
+    expect contains(ApiTester.parse_arguments(["suite.json", "--history", path, "--history-verify"]).error, "without a suite") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", path, "--history-verify", "--history-summary"]).error, "only history action") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", path, "--history-export", "--history-verify"]).error, "only history action") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", path, "--history-export", "--history-clear"]).error, "only history action") to be yes
+    expect contains(ApiTester.usage(), "--history-verify") to be yes
+    expect contains(ApiTester.usage(), "--history-export") to be yes
+    set first to ApiState.history_entry({name: "verify", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    files.write(path, ApiState.encode_history_line(first) + "\nbroken line\n")
+    set before to files.read(path)
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-verify"])
+    expect result.action to be "verify-history"
+    expect result.ok to be no
+    expect result.history_verify.valid to be 1
+    expect result.history_verify.invalid to be 1
+    expect contains(result.text, "History verification: FAILED") to be yes
+    expect files.read(path) to be before
+    set json_result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-verify", "--format", "json"])
+    expect json_result.ok to be no
+    set parsed_json to json.parse(json_result.text)
+    expect parsed_json.invalid to be 1
+    expect parsed_json.valid to be 1
+    files.write(path, ApiState.encode_history_line(first) + "\n")
+    set healthy to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-verify"])
+    expect healthy.ok to be yes
+    expect healthy.history_verify.valid to be 1
+    expect contains(healthy.text, "History verification: OK") to be yes
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end

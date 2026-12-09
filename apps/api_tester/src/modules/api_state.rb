@@ -700,6 +700,13 @@ to redact_history_summary(rhs_summary)
     end
     give back rhs_out
 end
+to redact_history_entry(rhe_entry)
+    if is_record(rhe_entry) is no then
+        give back rhe_entry
+    end
+    set rhe_out to json.parse(json.stringify(rhe_entry))
+    give back redact_request_like(rhe_out)
+end
 to request_identity(ri_entry, ri_index)
     set ri_request to as_record_get(ri_entry, "request", {})
     set ri_id to as_text(as_record_get(ri_entry, "id", ""))
@@ -875,6 +882,30 @@ to parse_history_text(pht_text)
         end
     end
     give back {entries: pht_entries, invalid: pht_invalid, valid: length(pht_entries)}
+end
+to verify_history(vh_path)
+    if is_text(vh_path) is no then
+        give back {ok: no, valid: 0, invalid: 0, count: 0, size: 0, oversized: 0, too_many: no, fresh: no, error: "no history path given"}
+    end
+    if trim(vh_path) is "" then
+        give back {ok: no, valid: 0, invalid: 0, count: 0, size: 0, oversized: 0, too_many: no, fresh: no, error: "no history path given"}
+    end
+    if files.exists(vh_path) is no then
+        give back {ok: yes, valid: 0, invalid: 0, count: 0, size: 0, oversized: 0, too_many: no, fresh: yes, error: nothing}
+    end
+    set vh_loaded to read_text_file_limited(vh_path, MAX_HISTORY_READ_BYTES)
+    if vh_loaded.ok is no then
+        give back {ok: no, valid: 0, invalid: 0, count: 0, size: 0, oversized: 0, too_many: no, fresh: no, error: vh_loaded.error}
+    end
+    set vh_stats to history_text_stats(vh_loaded.text)
+    set vh_parsed to parse_history_text(vh_loaded.text)
+    set vh_ok to yes
+    set vh_error to nothing
+    if vh_parsed.invalid > 0 or vh_stats.oversized > 0 or vh_stats.too_many is yes then
+        set vh_ok to no
+        set vh_error to "history failed verification: " + to_text(vh_parsed.invalid) + " invalid line(s), " + to_text(vh_stats.oversized) + " oversized line(s), " + to_text(vh_stats.count) + " total line(s)"
+    end
+    give back {ok: vh_ok, valid: vh_parsed.valid, invalid: vh_parsed.invalid, count: vh_stats.count, size: length(bytes.from_text(vh_loaded.text)), oversized: vh_stats.oversized, too_many: vh_stats.too_many, fresh: no, error: vh_error}
 end
 to history_snapshot(hs_path)
     if is_text(hs_path) is no then

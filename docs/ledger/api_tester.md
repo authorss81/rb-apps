@@ -100,3 +100,16 @@ hashing, time, and file APIs and add no new `[BLOCKED_BY_CORE]` entries. The
 durability, concurrency, locking, canonical-file-identity, numeric-precision,
 pre-read-size, process-liveness, and exit-status limits recorded as API-003
 through API-011 still apply.
+
+The Slice 3 export/verify pass added a read-only `--history-verify` action that
+reports valid, invalid, oversized, and total line counts plus byte size without
+rewriting the file, and a `--history-export` action that windows the newest
+entries with `--history-limit`, supports `--redact-urls`, and emits canonical
+checksummed JSONL (or a JSON array with `--format json`) that round-trips
+through the history loader. Both actions honor `--output` and are mutually
+exclusive with each other and the clear, summary, and repair actions. These use
+only existing Redblue text, record, list, JSON, hashing, time, regular
+expression, and file APIs and add no new `[BLOCKED_BY_CORE]` entries. The
+durability, concurrency, locking, canonical-file-identity, numeric-precision,
+pre-read-size, process-liveness, and exit-status limits recorded as API-003
+through API-011 still apply.
