@@ -19,23 +19,32 @@ workbook format.
   truncation, and control-character sanitizing (including ESC/C0/C1 bytes).
 - CSV import/export with quoting for commas, quotes, and newlines, plus an
   option to export formulas instead of computed values. Text values that begin
-  with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR, LF) are
-  neutralized on export to reduce CSV formula-injection risk. Imports strip a
-  UTF-8 BOM, tolerate CRLF rows, and reject payloads above the size cap before
-  parsing.
+  with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR, LF) after
+  optional leading whitespace are neutralized on export to reduce CSV
+  formula-injection risk. Imports strip a UTF-8 BOM, tolerate CRLF rows, and
+  reject payloads above the size cap before parsing.
 - CLI validation rejects conflicting inputs, including a CSV path combined with
-  `--load`, `--recover` without `--load`, `--backup` without `--save`, and
-  input/save/export paths that alias the same file after normalization.
+  `--load`, `--recover` without `--load`, `--backup` without `--save`,
+  `--expect-integrity` without `--save`, and input/save/export paths that alias
+  the same file after normalization. `--` ends option parsing so paths that
+  begin with `-` remain usable, and `--width`/`--height` reject non-integer or
+  non-positive values instead of silently falling back.
+- `--verify` validates a workbook or CSV, prints dimensions, used range, cell
+  count, and (for workbooks) the integrity hash, then exits without writing.
+- Optimistic concurrency: `--expect-integrity HASH` refuses to save when the
+  target workbook changed since it was loaded, and the same check is available
+  through `save_workbook_checked` and `save_workbook_locked`.
 - Numeric literals and arithmetic that overflow the core numeric range become
   `#NUM!` instead of crashing evaluation; division or modulo by zero becomes
   `#DIV/0!`, and absurd `ROUND` digit counts are clamped.
 - Native JSON workbooks with formula-preserving inputs, deterministic cell
   ordering, a SHA-256 integrity hash for corruption detection (not tamper
   resistance), atomic replacement, backups, and corruption recovery.
-- Single-writer locking with live-owner detection and stale-lock reclamation,
-  so concurrent saves cannot silently overwrite each other.
-- Line-oriented TUI for navigation, editing, importing, exporting, and
-  rendering.
+- Single-writer locking with live-owner detection, stale-lock reclamation, and
+  session-token release verification, so concurrent saves cannot silently
+  overwrite each other and a process cannot delete a lock it no longer owns.
+- Line-oriented TUI for navigation, editing, workbook save/load/recover,
+  CSV import/export, and rendering.
 
 ## Layout
 
@@ -55,6 +64,10 @@ workbook format.
   and division-by-zero errors, oversized references, bare-range values,
   newline injection, export area caps, stale/oversized/special lock paths, and
   long dependency chains.
+- `tests/spreadsheet_slice3_persistence_test.rbl` — persistence and
+  concurrency hardening coverage for integrity validation, optimistic saves,
+  session-token lock release, recovery integrity, `--verify`, end-of-options
+  parsing, TUI workbook commands, and whitespace-prefixed CSV injection.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
@@ -68,6 +81,8 @@ rb run src/main.rb data.csv --interactive
 rb run src/main.rb --set 'A1=5' --set 'A2=6' --set 'A3==SUM(A1:A2)' --export out.csv
 rb run src/main.rb data.csv --set 'C2==A2*B2' --save book.json --backup
 rb run src/main.rb --load book.json --recover --export out.csv
+rb run src/main.rb --load book.json --verify
+rb run src/main.rb --load book.json --save next.json --expect-integrity 'sha256:...'
 ```
 
 ## CLI options
@@ -81,8 +96,11 @@ rb run src/main.rb --load book.json --recover --export out.csv
 | `--save FILE` | Save a native workbook atomically. |
 | `--backup` | Keep the previous workbook as `FILE.bak` when saving. |
 | `--recover` | Quarantine a corrupt workbook and restore it from `FILE.bak`. |
+| `--expect-integrity H` | Refuse to save unless the workbook hash still matches `H`. |
+| `--verify` | Validate the input and print a summary without writing. |
 | `--width N` | Number of columns to render (default 6). |
 | `--height N` | Number of rows to render (default 10). |
+| `--` | Treat all remaining arguments as paths. |
 | `--version`, `-V` | Show the spreadsheet version. |
 | `--help`, `-h` | Show usage. |
 
@@ -107,7 +125,16 @@ limits. Native saves take a `FILE.lock` file containing the process id,
 session, and timestamp. A lock held by a live process is never stolen, but
 locks with an ancient epoch, dead owners, unreadable payloads, or payloads
 larger than `MAX_LOCK_BYTES` are reclaimed automatically. The lock is always
-released after the save, even when writing fails.
+released after the save, even when writing fails, and release verifies the
+recorded session token so a process cannot delete a lock that a replacement
+owner created.
+
+Loads expose the workbook integrity hash. Passing that hash back through
+`--expect-integrity` (or the `expected_integrity` save option) implements
+optimistic concurrency: if another writer changed the file between load and
+save, the save is refused with a conflict instead of overwriting newer data.
+Malformed integrity fields are classified as `integrity` failures, and
+workbook reads compute the same hash as the writer.
 
 ## Formulas
 
@@ -139,6 +166,9 @@ move up|down|left|right N   move N cells
 goto A1                     jump to a reference
 set VALUE                   set the selected cell
 clear                       clear the selected cell
+load FILE                   load a native workbook
+recover FILE                quarantine a corrupt workbook and restore its backup
+save FILE [backup]          save a native workbook atomically
 import FILE                 replace the sheet from CSV
 export FILE                 write the sheet to CSV
 render                      show the current grid

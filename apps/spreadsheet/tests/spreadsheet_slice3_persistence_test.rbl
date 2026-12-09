@@ -1,0 +1,264 @@
+test "persistence: integrity hashes are validated and exposed on load"
+    import Spreadsheet
+    set good to "sha256:" + text.pad("", 64, "a")
+    expect Spreadsheet.workbook_integrity_format_ok(good) to be yes
+    expect Spreadsheet.workbook_integrity_format_ok("md5:" + text.pad("", 64, "a")) to be no
+    expect Spreadsheet.workbook_integrity_format_ok("sha256:" + text.pad("", 63, "a")) to be no
+    expect Spreadsheet.workbook_integrity_format_ok("sha256:" + text.pad("", 64, "A")) to be no
+    expect Spreadsheet.workbook_integrity_format_ok("sha256:" + text.pad("", 63, "a") + "g") to be no
+    expect Spreadsheet.workbook_integrity_format_ok(nothing) to be no
+
+    set path to "tests/.spreadsheet_slice3_integrity.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(3, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "1")
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "=A1+1")
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set loaded to Spreadsheet.load_workbook(path)
+    expect loaded.ok to be yes
+    expect loaded.integrity to be Spreadsheet.workbook_payload(sheet).integrity
+    set raw to Spreadsheet.workbook_read_integrity(path)
+    expect raw.ok to be yes
+    expect raw.integrity to be loaded.integrity
+    files.write(path, json.stringify({format: "spreadsheet-workbook", version: 1, name: "S", rows: 2, cols: 2, cells: [], integrity: "sha256:deadbeef"}))
+    set malformed to Spreadsheet.load_workbook(path)
+    expect malformed.ok to be no
+    expect malformed.kind to be "integrity"
+    expect contains(malformed.error, "malformed") to be yes
+    files.delete(path)
+end
+
+test "persistence: checked saves detect a changed workbook and preserve the new file"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice3_checked.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set first to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1")
+    expect Spreadsheet.save_workbook(first, path).ok to be yes
+    set first_integrity to Spreadsheet.load_workbook(path).integrity
+
+    set second to Spreadsheet.set_cell(first, "A1", "2")
+    set checked to Spreadsheet.save_workbook_checked(second, path, first_integrity)
+    expect checked.ok to be yes
+    expect checked.conflict to be no
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 2
+
+    set conflict to Spreadsheet.save_workbook_checked(Spreadsheet.set_cell(first, "A1", "3"), path, first_integrity)
+    expect conflict.ok to be no
+    expect conflict.conflict to be yes
+    expect contains(conflict.error, "changed since it was loaded") to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 2
+
+    set missing to Spreadsheet.save_workbook_checked(first, "tests/.spreadsheet_slice3_missing.json", first_integrity)
+    expect missing.ok to be no
+    expect missing.conflict to be yes
+    expect files.exists("tests/.spreadsheet_slice3_missing.json") to be no
+
+    set unchecked to Spreadsheet.save_workbook_checked(first, path, nothing)
+    expect unchecked.ok to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 1
+    files.delete(path)
+end
+
+test "concurrency: locked saves honor an expected integrity and always release"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice3_locked_expected.json"
+    set lock_path to Spreadsheet.default_workbook_lock_path(path)
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1")
+    expect Spreadsheet.save_workbook(first, path).ok to be yes
+    set expected to Spreadsheet.load_workbook(path).integrity
+
+    set accepted to Spreadsheet.save_workbook_locked(Spreadsheet.set_cell(first, "A1", "2"), path, {expected_integrity: expected})
+    expect accepted.ok to be yes
+    expect accepted.conflict to be no
+    expect accepted.released to be yes
+    expect files.exists(lock_path) to be no
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 2
+
+    set refused to Spreadsheet.save_workbook_locked(Spreadsheet.set_cell(first, "A1", "3"), path, {expected_integrity: expected})
+    expect refused.ok to be no
+    expect refused.conflict to be yes
+    expect refused.released to be yes
+    expect files.exists(lock_path) to be no
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 2
+    files.delete(path)
+end
+
+test "concurrency: lock release requires the matching session token"
+    import Spreadsheet
+    set lock_path to "tests/.spreadsheet_slice3_token.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to Spreadsheet.workbook_pid()
+    set acquired to Spreadsheet.acquire_workbook_lock(lock_path, pid, "token-one")
+    expect acquired.ok to be yes
+    set wrong to Spreadsheet.release_workbook_lock_token(lock_path, pid, "token-two")
+    expect wrong.ok to be no
+    expect contains(wrong.error, "session") to be yes
+    expect files.exists(lock_path) to be yes
+    set right to Spreadsheet.release_workbook_lock_token(lock_path, pid, "token-one")
+    expect right.ok to be yes
+    expect files.exists(lock_path) to be no
+    expect Spreadsheet.release_workbook_lock_token(lock_path, pid, "token-one").ok to be yes
+end
+
+test "recovery: recovered workbooks expose the backup integrity"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice3_recovery_integrity.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "11")
+    expect Spreadsheet.save_workbook(first, path).ok to be yes
+    set first_integrity to Spreadsheet.load_workbook(path).integrity
+    expect Spreadsheet.save_workbook_with_backup(Spreadsheet.set_cell(first, "A1", "22"), path).ok to be yes
+    files.write(path, "{corrupt")
+    set recovered to Spreadsheet.load_workbook_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.integrity to be first_integrity
+    expect Spreadsheet.get_value(recovered.sheet, "A1") to be 11
+    files.delete(recovered.quarantine)
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "cli: verify describes workbook and csv inputs without writing"
+    import Spreadsheet
+    set book_path to "tests/.spreadsheet_slice3_verify.json"
+    set csv_path to "tests/.spreadsheet_slice3_verify.csv"
+    for each candidate in [book_path, csv_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set sheet to Spreadsheet.create_sheet(4, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "1")
+    set sheet to Spreadsheet.set_cell(sheet, "C4", "=A1+1")
+    expect Spreadsheet.save_workbook(sheet, book_path).ok to be yes
+    set workbook_verify to Spreadsheet.verify_workbook_file(book_path)
+    expect workbook_verify.ok to be yes
+    expect workbook_verify.rows to be 4
+    expect workbook_verify.cols to be 3
+    expect workbook_verify.cells to be 2
+    expect workbook_verify.used_rows to be 4
+    expect workbook_verify.used_cols to be 3
+    expect workbook_verify.integrity to be Spreadsheet.load_workbook(book_path).integrity
+
+    files.write(csv_path, "name,qty\nwidget,2\n")
+    set csv_verify to Spreadsheet.verify_csv_file(csv_path)
+    expect csv_verify.ok to be yes
+    expect csv_verify.cells to be 4
+    expect csv_verify.used_rows to be 2
+    expect csv_verify.used_cols to be 2
+    expect csv_verify.integrity to be ""
+    expect Spreadsheet.verify_csv_file("tests/.spreadsheet_slice3_absent.csv").kind to be "missing"
+    expect Spreadsheet.verify_workbook_file("tests/.spreadsheet_slice3_absent.json").kind to be "missing"
+    for each candidate in [book_path, csv_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "cli: verify expectations and end-of-options parsing are complete"
+    import Spreadsheet
+    set verify_only to Spreadsheet.parse_arguments(["--verify"])
+    expect verify_only.error to be "--verify requires a CSV path or --load file."
+    set verify_csv to Spreadsheet.parse_arguments(["data.csv", "--verify"])
+    expect verify_csv.error is nothing to be yes
+    expect verify_csv.verify to be yes
+    set verify_book to Spreadsheet.parse_arguments(["--load", "book.json", "--verify"])
+    expect verify_book.error is nothing to be yes
+    expect verify_book.verify to be yes
+    set expected to Spreadsheet.parse_arguments(["--load", "book.json", "--save", "next.json", "--expect-integrity", "sha256:abc"])
+    expect expected.error is nothing to be yes
+    expect expected.expect_integrity to be "sha256:abc"
+    set inline_expected to Spreadsheet.parse_arguments(["--save", "next.json", "--expect-integrity=sha256:def"])
+    expect inline_expected.expect_integrity to be "sha256:def"
+    expect Spreadsheet.parse_arguments(["--expect-integrity"]).error to be "--expect-integrity needs a hash."
+    expect Spreadsheet.parse_arguments(["--expect-integrity", "x"]).error to be "--expect-integrity requires --save."
+    expect Spreadsheet.parse_arguments(["--width", "abc"]).error to be "--width must be a positive integer."
+    expect Spreadsheet.parse_arguments(["--height=0"]).error to be "--height must be a positive integer."
+    set dash to Spreadsheet.parse_arguments(["--", "-data.csv"])
+    expect dash.error is nothing to be yes
+    expect dash.path to be "-data.csv"
+    expect Spreadsheet.parse_arguments(["--", "a.csv", "b.csv"]).error to be "Unexpected argument: b.csv"
+end
+
+test "tui: save load and recover commands persist and restore workbooks"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice3_tui.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to Spreadsheet.initial_state(Spreadsheet.empty_sheet())
+    set state to Spreadsheet.apply_command(state, "set 5")
+    set state to Spreadsheet.apply_command(state, "save " + path)
+    expect files.exists(path) to be yes
+    expect contains(state.message, "Saved") to be yes
+
+    set state to Spreadsheet.apply_command(state, "goto B2")
+    set state to Spreadsheet.apply_command(state, "set from-memory")
+    set state to Spreadsheet.apply_command(state, "save " + path + " backup")
+    expect files.exists(backup) to be yes
+    expect contains(state.message, "backup") to be yes
+    set state to Spreadsheet.apply_command(state, "set changed")
+    set state to Spreadsheet.apply_command(state, "load " + path)
+    expect Spreadsheet.get_value(state.sheet, "B2") to be "from-memory"
+    expect contains(state.message, "Loaded") to be yes
+
+    files.write(path, "{broken")
+    set state to Spreadsheet.apply_command(state, "recover " + path)
+    expect Spreadsheet.get_value(state.sheet, "A1") to be 5
+    expect Spreadsheet.has_cell(state.sheet, "B2") to be no
+    expect contains(state.message, "Recovered") to be yes
+    set failed to Spreadsheet.apply_command(state, "load tests/.spreadsheet_slice3_absent.json")
+    expect contains(failed.message, "Load failed") to be yes
+    set missing_save to Spreadsheet.apply_command(state, "save")
+    expect contains(missing_save.message, "save needs") to be yes
+    set missing_load to Spreadsheet.apply_command(state, "load")
+    expect contains(missing_load.message, "load needs") to be yes
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    for each name in path.list("tests")
+        if starts_with(name, ".spreadsheet_slice3_tui.json.corrupt") then
+            files.delete("tests/" + name)
+        end
+    end
+end
+
+test "csv: whitespace-prefixed formula text is neutralized"
+    import Spreadsheet
+    expect Spreadsheet.csv_neutralize_text("   =1+1") to be "'   =1+1"
+    expect Spreadsheet.csv_neutralize_text("  @SUM(1)") to be "'  @SUM(1)"
+    expect Spreadsheet.csv_neutralize_text("   hello") to be "   hello"
+    set sheet to Spreadsheet.create_sheet(2, 1)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "   +danger")
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "   plain")
+    set exported to Spreadsheet.export_csv_options(sheet, {formulas: yes})
+    expect contains(exported, "'   +danger") to be yes
+    expect contains(exported, "   plain") to be yes
+end

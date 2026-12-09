@@ -2256,6 +2256,13 @@ module Spreadsheet
         if v71a_first is "\t" or v71a_first is "\r" or v71a_first is "\n" then
             give back yes
         end
+        set v71a_stripped to trim(v71a_text)
+        if v71a_stripped is not "" and v71a_stripped is not v71a_text then
+            set v71a_stripped_first to text.slice(v71a_stripped, 0, 1)
+            if v71a_stripped_first is "=" or v71a_stripped_first is "+" or v71a_stripped_first is "-" or v71a_stripped_first is "@" then
+                give back yes
+            end
+        end
         give back no
     end
 
@@ -2615,6 +2622,64 @@ module Spreadsheet
         give back "sha256:" + hash.sha256(json.stringify(win_core))
     end
 
+    to workbook_integrity_format_ok(wif_value)
+        if is_text(wif_value) is no then
+            give back no
+        end
+        if starts_with(wif_value, "sha256:") is no then
+            give back no
+        end
+        set wif_hex to text.slice(wif_value, 7, length(wif_value) - 7)
+        if length(wif_hex) is not 64 then
+            give back no
+        end
+        set wif_i to 0
+        while wif_i < length(wif_hex)
+            if text.index_of("0123456789abcdef", text.slice(wif_hex, wif_i, 1)) is nothing then
+                give back no
+            end
+            set wif_i to wif_i + 1
+        end
+        give back yes
+    end
+
+    to workbook_read_integrity(wri_file_path)
+        if workbook_blank(wri_file_path) then
+            give back {ok: no, integrity: "", error: "no workbook path given"}
+        end
+        if files.exists(wri_file_path) is no then
+            give back {ok: no, integrity: "", error: "workbook not found: " + wri_file_path}
+        end
+        if workbook_path_is_directory(wri_file_path) is yes then
+            give back {ok: no, integrity: "", error: "cannot read workbook: path is a directory"}
+        end
+        if workbook_path_is_special(wri_file_path) is yes then
+            give back {ok: no, integrity: "", error: "cannot read workbook: path is not a regular file"}
+        end
+        set wri_read to workbook_read_bounded(wri_file_path, MAX_WORKBOOK_BYTES)
+        if wri_read.ok is no then
+            give back {ok: no, integrity: "", error: "cannot read workbook: " + wri_read.error}
+        end
+        set wri_body to wri_read.text
+        set wri_bom to bytes.text([239, 187, 191])
+        if starts_with(wri_body, wri_bom) then
+            set wri_body to text.slice(wri_body, 1, length(wri_body) - 1)
+        end
+        set wri_raw to nothing
+        try
+            set wri_raw to json.parse(wri_body)
+        catch error
+            give back {ok: no, integrity: "", error: "cannot parse workbook: malformed JSON"}
+        end
+        if is_record(wri_raw) is no then
+            give back {ok: no, integrity: "", error: "cannot read workbook: payload is not an object"}
+        end
+        if workbook_integrity_format_ok(wri_raw.integrity) is no then
+            give back {ok: no, integrity: "", error: "cannot read workbook: integrity hash is malformed"}
+        end
+        give back {ok: yes, integrity: wri_raw.integrity, error: ""}
+    end
+
     to workbook_payload(wpl_sheet)
         set wpl_core to workbook_core(wpl_sheet)
         give back {format: wpl_core.format, version: wpl_core.version, name: wpl_core.name, rows: wpl_core.rows, cols: wpl_core.cols, cells: wpl_core.cells, integrity: workbook_integrity(wpl_core)}
@@ -2710,6 +2775,9 @@ module Spreadsheet
         end
         set wsh_cells to sort(wsh_cells, "col")
         set wsh_cells to sort(wsh_cells, "row")
+        if workbook_integrity_format_ok(wsh_raw.integrity) is no then
+            give back {ok: no, kind: "integrity", sheet: nothing, error: "workbook integrity hash is malformed"}
+        end
         set wsh_core to {format: wsh_raw.format, version: wsh_raw.version, name: wsh_raw.name, rows: wsh_raw.rows, cols: wsh_raw.cols, cells: wsh_cells}
         if workbook_integrity(wsh_core) is not wsh_raw.integrity then
             give back {ok: no, kind: "integrity", sheet: nothing, error: "workbook integrity does not match"}
@@ -2720,7 +2788,7 @@ module Spreadsheet
             set wsh_sheet to store_input(wsh_sheet, position_to_ref(wsh_cell.row, wsh_cell.col), wsh_cell.input)
         end
         set wsh_sheet to recalculate(wsh_sheet)
-        give back {ok: yes, kind: "", sheet: wsh_sheet, error: ""}
+        give back {ok: yes, kind: "", sheet: wsh_sheet, integrity: wsh_raw.integrity, error: ""}
     end
 
     to save_workbook(svw_sheet, svw_file_path)
@@ -2735,6 +2803,24 @@ module Spreadsheet
             give back {ok: no, path: "", backup: "", error: "cannot save workbook: " + svw_written.error}
         end
         give back {ok: yes, path: svw_file_path, backup: "", error: ""}
+    end
+
+    to save_workbook_checked(swc_sheet, swc_file_path, swc_expected)
+        if swc_expected is nothing or workbook_blank(to_text(swc_expected)) then
+            give back save_workbook(swc_sheet, swc_file_path)
+        end
+        set swc_current to workbook_read_integrity(swc_file_path)
+        if swc_current.ok is no then
+            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save workbook: " + swc_current.error}
+        end
+        if swc_current.integrity is not swc_expected then
+            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save workbook: the file changed since it was loaded"}
+        end
+        set swc_saved to save_workbook(swc_sheet, swc_file_path)
+        if swc_saved.ok is no then
+            give back {ok: no, path: "", backup: "", conflict: no, error: swc_saved.error}
+        end
+        give back {ok: yes, path: swc_saved.path, backup: "", conflict: no, error: ""}
     end
 
     to load_workbook(lwb_file_path)
@@ -2772,7 +2858,7 @@ module Spreadsheet
         if lwb_shaped.ok is no then
             give back {ok: no, kind: lwb_shaped.kind, sheet: nothing, error: "cannot read workbook: " + lwb_shaped.error}
         end
-        give back {ok: yes, kind: "", sheet: lwb_shaped.sheet, error: ""}
+        give back {ok: yes, kind: "", sheet: lwb_shaped.sheet, integrity: lwb_shaped.integrity, error: ""}
     end
 
     to backup_workbook_file(bwf_file_path)
@@ -2876,7 +2962,7 @@ module Spreadsheet
         set lwr_primary to load_workbook(lwr_file_path)
         set lwr_backup_path to lwr_file_path + WORKBOOK_BACKUP_SUFFIX
         if lwr_primary.ok is yes then
-            give back {ok: yes, sheet: lwr_primary.sheet, recovered: no, source: "primary", quarantine: "", backup: "", kind: "", error: ""}
+            give back {ok: yes, sheet: lwr_primary.sheet, recovered: no, source: "primary", quarantine: "", backup: "", kind: "", integrity: lwr_primary.integrity, error: ""}
         end
         if lwr_primary.kind is "missing" then
             if files.exists(lwr_backup_path) is yes then
@@ -2884,7 +2970,7 @@ module Spreadsheet
                 if lwr_backup.ok is yes then
                     set lwr_restored to save_workbook(lwr_backup.sheet, lwr_file_path)
                     if lwr_restored.ok is yes then
-                        give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error}
+                        give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, integrity: lwr_backup.integrity, error: lwr_primary.error}
                     end
                     give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: "recovered a backup but cannot restore the workbook: " + lwr_restored.error}
                 end
@@ -2902,7 +2988,7 @@ module Spreadsheet
         if lwr_backup.ok is yes then
             set lwr_restored to save_workbook(lwr_backup.sheet, lwr_file_path)
             if lwr_restored.ok is yes then
-                give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error}
+                give back {ok: yes, sheet: lwr_backup.sheet, recovered: yes, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, integrity: lwr_backup.integrity, error: lwr_primary.error}
             end
             give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: lwr_quarantine, backup: lwr_backup_path, kind: lwr_primary.kind, error: "recovered a backup but cannot restore the workbook: " + lwr_restored.error}
         end
@@ -3043,34 +3129,43 @@ module Spreadsheet
         give back {ok: yes, acquired: yes, stale: awl_stale, owner: awl_payload, error: ""}
     end
 
-    to release_workbook_lock(rlk_file_path, rlk_pid)
-        if workbook_blank(rlk_file_path) then
+    to release_workbook_lock_token(rlt_file_path, rlt_pid, rlt_session)
+        if workbook_blank(rlt_file_path) then
             give back {ok: no, error: "no lock path given"}
         end
-        if files.exists(rlk_file_path) is no then
+        if files.exists(rlt_file_path) is no then
             give back {ok: yes, error: ""}
         end
-        if workbook_path_is_directory(rlk_file_path) is yes then
-            give back {ok: no, error: "cannot remove lock " + rlk_file_path + ": path is a directory"}
+        if workbook_path_is_directory(rlt_file_path) is yes then
+            give back {ok: no, error: "cannot remove lock " + rlt_file_path + ": path is a directory"}
         end
-        if workbook_path_is_special(rlk_file_path) is yes then
-            give back {ok: no, error: "cannot remove lock " + rlk_file_path + ": path is not a regular file"}
+        if workbook_path_is_special(rlt_file_path) is yes then
+            give back {ok: no, error: "cannot remove lock " + rlt_file_path + ": path is not a regular file"}
         end
-        set rlk_current to read_workbook_lock(rlk_file_path)
-        if rlk_current.ok is yes then
-            set rlk_owner_pid to number_or_nothing(rlk_current.owner.pid)
-            if rlk_owner_pid is not nothing then
-                if rlk_owner_pid > 0 and rlk_owner_pid is not rlk_pid then
-                    give back {ok: no, error: "lock is owned by pid " + to_text(rlk_owner_pid)}
+        set rlt_current to read_workbook_lock(rlt_file_path)
+        if rlt_current.ok is yes then
+            set rlt_owner_pid to number_or_nothing(rlt_current.owner.pid)
+            if rlt_owner_pid is not nothing then
+                if rlt_owner_pid > 0 and rlt_owner_pid is not rlt_pid then
+                    give back {ok: no, error: "lock is owned by pid " + to_text(rlt_owner_pid)}
+                end
+            end
+            if rlt_session is not nothing and is_text(rlt_current.owner.session) then
+                if rlt_current.owner.session is not to_text(rlt_session) then
+                    give back {ok: no, error: "lock session does not match the current owner"}
                 end
             end
         end
         try
-            files.delete(rlk_file_path)
-        catch error of Error rlk_problem
-            give back {ok: no, error: "cannot remove lock " + rlk_file_path + ": " + to_text(rlk_problem.message)}
+            files.delete(rlt_file_path)
+        catch error of Error rlt_problem
+            give back {ok: no, error: "cannot remove lock " + rlt_file_path + ": " + to_text(rlt_problem.message)}
         end
         give back {ok: yes, error: ""}
+    end
+
+    to release_workbook_lock(rlk_file_path, rlk_pid)
+        give back release_workbook_lock_token(rlk_file_path, rlk_pid, nothing)
     end
 
     to save_workbook_locked(swl_sheet, swl_file_path, swl_options)
@@ -3079,14 +3174,29 @@ module Spreadsheet
             set swl_opts to {}
         end
         if workbook_blank(swl_file_path) then
-            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, error: "no workbook path given"}
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "no workbook path given"}
         end
         set swl_lock_path to default_workbook_lock_path(swl_file_path)
         set swl_pid to workbook_pid()
         set swl_session to to_text(swl_pid) + "-" + to_text(time.now().seconds)
         set swl_acquired to acquire_workbook_lock(swl_lock_path, swl_pid, swl_session)
         if swl_acquired.ok is no then
-            give back {ok: no, locked: no, path: "", backup: "", lock_path: swl_lock_path, owner: swl_acquired.owner, released: no, error: swl_acquired.error}
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: swl_lock_path, owner: swl_acquired.owner, released: no, conflict: no, error: swl_acquired.error}
+        end
+        set swl_block_error to ""
+        if swl_opts.expected_integrity is not nothing then
+            if workbook_blank(to_text(swl_opts.expected_integrity)) is no then
+                set swl_current to workbook_read_integrity(swl_file_path)
+                if swl_current.ok is no then
+                    set swl_block_error to "cannot save workbook: " + swl_current.error
+                else if swl_current.integrity is not swl_opts.expected_integrity then
+                    set swl_block_error to "cannot save workbook: the file changed since it was loaded"
+                end
+            end
+        end
+        if swl_block_error is not "" then
+            set swl_block_release to release_workbook_lock_token(swl_lock_path, swl_pid, swl_session)
+            give back {ok: no, locked: yes, path: "", backup: "", lock_path: swl_lock_path, owner: swl_acquired.owner, released: swl_block_release.ok, conflict: yes, error: swl_block_error}
         end
         set swl_saved to {ok: no, path: "", backup: "", error: ""}
         if swl_opts.backup is yes then
@@ -3094,15 +3204,15 @@ module Spreadsheet
         else
             set swl_saved to save_workbook(swl_sheet, swl_file_path)
         end
-        set swl_released_result to release_workbook_lock(swl_lock_path, swl_pid)
+        set swl_released_result to release_workbook_lock_token(swl_lock_path, swl_pid, swl_session)
         set swl_released to swl_released_result.ok
         if swl_saved.ok is no then
-            give back {ok: no, locked: yes, path: "", backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: swl_released, error: swl_saved.error}
+            give back {ok: no, locked: yes, path: "", backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: swl_released, conflict: no, error: swl_saved.error}
         end
         if swl_released_result.ok is no then
-            give back {ok: no, locked: yes, path: swl_file_path, backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: no, error: swl_released_result.error}
+            give back {ok: no, locked: yes, path: swl_file_path, backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: no, conflict: no, error: swl_released_result.error}
         end
-        give back {ok: yes, locked: yes, path: swl_file_path, backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: yes, error: ""}
+        give back {ok: yes, locked: yes, path: swl_file_path, backup: swl_saved.backup, lock_path: swl_lock_path, owner: swl_acquired.owner, released: yes, conflict: no, error: ""}
     end
 
     to load_csv_status(lcs_text_value)
@@ -3133,6 +3243,24 @@ module Spreadsheet
             give back {ok: no, kind: "io", sheet: nothing, error: "cannot read file: " + rcs_read.error}
         end
         give back load_csv_status(rcs_read.text)
+    end
+
+    to verify_workbook_file(vwf_file_path)
+        set vwf_loaded to load_workbook(vwf_file_path)
+        if vwf_loaded.ok is no then
+            give back {ok: no, kind: vwf_loaded.kind, rows: 0, cols: 0, cells: 0, used_rows: 0, used_cols: 0, integrity: "", error: vwf_loaded.error}
+        end
+        set vwf_bounds to used_bounds(vwf_loaded.sheet)
+        give back {ok: yes, kind: "", rows: vwf_loaded.sheet.rows, cols: vwf_loaded.sheet.cols, cells: length(workbook_sorted_cells(vwf_loaded.sheet)), used_rows: vwf_bounds.rows, used_cols: vwf_bounds.cols, integrity: vwf_loaded.integrity, error: ""}
+    end
+
+    to verify_csv_file(vcf_file_path)
+        set vcf_loaded to read_csv_status(vcf_file_path)
+        if vcf_loaded.ok is no then
+            give back {ok: no, kind: vcf_loaded.kind, rows: 0, cols: 0, cells: 0, used_rows: 0, used_cols: 0, integrity: "", error: vcf_loaded.error}
+        end
+        set vcf_bounds to used_bounds(vcf_loaded.sheet)
+        give back {ok: yes, kind: "", rows: vcf_loaded.sheet.rows, cols: vcf_loaded.sheet.cols, cells: length(workbook_sorted_cells(vcf_loaded.sheet)), used_rows: vcf_bounds.rows, used_cols: vcf_bounds.cols, integrity: "", error: ""}
     end
 
     to write_csv_atomic(wca_sheet, wca_file_path)
@@ -3442,7 +3570,7 @@ module Spreadsheet
             give back v93_state
         end
         if v93_command is "help" or v93_command is "?" then
-            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, export <file>, import <file>, render, quit"
+            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, load <file>, recover <file>, save <file> [backup], export <file>, import <file>, render, quit"
             give back v93_state
         end
         if v93_command is "up" or v93_command is "k" then
@@ -3507,6 +3635,52 @@ module Spreadsheet
         if v93_command is "clear" then
             give back clear_state_cell(v93_state)
         end
+        if v93_command is "save" then
+            if length(v93_words) < 2 then
+                set v93_state.message to "save needs a file path."
+                give back v93_state
+            end
+            set v93_backup to no
+            if length(v93_words) >= 3 then
+                set v93_backup_word to lowercase(v93_words[2])
+                if v93_backup_word is "backup" or v93_backup_word is "bak" then
+                    set v93_backup to yes
+                end
+            end
+            set v93_saved to save_workbook_locked(v93_state.sheet, v93_words[1], {backup: v93_backup})
+            if v93_saved.ok is no then
+                set v93_state.message to "Save failed: " + v93_saved.error
+                give back v93_state
+            end
+            set v93_state.message to "Saved " + v93_saved.path
+            if v93_saved.backup is not "" then
+                set v93_state.message to v93_state.message + " (backup " + v93_saved.backup + ")"
+            end
+            give back v93_state
+        end
+        if v93_command is "load" or v93_command is "recover" then
+            if length(v93_words) < 2 then
+                set v93_state.message to v93_command + " needs a file path."
+                give back v93_state
+            end
+            set v93_loaded to {ok: no, sheet: nothing, recovered: no, error: ""}
+            if v93_command is "recover" then
+                set v93_loaded to load_workbook_with_recovery(v93_words[1])
+            else
+                set v93_loaded to load_workbook(v93_words[1])
+            end
+            if v93_loaded.ok is no then
+                set v93_state.message to "Load failed: " + v93_loaded.error
+                give back v93_state
+            end
+            set v93_state.sheet to v93_loaded.sheet
+            if v93_loaded.recovered is yes then
+                set v93_state.message to "Recovered " + v93_words[1] + " from backup"
+            else
+                set v93_state.message to "Loaded " + v93_words[1]
+            end
+            give back move_state(v93_state, 0, 0)
+        end
         if v93_command is "export" then
             if length(v93_words) < 2 then
                 set v93_state.message to "export needs a file path."
@@ -3568,6 +3742,17 @@ module Spreadsheet
         give back v95_whole
     end
 
+    to parse_strict_positive_integer(psi_value)
+        set psi_number to number_or_nothing(psi_value)
+        if psi_number is nothing then
+            give back nothing
+        end
+        if math.floor(psi_number) is not psi_number or psi_number < 1 then
+            give back nothing
+        end
+        give back psi_number
+    end
+
     to same_path(spa_left, spa_right)
         if is_text(spa_left) is no or is_text(spa_right) is no then
             give back no
@@ -3591,15 +3776,30 @@ module Spreadsheet
     end
 
     to parse_arguments(v96_arguments)
-        set v96_options to {path: nothing, export_path: nothing, load_path: nothing, save_path: nothing, backup: no, recover: no, version: no, interactive: no, help: no, width: 6, height: 10, sets: [], error: nothing}
+        set v96_options to {path: nothing, export_path: nothing, load_path: nothing, save_path: nothing, backup: no, recover: no, version: no, interactive: no, help: no, verify: no, expect_integrity: nothing, width: 6, height: 10, sets: [], error: nothing}
         set v96_i to 0
+        set v96_end_options to no
         while v96_i < length(v96_arguments)
             set v96_argument to v96_arguments[v96_i]
-            if v96_argument is "--help" or v96_argument is "-h" then
+            if v96_end_options is yes then
+                if v96_options.path is nothing then
+                    set v96_options.path to v96_argument
+                    set v96_i to v96_i + 1
+                else
+                    set v96_options.error to "Unexpected argument: " + v96_argument
+                    give back v96_options
+                end
+            else if v96_argument is "--" then
+                set v96_end_options to yes
+                set v96_i to v96_i + 1
+            else if v96_argument is "--help" or v96_argument is "-h" then
                 set v96_options.help to yes
                 set v96_i to v96_i + 1
             else if v96_argument is "--interactive" or v96_argument is "-i" then
                 set v96_options.interactive to yes
+                set v96_i to v96_i + 1
+            else if v96_argument is "--verify" then
+                set v96_options.verify to yes
                 set v96_i to v96_i + 1
             else if v96_argument is "--export" then
                 if v96_i + 1 >= length(v96_arguments) then
@@ -3616,20 +3816,40 @@ module Spreadsheet
                     set v96_options.error to "--width needs a number."
                     give back v96_options
                 end
-                set v96_options.width to parse_positive_integer(v96_arguments[v96_i + 1], v96_options.width)
+                set v96_width to parse_strict_positive_integer(v96_arguments[v96_i + 1])
+                if v96_width is nothing then
+                    set v96_options.error to "--width must be a positive integer."
+                    give back v96_options
+                end
+                set v96_options.width to v96_width
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--width=") then
-                set v96_options.width to parse_positive_integer(text.slice(v96_argument, 8, length(v96_argument) - 8), v96_options.width)
+                set v96_width to parse_strict_positive_integer(text.slice(v96_argument, 8, length(v96_argument) - 8))
+                if v96_width is nothing then
+                    set v96_options.error to "--width must be a positive integer."
+                    give back v96_options
+                end
+                set v96_options.width to v96_width
                 set v96_i to v96_i + 1
             else if v96_argument is "--height" then
                 if v96_i + 1 >= length(v96_arguments) then
                     set v96_options.error to "--height needs a number."
                     give back v96_options
                 end
-                set v96_options.height to parse_positive_integer(v96_arguments[v96_i + 1], v96_options.height)
+                set v96_height to parse_strict_positive_integer(v96_arguments[v96_i + 1])
+                if v96_height is nothing then
+                    set v96_options.error to "--height must be a positive integer."
+                    give back v96_options
+                end
+                set v96_options.height to v96_height
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--height=") then
-                set v96_options.height to parse_positive_integer(text.slice(v96_argument, 9, length(v96_argument) - 9), v96_options.height)
+                set v96_height to parse_strict_positive_integer(text.slice(v96_argument, 9, length(v96_argument) - 9))
+                if v96_height is nothing then
+                    set v96_options.error to "--height must be a positive integer."
+                    give back v96_options
+                end
+                set v96_options.height to v96_height
                 set v96_i to v96_i + 1
             else if v96_argument is "--load" then
                 if v96_i + 1 >= length(v96_arguments) then
@@ -3650,6 +3870,16 @@ module Spreadsheet
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--save=") then
                 set v96_options.save_path to text.slice(v96_argument, 7, length(v96_argument) - 7)
+                set v96_i to v96_i + 1
+            else if v96_argument is "--expect-integrity" then
+                if v96_i + 1 >= length(v96_arguments) then
+                    set v96_options.error to "--expect-integrity needs a hash."
+                    give back v96_options
+                end
+                set v96_options.expect_integrity to v96_arguments[v96_i + 1]
+                set v96_i to v96_i + 2
+            else if text.starts_with(v96_argument, "--expect-integrity=") then
+                set v96_options.expect_integrity to text.slice(v96_argument, 19, length(v96_argument) - 19)
                 set v96_i to v96_i + 1
             else if v96_argument is "--backup" then
                 set v96_options.backup to yes
@@ -3703,6 +3933,14 @@ module Spreadsheet
             set v96_options.error to "--backup requires --save."
             give back v96_options
         end
+        if v96_options.expect_integrity is not nothing and v96_options.save_path is nothing then
+            set v96_options.error to "--expect-integrity requires --save."
+            give back v96_options
+        end
+        if v96_options.verify is yes and v96_options.path is nothing and v96_options.load_path is nothing then
+            set v96_options.error to "--verify requires a CSV path or --load file."
+            give back v96_options
+        end
         set v96_input_path to v96_options.path
         if v96_options.load_path is not nothing then
             set v96_input_path to v96_options.load_path
@@ -3738,13 +3976,16 @@ module Spreadsheet
             "  --save FILE         save a native workbook file atomically",
             "  --backup            keep the previous workbook file when saving",
             "  --recover           recover a workbook from its backup if needed",
+            "  --expect-integrity H  refuse to save unless the workbook hash still matches H",
+            "  --verify            validate the input and print a summary without writing",
             "  --width N           number of columns to render (default 6)",
             "  --height N          number of rows to render (default 10)",
+            "  --                  treat all remaining arguments as paths",
             "  --version, -V       show the spreadsheet version",
             "  --help, -h          show this help",
             "",
             "Formula examples: =A1+B1, =SUM(A1:A10), =IF(A1>0,1,0), =AVERAGE(B1:B4)",
-            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, export <file>, import <file>, render, quit"
+            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, load <file>, recover <file>, save <file> [backup], export <file>, import <file>, render, quit"
         ]
         give back text.join(v97_lines, "\n")
     end
@@ -3784,6 +4025,26 @@ module Spreadsheet
             console.error(usage())
             give back nothing
         end
+        if v99_options.verify is yes then
+            set v99_verified to {ok: no, rows: 0, cols: 0, cells: 0, used_rows: 0, used_cols: 0, integrity: "", error: ""}
+            set v99_verify_path to v99_options.path
+            if v99_options.load_path is not nothing then
+                set v99_verify_path to v99_options.load_path
+                set v99_verified to verify_workbook_file(v99_options.load_path)
+            else if v99_options.path is not nothing then
+                set v99_verified to verify_csv_file(v99_options.path)
+            end
+            if v99_verified.ok is no then
+                console.error("Error: " + v99_verified.error)
+                give back nothing
+            end
+            set v99_summary to "OK " + v99_verify_path + " rows=" + to_text(v99_verified.rows) + " cols=" + to_text(v99_verified.cols) + " cells=" + to_text(v99_verified.cells) + " used=" + to_text(v99_verified.used_rows) + "x" + to_text(v99_verified.used_cols)
+            if v99_verified.integrity is not "" then
+                set v99_summary to v99_summary + " integrity=" + v99_verified.integrity
+            end
+            say v99_summary
+            give back nothing
+        end
         if v99_options.path is nothing and v99_options.load_path is nothing and v99_options.save_path is nothing and v99_options.interactive is no and v99_options.export_path is nothing and length(v99_options.sets) is 0 then
             say usage()
             give back nothing
@@ -3816,7 +4077,7 @@ module Spreadsheet
             set v99_sheet to set_cell(v99_sheet, v99_assignment.ref, v99_assignment.input)
         end
         if v99_options.save_path is not nothing then
-            set v99_saved to save_workbook_locked(v99_sheet, v99_options.save_path, {backup: v99_options.backup})
+            set v99_saved to save_workbook_locked(v99_sheet, v99_options.save_path, {backup: v99_options.backup, expected_integrity: v99_options.expect_integrity})
             if v99_saved.ok is no then
                 console.error("Error: " + v99_saved.error)
                 give back nothing

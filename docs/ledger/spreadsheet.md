@@ -31,3 +31,13 @@ bare-range scalar results with `#VALUE!`, capped reference letter/digit length,
 neutralized LF-prefixed CSV text, treated oversized or ancient-epoch locks as
 stale while still honoring live owners, and moved the former `.rbl` slice test
 to `.rb` so `rb test` discovers it.
+
+Slice 3 follow-up hardening also did not require new core features. It validates
+the `sha256:` integrity field shape before use, exposes the loaded integrity on
+load and recovery results, adds optimistic concurrency through
+`save_workbook_checked`, `save_workbook_locked({expected_integrity: ...})`, and
+`--expect-integrity`, makes lock release verify the session token so a process
+cannot delete a replacement owner's lock, adds `--verify` summaries and strict
+`--width`/`--height` validation, supports `--` end-of-options parsing, adds TUI
+`load`/`recover`/`save` commands, and neutralizes CSV formula text with leading
+whitespace. The existing `SS-001`..`SS-007` core blockers remain unchanged.
