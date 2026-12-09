@@ -28,6 +28,9 @@ bodies, and checks declarative assertions.
   append, and `--repair-history` can run on its own to compact history without
   executing a suite.
   Requested output, history, or `--update-baseline` write failures fail the run.
+  `--history-clear` resets the active history and removes its `.bak` copy so a
+  cleared file cannot be silently restored, and the list, history-summary,
+  standalone repair, and clear actions all honor `--output`.
 - Detect flaky requests and regressions against a saved baseline using stable
   request keys, so reordering or inserting requests does not hide regressions.
   `--fail-on-regression` and `--fail-on-baseline-change` turn comparison results
@@ -73,6 +76,7 @@ apps/api_tester/
   tests/api_tester_review_regression_test.rb  bounds, redaction, and sanitization tests
   tests/api_tester_hardening_edge_test.rbl  canonical-Redblue Slice 3 edge tests
   tests/api_tester_slice3_persistence_test.rbl  canonical-Redblue persistence, recovery, and CLI policy tests
+  tests/api_tester_slice3_cli_completion_test.rbl  canonical-Redblue clear, output, schema, and redaction tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
@@ -100,8 +104,9 @@ rb run src/api_tester.rb suite.json --retries 2 --retry-delay 0.5 --concurrency 
 rb run src/api_tester.rb suite.json --output report.json --history history.jsonl
 rb run src/api_tester.rb suite.json --history history.jsonl --history-limit 100 --repair-history
 rb run src/api_tester.rb --history history.jsonl --repair-history
+rb run src/api_tester.rb --history history.jsonl --history-clear
 rb run src/api_tester.rb --history history.jsonl --history-summary
-rb run src/api_tester.rb --history history.jsonl --history-summary --history-limit 20 --format json
+rb run src/api_tester.rb --history history.jsonl --history-summary --history-limit 20 --format json --output summary.json
 rb run src/api_tester.rb suite.json --filter smoke --fail-empty
 rb run src/api_tester.rb suite.json --baseline baseline.json --update-baseline
 rb run src/api_tester.rb suite.json --baseline baseline.json
@@ -109,7 +114,7 @@ rb run src/api_tester.rb suite.json --baseline baseline.json --fail-on-regressio
 rb run src/api_tester.rb suite.json --baseline baseline.json --fail-on-baseline-change
 rb run src/api_tester.rb suite.json --history history.jsonl --redact-urls
 rb run src/api_tester.rb suite.json --list
-rb run src/api_tester.rb suite.json --list --format json --redact-urls
+rb run src/api_tester.rb suite.json --list --format json --redact-urls --output plan.json
 rb run src/api_tester.rb suite.json --dry-run
 ```
 
@@ -124,10 +129,11 @@ rb run src/api_tester.rb suite.json --dry-run
 | `--assert PATH OP VALUE` | Repeatable inline assertion. Only with `--url`. |
 | `--json` | Shorthand for `--format json`. |
 | `--format text\|json\|tap\|junit` | Output format. |
-| `--output PATH`, `-o` | Atomically write the report, keeping `PATH.bak`. |
+| `--output PATH`, `-o` | Atomically write the report or action output (list, history summary, repair, clear), keeping `PATH.bak`. |
 | `--history PATH` | Append a checksummed history entry and prune old entries. |
 | `--history-limit N` | Keep the newest `N` history entries (default 200, max 5000). |
 | `--repair-history` | Rewrite the history with only its valid checksummed lines; runs on its own when no suite or `--url` is supplied. |
+| `--history-clear` | Remove all history entries and the `.bak` copy; runs on its own and requires `--history`. |
 | `--history-summary` | Print run/flaky statistics from `--history` without running requests. |
 | `--baseline PATH` | Compare against a saved report; recovers a corrupt primary from `.bak`. |
 | `--update-baseline` | Save the current report as the baseline; requires `--baseline`. |
@@ -256,10 +262,12 @@ From `apps/api_tester`:
 rb test
 rb test tests/api_tester_hardening_edge_test.rbl
 rb test tests/api_tester_slice3_persistence_test.rbl
+rb test tests/api_tester_slice3_cli_completion_test.rbl
 ```
 
-`rb test` discovers the existing `.rb` suites; the canonical-Redblue edge and
-Slice 3 persistence suites are run explicitly here and by `ops-core/verify.sh`.
+`rb test` discovers the existing `.rb` suites; the canonical-Redblue edge,
+Slice 3 persistence, and CLI-completion suites are run explicitly here and by
+`ops-core/verify.sh`.
 
 The suite covers request and suite parsing, file loading, URL type/scheme,
 authority host/port, backslash, and control-character validation, transport
@@ -277,7 +285,10 @@ suite byte/request caps, history projected-size pruning, overlong-line repair,
 control-character sanitization in every output format, URL and request-id
 redaction in reports, lists, history, and history summaries, exact-key path
 lookup, standalone history repair, history window statistics, history `.bak`
-recovery for missing and corrupt primaries, bounded response/report sizes, JSON
+recovery for missing and corrupt primaries, history clearing and backup
+removal, output persistence for list/summary/repair/clear actions, complete
+malformed-suite report schemas, bracketed-IPv6 URL redaction, bounded
+response/report sizes, JSON
 list output, strict baseline policies, and end-to-end suite execution through the
 production runner with fake transports.
 
@@ -302,8 +313,10 @@ new entry is appended. Recovered `.bak` contents are bounded to the 10,000-line
 and 8 MiB caps before they are written back, so a repaired primary remains
 loadable. When the primary history is missing or completely unreadable, a valid
 `.bak` copy is restored before appending; a corrupt primary is quarantined and
-replaced from `.bak`. History lines are capped at 64 KiB, history files at
-10,000 lines, and history reads at 8.25 MiB. Response bodies above 1 MiB are
+replaced from `.bak`. `--history-clear` atomically empties the primary even when
+it is corrupt and then removes the `.bak` copy so old entries cannot come back.
+History lines are capped at 64 KiB, history files at 10,000 lines, and history
+reads at 8.25 MiB. Response bodies above 1 MiB are
 truncated with an explicit marker before they enter a report. Reports and
 baselines larger than the 8 MiB state cap are rejected instead of being written
 in a form the tool cannot load back. Pretty-printing falls back to the bounded

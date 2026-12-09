@@ -524,8 +524,18 @@ to redact_text(rt_text)
             set rt_search to rt_mark + 3
         else
             set rt_end to rt_mark + 3
+            set rt_brackets to 0
             while rt_end < length(rt_out)
-                if is_url_token_delimiter(text.slice(rt_out, rt_end, 1)) then
+                set rt_char to text.slice(rt_out, rt_end, 1)
+                if rt_char is "[" then
+                    set rt_brackets to rt_brackets + 1
+                else if rt_char is "]" then
+                    if rt_brackets > 0 then
+                        set rt_brackets to rt_brackets - 1
+                    else
+                        break
+                    end
+                else if is_url_token_delimiter(rt_char) then
                     break
                 end
                 set rt_end to rt_end + 1
@@ -1176,6 +1186,50 @@ to load_history_relaxed(lhr_path)
         set lhr_recovered to yes
     end
     give back {ok: yes, entries: lhr_parsed.entries, valid: lhr_parsed.valid, invalid: lhr_parsed.invalid, count: lhr_stats.count, size: length(bytes.from_text(lhr_loaded.text)), recovered: lhr_recovered, fresh: no, error: nothing}
+end
+to clear_history(ch_path)
+    if is_text(ch_path) is no then
+        give back {ok: no, cleared: 0, valid: 0, invalid: 0, backup: "", fresh: no, error: "no history path given"}
+    end
+    if trim(ch_path) is "" then
+        give back {ok: no, cleared: 0, valid: 0, invalid: 0, backup: "", fresh: no, error: "no history path given"}
+    end
+    set ch_backup_path to ch_path + BACKUP_SUFFIX
+    if files.exists(ch_path) is no then
+        set ch_backup_removed to ""
+        if files.exists(ch_backup_path) is yes then
+            as_remove_quiet(ch_backup_path)
+            if files.exists(ch_backup_path) is yes then
+                give back {ok: no, cleared: 0, valid: 0, invalid: 0, backup: "", fresh: yes, error: "cannot remove history backup: " + ch_backup_path}
+            end
+            set ch_backup_removed to ch_backup_path
+        end
+        give back {ok: yes, cleared: 0, valid: 0, invalid: 0, backup: ch_backup_removed, fresh: yes, error: nothing}
+    end
+    set ch_loaded to load_history_relaxed(ch_path)
+    if ch_loaded.ok is no then
+        give back {ok: no, cleared: 0, valid: 0, invalid: 0, backup: "", fresh: no, error: ch_loaded.error}
+    end
+    set ch_pid to current_pid()
+    set ch_lock_path to default_lock_path(ch_path)
+    if paths_alias(ch_path, ch_lock_path) then
+        give back {ok: no, cleared: 0, valid: ch_loaded.valid, invalid: ch_loaded.invalid, backup: "", fresh: no, error: "history and lock paths must be different files"}
+    end
+    set ch_acquired to acquire_lock(ch_lock_path, ch_pid)
+    if ch_acquired.ok is no then
+        give back {ok: no, cleared: 0, valid: ch_loaded.valid, invalid: ch_loaded.invalid, backup: "", fresh: no, error: ch_acquired.error}
+    end
+    set ch_written to atomic_write(ch_path, "", "history")
+    if ch_written.ok is no then
+        release_lock(ch_lock_path, ch_pid)
+        give back {ok: no, cleared: 0, valid: ch_loaded.valid, invalid: ch_loaded.invalid, backup: "", fresh: no, error: ch_written.error}
+    end
+    as_remove_quiet(ch_backup_path)
+    release_lock(ch_lock_path, ch_pid)
+    if files.exists(ch_backup_path) is yes then
+        give back {ok: no, cleared: ch_loaded.valid + ch_loaded.invalid, valid: 0, invalid: 0, backup: "", fresh: no, error: "history cleared but backup could not be removed: " + ch_backup_path}
+    end
+    give back {ok: yes, cleared: ch_loaded.valid + ch_loaded.invalid, valid: 0, invalid: 0, backup: ch_written.backup, fresh: no, error: nothing}
 end
 to append_history(ah_path, ah_entry, ah_limit)
     if is_text(ah_path) is no then

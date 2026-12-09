@@ -190,11 +190,11 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     import ApiAssertions
     set rsx_options to normalize_options(rsx_raw_options)
     if is_record(rsx_suite) is no then
-        give back {name: "api_tester", requests: [], total_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, concurrency: rsx_options.concurrency, ok: no, dry_run: rsx_options.dry_run, error: "suite must be an object with a requests list"}
+        give back {name: "api_tester", requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite must be an object with a requests list"}
     end
     set rsx_all to ar_record_get(rsx_suite, "requests", nothing)
     if is_list(rsx_all) is no then
-        give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: [], total_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, concurrency: rsx_options.concurrency, ok: no, dry_run: rsx_options.dry_run, error: "suite requests must be a list"}
+        give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite requests must be a list"}
     end
     set rsx_selected to rsx_all
     set rsx_filtered_out to 0

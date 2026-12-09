@@ -90,3 +90,13 @@ time, regular-expression, and file APIs and add no new `[BLOCKED_BY_CORE]`
 entries. The check-then-write temporary-file race and symlink/hardlink identity
 limitations remain governed by API-003 and API-006; initial full-read allocation
 remains governed by API-009.
+
+The Slice 3 CLI-completion pass added a standalone `--history-clear` action that
+atomically empties the primary history and removes its `.bak` copy, `--output`
+support for the list, history-summary, repair, and clear actions, complete
+error-report schemas for malformed suites, and bracketed-IPv6 redaction inside
+free-form text. These use only existing Redblue text, record, list, JSON,
+hashing, time, and file APIs and add no new `[BLOCKED_BY_CORE]` entries. The
+durability, concurrency, locking, canonical-file-identity, numeric-precision,
+pre-read-size, process-liveness, and exit-status limits recorded as API-003
+through API-011 still apply.

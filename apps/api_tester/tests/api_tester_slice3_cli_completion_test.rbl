@@ -1,0 +1,199 @@
+test "state: clear_history removes primary backup and corrupt entries"
+    import ApiState
+    set path to "tests/.at_s3c_clear.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "clear", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "clear", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 200)
+    files.write(path, ApiState.encode_history_line(first) + "\nbroken line\n" + ApiState.encode_history_line(second) + "\n")
+    files.write(backup, ApiState.encode_history_line(first) + "\n")
+    set cleared to ApiState.clear_history(path)
+    expect cleared.ok to be yes
+    expect cleared.fresh to be no
+    expect cleared.cleared to be 3
+    expect cleared.valid to be 0
+    expect cleared.invalid to be 0
+    expect files.exists(path) to be yes
+    expect files.read(path) to be ""
+    expect files.exists(backup) to be no
+    set after to ApiState.load_history(path)
+    expect after.ok to be yes
+    expect after.valid to be 0
+    expect after.invalid to be 0
+    files.delete(path)
+    set missing to ApiState.clear_history(path)
+    expect missing.ok to be yes
+    expect missing.fresh to be yes
+    expect missing.cleared to be 0
+    expect ApiState.clear_history("").ok to be no
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: clear_history deletes a backup when the primary is already missing"
+    import ApiState
+    set path to "tests/.at_s3c_clear_missing.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set entry to ApiState.history_entry({name: "clear", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    files.write(backup, ApiState.encode_history_line(entry) + "\n")
+    set cleared to ApiState.clear_history(path)
+    expect cleared.ok to be yes
+    expect cleared.fresh to be yes
+    expect cleared.backup to be backup
+    expect files.exists(backup) to be no
+    expect files.exists(path) to be no
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "tester: history clear is a standalone CLI action"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3c_clear_cli.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "cli", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "cli", requests: [{name: "alpha", ok: no, passed: 0, failed: 1}], ok: no}, 200)
+    files.write(path, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n")
+    set text_result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-clear"])
+    expect text_result.ok to be yes
+    expect text_result.action to be "clear-history"
+    expect text_result.history_cleared to be 2
+    expect contains(text_result.text, "History cleared: 2 entries removed") to be yes
+    expect files.read(path) to be ""
+    expect files.exists(backup) to be no
+    files.write(path, ApiState.encode_history_line(first) + "\n")
+    set json_result to ApiTesterFixtures.run_cli_sample(["--history=" + path, "--history-clear", "--format", "json"])
+    expect json_result.ok to be yes
+    expect json_result.action to be "clear-history"
+    expect contains(json_result.text, "\"cleared\": 1") to be yes
+    expect files.read(path) to be ""
+    set parsed to ApiTester.parse_arguments(["--history", path, "--history-clear"])
+    expect parsed.error is nothing to be yes
+    expect parsed.history_clear to be yes
+    expect contains(ApiTester.parse_arguments(["--history-clear"]).error, "--history-clear needs --history") to be yes
+    expect contains(ApiTester.parse_arguments(["suite.json", "--history", path, "--history-clear"]).error, "without a suite") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", path, "--history-summary", "--history-clear"]).error, "without --history-summary") to be yes
+    expect contains(ApiTester.parse_arguments(["--history", path, "--repair-history", "--history-clear"]).error, "not both") to be yes
+    expect contains(ApiTester.usage(), "--history-clear") to be yes
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "tester: list history summary and repair actions honor output"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set suite_path to "tests/.at_s3c_output_suite.json"
+    set list_path to "tests/.at_s3c_output_list.txt"
+    set history_path to "tests/.at_s3c_output_history.jsonl"
+    set summary_path to "tests/.at_s3c_output_summary.json"
+    set repair_path to "tests/.at_s3c_output_repair.txt"
+    set cleanup to [suite_path, list_path, history_path, summary_path, repair_path, list_path + ".bak", list_path + ".tmp", summary_path + ".bak", summary_path + ".tmp", repair_path + ".bak", repair_path + ".tmp", history_path + ".bak", history_path + ".lock", history_path + ".lock.bak", history_path + ".lock.tmp"]
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    files.write(suite_path, json.stringify({name: "output", requests: [{name: "alpha", url: "http://example.test/text"}]}))
+    set listed to ApiTesterFixtures.run_cli_sample([suite_path, "--list", "--output", list_path])
+    expect listed.ok to be yes
+    expect listed.output_saved to be yes
+    expect contains(files.read(list_path), "Suite: output") to be yes
+    set first to ApiState.history_entry({name: "output", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    files.write(history_path, ApiState.encode_history_line(first) + "\n")
+    set summary to ApiTesterFixtures.run_cli_sample(["--history", history_path, "--history-summary", "--format", "json", "--output", summary_path])
+    expect summary.ok to be yes
+    expect summary.output_saved to be yes
+    expect contains(files.read(summary_path), "\"runs\": 1") to be yes
+    files.write(history_path, ApiState.encode_history_line(first) + "\nbroken line\n")
+    set repaired to ApiTesterFixtures.run_cli_sample(["--history", history_path, "--repair-history", "--output", repair_path])
+    expect repaired.ok to be yes
+    expect repaired.output_saved to be yes
+    expect contains(files.read(repair_path), "History repaired: 1 valid entries") to be yes
+    set failed to ApiTesterFixtures.run_cli_sample([suite_path, "--list", "--output", "tests/.at_s3c_missing/out.txt"])
+    expect failed.ok to be no
+    expect failed.output_saved to be no
+    expect length(failed.error) > 0 to be yes
+    for each item in cleanup
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "runner: malformed suites return the complete report schema"
+    import ApiRunner
+    import ApiFormat
+    set nothing_report to ApiRunner.run_suite(nothing, nothing, {}, nothing)
+    expect nothing_report.ok to be no
+    expect nothing_report.total_requests to be 0
+    expect nothing_report.selected_requests to be 0
+    expect nothing_report.batch_sizes to be []
+    expect nothing_report.empty to be yes
+    expect nothing_report.fail_empty to be no
+    expect contains(nothing_report.error, "suite must be an object") to be yes
+    set bad_report to ApiRunner.run_suite({name: "bad", requests: "no"}, nothing, {fail_empty: yes}, nothing)
+    expect bad_report.ok to be no
+    expect bad_report.name to be "bad"
+    expect bad_report.selected_requests to be 0
+    expect bad_report.batch_sizes to be []
+    expect bad_report.empty to be yes
+    expect bad_report.fail_empty to be yes
+    expect contains(bad_report.error, "requests must be a list") to be yes
+    set rendered to ApiFormat.format_report(bad_report)
+    expect contains(rendered, "API Tester: bad") to be yes
+    expect contains(rendered, "Result: FAIL") to be yes
+end
+test "assertions: negated and emptiness operators cover lists records and paths"
+    import ApiAssertions
+    set response to {ok: yes, body: "{\"name\": \"alpha\", \"items\": [1, 2], \"meta\": {\"x\": 1}, \"blank\": \"\"}", error: nothing}
+    expect ApiAssertions.run_assertion(response, {path: "json.name", operator: "not contains", value: "zzz"}).passed to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.name", operator: "lacks", value: "alp"}).passed to be no
+    expect ApiAssertions.run_assertion(response, {path: "json.items", operator: "empty"}).passed to be no
+    expect ApiAssertions.run_assertion(response, {path: "json.meta", operator: "not empty"}).passed to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.blank", operator: "blank"}).passed to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.items", operator: "length", value: 2}).passed to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.meta", operator: "length equals", value: 1}).passed to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.items[-3]", operator: "exists"}).passed to be no
+    expect ApiAssertions.run_assertion(response, {path: "json.items[-1]", operator: "equals", value: 2}).passed to be yes
+    set offset to ApiAssertions.resolve(response, "json.items[9]")
+    expect offset.ok to be no
+    expect contains(offset.error, "out of range") to be yes
+    set quoted to {ok: yes, body: "{\"a\\\\b\": 7}", error: nothing}
+    expect ApiAssertions.resolve(quoted, "json[\"a\\\\b\"]").value to be 7
+end
+test "state: redaction handles multiple URLs IPv6 authorities and non-http text"
+    import ApiState
+    set text to "see http://user:secret@example.test/a?x=1#f and https://[2001:db8::1]:8443/b?y=2 then ftp://example.test/c?z=3"
+    set redacted to ApiState.redact_text(text)
+    expect contains(redacted, "user:secret") to be no
+    expect contains(redacted, "x=1") to be no
+    expect contains(redacted, "x=REDACTED") to be yes
+    expect contains(redacted, "y=REDACTED") to be yes
+    expect contains(redacted, "#f") to be no
+    expect contains(redacted, "ftp://example.test/c?z=3") to be yes
+    expect contains(redacted, "[2001:db8::1]:8443/b") to be yes
+    set plain_url to ApiState.redact_url("https://alice:pw@[::1]:9000/x?a=1&b=2&c#frag")
+    expect plain_url to be "https://[::1]:9000/x?a=REDACTED&b=REDACTED&c=REDACTED"
+    expect ApiState.redact_url("not a url") to be "not a url"
+end
