@@ -1,0 +1,170 @@
+// Extra production-hardening coverage for app-restic: repeated-file and
+// incremental deduplication, integrity-driven repair, snapshot metadata
+// validation, upload conflict handling, and forced lock recovery.
+test "repeated files and incremental runs deduplicate deterministically"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_extra_dedup").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_text to ""
+    set t_i to 0
+    while t_i < 120
+        set t_text to t_text + "dedup row " + to_text(t_i) + " abcdefghijklmnopqrstuvwxyz\n"
+        set t_i to t_i + 1
+    end
+    files.write("tests/restic_extra_dedup_a.txt", t_text)
+    files.write("tests/restic_extra_dedup_b.txt", t_text)
+    set t_first to AppRestic.backup(t_repo, ["tests/restic_extra_dedup_a.txt", "tests/restic_extra_dedup_b.txt"], {time: 20000, host: "dedup", min: 64, max: 256, divisor: 64, pack_size: 1024, part_size: 0})
+    expect t_first.ok to be yes
+    expect t_first.summary.files to be 2
+    expect t_first.summary.new_chunks > 0 to be yes
+    expect t_first.summary.chunks > t_first.summary.new_chunks to be yes
+    expect length(t_first.repo.index.chunks) to be t_first.summary.new_chunks
+    set t_chunk_objects to AppRestic.store_list(t_store, "chunk-")
+    expect t_chunk_objects.ok to be yes
+    expect length(t_chunk_objects.keys) to be t_first.summary.new_chunks
+    set t_second to AppRestic.backup(t_first.repo, ["tests/restic_extra_dedup_a.txt"], {time: 20001, host: "dedup", min: 64, max: 256, divisor: 64, pack_size: 1024, part_size: 0})
+    expect t_second.ok to be yes
+    expect t_second.summary.new_chunks to be 0
+    expect t_second.summary.packs to be 0
+    expect length(t_second.repo.index.chunks) to be t_first.summary.new_chunks
+    expect length(t_second.repo.snapshots.ids) to be 2
+    set t_restored to AppRestic.restore_snapshot(t_second.repo, t_second.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read("tests/fixtures/restore/restic_extra_dedup_a.txt") to be t_text
+    files.delete("tests/fixtures/restore/restic_extra_dedup_a.txt")
+    files.delete("tests/restic_extra_dedup_a.txt")
+    files.delete("tests/restic_extra_dedup_b.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "backup repairs tampered chunk and pack objects before committing the index"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_extra_repair").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    files.write("tests/restic_extra_repair.txt", "repair pack payload\n")
+    set t_first to AppRestic.backup(t_repo, ["tests/restic_extra_repair.txt"], {time: 20100, host: "repair", pack_size: 256, part_size: 0})
+    expect t_first.ok to be yes
+    expect length(t_first.repo.index.packs) > 0 to be yes
+    set t_pack to t_first.repo.index.packs[0]
+    set t_chunk_id to t_pack.chunks[0]
+    set t_pack_read to AppRestic.store_get(t_store, t_pack.key)
+    set t_pack_doc to json.parse(t_pack_read.text)
+    set t_pack_doc.id to "0000000000000000000000000000000000000000000000000000000000000000"
+    set t_tampered_pack to AppRestic.store_put(t_store, t_pack.key, json.stringify(t_pack_doc))
+    expect t_tampered_pack.ok to be yes
+    expect AppRestic.store_delete(t_store, AppRestic.chunk_key(t_chunk_id)).ok to be yes
+    expect AppRestic.check_repo(t_first.repo).ok to be no
+    set t_second to AppRestic.backup(t_first.repo, ["tests/restic_extra_repair.txt"], {time: 20101, host: "repair", pack_size: 256, part_size: 0})
+    expect t_second.ok to be yes
+    expect t_second.summary.new_chunks to be 1
+    expect AppRestic.check_repo(t_second.repo).ok to be yes
+    set t_restored to AppRestic.restore_snapshot(t_second.repo, t_second.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read("tests/fixtures/restore/restic_extra_repair.txt") to be "repair pack payload\n"
+    files.delete("tests/fixtures/restore/restic_extra_repair.txt")
+    files.delete("tests/restic_extra_repair.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "snapshot metadata validation rejects impossible sizes and parent ids"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_extra_meta_valid").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    files.write("tests/restic_extra_meta.txt", "snapshot metadata payload\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_extra_meta.txt"], {time: 20200, host: "meta"})
+    expect t_backup.ok to be yes
+    set t_original to AppRestic.open(t_repo.master_key, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
+    set t_size_doc to json.parse(t_original)
+    set t_size_file to t_size_doc.files[0]
+    set t_size_file.size to t_size_file.size + 1
+    set t_size_doc.files to [t_size_file]
+    set t_size_doc.id to ""
+    set t_size_id to AppRestic.snapshot_digest(t_size_doc)
+    set t_size_doc.id to t_size_id
+    set t_size_sealed to AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_size_doc), AppRestic.snapshot_nonce(t_size_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_size_id), t_size_sealed).ok to be yes
+    set t_bad_size to AppRestic.load_snapshot(t_backup.repo, t_size_id)
+    expect t_bad_size.ok to be no
+    expect contains(t_bad_size.message, "malformed") to be yes
+    set t_parent_doc to json.parse(t_original)
+    set t_parent_doc.parent to "../../restic_extra_victim.txt"
+    set t_parent_doc.id to ""
+    set t_parent_id to AppRestic.snapshot_digest(t_parent_doc)
+    set t_parent_doc.id to t_parent_id
+    set t_parent_sealed to AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_parent_doc), AppRestic.snapshot_nonce(t_parent_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_parent_id), t_parent_sealed).ok to be yes
+    set t_bad_parent to AppRestic.load_snapshot(t_backup.repo, t_parent_id)
+    expect t_bad_parent.ok to be no
+    expect contains(t_bad_parent.message, "parent") to be yes
+    expect AppRestic.load_snapshot(t_backup.repo, t_backup.snapshot.id).ok to be yes
+    files.delete("tests/restic_extra_meta.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "upload conflicts and forced lock recovery are reported cleanly"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_extra_conflict").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    AppRestic.init_repo(t_store, "master", t_options)
+    set t_pack_text to "first upload payload with enough bytes for parts\n"
+    set t_pack_key to "pack-" + hash.sha256(t_pack_text)
+    set t_begin to AppRestic.upload_begin(t_store, "conflict-one", t_pack_key, t_pack_text, 8)
+    expect t_begin.ok to be yes
+    set t_conflict to AppRestic.upload_pack_resumable(t_store, "pack-" + hash.sha256("different"), "different payload text", 8, "conflict-one")
+    expect t_conflict.ok to be no
+    expect t_conflict.code to be "upload_conflict"
+    expect AppRestic.upload_abort(t_store, "conflict-one").ok to be yes
+    expect AppRestic.upload_status(t_store, "conflict-one").ok to be no
+    set t_lock_a to AppRestic.lock_acquire(t_store, {owner: "owner-a"})
+    expect t_lock_a.ok to be yes
+    set t_blocked to AppRestic.lock_acquire(t_store, {owner: "owner-b"})
+    expect t_blocked.ok to be no
+    expect t_blocked.code to be "lock_contention"
+    set t_forced to AppRestic.lock_acquire(t_store, {owner: "owner-b", force: yes})
+    expect t_forced.ok to be yes
+    expect t_forced.stolen to be yes
+    expect AppRestic.lock_release(t_store, t_forced.token).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    set t_lock_c to AppRestic.lock_acquire(t_store, {owner: "owner-c"})
+    expect t_lock_c.ok to be yes
+    expect AppRestic.lock_force_release(t_store).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {}).locked to be no
+    AppRestic.remove_repo(t_store)
+end
+
+test "unsafe local keys are refused and pack index metadata is cross-checked"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_extra_safe").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    files.write("tests/restic_extra_victim.txt", "victim data\n")
+    set t_escape_put to AppRestic.store_put(t_store, "../restic_extra_victim.txt", "overwritten\n")
+    expect t_escape_put.ok to be no
+    expect AppRestic.store_delete(t_store, "../restic_extra_victim.txt").ok to be no
+    expect files.read("tests/restic_extra_victim.txt") to be "victim data\n"
+    files.write("tests/restic_extra_safe_src.txt", "cross check pack metadata\n")
+    set t_backup to AppRestic.backup(t_repo, ["tests/restic_extra_safe_src.txt"], {time: 20300, host: "safe", pack_size: 256, part_size: 0})
+    expect t_backup.ok to be yes
+    expect length(t_backup.repo.index.packs) > 0 to be yes
+    set t_index to json.parse(AppRestic.store_get(t_store, "index").text)
+    set t_pack to t_index.packs[0]
+    set t_pack.chunks to [hash.sha256("chunk-not-in-pack")]
+    set t_index.packs to [t_pack]
+    set t_index.checksum to AppRestic.index_digest(t_index)
+    set t_index.mac to AppRestic.index_mac(t_index, t_repo.master_key)
+    expect AppRestic.store_put(t_store, "index", json.stringify(t_index)).ok to be yes
+    set t_checked to AppRestic.check_repo(t_backup.repo)
+    expect t_checked.ok to be no
+    expect contains(join(t_checked.errors, " "), "index") to be yes
+    files.delete("tests/restic_extra_victim.txt")
+    files.delete("tests/restic_extra_safe_src.txt")
+    AppRestic.remove_repo(t_store)
+end

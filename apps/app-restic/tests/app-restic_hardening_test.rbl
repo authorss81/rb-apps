@@ -1,0 +1,92 @@
+test "backup restore round trip preserves content metadata and snapshot history"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_hardening_roundtrip").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    files.write("tests/restic_hardening_rt.txt", "roundtrip content\n")
+    set t_meta to {path: "restic_hardening_rt.txt", mode: "0640", mtime: 1700000000, owner: "alice"}
+    set t_first to AppRestic.backup(t_repo, ["tests/restic_hardening_rt.txt"], {time: 30000, host: "rt-host", tags: ["daily"], metadata: t_meta})
+    expect t_first.ok to be yes
+    expect t_first.snapshot.files[0].metadata.mode to be "0640"
+    expect t_first.snapshot.files[0].metadata.mtime to be 1700000000
+    expect t_first.snapshot.files[0].metadata.owner to be "alice"
+    files.write("tests/restic_hardening_rt.txt", "roundtrip content v2\n")
+    set t_second to AppRestic.backup(t_first.repo, ["tests/restic_hardening_rt.txt"], {time: 30001, host: "rt-host", parent: t_first.snapshot.id, metadata: t_meta})
+    expect t_second.ok to be yes
+    set t_listed to AppRestic.list_snapshots(t_second.repo)
+    expect t_listed.ok to be yes
+    expect length(t_listed.snapshots) to be 2
+    expect t_listed.snapshots[0].id to be t_first.snapshot.id
+    expect t_listed.snapshots[1].id to be t_second.snapshot.id
+    expect t_listed.snapshots[1].parent to be t_first.snapshot.id
+    set t_restored to AppRestic.restore_snapshot(t_second.repo, t_first.snapshot.id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be yes
+    expect files.read("tests/fixtures/restore/restic_hardening_rt.txt") to be "roundtrip content\n"
+    set t_loaded to AppRestic.load_snapshot(t_second.repo, t_first.snapshot.id)
+    expect t_loaded.ok to be yes
+    expect t_loaded.snapshot.files[0].metadata.owner to be "alice"
+    files.delete("tests/fixtures/restore/restic_hardening_rt.txt")
+    files.delete("tests/restic_hardening_rt.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "incremental backup dedupes unchanged content and keeps snapshot history"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_hardening_incr").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_text to ""
+    set t_i to 0
+    while t_i < 120
+        set t_text to t_text + "incremental line " + to_text(t_i) + " payload\n"
+        set t_i to t_i + 1
+    end
+    files.write("tests/restic_hardening_a.txt", t_text)
+    files.write("tests/restic_hardening_b.txt", t_text)
+    set t_first to AppRestic.backup(t_repo, ["tests/restic_hardening_a.txt", "tests/restic_hardening_b.txt"], {time: 31000, host: "inc", min: 64, max: 256, divisor: 64, pack_size: 1024, part_size: 0})
+    expect t_first.ok to be yes
+    expect t_first.summary.new_chunks < t_first.summary.chunks to be yes
+    set t_index_count to length(t_first.repo.index.chunks)
+    files.write("tests/restic_hardening_b.txt", t_text + "changed\n")
+    set t_second to AppRestic.backup(t_first.repo, ["tests/restic_hardening_a.txt", "tests/restic_hardening_b.txt"], {time: 31001, host: "inc", min: 64, max: 256, divisor: 64, pack_size: 1024, part_size: 0, parent: t_first.snapshot.id})
+    expect t_second.ok to be yes
+    expect t_second.summary.new_chunks < t_second.summary.chunks to be yes
+    expect length(t_second.repo.index.chunks) >= t_index_count to be yes
+    expect length(t_second.repo.snapshots.ids) to be 2
+    set t_check to AppRestic.check_repo(t_second.repo)
+    expect t_check.ok to be yes
+    files.delete("tests/restic_hardening_a.txt")
+    files.delete("tests/restic_hardening_b.txt")
+    AppRestic.remove_repo(t_store)
+end
+
+test "lock contention and partial uploads surface actionable codes"
+    import AppRestic
+    set t_store to AppRestic.store_open("tests/restic_hardening_lockup").store
+    AppRestic.remove_repo(t_store)
+    set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 2, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
+    set t_repo to AppRestic.init_repo(t_store, "master", t_options).repo
+    set t_lock to AppRestic.lock_acquire(t_store, {owner: "holder-a", note: "test"})
+    expect t_lock.ok to be yes
+    set t_blocked to AppRestic.backup(t_repo, ["README.md"], {owner: "holder-b"})
+    expect t_blocked.ok to be no
+    expect t_blocked.code to be "lock_contention"
+    expect contains(t_blocked.message, "locked") to be yes
+    set t_released to AppRestic.lock_release(t_store, t_lock.token)
+    expect t_released.ok to be yes
+    set t_pack_text to "partial upload payload for check detection\n"
+    set t_pack_key to "pack-" + hash.sha256(t_pack_text)
+    set t_begin to AppRestic.upload_begin(t_store, "partial-check", t_pack_key, t_pack_text, 8)
+    expect t_begin.ok to be yes
+    expect AppRestic.upload_write_part(t_store, "partial-check", 0, t_pack_text).ok to be yes
+    set t_checked to AppRestic.check_repo(t_repo)
+    expect t_checked.ok to be no
+    expect t_checked.code to be "partial_upload"
+    expect t_checked.partial_uploads[0] to be "partial-check"
+    set t_resumed to AppRestic.upload_pack_resumable(t_store, t_pack_key, t_pack_text, 8, "partial-check")
+    expect t_resumed.ok to be yes
+    expect AppRestic.upload_status(t_store, "partial-check").ok to be no
+    AppRestic.remove_repo(t_store)
+end

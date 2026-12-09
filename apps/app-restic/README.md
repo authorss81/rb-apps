@@ -25,8 +25,15 @@ upstream restic repository format.
   traversal paths, so tampered repositories fail cleanly instead of producing
   corrupt or out-of-tree output.
 - Encrypted, content-addressed pack objects assembled with a bounded
-  `--pack-size` buffer in addition to per-chunk objects, so chunk and pack
-  integrity can be cross-checked.
+  `--pack-size` buffer in addition to per-chunk objects. `check` and `prune`
+  cross-check each pack's decrypted chunk list against its index record, so
+  neither side is trusted on its own.
+- Incremental backups re-verify existing chunk objects and packs before
+  reusing them for deduplication. Missing, tampered, or key-mismatched
+  objects are re-sealed or rewritten instead of being trusted.
+- Snapshot loading rejects malformed parent ids and file records whose chunk
+  sizes do not add up to the recorded file size, so `check`, `restore`, and
+  `prune` cannot rely on inconsistent cached metadata.
 - Resumable pack uploads. A durable `upload-meta-<id>` journal records every
   part hash; an interrupted upload is resumed from verified parts, and an
   incomplete upload is reported as `partial_upload` instead of being mistaken
@@ -52,6 +59,9 @@ upstream restic repository format.
 - `modules/AppRestic.rb` and `src/modules/AppRestic.rb` - import links so
   `import AppRestic` resolves from the project root and from `src/`.
 - `tests/app-restic_test.rb` - deterministic unit and integration tests.
+- `tests/app-restic_extra_test.rbl` - production-hardening coverage for
+  repeated-file/incremental deduplication, integrity-driven repair, snapshot
+  metadata validation, upload conflicts, and forced lock recovery.
 - `tests/fixtures/restore/` - pre-created restore target fixture.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
@@ -224,4 +234,6 @@ snapshot restore/stats/check/ls, corruption detection, forget/prune, diff/find,
 excludes, dry runs, remote mirror transport, URI handling, the CLI, pack
 integrity and tamper detection, index-checksum tamper detection, key-mismatch
 reporting, lock contention/stale reclaim, interrupted upload resume, metadata
-round-trips, and orphan-pack pruning.
+round-trips, orphan-pack pruning, repeated-file and incremental
+deduplication, tampered chunk/pack repair, strict snapshot metadata
+validation, upload conflicts, and forced lock recovery.

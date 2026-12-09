@@ -36,7 +36,7 @@ module AppRestic
     constant DEFAULT_LOCK_STALE_SECONDS to 86400
     constant MAX_ITERATIONS to 2048
     constant MIN_HASH_ITERATIONS to 1
-    constant MAX_SOURCE_DEPTH to 64
+    constant MAX_SOURCE_DEPTH to 32
     constant MIN_CHUNK_MIN to 64
     constant MAX_CHUNK_MAX to 1048576
     constant MAX_UPLOAD_PARTS to 100000
@@ -196,6 +196,21 @@ module AppRestic
         end
         if vpr_pack.key is not nothing and is_pack_key(vpr_pack.key) is no then
             give back no
+        end
+        if vpr_pack.size is not nothing then
+            if is_number(vpr_pack.size) is no or floor(vpr_pack.size) < 0 then
+                give back no
+            end
+        end
+        if vpr_pack.chunks is not nothing then
+            if not is_list(vpr_pack.chunks) then
+                give back no
+            end
+            for each vpr_id in vpr_pack.chunks
+                if is_valid_id(vpr_id) is no then
+                    give back no
+                end
+            end
         end
         give back yes
     end
@@ -595,7 +610,7 @@ module AppRestic
             give back skp_key
         end
         if skp_store.list_prefix is "" then
-            give back path.join(skp_store.root, skp_key)
+            give back to_text(path.join(skp_store.root, skp_key))
         end
         give back skp_store.root + "-" + skp_key
     end
@@ -622,6 +637,9 @@ module AppRestic
                 give back {ok: no, found: no, text: "", message: "Remote read failed for " + sg_key + "."}
             end
         end
+        if is_safe_component(sg_key) is no then
+            give back {ok: no, found: no, text: "", message: "Repository key is not a safe local object name."}
+        end
         set sg_path to store_key_path(sg_store, sg_key)
         if files.exists(sg_path) is no then
             give back {ok: yes, found: no, text: "", message: ""}
@@ -645,6 +663,9 @@ module AppRestic
                 give back {ok: no, message: "Remote write failed for " + sp_key + "."}
             end
         end
+        if is_safe_component(sp_key) is no then
+            give back {ok: no, message: "Repository key is not a safe local object name."}
+        end
         set sp_path to store_key_path(sp_store, sp_key)
         try
             files.write(sp_path, sp_text)
@@ -664,6 +685,9 @@ module AppRestic
             set spa_second to store_put(spa_store, spa_key, spa_text)
             store_delete(spa_store, spa_tmp_key)
             give back spa_second
+        end
+        if is_safe_component(spa_key) is no then
+            give back {ok: no, message: "Repository key is not a safe local object name."}
         end
         set spa_path to store_key_path(spa_store, spa_key)
         set spa_tmp_path to store_key_path(spa_store, spa_tmp_key)
@@ -692,6 +716,9 @@ module AppRestic
             catch sd_remote_error
                 give back {ok: no, removed: no, message: "Remote delete failed for " + sd_key + "."}
             end
+        end
+        if is_safe_component(sd_key) is no then
+            give back {ok: no, removed: no, message: "Repository key is not a safe local object name."}
         end
         set sd_path to store_key_path(sd_store, sd_key)
         if files.exists(sd_path) is no then
@@ -1242,6 +1269,27 @@ module AppRestic
         give back "chunk-" + safe_id_text(ck_id)
     end
 
+    to chunk_object_valid(cov_store, cov_master, cov_chunk)
+        if not is_record(cov_chunk) or is_valid_id(cov_chunk.id) is no then
+            give back no
+        end
+        set cov_read to store_get(cov_store, chunk_key(cov_chunk.id))
+        if cov_read.ok is no or cov_read.found is no then
+            give back no
+        end
+        set cov_opened to open_bytes(cov_master, cov_read.text)
+        if cov_opened.ok is no then
+            give back no
+        end
+        if hash.sha256(cov_opened.value) is not cov_chunk.id then
+            give back no
+        end
+        if length(cov_opened.value) is not cov_chunk.size then
+            give back no
+        end
+        give back yes
+    end
+
     to snapshot_key(sk_id)
         give back "snapshot-" + safe_id_text(sk_id)
     end
@@ -1321,6 +1369,7 @@ module AppRestic
         end
         set vp_errors to []
         set vp_count to 0
+        set vp_ids to []
         for each vp_entry in vp_loaded.pack.chunks
             set vp_opened to open_bytes(lp_repo.master_key, vp_entry.data)
             if vp_opened.ok is no then
@@ -1331,6 +1380,19 @@ module AppRestic
                 append("vp_errors", "Chunk size mismatch for " + vp_entry.id + " inside pack " + lp_pack_record.id + ".")
             else
                 set vp_count to vp_count + 1
+                set vp_ids to push(vp_ids, vp_entry.id)
+            end
+        end
+        if is_record(lp_pack_record) and is_list(lp_pack_record.chunks) then
+            for each vp_expected_id in lp_pack_record.chunks
+                if list_contains(vp_ids, vp_expected_id) is no then
+                    append("vp_errors", "Pack " + lp_pack_record.id + " is missing index chunk " + vp_expected_id + ".")
+                end
+            end
+            for each vp_actual_id in vp_ids
+                if list_contains(lp_pack_record.chunks, vp_actual_id) is no then
+                    append("vp_errors", "Pack " + lp_pack_record.id + " contains chunk " + vp_actual_id + " that is not in the index.")
+                end
             end
         end
         give back {ok: length(vp_errors) is 0, code: "", chunks: vp_count, errors: vp_errors}
@@ -1651,10 +1713,21 @@ module AppRestic
             set wp_upload_id to slice_hex(hash.sha256("app-restic:upload:" + wp_built.key + ":" + hash.sha256(wp_built.text)), 0, 32)
         end
         if store_has(wp_store, wp_built.key) then
-            if upload_load(wp_store, wp_upload_id).ok is yes then
-                upload_abort(wp_store, wp_upload_id)
+            set wp_existing_ok to no
+            set wp_existing_repo to {store: wp_store, master_key: wp_master, config: nothing, index: nothing, snapshots: nothing}
+            set wp_existing_loaded to load_pack(wp_existing_repo, wp_built.id)
+            if wp_existing_loaded.ok is yes then
+                set wp_existing_verified to verify_pack(wp_existing_repo, {id: wp_built.id})
+                if wp_existing_verified.ok is yes and wp_existing_verified.chunks is length(wp_built.ids) then
+                    set wp_existing_ok to yes
+                end
             end
-            give back {ok: yes, code: "", pack: {id: wp_built.id, key: wp_built.key, size: wp_built.bytes, chunks: wp_built.ids, checksum: hash.sha256(wp_built.text)}, dedup: yes, resumed: 0, message: ""}
+            if wp_existing_ok is yes then
+                if upload_load(wp_store, wp_upload_id).ok is yes then
+                    upload_abort(wp_store, wp_upload_id)
+                end
+                give back {ok: yes, code: "", pack: {id: wp_built.id, key: wp_built.key, size: wp_built.bytes, chunks: wp_built.ids, checksum: hash.sha256(wp_built.text)}, dedup: yes, resumed: 0, message: ""}
+            end
         end
         if wp_part_size < 1 then
             set wp_written to store_put_atomic(wp_store, wp_built.key, wp_built.text)
@@ -2001,19 +2074,30 @@ module AppRestic
         if not is_text(lsr_snapshot.host) or is_number(lsr_snapshot.time) is no then
             give back {ok: no, snapshot: nothing, message: "Snapshot metadata is malformed: " + lsr_id}
         end
+        if lsr_snapshot.parent is not nothing and lsr_snapshot.parent is not "" then
+            if is_valid_id(lsr_snapshot.parent) is no then
+                give back {ok: no, snapshot: nothing, message: "Snapshot parent id is malformed: " + lsr_id}
+            end
+        end
         set lsr_bad_entry to no
         for each lsr_file in lsr_snapshot.files
             if not is_record(lsr_file) then
                 set lsr_bad_entry to yes
-            else if not is_text(lsr_file.path) or is_number(lsr_file.size) is no or not is_list(lsr_file.chunks) then
+            else if not is_text(lsr_file.path) or is_number(lsr_file.size) is no or floor(lsr_file.size) < 0 or not is_list(lsr_file.chunks) then
                 set lsr_bad_entry to yes
             else
+                set lsr_file_bytes to 0
                 for each lsr_chunk in lsr_file.chunks
                     if not is_record(lsr_chunk) then
                         set lsr_bad_entry to yes
                     else if is_valid_id(lsr_chunk.id) is no or is_number(lsr_chunk.size) is no or floor(lsr_chunk.size) < 0 then
                         set lsr_bad_entry to yes
+                    else
+                        set lsr_file_bytes to lsr_file_bytes + floor(lsr_chunk.size)
                     end
+                end
+                if lsr_file_bytes is not floor(lsr_file.size) then
+                    set lsr_bad_entry to yes
                 end
             end
         end
@@ -2081,16 +2165,16 @@ module AppRestic
                 set bk_file_chunks to []
                 for each bk_chunk in bk_chunks
                     set bk_found to index_find(bk_index, bk_chunk.id)
-                    set bk_object_exists to no
+                    set bk_object_valid to no
                     if bk_dry is no then
-                        set bk_object_exists to store_has(bk_repo.store, chunk_key(bk_chunk.id))
+                        set bk_object_valid to chunk_object_valid(bk_repo.store, bk_repo.master_key, bk_chunk)
                     end
                     if bk_found.found is no then
                         set bk_index to index_add(bk_index, bk_chunk.id, bk_chunk.size)
                     end
-                    if bk_dry is no and (bk_found.found is no or bk_object_exists is no) then
+                    if bk_dry is no and (bk_found.found is no or bk_object_valid is no) then
                         set bk_sealed to nothing
-                        if bk_object_exists is yes then
+                        if bk_object_valid is yes then
                             set bk_existing to store_get(bk_repo.store, chunk_key(bk_chunk.id))
                             if bk_existing.ok is yes and bk_existing.found is yes then
                                 set bk_sealed to bk_existing.text

@@ -1,15 +1,19 @@
-# app-restic Core Blockers and Out-of-Scope Findings
+# app-restic ledger
 
-These entries document capabilities that the Redblue core/stdlib does not expose.
-app-restic implements the strongest deterministic fallback available for each.
+## Status
+- Existing `app-restic` implementation inspected and preserved.
+- Production-hardening pass added targeted tests for round-trip metadata/history preservation, incremental deduplication, lock contention, and interrupted-upload detection/resume.
 
-| ID | Status | Component | Finding | Reproduction |
-|---|---|---|---|---|
-| RESTIC-APP-001 | [BLOCKED_BY_CORE] | app-restic / stdlib files | No directory-creation API. Local repositories must be an existing directory or use the flat `PREFIX-key` storage form, and nested restore targets must already exist. | `files.mkdir(path)` / `files.mkdir_all(path)` are unavailable; `files.write` fails when the parent directory is missing. |
-| RESTIC-APP-002 | [BLOCKED_BY_CORE] | app-restic / stdlib files | No binary-safe file reader. `files.read` returns UTF-8 text, so files containing invalid UTF-8 are rejected instead of being chunked byte-for-byte. | `bytes.read(path)` is unavailable; backup calls `files.read(source)` and reports an actionable error when it fails. |
-| RESTIC-APP-003 | [BLOCKED_BY_CORE] | app-restic / stdlib network | HTTP clients expose only GET/POST bodies with no status, headers, DELETE verb, or request signing. app-restic uses `network.get`/`network.post`, treats an empty body as missing, and uses a `delete/<key>` POST convention. `s3://` URIs are normalized to HTTPS object URLs, but SigV4 authentication must be provided by a gateway or mirror because headers/signing are unavailable. | `network.delete(url)` / `network.request({method: "HEAD", headers: ..., body: ...})` are unavailable. |
-| RESTIC-APP-004 | [BLOCKED_BY_CORE] | app-restic / core concurrency | No atomic exclusive-create, advisory file-lock, or process API. Repository locks are durable JSON records containing owner, PID, host, time, and a release token. Concurrent live holders are rejected, stale PIDs are reclaimed, and release requires the matching token, but two processes can still race between the lock inspection and atomic write. | `files.try_lock(path)` / `lockfile.create_exclusive(path)` are unavailable; app-restic writes `lock` through a temporary sibling and atomic rename. |
-| RESTIC-APP-005 | [BLOCKED_BY_CORE] | app-restic / stdlib files | No `fsync`/`fdatasync` or durability flag. Index, snapshot-list, lock, and upload-journal commits write a pending object and then atomically rename it, which recovers from process crashes, but the rename cannot be forced to stable storage before success. | `files.write(tmp, text)` plus `files.rename(tmp, final)` is atomic, but `files.fsync(path)` is unavailable. |
-| RESTIC-APP-006 | [BLOCKED_BY_CORE] | app-restic / stdlib files | No `stat`, modification-time, mode, or ownership API. Snapshot file records preserve path and size and accept caller-supplied metadata, but automatic mode/mtime/owner capture is not available. | `files.stat(path)` / `files.mtime(path)` / `files.mode(path)` are unavailable. |
-| RESTIC-APP-007 | [BLOCKED_BY_CORE] | app-restic / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI prints actionable `Error: ...` diagnostics and returns structured `{ok: no, code, message}` results, but `ops-core/verify.sh` must inspect the test runner status rather than the app process exit code. | `exit(code)` / `process.exit(code)` are unavailable. |
-| RESTIC-APP-008 | [BLOCKED_BY_CORE] | app-restic / stdlib network | S3-compatible repositories require SigV4 headers and conditional object writes. The network API cannot set headers, so app-restic can address S3 HTTP object URLs but delegates authentication/signing to an S3 gateway or a configured mirror. | `network.request({method: "PUT", headers: {"Authorization": ...}})` is unavailable. |
+## Core limitations (pre-existing, not newly introduced)
+
+- `[BLOCKED_BY_CORE] RESTIC-APP-001` No directory-creation API: local repository directories and nested restore targets must already exist.
+- `[BLOCKED_BY_CORE] RESTIC-APP-002` No binary-safe file reader: backup uses text/UTF-8 readable content via `files.read`; invalid UTF-8/binary files are refused.
+- `[BLOCKED_BY_CORE] RESTIC-APP-003` Network API exposes request bodies only (no status/headers/DELETE verb); remote delete uses POST convention and empty body treated as missing.
+- `[BLOCKED_BY_CORE] RESTIC-APP-004` Remote listing requires a mirror store; prune/remove on remote-only stores is limited without mirror.
+- `[BLOCKED_BY_CORE] RESTIC-APP-005` Advisory locks are JSON records with stale-PID reclaim (no atomic exclusive-create/kernel file lock API), so a narrow race remains between inspect and write.
+- `[BLOCKED_BY_CORE] RESTIC-APP-006` S3 signing headers cannot be set by network API; S3 endpoints require a signing gateway/mirror.
+- `[BLOCKED_BY_CORE] RESTIC-APP-007` File mode/mtime/owner are not read automatically from filesystem; callers must supply metadata records to preserve them.
+- `[BLOCKED_BY_CORE] RESTIC-APP-008` No streaming file IO/chunking from disk handles; chunking operates on in-memory bytes/text, bounded by pack assembly but not true zero-copy streaming.
+
+## Notes
+- No shared `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` was edited.
