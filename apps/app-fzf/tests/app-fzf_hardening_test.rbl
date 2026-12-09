@@ -1,0 +1,265 @@
+test "read0 records preserve embedded newlines and empty records"
+    import app_fzf_core
+    set nul to bytes.text([0])
+    expect app_fzf_core.fz_split_records("a" + nul + "b", yes) to be ["a", "b"]
+    expect app_fzf_core.fz_split_records("a\nb" + nul + "c", yes) to be ["a\nb", "c"]
+    expect app_fzf_core.fz_split_records("", yes) to be []
+    expect app_fzf_core.fz_split_records(nul, yes) to be [""]
+    expect app_fzf_core.fz_split_records(nul + nul, yes) to be ["", ""]
+    expect app_fzf_core.fz_split_records("a\nb\n", yes) to be ["a\nb\n"]
+    expect app_fzf_core.fz_split_records("a\nb\n", no) to be ["a", "b"]
+end
+test "exact and case modes control matching precisely"
+    import app_fzf_core
+    expect length(app_fzf_core.fz_filter_with_options(["a_b_c"], "ac", {exact: yes})) to be 0
+    expect length(app_fzf_core.fz_filter_with_options(["a_b_c"], "ac", {exact: no})) to be 1
+    expect length(app_fzf_core.fz_filter_with_options(["ABC"], "abc", {case_mode: "sensitive"})) to be 0
+    expect length(app_fzf_core.fz_filter_with_options(["ABC"], "abc", {case_mode: "insensitive"})) to be 1
+    expect length(app_fzf_core.fz_filter_with_options(["Abc"], "Abc", {case_mode: "insensitive"})) to be 1
+    expect length(app_fzf_core.fz_filter_with_options(["abc"], "ABC", {case_mode: "smart"})) to be 0
+end
+test "no sort keeps input order while score sort ranks stronger matches first"
+    import app_fzf_core
+    set items to ["a_p_p.rb", "app.rb", "xapp"]
+    set unsorted to app_fzf_core.fz_filter_with_options(items, "app", {no_sort: yes})
+    expect unsorted[0].item to be "a_p_p.rb"
+    expect unsorted[1].item to be "app.rb"
+    expect unsorted[2].item to be "xapp"
+    set sorted to app_fzf_core.fz_filter_with_options(items, "app", {no_sort: no})
+    expect length(sorted) to be 3
+    expect sorted[0].item to be "app.rb"
+end
+test "chunked filtering is identical to whole filtering"
+    import app_fzf_core
+    set items to ["src/app.rb", "a_p_p.rb", "bbb", "app", "docs/app.md", "APP"]
+    for each query in ["app", "^src", "!app", "app !test", "'app.rb", ""]
+        set whole to app_fzf_core.fz_filter_with_options(items, query, {chunk_size: 0})
+        for each chunk in [1, 2, 3, 100]
+            set batched to app_fzf_core.fz_filter_with_options(items, query, {chunk_size: chunk})
+            expect length(batched) to be length(whole)
+            set i to 0
+            while i < length(whole)
+                expect batched[i].item to be whole[i].item
+                expect batched[i].index to be whole[i].index
+                set i to i + 1
+            end
+        end
+    end
+end
+test "header lines are removed from candidates and exposed as a header"
+    import app_fzf_core
+    set path to "tests/app_fzf_hardening_header.txt"
+    files.write(path, "H1\nH2\nalpha\nbeta\n")
+    set options to app_fzf_core.fz_parse_args(["--input", path, "--header-lines", "2"])
+    set loaded to app_fzf_core.fz_load_candidates(options)
+    expect loaded.ok to be yes
+    expect loaded.header to be "H1\nH2"
+    expect loaded.candidates to be ["alpha", "beta"]
+    set tac_options to app_fzf_core.fz_parse_args(["--input", path, "--header-lines", "2", "--tac"])
+    set tac_loaded to app_fzf_core.fz_load_candidates(tac_options)
+    expect tac_loaded.header to be "H1\nH2"
+    expect tac_loaded.candidates to be ["beta", "alpha"]
+    files.delete(path)
+end
+test "filter run honors read0 exact case and header options"
+    import app_fzf_core
+    set nul to bytes.text([0])
+    set path to "tests/app_fzf_hardening_records.txt"
+    files.write(path, "a_b_c" + nul + "ABC" + nul + "abc" + nul + "note\nbody" + nul)
+    set exact to app_fzf_core.fz_run(["--filter", "b_c", "--exact", "--read0", "--input", path])
+    expect exact.ok to be yes
+    expect exact.output to be "a_b_c"
+    set sensitive to app_fzf_core.fz_run(["--filter", "ABC", "--case-sensitive", "--read0", "--input", path])
+    expect sensitive.output to be "ABC"
+    set insensitive to app_fzf_core.fz_run(["--filter", "^abc", "--ignore-case", "--read0", "--input", path])
+    expect insensitive.output to be "ABC\nabc"
+    set multiline to app_fzf_core.fz_run(["--filter", "", "--read0", "--print0", "--input", path])
+    expect text.contains(multiline.output, "note\nbody") to be yes
+    expect text.contains(multiline.output, nul) to be yes
+    files.delete(path)
+end
+test "filter run drops header lines and reverses with tac"
+    import app_fzf_core
+    set path to "tests/app_fzf_hardening_order.txt"
+    files.write(path, "header\none\ntwo\nthree\n")
+    set dropped to app_fzf_core.fz_run(["--filter", "", "--input", path, "--header-lines", "1"])
+    expect dropped.output to be "one\ntwo\nthree"
+    set reversed to app_fzf_core.fz_run(["--filter", "", "--input", path, "--header-lines", "1", "--tac"])
+    expect reversed.output to be "three\ntwo\none"
+    set no_sort to app_fzf_core.fz_run(["--filter", "o", "--input", path, "--no-sort"])
+    expect no_sort.output to be "one\ntwo"
+    files.delete(path)
+end
+test "history records deduplicates and respects the limit"
+    import app_fzf_core
+    set path to "tests/app_fzf_hardening_history.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set missing to app_fzf_core.fz_history_load(path)
+    expect missing.ok to be yes
+    expect missing.entries to be []
+    set first to app_fzf_core.fz_history_record(path, "alpha", 5)
+    expect first.ok to be yes
+    expect first.wrote to be yes
+    expect first.entries to be ["alpha"]
+    set duplicate to app_fzf_core.fz_history_record(path, "alpha", 5)
+    expect duplicate.wrote to be no
+    expect duplicate.entries to be ["alpha"]
+    set beta to app_fzf_core.fz_history_record(path, "beta", 5)
+    expect beta.entries to be ["alpha", "beta"]
+    set gamma to app_fzf_core.fz_history_record(path, "gamma", 2)
+    expect gamma.entries to be ["beta", "gamma"]
+    expect app_fzf_core.fz_read_lines(path) to be ["beta", "gamma"]
+    set empty to app_fzf_core.fz_history_record(path, "", 5)
+    expect empty.wrote to be no
+    set zero to app_fzf_core.fz_history_record(path, "delta", 0)
+    expect zero.entries to be []
+    expect app_fzf_core.fz_read_lines(path) to be []
+    files.delete(path)
+end
+test "safe writes verify content create backups and report failures"
+    import app_fzf_core
+    set path to "tests/app_fzf_hardening_safe.txt"
+    set backup to path + ".bak"
+    files.write(path, "old")
+    set written to app_fzf_core.fz_write_file_safe(path, "new", yes)
+    expect written.ok to be yes
+    expect written.wrote to be yes
+    expect written.backed_up to be yes
+    expect files.read(path) to be "new"
+    expect files.read(backup) to be "old"
+    set failed to app_fzf_core.fz_write_file_safe("tests/no_such_dir/app_fzf_out.txt", "x", no)
+    expect failed.ok to be no
+    expect failed.wrote to be no
+    expect text.contains(failed.message, "Cannot write") to be yes
+    files.delete(path)
+    files.delete(backup)
+end
+test "output persistence supports stdout marker and backups"
+    import app_fzf_core
+    set path to "tests/app_fzf_hardening_persist.txt"
+    files.write(path, "old")
+    set options to app_fzf_core.fz_parse_args(["--output", path, "--backup"])
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], {multi: yes}, [])
+    set accepted to app_fzf_core.fz_accept(state)
+    set persisted to app_fzf_core.fz_persist_output(accepted, options)
+    expect persisted.ok to be yes
+    expect persisted.wrote to be yes
+    expect files.read(path) to be "alpha"
+    expect files.read(path + ".bak") to be "old"
+    set stdout_options to app_fzf_core.fz_parse_args(["--output", "-"])
+    set stdout_persisted to app_fzf_core.fz_persist_output(accepted, stdout_options)
+    expect stdout_persisted.ok to be yes
+    expect stdout_persisted.wrote to be no
+    expect stdout_persisted.output to be "alpha"
+    files.delete(path)
+    files.delete(path + ".bak")
+end
+test "expect keys accept and print the key before query and selection"
+    import app_fzf_core
+    set options to {multi: yes, expect_keys: ["ctrl-v"], print_query: yes}
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], options, [])
+    set state to app_fzf_core.fz_apply_key(state, "tab")
+    set state to app_fzf_core.fz_set_query(state, "al")
+    set state to app_fzf_core.fz_apply_key(state, "ctrl-v")
+    expect state.action to be "accept"
+    expect state.expect_key to be "ctrl-v"
+    expect state.output to be "ctrl-v\nal\nalpha"
+    set enter_state to app_fzf_core.fz_initial_state(["alpha", "beta"], options, [])
+    set enter_state to app_fzf_core.fz_apply_key(enter_state, "enter")
+    expect enter_state.expect_key to be ""
+    expect enter_state.output to be "\n\nalpha"
+    set other to app_fzf_core.fz_initial_state(["alpha"], {multi: yes, expect_keys: ["ctrl-v"]}, [])
+    set other to app_fzf_core.fz_apply_key(other, "ctrl-x")
+    expect other.action to be ""
+    expect text.contains(other.message, "Unknown key") to be yes
+end
+test "cli parses hardening flags and validates their bounds"
+    import app_fzf_core
+    set options to app_fzf_core.fz_parse_args(["--read0", "--exact", "--case-sensitive", "--no-sort", "--tac", "--header-lines", "2", "--expect", "ctrl-v,ctrl-t", "--history", "h.txt", "--history-limit", "25", "--chunk-size", "8", "--workers", "4", "--backup"])
+    expect options.read0 to be yes
+    expect options.exact to be yes
+    expect options.case_mode to be "sensitive"
+    expect options.no_sort to be yes
+    expect options.tac to be yes
+    expect options.header_lines to be 2
+    expect options.expect_keys to be ["ctrl-v", "ctrl-t"]
+    expect options.history to be "h.txt"
+    expect options.history_limit to be 25
+    expect options.chunk_size to be 8
+    expect options.workers to be 4
+    expect options.backup to be yes
+    expect app_fzf_core.fz_parse_args(["--ignore-case"]).case_mode to be "insensitive"
+    expect app_fzf_core.fz_parse_args(["--smart-case"]).case_mode to be "smart"
+    expect app_fzf_core.fz_parse_args(["-e"]).exact to be yes
+    expect app_fzf_core.fz_parse_args(["-V"]).version to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--workers", "0"]).error, "between 1 and 64") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--workers", "65"]).error, "between 1 and 64") to be yes
+    expect app_fzf_core.fz_parse_args(["--header-lines", "-1"]).error to be "--header-lines needs a non-negative number."
+    expect app_fzf_core.fz_parse_args(["--chunk-size", "x"]).error to be "--chunk-size needs a non-negative number."
+    expect text.contains(app_fzf_core.fz_parse_args(["--history-limit", "10001"]).error, "at most") to be yes
+    expect app_fzf_core.fz_parse_args(["--history"]).error to be "--history needs a value."
+end
+test "filter run writes backup files and supports output marker"
+    import app_fzf_core
+    set input to "tests/app_fzf_hardening_run_in.txt"
+    set output to "tests/app_fzf_hardening_run_out.txt"
+    files.write(input, "src/app.rb\nsrc/app_test.rb\ndocs/app.md\n")
+    files.write(output, "previous")
+    set result to app_fzf_core.fz_run(["--filter", "app ^src", "--input", input, "--output", output, "--backup", "--chunk-size", "2"])
+    expect result.ok to be yes
+    expect files.read(output) to be "src/app.rb\nsrc/app_test.rb"
+    expect files.read(output + ".bak") to be "previous"
+    set stdout to app_fzf_core.fz_run(["--filter", "docs", "--input", input, "--output", "-"])
+    expect stdout.ok to be yes
+    expect stdout.output to be "docs/app.md"
+    files.delete(input)
+    files.delete(output)
+    files.delete(output + ".bak")
+end
+test "query edge cases tolerate unmatched quotes and escapes"
+    import app_fzf_core
+    set unmatched to app_fzf_core.fz_parse_query("'open quote")
+    expect length(unmatched.terms) to be 1
+    expect unmatched.terms[0].text to be "open quote"
+    expect unmatched.terms[0].mode to be "exact"
+    set trailing_escape to app_fzf_core.fz_parse_query("foo\\")
+    expect length(trailing_escape.terms) to be 1
+    expect trailing_escape.terms[0].text to be "foo\\"
+    expect length(app_fzf_core.fz_filter(["a b", "ab"], "'a b")) to be 1
+end
+test "preview offset and empty selection remain safe"
+    import app_fzf_core
+    set options to {preview: yes, preview_lines: 3, preview_width: 20, preview_offset: 999, preview_numbers: yes}
+    set none to app_fzf_core.fz_build_preview(nothing, options)
+    expect none to be ["(no selection)"]
+    set blank to app_fzf_core.fz_build_preview("", options)
+    expect blank to be ["(no selection)"]
+    set text_preview to app_fzf_core.fz_build_preview("one\ntwo", options)
+    expect text_preview[0] to be "(end of preview)"
+end
+test "blank lines and duplicate records survive read0 filtering"
+    import app_fzf_core
+    set nul to bytes.text([0])
+    set items to ["", "dup", "dup", ""]
+    set result to app_fzf_core.fz_filter_with_options(items, "^$", {chunk_size: 2})
+    expect length(result) to be 2
+    expect result[0].item to be ""
+    expect result[1].item to be ""
+    set loaded to app_fzf_core.fz_split_records(nul + nul + "dup" + nul, yes)
+    expect loaded to be ["", "", "dup"]
+end
+test "workers hint and chunk size do not change deterministic results"
+    import app_fzf_core
+    set items to ["bbb", "a", "cc", "app.rb", "a_p_p.rb"]
+    set baseline to app_fzf_core.fz_filter(items, "app")
+    set options to app_fzf_core.fz_parse_args(["--filter", "app", "--workers", "8", "--chunk-size", "2", "--input", "tests/app_fzf_hardening_workers.txt"])
+    files.write(options.input, "bbb\na\ncc\napp.rb\na_p_p.rb\n")
+    set loaded to app_fzf_core.fz_load_candidates(options)
+    set configured to app_fzf_core.fz_filter_with_options(loaded.candidates, "app", {chunk_size: options.chunk_size})
+    expect length(configured) to be length(baseline)
+    expect configured[0].item to be baseline[0].item
+    expect configured[1].item to be baseline[1].item
+    files.delete(options.input)
+end

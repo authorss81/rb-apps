@@ -1,0 +1,297 @@
+test "history verification detects corrupt lines and repair drops them"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_history_verify.txt"
+    set backup to path + ".bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    set nul to bytes.text([0])
+    files.write(path, "alpha\nbad" + nul + "line\nbeta\n")
+    set verify to app_fzf_core.fz_history_verify(path)
+    expect verify.ok to be no
+    expect verify.invalid to be 1
+    expect verify.valid to be 2
+    set snapshot to app_fzf_core.fz_history_snapshot(path)
+    expect snapshot.entries to be ["alpha", "beta"]
+    expect snapshot.invalid to be 1
+    set repaired to app_fzf_core.fz_history_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be 1
+    expect repaired.entries to be ["alpha", "beta"]
+    expect app_fzf_core.fz_read_lines(path) to be ["alpha", "beta"]
+    expect files.exists(backup) to be yes
+    set clean to app_fzf_core.fz_history_verify(path)
+    expect clean.ok to be yes
+    expect clean.valid to be 2
+    files.delete(path)
+    files.delete(backup)
+end
+test "history recovery restores missing and unusable primary files from backup"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_history_recover.txt"
+    set backup to path + ".bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    set nul to bytes.text([0])
+    files.write(backup, "one\ntwo\n")
+    set recovered to app_fzf_core.fz_history_recover(path)
+    expect recovered.ok to be yes
+    expect recovered.restored to be yes
+    expect recovered.backup_used to be yes
+    expect recovered.entries to be ["one", "two"]
+    expect app_fzf_core.fz_read_lines(path) to be ["one", "two"]
+    files.write(path, "broken" + nul + "line\n")
+    set repaired to app_fzf_core.fz_history_recover(path)
+    expect repaired.ok to be yes
+    expect repaired.restored to be yes
+    expect repaired.entries to be ["one", "two"]
+    expect app_fzf_core.fz_read_lines(path) to be ["one", "two"]
+    files.delete(path)
+    files.delete(backup)
+    set fresh to app_fzf_core.fz_history_recover(path)
+    expect fresh.ok to be yes
+    expect fresh.fresh to be yes
+    expect fresh.entries to be []
+end
+test "history export import and clear preserve plain text semantics"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_history_actions.txt"
+    set backup to path + ".bak"
+    set source to "tests/app_fzf_slice3_history_source.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    if files.exists(source) then
+        files.delete(source)
+    end
+    files.write(path, "one\ntwo\nthree\n")
+    set exported to app_fzf_core.fz_history_export(path, 2)
+    expect exported.ok to be yes
+    expect exported.entries to be ["two", "three"]
+    expect exported.text to be "two\nthree"
+    expect exported.total to be 3
+    files.write(source, "four\nfive\n")
+    set imported to app_fzf_core.fz_history_import(path, source, 4)
+    expect imported.ok to be yes
+    expect imported.imported to be 2
+    expect imported.entries to be ["two", "three", "four", "five"]
+    expect app_fzf_core.fz_read_lines(path) to be ["two", "three", "four", "five"]
+    set alias to app_fzf_core.fz_history_import(path, "./" + path, 4)
+    expect alias.ok to be no
+    set cleared to app_fzf_core.fz_history_clear(path)
+    expect cleared.ok to be yes
+    expect cleared.cleared to be 4
+    expect app_fzf_core.fz_read_lines(path) to be []
+    files.delete(path)
+    files.delete(source)
+end
+test "worker batching is deterministic and matches serial filtering"
+    import app_fzf_core
+    set items to ["src/app.rb", "a_p_p.rb", "bbb", "app", "docs/app.md", "APP", "lib/app_test.rb", "no_match", "app/app.rb", "README.md"]
+    for each query in ["app", "^src", "!app", "app !test", "'app.rb", ""]
+        set whole to app_fzf_core.fz_filter_with_options(items, query, {workers: 1})
+        for each workers in [2, 3, 4, 8, 64]
+            set batched to app_fzf_core.fz_filter_with_options(items, query, {workers: workers})
+            expect length(batched) to be length(whole)
+            set i to 0
+            while i < length(whole)
+                expect batched[i].item to be whole[i].item
+                expect batched[i].index to be whole[i].index
+                set i to i + 1
+            end
+        end
+    end
+    expect app_fzf_core.fz_batch_sizes(0, 4) to be []
+    expect app_fzf_core.fz_batch_sizes(5, 2) to be [3, 2]
+    expect app_fzf_core.fz_batch_sizes(3, 5) to be [1, 1, 1]
+    expect app_fzf_core.fz_batch_sizes(10, 3) to be [4, 3, 3]
+    expect app_fzf_core.fz_batch_sizes(5, 0) to be [5]
+    set batches to app_fzf_core.fz_schedule_batches(items, 3)
+    expect length(batches) to be 3
+    expect length(batches[0]) to be 4
+    expect length(batches[1]) to be 3
+    expect length(batches[2]) to be 3
+end
+test "limit and max-results truncate filter output after ordering"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_limit.txt"
+    files.write(path, "one\ntwo\nthree\nfour\n")
+    set limited to app_fzf_core.fz_run(["--filter", "", "--input", path, "--limit", "2"])
+    expect limited.ok to be yes
+    expect limited.output to be "one\ntwo"
+    set maxed to app_fzf_core.fz_run(["--filter", "", "--input", path, "--max-results", "1"])
+    expect maxed.output to be "one"
+    set scored to app_fzf_core.fz_run(["--filter", "o", "--input", path, "--limit", "1"])
+    expect scored.ok to be yes
+    expect length(text.split(scored.output, "\n")) to be 1
+    expect app_fzf_core.fz_parse_args(["--limit", "-1"]).error to be "--limit needs a non-negative number."
+    expect app_fzf_core.fz_filter_with_options(["a", "b", "c"], "", {max_results: 2, workers: 2})[0].item to be "a"
+    files.delete(path)
+end
+test "ignore-missing skips unreadable inputs while preserving failures by default"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_ignore.txt"
+    set missing to "tests/app_fzf_slice3_missing.txt"
+    files.write(path, "alpha\nbeta\n")
+    if files.exists(missing) then
+        files.delete(missing)
+    end
+    set strict to app_fzf_core.fz_run(["--filter", "", "--input", path, missing])
+    expect strict.ok to be no
+    expect text.contains(strict.message, "Cannot read") to be yes
+    set relaxed to app_fzf_core.fz_run(["--filter", "", "--input", path, missing, "--ignore-missing"])
+    expect relaxed.ok to be yes
+    expect relaxed.output to be "alpha\nbeta"
+    set loaded to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, missing, "--ignore-missing"]))
+    expect loaded.ok to be yes
+    expect loaded.skipped to be 1
+    expect length(loaded.warnings) to be 1
+    set all_missing to app_fzf_core.fz_run(["--filter", "", "--input", missing, "--ignore-missing"])
+    expect all_missing.ok to be yes
+    expect all_missing.output to be ""
+    set reset to app_fzf_core.fz_parse_args(["--ignore-missing", "--no-ignore-missing"])
+    expect reset.ignore_missing to be no
+    files.delete(path)
+end
+test "history CLI actions parse and execute without input files"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_history_cli.txt"
+    set backup to path + ".bak"
+    set output to "tests/app_fzf_slice3_history_cli_out.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    if files.exists(output) then
+        files.delete(output)
+    end
+    set parsed to app_fzf_core.fz_parse_args(["--history", path, "--history-clear", "--history-verify"])
+    expect text.contains(parsed.error, "Only one history action") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--history-clear"]).error, "need --history") to be yes
+    expect app_fzf_core.fz_parse_args(["--history", path, "--history-clear"]).history_clear to be yes
+    expect app_fzf_core.fz_parse_args(["--history", path, "--history-verify"]).history_verify to be yes
+    expect app_fzf_core.fz_parse_args(["--history", path, "--history-export"]).history_export to be yes
+    expect app_fzf_core.fz_parse_args(["--history", path, "--repair-history"]).repair_history to be yes
+    expect app_fzf_core.fz_parse_args(["--history", path, "--history-import", path]).error to be "History and import source must be different files."
+    files.write(path, "one\ntwo\n")
+    set verified to app_fzf_core.fz_run(["--history", path, "--history-verify"])
+    expect verified.ok to be yes
+    expect text.contains(verified.message, "OK") to be yes
+    set exported to app_fzf_core.fz_run(["--history", path, "--history-export", "--history-limit", "1", "--output", output])
+    expect exported.ok to be yes
+    expect exported.output to be "two"
+    expect files.read(output) to be "two"
+    set cleared to app_fzf_core.fz_run(["--history", path, "--history-clear"])
+    expect cleared.ok to be yes
+    expect app_fzf_core.fz_read_lines(path) to be []
+    files.delete(path)
+    files.delete(output)
+end
+test "history append recovers backups repairs corrupt lines and keeps limits"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_history_append.txt"
+    set backup to path + ".bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    files.write(backup, "alpha\nbeta\n")
+    set restored to app_fzf_core.fz_history_record(path, "gamma", 5)
+    expect restored.ok to be yes
+    expect restored.wrote to be yes
+    expect restored.recovered to be yes
+    expect restored.entries to be ["alpha", "beta", "gamma"]
+    set nul to bytes.text([0])
+    files.write(path, "alpha\nbad" + nul + "line\n")
+    set repaired to app_fzf_core.fz_history_record(path, "beta", 5)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be 1
+    expect repaired.entries to be ["alpha", "beta"]
+    expect app_fzf_core.fz_read_lines(path) to be ["alpha", "beta"]
+    set limited to app_fzf_core.fz_history_record(path, "gamma", 1)
+    expect limited.entries to be ["gamma"]
+    set zero to app_fzf_core.fz_history_record(path, "delta", 0)
+    expect zero.entries to be []
+    expect app_fzf_core.fz_read_lines(path) to be []
+    files.delete(path)
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+end
+test "safe writes use atomic sidecars without leaving temporary files"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_safe.txt"
+    set backup to path + ".bak"
+    set temp to path + ".tmp"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    if files.exists(temp) then
+        files.delete(temp)
+    end
+    files.write(path, "old")
+    set written to app_fzf_core.fz_write_file_safe(path, "new", yes)
+    expect written.ok to be yes
+    expect written.backed_up to be yes
+    expect files.read(path) to be "new"
+    expect files.read(backup) to be "old"
+    expect files.exists(temp) to be no
+    set atomic to app_fzf_core.fz_write_file_atomic(path, "next")
+    expect atomic.ok to be yes
+    expect files.read(path) to be "next"
+    files.delete(path)
+    files.delete(backup)
+end
+test "history edge cases handle missing files zero limits and invalid exports"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_history_edge.txt"
+    set backup to path + ".bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    set fresh_verify to app_fzf_core.fz_history_verify(path)
+    expect fresh_verify.ok to be yes
+    expect fresh_verify.fresh to be yes
+    set fresh_clear to app_fzf_core.fz_history_clear(path)
+    expect fresh_clear.ok to be yes
+    expect fresh_clear.fresh to be yes
+    files.write(backup, "old\n")
+    set backup_clear to app_fzf_core.fz_history_clear(path)
+    expect backup_clear.ok to be yes
+    expect backup_clear.backup to be yes
+    expect files.exists(backup) to be no
+    set fresh_repair to app_fzf_core.fz_history_repair(path)
+    expect fresh_repair.ok to be yes
+    expect fresh_repair.repaired to be 0
+    set fresh_export to app_fzf_core.fz_history_export(path, 0)
+    expect fresh_export.ok to be yes
+    expect fresh_export.entries to be []
+    expect fresh_export.text to be ""
+    expect app_fzf_core.fz_history_export(path, 10).entries to be []
+    expect app_fzf_core.fz_history_clear("").ok to be no
+    expect app_fzf_core.fz_history_verify("").ok to be no
+    expect app_fzf_core.fz_history_recover("").ok to be no
+    expect app_fzf_core.fz_history_repair("").ok to be no
+    expect app_fzf_core.fz_history_export("", 1).ok to be no
+    expect app_fzf_core.fz_history_import("", path, 1).ok to be no
+end
