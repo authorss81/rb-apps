@@ -376,6 +376,218 @@ module MarkdownEditor
         give back f25_state
     end
 
+    to duplicate_line(du_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set du_value to du_state.lines[du_state.cursor_line]
+        set du_state to MarkdownEditor.open_line_below(du_state, du_value)
+        set du_state.message to "Duplicated line"
+        give back du_state
+    end
+
+    to move_line_up(mu_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if mu_state.cursor_line > 0 then
+            set mu_index to mu_state.cursor_line
+            set mu_previous to mu_state.lines[mu_index - 1]
+            set mu_current to mu_state.lines[mu_index]
+            set mu_state.lines to MarkdownEditor.replace_line(mu_state.lines, mu_index - 1, mu_current)
+            set mu_state.lines to MarkdownEditor.replace_line(mu_state.lines, mu_index, mu_previous)
+            set mu_state.cursor_line to mu_index - 1
+            set mu_state.dirty to yes
+            set mu_state.message to "Moved line up"
+        end
+        give back mu_state
+    end
+
+    to move_line_down(md_state)
+        import MarkdownParser
+        import MarkdownHtml
+        if md_state.cursor_line < length(md_state.lines) - 1 then
+            set md_index to md_state.cursor_line
+            set md_next to md_state.lines[md_index + 1]
+            set md_current to md_state.lines[md_index]
+            set md_state.lines to MarkdownEditor.replace_line(md_state.lines, md_index + 1, md_current)
+            set md_state.lines to MarkdownEditor.replace_line(md_state.lines, md_index, md_next)
+            set md_state.cursor_line to md_index + 1
+            set md_state.dirty to yes
+            set md_state.message to "Moved line down"
+        end
+        give back md_state
+    end
+
+    to indent_line(il_state, il_prefix)
+        import MarkdownParser
+        import MarkdownHtml
+        if il_prefix is "" then
+            give back il_state
+        end
+        set il_current to il_state.lines[il_state.cursor_line]
+        set il_state.lines to MarkdownEditor.replace_line(il_state.lines, il_state.cursor_line, il_prefix + il_current)
+        set il_state.cursor_col to il_state.cursor_col + length(il_prefix)
+        set il_state.dirty to yes
+        set il_state.message to "Indented line"
+        give back il_state
+    end
+
+    to dedent_line(dl_state, dl_count)
+        import MarkdownParser
+        import MarkdownHtml
+        set dl_current to dl_state.lines[dl_state.cursor_line]
+        set dl_removed to 0
+        while dl_removed < dl_count and dl_removed < length(dl_current)
+            set dl_ch to MarkdownEditor.safe_slice(dl_current, dl_removed, 1)
+            if dl_ch is " " or dl_ch is "\t" then
+                set dl_removed to dl_removed + 1
+            else
+                break
+            end
+        end
+        if dl_removed > 0 then
+            set dl_rest to MarkdownEditor.safe_slice(dl_current, dl_removed, length(dl_current) - dl_removed)
+            set dl_state.lines to MarkdownEditor.replace_line(dl_state.lines, dl_state.cursor_line, dl_rest)
+            set dl_state.cursor_col to dl_state.cursor_col - dl_removed
+            if dl_state.cursor_col < 0 then
+                set dl_state.cursor_col to 0
+            end
+            set dl_state.dirty to yes
+            set dl_state.message to "Dedented line"
+        end
+        give back dl_state
+    end
+
+    to trim_line_end(te_value)
+        import MarkdownParser
+        import MarkdownHtml
+        set te_end to length(te_value)
+        while te_end > 0
+            set te_ch to MarkdownEditor.safe_slice(te_value, te_end - 1, 1)
+            if te_ch is " " or te_ch is "\t" then
+                set te_end to te_end - 1
+            else
+                break
+            end
+        end
+        give back MarkdownEditor.safe_slice(te_value, 0, te_end)
+    end
+
+    to trim_trailing_whitespace(tw_state)
+        import MarkdownParser
+        import MarkdownHtml
+        set tw_output to []
+        set tw_changed to no
+        for each tw_line in tw_state.lines
+            set tw_trimmed to MarkdownEditor.trim_line_end(tw_line)
+            if tw_trimmed is not tw_line then
+                set tw_changed to yes
+            end
+            set tw_output to push(tw_output, tw_trimmed)
+        end
+        if tw_changed is yes then
+            set tw_state.lines to tw_output
+            set tw_state to MarkdownEditor.clamp_column(tw_state)
+            set tw_state.dirty to yes
+            set tw_state.message to "Trimmed trailing whitespace"
+        end
+        give back tw_state
+    end
+
+    to find_matches(fm_state, fm_needle)
+        import MarkdownParser
+        import MarkdownHtml
+        set fm_output to []
+        if fm_needle is "" then
+            give back fm_output
+        end
+        set fm_line_index to 0
+        while fm_line_index < length(fm_state.lines)
+            set fm_line to fm_state.lines[fm_line_index]
+            set fm_from to 0
+            set fm_searching to yes
+            while fm_searching is yes
+                set fm_at to text.index_of(MarkdownEditor.safe_slice(fm_line, fm_from, length(fm_line) - fm_from), fm_needle)
+                if fm_at is nothing then
+                    set fm_searching to no
+                else
+                    set fm_column to fm_from + fm_at
+                    set fm_output to push(fm_output, {line: fm_line_index, column: fm_column, text: fm_line})
+                    set fm_from to fm_column + length(fm_needle)
+                    if fm_from > length(fm_line) then
+                        set fm_searching to no
+                    end
+                end
+            end
+            set fm_line_index to fm_line_index + 1
+        end
+        give back fm_output
+    end
+
+    to replace_all_text(ra_state, ra_needle, ra_replacement)
+        import MarkdownParser
+        import MarkdownHtml
+        if ra_needle is "" then
+            set ra_state.message to "Nothing to replace"
+            give back ra_state
+        end
+        set ra_source to MarkdownEditor.text_of(ra_state)
+        set ra_output to ""
+        set ra_from to 0
+        set ra_count to 0
+        while ra_from <= length(ra_source)
+            set ra_at to text.index_of(MarkdownEditor.safe_slice(ra_source, ra_from, length(ra_source) - ra_from), ra_needle)
+            if ra_at is nothing then
+                set ra_output to ra_output + MarkdownEditor.safe_slice(ra_source, ra_from, length(ra_source) - ra_from)
+                set ra_from to length(ra_source) + 1
+            else
+                set ra_column to ra_from + ra_at
+                set ra_output to ra_output + MarkdownEditor.safe_slice(ra_source, ra_from, ra_column - ra_from) + ra_replacement
+                set ra_from to ra_column + length(ra_needle)
+                set ra_count to ra_count + 1
+            end
+        end
+        if ra_count > 0 then
+            set ra_state to MarkdownEditor.replace_text(ra_state, ra_output)
+            set ra_state.message to "Replaced " + to_text(ra_count) + " occurrence(s)"
+        else
+            set ra_state.message to "No matches found"
+        end
+        give back ra_state
+    end
+
+    to save_temporary_path(st_path)
+        import MarkdownParser
+        import MarkdownHtml
+        set st_now to time.now()
+        set st_base to st_path + ".tmp." + to_text(st_now.seconds) + "." + to_text(st_now.nanoseconds)
+        set st_candidate to st_base
+        set st_attempt to 0
+        while files.exists(st_candidate) and st_attempt < 100
+            set st_attempt to st_attempt + 1
+            set st_candidate to st_base + "-" + to_text(st_attempt)
+        end
+        if files.exists(st_candidate) then
+            give back nothing
+        end
+        give back st_candidate
+    end
+
+    to delete_quiet(dq_path)
+        import MarkdownParser
+        import MarkdownHtml
+        if dq_path is nothing then
+            give back nothing
+        end
+        if files.exists(dq_path) then
+            try
+                files.delete(dq_path)
+            catch error
+                give back nothing
+            end
+        end
+        give back nothing
+    end
+
     to open_line_below(f26_state, f26_value)
         import MarkdownParser
         import MarkdownHtml
@@ -468,13 +680,19 @@ module MarkdownEditor
         if f31_target is nothing or trim(to_text(f31_target)) is "" then
             give back {ok: no, state: f31_state, message: "No file path to save."}
         end
+        set f31_temporary to MarkdownEditor.save_temporary_path(f31_target)
+        if f31_temporary is nothing then
+            give back {ok: no, state: f31_state, message: "cannot save: no unique temporary path available"}
+        end
         try
-            files.write(f31_target, MarkdownEditor.text_of(f31_state))
+            files.write(f31_temporary, MarkdownEditor.text_of(f31_state))
+            files.rename(f31_temporary, f31_target)
             set f31_state.path to f31_target
             set f31_state.dirty to no
             set f31_state.message to "Saved " + f31_target
             give back {ok: yes, state: f31_state, message: ""}
         catch error of Error f31_problem
+            MarkdownEditor.delete_quiet(f31_temporary)
             give back {ok: no, state: f31_state, message: f31_problem.message}
         end
     end

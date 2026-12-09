@@ -101,6 +101,20 @@ module MarkdownIde
                         set f3_lines to push(f3_lines, "- " + f3_item.text)
                     end
                 end
+            else if f3_block.type is "table" then
+                set f3_header_cells to []
+                for each f3_cell in f3_block.header
+                    set f3_header_cells to push(f3_header_cells, MarkdownInline.plain(f3_cell))
+                end
+                set f3_lines to push(f3_lines, "| " + join(f3_header_cells, " | ") + " |")
+                set f3_lines to push(f3_lines, "| " + join(f3_block.aligns, " | ") + " |")
+                for each f3_row in f3_block.rows
+                    set f3_row_cells to []
+                    for each f3_cell in f3_row
+                        set f3_row_cells to push(f3_row_cells, MarkdownInline.plain(f3_cell))
+                    end
+                    set f3_lines to push(f3_lines, "| " + join(f3_row_cells, " | ") + " |")
+                end
             else if f3_block.type is "hr" then
                 set f3_lines to push(f3_lines, "---")
             end
@@ -189,7 +203,16 @@ module MarkdownIde
         set f7_lines to push(f7_lines, "  rb run src/main.rb --recover FILE       restore FILE from FILE.bak when needed")
         set f7_lines to push(f7_lines, "  rb run src/main.rb --session-save FILE [SESSION]")
         set f7_lines to push(f7_lines, "  rb run src/main.rb --session-load SESSION")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --session-clear SESSION")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --session-restore SESSION")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --stats FILE        report lines, words, chars and blocks")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --search FILE TEXT  print matching lines with positions")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --replace FILE FROM TO")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --restore FILE      restore FILE from FILE.bak")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-status FILE  show the advisory lock state")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --clean FILE        remove stale locks and temp files")
         set f7_lines to push(f7_lines, "  rb run src/main.rb -- FILE              open a file whose name starts with '-'")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --version            show the version")
         set f7_lines to push(f7_lines, "  rb run src/main.rb --help              show this help")
         set f7_lines to push(f7_lines, "")
         set f7_lines to push(f7_lines, "Live editor commands:")
@@ -206,6 +229,17 @@ module MarkdownIde
         set f7_lines to push(f7_lines, "  :w [FILE]             save the document atomically")
         set f7_lines to push(f7_lines, "  :verify               validate the document and show its hash")
         set f7_lines to push(f7_lines, "  :backup               copy the document to FILE.bak")
+        set f7_lines to push(f7_lines, "  :stats                show document line, word and block counts")
+        set f7_lines to push(f7_lines, "  :search TEXT          find TEXT in the document")
+        set f7_lines to push(f7_lines, "  :replace FROM TO      replace every FROM with TO")
+        set f7_lines to push(f7_lines, "  :duplicate            duplicate the current line")
+        set f7_lines to push(f7_lines, "  :move-up / :move-down reorder the current line")
+        set f7_lines to push(f7_lines, "  :indent [PREFIX]      prefix the current line (default two spaces)")
+        set f7_lines to push(f7_lines, "  :dedent [N]           remove up to N leading spaces")
+        set f7_lines to push(f7_lines, "  :trim                 strip trailing whitespace from every line")
+        set f7_lines to push(f7_lines, "  :lock                 show the advisory lock state")
+        set f7_lines to push(f7_lines, "  :clean                remove stale locks and temporary files")
+        set f7_lines to push(f7_lines, "  :recover              restore the document from FILE.bak when needed")
         set f7_lines to push(f7_lines, "  :session [FILE]       persist the editor session")
         set f7_lines to push(f7_lines, "  :restore FILE         load a persisted session")
         set f7_lines to push(f7_lines, "  :o FILE               open FILE")
@@ -223,6 +257,16 @@ module MarkdownIde
         import MarkdownHtml
         import MarkdownEditor
         give back {ok: yes, output: f8_output, message: "", changed: f8_changed, interactive: no, state: nothing, quit: no}
+    end
+
+    to info_result(ir_state, ir_output, ir_changed)
+        import MarkdownInline
+        import MarkdownParser
+        import MarkdownHtml
+        import MarkdownEditor
+        set ir_result to MarkdownIde.ok_result(ir_output, ir_changed)
+        set ir_result.state to ir_state
+        give back ir_result
     end
 
     to error_result(f9_message)
@@ -246,12 +290,28 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
-        try
-            set f11_number to to_number(trim(to_text(f11_value)))
-            if floor(f11_number) is not f11_number then
+        set f11_text to trim(to_text(f11_value))
+        if f11_text is "" then
+            give back nothing
+        end
+        set f11_start to 0
+        set f11_first to MarkdownIde.safe_slice(f11_text, 0, 1)
+        if f11_first is "-" or f11_first is "+" then
+            set f11_start to 1
+        end
+        if f11_start >= length(f11_text) then
+            give back nothing
+        end
+        set f11_i to f11_start
+        while f11_i < length(f11_text)
+            set f11_ch to MarkdownIde.safe_slice(f11_text, f11_i, 1)
+            if text.index_of("0123456789", f11_ch) is nothing then
                 give back nothing
             end
-            give back f11_number
+            set f11_i to f11_i + 1
+        end
+        try
+            give back to_number(f11_text)
         catch error
             give back nothing
         end
@@ -309,19 +369,142 @@ module MarkdownIde
             set f15_name to MarkdownIde.command_name(f15_body)
             set f15_argument to MarkdownIde.command_argument(f15_body)
             if f15_name is "help" then
-                give back MarkdownIde.ok_result(MarkdownIde.usage(), no)
+                give back MarkdownIde.info_result(f15_state, MarkdownIde.usage(), no)
             end
             if f15_name is "outline" then
-                give back MarkdownIde.ok_result(MarkdownIde.render_outline(MarkdownEditor.editor_document(f15_state)), no)
+                give back MarkdownIde.info_result(f15_state, MarkdownIde.render_outline(MarkdownEditor.editor_document(f15_state)), no)
             end
             if f15_name is "preview" then
-                give back MarkdownIde.ok_result(MarkdownIde.render_preview(MarkdownEditor.editor_document(f15_state)), no)
+                give back MarkdownIde.info_result(f15_state, MarkdownIde.render_preview(MarkdownEditor.editor_document(f15_state)), no)
             end
             if f15_name is "html" then
-                give back MarkdownIde.ok_result(MarkdownEditor.editor_html(f15_state, nothing), no)
+                give back MarkdownIde.info_result(f15_state, MarkdownEditor.editor_html(f15_state, nothing), no)
             end
             if f15_name is "status" then
-                give back MarkdownIde.ok_result(MarkdownIde.render_editor(f15_state), no)
+                give back MarkdownIde.info_result(f15_state, MarkdownIde.render_editor(f15_state), no)
+            end
+            if f15_name is "stats" then
+                set f15_stats to MarkdownIde.state_stats(f15_state)
+                set f15_stats_text to to_text(f15_stats.lines) + " lines, " + to_text(f15_stats.words) + " words, " + to_text(f15_stats.characters) + " chars, " + to_text(f15_stats.blocks) + " blocks, " + to_text(f15_stats.headings) + " headings"
+                if f15_state.path is not nothing then
+                    set f15_stats_text to f15_stats_text + ", " + MarkdownStore.document_hash(MarkdownEditor.text_of(f15_state))
+                end
+                give back MarkdownIde.info_result(f15_state, f15_stats_text, no)
+            end
+            if f15_name is "search" then
+                if f15_argument is "" then
+                    give back MarkdownIde.error_result(":search needs text.")
+                end
+                set f15_found to MarkdownEditor.find_matches(f15_state, f15_argument)
+                set f15_search_path to "(untitled)"
+                if f15_state.path is not nothing then
+                    set f15_search_path to to_text(f15_state.path)
+                end
+                give back MarkdownIde.info_result(f15_state, MarkdownIde.search_text_output(f15_search_path, f15_found, f15_argument), no)
+            end
+            if f15_name is "replace" then
+                if f15_argument is "" then
+                    give back MarkdownIde.error_result(":replace needs text to find.")
+                end
+                set f15_replace_parts to MarkdownIde.split_first(f15_argument)
+                set f15_state to MarkdownEditor.replace_all_text(f15_state, f15_replace_parts.first, f15_replace_parts.rest)
+                set f15_result to MarkdownIde.ok_result(f15_state.message, yes)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "duplicate" then
+                set f15_state to MarkdownEditor.duplicate_line(f15_state)
+                set f15_result to MarkdownIde.ok_result("Duplicated line.", yes)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "move-up" then
+                set f15_state to MarkdownEditor.move_line_up(f15_state)
+                set f15_result to MarkdownIde.ok_result("Moved line up.", yes)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "move-down" then
+                set f15_state to MarkdownEditor.move_line_down(f15_state)
+                set f15_result to MarkdownIde.ok_result("Moved line down.", yes)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "indent" then
+                set f15_indent_prefix to f15_argument
+                if f15_indent_prefix is "" then
+                    set f15_indent_prefix to "  "
+                end
+                set f15_state to MarkdownEditor.indent_line(f15_state, f15_indent_prefix)
+                set f15_result to MarkdownIde.ok_result("Indented line.", yes)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "dedent" then
+                set f15_dedent_count to 1
+                if f15_argument is not "" then
+                    set f15_parsed_dedent to MarkdownIde.parse_int(f15_argument)
+                    if f15_parsed_dedent is nothing then
+                        give back MarkdownIde.error_result(":dedent needs a positive whole number.")
+                    end
+                    if f15_parsed_dedent < 1 then
+                        give back MarkdownIde.error_result(":dedent needs a positive whole number.")
+                    end
+                    set f15_dedent_count to f15_parsed_dedent
+                end
+                set f15_state to MarkdownEditor.dedent_line(f15_state, f15_dedent_count)
+                set f15_result to MarkdownIde.ok_result("Dedented line.", yes)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "trim" then
+                set f15_state to MarkdownEditor.trim_trailing_whitespace(f15_state)
+                set f15_result to MarkdownIde.ok_result(f15_state.message, yes)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "lock" then
+                if f15_state.path is nothing then
+                    give back MarkdownIde.error_result(":lock needs a saved document.")
+                end
+                set f15_lock_status to MarkdownStore.lock_status(f15_state.path)
+                if f15_lock_status.ok is no then
+                    give back MarkdownIde.error_result(f15_lock_status.error)
+                end
+                if f15_lock_status.present is no then
+                    give back MarkdownIde.info_result(f15_state, "No lock file.", no)
+                end
+                set f15_lock_word to "live"
+                if f15_lock_status.stale is yes then
+                    set f15_lock_word to "stale"
+                end
+                give back MarkdownIde.info_result(f15_state, "Lock " + f15_lock_status.lock_path + " is " + f15_lock_word + ".", no)
+            end
+            if f15_name is "clean" then
+                if f15_state.path is nothing then
+                    give back MarkdownIde.error_result(":clean needs a saved document.")
+                end
+                set f15_clean to MarkdownIde.clean_file(f15_state.path)
+                set f15_result to MarkdownIde.ok_result(f15_clean.output, no)
+                set f15_result.state to f15_state
+                give back f15_result
+            end
+            if f15_name is "recover" then
+                if f15_state.path is nothing then
+                    give back MarkdownIde.error_result(":recover needs a saved document.")
+                end
+                if f15_state.dirty is yes then
+                    give back MarkdownIde.error_result("Save or discard changes before :recover.")
+                end
+                set f15_recovered to MarkdownStore.load_document_with_recovery(f15_state.path)
+                if f15_recovered.ok is no then
+                    give back MarkdownIde.error_result(f15_recovered.error)
+                end
+                set f15_state to MarkdownEditor.new_editor(f15_recovered.text, f15_state.path)
+                set f15_state.message to "Recovered from backup"
+                set f15_result to MarkdownIde.ok_result("Recovered " + to_text(f15_state.path) + " from backup.", yes)
+                set f15_result.state to f15_state
+                give back f15_result
             end
             if f15_name is "goto" then
                 set f15_parts to MarkdownIde.split_words(f15_argument)
@@ -388,7 +571,7 @@ module MarkdownIde
                 if f15_checked.ok is no then
                     give back MarkdownIde.error_result(f15_checked.error)
                 end
-                give back MarkdownIde.ok_result(to_text(f15_checked.lines) + " lines, " + to_text(f15_checked.blocks) + " blocks, " + to_text(f15_checked.headings) + " headings, " + f15_checked.hash, no)
+                give back MarkdownIde.info_result(f15_state, to_text(f15_checked.lines) + " lines, " + to_text(f15_checked.blocks) + " blocks, " + to_text(f15_checked.headings) + " headings, " + f15_checked.hash, no)
             end
             if f15_name is "backup" then
                 set f15_backed to MarkdownStore.backup_document(f15_state.path)
@@ -398,7 +581,7 @@ module MarkdownIde
                 if f15_backed.path is "" then
                     give back MarkdownIde.error_result("No document to back up.")
                 end
-                give back MarkdownIde.ok_result("Backed up to " + f15_backed.path + ".", no)
+                give back MarkdownIde.info_result(f15_state, "Backed up to " + f15_backed.path + ".", no)
             end
             if f15_name is "session" then
                 set f15_target to f15_argument
@@ -412,7 +595,7 @@ module MarkdownIde
                 if f15_saved_session.ok is no then
                     give back MarkdownIde.error_result(f15_saved_session.error)
                 end
-                give back MarkdownIde.ok_result("Saved session " + f15_target + ".", no)
+                give back MarkdownIde.info_result(f15_state, "Saved session " + f15_target + ".", no)
             end
             if f15_name is "restore" then
                 if f15_argument is "" then
@@ -591,6 +774,145 @@ module MarkdownIde
             give back MarkdownIde.ok_result("Recovered " + rf_path + " from backup.", yes)
         end
         give back MarkdownIde.ok_result("No recovery needed for " + rf_path + ".", no)
+    end
+
+    to split_first(sf_value)
+        set sf_trimmed to trim(to_text(sf_value))
+        set sf_space_at to text.index_of(sf_trimmed, " ")
+        if sf_space_at is nothing then
+            give back {first: sf_trimmed, rest: ""}
+        end
+        give back {first: MarkdownIde.safe_slice(sf_trimmed, 0, sf_space_at), rest: trim(MarkdownIde.safe_slice(sf_trimmed, sf_space_at + 1, length(sf_trimmed) - sf_space_at - 1))}
+    end
+
+    to state_stats(st_state)
+        import MarkdownEditor
+        set st_document to MarkdownEditor.editor_document(st_state)
+        give back {lines: MarkdownEditor.line_count(st_state), words: MarkdownEditor.word_count(st_state), characters: MarkdownEditor.character_count(st_state), blocks: length(st_document.blocks), headings: length(st_document.outline)}
+    end
+
+    to stats_file(sf2_path)
+        import MarkdownStore
+        set sf2_stats to MarkdownStore.document_stats(sf2_path)
+        if sf2_stats.ok is no then
+            give back MarkdownIde.error_result(sf2_stats.error)
+        end
+        give back MarkdownIde.ok_result(sf2_path + ": " + to_text(sf2_stats.lines) + " lines, " + to_text(sf2_stats.words) + " words, " + to_text(sf2_stats.characters) + " chars, " + to_text(sf2_stats.bytes) + " bytes, " + to_text(sf2_stats.blocks) + " blocks, " + to_text(sf2_stats.headings) + " headings, " + sf2_stats.hash, no)
+    end
+
+    to search_text_output(se_path, se_matches, se_query)
+        if length(se_matches) is 0 then
+            give back se_path + ": no matches for " + se_query
+        end
+        set se_lines to [se_path + ": " + to_text(length(se_matches)) + " match(es) for " + se_query]
+        for each se_match in se_matches
+            set se_lines to push(se_lines, to_text(se_match.line + 1) + ":" + to_text(se_match.column + 1) + ": " + se_match.text)
+        end
+        give back join(se_lines, "\n")
+    end
+
+    to search_file(sf3_path, sf3_query)
+        import MarkdownStore
+        import MarkdownEditor
+        if trim(to_text(sf3_query)) is "" then
+            give back MarkdownIde.error_result("search needs a query.")
+        end
+        set sf3_loaded to MarkdownStore.load_document(sf3_path)
+        if sf3_loaded.ok is no then
+            give back MarkdownIde.error_result(sf3_loaded.error)
+        end
+        set sf3_state to MarkdownEditor.new_editor(sf3_loaded.text, sf3_path)
+        set sf3_matches to MarkdownEditor.find_matches(sf3_state, to_text(sf3_query))
+        give back MarkdownIde.ok_result(MarkdownIde.search_text_output(sf3_path, sf3_matches, to_text(sf3_query)), no)
+    end
+
+    to replace_file(rf2_path, rf2_from, rf2_to)
+        import MarkdownStore
+        import MarkdownEditor
+        if rf2_from is "" then
+            give back MarkdownIde.error_result("replace needs text to find.")
+        end
+        if rf2_from is rf2_to then
+            give back MarkdownIde.ok_result(rf2_path + ": no matches for " + rf2_from, no)
+        end
+        set rf2_loaded to MarkdownStore.load_document(rf2_path)
+        if rf2_loaded.ok is no then
+            give back MarkdownIde.error_result(rf2_loaded.error)
+        end
+        set rf2_state to MarkdownEditor.new_editor(rf2_loaded.text, rf2_path)
+        set rf2_state to MarkdownEditor.replace_all_text(rf2_state, rf2_from, rf2_to)
+        set rf2_text to MarkdownEditor.text_of(rf2_state)
+        if rf2_state.message is "No matches found" then
+            give back MarkdownIde.ok_result(rf2_path + ": no matches for " + rf2_from, no)
+        end
+        if rf2_text is rf2_loaded.text then
+            give back MarkdownIde.ok_result(rf2_path + ": no matches for " + rf2_from, no)
+        end
+        set rf2_saved to MarkdownStore.save_document_locked(rf2_path, rf2_text, {expected_hash: rf2_loaded.hash, backup: yes})
+        if rf2_saved.ok is no then
+            give back MarkdownIde.error_result(rf2_saved.error)
+        end
+        give back MarkdownIde.ok_result(rf2_path + ": replaced " + rf2_from + " with " + rf2_to, yes)
+    end
+
+    to restore_file(rs2_path)
+        import MarkdownStore
+        set rs2_restored to MarkdownStore.restore_backup(rs2_path)
+        if rs2_restored.ok is no then
+            give back MarkdownIde.error_result(rs2_restored.error)
+        end
+        give back MarkdownIde.ok_result("Restored " + rs2_path + " from " + rs2_restored.backup + ".", yes)
+    end
+
+    to lock_status_file(ls2_path)
+        import MarkdownStore
+        set ls2_status to MarkdownStore.lock_status(ls2_path)
+        if ls2_status.ok is no then
+            give back MarkdownIde.error_result(ls2_status.error)
+        end
+        if ls2_status.present is no then
+            give back MarkdownIde.ok_result(ls2_path + ": no lock file.", no)
+        end
+        set ls2_stale_text to "live"
+        if ls2_status.stale is yes then
+            set ls2_stale_text to "stale"
+        end
+        give back MarkdownIde.ok_result(ls2_path + ": lock " + ls2_status.lock_path + " is " + ls2_stale_text + ".", no)
+    end
+
+    to clean_file(cl2_path)
+        import MarkdownStore
+        set cl2_temporary to MarkdownStore.cleanup_temporary_files(cl2_path)
+        if cl2_temporary.ok is no then
+            give back MarkdownIde.error_result(cl2_temporary.error)
+        end
+        set cl2_lock to MarkdownStore.remove_stale_lock(cl2_path)
+        if cl2_lock.ok is no then
+            give back MarkdownIde.error_result(cl2_lock.error)
+        end
+        set cl2_lock_text to "no stale lock"
+        if cl2_lock.removed is yes then
+            set cl2_lock_text to "removed stale lock"
+        end
+        give back MarkdownIde.ok_result("Cleaned " + cl2_path + ": " + to_text(cl2_temporary.removed) + " temporary file(s), " + cl2_lock_text + ".", no)
+    end
+
+    to session_clear_file(sc2_path)
+        import MarkdownStore
+        set sc2_cleared to MarkdownStore.clear_session(sc2_path)
+        if sc2_cleared.ok is no then
+            give back MarkdownIde.error_result(sc2_cleared.error)
+        end
+        give back MarkdownIde.ok_result("Cleared session " + sc2_path + " (" + to_text(sc2_cleared.removed) + " file(s)).", no)
+    end
+
+    to session_restore_file(sr2_path)
+        import MarkdownStore
+        set sr2_restored to MarkdownStore.session_restore_backup(sr2_path)
+        if sr2_restored.ok is no then
+            give back MarkdownIde.error_result(sr2_restored.error)
+        end
+        give back MarkdownIde.ok_result("Restored session " + sr2_path + " from " + sr2_restored.backup + ".", no)
     end
 
     to get_line_file(gl_path, gl_line)
@@ -826,6 +1148,62 @@ module MarkdownIde
             end
             give back MarkdownIde.session_load_file(f20_session_path)
         end
+        if f20_command is "--session-clear" then
+            set f20_session_path to MarkdownIde.require_path(f20_arguments)
+            if f20_session_path is nothing then
+                give back MarkdownIde.error_result("--session-clear needs a session path.")
+            end
+            give back MarkdownIde.session_clear_file(f20_session_path)
+        end
+        if f20_command is "--session-restore" then
+            set f20_session_path to MarkdownIde.require_path(f20_arguments)
+            if f20_session_path is nothing then
+                give back MarkdownIde.error_result("--session-restore needs a session path.")
+            end
+            give back MarkdownIde.session_restore_file(f20_session_path)
+        end
+        if f20_command is "--stats" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--stats needs a file path.")
+            end
+            give back MarkdownIde.stats_file(f20_path)
+        end
+        if f20_command is "--search" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing or length(f20_arguments) < 3 then
+                give back MarkdownIde.error_result("--search needs a file path and text.")
+            end
+            give back MarkdownIde.search_file(f20_path, join(skip(f20_arguments, 2), " "))
+        end
+        if f20_command is "--replace" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing or length(f20_arguments) < 4 then
+                give back MarkdownIde.error_result("--replace needs a file path, text to find and replacement text.")
+            end
+            give back MarkdownIde.replace_file(f20_path, f20_arguments[2], join(skip(f20_arguments, 3), " "))
+        end
+        if f20_command is "--restore" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--restore needs a file path.")
+            end
+            give back MarkdownIde.restore_file(f20_path)
+        end
+        if f20_command is "--lock-status" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--lock-status needs a file path.")
+            end
+            give back MarkdownIde.lock_status_file(f20_path)
+        end
+        if f20_command is "--clean" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--clean needs a file path.")
+            end
+            give back MarkdownIde.clean_file(f20_path)
+        end
         if starts_with(f20_command, "-") then
             give back MarkdownIde.error_result("Unknown option: " + f20_command)
         end
@@ -864,7 +1242,9 @@ module MarkdownIde
             else if f21_result.output is not "" then
                 say f21_result.output
             end
-            set f21_state to f21_result.state
+            if f21_result.state is not nothing then
+                set f21_state to f21_result.state
+            end
             if f21_result.quit is yes then
                 set f21_running to no
             end

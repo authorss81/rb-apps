@@ -4,14 +4,18 @@ Live terminal markdown editor for Redblue with an AST outline and HTML preview.
 
 ## Features
 
-- Parse markdown into block AST (headings, paragraphs, lists, blockquotes, fenced code, horizontal rules)
+- Parse markdown into block AST (headings, paragraphs, lists, blockquotes, fenced code, GFM tables, horizontal rules)
+- Variable-length backtick and tilde fences with language info and unclosed-fence tracking
+- Inline emphasis, strong, strikethrough, code spans, links, images, autolinks and escaping
 - Generate heading outline with stable slugs
-- Render HTML fragment/document and terminal preview
+- Render HTML fragment/document and terminal preview, including aligned tables
 - Line-oriented live editor commands (`:goto`, `:set`, `:open`, `:append`, `:delete`, `:w`, `:o`, `:q`, etc.)
-- Non-interactive CLI commands for outline/html/preview/check/init/edit operations
+- Editing helpers for duplicate/move/indent/dedent/trim/search/replace-all
+- Non-interactive CLI commands for outline/html/preview/check/init/edit/stats/search/replace operations
 - Atomic saves, SHA-256 content hashes, `.bak` backups, and recovery or quarantine of unreadable files
-- Advisory lock files with stale-owner detection plus locked saves that reject stale expected hashes
-- Session save/load with integrity validation, backup recovery, and `:session`/`:restore` live commands
+- Advisory lock files with stale-owner detection, lock refresh/liveness reporting, and locked saves that reject stale expected hashes
+- Session save/load/clear/restore with integrity validation, backup recovery, and `:session`/`:restore` live commands
+- Temporary-file and stale-lock cleanup through `--clean` and `:clean`
 
 ## Run
 
@@ -26,8 +30,16 @@ rb run src/main.rb --verify FILE
 rb run src/main.rb --hash FILE
 rb run src/main.rb --backup FILE
 rb run src/main.rb --recover FILE
+rb run src/main.rb --restore FILE
+rb run src/main.rb --stats FILE
+rb run src/main.rb --search FILE TEXT
+rb run src/main.rb --replace FILE FROM TO
+rb run src/main.rb --lock-status FILE
+rb run src/main.rb --clean FILE
 rb run src/main.rb --session-save FILE [SESSION]
 rb run src/main.rb --session-load SESSION
+rb run src/main.rb --session-clear SESSION
+rb run src/main.rb --session-restore SESSION
 rb run src/main.rb -- FILE
 ```
 

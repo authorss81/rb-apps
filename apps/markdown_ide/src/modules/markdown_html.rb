@@ -36,6 +36,33 @@ module MarkdownHtml
             end
             give back "<" + f0_tag + f0_start_attr + ">" + f0_items_html + "</" + f0_tag + ">"
         end
+        if f0_block.type is "table" then
+            set f0_header_html to ""
+            set f0_col to 0
+            for each f0_cell in f0_block.header
+                set f0_align_html to ""
+                if f0_col < length(f0_block.aligns) and f0_block.aligns[f0_col] is not "" then
+                    set f0_align_html to " style=\"text-align:" + MarkdownInline.escape_html(f0_block.aligns[f0_col]) + "\""
+                end
+                set f0_header_html to f0_header_html + "<th" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</th>"
+                set f0_col to f0_col + 1
+            end
+            set f0_body_html to ""
+            for each f0_row in f0_block.rows
+                set f0_row_html to ""
+                set f0_col to 0
+                for each f0_cell in f0_row
+                    set f0_align_html to ""
+                    if f0_col < length(f0_block.aligns) and f0_block.aligns[f0_col] is not "" then
+                        set f0_align_html to " style=\"text-align:" + MarkdownInline.escape_html(f0_block.aligns[f0_col]) + "\""
+                    end
+                    set f0_row_html to f0_row_html + "<td" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</td>"
+                    set f0_col to f0_col + 1
+                end
+                set f0_body_html to f0_body_html + "<tr>" + f0_row_html + "</tr>"
+            end
+            give back "<table><thead><tr>" + f0_header_html + "</tr></thead><tbody>" + f0_body_html + "</tbody></table>"
+        end
         if f0_block.type is "hr" then
             give back "<hr>"
         end

@@ -88,13 +88,19 @@ module MarkdownParser
         end
         set f6_body to trim(MarkdownParser.safe_slice(f6_clean, f6_count, length(f6_clean) - f6_count))
         while ends_with(f6_body, "#")
-            if length(f6_body) is 1 then
+            set f6_run to 0
+            set f6_scan to length(f6_body) - 1
+            while f6_scan >= 0 and MarkdownParser.safe_slice(f6_body, f6_scan, 1) is "#"
+                set f6_run to f6_run + 1
+                set f6_scan to f6_scan - 1
+            end
+            if f6_run is length(f6_body) then
                 set f6_body to ""
                 break
             end
-            set f6_previous to MarkdownParser.safe_slice(f6_body, length(f6_body) - 2, 1)
+            set f6_previous to MarkdownParser.safe_slice(f6_body, length(f6_body) - f6_run - 1, 1)
             if f6_previous is " " or f6_previous is "\t" then
-                set f6_body to MarkdownParser.trim_right(MarkdownParser.safe_slice(f6_body, 0, length(f6_body) - 1))
+                set f6_body to MarkdownParser.trim_right(MarkdownParser.safe_slice(f6_body, 0, length(f6_body) - f6_run))
             else
                 break
             end
@@ -162,23 +168,48 @@ module MarkdownParser
     to fence_info(f10_value)
         import MarkdownInline
         set f10_clean to MarkdownParser.trim_left(f10_value)
-        if starts_with(f10_clean, "```") then
-            set f10_marker to "```"
-            set f10_language to trim(MarkdownParser.safe_slice(f10_clean, 3, length(f10_clean) - 3))
-            give back {ok: yes, marker: f10_marker, language: f10_language}
+        if length(f10_clean) < 3 then
+            give back {ok: no, marker: "", char: "", length: 0, language: ""}
         end
-        if starts_with(f10_clean, "~~~") then
-            set f10_marker to "~~~"
-            set f10_language to trim(MarkdownParser.safe_slice(f10_clean, 3, length(f10_clean) - 3))
-            give back {ok: yes, marker: f10_marker, language: f10_language}
+        set f10_char to MarkdownParser.safe_slice(f10_clean, 0, 1)
+        if f10_char is not "`" and f10_char is not "~" then
+            give back {ok: no, marker: "", char: "", length: 0, language: ""}
         end
-        give back {ok: no, marker: "", language: ""}
+        set f10_count to 0
+        while f10_count < length(f10_clean) and MarkdownParser.safe_slice(f10_clean, f10_count, 1) is f10_char
+            set f10_count to f10_count + 1
+        end
+        if f10_count < 3 then
+            give back {ok: no, marker: "", char: "", length: 0, language: ""}
+        end
+        set f10_rest to MarkdownParser.safe_slice(f10_clean, f10_count, length(f10_clean) - f10_count)
+        if f10_char is "`" and text.index_of(f10_rest, "`") is not nothing then
+            give back {ok: no, marker: "", char: "", length: 0, language: ""}
+        end
+        set f10_marker to MarkdownParser.safe_slice(f10_clean, 0, f10_count)
+        set f10_language to trim(f10_rest)
+        give back {ok: yes, marker: f10_marker, char: f10_char, length: f10_count, language: f10_language}
     end
 
     to is_fence_close(f11_value, f11_marker)
         import MarkdownInline
         set f11_clean to MarkdownParser.trim_left(f11_value)
-        give back starts_with(f11_clean, f11_marker)
+        if length(f11_clean) is 0 or length(f11_marker) is 0 then
+            give back no
+        end
+        set f11_char to MarkdownParser.safe_slice(f11_marker, 0, 1)
+        if MarkdownParser.safe_slice(f11_clean, 0, 1) is not f11_char then
+            give back no
+        end
+        set f11_count to 0
+        while f11_count < length(f11_clean) and MarkdownParser.safe_slice(f11_clean, f11_count, 1) is f11_char
+            set f11_count to f11_count + 1
+        end
+        if f11_count < length(f11_marker) then
+            give back no
+        end
+        set f11_rest to trim(MarkdownParser.safe_slice(f11_clean, f11_count, length(f11_clean) - f11_count))
+        give back f11_rest is ""
     end
 
     to blockquote_info(f12_value)
@@ -254,27 +285,208 @@ module MarkdownParser
         give back {ok: yes, ordered: yes, start: f13_start_number, text: f13_body}
     end
 
-    to starts_block(f14_value)
+    to list_without_first(f13_items)
         import MarkdownInline
-        if MarkdownParser.is_blank(f14_value) then
+        set f13_output to []
+        set f13_i to 1
+        while f13_i < length(f13_items)
+            set f13_output to push(f13_output, f13_items[f13_i])
+            set f13_i to f13_i + 1
+        end
+        give back f13_output
+    end
+
+    to list_without_last(f14_items)
+        import MarkdownInline
+        set f14_output to []
+        set f14_i to 0
+        while f14_i < length(f14_items) - 1
+            set f14_output to push(f14_output, f14_items[f14_i])
+            set f14_i to f14_i + 1
+        end
+        give back f14_output
+    end
+
+    to table_split_row(t15_value)
+        import MarkdownInline
+        set t15_clean to trim(t15_value)
+        if t15_clean is "" then
+            give back {ok: no, cells: []}
+        end
+        set t15_cells to []
+        set t15_buffer to ""
+        set t15_i to 0
+        while t15_i < length(t15_clean)
+            set t15_ch to MarkdownParser.safe_slice(t15_clean, t15_i, 1)
+            if t15_ch is "\\" and t15_i + 1 < length(t15_clean) and MarkdownParser.safe_slice(t15_clean, t15_i + 1, 1) is "|" then
+                set t15_buffer to t15_buffer + "|"
+                set t15_i to t15_i + 2
+            else if t15_ch is "|" then
+                set t15_cells to push(t15_cells, trim(t15_buffer))
+                set t15_buffer to ""
+                set t15_i to t15_i + 1
+            else
+                set t15_buffer to t15_buffer + t15_ch
+                set t15_i to t15_i + 1
+            end
+        end
+        set t15_cells to push(t15_cells, trim(t15_buffer))
+        if starts_with(t15_clean, "|") and length(t15_cells) > 0 and t15_cells[0] is "" then
+            set t15_cells to MarkdownParser.list_without_first(t15_cells)
+        end
+        if ends_with(t15_clean, "|") and length(t15_cells) > 0 and t15_cells[length(t15_cells) - 1] is "" then
+            set t15_cells to MarkdownParser.list_without_last(t15_cells)
+        end
+        if length(t15_cells) is 0 then
+            give back {ok: no, cells: []}
+        end
+        give back {ok: yes, cells: t15_cells}
+    end
+
+    to table_align_cell(t16_value)
+        import MarkdownInline
+        set t16_clean to trim(t16_value)
+        if length(t16_clean) < 1 then
+            give back nothing
+        end
+        set t16_left to no
+        set t16_right to no
+        set t16_start to 0
+        set t16_end to length(t16_clean)
+        if MarkdownParser.safe_slice(t16_clean, 0, 1) is ":" then
+            set t16_left to yes
+            set t16_start to 1
+        end
+        if t16_end > t16_start and MarkdownParser.safe_slice(t16_clean, t16_end - 1, 1) is ":" then
+            set t16_right to yes
+            set t16_end to t16_end - 1
+        end
+        if t16_end - t16_start < 1 then
+            give back nothing
+        end
+        set t16_i to t16_start
+        while t16_i < t16_end
+            if MarkdownParser.safe_slice(t16_clean, t16_i, 1) is not "-" then
+                give back nothing
+            end
+            set t16_i to t16_i + 1
+        end
+        if t16_left is yes and t16_right is yes then
+            give back "center"
+        end
+        if t16_left is yes then
+            give back "left"
+        end
+        if t16_right is yes then
+            give back "right"
+        end
+        give back ""
+    end
+
+    to table_delimiter(t17_value)
+        import MarkdownInline
+        set t17_parts to MarkdownParser.table_split_row(t17_value)
+        if t17_parts.ok is no then
+            give back {ok: no, aligns: []}
+        end
+        set t17_aligns to []
+        for each t17_cell in t17_parts.cells
+            set t17_align to MarkdownParser.table_align_cell(t17_cell)
+            if t17_align is nothing then
+                give back {ok: no, aligns: []}
+            end
+            set t17_aligns to push(t17_aligns, t17_align)
+        end
+        give back {ok: yes, aligns: t17_aligns}
+    end
+
+    to table_line_candidate(t18_value)
+        import MarkdownInline
+        give back text.index_of(t18_value, "|") is not nothing
+    end
+
+    to table_pad_cells(t19_cells, t19_count)
+        import MarkdownInline
+        set t19_output to []
+        set t19_i to 0
+        while t19_i < t19_count
+            if t19_i < length(t19_cells) then
+                set t19_output to push(t19_output, t19_cells[t19_i])
+            else
+                set t19_output to push(t19_output, "")
+            end
+            set t19_i to t19_i + 1
+        end
+        give back t19_output
+    end
+
+    to table_info(t20_lines, t20_index)
+        import MarkdownInline
+        if t20_index + 1 >= length(t20_lines) then
+            give back {ok: no, block: nothing, next: t20_index}
+        end
+        set t20_header_line to t20_lines[t20_index]
+        set t20_delimiter_line to t20_lines[t20_index + 1]
+        if MarkdownParser.table_line_candidate(t20_header_line) is no and MarkdownParser.table_line_candidate(t20_delimiter_line) is no then
+            give back {ok: no, block: nothing, next: t20_index}
+        end
+        set t20_header to MarkdownParser.table_split_row(t20_header_line)
+        set t20_delimiter to MarkdownParser.table_delimiter(t20_delimiter_line)
+        if t20_header.ok is no or t20_delimiter.ok is no then
+            give back {ok: no, block: nothing, next: t20_index}
+        end
+        set t20_columns to length(t20_header.cells)
+        set t20_aligns to MarkdownParser.table_pad_cells(t20_delimiter.aligns, t20_columns)
+        set t20_header_inlines to []
+        for each t20_cell in MarkdownParser.table_pad_cells(t20_header.cells, t20_columns)
+            set t20_header_inlines to push(t20_header_inlines, MarkdownInline.parse(t20_cell))
+        end
+        set t20_rows to []
+        set t20_j to t20_index + 2
+        while t20_j < length(t20_lines)
+            set t20_row_line to t20_lines[t20_j]
+            if MarkdownParser.is_blank(t20_row_line) then
+                break
+            end
+            if MarkdownParser.table_line_candidate(t20_row_line) is no then
+                break
+            end
+            set t20_row to MarkdownParser.table_split_row(t20_row_line)
+            if t20_row.ok is no then
+                break
+            end
+            set t20_row_inlines to []
+            for each t20_cell in MarkdownParser.table_pad_cells(t20_row.cells, t20_columns)
+                set t20_row_inlines to push(t20_row_inlines, MarkdownInline.parse(t20_cell))
+            end
+            set t20_rows to push(t20_rows, t20_row_inlines)
+            set t20_j to t20_j + 1
+        end
+        set t20_block to {type: "table", line: t20_index + 1, header: t20_header_inlines, aligns: t20_aligns, rows: t20_rows}
+        give back {ok: yes, block: t20_block, next: t20_j}
+    end
+
+    to starts_block(f21_value)
+        import MarkdownInline
+        if MarkdownParser.is_blank(f21_value) then
             give back yes
         end
-        if MarkdownParser.heading_info(f14_value).ok is yes then
+        if MarkdownParser.heading_info(f21_value).ok is yes then
             give back yes
         end
-        if MarkdownParser.fence_info(f14_value).ok is yes then
+        if MarkdownParser.fence_info(f21_value).ok is yes then
             give back yes
         end
-        if MarkdownParser.blockquote_info(f14_value).ok is yes then
+        if MarkdownParser.blockquote_info(f21_value).ok is yes then
             give back yes
         end
-        if MarkdownParser.list_info(f14_value).ok is yes then
+        if MarkdownParser.list_info(f21_value).ok is yes then
             give back yes
         end
-        if MarkdownParser.thematic_break(f14_value) then
+        if MarkdownParser.thematic_break(f21_value) then
             give back yes
         end
-        if MarkdownParser.setext_level(f14_value) > 0 then
+        if MarkdownParser.setext_level(f21_value) > 0 then
             give back yes
         end
         give back no
@@ -413,6 +625,10 @@ module MarkdownParser
                     else if MarkdownParser.thematic_break(f20_line) then
                         set f20_blocks to push(f20_blocks, {type: "hr", line: f20_i + 1})
                         set f20_i to f20_i + 1
+                    else if MarkdownParser.table_info(f20_lines, f20_i).ok is yes then
+                        set f20_table to MarkdownParser.table_info(f20_lines, f20_i)
+                        set f20_blocks to push(f20_blocks, f20_table.block)
+                        set f20_i to f20_table.next
                     else
                         set f20_quote to MarkdownParser.blockquote_info(f20_line)
                         if f20_quote.ok is yes then
@@ -479,6 +695,9 @@ module MarkdownParser
         set f20_line_count to 0
         if f20_normalized is not "" then
             set f20_line_count to length(f20_lines)
+            if f20_line_count > 0 and f20_lines[f20_line_count - 1] is "" then
+                set f20_line_count to f20_line_count - 1
+            end
         end
         give back {blocks: f20_assigned.blocks, outline: f20_assigned.outline, line_count: f20_line_count}
     end

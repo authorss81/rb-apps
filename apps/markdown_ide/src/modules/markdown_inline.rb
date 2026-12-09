@@ -41,6 +41,29 @@ module MarkdownInline
         give back push(f2_nodes, {type: "text", text: f2_buffer})
     end
 
+    to find_link_paren(f3_source, f3_start)
+        set f3_depth to 1
+        set f3_i to f3_start
+        while f3_i < length(f3_source)
+            set f3_ch to MarkdownInline.safe_slice(f3_source, f3_i, 1)
+            if f3_ch is "\\" then
+                set f3_i to f3_i + 2
+            else if f3_ch is "(" then
+                set f3_depth to f3_depth + 1
+                set f3_i to f3_i + 1
+            else if f3_ch is ")" then
+                set f3_depth to f3_depth - 1
+                if f3_depth is 0 then
+                    give back f3_i
+                end
+                set f3_i to f3_i + 1
+            else
+                set f3_i to f3_i + 1
+            end
+        end
+        give back nothing
+    end
+
     to parse_link(f3_source, f3_open_index, f3_image)
         set f3_label_end to MarkdownInline.find_from(f3_source, "]", f3_open_index + 1)
         if f3_label_end is nothing then
@@ -52,7 +75,7 @@ module MarkdownInline
         if MarkdownInline.safe_slice(f3_source, f3_label_end + 1, 1) is not "(" then
             give back {ok: no, node: nothing, next: f3_open_index + 1}
         end
-        set f3_url_end to MarkdownInline.find_from(f3_source, ")", f3_label_end + 2)
+        set f3_url_end to MarkdownInline.find_link_paren(f3_source, f3_label_end + 2)
         if f3_url_end is nothing then
             give back {ok: no, node: nothing, next: f3_open_index + 1}
         end
@@ -60,10 +83,13 @@ module MarkdownInline
         set f3_target to trim(MarkdownInline.safe_slice(f3_source, f3_label_end + 2, f3_url_end - f3_label_end - 2))
         set f3_location to f3_target
         set f3_title to nothing
-        set f3_space_at to text.index_of(f3_target, " ")
-        if f3_space_at is not nothing then
-            set f3_location to trim(MarkdownInline.safe_slice(f3_target, 0, f3_space_at))
-            set f3_rest to trim(MarkdownInline.safe_slice(f3_target, f3_space_at + 1, length(f3_target) - f3_space_at - 1))
+        set f3_angle_close to nothing
+        if starts_with(f3_target, "<") then
+            set f3_angle_close to text.index_of(f3_target, ">")
+        end
+        if f3_angle_close is not nothing then
+            set f3_location to MarkdownInline.safe_slice(f3_target, 1, f3_angle_close - 1)
+            set f3_rest to trim(MarkdownInline.safe_slice(f3_target, f3_angle_close + 1, length(f3_target) - f3_angle_close - 1))
             if length(f3_rest) >= 2 then
                 set f3_first_char to MarkdownInline.safe_slice(f3_rest, 0, 1)
                 set f3_last_char to MarkdownInline.safe_slice(f3_rest, length(f3_rest) - 1, 1)
@@ -71,13 +97,53 @@ module MarkdownInline
                     set f3_title to MarkdownInline.safe_slice(f3_rest, 1, length(f3_rest) - 2)
                 end
             end
+        else
+            set f3_space_at to text.index_of(f3_target, " ")
+            if f3_space_at is not nothing then
+                set f3_location to trim(MarkdownInline.safe_slice(f3_target, 0, f3_space_at))
+                set f3_rest to trim(MarkdownInline.safe_slice(f3_target, f3_space_at + 1, length(f3_target) - f3_space_at - 1))
+                if length(f3_rest) >= 2 then
+                    set f3_first_char to MarkdownInline.safe_slice(f3_rest, 0, 1)
+                    set f3_last_char to MarkdownInline.safe_slice(f3_rest, length(f3_rest) - 1, 1)
+                    if (f3_first_char is "\"" and f3_last_char is "\"") or (f3_first_char is "'" and f3_last_char is "'") then
+                        set f3_title to MarkdownInline.safe_slice(f3_rest, 1, length(f3_rest) - 2)
+                    end
+                end
+            end
         end
         if f3_image is yes then
-            set f3_node to {type: "image", alt: f3_label, src: f3_location, title: f3_title}
+            set f3_alt to MarkdownInline.plain(MarkdownInline.parse_simple(f3_label))
+            set f3_node to {type: "image", alt: f3_alt, src: f3_location, title: f3_title}
         else
             set f3_node to {type: "link", text: f3_label, href: f3_location, title: f3_title, children: MarkdownInline.parse_simple(f3_label)}
         end
         give back {ok: yes, node: f3_node, next: f3_url_end + 1}
+    end
+
+    to autolink_at(al_source, al_open_index)
+        set al_close_index to MarkdownInline.find_from(al_source, ">", al_open_index + 1)
+        if al_close_index is nothing then
+            give back {ok: no, node: nothing, next: al_open_index + 1}
+        end
+        set al_inside to MarkdownInline.safe_slice(al_source, al_open_index + 1, al_close_index - al_open_index - 1)
+        if al_inside is "" then
+            give back {ok: no, node: nothing, next: al_open_index + 1}
+        end
+        if text.index_of(al_inside, " ") is not nothing or text.index_of(al_inside, "\t") is not nothing or text.index_of(al_inside, "\n") is not nothing then
+            give back {ok: no, node: nothing, next: al_open_index + 1}
+        end
+        set al_lowered to lowercase(al_inside)
+        if starts_with(al_lowered, "http://") or starts_with(al_lowered, "https://") then
+            give back {ok: yes, node: {type: "link", text: al_inside, href: al_inside, title: nothing, children: [{type: "text", text: al_inside}]}, next: al_close_index + 1}
+        end
+        if starts_with(al_lowered, "mailto:") and length(al_inside) > 7 then
+            set al_address to MarkdownInline.safe_slice(al_inside, 7, length(al_inside) - 7)
+            give back {ok: yes, node: {type: "link", text: al_address, href: al_inside, title: nothing, children: [{type: "text", text: al_address}]}, next: al_close_index + 1}
+        end
+        if text.index_of(al_inside, "@") is not nothing and text.index_of(al_inside, ".") is not nothing and starts_with(al_inside, "@") is no then
+            give back {ok: yes, node: {type: "link", text: al_inside, href: "mailto:" + al_inside, title: nothing, children: [{type: "text", text: al_inside}]}, next: al_close_index + 1}
+        end
+        give back {ok: no, node: nothing, next: al_open_index + 1}
     end
 
     to parse(f4_source)
@@ -116,6 +182,17 @@ module MarkdownInline
                         set ip_frame.buffer to ip_frame.buffer + ip_ch
                         set ip_i to ip_i + 1
                     end
+                else if ip_ch is "<" then
+                    set ip_auto to MarkdownInline.autolink_at(f4_source, ip_i)
+                    if ip_auto.ok is yes then
+                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
+                        set ip_frame.buffer to ""
+                        set ip_frame.nodes to push(ip_frame.nodes, ip_auto.node)
+                        set ip_i to ip_auto.next
+                    else
+                        set ip_frame.buffer to ip_frame.buffer + ip_ch
+                        set ip_i to ip_i + 1
+                    end
                 else if ip_ch is "`" then
                     set ip_close_at to MarkdownInline.find_from(f4_source, "`", ip_i + 1)
                     if ip_close_at is nothing then
@@ -149,6 +226,19 @@ module MarkdownInline
                     else
                         set ip_frame.buffer to ip_frame.buffer + ip_ch
                         set ip_i to ip_i + 1
+                    end
+                else if MarkdownInline.safe_slice(f4_source, ip_i, 2) is "~~" then
+                    set ip_strike_close to MarkdownInline.find_from(f4_source, "~~", ip_i + 2)
+                    if ip_strike_close is nothing or ip_strike_close is ip_i + 2 then
+                        set ip_frame.buffer to ip_frame.buffer + "~~"
+                        set ip_i to ip_i + 2
+                    else
+                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
+                        set ip_frame.buffer to ""
+                        set ip_frames to MarkdownInline.set_last(ip_frames, ip_frame)
+                        set ip_frames to push(ip_frames, {kind: "del", close: "~~", nodes: [], buffer: ""})
+                        set ip_i to ip_i + 2
+                        set ip_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(f4_source, ip_i, 3) is "***" then
                     set ip_close_at to MarkdownInline.find_from(f4_source, "***", ip_i + 3)
@@ -239,6 +329,17 @@ module MarkdownInline
                         set is_frame.buffer to is_frame.buffer + is_ch
                         set is_i to is_i + 1
                     end
+                else if is_ch is "<" then
+                    set is_auto to MarkdownInline.autolink_at(is_source, is_i)
+                    if is_auto.ok is yes then
+                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
+                        set is_frame.buffer to ""
+                        set is_frame.nodes to push(is_frame.nodes, is_auto.node)
+                        set is_i to is_auto.next
+                    else
+                        set is_frame.buffer to is_frame.buffer + is_ch
+                        set is_i to is_i + 1
+                    end
                 else if is_ch is "`" then
                     set is_close_at to MarkdownInline.find_from(is_source, "`", is_i + 1)
                     if is_close_at is nothing then
@@ -250,6 +351,19 @@ module MarkdownInline
                         set is_frame.buffer to ""
                         set is_frame.nodes to push(is_frame.nodes, {type: "code", text: is_code_text})
                         set is_i to is_close_at + 1
+                    end
+                else if MarkdownInline.safe_slice(is_source, is_i, 2) is "~~" then
+                    set is_strike_close to MarkdownInline.find_from(is_source, "~~", is_i + 2)
+                    if is_strike_close is nothing or is_strike_close is is_i + 2 then
+                        set is_frame.buffer to is_frame.buffer + "~~"
+                        set is_i to is_i + 2
+                    else
+                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
+                        set is_frame.buffer to ""
+                        set is_frames to MarkdownInline.set_last(is_frames, is_frame)
+                        set is_frames to push(is_frames, {kind: "del", close: "~~", nodes: [], buffer: ""})
+                        set is_i to is_i + 2
+                        set is_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(is_source, is_i, 3) is "***" then
                     set is_close_at to MarkdownInline.find_from(is_source, "***", is_i + 3)
@@ -369,6 +483,10 @@ module MarkdownInline
                     set ir_output to ir_output + "<em>"
                     set ir_work to push(ir_work, {kind: "html", value: "</em>"})
                     set ir_work to MarkdownInline.push_children(ir_work, ir_node.children)
+                else if ir_node.type is "del" then
+                    set ir_output to ir_output + "<del>"
+                    set ir_work to push(ir_work, {kind: "html", value: "</del>"})
+                    set ir_work to MarkdownInline.push_children(ir_work, ir_node.children)
                 else if ir_node.type is "code" then
                     set ir_output to ir_output + "<code>" + MarkdownInline.escape_html(ir_node.text) + "</code>"
                 else if ir_node.type is "link" then
@@ -408,6 +526,8 @@ module MarkdownInline
             else if il_node.type is "strong" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "em" then
+                set il_work to MarkdownInline.push_children(il_work, il_node.children)
+            else if il_node.type is "del" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "code" then
                 set il_output to il_output + il_node.text
