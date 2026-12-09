@@ -24,3 +24,19 @@ to write `export FILE`), collision-free store imports with `--replace`, bulk tag
 renaming, task duplication, special-device path rejection, and long-value
 edge-case tests are all implemented with existing Redblue text, record, JSON,
 time, regular-expression, and file APIs.
+
+Slice 3 hardening adds guarded backup rotation (`<store>.bak`), prevented from
+overwriting a known-good backup with a corrupt main, configurable cooperative
+lock waiting (`--lock-timeout` / `--lock-poll`), explicit `backup`, `restore`,
+and `check`/`doctor` commands, lexical store/lock/backup alias rejection, and
+new edge-case tests in `tests/todo_cli_slice3_test.rbl`. These features use the
+existing text, list, record, JSON, path, time, file, and process-probing APIs
+and require no new core functionality.
+
+The existing limits still apply: TODO-001 means the backup copy and the new
+store are renamed into place without a forced `fsync`; TODO-002 means a
+cooperative lock wait still cannot close the race between a stale-owner check
+and the final rename; TODO-003 means failed commands still exit 0; and TODO-004
+through TODO-006 mean canonical file identity, lock mtimes, bounded reads, and
+special-file detection remain unavailable beyond the existing lexical and
+well-known-path safeguards.

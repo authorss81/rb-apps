@@ -1,0 +1,1 @@
+{"version": 1, "next_id": 3, "tasks": [{"id": 1, "title": "Current one", "done": false, "tags": ["home"], "created": 1800000000, "deadline": null, "completed": null}, {"id": 2, "title": "Current two", "done": false, "tags": [], "created": 1800000000, "deadline": null, "completed": null}]}

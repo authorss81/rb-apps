@@ -1,0 +1,358 @@
+// Slice 3 hardening tests for durable persistence, cooperative lock waiting,
+// guarded backup rotation, backup/restore/check commands, and edge cases.
+
+test "slice3: save_store rotates the previous store into .bak"
+    import TodoCli
+    set prefix to ".todo_cli_slice3_rotate.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set store_path to "tests/" + prefix
+    set first to TodoCli.add_task(TodoCli.empty_store(), "First", ["home"], nothing, 1)
+    set second to TodoCli.add_task(first, "Second", ["work"], nothing, 2)
+    set saved_first to TodoCli.save_store(store_path, first)
+    expect saved_first.ok to be yes
+    expect saved_first.rotated to be no
+    expect files.exists(store_path + ".bak") to be no
+    set saved_second to TodoCli.save_store(store_path, second)
+    expect saved_second.ok to be yes
+    expect saved_second.rotated to be yes
+    set backup to TodoCli.load_store(store_path + ".bak")
+    expect backup.ok to be yes
+    expect length(backup.store.tasks) to be 1
+    expect backup.store.tasks[0].title to be "First"
+    expect length(TodoCli.load_store(store_path).store.tasks) to be 2
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+end
+test "slice3: no-backup keeps the last known good backup unchanged"
+    import TodoCli
+    set prefix to ".todo_cli_slice3_no_backup.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set store_path to "tests/" + prefix
+    set first to TodoCli.add_task(TodoCli.empty_store(), "One", [], nothing, 1)
+    set second to TodoCli.add_task(first, "Two", [], nothing, 2)
+    set third to TodoCli.add_task(second, "Three", [], nothing, 3)
+    TodoCli.save_store(store_path, first)
+    TodoCli.save_store(store_path, second)
+    set backup_before to files.read(store_path + ".bak")
+    set skipped to TodoCli.save_store_with_options(store_path, third, {no_backup: yes})
+    expect skipped.ok to be yes
+    expect skipped.rotated to be no
+    expect files.read(store_path + ".bak") to be backup_before
+    expect length(TodoCli.load_store(store_path).store.tasks) to be 3
+    expect TodoCli.load_store(store_path + ".bak").store.tasks[0].title to be "One"
+    expect TodoCli.backup_wanted({no_backup: yes}) to be no
+    expect TodoCli.backup_wanted({no_backup: no}) to be yes
+    expect TodoCli.backup_wanted({backup: no}) to be no
+    expect TodoCli.backup_wanted(nothing) to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+end
+test "slice3: saving over a corrupt main never destroys a good backup"
+    import TodoCli
+    set prefix to ".todo_cli_slice3_guard.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set store_path to "tests/" + prefix
+    set first to TodoCli.add_task(TodoCli.empty_store(), "Good one", [], nothing, 1)
+    set second to TodoCli.add_task(first, "Good two", [], nothing, 2)
+    set third to TodoCli.add_task(TodoCli.empty_store(), "Recovered", [], nothing, 3)
+    TodoCli.save_store(store_path, first)
+    TodoCli.save_store(store_path, second)
+    files.write(store_path, "{this is corrupt")
+    set saved to TodoCli.save_store(store_path, third)
+    expect saved.ok to be yes
+    expect saved.rotated to be no
+    set backup to TodoCli.load_store(store_path + ".bak")
+    expect backup.ok to be yes
+    expect backup.store.tasks[0].title to be "Good one"
+    expect TodoCli.load_store(store_path).store.tasks[0].title to be "Recovered"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+end
+test "slice3: failed saves leave no main or backup temporary siblings"
+    import TodoCli
+    set names_before to path.list(".")
+    for each name in names_before
+        if starts_with(name, "tests.tmp.") or starts_with(name, "tests.bak.tmp.") then
+            files.delete(name)
+        end
+    end
+    set saved to TodoCli.save_store("tests", TodoCli.empty_store())
+    expect saved.ok to be no
+    expect contains(saved.message, "cannot write task store") to be yes
+    set leftovers to []
+    for each name in path.list(".")
+        if starts_with(name, "tests.tmp.") or starts_with(name, "tests.bak.tmp.") then
+            set leftovers to push(leftovers, name)
+        end
+    end
+    expect leftovers to be []
+    expect files.exists("tests") to be yes
+end
+test "slice3: backup and restore round trip through the automatic backup"
+    import TodoCli
+    set prefix to ".todo_cli_slice3_round.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set store_path to "tests/" + prefix
+    TodoCli.run_command(store_path, ["add", "First"], 1800000000)
+    TodoCli.run_command(store_path, ["add", "Second"], 1800000000)
+    set restored to TodoCli.run_command(store_path, ["restore"], 1800000000)
+    expect restored.ok to be yes
+    expect restored.changed to be yes
+    expect contains(restored.output, "Restored 1 task(s)") to be yes
+    set loaded to TodoCli.load_store(store_path)
+    expect length(loaded.store.tasks) to be 1
+    expect loaded.store.tasks[0].title to be "First"
+    set json_restore to TodoCli.run_command(store_path, ["restore", "--json"], 1800000000)
+    expect json_restore.ok to be yes
+    set payload to json.parse(json_restore.output)
+    expect payload.count to be 1
+    expect payload.store.tasks[0].title to be "First"
+    set preview to TodoCli.run_command(store_path, ["--dry-run", "restore"], 1800000000)
+    expect preview.ok to be yes
+    expect contains(preview.output, "Would restore") to be yes
+    expect length(TodoCli.load_store(store_path).store.tasks) to be 1
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+end
+test "slice3: explicit backup files can be written and restored"
+    import TodoCli
+    set prefix to ".todo_cli_slice3_explicit.json"
+    set backup_path to "tests/.todo_cli_slice3_explicit_backup.json"
+    for each name in path.list("tests")
+        if starts_with(name, ".todo_cli_slice3_explicit") then
+            files.delete("tests/" + name)
+        end
+    end
+    set store_path to "tests/" + prefix
+    TodoCli.run_command(store_path, ["add", "Saved", "--tag", "home"], 1800000000)
+    set written to TodoCli.run_command(store_path, ["backup", backup_path], 1800000000)
+    expect written.ok to be yes
+    expect contains(written.output, "Backed up 1 task(s)") to be yes
+    expect files.exists(backup_path) to be yes
+    expect TodoCli.load_store(backup_path).store.tasks[0].title to be "Saved"
+    set json_written to TodoCli.run_command(store_path, ["--json", "backup", backup_path], 1800000000)
+    expect json_written.ok to be yes
+    set payload to json.parse(json_written.output)
+    expect payload.count to be 1
+    expect payload.path to be backup_path
+    TodoCli.run_command(store_path, ["remove", "1"], 1800000000)
+    set restored to TodoCli.run_command(store_path, ["restore", backup_path], 1800000000)
+    expect restored.ok to be yes
+    expect contains(restored.output, "Restored 1 task(s)") to be yes
+    expect TodoCli.load_store(store_path).store.tasks[0].title to be "Saved"
+    for each name in path.list("tests")
+        if starts_with(name, ".todo_cli_slice3_explicit") then
+            files.delete("tests/" + name)
+        end
+    end
+end
+test "slice3: backup dry-run does not create the destination"
+    import TodoCli
+    set store_path to "tests/.todo_cli_slice3_dry_backup.json"
+    set backup_path to "tests/.todo_cli_slice3_dry_backup_out.json"
+    for each item in [store_path, store_path + ".bak", store_path + ".lock", backup_path]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    TodoCli.run_command(store_path, ["add", "Keep"], 1800000000)
+    set preview to TodoCli.run_command(store_path, ["--dry-run", "backup", backup_path], 1800000000)
+    expect preview.ok to be yes
+    expect contains(preview.output, "Would back up") to be yes
+    expect files.exists(backup_path) to be no
+    for each item in [store_path, store_path + ".bak", store_path + ".lock", backup_path]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "slice3: backup and restore reject aliases missing files and bad arguments"
+    import TodoCli
+    set store_path to "tests/.todo_cli_slice3_errors.json"
+    for each item in [store_path, store_path + ".bak", store_path + ".lock"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    TodoCli.run_command(store_path, ["add", "Task"], 1800000000)
+    set alias to TodoCli.run_command(store_path, ["backup", store_path], 1800000000)
+    expect alias.ok to be no
+    expect contains(alias.message, "must not be the store path") to be yes
+    set lock_alias to TodoCli.run_command(store_path, ["backup", store_path + ".lock"], 1800000000)
+    expect lock_alias.ok to be no
+    expect contains(lock_alias.message, "store lock path") to be yes
+    set missing to TodoCli.run_command(store_path, ["restore", "tests/.todo_cli_slice3_absent.json"], 1800000000)
+    expect missing.ok to be no
+    expect contains(missing.message, "does not exist") to be yes
+    set directory to TodoCli.run_command(store_path, ["restore", "tests"], 1800000000)
+    expect directory.ok to be no
+    expect contains(directory.message, "directory") to be yes
+    files.write("tests/.todo_cli_slice3_bad_source.json", "{bad")
+    set corrupt to TodoCli.run_command(store_path, ["restore", "tests/.todo_cli_slice3_bad_source.json"], 1800000000)
+    expect corrupt.ok to be no
+    expect contains(corrupt.message, "Cannot read task store") to be yes
+    set extra to TodoCli.run_command(store_path, ["restore", "a.json", "b.json"], 1800000000)
+    expect extra.ok to be no
+    expect contains(extra.message, "at most one") to be yes
+    set unknown to TodoCli.run_command(store_path, ["backup", "--wat"], 1800000000)
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown option") to be yes
+    set blank to TodoCli.run_command(store_path, ["backup", ""], 1800000000)
+    expect blank.ok to be no
+    set parsed_literal to TodoCli.parse_file_command_args(["--", "--dash"])
+    expect parsed_literal.ok to be yes
+    expect parsed_literal.file to be "--dash"
+    for each item in [store_path, store_path + ".bak", store_path + ".lock", "tests/.todo_cli_slice3_bad_source.json"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "slice3: check reports healthy missing and corrupt stores with backup guidance"
+    import TodoCli
+    set prefix to ".todo_cli_slice3_check.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set store_path to "tests/" + prefix
+    set missing to TodoCli.run_command(store_path, ["check"], 1800000000)
+    expect missing.ok to be yes
+    expect contains(missing.output, "No task store") to be yes
+    expect contains(missing.output, "Backup: none") to be yes
+    TodoCli.run_command(store_path, ["add", "One"], 1800000000)
+    TodoCli.run_command(store_path, ["add", "Two"], 1800000000)
+    set healthy to TodoCli.run_command(store_path, ["doctor"], 1800000000)
+    expect healthy.ok to be yes
+    expect contains(healthy.output, "2 task(s)") to be yes
+    expect contains(healthy.output, "Backup:") to be yes
+    set healthy_json to TodoCli.run_command(store_path, ["--json", "check"], 1800000000)
+    expect healthy_json.ok to be yes
+    set health_data to json.parse(healthy_json.output)
+    expect health_data.ok to be yes
+    expect health_data.tasks to be 2
+    expect health_data.backup_ok to be yes
+    files.write(store_path, "{broken")
+    set corrupt to TodoCli.run_command(store_path, ["check"], 1800000000)
+    expect corrupt.ok to be no
+    expect contains(corrupt.message, "Cannot read task store") to be yes
+    expect contains(corrupt.message, "valid backup is available") to be yes
+    expect files.exists(store_path) to be yes
+    set recovered to TodoCli.run_command(store_path, ["restore"], 1800000000)
+    expect recovered.ok to be yes
+    expect TodoCli.load_store(store_path).store.tasks[0].title to be "One"
+    set args to TodoCli.run_command(store_path, ["check", "junk"], 1800000000)
+    expect args.ok to be no
+    expect contains(args.message, "takes no arguments") to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+end
+test "slice3: lock waiting times out on a live owner and reclaims a dead one"
+    import TodoCli
+    set lock_path to "tests/.todo_cli_slice3_wait.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to TodoCli.current_pid()
+    expect pid > 0 to be yes
+    set first to TodoCli.acquire_lock(lock_path, pid, "owner", "/proc")
+    expect first.acquired to be yes
+    set waited to TodoCli.acquire_lock_wait(lock_path, pid + 1, "waiter", "/proc", 0.06, 0.01)
+    expect waited.acquired to be no
+    expect contains(waited.message, "already using") to be yes
+    expect contains(waited.message, "waited") to be yes
+    expect TodoCli.release_lock(lock_path, pid).ok to be yes
+    files.write(lock_path, json.stringify({pid: 999999999, session: "dead", epoch: 1, app: "todo_cli", version: "0.2.0"}))
+    set reclaimed to TodoCli.acquire_lock_wait(lock_path, pid, "live", "/proc", 0.06, 0.01)
+    expect reclaimed.acquired to be yes
+    expect reclaimed.stale to be yes
+    expect TodoCli.release_lock(lock_path, pid).ok to be yes
+    set immediate to TodoCli.acquire_lock_wait(lock_path, pid, "live", "/proc", 0, 0.01)
+    expect immediate.acquired to be yes
+    expect TodoCli.release_lock(lock_path, pid).ok to be yes
+end
+test "slice3: cli parses lock and backup options including equals forms"
+    import TodoCli
+    set parsed to TodoCli.parse_cli_options(["--lock-timeout", "0.2", "--lock-poll=0.01", "--no-backup", "list"])
+    expect parsed.ok to be yes
+    expect parsed.options.lock_timeout to be 0.2
+    expect parsed.options.lock_poll to be 0.01
+    expect parsed.options.no_backup to be yes
+    expect parsed.args to be ["list"]
+    set restored_flags to TodoCli.parse_cli_options(["--lock-timeout=0.03", "--lock-poll", "0.02", "--backup", "check"])
+    expect restored_flags.options.lock_timeout to be 0.03
+    expect restored_flags.options.lock_poll to be 0.02
+    expect restored_flags.options.no_backup to be no
+    set clamped to TodoCli.parse_cli_options(["--lock-timeout=99"])
+    expect clamped.options.lock_timeout to be 5
+    expect TodoCli.parse_cli_options(["--lock-timeout"]).ok to be no
+    expect contains(TodoCli.parse_cli_options(["--lock-timeout"]).message, "needs a number") to be yes
+    expect TodoCli.parse_cli_options(["--lock-timeout", "-2"]).ok to be no
+    expect TodoCli.parse_cli_options(["--lock-poll", "abc"]).ok to be no
+    expect TodoCli.parse_cli_options(["--lock-poll="]).ok to be no
+    set help to TodoCli.usage()
+    expect contains(help, "--lock-timeout") to be yes
+    expect contains(help, "--lock-poll") to be yes
+    expect contains(help, "--no-backup") to be yes
+    expect contains(help, "backup [FILE]") to be yes
+    expect contains(help, "restore [FILE]") to be yes
+    expect contains(help, "check | doctor") to be yes
+end
+test "slice3: cli no-backup preserves the rotation while restore uses no rotation"
+    import TodoCli
+    set prefix to ".todo_cli_slice3_cli_backup.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set store_path to "tests/" + prefix
+    TodoCli.run_command(store_path, ["add", "One"], 1800000000)
+    TodoCli.run_command(store_path, ["add", "Two"], 1800000000)
+    set backup_before to files.read(store_path + ".bak")
+    set kept to TodoCli.run_command(store_path, ["--no-backup", "add", "Three"], 1800000000)
+    expect kept.ok to be yes
+    expect files.read(store_path + ".bak") to be backup_before
+    expect length(TodoCli.load_store(store_path).store.tasks) to be 3
+    set restored to TodoCli.run_command(store_path, ["restore"], 1800000000)
+    expect restored.ok to be yes
+    expect files.read(store_path + ".bak") to be backup_before
+    expect length(TodoCli.load_store(store_path).store.tasks) to be 1
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+end

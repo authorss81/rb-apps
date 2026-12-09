@@ -6,6 +6,10 @@ module TodoCli
     constant APP_VERSION to "0.2.0"
     constant LOCK_SUFFIX to ".lock"
     constant LOCK_STALE_SECONDS to 300
+    constant BACKUP_SUFFIX to ".bak"
+    constant MAX_LOCK_WAIT to 5
+    constant MIN_LOCK_POLL to 0.001
+    constant MAX_LOCK_ATTEMPTS to 5000
     constant MIN_TIMESTAMP to -62135596800
     constant MAX_TIMESTAMP to 253402300799
     constant MAX_TASK_ID to 9007199254740991
@@ -838,28 +842,85 @@ module TodoCli
         end
         give back utp_candidate
     end
-    to save_store(path, store)
+    to backup_wanted(options)
+        if options is nothing then
+            give back yes
+        end
+        if options.no_backup is yes then
+            give back no
+        end
+        if options.backup is no then
+            give back no
+        end
+        give back yes
+    end
+    to normalize_path(value)
+        if not is_text(value) then
+            give back ""
+        end
+        set np_clean to trim(value)
+        if np_clean is "" then
+            give back ""
+        end
+        set np_result to np_clean
+        try
+            set np_result to to_text(path.resolve(np_clean))
+        catch error
+            try
+                set np_result to to_text(path.normalize(np_clean))
+            catch error
+                set np_result to np_clean
+            end
+        end
+        give back np_result
+    end
+    to paths_alias(left, right)
+        if not is_text(left) or not is_text(right) then
+            give back no
+        end
+        if trim(left) is "" or trim(right) is "" then
+            give back no
+        end
+        give back normalize_path(left) is normalize_path(right)
+    end
+    to save_store_with_options(path, store, options)
         if not is_text(path) then
-            give back {ok: no, message: "no store path given"}
+            give back {ok: no, message: "no store path given", backup: "", rotated: no}
         end
         if trim(path) is "" then
-            give back {ok: no, message: "no store path given"}
+            give back {ok: no, message: "no store path given", backup: "", rotated: no}
         end
         if path_is_special_device(path) is yes then
-            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": path is not a regular file"}
+            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": path is not a regular file", backup: "", rotated: no}
         end
-        set ss_temporary to unique_temp_path(path, ".tmp")
-        if ss_temporary is nothing then
-            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": no unique temporary path available"}
+        set sso_backup to path + BACKUP_SUFFIX
+        set sso_temporary to unique_temp_path(path, ".tmp")
+        set sso_backup_temporary to unique_temp_path(sso_backup, ".tmp")
+        if sso_temporary is nothing or sso_backup_temporary is nothing then
+            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": no unique temporary path available", backup: "", rotated: no}
         end
+        set sso_rotated to no
         try
-            files.write(ss_temporary, safe_json(store))
-            files.rename(ss_temporary, path)
+            if backup_wanted(options) is yes and files.exists(path) is yes then
+                set sso_existing to load_store(path)
+                if sso_existing.ok is yes then
+                    set sso_old_text to files.read(path)
+                    files.write(sso_backup_temporary, sso_old_text)
+                    files.rename(sso_backup_temporary, sso_backup)
+                    set sso_rotated to yes
+                end
+            end
+            files.write(sso_temporary, safe_json(store))
+            files.rename(sso_temporary, path)
         catch error of Error problem
-            remove_file_quiet(ss_temporary)
-            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": " + sanitize_display(problem.message)}
+            remove_file_quiet(sso_temporary)
+            remove_file_quiet(sso_backup_temporary)
+            give back {ok: no, message: "cannot write task store " + sanitize_display(path) + ": " + sanitize_display(problem.message), backup: "", rotated: no}
         end
-        give back {ok: yes, message: ""}
+        give back {ok: yes, message: "", backup: sso_backup, rotated: sso_rotated}
+    end
+    to save_store(path, store)
+        give back save_store_with_options(path, store, {})
     end
     to quarantine_store(path)
         if not is_text(path) then
@@ -1585,6 +1646,39 @@ module TodoCli
         end
         give back {ok: yes, file: pia_file, replace: pia_replace, message: ""}
     end
+    to parse_file_command_args(arguments)
+        set pfc_file to nothing
+        set pfc_index to 0
+        while pfc_index < length(arguments)
+            set pfc_token to arguments[pfc_index]
+            if pfc_token is "--" then
+                if pfc_index + 1 < length(arguments) then
+                    if pfc_file is not nothing then
+                        give back {ok: no, file: nothing, message: "The command takes at most one file path."}
+                    end
+                    set pfc_file to arguments[pfc_index + 1]
+                    if pfc_index + 2 < length(arguments) then
+                        give back {ok: no, file: nothing, message: "The command takes at most one file path."}
+                    end
+                end
+                set pfc_index to length(arguments)
+            else if starts_with(pfc_token, "-") and pfc_token is not "-" then
+                give back {ok: no, file: nothing, message: "Unknown option: " + sanitize_display(pfc_token)}
+            else
+                if pfc_file is not nothing then
+                    give back {ok: no, file: nothing, message: "The command takes at most one file path."}
+                end
+                set pfc_file to pfc_token
+            end
+            set pfc_index to pfc_index + 1
+        end
+        if pfc_file is not nothing then
+            if trim(pfc_file) is "" then
+                give back {ok: no, file: nothing, message: "The command needs a non-empty file path."}
+            end
+        end
+        give back {ok: yes, file: pfc_file, message: ""}
+    end
     to list_error(message)
         give back {ok: no, status: "pending", tag: nothing, overdue: no, due_before: nothing, search: nothing, sort_field: "none", descending: no, limit: nothing, message: message}
     end
@@ -1622,6 +1716,25 @@ module TodoCli
             give back {ok: no, value: nothing, message: "Limit is too large."}
         end
         give back {ok: yes, value: pl_value, message: ""}
+    end
+    to parse_seconds_value(text, name)
+        set psv_clean to trim(text)
+        if regex.is_match(psv_clean, "^[0-9]+(\\.[0-9]+)?$") is no then
+            give back {ok: no, value: 0, message: name + " needs a non-negative number."}
+        end
+        set psv_value to nothing
+        try
+            set psv_value to to_number(psv_clean)
+        catch error
+            set psv_value to nothing
+        end
+        if psv_value is nothing then
+            give back {ok: no, value: 0, message: name + " needs a non-negative number."}
+        end
+        if psv_value > MAX_LOCK_WAIT then
+            set psv_value to MAX_LOCK_WAIT
+        end
+        give back {ok: yes, value: psv_value, message: ""}
     end
     to parse_list_args(arguments)
         set pls_status to "pending"
@@ -1751,7 +1864,7 @@ module TodoCli
         give back {total: length(sr_store.tasks), pending: length(query_tasks(sr_store, "pending", nothing, no, nothing, sr_now)), done: length(query_tasks(sr_store, "done", nothing, no, nothing, sr_now)), overdue: length(query_tasks(sr_store, "pending", nothing, yes, nothing, sr_now)), tags: sr_tags, tag_count: length(sr_tags)}
     end
     to usage()
-        give back "todo_cli - a small task manager with tags and deadlines\n\nUsage:\n  rb run src/todo_cli.rb [--file STORE] [--json] [--quiet] <command> [options]\n\nCommands:\n  add <title...> [--tag TAG]... [--due DATE]   Add a task\n  list [options]                                List tasks\n  search <text>                                 Search titles and tags\n  show <id>                                     Show one task\n  done <id>                                     Mark a task done\n  undo <id>                                     Mark a task pending\n  edit <id> <title...>                          Rename a task\n  tag <id> <tag...>                             Add tags\n  untag <id> <tag>                              Remove a tag\n  retag <old> <new>                             Rename a tag everywhere\n  due <id> <date|none>                          Set or clear a deadline\n  duplicate <id>                                Clone a task as pending\n  remove <id>                                   Delete a task\n  clear                                         Delete completed tasks\n  tags                                          List all tags\n  stats                                         Show counts\n  import FILE [--replace]                       Merge or replace from a JSON store\n  export [FILE]                                 Print or write the JSON store\n  version                                       Show the version\n  help                                          Show this help\n\nGlobal options:\n  --file STORE | -f STORE      Use STORE instead of .todo_cli.json\n  --json                       Machine-readable output for list/show/stats/tags\n  --quiet | -q                 Suppress normal output\n  --no-lock                    Skip the cooperative store lock\n  --dry-run                    Validate a mutation without saving the store\n  --                           End option parsing for literal dash arguments\n\nList options:\n  --all | --pending | --done   Choose a status (default: pending)\n  --tag TAG                    Only tasks carrying TAG\n  --search TEXT | -s TEXT      Only tasks whose title or tags contain TEXT\n  --overdue                    Only overdue tasks\n  --due DATE                   Tasks due on or before DATE\n  --sort FIELD                 Sort by id, title, created, due, or status\n  --reverse | --desc           Reverse the sort order\n  --limit N | -n N             Show at most N tasks\n\nDates are written YYYY-MM-DD. The default store is .todo_cli.json.\nStore updates are atomic and guarded by a cooperative lock file."
+        give back "todo_cli - a small task manager with tags and deadlines\n\nUsage:\n  rb run src/todo_cli.rb [--file STORE] [--json] [--quiet] <command> [options]\n\nCommands:\n  add <title...> [--tag TAG]... [--due DATE]   Add a task\n  list [options]                                List tasks\n  search <text>                                 Search titles and tags\n  show <id>                                     Show one task\n  done <id>                                     Mark a task done\n  undo <id>                                     Mark a task pending\n  edit <id> <title...>                          Rename a task\n  tag <id> <tag...>                             Add tags\n  untag <id> <tag>                              Remove a tag\n  retag <old> <new>                             Rename a tag everywhere\n  due <id> <date|none>                          Set or clear a deadline\n  duplicate <id>                                Clone a task as pending\n  remove <id>                                   Delete a task\n  clear                                         Delete completed tasks\n  tags                                          List all tags\n  stats                                         Show counts\n  import FILE [--replace]                       Merge or replace from a JSON store\n  export [FILE]                                 Print or write the JSON store\n  backup [FILE]                                 Copy the store to FILE or <store>.bak\n  restore [FILE]                                Replace the store from FILE or <store>.bak\n  check | doctor                                Validate the store and report backup health\n  version                                       Show the version\n  help                                          Show this help\n\nGlobal options:\n  --file STORE | -f STORE      Use STORE instead of .todo_cli.json\n  --json                       Machine-readable output for list/show/stats/tags/check\n  --quiet | -q                 Suppress normal output\n  --no-lock                    Skip the cooperative store lock\n  --lock-timeout SECONDS       Wait up to SECONDS for a busy store lock\n  --lock-poll SECONDS          Seconds between lock attempts (default 0.05)\n  --backup                     Rotate <store>.bak before saving (default)\n  --no-backup                  Keep the existing <store>.bak unchanged\n  --dry-run                    Validate a mutation without saving the store\n  --                           End option parsing for literal dash arguments\n\nList options:\n  --all | --pending | --done   Choose a status (default: pending)\n  --tag TAG                    Only tasks carrying TAG\n  --search TEXT | -s TEXT      Only tasks whose title or tags contain TEXT\n  --overdue                    Only overdue tasks\n  --due DATE                   Tasks due on or before DATE\n  --sort FIELD                 Sort by id, title, created, due, or status\n  --reverse | --desc           Reverse the sort order\n  --limit N | -n N             Show at most N tasks\n\nDates are written YYYY-MM-DD. The default store is .todo_cli.json.\nStore updates are atomic and guarded by a cooperative lock file."
     end
     to command_error(store, message)
         give back {ok: no, store: store, output: "", changed: no, warnings: [], message: sanitize_display(message)}
@@ -2204,7 +2317,7 @@ module TodoCli
         give back dispatch_with_dry_run(dwo_store, dwo_arguments, dwo_now, dwo_options.dry_run)
     end
     to default_cli_options()
-        give back {json: no, quiet: no, lock: yes, dry_run: no, file: nothing}
+        give back {json: no, quiet: no, lock: yes, dry_run: no, file: nothing, lock_timeout: 0, lock_poll: 0.05, no_backup: no}
     end
     to parse_cli_options(arguments)
         set pco_options to default_cli_options()
@@ -2236,6 +2349,48 @@ module TodoCli
                 set pco_index to pco_index + 1
             else if pco_token is "--dry-run" then
                 set pco_options.dry_run to yes
+                set pco_index to pco_index + 1
+            else if pco_token is "--backup" then
+                set pco_options.no_backup to no
+                set pco_index to pco_index + 1
+            else if pco_token is "--no-backup" then
+                set pco_options.no_backup to yes
+                set pco_index to pco_index + 1
+            else if pco_token is "--lock-timeout" then
+                if pco_index + 1 >= length(arguments) then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: "--lock-timeout needs a number."}
+                end
+                set pco_parsed_timeout to parse_seconds_value(arguments[pco_index + 1], "--lock-timeout")
+                if pco_parsed_timeout.ok is no then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: pco_parsed_timeout.message}
+                end
+                set pco_options.lock_timeout to pco_parsed_timeout.value
+                set pco_index to pco_index + 2
+            else if starts_with(pco_token, "--lock-timeout=") then
+                set pco_raw_timeout to text.slice(pco_token, 15, length(pco_token) - 15)
+                set pco_parsed_timeout to parse_seconds_value(pco_raw_timeout, "--lock-timeout")
+                if pco_parsed_timeout.ok is no then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: pco_parsed_timeout.message}
+                end
+                set pco_options.lock_timeout to pco_parsed_timeout.value
+                set pco_index to pco_index + 1
+            else if pco_token is "--lock-poll" then
+                if pco_index + 1 >= length(arguments) then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: "--lock-poll needs a number."}
+                end
+                set pco_parsed_poll to parse_seconds_value(arguments[pco_index + 1], "--lock-poll")
+                if pco_parsed_poll.ok is no then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: pco_parsed_poll.message}
+                end
+                set pco_options.lock_poll to pco_parsed_poll.value
+                set pco_index to pco_index + 2
+            else if starts_with(pco_token, "--lock-poll=") then
+                set pco_raw_poll to text.slice(pco_token, 12, length(pco_token) - 12)
+                set pco_parsed_poll to parse_seconds_value(pco_raw_poll, "--lock-poll")
+                if pco_parsed_poll.ok is no then
+                    give back {ok: no, options: pco_options, args: pco_rest, message: pco_parsed_poll.message}
+                end
+                set pco_options.lock_poll to pco_parsed_poll.value
                 set pco_index to pco_index + 1
             else if pco_token is "--" then
                 if length(pco_rest) is 0 then
@@ -2295,6 +2450,44 @@ module TodoCli
         end
         give back {ok: yes, acquired: yes, stale: al_stale, owner: al_payload, message: ""}
     end
+    to acquire_lock_wait(path, pid, session, root, timeout, poll)
+        set alw_wait to numeric_or(timeout, 0)
+        if alw_wait <= 0 then
+            give back acquire_lock(path, pid, session, root)
+        end
+        if alw_wait > MAX_LOCK_WAIT then
+            set alw_wait to MAX_LOCK_WAIT
+        end
+        set alw_interval to numeric_or(poll, 0.05)
+        if alw_interval <= 0 then
+            set alw_interval to 0.05
+        end
+        if alw_interval < MIN_LOCK_POLL then
+            set alw_interval to MIN_LOCK_POLL
+        end
+        set alw_attempts to math.floor(alw_wait / alw_interval)
+        if alw_attempts < 1 then
+            set alw_attempts to 1
+        end
+        if alw_attempts > MAX_LOCK_ATTEMPTS then
+            set alw_attempts to MAX_LOCK_ATTEMPTS
+            set alw_interval to alw_wait / alw_attempts
+        end
+        set alw_result to acquire_lock(path, pid, session, root)
+        set alw_tries to 1
+        while alw_result.acquired is no and alw_tries < alw_attempts
+            if starts_with(to_text(alw_result.message), "cannot ") then
+                give back alw_result
+            end
+            time.sleep(alw_interval)
+            set alw_result to acquire_lock(path, pid, session, root)
+            set alw_tries to alw_tries + 1
+        end
+        if alw_result.acquired is no and alw_result.ok is no then
+            set alw_result.message to alw_result.message + " (waited " + to_text(alw_wait) + "s)"
+        end
+        give back alw_result
+    end
     to release_lock(path, pid)
         if not is_text(path) then
             give back {ok: no, message: "no lock path given"}
@@ -2319,7 +2512,145 @@ module TodoCli
         end
         give back {ok: yes, message: ""}
     end
+    to first_command(arguments)
+        if length(arguments) is 0 then
+            give back ""
+        end
+        give back lowercase(arguments[0])
+    end
+    to store_health(path)
+        set sh_exists to files.exists(path)
+        set sh_loaded to load_store(path)
+        set sh_backup_path to path + BACKUP_SUFFIX
+        set sh_backup_exists to files.exists(sh_backup_path)
+        set sh_backup_ok to no
+        set sh_backup_tasks to 0
+        set sh_backup_message to ""
+        if sh_backup_exists is yes then
+            set sh_backup to load_store(sh_backup_path)
+            if sh_backup.ok is yes then
+                set sh_backup_ok to yes
+                set sh_backup_tasks to length(sh_backup.store.tasks)
+            else
+                set sh_backup_message to sh_backup.message
+            end
+        end
+        give back {exists: sh_exists, ok: sh_loaded.ok, kind: sh_loaded.kind, message: sh_loaded.message, tasks: length(sh_loaded.store.tasks), next_id: sh_loaded.store.next_id, backup_path: sh_backup_path, backup_exists: sh_backup_exists, backup_ok: sh_backup_ok, backup_tasks: sh_backup_tasks, backup_message: sh_backup_message}
+    end
+    to check_store_command(chc_path, chc_arguments, chc_now, chc_options)
+        set chc_rest to skip(chc_arguments, 1)
+        if length(chc_rest) > 0 then
+            give back command_error(empty_store(), "The check command takes no arguments.")
+        end
+        set chc_health to store_health(chc_path)
+        set chc_warnings to []
+        if chc_health.ok is no then
+            set chc_message to chc_health.message
+            if chc_health.backup_ok is yes then
+                set chc_message to chc_message + " A valid backup is available at " + sanitize_display(chc_health.backup_path) + "; run 'restore' to recover it."
+            else if chc_health.backup_exists is yes then
+                set chc_warnings to push(chc_warnings, "Backup " + sanitize_display(chc_health.backup_path) + " is also unreadable: " + sanitize_display(chc_health.backup_message))
+            end
+            set chc_failure to command_error(empty_store(), chc_message)
+            set chc_failure.warnings to chc_warnings
+            if chc_options.json is yes then
+                set chc_failure.output to safe_json(chc_health)
+            end
+            give back chc_failure
+        end
+        set chc_output to "No task store at " + sanitize_display(chc_path) + " yet."
+        if chc_health.exists is yes then
+            set chc_output to "Task store is healthy: " + to_text(chc_health.tasks) + " task(s), next id " + to_text(chc_health.next_id) + "."
+        end
+        if chc_health.backup_exists is yes then
+            if chc_health.backup_ok is yes then
+                set chc_output to chc_output + "\nBackup: " + sanitize_display(chc_health.backup_path) + " (" + to_text(chc_health.backup_tasks) + " task(s))."
+            else
+                set chc_output to chc_output + "\nBackup: " + sanitize_display(chc_health.backup_path) + " (unreadable)."
+                set chc_warnings to push(chc_warnings, "Backup " + sanitize_display(chc_health.backup_path) + " is unreadable: " + sanitize_display(chc_health.backup_message))
+            end
+        else
+            set chc_output to chc_output + "\nBackup: none."
+        end
+        if chc_options.json is yes then
+            set chc_output to safe_json(chc_health)
+        end
+        set chc_result to command_success(empty_store(), chc_output, no)
+        set chc_result.warnings to chc_warnings
+        give back chc_result
+    end
+    to store_file_command(sfc_path, sfc_store, sfc_arguments, sfc_now, sfc_options)
+        set sfc_command to first_command(sfc_arguments)
+        if sfc_command is not "backup" and sfc_command is not "restore" then
+            give back {handled: no, result: nothing}
+        end
+        set sfc_rest to skip(sfc_arguments, 1)
+        set sfc_parsed to parse_file_command_args(sfc_rest)
+        if sfc_parsed.ok is no then
+            give back {handled: yes, result: command_error(sfc_store, sfc_parsed.message)}
+        end
+        if sfc_command is "backup" then
+            set sfc_target to sfc_parsed.file
+            if sfc_target is nothing then
+                set sfc_target to sfc_path + BACKUP_SUFFIX
+            end
+            if paths_alias(sfc_target, sfc_path) then
+                give back {handled: yes, result: command_error(sfc_store, "The backup path must not be the store path.")}
+            end
+            if paths_alias(sfc_target, default_lock_path(sfc_path)) then
+                give back {handled: yes, result: command_error(sfc_store, "The backup path must not be the store lock path.")}
+            end
+            if sfc_options.dry_run is yes then
+                set sfc_output to "Would back up " + to_text(length(sfc_store.tasks)) + " task(s) to " + sanitize_display(sfc_target) + "."
+                set sfc_result to command_success(sfc_store, sfc_output, no)
+            else
+                set sfc_saved to save_store_with_options(sfc_target, sfc_store, {no_backup: yes})
+                if sfc_saved.ok is no then
+                    give back {handled: yes, result: command_error(sfc_store, sfc_saved.message)}
+                end
+                set sfc_output to "Backed up " + to_text(length(sfc_store.tasks)) + " task(s) to " + sanitize_display(sfc_target) + "."
+                set sfc_result to command_success(sfc_store, sfc_output, no)
+            end
+            if sfc_options.json is yes then
+                set sfc_result.output to safe_json({path: sfc_target, count: length(sfc_store.tasks), dry_run: sfc_options.dry_run, store: sfc_store})
+            end
+            give back {handled: yes, result: sfc_result}
+        end
+        set sfc_source to sfc_parsed.file
+        if sfc_source is nothing then
+            set sfc_source to sfc_path + BACKUP_SUFFIX
+        end
+        if files.exists(sfc_source) is no then
+            give back {handled: yes, result: command_error(sfc_store, "Cannot restore '" + sanitize_display(sfc_source) + "': file does not exist.")}
+        end
+        if path_is_directory(sfc_source) is yes then
+            give back {handled: yes, result: command_error(sfc_store, "Cannot restore '" + sanitize_display(sfc_source) + "': path is a directory.")}
+        end
+        if path_is_special_device(sfc_source) is yes then
+            give back {handled: yes, result: command_error(sfc_store, "Cannot restore '" + sanitize_display(sfc_source) + "': path is not a regular file.")}
+        end
+        set sfc_loaded to load_store(sfc_source)
+        if sfc_loaded.ok is no then
+            give back {handled: yes, result: command_error(sfc_store, "Cannot restore '" + sanitize_display(sfc_source) + "': " + sfc_loaded.message)}
+        end
+        set sfc_count to length(sfc_loaded.store.tasks)
+        if sfc_options.dry_run is yes then
+            set sfc_output to "Would restore " + to_text(sfc_count) + " task(s) from " + sanitize_display(sfc_source) + "."
+        else
+            set sfc_output to "Restored " + to_text(sfc_count) + " task(s) from " + sanitize_display(sfc_source) + "."
+        end
+        set sfc_result to command_success(sfc_loaded.store, sfc_output, yes)
+        set sfc_result.no_backup to yes
+        if sfc_options.json is yes then
+            set sfc_result.output to safe_json({path: sfc_source, count: sfc_count, dry_run: sfc_options.dry_run, store: sfc_loaded.store})
+        end
+        give back {handled: yes, result: sfc_result}
+    end
     to run_command_locked(rcl_store_path, rcl_arguments, rcl_now, rcl_options)
+        set rcl_command to first_command(rcl_arguments)
+        if rcl_command is "check" or rcl_command is "doctor" then
+            give back check_store_command(rcl_store_path, rcl_arguments, rcl_now, rcl_options)
+        end
         set rcl_loaded to load_or_recover_store(rcl_store_path)
         if rcl_loaded.ok is no then
             give back {ok: no, store: empty_store(), output: "", changed: no, warnings: [], message: rcl_loaded.message}
@@ -2335,9 +2666,19 @@ module TodoCli
             end
             set rcl_warnings to push(rcl_warnings, sanitize_display(rcl_warning))
         end
-        set rcl_result to dispatch_with_options(rcl_loaded.store, rcl_arguments, rcl_now, rcl_options)
+        set rcl_file to store_file_command(rcl_store_path, rcl_loaded.store, rcl_arguments, rcl_now, rcl_options)
+        set rcl_result to nothing
+        if rcl_file.handled is yes then
+            set rcl_result to rcl_file.result
+        else
+            set rcl_result to dispatch_with_options(rcl_loaded.store, rcl_arguments, rcl_now, rcl_options)
+        end
         if rcl_result.ok is yes and rcl_result.changed is yes and rcl_options.dry_run is not yes then
-            set rcl_saved to save_store(rcl_store_path, rcl_result.store)
+            set rcl_save_options to {no_backup: rcl_options.no_backup}
+            if rcl_result.no_backup is yes then
+                set rcl_save_options.no_backup to yes
+            end
+            set rcl_saved to save_store_with_options(rcl_store_path, rcl_result.store, rcl_save_options)
             if rcl_saved.ok is no then
                 give back {ok: no, store: rcl_result.store, output: rcl_result.output, changed: yes, warnings: rcl_warnings, message: rcl_saved.message}
             end
@@ -2356,7 +2697,7 @@ module TodoCli
         set rcw_lock_path to default_lock_path(rcw_store_path)
         set rcw_pid to current_pid()
         if rcw_use_lock is yes then
-            set rcw_acquired to acquire_lock(rcw_lock_path, rcw_pid, new_session(rcw_pid), "/proc")
+            set rcw_acquired to acquire_lock_wait(rcw_lock_path, rcw_pid, new_session(rcw_pid), "/proc", rcw_options.lock_timeout, rcw_options.lock_poll)
             if rcw_acquired.ok is no then
                 give back {ok: no, store: empty_store(), output: "", changed: no, warnings: [], message: rcw_acquired.message}
             end

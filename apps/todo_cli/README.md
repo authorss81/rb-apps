@@ -1,11 +1,12 @@
 # todo_cli
 
 A small, readable task manager for the terminal. Tasks are stored as JSON, can be
-tagged, and may have deadlines. Slice 2 adds crash-safe persistence, a cooperative
-single-writer lock, corrupt-store recovery, search/sort/limit, JSON output,
-strict version and numeric validation, end-of-options parsing, idempotent
-no-op handling for repeated mutations, dry-run validation, store import/merge,
-bulk tag renaming, and task duplication.
+tagged, and may have deadlines. Slice 3 hardens crash-safe persistence with a
+guarded rotating backup, a lock wait with configurable timeout and poll
+interval, backup/restore/check commands, corrupt-store recovery, search/sort/limit,
+JSON output, strict version and numeric validation, end-of-options parsing,
+idempotent no-op handling for repeated mutations, dry-run validation, store
+import/merge, bulk tag renaming, and task duplication.
 
 ## Run
 
@@ -48,6 +49,9 @@ rb run src/todo_cli.rb add "Write report" --file /tmp/tasks.json
 | `stats` | Show total, pending, done, overdue, and tag counts. |
 | `import FILE [--replace]` | Merge tasks from a JSON store, or replace the current store. |
 | `export [FILE]` | Print the store as JSON, or write it to `FILE`. |
+| `backup [FILE]` | Copy the store to `FILE`, or to `<store>.bak` by default. |
+| `restore [FILE]` | Replace the store from `FILE`, or from `<store>.bak` by default. |
+| `check` / `doctor` | Validate the store and report whether a usable backup exists. |
 | `version` | Show the version. |
 | `help` | Show usage. |
 
@@ -66,13 +70,19 @@ Global options:
 
 - `--file STORE` / `-f STORE` selects the store file.
 - `--json` prints machine-readable output for `list`, `search`, `show`, `stats`,
-  `tags`, `export`, and `version`.
+  `tags`, `export`, `backup`, `restore`, `check`, and `version`.
 - `--quiet` / `-q` suppresses normal output.
 - `--dry-run` validates and runs a mutation against an in-memory store without
   saving it, so scripts can preview changes safely. It also refuses
   `export FILE`; use plain `export` to preview JSON without writing a file.
+  `backup FILE` and `restore` support dry-run previews without writing.
 - `--no-lock` skips the cooperative lock for an intentional read-only or
   recovery operation.
+- `--lock-timeout SECONDS` waits up to `SECONDS` (capped at 5) for a busy store
+  lock; the default is 0, which fails immediately.
+- `--lock-poll SECONDS` sets the delay between lock attempts while waiting.
+- `--backup` re-enables backup rotation (the default).
+- `--no-backup` keeps the existing `<store>.bak` unchanged when saving.
 - `--` ends option parsing, so titles, tags, and searches may begin with `-`.
   For example: `add -- --looks-like-a-flag`, `edit 1 -- -new title`, or
   `search -- -needle`.
@@ -91,6 +101,14 @@ deadlines, completion state, and timestamps. `import --replace FILE` swaps the
 whole store. A corrupt or missing import source is reported without being
 quarantined or modifying the current store. Combine `import` with `--dry-run`
 to preview the merge before writing it.
+
+Successful saves rotate the previous valid store into `<store>.bak` before the
+new store is moved into place. If the current store is corrupt, rotation is
+skipped so an older known-good backup is never replaced by damaged data.
+`backup [FILE]` makes an explicit copy, `restore [FILE]` replaces the store and
+keeps the source backup intact, and `check` reports whether the main store and
+backup are readable. Restore always validates its source before changing the
+current store.
 
 Store and import paths must be regular files. Directories and known special
 trees such as `/dev`, `/proc`, and `/sys` are rejected before reading so devices
@@ -132,9 +150,12 @@ multibyte Unicode text is preserved.
 
 Writes go to a unique temporary sibling file and are moved into place with an
 atomic rename, so an interrupted command leaves the previous store intact and
-concurrent writers never share the same temporary path. Each command takes a
-cooperative lock at `<store>.lock` while it reads, modifies, and saves the
-store; stale locks from dead processes and corrupt lock files are reclaimed.
+concurrent writers never share the same temporary path. Before the new store is
+written, the previous valid store is copied to `<store>.bak` through another
+unique temporary sibling. Each command takes a cooperative lock at
+`<store>.lock` while it reads, modifies, and saves the store; stale locks from
+dead processes and corrupt lock files are reclaimed, and `--lock-timeout` /
+`--lock-poll` control how long a command waits for a live owner.
 A corrupt store is moved to `<store>.corrupt.<timestamp>` and reported as a
 warning instead of being overwritten. Read failures such as permission errors or
 a directory path are reported without renaming the path. Because Redblue exposes
@@ -150,4 +171,5 @@ rb test
 ```
 
 The implementation lives in `src/todo_cli.rb`. The `modules/TodoCli.rb` symlink
-lets tests import the module from the project root.
+lets tests import the module from the project root. Slice 3 regression tests live
+in `tests/todo_cli_slice3_test.rbl`.
