@@ -37,7 +37,8 @@ terminal output.
 - Crash recovery: the previous good checkpoint is kept as `FILE.bak`; a corrupt,
   tampered, or old primary is quarantined and restored from the backup, and if
   both are unusable the monitor starts fresh. Quarantine files are uniquely
-  named and pruned, and `--repair` restores a good backup on demand.
+  named and pruned, and `--repair` restores a good backup on demand. A valid
+  primary is never replaced when its backup cannot be refreshed.
 - Checkpoints reject out-of-order samples, so resumed rolling windows stay
   chronologically consistent. New samples are clamped to the newest retained
   epoch, so a system clock step backwards during a run cannot poison the next
@@ -50,7 +51,8 @@ terminal output.
   non-integer `--uid` values, and a `--lock` that aliases the checkpoint backup
   are rejected with descriptive errors before any collector runs.
 - Lock heartbeats are monotonic under clock skew, and lock writes use a unique
-  temporary file so a stale `.tmp` never blocks or corrupts ownership.
+  temporary file so a stale `.tmp` never blocks or corrupts ownership. Lock
+  payloads with a blank session are rejected and reclaimed as stale.
 
 ## Requirements
 
@@ -187,6 +189,11 @@ line, so a blank line quits instead of triggering an endless refresh loop; use
   CPU attribution, monotonic history epochs, pre-write checkpoint validation,
   and age-based lock takeover; `tests/sysmon_resilience_test.rb` mirrors it so
   the current `rb test` discovery also runs the same assertions.
+- `tests/sysmon_slice3_edge_test.rbl` — persistence ordering, corrupt-backup
+  recovery with a missing primary, backup-refresh protection for a healthy
+  primary, repair of a healthy primary, blank-session lock rejection, one-shot
+  format completeness, and CLI edge validation; a `.rb` mirror lets the normal
+  `rb test` discovery run the same assertions.
 - `tests/fixtures/proc/` — a deterministic `/proc` tree (`stat`, `meminfo`,
   `loadavg`, `uptime`, and process entries) used by collector, history, lock,
   and recovery tests.
@@ -231,6 +238,12 @@ PID-reuse-safe CPU attribution through baseline start times, monotonic epochs
 after a clock step backwards, rejection of invalid checkpoints before they are
 written, `--lock-stale-age` parsing and clamping, and reclaiming an aged live
 lock while a fresh live owner still blocks.
+`tests/sysmon_slice3_edge_test.rbl` (mirrored as `.rb` for discovery) adds
+regression coverage for checkpoint backup ordering, recovery when only a
+corrupt backup remains, backup-refresh protection that preserves a healthy
+primary, repair leaving a healthy primary untouched, blank-session lock
+rejection, one-shot output format completeness, and malformed
+state/fractional option rejection.
 
 
 ## Notes

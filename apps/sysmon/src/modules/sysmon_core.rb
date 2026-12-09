@@ -1082,39 +1082,39 @@ to backup_checkpoint(path)
     if files.exists(path) is no then
         give back {ok: no, message: "checkpoint not found: " + path}
     end
-    set current to read_text_status(path)
-    if current.ok is no then
-        give back {ok: no, message: "cannot read checkpoint for backup: " + current.message}
+    set bc_read to read_text_status(path)
+    if bc_read.ok is no then
+        give back {ok: no, message: "cannot read checkpoint for backup: " + bc_read.message}
     end
-    set current_lines to split_lines(current.text)
-    if length(current_lines) is 0 then
+    set bc_lines to split_lines(bc_read.text)
+    if length(bc_lines) is 0 then
         give back {ok: no, message: "existing checkpoint is empty; backup skipped"}
     end
-    set current_loaded to load_payload(current_lines[0])
-    if current_loaded.ok is no then
+    set bc_loaded to load_payload(bc_lines[0])
+    if bc_loaded.ok is no then
         give back {ok: no, message: "existing checkpoint is not valid; backup skipped"}
     end
-    if checkpoint_valid(current_loaded.payload) is no then
+    if checkpoint_valid(bc_loaded.payload) is no then
         give back {ok: no, message: "existing checkpoint is not valid; backup skipped"}
     end
-    set current_index to 1
-    while current_index < length(current_lines)
-        if text.trim(current_lines[current_index]) is not "" then
+    set bc_index to 1
+    while bc_index < length(bc_lines)
+        if text.trim(bc_lines[bc_index]) is not "" then
             give back {ok: no, message: "existing checkpoint has trailing data; backup skipped"}
         end
-        set current_index to current_index + 1
+        set bc_index to bc_index + 1
     end
-    set backup to path + BACKUP_SUFFIX
-    set temporary to unique_temp_path(backup, "tmp")
-    if temporary is "" then
-        give back {ok: no, message: "cannot choose a checkpoint backup temporary path for " + backup}
+    set bc_backup to path + BACKUP_SUFFIX
+    set bc_temporary to unique_temp_path(bc_backup, "tmp")
+    if bc_temporary is "" then
+        give back {ok: no, message: "cannot choose a checkpoint backup temporary path for " + bc_backup}
     end
     try
-        files.write(temporary, current.text)
-        files.rename(temporary, backup)
+        files.write(bc_temporary, bc_read.text)
+        files.rename(bc_temporary, bc_backup)
     catch error of Error problem
-        remove_file_quiet(temporary)
-        give back {ok: no, message: "cannot write checkpoint backup " + backup + ": " + problem.message}
+        remove_file_quiet(bc_temporary)
+        give back {ok: no, message: "cannot write checkpoint backup " + bc_backup + ": " + problem.message}
     end
     give back {ok: yes, message: ""}
 end
@@ -1125,20 +1125,41 @@ to write_checkpoint(path, payload)
     if text.trim(path) is "" then
         give back {ok: no, message: "no checkpoint path given"}
     end
-    set checkpoint_text to format_checkpoint(payload)
-    if length(checkpoint_text) > MAX_CHECKPOINT_BYTES then
+    set wcp_text to format_checkpoint(payload)
+    if length(wcp_text) > MAX_CHECKPOINT_BYTES then
         give back {ok: no, message: "checkpoint is too large to write"}
     end
-    set temporary to unique_temp_path(path, "tmp")
-    if temporary is "" then
+    // Preserve a valid primary if its rollback copy cannot be refreshed. A
+    // corrupt or missing primary is still replaced, and a failed write leaves
+    // the existing checkpoint untouched through the temp-file rename.
+    set wcp_backup to backup_checkpoint(path)
+    if wcp_backup.ok is no and files.exists(path) is yes then
+        set wcp_existing_valid to no
+        set wcp_read to read_text_status(path)
+        if wcp_read.ok is yes then
+            set wcp_lines to split_lines(wcp_read.text)
+            if length(wcp_lines) > 0 then
+                set wcp_loaded to load_payload(wcp_lines[0])
+                if wcp_loaded.ok is yes then
+                    if checkpoint_valid(wcp_loaded.payload) is yes then
+                        set wcp_existing_valid to yes
+                    end
+                end
+            end
+        end
+        if wcp_existing_valid is yes then
+            give back {ok: no, message: "refusing to replace a valid checkpoint without a backup: " + wcp_backup.message}
+        end
+    end
+    set wcp_temporary to unique_temp_path(path, "tmp")
+    if wcp_temporary is "" then
         give back {ok: no, message: "cannot choose a checkpoint temporary path for " + path}
     end
     try
-        backup_checkpoint(path)
-        files.write(temporary, checkpoint_text)
-        files.rename(temporary, path)
+        files.write(wcp_temporary, wcp_text)
+        files.rename(wcp_temporary, path)
     catch error of Error problem
-        remove_file_quiet(temporary)
+        remove_file_quiet(wcp_temporary)
         give back {ok: no, message: "cannot write checkpoint " + path + ": " + problem.message}
     end
     give back {ok: yes, message: ""}
@@ -1431,7 +1452,11 @@ to lock_valid(owner)
     if owner_pid <= 0 then
         give back no
     end
-    if not is_text(record_get(owner, "session", nothing)) then
+    set owner_session to record_get(owner, "session", nothing)
+    if not is_text(owner_session) then
+        give back no
+    end
+    if text.trim(owner_session) is "" then
         give back no
     end
     set owner_app to record_get(owner, "app", SYSMON_NAME)

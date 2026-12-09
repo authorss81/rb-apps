@@ -66,3 +66,19 @@ Slice 3 CLI completeness added `--exclude`/`-x` process hiding without new
 command, and PID matcher, composes with `--filter`/`--state`/`--uid`, and is
 covered by deterministic view-model, parser, rendering, and `--dump-config`
 assertions in `tests/sysmon_test.rb`.
+
+Final Slice 3 edge hardening added no new `[BLOCKED_BY_CORE]` items. Checkpoint
+writes now refuse to replace a valid primary when its `FILE.bak` rollback copy
+cannot be refreshed, so a transient backup failure cannot silently remove the
+only good recovery point; a corrupt or missing primary is still replaced. Lock
+payloads with a blank session are treated as invalid and reclaimed like other
+stale locks. Checkpoint and backup writers now use call-unique local names
+(`bc_`/`wcp_`) to avoid Redblue's dynamic-scope clobbering across nested calls.
+These behaviors, plus persistence ordering, missing-primary/corrupt-backup
+recovery, healthy-primary repair, one-shot format completeness, and malformed
+state/fractional option rejection, are covered by
+`tests/sysmon_slice3_edge_test.rbl`.
+The new edge-case file is mirrored as `.rb` because `rb test` only
+auto-discovers `*_test.rb`; `ops-core/verify.sh` runs both the canonical `.rbl`
+and the mirror. A checked-in directory fixture occupies a checkpoint backup
+path so the backup-refresh failure branch is exercised deterministically.
