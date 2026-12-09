@@ -88,6 +88,7 @@ apps/api_tester/
   tests/api_tester_slice3_cli_completion_test.rbl  canonical-Redblue clear, output, schema, and redaction tests
   tests/api_tester_slice3_history_export_verify_test.rbl  canonical-Redblue history export and read-only verification tests
   tests/api_tester_slice3_history_import_test.rbl  canonical-Redblue history import, merge, and recovery tests
+  tests/api_tester_slice3_recovery_hardening_test.rbl  canonical-Redblue corrupt-primary backup recovery tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```

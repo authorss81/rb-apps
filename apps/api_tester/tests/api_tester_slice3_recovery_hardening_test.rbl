@@ -1,0 +1,153 @@
+test "state: append recovers a fully corrupt primary from backup before appending"
+    import ApiState
+    set path to "tests/.at_s3hr_append_recover.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "recover", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 10)
+    set second to ApiState.history_entry({name: "recover", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 20)
+    set third to ApiState.history_entry({name: "recover", requests: [{name: "gamma", ok: yes, passed: 1, failed: 0}], ok: yes}, 30)
+    files.write(backup, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n")
+    files.write(path, "this is not a checksummed history line\n")
+    set appended to ApiState.append_history(path, third, 10)
+    expect appended.ok to be yes
+    expect appended.appended to be yes
+    expect appended.count to be 3
+    expect appended.repaired to be 1
+    expect appended.recovered to be yes
+    set loaded to ApiState.load_history(path)
+    expect loaded.ok to be yes
+    expect loaded.valid to be 3
+    expect loaded.invalid to be 0
+    expect loaded.entries[0].epoch to be 10
+    expect loaded.entries[1].epoch to be 20
+    expect loaded.entries[2].epoch to be 30
+    set backup_loaded to ApiState.load_history(backup)
+    expect backup_loaded.valid to be 2
+    expect backup_loaded.entries[0].epoch to be 10
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3hr_append_recover.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "state: repair recovers a fully corrupt primary from backup"
+    import ApiState
+    set path to "tests/.at_s3hr_repair_recover.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "recover", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "recover", requests: [{name: "beta", ok: yes, passed: 2, failed: 0}], ok: yes}, 200)
+    files.write(backup, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n")
+    files.write(path, "corrupt line one\ncorrupt line two\n")
+    set repaired to ApiState.repair_history(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be 2
+    expect repaired.valid to be 2
+    expect repaired.invalid to be 0
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 2
+    expect loaded.invalid to be 0
+    expect loaded.entries[0].epoch to be 100
+    expect loaded.entries[1].epoch to be 200
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3hr_repair_recover.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "state: append and repair tolerate a corrupt backup"
+    import ApiState
+    set path to "tests/.at_s3hr_bad_backup.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set entry to ApiState.history_entry({name: "recover", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 300)
+    files.write(path, "corrupt primary\n")
+    files.write(backup, "corrupt backup\n")
+    set appended to ApiState.append_history(path, entry, 10)
+    expect appended.ok to be yes
+    expect appended.count to be 1
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 1
+    expect loaded.invalid to be 0
+    expect loaded.entries[0].epoch to be 300
+    files.write(path, "corrupt primary again\n")
+    files.write(backup, "still corrupt\n")
+    set repaired to ApiState.repair_history(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be 1
+    expect repaired.valid to be 0
+    expect files.read(path) to be ""
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3hr_bad_backup.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "tester: CLI append and repair recover fully corrupt primaries from backup"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3hr_cli.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "cli", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 10)
+    set second to ApiState.history_entry({name: "cli", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 20)
+    files.write(backup, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n")
+    files.write(path, "corrupt primary before append\n")
+    set appended to ApiTesterFixtures.run_cli_sample(["--url", "http://example.test/text", "--history", path])
+    expect appended.ok to be yes
+    expect appended.history_appended to be yes
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 3
+    expect loaded.entries[0].epoch to be 10
+    expect loaded.entries[1].epoch to be 20
+    files.write(backup, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n")
+    files.write(path, "corrupt primary before repair\n")
+    set repaired to ApiTesterFixtures.run_cli_sample(["--history", path, "--repair-history"])
+    expect repaired.ok to be yes
+    expect repaired.action to be "repair-history"
+    expect repaired.history_repaired to be 1
+    set reloaded to ApiState.load_history(path)
+    expect reloaded.valid to be 2
+    expect reloaded.invalid to be 0
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3hr_cli.") then
+            files.delete("tests/" + item)
+        end
+    end
+end

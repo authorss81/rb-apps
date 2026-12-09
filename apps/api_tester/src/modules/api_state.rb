@@ -1314,6 +1314,19 @@ to append_history(ah_path, ah_entry, ah_limit)
         set ah_existing_parsed to parse_history_text(ah_existing.text)
         set ah_existing_entries to ah_existing_parsed.entries
         set ah_existing_invalid to ah_existing_parsed.invalid
+        if length(ah_existing_entries) is 0 and ah_existing_invalid > 0 and files.exists(ah_path + BACKUP_SUFFIX) is yes then
+            set ah_corrupt_invalid to ah_existing_invalid
+            set ah_recovery to recover_history(ah_path)
+            if ah_recovery.ok is no then
+                release_lock(ah_lock_path, ah_pid)
+                give back {ok: no, appended: no, count: 0, pruned: 0, repaired: 0, recovered: no, error: ah_recovery.error}
+            end
+            if ah_recovery.restored is yes then
+                set ah_backup_recovered to yes
+                set ah_existing_entries to ah_recovery.entries
+                set ah_existing_invalid to ah_corrupt_invalid
+            end
+        end
     end
     if length(ah_existing_entries) >= MAX_HISTORY_FILE_LINES and ah_wanted_limit is 0 then
         release_lock(ah_lock_path, ah_pid)
@@ -1377,6 +1390,23 @@ to repair_history(rh_path)
         release_lock(rh_lock_path, rh_pid)
         give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: rh_reloaded.error}
     end
+    set rh_recovered_repairs to 0
+    if rh_reloaded.valid is 0 and rh_reloaded.invalid > 0 and files.exists(rh_path + BACKUP_SUFFIX) is yes then
+        set rh_corrupt_invalid to rh_reloaded.invalid
+        set rh_recovery to recover_history(rh_path)
+        if rh_recovery.ok is no then
+            release_lock(rh_lock_path, rh_pid)
+            give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: rh_recovery.error}
+        end
+        if rh_recovery.restored is yes then
+            set rh_recovered_repairs to rh_corrupt_invalid
+            set rh_reloaded to load_history_relaxed(rh_path)
+            if rh_reloaded.ok is no then
+                release_lock(rh_lock_path, rh_pid)
+                give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: rh_reloaded.error}
+            end
+        end
+    end
     set rh_plan to history_plan(rh_reloaded.entries, MAX_HISTORY_FILE_LINES)
     if rh_plan.ok is no then
         release_lock(rh_lock_path, rh_pid)
@@ -1387,7 +1417,7 @@ to repair_history(rh_path)
     if rh_written.ok is no then
         give back {ok: no, repaired: 0, valid: rh_reloaded.valid, invalid: rh_reloaded.invalid, fresh: no, backup: "", error: rh_written.error}
     end
-    set rh_repaired to rh_reloaded.invalid + rh_plan.dropped
+    set rh_repaired to rh_reloaded.invalid + rh_plan.dropped + rh_recovered_repairs
     give back {ok: yes, repaired: rh_repaired, valid: length(rh_plan.entries), invalid: 0, fresh: no, backup: rh_written.backup, error: nothing}
 end
 to import_entry_valid(iev_entry)
