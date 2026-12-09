@@ -31,8 +31,9 @@ terminal output.
   to the CLI.
 - Degraded-mode collection: missing or malformed `/proc` files produce a
   zeroed snapshot plus a warning instead of crashing the monitor.
-- Process filtering by name, command, or PID, plus state and UID filters and a
-  row limit for focused views and scripted one-shot output.
+- Process filtering by name, command, or PID, plus state and UID filters, an
+  exclusion pattern that hides noisy processes, and a row limit for focused
+  views and scripted one-shot output.
 - Crash recovery: the previous good checkpoint is kept as `FILE.bak`; a corrupt,
   tampered, or old primary is quarantined and restored from the backup, and if
   both are unusable the monitor starts fresh. Quarantine files are uniquely
@@ -68,7 +69,7 @@ rb run src/sysmon.rb --interval=2
 rb run src/sysmon.rb --history state.ckpt
 rb run src/sysmon.rb --persist --sort=mem
 rb run src/sysmon.rb --once --filter=python --limit=10
-rb run src/sysmon.rb --once --state=R --uid=0
+rb run src/sysmon.rb --once --exclude=kworker --state=R --uid=0
 rb run src/sysmon.rb --once --csv --top=20
 rb run src/sysmon.rb --repair --history state.ckpt
 rb run src/sysmon.rb --persist --lock-stale-age=300
@@ -87,7 +88,9 @@ process baseline. `--persist` uses `.sysmon.ckpt`; `--no-history` disables
 persistence; `--reset-history` discards the saved file and its backup first;
 `--repair` restores the checkpoint from `FILE.bak` when the primary is invalid.
 `--filter=PATTERN` (or `-F`) keeps processes whose name, command, or PID matches
-case-insensitively; `--state=S,R` (or `-S`) keeps the listed process states;
+case-insensitively; `--exclude=PATTERN` (or `-x`) hides matching processes and
+composes with the include filter; `--state=S,R` (or `-S`) keeps the listed
+process states;
 `--uid=N` (or `-u`) keeps one owner; `--limit=N`, `--top=N`, or `-n` caps
 visible rows. `--sort`, `--page-size`, `--capacity`, `--proc-root`, `--lock`,
 `--lock-stale-age=N`, `--no-lock`, `--no-color`, `--max-refreshes`,
@@ -213,11 +216,12 @@ conflicts and stale-lock recovery, expanded long/short CLI forms, format
 aliases, sort synonyms, process name/command/PID filtering, row limits, option
 clamping and validation, lock/checkpoint collision rejection, load/uptime/swap
 parsing, and no-color trend rendering. Slice 3 adds extended sort keys, state
-and UID filters, CSV output, effective-config dumping, chronological checkpoint
-validation, history summaries, unique quarantine names, quarantine pruning,
-on-demand backup repair, lock payload validation, session-checked release,
-owner heartbeats, and age-based stale detection. It does not sleep or depend on
-specific live process values. `tests/sysmon_hardening_test.rbl` adds Slice 3
+and UID filters, include/exclude process filtering, CSV output, effective-config
+dumping, chronological checkpoint validation, history summaries, unique
+quarantine names, quarantine pruning, on-demand backup repair, lock payload
+validation, session-checked release, owner heartbeats, and age-based stale
+detection. It does not sleep or depend on specific live process values.
+`tests/sysmon_hardening_test.rbl` adds Slice 3
 completion coverage: UTF-8 BOM and CRLF checkpoint loading, conflicting
 `--json`/`--csv` rejection, integer-only `--uid` validation, lock aliasing of
 the checkpoint backup, monotonic heartbeats under clock skew, unique lock

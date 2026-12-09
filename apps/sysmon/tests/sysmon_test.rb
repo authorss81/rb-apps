@@ -1911,3 +1911,50 @@ test "sysmon: aged locks are reclaimable after a stale heartbeat"
     expect sysmon_core.lock_stale_aged(aged_path, "tests/fixtures/proc", 60) to be yes
     files.delete(aged_path)
 end
+test "sysmon: --exclude hides matching processes and combines with filters"
+    import sysmon_core
+    set ex_rows to [{pid: 1, name: "init", command: "/sbin/init", state: "S", uid: 0, cpu: 1, mem_percent: 1, rss_kb: 10}, {pid: 2, name: "python3", command: "python3 app.py", state: "R", uid: 1000, cpu: 2, mem_percent: 2, rss_kb: 20}, {pid: 3, name: "worker", command: "worker --keep", state: "R", uid: 0, cpu: 3, mem_percent: 3, rss_kb: 30}, {pid: 4, name: "worker2", command: "worker --drop", state: "S", uid: 0, cpu: 4, mem_percent: 4, rss_kb: 40}]
+    set ex_view to {processes: ex_rows, total_processes: 4, cpu_usage: 5, cpu_count: 2, memory: {total: 1000, used: 100, used_percent: 10}, time_text: "12:00:00"}
+    set ex_python to sysmon_core.apply_process_options(ex_view, {exclude: "python", sort_field: "pid", sort_desc: no})
+    expect length(ex_python.processes) to be 3
+    expect ex_python.exclude to be "python"
+    expect ex_python.matched_processes to be 3
+    expect ex_python.excluded_processes to be 1
+    expect ex_python.processes[0].pid to be 1
+    expect ex_python.processes[1].pid to be 3
+    expect ex_python.processes[2].pid to be 4
+    set ex_combined to sysmon_core.apply_process_options(ex_view, {filter: "worker", exclude: "drop", sort_field: "pid", sort_desc: no})
+    expect length(ex_combined.processes) to be 1
+    expect ex_combined.processes[0].pid to be 3
+    expect ex_combined.matched_processes to be 1
+    expect ex_combined.excluded_processes to be 1
+    set ex_all to sysmon_core.apply_process_options(ex_view, {exclude: "init", sort_field: "pid", sort_desc: no})
+    expect length(ex_all.processes) to be 3
+    expect ex_all.processes[0].pid to be 2
+    set ex_none to sysmon_core.apply_process_options(ex_view, {exclude: "", sort_field: "pid", sort_desc: no})
+    expect length(ex_none.processes) to be 4
+    expect sysmon_core.exclude_processes("not a list", "x") to be []
+    expect length(sysmon_core.exclude_processes(ex_rows, "")) to be 4
+    set ex_state to sysmon_core.initial_state(10)
+    set ex_state.color to no
+    set ex_screen to sysmon_core.render_screen(ex_combined, ex_state)
+    expect text.contains(ex_screen, "EXCLUDE drop") to be yes
+    expect text.contains(ex_screen, "hidden 1") to be yes
+end
+test "sysmon: parse_args reads and trims --exclude forms"
+    import sysmon_core
+    set ex_equal to sysmon_core.parse_args(["--exclude=  python  "])
+    expect ex_equal.exclude to be "python"
+    expect length(ex_equal.errors) to be 0
+    set ex_space to sysmon_core.parse_args(["--exclude", "worker"])
+    expect ex_space.exclude to be "worker"
+    expect length(ex_space.errors) to be 0
+    set ex_short to sysmon_core.parse_args(["-x", "sh"])
+    expect ex_short.exclude to be "sh"
+    expect length(ex_short.errors) to be 0
+    set ex_missing to sysmon_core.parse_args(["--exclude"])
+    expect text.contains(text.join(ex_missing.errors, "; "), "missing value for --exclude") to be yes
+    set ex_dump to json.parse(sysmon_core.dump_config(sysmon_core.parse_args(["--exclude=python"])))
+    expect ex_dump.exclude to be "python"
+    expect text.contains(sysmon_core.help_text(), "--exclude") to be yes
+end

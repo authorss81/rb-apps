@@ -1914,6 +1914,22 @@ to filter_processes_advanced(processes, pattern, state_filter, uid_filter)
     end
     give back advanced_out
 end
+to exclude_processes(processes, pattern)
+    if not is_list(processes) then
+        give back []
+    end
+    set ex_pattern to text.lowercase(text.trim(to_text(pattern)))
+    if ex_pattern is "" then
+        give back processes
+    end
+    set ex_out to []
+    for each ex_process in processes
+        if process_matches_filter(ex_process, ex_pattern) is no then
+            set ex_out to push(ex_out, ex_process)
+        end
+    end
+    give back ex_out
+end
 to limit_processes(processes, limit)
     if not is_list(processes) then
         give back []
@@ -1947,20 +1963,28 @@ to apply_process_options(view, options)
     else
         set apo_uid to math.floor(apo_uid)
     end
+    set apo_exclude_value to record_get(options, "exclude", "")
+    set apo_exclude to ""
+    if is_text(apo_exclude_value) then
+        set apo_exclude to text.trim(apo_exclude_value)
+    end
     set apo_limit to larger(0, math.floor(number_or(record_get(options, "limit", 0), 0)))
-    if apo_filter is "" and apo_state is "" and apo_uid < 0 and apo_limit is 0 then
+    if apo_filter is "" and apo_state is "" and apo_uid < 0 and apo_limit is 0 and apo_exclude is "" then
         give back view
     end
     set apo_processes to record_get(view, "processes", [])
     set apo_filtered to filter_processes_advanced(apo_processes, apo_filter, apo_state, apo_uid)
-    set apo_sorted to sort_processes(apo_filtered, record_get(options, "sort_field", "cpu"), record_get(options, "sort_desc", yes))
+    set apo_excluded to exclude_processes(apo_filtered, apo_exclude)
+    set apo_sorted to sort_processes(apo_excluded, record_get(options, "sort_field", "cpu"), record_get(options, "sort_desc", yes))
     set apo_limited to limit_processes(apo_sorted, apo_limit)
     set view.processes to apo_limited
     set view.filter to apo_filter
+    set view.exclude to apo_exclude
     set view.state_filter to apo_state
     set view.uid_filter to apo_uid
     set view.limit to apo_limit
-    set view.matched_processes to length(apo_filtered)
+    set view.matched_processes to length(apo_excluded)
+    set view.excluded_processes to length(apo_filtered) - length(apo_excluded)
     set view.visible_processes to length(apo_limited)
     give back view
 end
@@ -2098,6 +2122,10 @@ to render_screen(view, state)
     if is_text(rs_filter) and rs_filter is not "" then
         set lines to push(lines, "FILTER " + sanitize_display(rs_filter, 40) + "  matched " + to_text(number_or(record_get(view, "matched_processes", 0), 0)) + " of " + to_text(rs_total))
     end
+    set rs_exclude to record_get(view, "exclude", "")
+    if is_text(rs_exclude) and rs_exclude is not "" then
+        set lines to push(lines, "EXCLUDE " + sanitize_display(rs_exclude, 40) + "  hidden " + to_text(number_or(record_get(view, "excluded_processes", 0), 0)))
+    end
     set rs_state_filter to record_get(view, "state_filter", "")
     if is_text(rs_state_filter) and rs_state_filter is not "" then
         set lines to push(lines, "STATE  " + sanitize_display(rs_state_filter, 20))
@@ -2167,7 +2195,7 @@ to render_csv(view, options)
     give back text.join(csv_lines, "\n")
 end
 to dump_config(options)
-    give back json.stringify({format: record_get(options, "format", "text"), once: record_get(options, "once", no), interval: record_get(options, "interval", 1), page_size: record_get(options, "page_size", DEFAULT_PAGE_SIZE), capacity: record_get(options, "capacity", DEFAULT_HISTORY_CAPACITY), sort_field: record_get(options, "sort_field", "cpu"), sort_desc: record_get(options, "sort_desc", yes), history: record_get(options, "history", nothing), no_history: record_get(options, "no_history", no), reset_history: record_get(options, "reset_history", no), repair: record_get(options, "repair", no), use_lock: record_get(options, "use_lock", yes), lock_path: record_get(options, "lock_path", nothing), lock_stale_age: record_get(options, "lock_stale_age", 0), proc_root: record_get(options, "proc_root", "/proc"), color: not record_get(options, "no_color", no), max_refreshes: record_get(options, "max_refreshes", 0), filter: record_get(options, "filter", ""), limit: record_get(options, "limit", 0), state_filter: record_get(options, "state_filter", ""), uid_filter: record_get(options, "uid_filter", -1)})
+    give back json.stringify({format: record_get(options, "format", "text"), once: record_get(options, "once", no), interval: record_get(options, "interval", 1), page_size: record_get(options, "page_size", DEFAULT_PAGE_SIZE), capacity: record_get(options, "capacity", DEFAULT_HISTORY_CAPACITY), sort_field: record_get(options, "sort_field", "cpu"), sort_desc: record_get(options, "sort_desc", yes), history: record_get(options, "history", nothing), no_history: record_get(options, "no_history", no), reset_history: record_get(options, "reset_history", no), repair: record_get(options, "repair", no), use_lock: record_get(options, "use_lock", yes), lock_path: record_get(options, "lock_path", nothing), lock_stale_age: record_get(options, "lock_stale_age", 0), proc_root: record_get(options, "proc_root", "/proc"), color: not record_get(options, "no_color", no), max_refreshes: record_get(options, "max_refreshes", 0), filter: record_get(options, "filter", ""), exclude: record_get(options, "exclude", ""), limit: record_get(options, "limit", 0), state_filter: record_get(options, "state_filter", ""), uid_filter: record_get(options, "uid_filter", -1)})
 end
 to repair_history(options)
     if record_get(options, "repair", no) is no then
@@ -2265,7 +2293,7 @@ to parse_number_option(options, name, value)
     give back options
 end
 to parse_args(arguments)
-    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, lock_stale_age: 0, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", limit: 0, state_filter: "", uid_filter: -1, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, repair: no, errors: []}
+    set options to {once: no, json: no, help: no, version: no, interval: 1, page_size: DEFAULT_PAGE_SIZE, capacity: DEFAULT_HISTORY_CAPACITY, capacity_explicit: no, sort_field: "cpu", sort_desc: yes, history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, lock_stale_age: 0, proc_root: "/proc", no_color: no, max_refreshes: 0, filter: "", exclude: "", limit: 0, state_filter: "", uid_filter: -1, format: "text", format_explicit: no, format_choice: "", format_conflict: no, dump_config: no, repair: no, errors: []}
     set index to 0
     while index < length(arguments)
         set argument to arguments[index]
@@ -2366,6 +2394,15 @@ to parse_args(arguments)
         else if argument is "--filter" or argument is "-F" then
             if has_next then
                 set options.filter to next_value
+                set index to index + 1
+            else
+                set options.errors to push(options.errors, "missing value for " + argument)
+            end
+        else if text.starts_with(argument, "--exclude=") then
+            set options.exclude to cli_after(argument, "--exclude=")
+        else if argument is "--exclude" or argument is "-x" then
+            if has_next then
+                set options.exclude to next_value
                 set index to index + 1
             else
                 set options.errors to push(options.errors, "missing value for " + argument)
@@ -2526,6 +2563,7 @@ to parse_args(arguments)
     set options.capacity to clamp(math.floor(options.capacity), 1, MAX_HISTORY_CAPACITY)
     set options.max_refreshes to larger(0, math.floor(number_or(options.max_refreshes, 0)))
     set options.filter to text.trim(to_text(options.filter))
+    set options.exclude to text.trim(to_text(options.exclude))
     set options.limit to clamp(math.floor(number_or(options.limit, 0)), 0, MAX_PROCESS_LIMIT)
     set options.proc_root to proc_root_path(options.proc_root)
     if options.use_lock is yes and options.history is not nothing then
@@ -2554,7 +2592,7 @@ to version_text()
     give back SYSMON_NAME + " " + SYSMON_VERSION
 end
 to help_text()
-    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --format=csv       one-shot CSV process table\n  rb run src/sysmon.rb --csv              alias for --format=csv\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --repair           restore a corrupt checkpoint from backup\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         sort: cpu, mem, pid, name, threads, state, ppid, uid\n  rb run src/sysmon.rb --filter=python    show only matching name, command or pid\n  rb run src/sysmon.rb --state=S          keep processes in the listed states\n  rb run src/sysmon.rb --uid=0            keep processes owned by a uid\n  rb run src/sysmon.rb --limit=20         show at most N process rows\n  rb run src/sysmon.rb --top=20           alias for --limit\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --lock-stale-age=N reclaim a live lock older than N seconds\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --dump-config      print the effective configuration\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; the previous\ngood checkpoint is kept as FILE.bak, and a corrupt primary is quarantined and\nreplaced from the backup (or a fresh history). Redblue has no fsync, file-lock,\nthread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+    give back "sysmon - a Redblue system monitor\n\nUsage:\n  rb run src/sysmon.rb                    interactive monitor\n  rb run src/sysmon.rb --once             print one snapshot\n  rb run src/sysmon.rb --json             print one snapshot as JSON\n  rb run src/sysmon.rb --format=json      alias for --json\n  rb run src/sysmon.rb --format=text      force one-shot text output\n  rb run src/sysmon.rb --format=csv       one-shot CSV process table\n  rb run src/sysmon.rb --csv              alias for --format=csv\n  rb run src/sysmon.rb --interval=2       seconds between samples\n  rb run src/sysmon.rb --history FILE     persist samples across runs\n  rb run src/sysmon.rb --persist          use .sysmon.ckpt\n  rb run src/sysmon.rb --reset-history    discard a saved history\n  rb run src/sysmon.rb --repair           restore a corrupt checkpoint from backup\n  rb run src/sysmon.rb --no-history       disable persistence\n  rb run src/sysmon.rb --sort=mem         sort: cpu, mem, pid, name, threads, state, ppid, uid\n  rb run src/sysmon.rb --filter=python    show only matching name, command or pid\n  rb run src/sysmon.rb --exclude=python   hide matching name, command or pid\n  rb run src/sysmon.rb --state=S          keep processes in the listed states\n  rb run src/sysmon.rb --uid=0            keep processes owned by a uid\n  rb run src/sysmon.rb --limit=20         show at most N process rows\n  rb run src/sysmon.rb --top=20           alias for --limit\n  rb run src/sysmon.rb --page-size=20     rows per page\n  rb run src/sysmon.rb --capacity=60      history window\n  rb run src/sysmon.rb --proc-root=/proc  alternate proc mount\n  rb run src/sysmon.rb --lock FILE        single-instance lock path\n  rb run src/sysmon.rb --lock-stale-age=N reclaim a live lock older than N seconds\n  rb run src/sysmon.rb --no-lock          bypass the instance lock\n  rb run src/sysmon.rb --no-color         disable ANSI clearing\n  rb run src/sysmon.rb --dump-config      print the effective configuration\n  rb run src/sysmon.rb --version          print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  j/down, k/up    move the process selection\n  next/prev       page down or up\n  g/home, end     first or last process\n  s               cycle sort: cpu, mem, pid, name\n  h/?             toggle help\n  c               clear the status message\n  r               refresh\n  q / blank line  quit (a blank line is also end-of-input)\n\nCheckpoints are checksummed and written through a temp-file rename; the previous\ngood checkpoint is kept as FILE.bak, and a corrupt primary is quarantined and\nreplaced from the backup (or a fresh history). Redblue has no fsync, file-lock,\nthread, or process-exit API, so those gaps are recorded in\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
 end
 to state_from_options(options)
     set state to initial_state(options.page_size)

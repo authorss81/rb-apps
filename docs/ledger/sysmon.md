@@ -60,3 +60,9 @@ the normal test command exercises the same assertions, while
 `rb test <file>.rbl` still runs the canonical file directly. Age-based takeover continues to inherit
 the SYS-005 cooperative-lock race, and pre-write validation inherits the SYS-004
 durability limit.
+
+Slice 3 CLI completeness added `--exclude`/`-x` process hiding without new
+`[BLOCKED_BY_CORE]` items. It reuses the existing case-insensitive name,
+command, and PID matcher, composes with `--filter`/`--state`/`--uid`, and is
+covered by deterministic view-model, parser, rendering, and `--dump-config`
+assertions in `tests/sysmon_test.rb`.
