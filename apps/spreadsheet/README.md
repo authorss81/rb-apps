@@ -27,8 +27,8 @@ workbook format.
   `--load`, `--recover` without `--load`, `--backup` without `--save`,
   `--expect-integrity` without `--save`, and input/save/export paths that alias
   the same file after normalization. `--` ends option parsing so paths that
-  begin with `-` remain usable, and `--width`/`--height` reject non-integer or
-  non-positive values instead of silently falling back.
+  begin with `-` remain usable, and `--width`/`--height` reject non-integer,
+  non-positive, blank, or out-of-range values instead of silently falling back.
 - `--verify` validates a workbook or CSV, prints dimensions, used range, cell
   count, and (for workbooks) the integrity hash, then exits without writing.
 - Optimistic concurrency: `--expect-integrity HASH` refuses to save when the
@@ -39,17 +39,24 @@ workbook format.
   `#DIV/0!`, and absurd `ROUND` digit counts are clamped.
 - Native JSON workbooks with formula-preserving inputs, deterministic cell
   ordering, a SHA-256 integrity hash for corruption detection (not tamper
-  resistance), atomic replacement, backups, and corruption recovery.
+  resistance), atomic replacement, backups, and corruption recovery. Integrity
+  reads recompute and verify the hash instead of trusting only the stored
+  field, so a workbook whose contents changed under a stale hash is rejected
+  before an optimistic save can overwrite it.
 - Single-writer locking with live-owner detection, stale-lock reclamation, and
   session-token release verification, so concurrent saves cannot silently
   overwrite each other and a process cannot delete a lock it no longer owns.
+  Release fails closed for unreadable locks or payloads without a valid owner
+  pid, while acquisitions still reclaim provably stale locks.
 - Line-oriented TUI for navigation, editing, workbook save/load/recover,
   CSV import/export, and rendering.
 
 ## Layout
 
 - `src/spreadsheet.rb` — grid model, evaluator, renderer, TUI, and CLI.
-- `src/main.rb` — entry point that calls `Spreadsheet.main(sys.argv())`.
+- `src/spreadsheet.rbl` — canonical Redblue entry point that calls
+  `Spreadsheet.main(sys.argv())`.
+- `src/main.rb` — legacy entry point that calls `Spreadsheet.main(sys.argv())`.
 - `modules/Spreadsheet.rb` and `src/modules/Spreadsheet.rb` — import links so
   `import Spreadsheet` resolves from the project root and from `src/`.
 - `tests/spreadsheet_test.rb` — unit and integration coverage for references,
@@ -68,6 +75,11 @@ workbook format.
   concurrency hardening coverage for integrity validation, optimistic saves,
   session-token lock release, recovery integrity, `--verify`, end-of-options
   parsing, TUI workbook commands, and whitespace-prefixed CSV injection.
+- `tests/spreadsheet_slice4_hardening_test.rbl` — Slice 4 follow-up coverage for
+  directional rounding, median, type predicates, content-verified integrity
+  reads, fail-closed lock release, malformed expected hashes, missing-primary
+  backup diagnostics, and bounded CLI dimensions. Its `.rb` mirror keeps
+  default `rb test` discovery complete.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
@@ -118,7 +130,8 @@ the last good backup.
 unsupported-version, and integrity-mismatched files. A recoverable corrupt file
 is moved aside as `FILE.corrupt.<timestamp>` and the backup is validated before
 it replaces the primary file. Missing primaries are restored from a valid
-backup when one exists.
+backup when one exists, and a missing primary with an unusable backup reports
+both the missing primary and the backup failure.
 
 Workbook and CSV reads reject directories/special device paths and enforce size
 limits. Native saves take a `FILE.lock` file containing the process id,
@@ -133,8 +146,9 @@ Loads expose the workbook integrity hash. Passing that hash back through
 `--expect-integrity` (or the `expected_integrity` save option) implements
 optimistic concurrency: if another writer changed the file between load and
 save, the save is refused with a conflict instead of overwriting newer data.
-Malformed integrity fields are classified as `integrity` failures, and
-workbook reads compute the same hash as the writer.
+Malformed integrity fields are classified as `integrity` failures, expected
+hashes are shape-checked before a write is attempted, and workbook reads
+recompute the same hash as the writer so stale-hash tampering is a conflict.
 
 ## Formulas
 
@@ -149,11 +163,12 @@ Formulas start with `=`. Examples:
 =CONCAT(A1, " - ", B1)
 ```
 
-Supported functions: `SUM`, `AVERAGE`/`AVG`, `MIN`, `MAX`, `PRODUCT`,
-`COUNT`, `COUNTA`, `ABS`, `ROUND`, `FLOOR`, `CEIL`/`CEILING`, `SQRT`,
-`POWER`/`POW`, `MOD`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
-`CONCAT`/`CONCATENATE`, `LEFT`, `RIGHT`, `MID`, `AND`, `OR`, `NOT`, `IF`,
-`IFERROR`, `ISBLANK`, `TRUE`, and `FALSE`.
+Supported functions: `SUM`, `AVERAGE`/`AVG`, `MIN`, `MAX`, `MEDIAN`,
+`PRODUCT`, `COUNT`, `COUNTA`, `ABS`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`,
+`FLOOR`, `CEIL`/`CEILING`, `SQRT`, `POWER`/`POW`, `MOD`, `LEN`, `UPPER`,
+`LOWER`, `TRIM`, `CONCAT`/`CONCATENATE`, `LEFT`, `RIGHT`, `MID`, `AND`, `OR`,
+`NOT`, `IF`, `IFERROR`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `TRUE`,
+and `FALSE`.
 
 Error values include `#DIV/0!`, `#VALUE!`, `#NUM!`, `#NAME?`, `#CYCLE!`, and
 `#PARSE!`.

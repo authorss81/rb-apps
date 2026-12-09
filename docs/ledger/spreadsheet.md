@@ -41,3 +41,15 @@ cannot delete a replacement owner's lock, adds `--verify` summaries and strict
 `--width`/`--height` validation, supports `--` end-of-options parsing, adds TUI
 `load`/`recover`/`save` commands, and neutralizes CSV formula text with leading
 whitespace. The existing `SS-001`..`SS-007` core blockers remain unchanged.
+
+Slice 4 follow-up hardening also did not require new core features. It made
+integrity reads recompute and verify the workbook hash before an optimistic
+save, so stale-hash content tampering becomes a conflict rather than a
+successful overwrite; made lock release fail closed for unreadable payloads and
+locks without a valid owner pid or required session token; rejected malformed
+or blank expected-integrity values before acquiring/writing; bounded CLI
+`--width`/`--height` to the maximum sheet dimensions; reported backup failures
+when a missing primary cannot be restored; and added `ROUNDUP`, `ROUNDDOWN`,
+`MEDIAN`, `ISNUMBER`, `ISTEXT`, and `ISERROR` with overflow/domain-safe
+edge-case tests. The existing `SS-001`..`SS-007` core blockers remain
+unchanged.

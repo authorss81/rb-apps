@@ -1096,6 +1096,84 @@ module Spreadsheet
         give back ERROR_VALUE
     end
 
+    to round_directional(rdu_value, rdu_digits, rdu_up)
+        set rdu_number to coerce_number(rdu_value)
+        if rdu_number.ok is no then
+            give back rdu_number.error
+        end
+        set rdu_places to math.floor(coerce_number(rdu_digits).value)
+        if rdu_places > MAX_ROUND_DIGITS then
+            give back rdu_number.value
+        end
+        if rdu_places < -MAX_ROUND_DIGITS then
+            give back 0
+        end
+        set rdu_factor to 1
+        set rdu_count to rdu_places
+        if rdu_places < 0 then
+            set rdu_count to 0 - rdu_places
+        end
+        repeat rdu_count times
+            set rdu_factor to rdu_factor * 10
+        end
+        set rdu_scaled to 0
+        try
+            if rdu_places >= 0 then
+                set rdu_scaled to rdu_number.value * rdu_factor
+            else
+                set rdu_scaled to rdu_number.value / rdu_factor
+            end
+        catch error
+            give back ERROR_NUM
+        end
+        set rdu_rounded to 0
+        if rdu_up is yes then
+            if rdu_scaled >= 0 then
+                set rdu_rounded to math.ceil(rdu_scaled)
+            else
+                set rdu_rounded to math.floor(rdu_scaled)
+            end
+        else
+            if rdu_scaled >= 0 then
+                set rdu_rounded to math.floor(rdu_scaled)
+            else
+                set rdu_rounded to math.ceil(rdu_scaled)
+            end
+        end
+        set rdu_result to rdu_rounded
+        try
+            if rdu_places >= 0 then
+                set rdu_result to rdu_rounded / rdu_factor
+            else
+                set rdu_result to rdu_rounded * rdu_factor
+            end
+        catch error
+            give back ERROR_NUM
+        end
+        give back finite_number_or_error(rdu_result)
+    end
+
+    to median_numbers(med_numbers)
+        if length(med_numbers) is 0 then
+            give back ERROR_NUM
+        end
+        set med_sorted to sort(med_numbers)
+        set med_middle to math.floor(length(med_sorted) / 2)
+        if length(med_sorted) mod 2 is 1 then
+            give back med_sorted[med_middle]
+        end
+        set med_sum to 0
+        try
+            set med_sum to med_sorted[med_middle - 1] + med_sorted[med_middle]
+        catch error
+            give back ERROR_NUM
+        end
+        if is_error_value(med_sum) then
+            give back med_sum
+        end
+        give back finite_number_or_error(med_sum / 2)
+    end
+
     to call_function(v43_name, v43_args)
         set v43_fname to uppercase(v43_name)
         if v43_fname is "SUM" then
@@ -1132,6 +1210,13 @@ module Spreadsheet
                 give back v43_numbers.error
             end
             give back max_numbers(v43_numbers.numbers)
+        end
+        if v43_fname is "MEDIAN" then
+            set v43_numbers to numeric_values(v43_args)
+            if v43_numbers.ok is no then
+                give back v43_numbers.error
+            end
+            give back median_numbers(v43_numbers.numbers)
         end
         if v43_fname is "PRODUCT" then
             set v43_numbers to numeric_values(v43_args)
@@ -1223,6 +1308,34 @@ module Spreadsheet
             catch error
                 give back v43_number.value
             end
+        end
+        if v43_fname is "ROUNDUP" then
+            if length(v43_args) < 1 or length(v43_args) > 2 then
+                give back ERROR_VALUE
+            end
+            set v43_digits to 0
+            if length(v43_args) is 2 then
+                set v43_digit_number to coerce_number(v43_args[1])
+                if v43_digit_number.ok is no then
+                    give back v43_digit_number.error
+                end
+                set v43_digits to math.floor(v43_digit_number.value)
+            end
+            give back round_directional(v43_args[0], v43_digits, yes)
+        end
+        if v43_fname is "ROUNDDOWN" then
+            if length(v43_args) < 1 or length(v43_args) > 2 then
+                give back ERROR_VALUE
+            end
+            set v43_digits to 0
+            if length(v43_args) is 2 then
+                set v43_digit_number to coerce_number(v43_args[1])
+                if v43_digit_number.ok is no then
+                    give back v43_digit_number.error
+                end
+                set v43_digits to math.floor(v43_digit_number.value)
+            end
+            give back round_directional(v43_args[0], v43_digits, no)
         end
         if v43_fname is "FLOOR" then
             if length(v43_args) is not 1 then
@@ -1486,6 +1599,24 @@ module Spreadsheet
                 give back yes
             end
             give back is_text(v43_args[0]) and v43_args[0] is ""
+        end
+        if v43_fname is "ISNUMBER" then
+            if length(v43_args) is not 1 then
+                give back ERROR_VALUE
+            end
+            give back is_number(v43_args[0])
+        end
+        if v43_fname is "ISTEXT" then
+            if length(v43_args) is not 1 then
+                give back ERROR_VALUE
+            end
+            give back is_text(v43_args[0])
+        end
+        if v43_fname is "ISERROR" then
+            if length(v43_args) is not 1 then
+                give back ERROR_VALUE
+            end
+            give back is_error_value(v43_args[0])
         end
         if v43_fname is "TRUE" then
             give back yes
@@ -2643,41 +2774,18 @@ module Spreadsheet
         give back yes
     end
 
-    to workbook_read_integrity(wri_file_path)
-        if workbook_blank(wri_file_path) then
-            give back {ok: no, integrity: "", error: "no workbook path given"}
+    to workbook_expected_integrity_error(wei_expected)
+        if wei_expected is nothing then
+            give back ""
         end
-        if files.exists(wri_file_path) is no then
-            give back {ok: no, integrity: "", error: "workbook not found: " + wri_file_path}
+        set wei_text to trim(to_text(wei_expected))
+        if wei_text is "" then
+            give back ""
         end
-        if workbook_path_is_directory(wri_file_path) is yes then
-            give back {ok: no, integrity: "", error: "cannot read workbook: path is a directory"}
+        if workbook_integrity_format_ok(wei_text) is no then
+            give back "expected integrity hash is malformed"
         end
-        if workbook_path_is_special(wri_file_path) is yes then
-            give back {ok: no, integrity: "", error: "cannot read workbook: path is not a regular file"}
-        end
-        set wri_read to workbook_read_bounded(wri_file_path, MAX_WORKBOOK_BYTES)
-        if wri_read.ok is no then
-            give back {ok: no, integrity: "", error: "cannot read workbook: " + wri_read.error}
-        end
-        set wri_body to wri_read.text
-        set wri_bom to bytes.text([239, 187, 191])
-        if starts_with(wri_body, wri_bom) then
-            set wri_body to text.slice(wri_body, 1, length(wri_body) - 1)
-        end
-        set wri_raw to nothing
-        try
-            set wri_raw to json.parse(wri_body)
-        catch error
-            give back {ok: no, integrity: "", error: "cannot parse workbook: malformed JSON"}
-        end
-        if is_record(wri_raw) is no then
-            give back {ok: no, integrity: "", error: "cannot read workbook: payload is not an object"}
-        end
-        if workbook_integrity_format_ok(wri_raw.integrity) is no then
-            give back {ok: no, integrity: "", error: "cannot read workbook: integrity hash is malformed"}
-        end
-        give back {ok: yes, integrity: wri_raw.integrity, error: ""}
+        give back ""
     end
 
     to workbook_payload(wpl_sheet)
@@ -2791,6 +2899,47 @@ module Spreadsheet
         give back {ok: yes, kind: "", sheet: wsh_sheet, integrity: wsh_raw.integrity, error: ""}
     end
 
+    to workbook_read_integrity(wri_file_path)
+        if workbook_blank(wri_file_path) then
+            give back {ok: no, integrity: "", error: "no workbook path given"}
+        end
+        if files.exists(wri_file_path) is no then
+            give back {ok: no, integrity: "", error: "workbook not found: " + wri_file_path}
+        end
+        if workbook_path_is_directory(wri_file_path) is yes then
+            give back {ok: no, integrity: "", error: "cannot read workbook: path is a directory"}
+        end
+        if workbook_path_is_special(wri_file_path) is yes then
+            give back {ok: no, integrity: "", error: "cannot read workbook: path is not a regular file"}
+        end
+        set wri_read to workbook_read_bounded(wri_file_path, MAX_WORKBOOK_BYTES)
+        if wri_read.ok is no then
+            give back {ok: no, integrity: "", error: "cannot read workbook: " + wri_read.error}
+        end
+        set wri_body to wri_read.text
+        set wri_bom to bytes.text([239, 187, 191])
+        if starts_with(wri_body, wri_bom) then
+            set wri_body to text.slice(wri_body, 1, length(wri_body) - 1)
+        end
+        set wri_raw to nothing
+        try
+            set wri_raw to json.parse(wri_body)
+        catch error
+            give back {ok: no, integrity: "", error: "cannot parse workbook: malformed JSON"}
+        end
+        if is_record(wri_raw) is no then
+            give back {ok: no, integrity: "", error: "cannot read workbook: payload is not an object"}
+        end
+        if workbook_integrity_format_ok(wri_raw.integrity) is no then
+            give back {ok: no, integrity: "", error: "cannot read workbook: integrity hash is malformed"}
+        end
+        set wri_shaped to workbook_shape(wri_raw)
+        if wri_shaped.ok is no then
+            give back {ok: no, integrity: "", error: "cannot read workbook: " + wri_shaped.error}
+        end
+        give back {ok: yes, integrity: wri_shaped.integrity, error: ""}
+    end
+
     to save_workbook(svw_sheet, svw_file_path)
         if is_record(svw_sheet) is no then
             give back {ok: no, path: "", backup: "", error: "cannot save workbook: sheet is not an object"}
@@ -2808,6 +2957,10 @@ module Spreadsheet
     to save_workbook_checked(swc_sheet, swc_file_path, swc_expected)
         if swc_expected is nothing or workbook_blank(to_text(swc_expected)) then
             give back save_workbook(swc_sheet, swc_file_path)
+        end
+        set swc_expected_error to workbook_expected_integrity_error(swc_expected)
+        if swc_expected_error is not "" then
+            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save workbook: " + swc_expected_error}
         end
         set swc_current to workbook_read_integrity(swc_file_path)
         if swc_current.ok is no then
@@ -2974,6 +3127,7 @@ module Spreadsheet
                     end
                     give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: "recovered a backup but cannot restore the workbook: " + lwr_restored.error}
                 end
+                give back {ok: no, sheet: nothing, recovered: no, source: "backup", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error + " (backup is not usable: " + lwr_backup.error + ")"}
             end
             give back {ok: no, sheet: nothing, recovered: no, source: "", quarantine: "", backup: lwr_backup_path, kind: lwr_primary.kind, error: lwr_primary.error}
         end
@@ -3143,17 +3297,32 @@ module Spreadsheet
             give back {ok: no, error: "cannot remove lock " + rlt_file_path + ": path is not a regular file"}
         end
         set rlt_current to read_workbook_lock(rlt_file_path)
-        if rlt_current.ok is yes then
-            set rlt_owner_pid to number_or_nothing(rlt_current.owner.pid)
-            if rlt_owner_pid is not nothing then
-                if rlt_owner_pid > 0 and rlt_owner_pid is not rlt_pid then
-                    give back {ok: no, error: "lock is owned by pid " + to_text(rlt_owner_pid)}
-                end
+        if rlt_current.ok is no then
+            give back {ok: no, error: "cannot verify lock " + rlt_file_path + ": " + rlt_current.error}
+        end
+        set rlt_pid_number to number_or_nothing(rlt_pid)
+        if rlt_pid_number is nothing then
+            give back {ok: no, error: "no owner pid given for lock release"}
+        end
+        if rlt_pid_number <= 0 then
+            give back {ok: no, error: "no owner pid given for lock release"}
+        end
+        set rlt_owner_pid to number_or_nothing(rlt_current.owner.pid)
+        if rlt_owner_pid is nothing then
+            give back {ok: no, error: "lock has no valid owner pid"}
+        end
+        if rlt_owner_pid <= 0 then
+            give back {ok: no, error: "lock has no valid owner pid"}
+        end
+        if rlt_owner_pid is not rlt_pid_number then
+            give back {ok: no, error: "lock is owned by pid " + to_text(rlt_owner_pid)}
+        end
+        if rlt_session is not nothing then
+            if is_text(rlt_current.owner.session) is no then
+                give back {ok: no, error: "lock has no session token"}
             end
-            if rlt_session is not nothing and is_text(rlt_current.owner.session) then
-                if rlt_current.owner.session is not to_text(rlt_session) then
-                    give back {ok: no, error: "lock session does not match the current owner"}
-                end
+            if rlt_current.owner.session is not to_text(rlt_session) then
+                give back {ok: no, error: "lock session does not match the current owner"}
             end
         end
         try
@@ -3186,11 +3355,16 @@ module Spreadsheet
         set swl_block_error to ""
         if swl_opts.expected_integrity is not nothing then
             if workbook_blank(to_text(swl_opts.expected_integrity)) is no then
-                set swl_current to workbook_read_integrity(swl_file_path)
-                if swl_current.ok is no then
-                    set swl_block_error to "cannot save workbook: " + swl_current.error
-                else if swl_current.integrity is not swl_opts.expected_integrity then
-                    set swl_block_error to "cannot save workbook: the file changed since it was loaded"
+                set swl_expected_error to workbook_expected_integrity_error(swl_opts.expected_integrity)
+                if swl_expected_error is not "" then
+                    set swl_block_error to "cannot save workbook: " + swl_expected_error
+                else
+                    set swl_current to workbook_read_integrity(swl_file_path)
+                    if swl_current.ok is no then
+                        set swl_block_error to "cannot save workbook: " + swl_current.error
+                    else if swl_current.integrity is not swl_opts.expected_integrity then
+                        set swl_block_error to "cannot save workbook: the file changed since it was loaded"
+                    end
                 end
             end
         end
@@ -3821,12 +3995,20 @@ module Spreadsheet
                     set v96_options.error to "--width must be a positive integer."
                     give back v96_options
                 end
+                if v96_width > MAX_SHEET_COLS then
+                    set v96_options.error to "--width exceeds the maximum sheet width (" + to_text(MAX_SHEET_COLS) + ")."
+                    give back v96_options
+                end
                 set v96_options.width to v96_width
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--width=") then
                 set v96_width to parse_strict_positive_integer(text.slice(v96_argument, 8, length(v96_argument) - 8))
                 if v96_width is nothing then
                     set v96_options.error to "--width must be a positive integer."
+                    give back v96_options
+                end
+                if v96_width > MAX_SHEET_COLS then
+                    set v96_options.error to "--width exceeds the maximum sheet width (" + to_text(MAX_SHEET_COLS) + ")."
                     give back v96_options
                 end
                 set v96_options.width to v96_width
@@ -3841,12 +4023,20 @@ module Spreadsheet
                     set v96_options.error to "--height must be a positive integer."
                     give back v96_options
                 end
+                if v96_height > MAX_SHEET_ROWS then
+                    set v96_options.error to "--height exceeds the maximum sheet height (" + to_text(MAX_SHEET_ROWS) + ")."
+                    give back v96_options
+                end
                 set v96_options.height to v96_height
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--height=") then
                 set v96_height to parse_strict_positive_integer(text.slice(v96_argument, 9, length(v96_argument) - 9))
                 if v96_height is nothing then
                     set v96_options.error to "--height must be a positive integer."
+                    give back v96_options
+                end
+                if v96_height > MAX_SHEET_ROWS then
+                    set v96_options.error to "--height exceeds the maximum sheet height (" + to_text(MAX_SHEET_ROWS) + ")."
                     give back v96_options
                 end
                 set v96_options.height to v96_height
@@ -3876,10 +4066,19 @@ module Spreadsheet
                     set v96_options.error to "--expect-integrity needs a hash."
                     give back v96_options
                 end
+                if trim(v96_arguments[v96_i + 1]) is "" then
+                    set v96_options.error to "--expect-integrity needs a hash."
+                    give back v96_options
+                end
                 set v96_options.expect_integrity to v96_arguments[v96_i + 1]
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--expect-integrity=") then
-                set v96_options.expect_integrity to text.slice(v96_argument, 19, length(v96_argument) - 19)
+                set v96_expected_text to text.slice(v96_argument, 19, length(v96_argument) - 19)
+                if trim(v96_expected_text) is "" then
+                    set v96_options.error to "--expect-integrity needs a hash."
+                    give back v96_options
+                end
+                set v96_options.expect_integrity to v96_expected_text
                 set v96_i to v96_i + 1
             else if v96_argument is "--backup" then
                 set v96_options.backup to yes
