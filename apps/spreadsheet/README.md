@@ -29,6 +29,9 @@ workbook format.
   the same file after normalization. `--` ends option parsing so paths that
   begin with `-` remain usable, and `--width`/`--height` reject non-integer,
   non-positive, blank, or out-of-range values instead of silently falling back.
+  `--verify` is read-only, so it is rejected when combined with mutating options
+  such as `--save`, `--export`, `--backup`, `--recover`, `--set`,
+  `--sheet-name`, `--interactive`, or `--expect-integrity`.
 - `--verify` validates a workbook or CSV, prints dimensions, used range, cell
   count, and (for workbooks) the integrity hash, then exits without writing.
 - Optimistic concurrency: `--expect-integrity HASH` refuses to save when the
@@ -42,14 +45,26 @@ workbook format.
   resistance), atomic replacement, backups, and corruption recovery. Integrity
   reads recompute and verify the hash instead of trusting only the stored
   field, so a workbook whose contents changed under a stale hash is rejected
-  before an optimistic save can overwrite it.
+  before an optimistic save can overwrite it. Every atomic write is read back
+  and compared with the requested text, so a short or corrupted write is
+  reported instead of being accepted as durable. Before serializing, saves
+  validate the sheet's declared dimensions, cell coordinates, cell input types,
+  and duplicate-cell keys, so an inconsistent in-memory sheet cannot replace a
+  good workbook with an unloadable file.
+- Worksheet names are validated on save and load (non-blank, bounded length,
+  no line breaks), and `--sheet-name` or the TUI `name` command can rename a
+  sheet before it is persisted.
 - Single-writer locking with live-owner detection, stale-lock reclamation, and
   session-token release verification, so concurrent saves cannot silently
   overwrite each other and a process cannot delete a lock it no longer owns.
   Release fails closed for unreadable locks or payloads without a valid owner
-  pid, while acquisitions still reclaim provably stale locks.
-- Line-oriented TUI for navigation, editing, workbook save/load/recover,
-  CSV import/export, and rendering.
+  pid, while acquisitions still reclaim provably stale locks. `--lock-timeout`
+  optionally waits for a live owner to release instead of failing immediately.
+- CSV export can emit formula text with `--export-formulas` (or the TUI
+  `export FILE formulas` form) while still neutralizing formula-injection
+  prefixes.
+- Line-oriented TUI for navigation, editing, naming, workbook
+  save/load/recover, CSV import/export, and rendering.
 
 ## Layout
 
@@ -80,6 +95,12 @@ workbook format.
   reads, fail-closed lock release, malformed expected hashes, missing-primary
   backup diagnostics, and bounded CLI dimensions. Its `.rb` mirror keeps
   default `rb test` discovery complete.
+- `tests/spreadsheet_slice2_hardening_test.rbl` — Slice 2 hardening coverage for
+  atomic-write read-back, sheet-name validation, formula-preserving CSV export,
+  bounded lock waits with stale-lock reclamation, and the new CLI/TUI flags.
+- `tests/spreadsheet_slice2_edge_test.rbl` — Slice 2 follow-up coverage for
+  save-time sheet structure validation, BOM-preserving loads, multiline quoted
+  CSV round trips, and read-only `--verify` option conflicts.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
@@ -104,9 +125,12 @@ rb run src/main.rb --load book.json --save next.json --expect-integrity 'sha256:
 | `--interactive`, `-i` | Open the line-oriented TUI. |
 | `--set REF=VALUE` | Set a cell before rendering or exporting. Repeatable. |
 | `--export FILE` | Write the sheet to a CSV file atomically. |
+| `--export-formulas` | Export formula text instead of computed values. |
+| `--sheet-name NAME` | Set the worksheet name before saving or rendering. |
 | `--load FILE` | Load a native workbook instead of a CSV file. |
 | `--save FILE` | Save a native workbook atomically. |
 | `--backup` | Keep the previous workbook as `FILE.bak` when saving. |
+| `--lock-timeout N` | Wait up to `N` seconds (0–60) for a live save lock. |
 | `--recover` | Quarantine a corrupt workbook and restore it from `FILE.bak`. |
 | `--expect-integrity H` | Refuse to save unless the workbook hash still matches `H`. |
 | `--verify` | Validate the input and print a summary without writing. |
@@ -181,11 +205,12 @@ move up|down|left|right N   move N cells
 goto A1                     jump to a reference
 set VALUE                   set the selected cell
 clear                       clear the selected cell
+name TEXT                   rename the worksheet
 load FILE                   load a native workbook
 recover FILE                quarantine a corrupt workbook and restore its backup
 save FILE [backup]          save a native workbook atomically
 import FILE                 replace the sheet from CSV
-export FILE                 write the sheet to CSV
+export FILE [formulas]      write the sheet to CSV (optionally formula text)
 render                      show the current grid
 help / ?                    show command help
 quit / exit / q             leave the TUI

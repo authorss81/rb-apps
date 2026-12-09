@@ -1,0 +1,134 @@
+test "persistence: save validates sheet structure before writing"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_edge_invalid.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect Spreadsheet.workbook_sheet_error(Spreadsheet.empty_sheet()) to be ""
+
+    set not_sheet to Spreadsheet.save_workbook("not a sheet", path)
+    expect not_sheet.ok to be no
+    expect contains(not_sheet.error, "not an object") to be yes
+
+    set bad_cells to Spreadsheet.empty_sheet()
+    set bad_cells.cells to "not a list"
+    set bad_cells_saved to Spreadsheet.save_workbook(bad_cells, path)
+    expect bad_cells_saved.ok to be no
+    expect contains(bad_cells_saved.error, "cells are not a list") to be yes
+
+    set zero_rows to Spreadsheet.empty_sheet()
+    set zero_rows.rows to 0
+    set zero_rows_saved to Spreadsheet.save_workbook(zero_rows, path)
+    expect zero_rows_saved.ok to be no
+    expect contains(zero_rows_saved.error, "rows are invalid") to be yes
+
+    set fractional_rows to Spreadsheet.empty_sheet()
+    set fractional_rows.rows to 2.5
+    set fractional_rows_saved to Spreadsheet.save_workbook(fractional_rows, path)
+    expect fractional_rows_saved.ok to be no
+    expect contains(fractional_rows_saved.error, "rows are invalid") to be yes
+
+    set tall_rows to Spreadsheet.empty_sheet()
+    set tall_rows.rows to 100001
+    set tall_rows_saved to Spreadsheet.save_workbook(tall_rows, path)
+    expect tall_rows_saved.ok to be no
+    expect contains(tall_rows_saved.error, "rows exceed limit") to be yes
+
+    set zero_cols to Spreadsheet.empty_sheet()
+    set zero_cols.cols to 0
+    set zero_cols_saved to Spreadsheet.save_workbook(zero_cols, path)
+    expect zero_cols_saved.ok to be no
+    expect contains(zero_cols_saved.error, "columns are invalid") to be yes
+
+    set wide_cols to Spreadsheet.empty_sheet()
+    set wide_cols.cols to 4097
+    set wide_cols_saved to Spreadsheet.save_workbook(wide_cols, path)
+    expect wide_cols_saved.ok to be no
+    expect contains(wide_cols_saved.error, "columns exceed limit") to be yes
+
+    set duplicate to Spreadsheet.empty_sheet()
+    set duplicate.cells to [{row: 0, col: 0, input: "1"}, {row: 0, col: 0, input: "2"}]
+    set duplicate_saved to Spreadsheet.save_workbook(duplicate, path)
+    expect duplicate_saved.ok to be no
+    expect contains(duplicate_saved.error, "duplicate") to be yes
+
+    set out_of_range to Spreadsheet.empty_sheet()
+    set out_of_range.rows to 1
+    set out_of_range.cells to [{row: 1, col: 0, input: "1"}]
+    set out_of_range_saved to Spreadsheet.save_workbook(out_of_range, path)
+    expect out_of_range_saved.ok to be no
+    expect contains(out_of_range_saved.error, "out of range") to be yes
+
+    set fractional_cell to Spreadsheet.empty_sheet()
+    set fractional_cell.cells to [{row: 0.5, col: 0, input: "1"}]
+    set fractional_cell_saved to Spreadsheet.save_workbook(fractional_cell, path)
+    expect fractional_cell_saved.ok to be no
+    expect contains(fractional_cell_saved.error, "not an integer") to be yes
+
+    set bad_input to Spreadsheet.empty_sheet()
+    set bad_input.cells to [{row: 0, col: 0, input: 1}]
+    set bad_input_saved to Spreadsheet.save_workbook(bad_input, path)
+    expect bad_input_saved.ok to be no
+    expect contains(bad_input_saved.error, "input is not text") to be yes
+
+    set not_cell to Spreadsheet.empty_sheet()
+    set not_cell.cells to ["nope"]
+    set not_cell_saved to Spreadsheet.save_workbook(not_cell, path)
+    expect not_cell_saved.ok to be no
+    expect contains(not_cell_saved.error, "cell is not an object") to be yes
+
+    expect files.exists(path) to be no
+
+    set valid to Spreadsheet.create_sheet(2, 2)
+    set valid to Spreadsheet.set_cell(valid, "A1", "keep")
+    expect Spreadsheet.save_workbook(valid, path).ok to be yes
+    set before to files.read(path)
+    set broken to Spreadsheet.empty_sheet()
+    set broken.rows to 0
+    expect Spreadsheet.save_workbook(broken, path).ok to be no
+    expect files.read(path) to be before
+    files.delete(path)
+end
+
+test "persistence: BOM-prefixed workbooks load and are rewritten without the BOM"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_edge_bom.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "5")
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    set bom to bytes.text([239, 187, 191])
+    files.write(path, bom + files.read(path))
+    set loaded to Spreadsheet.load_workbook(path)
+    expect loaded.ok to be yes
+    expect Spreadsheet.get_value(loaded.sheet, "A1") to be 5
+    expect Spreadsheet.save_workbook(loaded.sheet, path).ok to be yes
+    expect starts_with(files.read(path), bom) to be no
+    files.delete(path)
+end
+
+test "csv: multiline quoted text round-trips through export and import"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "line1\nline2")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "say \"hi\"")
+    set out to Spreadsheet.export_csv(sheet)
+    expect out to be "\"line1\nline2\",\"say \"\"hi\"\"\""
+    set loaded to Spreadsheet.load_csv(out)
+    expect Spreadsheet.get_value(loaded, "A1") to be "line1\nline2"
+    expect Spreadsheet.get_value(loaded, "B1") to be "say \"hi\""
+end
+
+test "cli: verify rejects mutating options instead of silently ignoring them"
+    import Spreadsheet
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--verify", "--save", "out.json"]).error to be "Cannot combine --verify with --save."
+    expect Spreadsheet.parse_arguments(["data.csv", "--verify", "--export", "out.csv"]).error to be "Cannot combine --verify with --export."
+    expect Spreadsheet.parse_arguments(["data.csv", "--verify", "--interactive"]).error to be "Cannot combine --verify with --interactive."
+    expect Spreadsheet.parse_arguments(["data.csv", "--verify", "--sheet-name", "Budget"]).error to be "Cannot combine --verify with --sheet-name."
+    expect Spreadsheet.parse_arguments(["data.csv", "--verify", "--set", "A1=1"]).error to be "Cannot combine --verify with --set."
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--verify", "--recover"]).error to be "Cannot combine --verify with --recover."
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--verify"]).error is nothing to be yes
+    expect Spreadsheet.parse_arguments(["data.csv", "--verify"]).error is nothing to be yes
+end

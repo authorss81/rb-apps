@@ -53,3 +53,25 @@ when a missing primary cannot be restored; and added `ROUNDUP`, `ROUNDDOWN`,
 `MEDIAN`, `ISNUMBER`, `ISTEXT`, and `ISERROR` with overflow/domain-safe
 edge-case tests. The existing `SS-001`..`SS-007` core blockers remain
 unchanged.
+
+Slice 2 hardening also did not require new core features. It added read-back
+verification for every atomic write so a short or corrupted write is rejected
+instead of reported as saved, validated worksheet names on save and load
+(non-blank, bounded length, no line breaks) with `--sheet-name` and a TUI
+`name` command, exposed formula-preserving CSV export through
+`--export-formulas` and `export FILE formulas`, and added an optional
+`--lock-timeout` that waits for a live writer before failing. It also prints
+quarantine paths during `--recover` and adds deterministic edge-case tests for
+these paths. The existing `SS-001`..`SS-007` core blockers remain unchanged.
+
+Slice 2 follow-up hardening also did not require new core features. It added a
+`workbook_sheet_error` preflight so every save validates declared dimensions,
+cell coordinate types and ranges, cell input text, and duplicate cell keys
+before serializing, which prevents an inconsistent in-memory sheet from
+replacing a good workbook. It also rejects `--verify` when combined with
+mutating options (`--save`, `--export`, `--backup`, `--recover`, `--set`,
+`--sheet-name`, `--interactive`, `--expect-integrity`, or `--lock-timeout`)
+instead of silently ignoring them, and adds deterministic coverage for
+BOM-prefixed workbook loads, multiline quoted CSV round trips, and invalid-save
+no-overwrite behavior. The existing `SS-001`..`SS-007` core blockers remain
+unchanged.

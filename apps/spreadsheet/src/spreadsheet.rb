@@ -32,6 +32,8 @@ module Spreadsheet
     constant MAX_GRAPH_WORK to 1000000
     constant MAX_REFERENCE_LETTERS to 8
     constant MAX_REFERENCE_DIGITS to 15
+    constant MAX_SHEET_NAME to 255
+    constant MAX_LOCK_TIMEOUT to 60
 
     // ---- Character and reference helpers ---------------------------------
     to is_digit_char(v0_value)
@@ -2709,6 +2711,14 @@ module Spreadsheet
         give back nothing
     end
 
+    to read_text_quiet(rtq_file_path)
+        try
+            give back {ok: yes, text: files.read(rtq_file_path), error: ""}
+        catch error of Error rtq_problem
+            give back {ok: no, text: "", error: to_text(rtq_problem.message)}
+        end
+    end
+
     to write_text_atomic(wta_file_path, wta_content)
         if workbook_blank(wta_file_path) then
             give back {ok: no, path: "", error: "no output path given"}
@@ -2729,6 +2739,15 @@ module Spreadsheet
         catch error of Error wta_problem
             workbook_remove_quiet(wta_temporary)
             give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": " + to_text(wta_problem.message)}
+        end
+        set wta_verify to read_text_quiet(wta_file_path)
+        if wta_verify.ok is no then
+            workbook_remove_quiet(wta_file_path)
+            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (" + wta_verify.error + ")"}
+        end
+        if wta_verify.text is not wta_content then
+            workbook_remove_quiet(wta_file_path)
+            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": verification failed (content mismatch)"}
         end
         give back {ok: yes, path: wta_file_path, error: ""}
     end
@@ -2793,6 +2812,22 @@ module Spreadsheet
         give back {format: wpl_core.format, version: wpl_core.version, name: wpl_core.name, rows: wpl_core.rows, cols: wpl_core.cols, cells: wpl_core.cells, integrity: workbook_integrity(wpl_core)}
     end
 
+    to workbook_sheet_name_error(wne_name)
+        if is_text(wne_name) is no then
+            give back "workbook name is not text"
+        end
+        if trim(wne_name) is "" then
+            give back "workbook name is blank"
+        end
+        if length(wne_name) > MAX_SHEET_NAME then
+            give back "workbook name is too long (limit " + to_text(MAX_SHEET_NAME) + " characters)"
+        end
+        if contains(wne_name, "\n") or contains(wne_name, "\r") then
+            give back "workbook name must not contain line breaks"
+        end
+        give back ""
+    end
+
     to workbook_cell_shape(wcs_raw_cell, wcs_rows, wcs_cols)
         if is_record(wcs_raw_cell) is no then
             give back {ok: no, row: 0, col: 0, input: "", error: "cell is not an object"}
@@ -2824,6 +2859,53 @@ module Spreadsheet
         give back {ok: yes, row: wcs_raw_cell.row, col: wcs_raw_cell.col, input: wcs_raw_cell.input, error: ""}
     end
 
+    to workbook_sheet_error(wse_sheet)
+        if is_record(wse_sheet) is no then
+            give back "sheet is not an object"
+        end
+        set wse_name_error to workbook_sheet_name_error(wse_sheet.name)
+        if wse_name_error is not "" then
+            give back wse_name_error
+        end
+        if is_number(wse_sheet.rows) is no then
+            give back "sheet rows are not a number"
+        end
+        if math.floor(wse_sheet.rows) is not wse_sheet.rows or wse_sheet.rows < 1 then
+            give back "sheet rows are invalid"
+        end
+        if wse_sheet.rows > MAX_SHEET_ROWS then
+            give back "sheet rows exceed limit"
+        end
+        if is_number(wse_sheet.cols) is no then
+            give back "sheet columns are not a number"
+        end
+        if math.floor(wse_sheet.cols) is not wse_sheet.cols or wse_sheet.cols < 1 then
+            give back "sheet columns are invalid"
+        end
+        if wse_sheet.cols > MAX_SHEET_COLS then
+            give back "sheet columns exceed limit"
+        end
+        if is_list(wse_sheet.cells) is no then
+            give back "sheet cells are not a list"
+        end
+        if length(wse_sheet.cells) > MAX_SHEET_CELLS then
+            give back "sheet has too many cells"
+        end
+        set wse_seen to []
+        for each wse_cell in wse_sheet.cells
+            set wse_shaped to workbook_cell_shape(wse_cell, wse_sheet.rows, wse_sheet.cols)
+            if wse_shaped.ok is no then
+                give back wse_shaped.error
+            end
+            set wse_key to to_text(wse_shaped.row) + ":" + to_text(wse_shaped.col)
+            if wse_key is in wse_seen then
+                give back "sheet has duplicate cells"
+            end
+            set wse_seen to push(wse_seen, wse_key)
+        end
+        give back ""
+    end
+
     to workbook_shape(wsh_raw)
         if is_record(wsh_raw) is no then
             give back {ok: no, kind: "schema", sheet: nothing, error: "workbook is not an object"}
@@ -2837,8 +2919,9 @@ module Spreadsheet
         if math.floor(wsh_raw.version) is not wsh_raw.version or wsh_raw.version is not WORKBOOK_VERSION then
             give back {ok: no, kind: "version", sheet: nothing, error: "workbook version is not supported"}
         end
-        if is_text(wsh_raw.name) is no then
-            give back {ok: no, kind: "schema", sheet: nothing, error: "workbook name is not text"}
+        set wsh_name_error to workbook_sheet_name_error(wsh_raw.name)
+        if wsh_name_error is not "" then
+            give back {ok: no, kind: "schema", sheet: nothing, error: wsh_name_error}
         end
         if is_number(wsh_raw.rows) is no then
             give back {ok: no, kind: "schema", sheet: nothing, error: "workbook rows are not a number"}
@@ -2941,11 +3024,9 @@ module Spreadsheet
     end
 
     to save_workbook(svw_sheet, svw_file_path)
-        if is_record(svw_sheet) is no then
-            give back {ok: no, path: "", backup: "", error: "cannot save workbook: sheet is not an object"}
-        end
-        if is_list(svw_sheet.cells) is no then
-            give back {ok: no, path: "", backup: "", error: "cannot save workbook: sheet cells are not a list"}
+        set svw_sheet_error to workbook_sheet_error(svw_sheet)
+        if svw_sheet_error is not "" then
+            give back {ok: no, path: "", backup: "", error: "cannot save workbook: " + svw_sheet_error}
         end
         set svw_written to write_text_atomic(svw_file_path, json.stringify(workbook_payload(svw_sheet)))
         if svw_written.ok is no then
@@ -3283,6 +3364,20 @@ module Spreadsheet
         give back {ok: yes, acquired: yes, stale: awl_stale, owner: awl_payload, error: ""}
     end
 
+    to acquire_workbook_lock_wait(aww_file_path, aww_pid, aww_session, aww_timeout)
+        set aww_wait to number_or_nothing(aww_timeout)
+        if aww_wait is nothing or aww_wait <= 0 then
+            give back acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
+        end
+        set aww_deadline to time.now().seconds + aww_wait
+        set aww_result to acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
+        while aww_result.ok is no and time.now().seconds < aww_deadline
+            time.sleep(0.05)
+            set aww_result to acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
+        end
+        give back aww_result
+    end
+
     to release_workbook_lock_token(rlt_file_path, rlt_pid, rlt_session)
         if workbook_blank(rlt_file_path) then
             give back {ok: no, error: "no lock path given"}
@@ -3348,7 +3443,14 @@ module Spreadsheet
         set swl_lock_path to default_workbook_lock_path(swl_file_path)
         set swl_pid to workbook_pid()
         set swl_session to to_text(swl_pid) + "-" + to_text(time.now().seconds)
-        set swl_acquired to acquire_workbook_lock(swl_lock_path, swl_pid, swl_session)
+        set swl_timeout to 0
+        if swl_opts.lock_timeout is not nothing then
+            set swl_timeout_number to number_or_nothing(swl_opts.lock_timeout)
+            if swl_timeout_number is not nothing and swl_timeout_number > 0 then
+                set swl_timeout to swl_timeout_number
+            end
+        end
+        set swl_acquired to acquire_workbook_lock_wait(swl_lock_path, swl_pid, swl_session, swl_timeout)
         if swl_acquired.ok is no then
             give back {ok: no, locked: no, path: "", backup: "", lock_path: swl_lock_path, owner: swl_acquired.owner, released: no, conflict: no, error: swl_acquired.error}
         end
@@ -3437,12 +3539,20 @@ module Spreadsheet
         give back {ok: yes, kind: "", rows: vcf_loaded.sheet.rows, cols: vcf_loaded.sheet.cols, cells: length(workbook_sorted_cells(vcf_loaded.sheet)), used_rows: vcf_bounds.rows, used_cols: vcf_bounds.cols, integrity: "", error: ""}
     end
 
-    to write_csv_atomic(wca_sheet, wca_file_path)
-        if export_area_too_large(wca_sheet, {}) then
+    to write_csv_options_atomic(wca_sheet, wca_file_path, wca_options)
+        set wca_opts to wca_options
+        if wca_opts is nothing then
+            set wca_opts to {}
+        end
+        if export_area_too_large(wca_sheet, wca_opts) then
             give back {ok: no, path: "", error: "cannot export " + wca_file_path + ": sheet area exceeds " + to_text(MAX_EXPORT_CELLS) + " cells"}
         end
-        set wca_written to write_text_atomic(wca_file_path, export_csv(wca_sheet))
+        set wca_written to write_text_atomic(wca_file_path, export_csv_options(wca_sheet, wca_opts))
         give back wca_written
+    end
+
+    to write_csv_atomic(wca_sheet, wca_file_path)
+        give back write_csv_options_atomic(wca_sheet, wca_file_path, {})
     end
 
     to write_csv(v75_sheet, v75_path)
@@ -3744,7 +3854,24 @@ module Spreadsheet
             give back v93_state
         end
         if v93_command is "help" or v93_command is "?" then
-            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, load <file>, recover <file>, save <file> [backup], export <file>, import <file>, render, quit"
+            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas], import <file>, render, quit"
+            give back v93_state
+        end
+        if v93_command is "name" then
+            if length(v93_words) < 2 then
+                set v93_state.message to "name needs text."
+                give back v93_state
+            end
+            set v93_new_name to text.join(skip(v93_words, 1), " ")
+            set v93_name_error to workbook_sheet_name_error(v93_new_name)
+            if v93_name_error is not "" then
+                set v93_state.message to "Rename failed: " + v93_name_error
+                give back v93_state
+            end
+            set v93_sheet to v93_state.sheet
+            set v93_sheet.name to v93_new_name
+            set v93_state.sheet to v93_sheet
+            set v93_state.message to "Sheet renamed to " + v93_new_name
             give back v93_state
         end
         if v93_command is "up" or v93_command is "k" then
@@ -3860,7 +3987,13 @@ module Spreadsheet
                 set v93_state.message to "export needs a file path."
                 give back v93_state
             end
-            set v93_exported to write_csv_atomic(v93_state.sheet, v93_words[1])
+            set v93_export_formulas to no
+            if length(v93_words) >= 3 then
+                if lowercase(v93_words[2]) is "formulas" then
+                    set v93_export_formulas to yes
+                end
+            end
+            set v93_exported to write_csv_options_atomic(v93_state.sheet, v93_words[1], {formulas: v93_export_formulas})
             if v93_exported.ok is no then
                 set v93_state.message to "Export failed: " + v93_exported.error
                 give back v93_state
@@ -3927,6 +4060,17 @@ module Spreadsheet
         give back psi_number
     end
 
+    to parse_nonnegative_integer(pni_value)
+        set pni_number to number_or_nothing(pni_value)
+        if pni_number is nothing then
+            give back nothing
+        end
+        if math.floor(pni_number) is not pni_number or pni_number < 0 then
+            give back nothing
+        end
+        give back pni_number
+    end
+
     to same_path(spa_left, spa_right)
         if is_text(spa_left) is no or is_text(spa_right) is no then
             give back no
@@ -3950,7 +4094,7 @@ module Spreadsheet
     end
 
     to parse_arguments(v96_arguments)
-        set v96_options to {path: nothing, export_path: nothing, load_path: nothing, save_path: nothing, backup: no, recover: no, version: no, interactive: no, help: no, verify: no, expect_integrity: nothing, width: 6, height: 10, sets: [], error: nothing}
+        set v96_options to {path: nothing, export_path: nothing, load_path: nothing, save_path: nothing, backup: no, recover: no, version: no, interactive: no, help: no, verify: no, expect_integrity: nothing, export_formulas: no, sheet_name: nothing, lock_timeout: 0, width: 6, height: 10, sets: [], error: nothing}
         set v96_i to 0
         set v96_end_options to no
         while v96_i < length(v96_arguments)
@@ -3984,6 +4128,30 @@ module Spreadsheet
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--export=") then
                 set v96_options.export_path to text.slice(v96_argument, 9, length(v96_argument) - 9)
+                set v96_i to v96_i + 1
+            else if v96_argument is "--export-formulas" then
+                set v96_options.export_formulas to yes
+                set v96_i to v96_i + 1
+            else if v96_argument is "--sheet-name" then
+                if v96_i + 1 >= length(v96_arguments) then
+                    set v96_options.error to "--sheet-name needs text."
+                    give back v96_options
+                end
+                set v96_name_error to workbook_sheet_name_error(v96_arguments[v96_i + 1])
+                if v96_name_error is not "" then
+                    set v96_options.error to "--sheet-name is invalid: " + v96_name_error
+                    give back v96_options
+                end
+                set v96_options.sheet_name to v96_arguments[v96_i + 1]
+                set v96_i to v96_i + 2
+            else if text.starts_with(v96_argument, "--sheet-name=") then
+                set v96_name_text to text.slice(v96_argument, 13, length(v96_argument) - 13)
+                set v96_name_error to workbook_sheet_name_error(v96_name_text)
+                if v96_name_error is not "" then
+                    set v96_options.error to "--sheet-name is invalid: " + v96_name_error
+                    give back v96_options
+                end
+                set v96_options.sheet_name to v96_name_text
                 set v96_i to v96_i + 1
             else if v96_argument is "--width" then
                 if v96_i + 1 >= length(v96_arguments) then
@@ -4080,6 +4248,34 @@ module Spreadsheet
                 end
                 set v96_options.expect_integrity to v96_expected_text
                 set v96_i to v96_i + 1
+            else if v96_argument is "--lock-timeout" then
+                if v96_i + 1 >= length(v96_arguments) then
+                    set v96_options.error to "--lock-timeout needs a number of seconds."
+                    give back v96_options
+                end
+                set v96_timeout to parse_nonnegative_integer(v96_arguments[v96_i + 1])
+                if v96_timeout is nothing then
+                    set v96_options.error to "--lock-timeout must be a non-negative integer."
+                    give back v96_options
+                end
+                if v96_timeout > MAX_LOCK_TIMEOUT then
+                    set v96_options.error to "--lock-timeout exceeds the maximum wait (" + to_text(MAX_LOCK_TIMEOUT) + " seconds)."
+                    give back v96_options
+                end
+                set v96_options.lock_timeout to v96_timeout
+                set v96_i to v96_i + 2
+            else if text.starts_with(v96_argument, "--lock-timeout=") then
+                set v96_timeout to parse_nonnegative_integer(text.slice(v96_argument, 15, length(v96_argument) - 15))
+                if v96_timeout is nothing then
+                    set v96_options.error to "--lock-timeout must be a non-negative integer."
+                    give back v96_options
+                end
+                if v96_timeout > MAX_LOCK_TIMEOUT then
+                    set v96_options.error to "--lock-timeout exceeds the maximum wait (" + to_text(MAX_LOCK_TIMEOUT) + " seconds)."
+                    give back v96_options
+                end
+                set v96_options.lock_timeout to v96_timeout
+                set v96_i to v96_i + 1
             else if v96_argument is "--backup" then
                 set v96_options.backup to yes
                 set v96_i to v96_i + 1
@@ -4136,9 +4332,55 @@ module Spreadsheet
             set v96_options.error to "--expect-integrity requires --save."
             give back v96_options
         end
+        if v96_options.export_formulas is yes and v96_options.export_path is nothing then
+            set v96_options.error to "--export-formulas requires --export."
+            give back v96_options
+        end
+        if v96_options.lock_timeout > 0 and v96_options.save_path is nothing then
+            set v96_options.error to "--lock-timeout requires --save."
+            give back v96_options
+        end
         if v96_options.verify is yes and v96_options.path is nothing and v96_options.load_path is nothing then
             set v96_options.error to "--verify requires a CSV path or --load file."
             give back v96_options
+        end
+        if v96_options.verify is yes then
+            if v96_options.save_path is not nothing then
+                set v96_options.error to "Cannot combine --verify with --save."
+                give back v96_options
+            end
+            if v96_options.export_path is not nothing then
+                set v96_options.error to "Cannot combine --verify with --export."
+                give back v96_options
+            end
+            if v96_options.backup is yes then
+                set v96_options.error to "Cannot combine --verify with --backup."
+                give back v96_options
+            end
+            if v96_options.expect_integrity is not nothing then
+                set v96_options.error to "Cannot combine --verify with --expect-integrity."
+                give back v96_options
+            end
+            if v96_options.lock_timeout > 0 then
+                set v96_options.error to "Cannot combine --verify with --lock-timeout."
+                give back v96_options
+            end
+            if v96_options.interactive is yes then
+                set v96_options.error to "Cannot combine --verify with --interactive."
+                give back v96_options
+            end
+            if v96_options.sheet_name is not nothing then
+                set v96_options.error to "Cannot combine --verify with --sheet-name."
+                give back v96_options
+            end
+            if length(v96_options.sets) > 0 then
+                set v96_options.error to "Cannot combine --verify with --set."
+                give back v96_options
+            end
+            if v96_options.recover is yes then
+                set v96_options.error to "Cannot combine --verify with --recover."
+                give back v96_options
+            end
         end
         set v96_input_path to v96_options.path
         if v96_options.load_path is not nothing then
@@ -4171,9 +4413,12 @@ module Spreadsheet
             "  --interactive, -i   open the line-oriented TUI",
             "  --set REF=VALUE     set a cell before rendering or exporting",
             "  --export FILE       write the sheet to a CSV file",
+            "  --export-formulas   export formula text instead of computed values",
+            "  --sheet-name NAME   set the worksheet name before saving or rendering",
             "  --load FILE         load a native workbook file",
             "  --save FILE         save a native workbook file atomically",
             "  --backup            keep the previous workbook file when saving",
+            "  --lock-timeout N    wait up to N seconds for a live save lock (default 0)",
             "  --recover           recover a workbook from its backup if needed",
             "  --expect-integrity H  refuse to save unless the workbook hash still matches H",
             "  --verify            validate the input and print a summary without writing",
@@ -4184,7 +4429,7 @@ module Spreadsheet
             "  --help, -h          show this help",
             "",
             "Formula examples: =A1+B1, =SUM(A1:A10), =IF(A1>0,1,0), =AVERAGE(B1:B4)",
-            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, load <file>, recover <file>, save <file> [backup], export <file>, import <file>, render, quit"
+            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas], import <file>, render, quit"
         ]
         give back text.join(v97_lines, "\n")
     end
@@ -4244,7 +4489,7 @@ module Spreadsheet
             say v99_summary
             give back nothing
         end
-        if v99_options.path is nothing and v99_options.load_path is nothing and v99_options.save_path is nothing and v99_options.interactive is no and v99_options.export_path is nothing and length(v99_options.sets) is 0 then
+        if v99_options.path is nothing and v99_options.load_path is nothing and v99_options.save_path is nothing and v99_options.interactive is no and v99_options.export_path is nothing and v99_options.sheet_name is nothing and length(v99_options.sets) is 0 then
             say usage()
             give back nothing
         end
@@ -4264,6 +4509,9 @@ module Spreadsheet
             if v99_loaded.recovered is yes then
                 say "Recovered " + v99_options.load_path + " from backup"
             end
+            if v99_loaded.quarantine is not "" then
+                say "Quarantined " + v99_loaded.quarantine
+            end
         else if v99_options.path is not nothing then
             set v99_csv to read_csv_status(v99_options.path)
             if v99_csv.ok is no then
@@ -4272,11 +4520,14 @@ module Spreadsheet
             end
             set v99_sheet to v99_csv.sheet
         end
+        if v99_options.sheet_name is not nothing then
+            set v99_sheet.name to v99_options.sheet_name
+        end
         for each v99_assignment in v99_options.sets
             set v99_sheet to set_cell(v99_sheet, v99_assignment.ref, v99_assignment.input)
         end
         if v99_options.save_path is not nothing then
-            set v99_saved to save_workbook_locked(v99_sheet, v99_options.save_path, {backup: v99_options.backup, expected_integrity: v99_options.expect_integrity})
+            set v99_saved to save_workbook_locked(v99_sheet, v99_options.save_path, {backup: v99_options.backup, expected_integrity: v99_options.expect_integrity, lock_timeout: v99_options.lock_timeout})
             if v99_saved.ok is no then
                 console.error("Error: " + v99_saved.error)
                 give back nothing
@@ -4287,7 +4538,7 @@ module Spreadsheet
             end
         end
         if v99_options.export_path is not nothing then
-            set v99_exported to write_csv_atomic(v99_sheet, v99_options.export_path)
+            set v99_exported to write_csv_options_atomic(v99_sheet, v99_options.export_path, {formulas: v99_options.export_formulas})
             if v99_exported.ok is no then
                 console.error("Error: " + v99_exported.error)
                 give back nothing

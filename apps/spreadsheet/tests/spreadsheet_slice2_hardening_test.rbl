@@ -1,0 +1,168 @@
+test "persistence: atomic writes read back the exact content and clean up"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_atomic.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set written to Spreadsheet.write_text_atomic(path, "alpha,beta\n1,2\n")
+    expect written.ok to be yes
+    expect written.path to be path
+    expect files.exists(path) to be yes
+    expect files.read(path) to be "alpha,beta\n1,2\n"
+    set overwritten to Spreadsheet.write_text_atomic(path, "replacement")
+    expect overwritten.ok to be yes
+    expect files.read(path) to be "replacement"
+    set directory to Spreadsheet.write_text_atomic("tests", "nope")
+    expect directory.ok to be no
+    expect contains(directory.error, "directory") to be yes
+    set blank to Spreadsheet.write_text_atomic("   ", "nope")
+    expect blank.ok to be no
+    expect contains(blank.error, "no output path") to be yes
+    set leftovers to 0
+    for each name in path.list("tests")
+        if starts_with(name, ".spreadsheet_slice2_atomic.txt.tmp") then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
+    files.delete(path)
+end
+
+test "persistence: sheet names are validated on save and load"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_names.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.empty_sheet()
+    expect sheet.name to be "Sheet1"
+    set sheet.name to "Budget 2026"
+    expect Spreadsheet.save_workbook(sheet, path).ok to be yes
+    expect Spreadsheet.load_workbook(path).sheet.name to be "Budget 2026"
+
+    set blank_name to Spreadsheet.empty_sheet()
+    set blank_name.name to "   "
+    set blank_saved to Spreadsheet.save_workbook(blank_name, path)
+    expect blank_saved.ok to be no
+    expect contains(blank_saved.error, "name is blank") to be yes
+
+    set long_name to Spreadsheet.empty_sheet()
+    set long_name.name to text.pad("", 256, "x")
+    set long_saved to Spreadsheet.save_workbook(long_name, path)
+    expect long_saved.ok to be no
+    expect contains(long_saved.error, "too long") to be yes
+
+    set broken_name to Spreadsheet.empty_sheet()
+    set broken_name.name to "line\nbreak"
+    set broken_saved to Spreadsheet.save_workbook(broken_name, path)
+    expect broken_saved.ok to be no
+    expect contains(broken_saved.error, "line breaks") to be yes
+
+    set non_text to {format: "spreadsheet-workbook", version: 1, name: 7, rows: 1, cols: 1, cells: [], integrity: "x"}
+    expect Spreadsheet.workbook_shape(non_text).kind to be "schema"
+    expect contains(Spreadsheet.workbook_shape(non_text).error, "not text") to be yes
+    set blank_shape to {format: "spreadsheet-workbook", version: 1, name: "", rows: 1, cols: 1, cells: [], integrity: "x"}
+    expect contains(Spreadsheet.workbook_shape(blank_shape).error, "blank") to be yes
+    set long_shape to {format: "spreadsheet-workbook", version: 1, name: text.pad("", 256, "x"), rows: 1, cols: 1, cells: [], integrity: "x"}
+    expect contains(Spreadsheet.workbook_shape(long_shape).error, "too long") to be yes
+    files.delete(path)
+end
+
+test "csv: the CLI formula export helper preserves formulas by default"
+    import Spreadsheet
+    set formulas_path to "tests/.spreadsheet_slice2_formulas.csv"
+    set values_path to "tests/.spreadsheet_slice2_values.csv"
+    for each candidate in [formulas_path, values_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "1")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "=A1+1")
+    set formulas_written to Spreadsheet.write_csv_options_atomic(sheet, formulas_path, {formulas: yes})
+    expect formulas_written.ok to be yes
+    expect files.read(formulas_path) to be "1,'=A1+1"
+    set values_written to Spreadsheet.write_csv_atomic(sheet, values_path)
+    expect values_written.ok to be yes
+    expect files.read(values_path) to be "1,2"
+    for each candidate in [formulas_path, values_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "concurrency: lock waits reclaim stale owners and never steal live locks"
+    import Spreadsheet
+    set lock_path to "tests/.spreadsheet_slice2_wait.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to Spreadsheet.workbook_pid()
+    set stale_owner to {app: "spreadsheet", version: "0.3.0", pid: 999999, session: "dead", epoch: time.now().seconds}
+    files.write(lock_path, json.stringify(stale_owner))
+    set reclaimed to Spreadsheet.acquire_workbook_lock_wait(lock_path, pid, "mine", 0.05)
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect Spreadsheet.release_workbook_lock_token(lock_path, pid, "mine").ok to be yes
+
+    set live_owner to {app: "spreadsheet", version: "0.3.0", pid: 1, session: "other", epoch: time.now().seconds}
+    files.write(lock_path, json.stringify(live_owner))
+    set blocked to Spreadsheet.acquire_workbook_lock_wait(lock_path, pid, "mine", 0.05)
+    expect blocked.ok to be no
+    expect contains(blocked.error, "already using") to be yes
+    expect files.exists(lock_path) to be yes
+    expect Spreadsheet.read_workbook_lock(lock_path).owner.session to be "other"
+    files.delete(lock_path)
+end
+
+test "cli: hardening flags parse and reject unsafe values"
+    import Spreadsheet
+    set complete to Spreadsheet.parse_arguments(["--save", "book.json", "--export", "out.csv", "--export-formulas", "--sheet-name", "Budget 2026", "--lock-timeout", "5"])
+    expect complete.error is nothing to be yes
+    expect complete.export_formulas to be yes
+    expect complete.sheet_name to be "Budget 2026"
+    expect complete.lock_timeout to be 5
+
+    set inline to Spreadsheet.parse_arguments(["--save=book.json", "--sheet-name=Budget", "--lock-timeout=3"])
+    expect inline.error is nothing to be yes
+    expect inline.sheet_name to be "Budget"
+    expect inline.lock_timeout to be 3
+
+    expect Spreadsheet.parse_arguments(["--export-formulas"]).error to be "--export-formulas requires --export."
+    expect Spreadsheet.parse_arguments(["--sheet-name"]).error to be "--sheet-name needs text."
+    expect contains(Spreadsheet.parse_arguments(["--sheet-name", "   "]).error, "name is blank") to be yes
+    expect contains(Spreadsheet.parse_arguments(["--sheet-name="]).error, "name is blank") to be yes
+    expect contains(Spreadsheet.parse_arguments(["--sheet-name", "line\nbreak"]).error, "line breaks") to be yes
+    expect Spreadsheet.parse_arguments(["--lock-timeout"]).error to be "--lock-timeout needs a number of seconds."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "abc"]).error to be "--lock-timeout must be a non-negative integer."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "-1"]).error to be "--lock-timeout must be a non-negative integer."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "1.5"]).error to be "--lock-timeout must be a non-negative integer."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "61"]).error to be "--lock-timeout exceeds the maximum wait (60 seconds)."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "1"]).error to be "--lock-timeout requires --save."
+    set zero to Spreadsheet.parse_arguments(["--lock-timeout", "0"])
+    expect zero.error is nothing to be yes
+    expect zero.lock_timeout to be 0
+end
+
+test "tui: naming and formula export commands update state deterministically"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_tui_formulas.csv"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to Spreadsheet.initial_state(Spreadsheet.empty_sheet())
+    set state to Spreadsheet.apply_command(state, "name Budget 2026")
+    expect state.sheet.name to be "Budget 2026"
+    expect contains(state.message, "renamed") to be yes
+    set missing to Spreadsheet.apply_command(state, "name")
+    expect contains(missing.message, "name needs text") to be yes
+    set state to Spreadsheet.apply_command(state, "set 1")
+    set state to Spreadsheet.apply_command(state, "goto B1")
+    set state to Spreadsheet.apply_command(state, "set =A1+1")
+    set state to Spreadsheet.apply_command(state, "export " + path + " formulas")
+    expect contains(state.message, "Exported") to be yes
+    expect files.read(path) to be "1,'=A1+1"
+    files.delete(path)
+end
