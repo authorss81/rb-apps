@@ -24,9 +24,14 @@ bodies, and checks declarative assertions.
   configurable with `--history-limit`.
   History writes are bounded by a per-entry byte cap, a line-count cap, and a
   projected file-size cap that drops the oldest entries before rewriting.
+  A missing or fully corrupt history is restored from its `.bak` copy before an
+  append, and `--repair-history` can run on its own to compact history without
+  executing a suite.
   Requested output, history, or `--update-baseline` write failures fail the run.
 - Detect flaky requests and regressions against a saved baseline using stable
   request keys, so reordering or inserting requests does not hide regressions.
+  `--fail-on-regression` and `--fail-on-baseline-change` turn comparison results
+  into process policy for CI gating.
 - Validate URLs as text with an `http`/`https` scheme and reject embedded
   whitespace, backslashes, C0/C1 control characters, bidi controls, U+2028/U+2029,
   and BOM characters before any network call. URL authorities must contain a
@@ -42,6 +47,9 @@ bodies, and checks declarative assertions.
   `--fail-fast`, fail an empty selection with `--fail-empty`, and plan without
   network calls with `--dry-run`. Reports expose the selected count and the
   deterministic batch plan.
+- `--list` can emit the selected suite as JSON for tooling, and
+  `--history-summary --history-limit N` summarizes only the newest `N` runs
+  while reporting attempt, retry, dry-run, and regression totals.
 - Deterministic test suite with injected fake transports; no live network is
   required for `rb test`.
 
@@ -64,6 +72,7 @@ apps/api_tester/
   tests/api_tester_hardening_test.rb  persistence, retry, CLI, and format tests
   tests/api_tester_review_regression_test.rb  bounds, redaction, and sanitization tests
   tests/api_tester_hardening_edge_test.rbl  canonical-Redblue Slice 3 edge tests
+  tests/api_tester_slice3_persistence_test.rbl  canonical-Redblue persistence, recovery, and CLI policy tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
@@ -90,12 +99,17 @@ rb run src/api_tester.rb suite.json --tag smoke --fail-fast --max-requests 20
 rb run src/api_tester.rb suite.json --retries 2 --retry-delay 0.5 --concurrency 4
 rb run src/api_tester.rb suite.json --output report.json --history history.jsonl
 rb run src/api_tester.rb suite.json --history history.jsonl --history-limit 100 --repair-history
+rb run src/api_tester.rb --history history.jsonl --repair-history
 rb run src/api_tester.rb --history history.jsonl --history-summary
+rb run src/api_tester.rb --history history.jsonl --history-summary --history-limit 20 --format json
 rb run src/api_tester.rb suite.json --filter smoke --fail-empty
 rb run src/api_tester.rb suite.json --baseline baseline.json --update-baseline
 rb run src/api_tester.rb suite.json --baseline baseline.json
+rb run src/api_tester.rb suite.json --baseline baseline.json --fail-on-regression
+rb run src/api_tester.rb suite.json --baseline baseline.json --fail-on-baseline-change
 rb run src/api_tester.rb suite.json --history history.jsonl --redact-urls
 rb run src/api_tester.rb suite.json --list
+rb run src/api_tester.rb suite.json --list --format json --redact-urls
 rb run src/api_tester.rb suite.json --dry-run
 ```
 
@@ -113,10 +127,12 @@ rb run src/api_tester.rb suite.json --dry-run
 | `--output PATH`, `-o` | Atomically write the report, keeping `PATH.bak`. |
 | `--history PATH` | Append a checksummed history entry and prune old entries. |
 | `--history-limit N` | Keep the newest `N` history entries (default 200, max 5000). |
-| `--repair-history` | Rewrite the history with only its valid checksummed lines. |
+| `--repair-history` | Rewrite the history with only its valid checksummed lines; runs on its own when no suite or `--url` is supplied. |
 | `--history-summary` | Print run/flaky statistics from `--history` without running requests. |
 | `--baseline PATH` | Compare against a saved report; recovers a corrupt primary from `.bak`. |
 | `--update-baseline` | Save the current report as the baseline; requires `--baseline`. |
+| `--fail-on-regression` | Return `ok: no` when the baseline comparison reports a regression; requires `--baseline`. |
+| `--fail-on-baseline-change` | Return `ok: no` when the baseline gains, loses, or fixes requests (alias `--strict-baseline`); requires `--baseline`. |
 | `--redact-urls`, `--redact` | Remove URL userinfo, replace all query values with `REDACTED`, and drop fragments in report/list/history output. |
 | `--retries N`, `--retry N` | Retry transient transport failures. |
 | `--retry-delay SECONDS` | Linear backoff delay per attempt. |
@@ -127,7 +143,7 @@ rb run src/api_tester.rb suite.json --dry-run
 | `--fail-fast` | Stop after the first failed request. |
 | `--fail-empty` | Fail the run when no requests are selected. |
 | `--dry-run` | Build the plan and skip transport calls/assertions. |
-| `--list` | List selected requests without running them. |
+| `--list` | List selected requests without running them; use `--format json` for machine-readable output. |
 | `--quiet` | Print only `Result: PASS` or `Result: FAIL`. |
 | `--help`, `-h` | Show usage. |
 | `--version`, `-V` | Show the version. |
@@ -239,10 +255,11 @@ From `apps/api_tester`:
 ```sh
 rb test
 rb test tests/api_tester_hardening_edge_test.rbl
+rb test tests/api_tester_slice3_persistence_test.rbl
 ```
 
-`rb test` discovers the existing `.rb` suites; the canonical-Redblue edge suite
-is run explicitly here and by `ops-core/verify.sh`.
+`rb test` discovers the existing `.rb` suites; the canonical-Redblue edge and
+Slice 3 persistence suites are run explicitly here and by `ops-core/verify.sh`.
 
 The suite covers request and suite parsing, file loading, URL type/scheme,
 authority host/port, backslash, and control-character validation, transport
@@ -257,8 +274,11 @@ run-scoped deterministic flaky detection, state-file caps, corrupt report
 quarantine plus primary restoration, path-alias rejection, stale lock takeover
 with environment-independent PID discovery, reordered baseline comparison,
 suite byte/request caps, history projected-size pruning, overlong-line repair,
-control-character sanitization in every output format, URL redaction in reports
-and history, exact-key path lookup, and end-to-end suite execution through the
+control-character sanitization in every output format, URL and request-id
+redaction in reports, lists, history, and history summaries, exact-key path
+lookup, standalone history repair, history window statistics, history `.bak`
+recovery for missing and corrupt primaries, bounded response/report sizes, JSON
+list output, strict baseline policies, and end-to-end suite execution through the
 production runner with fake transports.
 
 ## Persistence and recovery
@@ -267,7 +287,7 @@ Reports and baselines are written through a temporary sibling followed by a
 rename. When the destination already exists, the previous content is copied to
 `PATH.bak` before replacement. Report loading accepts a stripped UTF-8 BOM and
 validates the top-level structure; corrupt JSON is quarantined as
-`PATH.corrupt.<epoch>`, recovered from `PATH.bak` when available, and written
+`PATH.corrupt.<token>`, recovered from `PATH.bak` when available, and written
 back to the primary path so later runs do not depend on the backup.
 
 History is checksummed JSON-lines. Each line is `sha256(payload) + " " + payload`;
@@ -278,17 +298,26 @@ invalid lines, and atomically rewrite the file. The rewrite keeps the newest
 `--history-limit` entries (default 200, max 5000) and drops the oldest entries
 until the projected bytes fit the 8 MiB state cap. `--repair-history` explicitly
 compacts a history, including files that exceed the line or byte cap, before the
-new entry is appended. History lines are capped at 64 KiB, history files at
-10,000 lines, and history reads at 8.25 MiB. A requested output, history, repair,
-or baseline write that fails makes the run return `ok: no` and write a
-deterministic `Error:` diagnostic.
+new entry is appended. Recovered `.bak` contents are bounded to the 10,000-line
+and 8 MiB caps before they are written back, so a repaired primary remains
+loadable. When the primary history is missing or completely unreadable, a valid
+`.bak` copy is restored before appending; a corrupt primary is quarantined and
+replaced from `.bak`. History lines are capped at 64 KiB, history files at
+10,000 lines, and history reads at 8.25 MiB. Response bodies above 1 MiB are
+truncated with an explicit marker before they enter a report. Reports and
+baselines larger than the 8 MiB state cap are rejected instead of being written
+in a form the tool cannot load back. Pretty-printing falls back to the bounded
+compact body when indentation would exceed the pretty-output cap. A requested
+output, history, repair, or baseline write that fails makes the run return
+`ok: no` and write a deterministic `Error:` diagnostic.
 
 All persistence paths are normalized and compared before any write. The CLI
 rejects identical or lexically aliased suite input, output, history, baseline,
 lock, backup, and temporary paths (for example `x` and `./x`, or `a/../x`).
-Temporary siblings include a timestamp and PID suffix instead of a predictable
-`.tmp` name. Symlink and hardlink identity remain unavailable in core; see
-API-006 in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+Temporary and quarantine siblings use a content/path/time/PID digest suffix and
+are checked to avoid existing names instead of a predictable `.tmp` path. The
+check-then-write race and symlink/hardlink identity remain unavailable in core;
+see API-003 and API-006 in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 
 ## URL policy
 

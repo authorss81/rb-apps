@@ -1,0 +1,214 @@
+test "tester: parse_arguments accepts strict baseline and standalone repair modes"
+    import ApiTester
+    set parsed to ApiTester.parse_arguments(["suite.json", "--baseline", "b.json", "--fail-on-regression", "--fail-on-baseline-change"])
+    expect parsed.error is nothing to be yes
+    expect parsed.fail_on_regression to be yes
+    expect parsed.fail_on_baseline_change to be yes
+    set regressions to ApiTester.parse_arguments(["suite.json", "--baseline=b.json", "--fail-regressions"])
+    expect regressions.error is nothing to be yes
+    expect regressions.fail_on_regression to be yes
+    set strict to ApiTester.parse_arguments(["suite.json", "--baseline", "b.json", "--strict-baseline"])
+    expect strict.error is nothing to be yes
+    expect strict.fail_on_baseline_change to be yes
+    expect contains(ApiTester.parse_arguments(["suite.json", "--fail-on-regression"]).error, "needs --baseline") to be yes
+    expect contains(ApiTester.parse_arguments(["suite.json", "--fail-on-baseline-change"]).error, "needs --baseline") to be yes
+    set repair to ApiTester.parse_arguments(["--history", "h.jsonl", "--repair-history"])
+    expect repair.error is nothing to be yes
+    expect repair.repair_history to be yes
+    expect repair.suite_path is nothing to be yes
+    set repair_json to ApiTester.parse_arguments(["--history=h.jsonl", "--repair-history", "--format=json"])
+    expect repair_json.error is nothing to be yes
+    expect repair_json.format to be "json"
+    expect contains(ApiTester.usage(), "--fail-on-regression") to be yes
+    expect contains(ApiTester.usage(), "--fail-on-baseline-change") to be yes
+end
+test "tester: standalone repair rewrites history and reports the result"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3p_standalone.jsonl"
+    for each item in [path, path + ".bak", path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "repair", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "repair", requests: [{name: "alpha", ok: no, passed: 0, failed: 1}], ok: no}, 200)
+    files.write(path, ApiState.encode_history_line(first) + "\nbroken line\n" + ApiState.encode_history_line(second) + "\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--repair-history"])
+    expect result.ok to be yes
+    expect result.action to be "repair-history"
+    expect result.history_repaired to be 1
+    expect contains(result.text, "History repaired: 2 valid entries") to be yes
+    set loaded to ApiState.load_history(path)
+    expect loaded.ok to be yes
+    expect loaded.valid to be 2
+    expect loaded.invalid to be 0
+    set json_result to ApiTesterFixtures.run_cli_sample(["--history", path, "--repair-history", "--format", "json"])
+    expect json_result.ok to be yes
+    expect json_result.action to be "repair-history"
+    expect contains(json_result.text, "\"valid\": 2") to be yes
+    for each item in [path, path + ".bak", path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "tester: list output supports JSON and URL redaction"
+    import ApiTester
+    import ApiTesterFixtures
+    set path to "tests/.at_s3p_list.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, json.stringify({name: "listing", requests: [{name: "alpha", url: "http://user:secret@example.test/x?token=abc#frag"}, {name: "beta", url: "https://example.test/y"}]}))
+    set result to ApiTesterFixtures.run_cli_sample([path, "--list", "--format", "json"])
+    expect result.ok to be yes
+    expect result.action to be "list"
+    set parsed to json.parse(result.text)
+    expect parsed.name to be "listing"
+    expect length(parsed.requests) to be 2
+    expect parsed.requests[0].name to be "alpha"
+    expect contains(parsed.requests[0].url, "token=abc") to be yes
+    set redacted to ApiTesterFixtures.run_cli_sample([path, "--list", "--format", "json", "--redact-urls"])
+    expect redacted.ok to be yes
+    expect contains(redacted.text, "REDACTED") to be yes
+    expect contains(redacted.text, "token=abc") to be no
+    expect contains(redacted.text, "secret") to be no
+    expect contains(redacted.text, "frag") to be no
+    set text_result to ApiTesterFixtures.run_cli_sample([path, "--list"])
+    expect text_result.ok to be yes
+    expect contains(text_result.text, "Suite: listing") to be yes
+    expect contains(text_result.text, "1. alpha") to be yes
+    files.delete(path)
+end
+test "state: history summaries support windows and attempt statistics"
+    import ApiTester
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3p_summary.jsonl"
+    for each item in [path, path + ".bak", path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "window", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0, attempts: 1}], ok: yes, regressed: no, dry_run: no}, 100)
+    set second to ApiState.history_entry({name: "window", requests: [{name: "alpha", ok: no, passed: 0, failed: 1, attempts: 2}], ok: no, regressed: yes, dry_run: no}, 200)
+    set third to ApiState.history_entry({name: "window", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0, attempts: 3}], ok: yes, regressed: no, dry_run: yes}, 300)
+    files.write(path, ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n" + ApiState.encode_history_line(third) + "\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-summary", "--history-limit", "2", "--format", "json"])
+    expect result.ok to be yes
+    expect result.action to be "history"
+    set summary to result.history_summary
+    expect summary.runs to be 2
+    expect summary.passed_runs to be 1
+    expect summary.failed_runs to be 1
+    expect summary.regressed_runs to be 1
+    expect summary.dry_runs to be 1
+    expect summary.total_attempts to be 5
+    expect summary.retried_requests to be 2
+    expect summary.total_entries to be 3
+    expect summary.summarized_entries to be 2
+    expect summary.limit to be 2
+    expect summary.first_epoch to be 200
+    expect summary.latest_epoch to be 300
+    expect summary.flaky to be ["alpha"]
+    set text_result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-summary", "--history-limit", "1"])
+    expect text_result.ok to be yes
+    expect contains(text_result.text, "Window: newest 1 of 3 entries") to be yes
+    for each item in [path, path + ".bak", path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "tester: strict baseline change policy fails new requests"
+    import ApiTester
+    import ApiTesterFixtures
+    set suite_path to "tests/.at_s3p_policy_suite.json"
+    set baseline_path to "tests/.at_s3p_policy_baseline.json"
+    for each item in [suite_path, baseline_path, baseline_path + ".bak", baseline_path + ".tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    files.write(suite_path, json.stringify({name: "policy", requests: [{name: "alpha", url: "http://example.test/text"}]}))
+    set seeded to ApiTesterFixtures.run_cli_sample([suite_path, "--baseline", baseline_path, "--update-baseline"])
+    expect seeded.ok to be yes
+    expect seeded.baseline_saved to be yes
+    files.write(suite_path, json.stringify({name: "policy", requests: [{name: "alpha", url: "http://example.test/text"}, {name: "beta", url: "http://example.test/json"}]}))
+    set tolerant to ApiTesterFixtures.run_cli_sample([suite_path, "--baseline", baseline_path])
+    expect tolerant.ok to be yes
+    expect tolerant.comparison.changed to be yes
+    expect length(tolerant.comparison.new) to be 1
+    set strict to ApiTesterFixtures.run_cli_sample([suite_path, "--baseline", baseline_path, "--fail-on-baseline-change"])
+    expect strict.comparison.changed to be yes
+    expect strict.ok to be no
+    set strict_alias to ApiTesterFixtures.run_cli_sample([suite_path, "--baseline", baseline_path, "--strict-baseline"])
+    expect strict_alias.ok to be no
+    set same to ApiTesterFixtures.run_cli_sample([suite_path, "--baseline", baseline_path])
+    expect same.ok to be yes
+    for each item in [suite_path, baseline_path, baseline_path + ".bak", baseline_path + ".tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: history backup recovery restores missing and corrupt primaries"
+    import ApiState
+    set path to "tests/.at_s3p_recovery.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", backup + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "recover", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "recover", requests: [{name: "alpha", ok: no, passed: 0, failed: 1}], ok: no}, 200)
+    set healthy to ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(second) + "\n"
+    files.write(backup, healthy)
+    set missing to ApiState.recover_history(path)
+    expect missing.ok to be yes
+    expect missing.fresh to be no
+    expect missing.backup_used to be yes
+    expect missing.restored to be yes
+    expect length(missing.entries) to be 2
+    expect files.exists(path) to be yes
+    set loaded to ApiState.load_history(path)
+    expect loaded.ok to be yes
+    expect loaded.valid to be 2
+    expect loaded.invalid to be 0
+    files.write(path, "not a history line\n")
+    set corrupt to ApiState.recover_history(path)
+    expect corrupt.ok to be yes
+    expect corrupt.recovered to be yes
+    expect corrupt.restored to be yes
+    expect corrupt.valid to be 2
+    expect files.exists(path) to be yes
+    if files.exists(corrupt.backup) then
+        files.delete(corrupt.backup)
+    end
+    set after_corrupt to ApiState.load_history(path)
+    expect after_corrupt.valid to be 2
+    expect after_corrupt.invalid to be 0
+    set third to ApiState.history_entry({name: "recover", requests: [{name: "beta", ok: yes, passed: 1, failed: 0}], ok: yes}, 300)
+    set appended to ApiState.append_history(path, third, 10)
+    expect appended.ok to be yes
+    expect appended.recovered to be no
+    expect appended.count to be 3
+    set revised to ApiState.encode_history_line(first) + "\n" + ApiState.encode_history_line(third) + "\n"
+    files.delete(path)
+    files.write(backup, revised)
+    set append_missing to ApiState.append_history(path, second, 10)
+    expect append_missing.ok to be yes
+    expect append_missing.recovered to be yes
+    expect append_missing.count to be 3
+    set final_loaded to ApiState.load_history(path)
+    expect final_loaded.valid to be 3
+    expect final_loaded.invalid to be 0
+    for each item in [path, backup, path + ".tmp", backup + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end

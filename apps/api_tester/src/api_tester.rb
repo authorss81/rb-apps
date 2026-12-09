@@ -17,6 +17,10 @@ module ApiTester
         end
         give back nothing
     end
+    to diagnostic_text(dt_text)
+        import ApiFormat
+        give back ApiFormat.sanitize_text(to_text(dt_text))
+    end
     to run_suite(rs_suite, rs_transport)
         import ApiRunner
         give back ApiRunner.run_suite(rs_suite, rs_transport, {}, nothing)
@@ -27,7 +31,7 @@ module ApiTester
     end
     to usage()
         set us_lines to ["api_tester - run HTTP requests, format responses and check assertions", "", "Usage:", "  rb run src/api_tester.rb <suite.json> [options]", "  rb run src/api_tester.rb --url URL [options]", "", "Options:", "  --url URL              request a single URL with GET", "  --method METHOD        GET or POST (default GET)", "  --data BODY, -d BODY   request body for POST", "  --assert PATH OP VALUE add an assertion; repeatable", "  --json                 print the report as JSON", "  --format FORMAT        text, json, tap or junit (default text)", "  --output PATH, -o PATH write the report to PATH", "  --history PATH         append this run to a checksummed history", "  --history-limit N      keep the newest N history entries (default 200)", "  --repair-history       drop corrupt history lines before appending", "  --history-summary      print history statistics without running", "  --baseline PATH        compare this run with a saved baseline", "  --update-baseline      save this run as the baseline after comparing",
-        "  --redact-urls          hide URL credentials, query values and fragments", "  --retries N, --retry N retry failed requests up to N times", "  --retry-delay SECONDS  delay between retries (default 0)", "  --concurrency N, --workers N  bound the request batch size (default 1)", "  --max-requests N       run at most N selected requests", "  --filter TEXT          only run requests matching name or URL", "  --tag TAG              only run requests with this tag", "  --fail-fast            stop after the first failing request", "  --fail-empty           fail when no requests are selected", "  --dry-run              list the execution plan without requests", "  --list                 list suite requests without running", "  --quiet                print only the final result line", "  --version, -V          show the version", "  --help, -h             show this help", "", "Suite files are JSON objects with a name and a requests list.", "Each request has name, method, url, body, tags, retries, retry_delay", "and assertions fields.", "Assertion paths may be body, json, json.items[0].name or body.length.", "Operators include equals, not equals, contains, starts with, ends with,", "matches, not matches, in, not in, greater than, less than, length equals,", "empty, exists, type is and json equals.", "", "The Redblue network API returns only the response body, so status codes", "and headers cannot be inspected; see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."]
+        "  --redact-urls          hide URL credentials, query values and fragments", "  --fail-on-regression   fail when --baseline reports a regression", "  --fail-on-baseline-change  fail when --baseline gains, loses or fixes requests", "  --retries N, --retry N retry failed requests up to N times", "  --retry-delay SECONDS  delay between retries (default 0)", "  --concurrency N, --workers N  bound the request batch size (default 1)", "  --max-requests N       run at most N selected requests", "  --filter TEXT          only run requests matching name or URL", "  --tag TAG              only run requests with this tag", "  --fail-fast            stop after the first failing request", "  --fail-empty           fail when no requests are selected", "  --dry-run              list the execution plan without requests", "  --list                 list suite requests without running", "  --quiet                print only the final result line", "  --version, -V          show the version", "  --help, -h             show this help", "", "Suite files are JSON objects with a name and a requests list.", "Each request has name, method, url, body, tags, retries, retry_delay", "and assertions fields.", "Assertion paths may be body, json, json.items[0].name or body.length.", "Operators include equals, not equals, contains, starts with, ends with,", "matches, not matches, in, not in, greater than, less than, length equals,", "empty, exists, type is and json equals.", "", "The Redblue network API returns only the response body, so status codes", "and headers cannot be inspected; see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."]
         give back join(us_lines, "\n")
     end
     to parse_count(pc_value, pc_name, pc_min, pc_max)
@@ -76,7 +80,7 @@ module ApiTester
         give back no
     end
     to parse_arguments(pa_arguments)
-        set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, history_limit: 200, history_limit_set: no, repair_history: no, history_summary: no, baseline: nothing, update_baseline: no, redact_urls: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, fail_empty: no, dry_run: no, filter: "", tag: "", max_requests: 0, list: no, quiet: no, error: nothing}
+        set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, history_limit: 200, history_limit_set: no, repair_history: no, history_summary: no, baseline: nothing, update_baseline: no, fail_on_regression: no, fail_on_baseline_change: no, redact_urls: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, fail_empty: no, dry_run: no, filter: "", tag: "", max_requests: 0, list: no, quiet: no, error: nothing}
         set pa_assertions to []
         set pa_i to 0
         set pa_end_options to no
@@ -114,6 +118,12 @@ module ApiTester
                 set pa_i to pa_i + 1
             else if pa_arg is "--fail-empty" or pa_arg is "--fail-on-empty" then
                 set pa_result.fail_empty to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--fail-on-regression" or pa_arg is "--fail-regressions" then
+                set pa_result.fail_on_regression to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--fail-on-baseline-change" or pa_arg is "--strict-baseline" then
+                set pa_result.fail_on_baseline_change to yes
                 set pa_i to pa_i + 1
             else if pa_arg is "--repair-history" then
                 set pa_result.repair_history to yes
@@ -390,6 +400,14 @@ module ApiTester
             set pa_result.error to "--repair-history needs --history."
             give back pa_result
         end
+        if pa_result.fail_on_regression is yes and pa_result.baseline is nothing then
+            set pa_result.error to "--fail-on-regression needs --baseline."
+            give back pa_result
+        end
+        if pa_result.fail_on_baseline_change is yes and pa_result.baseline is nothing then
+            set pa_result.error to "--fail-on-baseline-change needs --baseline."
+            give back pa_result
+        end
         if pa_result.history_limit_set is yes and pa_result.history is nothing then
             set pa_result.error to "--history-limit needs --history."
             give back pa_result
@@ -420,7 +438,11 @@ module ApiTester
                 give back pa_result
             end
         end
-        if pa_result.suite_path is nothing and pa_result.url is nothing and pa_result.history_summary is no then
+        set pa_repair_only to no
+        if pa_result.repair_history is yes and pa_result.history is not nothing and pa_result.suite_path is nothing and pa_result.url is nothing and pa_result.history_summary is no then
+            set pa_repair_only to yes
+        end
+        if pa_result.suite_path is nothing and pa_result.url is nothing and pa_result.history_summary is no and pa_repair_only is no then
             set pa_result.error to "provide a suite file or --url."
             give back pa_result
         end
@@ -568,7 +590,22 @@ module ApiTester
                 set rc_result.error to rc_history_loaded.error
                 give back rc_result
             end
-            set rc_summary to ApiState.history_summary(rc_history_loaded.entries)
+            set rc_summary_entries to rc_history_loaded.entries
+            set rc_summary_total to length(rc_summary_entries)
+            set rc_summary_limit to 0
+            if rc_parsed.history_limit_set is yes then
+                set rc_summary_limit to rc_parsed.history_limit
+                if length(rc_summary_entries) > rc_summary_limit then
+                    set rc_summary_entries to ApiState.as_list_slice(rc_summary_entries, length(rc_summary_entries) - rc_summary_limit, rc_summary_limit)
+                end
+            end
+            set rc_summary to ApiState.history_summary(rc_summary_entries)
+            set rc_summary.total_entries to rc_summary_total
+            set rc_summary.summarized_entries to length(rc_summary_entries)
+            set rc_summary.limit to rc_summary_limit
+            if rc_parsed.redact_urls is yes then
+                set rc_summary to ApiState.redact_history_summary(rc_summary)
+            end
             set rc_result.ok to yes
             set rc_result.action to "history"
             set rc_result.history_path to rc_parsed.history
@@ -577,6 +614,24 @@ module ApiTester
                 set rc_result.text to json.stringify(rc_summary)
             else
                 set rc_result.text to ApiFormat.format_history_summary(rc_summary)
+            end
+            give back rc_result
+        end
+        if rc_parsed.repair_history is yes and rc_parsed.suite_path is nothing and rc_parsed.url is nothing and rc_parsed.history_summary is no then
+            set rc_repair_only to ApiState.repair_history(rc_parsed.history)
+            set rc_result.history_repair to rc_repair_only
+            set rc_result.history_path to rc_parsed.history
+            if rc_repair_only.ok is no then
+                set rc_result.error to rc_repair_only.error
+                give back rc_result
+            end
+            set rc_result.history_repaired to rc_repair_only.repaired
+            set rc_result.ok to yes
+            set rc_result.action to "repair-history"
+            if rc_parsed.format is "json" then
+                set rc_result.text to json.stringify(rc_repair_only)
+            else
+                set rc_result.text to "History repaired: " + to_text(rc_repair_only.valid) + " valid entries, " + to_text(rc_repair_only.repaired) + " removed"
             end
             give back rc_result
         end
@@ -599,7 +654,11 @@ module ApiTester
             if rc_parsed.redact_urls is yes then
                 set rc_list_suite to ApiState.redact_suite(rc_suite)
             end
-            set rc_result.text to ApiFormat.format_list(rc_list_suite)
+            if rc_parsed.format is "json" then
+                set rc_result.text to json.stringify(rc_list_suite)
+            else
+                set rc_result.text to ApiFormat.format_list(rc_list_suite)
+            end
             give back rc_result
         end
         set rc_baseline_report to nothing
@@ -695,6 +754,14 @@ module ApiTester
             set rc_result.error to join(rc_persist_errors, " ")
         else
             set rc_result.ok to rc_report.ok
+            if rc_parsed.fail_on_regression is yes and rc_result.regressed is yes then
+                set rc_result.ok to no
+            end
+            if rc_parsed.fail_on_baseline_change is yes and rc_result.comparison is not nothing then
+                if rc_result.comparison.ok is yes and rc_result.comparison.changed is yes then
+                    set rc_result.ok to no
+                end
+            end
         end
         give back rc_result
     end
@@ -702,13 +769,13 @@ module ApiTester
         import ApiState
         set ma_result to run_cli(ma_arguments, live_transport, sleep_for)
         for each ma_warning in ma_result.warnings
-            console.error("Warning: " + to_text(ma_warning))
+            console.error("Warning: " + diagnostic_text(ma_warning))
         end
         if ma_result.text is not nothing then
             say ma_result.text
         end
         if ma_result.error is not nothing then
-            console.error("Error: " + to_text(ma_result.error))
+            console.error("Error: " + diagnostic_text(ma_result.error))
             console.error(usage())
         end
         give back nothing

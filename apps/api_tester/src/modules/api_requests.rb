@@ -3,6 +3,8 @@ module ApiRequests
     constant MAX_REQUEST_RETRY_DELAY to 60
     constant MAX_SUITE_FILE_BYTES to 8388608
     constant MAX_SUITE_REQUESTS to 100000
+    constant MAX_RESPONSE_BYTES to 1048576
+    constant MAX_RESPONSE_CHARS to 262144
     to code_unit(code_value)
         if is_number(code_value) is no then
             give back 0
@@ -531,6 +533,15 @@ module ApiRequests
             give back {ok: no, body: "", error: to_text(dt_error)}
         end
     end
+    to bounded_response_body(brb_body)
+        set brb_text to to_text(brb_body)
+        set brb_bytes to length(bytes.from_text(brb_text))
+        if brb_bytes <= MAX_RESPONSE_BYTES then
+            give back brb_text
+        end
+        set brb_kept to text.slice(brb_text, 0, MAX_RESPONSE_CHARS)
+        give back brb_kept + "\n[api_tester: response truncated; kept " + to_text(length(bytes.from_text(brb_kept))) + " of " + to_text(brb_bytes) + " bytes]"
+    end
     to execute(ex_request, ex_transport)
         set ex_result to nothing
         try
@@ -539,7 +550,7 @@ module ApiRequests
             give back {ok: no, request: ex_request, body: "", error: to_text(ex_error)}
         end
         if is_text(ex_result) then
-            give back {ok: yes, request: ex_request, body: ex_result, error: nothing}
+            give back {ok: yes, request: ex_request, body: bounded_response_body(ex_result), error: nothing}
         end
         if is_record(ex_result) is no then
             give back {ok: no, request: ex_request, body: "", error: "transport must return text or a response object"}
@@ -550,7 +561,7 @@ module ApiRequests
         end
         set ex_body to ""
         if ex_result.body is not nothing then
-            set ex_body to to_text(ex_result.body)
+            set ex_body to bounded_response_body(ex_result.body)
         end
         give back {ok: ex_ok, request: ex_request, body: ex_body, error: ex_result.error}
     end

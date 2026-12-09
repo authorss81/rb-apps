@@ -163,3 +163,121 @@ test "requests: suite prefilter metadata is honoured by the runner"
     expect report.filtered_out to be 2
     expect report.total_requests to be 1
 end
+test "history summary redacts URLs and request ids"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_review_summary_redact.jsonl"
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set secret_url to "http://alice:topsecret@example.test/x?token=topsecret"
+    set entry to ApiState.history_entry({name: "GET " + secret_url, ok: yes, requests: [{id: "GET " + secret_url, name: "GET " + secret_url, request: {url: secret_url}, response: {ok: yes, body: ""}, assertions: []}]}, 1)
+    files.write(path, ApiState.encode_history_line(entry) + "\n")
+    set summary to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-summary", "--format", "json", "--redact-urls"])
+    expect summary.ok to be yes
+    expect contains(summary.text, "topsecret") to be no
+    expect contains(summary.text, "REDACTED") to be yes
+    set safe to ApiState.redact_report({name: "safe", requests: [{id: "GET " + secret_url, name: "safe", request: {url: secret_url}}]})
+    expect contains(safe.requests[0].id, "topsecret") to be no
+    for each item in [path, path + ".bak", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "format: pretty output stops at the output cap"
+    import ApiFormat
+    set hostile to "{\"a\":["
+    set index to 0
+    while index < 120
+        set hostile to hostile + "["
+        set index to index + 1
+    end
+    set index to 0
+    while index < 2000
+        set hostile to hostile + "0,"
+        set index to index + 1
+    end
+    set hostile to hostile + "0"
+    set index to 0
+    while index < 121
+        set hostile to hostile + "]"
+        set index to index + 1
+    end
+    set hostile to hostile + "}"
+    set pretty to ApiFormat.pretty_text(hostile, 0)
+    expect pretty to be hostile
+    expect length(bytes.from_text(pretty)) <= 262144 to be yes
+end
+test "requests and reports reject oversized bodies"
+    import ApiRequests
+    import ApiState
+    import ApiTesterFixtures
+    set request to ApiRequests.parse_request({url: "http://example.test/big"}, 1).request
+    set response to ApiTesterFixtures.execute_big_response(request)
+    expect response.ok to be yes
+    expect contains(response.body, "response truncated") to be yes
+    expect length(bytes.from_text(response.body)) <= 1048576 to be yes
+    set path to "tests/.at_review_too_large_report.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set chunks to []
+    set chunk_index to 0
+    while chunk_index < 9
+        append("chunks", text.pad("", 1000000, "x"))
+        set chunk_index to chunk_index + 1
+    end
+    set report to {name: "big", requests: [{name: "big", request: {method: "GET", url: "http://example.test/big"}, response: {ok: yes, body: join(chunks, "")}, assertions: [], passed: 0, failed: 0, ok: yes}], total_requests: 1, passed_requests: 1, failed_requests: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, ok: yes}
+    set written to ApiState.write_report(path, report, "json")
+    expect written.ok to be no
+    expect contains(written.error, "too large") to be yes
+    expect files.exists(path) to be no
+end
+test "history repair compacts recovered over-limit backups"
+    import ApiState
+    set path to "tests/.at_review_repair_over_limit.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set lines to []
+    set index to 0
+    while index < 10001
+        append("lines", ApiState.encode_history_line({version: 1, epoch: index, name: "e", ok: yes, requests: []}))
+        set index to index + 1
+    end
+    files.write(backup, join(lines, "\n") + "\n")
+    set repaired to ApiState.repair_history(path)
+    expect repaired.ok to be yes
+    set loaded to ApiState.load_history(path)
+    expect loaded.ok to be yes
+    expect loaded.valid <= 10000 to be yes
+    for each item in [path, backup, path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+test "state: unique sidecars avoid existing candidates"
+    import ApiState
+    set base to "tests/.at_review_sidecar"
+    set first to ApiState.unique_sidecar(base, "same")
+    expect first is not "" to be yes
+    files.write(first, "occupied")
+    set second to ApiState.unique_sidecar(base, "same")
+    expect second is not "" to be yes
+    expect second is not first to be yes
+    expect files.exists(second) to be no
+    files.delete(first)
+end
+test "cli diagnostics strip control characters"
+    import ApiTester
+    set safe to ApiTester.diagnostic_text("bad" + bytes.text([27]) + "[2J" + bytes.text([0]))
+    expect contains(safe, bytes.text([27])) to be no
+    expect contains(safe, bytes.text([0])) to be no
+end

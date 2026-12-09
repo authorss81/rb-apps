@@ -39,6 +39,13 @@ module ApiTesterFixtures
         import ApiRequests
         give back ApiRequests.execute(fx_request, weird_transport)
     end
+    to big_response_transport(fx_request)
+        give back {ok: yes, body: join([text.pad("", 1000000, "x"), text.pad("", 200000, "x")], ""), error: nothing}
+    end
+    to execute_big_response(fx_request)
+        import ApiRequests
+        give back ApiRequests.execute(fx_request, big_response_transport)
+    end
     to run_suite_sample(fx_suite)
         import ApiTester
         give back ApiTester.run_suite(fx_suite, sample_transport)

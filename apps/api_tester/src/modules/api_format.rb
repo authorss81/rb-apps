@@ -25,10 +25,12 @@ module ApiFormat
         set pt_in_string to no
         set pt_escaped to no
         set pt_i to 0
+        set pt_out_chars to 0
         while pt_i < length(pt_text)
             set pt_char to text.slice(pt_text, pt_i, 1)
             if pt_in_string is yes then
                 append("pt_parts", pt_char)
+                set pt_out_chars to pt_out_chars + 1
                 if pt_escaped is yes then
                     set pt_escaped to no
                 else if pt_char is "\\" then
@@ -39,8 +41,10 @@ module ApiFormat
             else if pt_char is "\"" then
                 set pt_in_string to yes
                 append("pt_parts", pt_char)
+                set pt_out_chars to pt_out_chars + 1
             else if pt_char is "{" or pt_char is "[" then
                 append("pt_parts", pt_char)
+                set pt_out_chars to pt_out_chars + 1
                 set pt_depth to pt_depth + 1
                 if pt_depth > MAX_PRETTY_DEPTH then
                     give back pt_text
@@ -51,26 +55,35 @@ module ApiFormat
                 end
                 if pt_char is "{" and pt_next is "}" or pt_char is "[" and pt_next is "]" then
                     append("pt_parts", pt_next)
+                    set pt_out_chars to pt_out_chars + 1
                     set pt_depth to pt_depth - 1
                     set pt_i to pt_i + 1
                 else
                     append("pt_parts", "\n")
                     append("pt_parts", indent_text(pt_depth))
+                    set pt_out_chars to pt_out_chars + 1 + pt_depth * 2
                 end
             else if pt_char is "}" or pt_char is "]" then
                 set pt_depth to pt_depth - 1
                 append("pt_parts", "\n")
                 append("pt_parts", indent_text(pt_depth))
                 append("pt_parts", pt_char)
+                set pt_out_chars to pt_out_chars + 2 + pt_depth * 2
             else if pt_char is "," then
                 append("pt_parts", ",\n")
                 append("pt_parts", indent_text(pt_depth))
+                set pt_out_chars to pt_out_chars + 2 + pt_depth * 2
             else if pt_char is ":" then
                 append("pt_parts", ": ")
+                set pt_out_chars to pt_out_chars + 2
             else if pt_char is " " or pt_char is "\t" or pt_char is "\n" or pt_char is "\r" then
                 set pt_parts to pt_parts
             else
                 append("pt_parts", pt_char)
+                set pt_out_chars to pt_out_chars + 1
+            end
+            if pt_out_chars > MAX_PRETTY_BYTES then
+                give back pt_text
             end
             set pt_i to pt_i + 1
         end
@@ -441,6 +454,11 @@ module ApiFormat
     to format_history_summary(fh_summary)
         set fh_flaky to af_record_get(fh_summary, "flaky", [])
         set fh_lines to ["History: " + to_text(af_record_get(fh_summary, "runs", 0)) + " runs, " + to_text(af_record_get(fh_summary, "passed_runs", 0)) + " passed, " + to_text(af_record_get(fh_summary, "failed_runs", 0)) + " failed, " + to_text(af_record_get(fh_summary, "pass_rate", 0)) + "% pass rate"]
+        set fh_total to to_text(af_record_get(fh_summary, "total_entries", 0))
+        set fh_window to to_text(af_record_get(fh_summary, "summarized_entries", 0))
+        if fh_total is not fh_window then
+            set fh_lines to push(fh_lines, "Window: newest " + fh_window + " of " + fh_total + " entries")
+        end
         if is_list(fh_flaky) and length(fh_flaky) > 0 then
             set fh_lines to push(fh_lines, "Flaky: " + sanitize_text(join(fh_flaky, ", ")))
         end

@@ -68,3 +68,25 @@ constant-time checksum comparison, run-scoped deterministic flaky detection,
 strict text request ids, and `--history-summary --repair-history` repair before
 reporting. These use only existing Redblue APIs and added no new
 `[BLOCKED_BY_CORE]` entries; the API-003 through API-011 limits remain.
+
+The Slice 3 persistence pass added standalone `--repair-history` execution,
+JSON `--list` output with the existing redaction path, `--history-summary
+--history-limit` windowing plus attempt/retry/dry-run/regression statistics,
+strict baseline policies (`--fail-on-regression`, `--fail-on-baseline-change`,
+and `--strict-baseline`), and history backup recovery that restores a missing or
+completely corrupt primary from `.bak` before an append or repair. These use
+only existing Redblue text, record, list, JSON, hashing, time, and file APIs and
+added no new `[BLOCKED_BY_CORE]` entries. The durability, concurrency, locking,
+canonical-file-identity, numeric-precision, pre-read-size, process-liveness, and
+exit-status limits recorded as API-003 through API-011 still apply.
+
+The adversarial review round added summary-aware URL/id redaction, sanitized
+CLI warning/error diagnostics, output-side pretty-print bounds, a 1 MiB
+response-body cap with explicit truncation markers, 8 MiB report/baseline write
+guards, bounded recovery/repair for over-limit history backups, and
+content/path/time/PID-digest temporary and quarantine names that skip existing
+candidates. These use only existing Redblue text, list, record, JSON, hashing,
+time, regular-expression, and file APIs and add no new `[BLOCKED_BY_CORE]`
+entries. The check-then-write temporary-file race and symlink/hardlink identity
+limitations remain governed by API-003 and API-006; initial full-read allocation
+remains governed by API-009.
