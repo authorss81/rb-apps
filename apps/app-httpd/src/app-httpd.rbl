@@ -1,0 +1,7 @@
+// app-httpd canonical-Redblue entry point.
+//
+// The production implementation stays in src/app-httpd.rb so the existing
+// `.rb` entry and both module import links keep working. New runs should use
+// this `.rbl` entry, which delegates to the same implementation.
+import AppHttpd
+AppHttpd.main(sys.argv())

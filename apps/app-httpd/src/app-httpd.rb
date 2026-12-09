@@ -23,6 +23,19 @@ module AppHttpd
     constant DEFAULT_REQUEST_TIMEOUT to 30
     constant DEFAULT_MAX_REQUESTS to 100
     constant MAX_RANGES to 64
+    constant ACCESS_LOG_VERSION to 1
+    constant DEFAULT_ACCESS_LOG_LIMIT to 1048576
+    constant DEFAULT_ACCESS_LOG_BACKUPS to 2
+    constant DEFAULT_ACCESS_LOG_MAX_LINE to 8192
+    constant DEFAULT_ACCESS_LOG_MEMORY to 512
+    constant CONNECTION_STATE_VERSION to 1
+    constant MAX_CONNECTION_STATE_BYTES to 5242880
+    constant DEFAULT_SCHEDULER_CONCURRENCY to 4
+    constant DEFAULT_SCHEDULER_QUEUE to 1024
+    constant DEFAULT_SCHEDULER_ATTEMPTS to 2
+    constant DEFAULT_BREAKER_THRESHOLD to 5
+    constant DEFAULT_BREAKER_RESET to 30
+    constant DEFAULT_RECOVERY_ATTEMPTS to 2
 
     // ---- small text helpers -------------------------------------------------
 
@@ -2398,6 +2411,1356 @@ module AppHttpd
         }
     end
 
+    // ---- production hardening: persistence helpers -------------------------
+
+    to ah_record_get(arg_rec, arg_name, arg_default)
+        if not is_record(arg_rec) then
+            give back arg_default
+        end
+        for each arg_key in keys(arg_rec)
+            if arg_key is arg_name then
+                set arg_found to collections.field(arg_rec, arg_key)
+                if arg_found is not nothing then
+                    give back arg_found
+                end
+                give back arg_default
+            end
+        end
+        give back arg_default
+    end
+
+    to ah_list_concat(alc_left, alc_right)
+        set alc_out to []
+        for each alc_item in alc_left
+            set alc_out to push(alc_out, alc_item)
+        end
+        for each alc_item in alc_right
+            set alc_out to push(alc_out, alc_item)
+        end
+        give back alc_out
+    end
+
+    to ah_tail_list(atl_items, atl_limit)
+        set atl_limit_ok to atl_limit
+        if not is_number(atl_limit_ok) then
+            set atl_limit_ok to 0
+        end
+        if atl_limit_ok < 1 then
+            give back []
+        end
+        if length(atl_items) <= atl_limit_ok then
+            give back atl_items
+        end
+        give back skip(atl_items, length(atl_items) - atl_limit_ok)
+    end
+
+    to ah_remove_quiet(arq_path)
+        try
+            if files.exists(arq_path) is yes then
+                files.delete(arq_path)
+            end
+        catch error
+            give back no
+        end
+        give back yes
+    end
+
+    to ah_unique_temp_path(utp_base, utp_tag)
+        if not is_text(utp_base) then
+            give back ""
+        end
+        if trim(utp_base) is "" then
+            give back ""
+        end
+        set utp_now to time.now()
+        set utp_stamp to to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds) + "." + to_text(random())
+        set utp_candidate to utp_base + "." + to_text(utp_tag) + "." + utp_stamp
+        set utp_tries to 0
+        while files.exists(utp_candidate) is yes and utp_tries < 100
+            set utp_tries to utp_tries + 1
+            set utp_candidate to utp_base + "." + to_text(utp_tag) + "." + utp_stamp + "." + to_text(utp_tries)
+        end
+        if files.exists(utp_candidate) is yes then
+            give back ""
+        end
+        give back utp_candidate
+    end
+
+    to ah_read_text_ct(rct_path)
+        set rct_text to ""
+        try
+            set rct_text to files.read(rct_path)
+        catch error of Error rct_problem
+            give back {ok: no, text: "", message: rct_problem.message}
+        end
+        give back {ok: yes, text: rct_text, message: ""}
+    end
+
+    to ah_atomic_write(awt_path, awt_text)
+        if not is_text(awt_path) then
+            give back {ok: no, message: "no path given"}
+        end
+        if trim(awt_path) is "" then
+            give back {ok: no, message: "no path given"}
+        end
+        if not is_text(awt_text) then
+            give back {ok: no, message: "content is not text"}
+        end
+        set awt_temporary to ah_unique_temp_path(awt_path, "tmp")
+        if awt_temporary is "" then
+            give back {ok: no, message: "cannot choose a temporary path for " + awt_path}
+        end
+        try
+            files.write(awt_temporary, awt_text)
+            files.rename(awt_temporary, awt_path)
+        catch error of Error awt_problem
+            ah_remove_quiet(awt_temporary)
+            give back {ok: no, message: "cannot write " + awt_path + ": " + awt_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    // ---- production hardening: durable access journal ----------------------
+
+    to access_log_format_ok(alf_format)
+        if not is_text(alf_format) then
+            give back no
+        end
+        set alf_value to lowercase(trim(alf_format))
+        if alf_value is "json" or alf_value is "common" or alf_value is "combined" then
+            give back yes
+        end
+        give back no
+    end
+
+    to new_access_log(nal_options)
+        set nal_log to {
+            path: "",
+            enabled: no,
+            format: "json",
+            limit_bytes: DEFAULT_ACCESS_LOG_LIMIT,
+            backups: DEFAULT_ACCESS_LOG_BACKUPS,
+            max_line: DEFAULT_ACCESS_LOG_MAX_LINE,
+            max_memory: DEFAULT_ACCESS_LOG_MEMORY,
+            entries: [],
+            bytes: 0,
+            lines: 0,
+            dropped: 0,
+            invalid: 0,
+            rotations: 0,
+            loaded: no,
+            recovered: no,
+            errors: [],
+            last_error: ""
+        }
+        if is_record(nal_options) then
+            set nal_path to ah_record_get(nal_options, "path", "")
+            if is_text(nal_path) and trim(nal_path) is not "" then
+                set nal_log.path to nal_path
+                set nal_log.enabled to yes
+            end
+            set nal_format to ah_record_get(nal_options, "format", nal_log.format)
+            if access_log_format_ok(nal_format) is yes then
+                set nal_log.format to lowercase(trim(nal_format))
+            end
+            set nal_limit to ah_record_get(nal_options, "limit_bytes", nal_log.limit_bytes)
+            if is_number(nal_limit) and nal_limit >= 0 then
+                set nal_log.limit_bytes to floor(nal_limit)
+            end
+            set nal_backups to ah_record_get(nal_options, "backups", nal_log.backups)
+            if is_number(nal_backups) and nal_backups >= 0 then
+                set nal_log.backups to floor(nal_backups)
+            end
+            set nal_max_line to ah_record_get(nal_options, "max_line", nal_log.max_line)
+            if is_number(nal_max_line) and nal_max_line > 0 then
+                set nal_log.max_line to floor(nal_max_line)
+            end
+            set nal_max_memory to ah_record_get(nal_options, "max_memory", nal_log.max_memory)
+            if is_number(nal_max_memory) and nal_max_memory > 0 then
+                set nal_log.max_memory to floor(nal_max_memory)
+            end
+            set nal_enabled to ah_record_get(nal_options, "enabled", nothing)
+            if nal_enabled is yes or nal_enabled is no then
+                set nal_log.enabled to nal_enabled
+            end
+        end
+        give back nal_log
+    end
+
+    to access_log_sanitize(als_value)
+        if not is_text(als_value) then
+            give back ""
+        end
+        set als_text to text.replace(als_value, "\r", " ")
+        set als_text to text.replace(als_text, "\n", " ")
+        set als_text to text.replace(als_text, "\"", "'")
+        give back als_text
+    end
+
+    to access_log_field(alf_entry, alf_name, alf_default)
+        set alf_value to ah_record_get(alf_entry, alf_name, alf_default)
+        if alf_value is nothing then
+            give back alf_default
+        end
+        give back alf_value
+    end
+
+    to access_log_record(alr_request, alr_response, alr_options)
+        set alr_clock to time.now().seconds
+        if is_record(alr_options) then
+            set alr_clock_option to ah_record_get(alr_options, "clock", nothing)
+            if is_number(alr_clock_option) and alr_clock_option >= 0 then
+                set alr_clock to alr_clock_option
+            end
+        end
+        set alr_method to ""
+        set alr_target to ""
+        set alr_version to ""
+        set alr_host to ""
+        set alr_agent to ""
+        if is_record(alr_request) then
+            set alr_method to ah_record_get(alr_request, "method", "")
+            set alr_target to ah_record_get(alr_request, "target", "")
+            if not is_text(alr_target) or alr_target is "" then
+                set alr_target to ah_record_get(alr_request, "path", "/")
+                set alr_query to ah_record_get(alr_request, "query", "")
+                if is_text(alr_query) and alr_query is not "" then
+                    set alr_target to alr_target + "?" + alr_query
+                end
+            end
+            set alr_version to ah_record_get(alr_request, "version", "")
+            set alr_host to ah_record_get(alr_request, "host", "")
+            if is_list(alr_request.headers) then
+                set alr_host_header to header_get(alr_request.headers, "host")
+                if alr_host_header is not nothing then
+                    set alr_host to alr_host_header
+                end
+                set alr_agent_header to header_get(alr_request.headers, "user-agent")
+                if alr_agent_header is not nothing then
+                    set alr_agent to alr_agent_header
+                end
+            end
+        end
+        set alr_status to 0
+        set alr_bytes to 0
+        if is_record(alr_response) then
+            set alr_status_value to ah_record_get(alr_response, "status", 0)
+            if is_number(alr_status_value) then
+                set alr_status to floor(alr_status_value)
+            end
+            set alr_body to ah_record_get(alr_response, "body", "")
+            if is_text(alr_body) then
+                set alr_bytes to byte_length(alr_body)
+            end
+        end
+        set alr_remote to ""
+        set alr_request_id to ""
+        set alr_duration to 0
+        set alr_referer to ""
+        if is_record(alr_options) then
+            set alr_remote to ah_record_get(alr_options, "remote", "")
+            set alr_request_id to ah_record_get(alr_options, "request_id", "")
+            set alr_referer to ah_record_get(alr_options, "referer", "")
+            set alr_duration_value to ah_record_get(alr_options, "duration_ms", 0)
+            if is_number(alr_duration_value) and alr_duration_value >= 0 then
+                set alr_duration to floor(alr_duration_value)
+            end
+        end
+        give back {
+            version: ACCESS_LOG_VERSION,
+            ts: alr_clock,
+            method: to_text(alr_method),
+            target: to_text(alr_target),
+            http_version: to_text(alr_version),
+            status: alr_status,
+            bytes: alr_bytes,
+            duration_ms: alr_duration,
+            remote: to_text(alr_remote),
+            host: to_text(alr_host),
+            user_agent: to_text(alr_agent),
+            referer: to_text(alr_referer),
+            request_id: to_text(alr_request_id)
+        }
+    end
+
+    to access_log_line(all_entry, all_format)
+        set all_format_ok to "json"
+        if access_log_format_ok(all_format) is yes then
+            set all_format_ok to lowercase(trim(all_format))
+        end
+        if all_format_ok is "json" then
+            give back json.stringify(all_entry)
+        end
+        set all_ts to access_log_field(all_entry, "ts", 0)
+        if not is_number(all_ts) then
+            set all_ts to 0
+        end
+        set all_remote to access_log_sanitize(access_log_field(all_entry, "remote", ""))
+        if all_remote is "" then
+            set all_remote to "-"
+        end
+        set all_method to access_log_sanitize(access_log_field(all_entry, "method", ""))
+        set all_target to access_log_sanitize(access_log_field(all_entry, "target", ""))
+        set all_version to access_log_sanitize(access_log_field(all_entry, "http_version", ""))
+        set all_status to access_log_field(all_entry, "status", 0)
+        set all_bytes to access_log_field(all_entry, "bytes", 0)
+        set all_line to all_remote + " - - [" + time.format(all_ts, "%d/%b/%Y:%H:%M:%S +0000") + "] \"" + all_method + " " + all_target + " " + all_version + "\" " + to_text(all_status) + " " + to_text(all_bytes)
+        if all_format_ok is "combined" then
+            set all_referer to access_log_sanitize(access_log_field(all_entry, "referer", ""))
+            if all_referer is "" then
+                set all_referer to "-"
+            end
+            set all_agent to access_log_sanitize(access_log_field(all_entry, "user_agent", ""))
+            if all_agent is "" then
+                set all_agent to "-"
+            end
+            set all_line to all_line + " \"" + all_referer + "\" \"" + all_agent + "\""
+        end
+        give back all_line
+    end
+
+    to access_log_line_valid(alv_line, alv_format)
+        if not is_text(alv_line) then
+            give back no
+        end
+        if trim(alv_line) is "" then
+            give back no
+        end
+        if not access_log_format_ok(alv_format) then
+            give back no
+        end
+        if lowercase(trim(alv_format)) is not "json" then
+            give back yes
+        end
+        set alv_value to nothing
+        try
+            set alv_value to json.parse(alv_line)
+        catch error
+            give back no
+        end
+        give back is_record(alv_value)
+    end
+
+    to access_log_rotate(alt_log)
+        set alt_path to alt_log.path
+        if not is_text(alt_path) or trim(alt_path) is "" then
+            give back alt_log
+        end
+        if alt_log.backups <= 0 then
+            ah_remove_quiet(alt_path)
+            set alt_log.bytes to 0
+            set alt_log.lines to 0
+            set alt_log.rotations to alt_log.rotations + 1
+            give back alt_log
+        end
+        set alt_index to alt_log.backups
+        while alt_index >= 1
+            set alt_from to alt_path
+            if alt_index > 1 then
+                set alt_from to alt_path + "." + to_text(alt_index - 1)
+            end
+            set alt_to to alt_path + "." + to_text(alt_index)
+            if files.exists(alt_to) is yes then
+                ah_remove_quiet(alt_to)
+            end
+            if files.exists(alt_from) is yes then
+                try
+                    files.rename(alt_from, alt_to)
+                catch error
+                    set alt_log.last_error to "cannot rotate " + alt_from
+                end
+            end
+            set alt_index to alt_index - 1
+        end
+        set alt_log.bytes to 0
+        set alt_log.lines to 0
+        set alt_log.rotations to alt_log.rotations + 1
+        give back alt_log
+    end
+
+    to access_log_append(ala_log, ala_entry)
+        set ala_updated to ala_log
+        set ala_line to access_log_line(ala_entry, ala_updated.format)
+        if byte_length(ala_line) > ala_updated.max_line then
+            set ala_updated.dropped to ala_updated.dropped + 1
+            set ala_updated.last_error to "access log line exceeds max_line"
+            set ala_updated.errors to ah_tail_list(push(ala_updated.errors, "access log line exceeds max_line"), 32)
+            give back {ok: no, log: ala_updated, message: "access log line exceeds max_line"}
+        end
+        set ala_memory to push(ala_updated.entries, ala_entry)
+        set ala_updated.entries to ah_tail_list(ala_memory, ala_updated.max_memory)
+        if ala_updated.enabled is no or not is_text(ala_updated.path) or trim(ala_updated.path) is "" then
+            set ala_updated.lines to ala_updated.lines + 1
+            give back {ok: yes, log: ala_updated, message: ""}
+        end
+        if ala_updated.bytes is 0 and files.exists(ala_updated.path) is yes then
+            set ala_existing to ah_read_text_ct(ala_updated.path)
+            if ala_existing.ok is yes then
+                set ala_updated.bytes to byte_length(ala_existing.text)
+                set ala_updated.lines to 0
+                for each ala_existing_line in text.split(ala_existing.text, "\n")
+                    if trim(ala_existing_line) is not "" then
+                        set ala_updated.lines to ala_updated.lines + 1
+                    end
+                end
+            end
+        end
+        if ala_updated.limit_bytes > 0 and ala_updated.bytes > 0 then
+            if ala_updated.bytes + byte_length(ala_line) + 1 > ala_updated.limit_bytes then
+                set ala_updated to access_log_rotate(ala_updated)
+            end
+        end
+        try
+            if files.exists(ala_updated.path) is yes then
+                files.append(ala_updated.path, ala_line + "\n")
+            else
+                files.write(ala_updated.path, ala_line + "\n")
+            end
+        catch error of Error ala_problem
+            set ala_updated.dropped to ala_updated.dropped + 1
+            set ala_updated.last_error to "cannot append access log: " + ala_problem.message
+            set ala_updated.errors to ah_tail_list(push(ala_updated.errors, ala_updated.last_error), 32)
+            give back {ok: no, log: ala_updated, message: ala_updated.last_error}
+        end
+        set ala_updated.bytes to ala_updated.bytes + byte_length(ala_line) + 1
+        set ala_updated.lines to ala_updated.lines + 1
+        give back {ok: yes, log: ala_updated, message: ""}
+    end
+
+    to access_log_load(all_path, all_options)
+        set all_log to new_access_log(all_options)
+        if not is_text(all_path) or trim(all_path) is "" then
+            set all_log.enabled to no
+            give back {ok: yes, log: all_log, recovered: no, message: ""}
+        end
+        set all_log.path to all_path
+        set all_log.enabled to yes
+        set all_source to all_path
+        set all_recovered to no
+        if files.exists(all_path) is no then
+            set all_backup to all_path + ".1"
+            if files.exists(all_backup) is yes then
+                set all_source to all_backup
+                set all_recovered to yes
+            end
+        end
+        if files.exists(all_source) is no then
+            set all_log.loaded to yes
+            give back {ok: yes, log: all_log, recovered: no, message: ""}
+        end
+        set all_read to ah_read_text_ct(all_source)
+        if all_read.ok is no then
+            set all_log.last_error to all_read.message
+            give back {ok: no, log: all_log, recovered: no, message: all_read.message}
+        end
+        if all_recovered is yes then
+            set all_restore to ah_atomic_write(all_path, all_read.text)
+            if all_restore.ok is no then
+                set all_log.last_error to all_restore.message
+            end
+        end
+        set all_log.bytes to byte_length(all_read.text)
+        set all_stored to []
+        set all_valid to 0
+        set all_invalid to 0
+        set all_total to 0
+        for each all_line in text.split(all_read.text, "\n")
+            if trim(all_line) is not "" then
+                set all_total to all_total + 1
+                if byte_length(all_line) > all_log.max_line then
+                    set all_invalid to all_invalid + 1
+                else if access_log_line_valid(all_line, all_log.format) is no then
+                    set all_invalid to all_invalid + 1
+                else
+                    set all_valid to all_valid + 1
+                    set all_entry to {text: all_line}
+                    if all_log.format is "json" then
+                        try
+                            set all_entry to json.parse(all_line)
+                        catch error
+                            set all_entry to {text: all_line}
+                        end
+                    end
+                    set all_stored to push(all_stored, all_entry)
+                end
+            end
+        end
+        set all_log.entries to ah_tail_list(all_stored, all_log.max_memory)
+        set all_log.lines to all_total
+        set all_log.invalid to all_invalid
+        set all_log.recovered to all_recovered
+        set all_log.loaded to yes
+        give back {ok: yes, log: all_log, recovered: all_recovered, message: ""}
+    end
+
+    to access_log_verify(alv_path, alv_options)
+        if not is_text(alv_path) or trim(alv_path) is "" then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: "no access log path given"}
+        end
+        if files.exists(alv_path) is no then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: "access log not found: " + alv_path}
+        end
+        set alv_log to new_access_log(alv_options)
+        set alv_read to ah_read_text_ct(alv_path)
+        if alv_read.ok is no then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: alv_read.message}
+        end
+        set alv_valid to 0
+        set alv_invalid to 0
+        set alv_total to 0
+        for each alv_line in text.split(alv_read.text, "\n")
+            if trim(alv_line) is not "" then
+                set alv_total to alv_total + 1
+                if byte_length(alv_line) > alv_log.max_line then
+                    set alv_invalid to alv_invalid + 1
+                else if access_log_line_valid(alv_line, alv_log.format) is no then
+                    set alv_invalid to alv_invalid + 1
+                else
+                    set alv_valid to alv_valid + 1
+                end
+            end
+        end
+        give back {ok: alv_invalid is 0, valid: alv_valid, invalid: alv_invalid, total: alv_total, bytes: byte_length(alv_read.text), message: ""}
+    end
+
+    to access_log_repair(alr_path, alr_options)
+        if not is_text(alr_path) or trim(alr_path) is "" then
+            give back {ok: no, valid: 0, dropped: 0, message: "no access log path given"}
+        end
+        set alr_source to alr_path
+        if files.exists(alr_path) is no then
+            if files.exists(alr_path + ".1") is yes then
+                set alr_source to alr_path + ".1"
+            else
+                give back {ok: no, valid: 0, dropped: 0, message: "access log not found: " + alr_path}
+            end
+        end
+        set alr_log to new_access_log(alr_options)
+        set alr_read to ah_read_text_ct(alr_source)
+        if alr_read.ok is no then
+            give back {ok: no, valid: 0, dropped: 0, message: alr_read.message}
+        end
+        if files.exists(alr_path) is yes then
+            set alr_backup_read to ah_read_text_ct(alr_path)
+            if alr_backup_read.ok is yes then
+                ah_atomic_write(alr_path + ".bak", alr_backup_read.text)
+            end
+        end
+        set alr_valid_lines to []
+        set alr_valid to 0
+        set alr_dropped to 0
+        for each alr_line in text.split(alr_read.text, "\n")
+            if trim(alr_line) is not "" then
+                if byte_length(alr_line) > alr_log.max_line then
+                    set alr_dropped to alr_dropped + 1
+                else if access_log_line_valid(alr_line, alr_log.format) is no then
+                    set alr_dropped to alr_dropped + 1
+                else
+                    set alr_valid to alr_valid + 1
+                    set alr_valid_lines to push(alr_valid_lines, alr_line)
+                end
+            end
+        end
+        set alr_content to ""
+        if length(alr_valid_lines) > 0 then
+            set alr_content to join(alr_valid_lines, "\n") + "\n"
+        end
+        set alr_write to ah_atomic_write(alr_path, alr_content)
+        if alr_write.ok is no then
+            give back {ok: no, valid: alr_valid, dropped: alr_dropped, message: alr_write.message}
+        end
+        give back {ok: yes, valid: alr_valid, dropped: alr_dropped, message: ""}
+    end
+
+    to access_log_stats(als_log)
+        give back {
+            path: als_log.path,
+            enabled: als_log.enabled,
+            format: als_log.format,
+            lines: als_log.lines,
+            bytes: als_log.bytes,
+            dropped: als_log.dropped,
+            invalid: als_log.invalid,
+            rotations: als_log.rotations,
+            loaded: als_log.loaded,
+            recovered: als_log.recovered
+        }
+    end
+
+    // ---- production hardening: persisted connection sessions ----------------
+
+    to connection_snapshot(css_conn)
+        set css_errors to []
+        if is_record(css_conn) and is_list(css_conn.errors) then
+            set css_errors to ah_tail_list(css_conn.errors, 32)
+        end
+        set css_buffer to ""
+        if is_record(css_conn) and is_text(css_conn.buffer) then
+            set css_buffer to css_conn.buffer
+        end
+        give back {
+            version: CONNECTION_STATE_VERSION,
+            app: SERVER_NAME,
+            app_version: SERVER_VERSION,
+            buffer: css_buffer,
+            closed: ah_record_get(css_conn, "closed", no),
+            keep_alive: ah_record_get(css_conn, "keep_alive", yes),
+            requests: ah_record_get(css_conn, "requests", 0),
+            max_requests: ah_record_get(css_conn, "max_requests", DEFAULT_MAX_REQUESTS),
+            idle_timeout: ah_record_get(css_conn, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
+            request_timeout: ah_record_get(css_conn, "request_timeout", DEFAULT_REQUEST_TIMEOUT),
+            max_header_bytes: ah_record_get(css_conn, "max_header_bytes", DEFAULT_MAX_HEADER_BYTES),
+            max_body_bytes: ah_record_get(css_conn, "max_body_bytes", DEFAULT_MAX_BODY_BYTES),
+            clock: ah_record_get(css_conn, "clock", 0),
+            last_activity: ah_record_get(css_conn, "last_activity", 0),
+            request_started: ah_record_get(css_conn, "request_started", 0),
+            timed_out: ah_record_get(css_conn, "timed_out", no),
+            timeout_reason: ah_record_get(css_conn, "timeout_reason", ""),
+            errors: css_errors
+        }
+    end
+
+    to connection_restore(crs_snapshot, crs_options)
+        if not is_record(crs_snapshot) then
+            give back {ok: no, connection: new_connection(crs_options), message: "connection snapshot is not a record"}
+        end
+        set crs_version to ah_record_get(crs_snapshot, "version", 0)
+        if crs_version is not CONNECTION_STATE_VERSION then
+            give back {ok: no, connection: new_connection(crs_options), message: "unsupported connection snapshot version"}
+        end
+        set crs_buffer to ah_record_get(crs_snapshot, "buffer", "")
+        if not is_text(crs_buffer) then
+            give back {ok: no, connection: new_connection(crs_options), message: "connection buffer is not text"}
+        end
+        set crs_conn to new_connection({
+            max_requests: ah_record_get(crs_snapshot, "max_requests", DEFAULT_MAX_REQUESTS),
+            idle_timeout: ah_record_get(crs_snapshot, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
+            request_timeout: ah_record_get(crs_snapshot, "request_timeout", DEFAULT_REQUEST_TIMEOUT),
+            max_header_bytes: ah_record_get(crs_snapshot, "max_header_bytes", DEFAULT_MAX_HEADER_BYTES),
+            max_body_bytes: ah_record_get(crs_snapshot, "max_body_bytes", DEFAULT_MAX_BODY_BYTES),
+            clock: ah_record_get(crs_snapshot, "clock", 0)
+        })
+        set crs_conn.buffer to crs_buffer
+        set crs_conn.closed to ah_record_get(crs_snapshot, "closed", no)
+        set crs_conn.keep_alive to ah_record_get(crs_snapshot, "keep_alive", yes)
+        set crs_requests to ah_record_get(crs_snapshot, "requests", 0)
+        if is_number(crs_requests) and crs_requests >= 0 then
+            set crs_conn.requests to floor(crs_requests)
+        end
+        set crs_last to ah_record_get(crs_snapshot, "last_activity", crs_conn.clock)
+        if is_number(crs_last) and crs_last >= 0 then
+            set crs_conn.last_activity to crs_last
+        end
+        set crs_started to ah_record_get(crs_snapshot, "request_started", crs_conn.clock)
+        if is_number(crs_started) and crs_started >= 0 then
+            set crs_conn.request_started to crs_started
+        end
+        set crs_conn.timed_out to ah_record_get(crs_snapshot, "timed_out", no)
+        set crs_reason to ah_record_get(crs_snapshot, "timeout_reason", "")
+        if is_text(crs_reason) then
+            set crs_conn.timeout_reason to crs_reason
+        end
+        set crs_errors to ah_record_get(crs_snapshot, "errors", [])
+        if is_list(crs_errors) then
+            set crs_clean_errors to []
+            for each crs_error in crs_errors
+                if is_text(crs_error) then
+                    set crs_clean_errors to push(crs_clean_errors, crs_error)
+                end
+            end
+            set crs_conn.errors to ah_tail_list(crs_clean_errors, 32)
+        end
+        give back {ok: yes, connection: crs_conn, message: ""}
+    end
+
+    to connection_state_envelope(cse_conn)
+        set cse_payload_text to json.stringify(connection_snapshot(cse_conn))
+        give back {version: CONNECTION_STATE_VERSION, checksum: hash.sha256(cse_payload_text), payload: cse_payload_text}
+    end
+
+    to parse_connection_state(pcs_text)
+        set pcs_value to nothing
+        try
+            set pcs_value to json.parse(trim(pcs_text))
+        catch error
+            give back {ok: no, connection: new_connection({}), message: "connection state is not valid JSON"}
+        end
+        if not is_record(pcs_value) then
+            give back {ok: no, connection: new_connection({}), message: "connection state is not an object"}
+        end
+        set pcs_version to ah_record_get(pcs_value, "version", 0)
+        if pcs_version is not CONNECTION_STATE_VERSION then
+            give back {ok: no, connection: new_connection({}), message: "unsupported connection state version"}
+        end
+        set pcs_payload_text to ah_record_get(pcs_value, "payload", nothing)
+        if not is_text(pcs_payload_text) then
+            give back {ok: no, connection: new_connection({}), message: "connection state has no payload"}
+        end
+        set pcs_checksum to ah_record_get(pcs_value, "checksum", "")
+        if not is_text(pcs_checksum) or pcs_checksum is "" then
+            give back {ok: no, connection: new_connection({}), message: "connection state has no checksum"}
+        end
+        if hash.sha256(pcs_payload_text) is not pcs_checksum then
+            give back {ok: no, connection: new_connection({}), message: "connection state checksum does not match"}
+        end
+        set pcs_payload to nothing
+        try
+            set pcs_payload to json.parse(pcs_payload_text)
+        catch error
+            give back {ok: no, connection: new_connection({}), message: "connection state payload is not valid JSON"}
+        end
+        give back connection_restore(pcs_payload, {})
+    end
+
+    to load_connection_state(lcs_path)
+        if not is_text(lcs_path) or trim(lcs_path) is "" then
+            give back {ok: no, connection: new_connection({}), recovered: no, message: "no connection state path given"}
+        end
+        if files.exists(lcs_path) is yes then
+            set lcs_read to ah_read_text_ct(lcs_path)
+            if lcs_read.ok is yes then
+                set lcs_primary to parse_connection_state(lcs_read.text)
+                if lcs_primary.ok is yes then
+                    give back {ok: yes, connection: lcs_primary.connection, recovered: no, message: ""}
+                end
+            end
+        end
+        set lcs_backup_path to lcs_path + ".bak"
+        if files.exists(lcs_backup_path) is no then
+            give back {ok: no, connection: new_connection({}), recovered: no, message: "connection state not found: " + lcs_path}
+        end
+        set lcs_backup_read to ah_read_text_ct(lcs_backup_path)
+        if lcs_backup_read.ok is no then
+            give back {ok: no, connection: new_connection({}), recovered: no, message: lcs_backup_read.message}
+        end
+        set lcs_backup to parse_connection_state(lcs_backup_read.text)
+        if lcs_backup.ok is no then
+            give back {ok: no, connection: new_connection({}), recovered: no, message: "backup is not valid: " + lcs_backup.message}
+        end
+        set lcs_write to ah_atomic_write(lcs_path, lcs_backup_read.text)
+        if lcs_write.ok is no then
+            give back {ok: no, connection: lcs_backup.connection, recovered: yes, message: lcs_write.message}
+        end
+        give back {ok: yes, connection: lcs_backup.connection, recovered: yes, message: ""}
+    end
+
+    to save_connection_state(scs_path, scs_conn)
+        if not is_text(scs_path) or trim(scs_path) is "" then
+            give back {ok: no, message: "no connection state path given"}
+        end
+        set scs_text to json.stringify(connection_state_envelope(scs_conn)) + "\n"
+        if byte_length(scs_text) > MAX_CONNECTION_STATE_BYTES then
+            give back {ok: no, message: "connection state is too large to write"}
+        end
+        if files.exists(scs_path) is yes then
+            set scs_existing to load_connection_state(scs_path)
+            if scs_existing.ok is yes and scs_existing.recovered is no then
+                set scs_read to ah_read_text_ct(scs_path)
+                if scs_read.ok is yes then
+                    ah_atomic_write(scs_path + ".bak", scs_read.text)
+                end
+            end
+        end
+        give back ah_atomic_write(scs_path, scs_text)
+    end
+
+    to verify_connection_state(vcs_path)
+        if not is_text(vcs_path) or trim(vcs_path) is "" then
+            give back {ok: no, valid: no, message: "no connection state path given"}
+        end
+        if files.exists(vcs_path) is no then
+            give back {ok: no, valid: no, message: "connection state not found: " + vcs_path}
+        end
+        set vcs_read to ah_read_text_ct(vcs_path)
+        if vcs_read.ok is no then
+            give back {ok: no, valid: no, message: vcs_read.message}
+        end
+        set vcs_parsed to parse_connection_state(vcs_read.text)
+        if vcs_parsed.ok is no then
+            give back {ok: no, valid: no, message: vcs_parsed.message}
+        end
+        give back {ok: yes, valid: yes, message: ""}
+    end
+
+    // ---- production hardening: circuit breaker ------------------------------
+
+    to new_breaker(nb_options)
+        set nb_breaker to {
+            threshold: DEFAULT_BREAKER_THRESHOLD,
+            reset_seconds: DEFAULT_BREAKER_RESET,
+            failures: 0,
+            state: "closed",
+            opened_at: 0,
+            clock: 0,
+            probes: 0,
+            last_error: ""
+        }
+        if is_record(nb_options) then
+            set nb_threshold to ah_record_get(nb_options, "threshold", nb_breaker.threshold)
+            if is_number(nb_threshold) and nb_threshold > 0 then
+                set nb_breaker.threshold to floor(nb_threshold)
+            end
+            set nb_reset to ah_record_get(nb_options, "reset_seconds", nb_breaker.reset_seconds)
+            if is_number(nb_reset) and nb_reset >= 0 then
+                set nb_breaker.reset_seconds to floor(nb_reset)
+            end
+            set nb_clock to ah_record_get(nb_options, "clock", 0)
+            if is_number(nb_clock) and nb_clock >= 0 then
+                set nb_breaker.clock to nb_clock
+                set nb_breaker.opened_at to nb_clock
+            end
+        end
+        give back nb_breaker
+    end
+
+    to breaker_allow(ba_breaker, ba_clock)
+        set ba_updated to ba_breaker
+        set ba_now to ba_clock
+        if not is_number(ba_now) or ba_now < 0 then
+            set ba_now to ba_updated.clock
+        end
+        set ba_updated.clock to ba_now
+        if ba_updated.state is "closed" then
+            give back {breaker: ba_updated, allowed: yes}
+        end
+        if ba_updated.state is "half-open" then
+            give back {breaker: ba_updated, allowed: yes}
+        end
+        set ba_elapsed to ba_now - ba_updated.opened_at
+        if ba_elapsed < 0 then
+            set ba_elapsed to 0
+        end
+        if ba_updated.reset_seconds <= 0 or ba_elapsed >= ba_updated.reset_seconds then
+            set ba_updated.state to "half-open"
+            set ba_updated.probes to ba_updated.probes + 1
+            give back {breaker: ba_updated, allowed: yes}
+        end
+        give back {breaker: ba_updated, allowed: no}
+    end
+
+    to breaker_record(brb_breaker, brb_success, brb_clock)
+        set brb_updated to brb_breaker
+        set brb_now to brb_clock
+        if not is_number(brb_now) or brb_now < 0 then
+            set brb_now to brb_updated.clock
+        end
+        set brb_updated.clock to brb_now
+        if brb_success is yes then
+            set brb_updated.failures to 0
+            set brb_updated.state to "closed"
+            set brb_updated.opened_at to 0
+            give back brb_updated
+        end
+        set brb_updated.failures to brb_updated.failures + 1
+        if brb_updated.state is "half-open" or brb_updated.failures >= brb_updated.threshold then
+            set brb_updated.state to "open"
+            set brb_updated.opened_at to brb_now
+        end
+        give back brb_updated
+    end
+
+    to breaker_snapshot(bss_breaker)
+        give back {
+            threshold: bss_breaker.threshold,
+            reset_seconds: bss_breaker.reset_seconds,
+            failures: bss_breaker.failures,
+            state: bss_breaker.state,
+            opened_at: bss_breaker.opened_at,
+            clock: bss_breaker.clock,
+            probes: bss_breaker.probes
+        }
+    end
+
+    // ---- production hardening: cooperative request scheduler ----------------
+
+    to idempotent_method(imt_method)
+        set imt_value to uppercase(to_text(imt_method))
+        if imt_value is "GET" or imt_value is "HEAD" or imt_value is "PUT" or imt_value is "DELETE" or imt_value is "OPTIONS" or imt_value is "TRACE" then
+            give back yes
+        end
+        give back no
+    end
+
+    to new_scheduler(nsc_options)
+        set nsc_scheduler to {
+            queue: [],
+            completed: [],
+            next_id: 1,
+            max_concurrency: DEFAULT_SCHEDULER_CONCURRENCY,
+            max_queue: DEFAULT_SCHEDULER_QUEUE,
+            max_attempts: DEFAULT_SCHEDULER_ATTEMPTS,
+            total_submitted: 0,
+            total_completed: 0,
+            rejected: 0,
+            retried: 0,
+            clock: 0,
+            errors: []
+        }
+        if is_record(nsc_options) then
+            set nsc_concurrency to ah_record_get(nsc_options, "max_concurrency", nsc_scheduler.max_concurrency)
+            if is_number(nsc_concurrency) and nsc_concurrency > 0 then
+                set nsc_scheduler.max_concurrency to floor(nsc_concurrency)
+                if nsc_scheduler.max_concurrency > 64 then
+                    set nsc_scheduler.max_concurrency to 64
+                end
+            end
+            set nsc_queue to ah_record_get(nsc_options, "max_queue", nsc_scheduler.max_queue)
+            if is_number(nsc_queue) and nsc_queue > 0 then
+                set nsc_scheduler.max_queue to floor(nsc_queue)
+            end
+            set nsc_attempts to ah_record_get(nsc_options, "max_attempts", nsc_scheduler.max_attempts)
+            if is_number(nsc_attempts) and nsc_attempts > 0 then
+                set nsc_scheduler.max_attempts to floor(nsc_attempts)
+                if nsc_scheduler.max_attempts > 10 then
+                    set nsc_scheduler.max_attempts to 10
+                end
+            end
+            set nsc_clock to ah_record_get(nsc_options, "clock", 0)
+            if is_number(nsc_clock) and nsc_clock >= 0 then
+                set nsc_scheduler.clock to nsc_clock
+            end
+        end
+        give back nsc_scheduler
+    end
+
+    to scheduler_submit(ssb_scheduler, ssb_raw, ssb_options)
+        set ssb_updated to ssb_scheduler
+        set ssb_ids to []
+        set ssb_accepted to 0
+        set ssb_rejected to 0
+        if not is_text(ssb_raw) then
+            give back {ok: no, scheduler: ssb_updated, ids: [], accepted: 0, rejected: 0, message: "request stream is not text"}
+        end
+        set ssb_offset to 0
+        set ssb_message to ""
+        while ssb_offset < length(ssb_raw)
+            set ssb_rest to slice_safe(ssb_raw, ssb_offset, length(ssb_raw) - ssb_offset)
+            if trim(ssb_rest) is "" then
+                set ssb_offset to length(ssb_raw)
+            else
+                set ssb_parsed to parse_request(ssb_rest)
+                if ssb_parsed.ok is no then
+                    set ssb_message to ssb_parsed.message
+                    set ssb_updated.errors to ah_tail_list(push(ssb_updated.errors, ssb_parsed.message), 32)
+                    set ssb_offset to length(ssb_raw)
+                else
+                    if length(ssb_updated.queue) >= ssb_updated.max_queue then
+                        set ssb_rejected to ssb_rejected + 1
+                        set ssb_updated.rejected to ssb_updated.rejected + 1
+                        set ssb_updated.errors to ah_tail_list(push(ssb_updated.errors, "scheduler queue is full"), 32)
+                    else
+                        set ssb_job to {
+                            id: ssb_updated.next_id,
+                            raw: slice_safe(ssb_rest, 0, ssb_parsed.consumed),
+                            method: ssb_parsed.request.method,
+                            path: ssb_parsed.request.path,
+                            status: "queued",
+                            attempts: 0,
+                            created: ssb_updated.clock,
+                            started: 0,
+                            finished: 0,
+                            response: nothing,
+                            output: "",
+                            error: ""
+                        }
+                        set ssb_updated.next_id to ssb_updated.next_id + 1
+                        set ssb_updated.queue to push(ssb_updated.queue, ssb_job)
+                        set ssb_updated.total_submitted to ssb_updated.total_submitted + 1
+                        set ssb_ids to push(ssb_ids, ssb_job.id)
+                        set ssb_accepted to ssb_accepted + 1
+                    end
+                    set ssb_offset to ssb_offset + ssb_parsed.consumed
+                end
+            end
+        end
+        set ssb_ok to ssb_accepted > 0
+        give back {ok: ssb_ok, scheduler: ssb_updated, ids: ssb_ids, accepted: ssb_accepted, rejected: ssb_rejected, message: ssb_message}
+    end
+
+    to scheduler_retryable(scr_response)
+        if not is_record(scr_response) then
+            give back no
+        end
+        set scr_status to ah_record_get(scr_response, "status", 0)
+        if not is_number(scr_status) then
+            give back no
+        end
+        if scr_status is 500 or scr_status is 502 or scr_status is 503 or scr_status is 504 then
+            give back yes
+        end
+        give back no
+    end
+
+    to scheduler_tick(stc_scheduler, stc_router, stc_root)
+        set stc_updated to stc_scheduler
+        set stc_updated.clock to stc_updated.clock + 1
+        set stc_slots to stc_updated.max_concurrency
+        set stc_done to []
+        set stc_retry to []
+        set stc_output to ""
+        set stc_retried to 0
+        set stc_errors to []
+        set stc_ticks to 0
+        while stc_ticks < stc_slots and length(stc_updated.queue) > 0
+            set stc_job to stc_updated.queue[0]
+            set stc_updated.queue to skip(stc_updated.queue, 1)
+            set stc_job.attempts to stc_job.attempts + 1
+            if stc_job.attempts is 1 then
+                set stc_job.started to stc_updated.clock
+            end
+            set stc_result to process_request(stc_job.raw, stc_router, stc_root)
+            if stc_result.need_more is yes then
+                set stc_job.status to "failed"
+                set stc_job.error to stc_result.message
+                set stc_job.finished to stc_updated.clock
+                set stc_done to push(stc_done, stc_job)
+                set stc_errors to push(stc_errors, stc_result.message)
+            else if scheduler_retryable(stc_result.response) is yes and idempotent_method(stc_job.method) is yes and stc_job.attempts < stc_updated.max_attempts then
+                set stc_job.status to "retry"
+                set stc_job.error to "transient status " + to_text(stc_result.response.status)
+                set stc_retry to push(stc_retry, stc_job)
+                set stc_retried to stc_retried + 1
+                set stc_updated.retried to stc_updated.retried + 1
+            else
+                set stc_job.status to "done"
+                set stc_job.response to stc_result.response
+                set stc_job.output to stc_result.output
+                set stc_job.finished to stc_updated.clock
+                if stc_result.ok is no then
+                    set stc_job.error to stc_result.message
+                    set stc_errors to push(stc_errors, stc_result.message)
+                end
+                set stc_output to stc_output + stc_result.output
+                set stc_done to push(stc_done, stc_job)
+                set stc_updated.completed to ah_tail_list(push(stc_updated.completed, stc_job), 512)
+                set stc_updated.total_completed to stc_updated.total_completed + 1
+            end
+            set stc_ticks to stc_ticks + 1
+        end
+        set stc_updated.queue to ah_list_concat(stc_updated.queue, stc_retry)
+        give back {scheduler: stc_updated, output: stc_output, completed: stc_done, errors: stc_errors, retried: stc_retried}
+    end
+
+    to scheduler_drain(sdr_scheduler, sdr_router, sdr_root)
+        set sdr_updated to sdr_scheduler
+        set sdr_output to ""
+        set sdr_completed to []
+        set sdr_errors to []
+        set sdr_rounds to 0
+        set sdr_limit to sdr_updated.max_queue * sdr_updated.max_attempts + 16
+        while length(sdr_updated.queue) > 0 and sdr_rounds < sdr_limit
+            set sdr_tick to scheduler_tick(sdr_updated, sdr_router, sdr_root)
+            set sdr_updated to sdr_tick.scheduler
+            set sdr_output to sdr_output + sdr_tick.output
+            set sdr_completed to ah_list_concat(sdr_completed, sdr_tick.completed)
+            set sdr_errors to ah_list_concat(sdr_errors, sdr_tick.errors)
+            set sdr_rounds to sdr_rounds + 1
+        end
+        if length(sdr_updated.queue) > 0 then
+            set sdr_errors to push(sdr_errors, "scheduler drain limit reached")
+        end
+        give back {scheduler: sdr_updated, output: sdr_output, completed: sdr_completed, errors: sdr_errors}
+    end
+
+    to scheduler_stats(sss_scheduler)
+        give back {
+            queued: length(sss_scheduler.queue),
+            completed: sss_scheduler.total_completed,
+            submitted: sss_scheduler.total_submitted,
+            rejected: sss_scheduler.rejected,
+            retried: sss_scheduler.retried,
+            concurrency: sss_scheduler.max_concurrency,
+            clock: sss_scheduler.clock
+        }
+    end
+
+    to serve_scheduler(ssc_raw, ssc_router, ssc_root, ssc_options)
+        set ssc_scheduler to new_scheduler(ssc_options)
+        set ssc_submit to scheduler_submit(ssc_scheduler, ssc_raw, ssc_options)
+        set ssc_drain to scheduler_drain(ssc_submit.scheduler, ssc_router, ssc_root)
+        give back {
+            output: ssc_drain.output,
+            count: length(ssc_drain.completed),
+            errors: ssc_drain.errors,
+            submitted: ssc_submit.accepted,
+            rejected: ssc_submit.rejected,
+            scheduler: ssc_drain.scheduler,
+            stats: scheduler_stats(ssc_drain.scheduler)
+        }
+    end
+
+    // ---- production hardening: recovering request processing ----------------
+
+    to process_request_recovering(prw_raw, prw_router, prw_root, prw_options)
+        set prw_attempts to DEFAULT_RECOVERY_ATTEMPTS
+        if is_record(prw_options) then
+            set prw_configured to ah_record_get(prw_options, "max_attempts", prw_attempts)
+            if is_number(prw_configured) and prw_configured >= 1 then
+                set prw_attempts to floor(prw_configured)
+                if prw_attempts > 10 then
+                    set prw_attempts to 10
+                end
+            end
+        end
+        set prw_attempt to 0
+        set prw_result to nothing
+        while prw_attempt < prw_attempts
+            set prw_attempt to prw_attempt + 1
+            set prw_result to process_request(prw_raw, prw_router, prw_root)
+            if prw_result.need_more is yes then
+                break
+            end
+            set prw_retryable to no
+            if is_record(prw_result.response) then
+                if is_number(prw_result.response.status) then
+                    if prw_result.response.status is 500 or prw_result.response.status is 502 or prw_result.response.status is 503 or prw_result.response.status is 504 then
+                        set prw_retryable to yes
+                    end
+                end
+            end
+            set prw_method to "GET"
+            if is_record(prw_result.request) and is_text(prw_result.request.method) then
+                set prw_method to prw_result.request.method
+            end
+            if prw_retryable is no or idempotent_method(prw_method) is no or prw_attempt >= prw_attempts then
+                break
+            end
+        end
+        if is_record(prw_result) then
+            set prw_result.attempts to prw_attempt
+            if prw_attempt > 1 and is_record(prw_result.response) then
+                set prw_response to prw_result.response
+                set prw_response.headers to header_set(prw_response.headers, "X-Recovery-Attempts", to_text(prw_attempt))
+                set prw_result.response to prw_response
+                set prw_serialize_method to "GET"
+                if is_record(prw_result.request) and is_text(prw_result.request.method) then
+                    set prw_serialize_method to prw_result.request.method
+                end
+                set prw_result.output to serialize_response(prw_response, prw_serialize_method)
+            end
+        end
+        give back prw_result
+    end
+
+    to serve_text_recovering(str_raw, str_router, str_root, str_options)
+        set str_output to ""
+        set str_count to 0
+        set str_offset to 0
+        set str_errors to []
+        set str_attempts to 0
+        while str_offset < length(str_raw)
+            set str_rest to slice_safe(str_raw, str_offset, length(str_raw) - str_offset)
+            if trim(str_rest) is "" then
+                set str_offset to length(str_raw)
+            else
+                set str_result to process_request_recovering(str_rest, str_router, str_root, str_options)
+                set str_attempts to str_attempts + str_result.attempts
+                if str_result.need_more is yes then
+                    set str_errors to push(str_errors, str_result.message)
+                    set str_offset to length(str_raw)
+                else
+                    set str_output to str_output + str_result.output
+                    set str_count to str_count + 1
+                    if str_result.ok is no then
+                        set str_errors to push(str_errors, str_result.message)
+                    end
+                    if str_result.consumed <= 0 then
+                        set str_offset to length(str_raw)
+                    else
+                        set str_offset to str_offset + str_result.consumed
+                    end
+                end
+            end
+        end
+        give back {output: str_output, count: str_count, errors: str_errors, attempts: str_attempts}
+    end
+
+    to serve_text_collect(stc2_raw, stc2_router, stc2_root, stc2_options)
+        set stc2_output to ""
+        set stc2_count to 0
+        set stc2_offset to 0
+        set stc2_errors to []
+        set stc2_attempts to 0
+        set stc2_results to []
+        while stc2_offset < length(stc2_raw)
+            set stc2_rest to slice_safe(stc2_raw, stc2_offset, length(stc2_raw) - stc2_offset)
+            if trim(stc2_rest) is "" then
+                set stc2_offset to length(stc2_raw)
+            else
+                set stc2_result to process_request_recovering(stc2_rest, stc2_router, stc2_root, stc2_options)
+                set stc2_attempts to stc2_attempts + stc2_result.attempts
+                if stc2_result.need_more is yes then
+                    set stc2_errors to push(stc2_errors, stc2_result.message)
+                    set stc2_offset to length(stc2_raw)
+                else
+                    set stc2_output to stc2_output + stc2_result.output
+                    set stc2_count to stc2_count + 1
+                    set stc2_results to push(stc2_results, stc2_result)
+                    if stc2_result.ok is no then
+                        set stc2_errors to push(stc2_errors, stc2_result.message)
+                    end
+                    if stc2_result.consumed <= 0 then
+                        set stc2_offset to length(stc2_raw)
+                    else
+                        set stc2_offset to stc2_offset + stc2_result.consumed
+                    end
+                end
+            end
+        end
+        give back {output: stc2_output, count: stc2_count, errors: stc2_errors, attempts: stc2_attempts, results: stc2_results}
+    end
+
+    // ---- production hardening: durable stdin serving ------------------------
+
+    to serve_stdio_hardened(ssh_router, ssh_root, ssh_options)
+        set ssh_log_options to {path: "", format: "json", limit_bytes: DEFAULT_ACCESS_LOG_LIMIT, backups: DEFAULT_ACCESS_LOG_BACKUPS, max_line: DEFAULT_ACCESS_LOG_MAX_LINE}
+        if is_record(ssh_options) then
+            set ssh_log_options.path to ah_record_get(ssh_options, "access_log", "")
+            set ssh_log_options.format to ah_record_get(ssh_options, "log_format", "json")
+            set ssh_log_options.limit_bytes to ah_record_get(ssh_options, "log_limit", DEFAULT_ACCESS_LOG_LIMIT)
+            set ssh_log_options.backups to ah_record_get(ssh_options, "log_backups", DEFAULT_ACCESS_LOG_BACKUPS)
+            set ssh_log_options.max_line to ah_record_get(ssh_options, "log_max_line", DEFAULT_ACCESS_LOG_MAX_LINE)
+        end
+        set ssh_log to new_access_log(ssh_log_options)
+        set ssh_log_path to ssh_log_options.path
+        if is_text(ssh_log_path) and trim(ssh_log_path) is not "" then
+            set ssh_loaded_log to access_log_load(ssh_log_path, ssh_log_options)
+            set ssh_log to ssh_loaded_log.log
+        end
+        set ssh_buffer to ""
+        set ssh_requests to 0
+        set ssh_clock to 0
+        set ssh_max_requests to DEFAULT_MAX_REQUESTS
+        set ssh_state_path to ""
+        if is_record(ssh_options) then
+            set ssh_max_requests to ah_record_get(ssh_options, "max_requests", DEFAULT_MAX_REQUESTS)
+            set ssh_state_path to ah_record_get(ssh_options, "state", "")
+        end
+        if not is_number(ssh_max_requests) or ssh_max_requests < 0 then
+            set ssh_max_requests to DEFAULT_MAX_REQUESTS
+        end
+        if is_text(ssh_state_path) and trim(ssh_state_path) is not "" and files.exists(ssh_state_path) is yes then
+            set ssh_state_loaded to load_connection_state(ssh_state_path)
+            if ssh_state_loaded.ok is yes then
+                set ssh_buffer to ssh_state_loaded.connection.buffer
+                set ssh_requests to ssh_state_loaded.connection.requests
+                set ssh_clock to ssh_state_loaded.connection.clock
+            end
+        end
+        set ssh_running to yes
+        set ssh_empty_count to 0
+        while ssh_running is yes
+            set ssh_line to ""
+            set ssh_eof to no
+            try
+                set ssh_line to input()
+            catch error
+                set ssh_eof to yes
+            end
+            if ssh_eof is yes then
+                set ssh_running to no
+            else
+                set ssh_buffer to ssh_buffer + ssh_line + "\n"
+                set ssh_output to ""
+                set ssh_keep to yes
+                while ssh_keep is yes and trim(ssh_buffer) is not ""
+                    if ssh_max_requests > 0 and ssh_requests >= ssh_max_requests then
+                        set ssh_keep to no
+                        set ssh_running to no
+                    else
+                        set ssh_result to process_request_recovering(ssh_buffer, ssh_router, ssh_root, ssh_options)
+                        if ssh_result.need_more is yes then
+                            set ssh_keep to no
+                        else if ssh_result.consumed <= 0 then
+                            set ssh_buffer to ""
+                            set ssh_keep to no
+                        else
+                            set ssh_output to ssh_output + ssh_result.output
+                            set ssh_requests to ssh_requests + 1
+                            set ssh_clock to ssh_clock + 1
+                            set ssh_entry to access_log_record(ssh_result.request, ssh_result.response, {clock: ssh_clock, request_id: to_text(ssh_requests)})
+                            set ssh_appended to access_log_append(ssh_log, ssh_entry)
+                            set ssh_log to ssh_appended.log
+                            set ssh_buffer to slice_safe(ssh_buffer, ssh_result.consumed, length(ssh_buffer) - ssh_result.consumed)
+                        end
+                    end
+                end
+                if ssh_output is not "" then
+                    console.log(ssh_output)
+                end
+                if ssh_line is "" and ssh_output is "" and trim(ssh_buffer) is "" then
+                    set ssh_running to no
+                else if ssh_line is "" and ssh_output is "" and trim(ssh_buffer) is not "" then
+                    set ssh_empty_count to ssh_empty_count + 1
+                    if ssh_empty_count >= 2 then
+                        set ssh_running to no
+                    end
+                else
+                    set ssh_empty_count to 0
+                end
+            end
+        end
+        if trim(ssh_buffer) is not "" then
+            set ssh_final to process_request_recovering(ssh_buffer, ssh_router, ssh_root, ssh_options)
+            if ssh_final.need_more is no then
+                if ssh_final.output is not "" then
+                    console.log(ssh_final.output)
+                end
+                if is_text(ssh_state_path) and trim(ssh_state_path) is not "" then
+                    set ssh_final_conn to new_connection({max_requests: ssh_max_requests, clock: ssh_clock})
+                    set ssh_final_conn.buffer to ""
+                    set ssh_final_conn.requests to ssh_requests + 1
+                    save_connection_state(ssh_state_path, ssh_final_conn)
+                end
+            else if is_text(ssh_state_path) and trim(ssh_state_path) is not "" then
+                set ssh_tail_conn to new_connection({max_requests: ssh_max_requests, clock: ssh_clock})
+                set ssh_tail_conn.buffer to ssh_buffer
+                set ssh_tail_conn.requests to ssh_requests
+                save_connection_state(ssh_state_path, ssh_tail_conn)
+            end
+        else if is_text(ssh_state_path) and trim(ssh_state_path) is not "" then
+            set ssh_done_conn to new_connection({max_requests: ssh_max_requests, clock: ssh_clock})
+            set ssh_done_conn.requests to ssh_requests
+            save_connection_state(ssh_state_path, ssh_done_conn)
+        end
+        give back nothing
+    end
+
+    // ---- production hardening: configuration introspection ------------------
+
+    to config_snapshot(cfg_marker)
+        give back {
+            name: SERVER_NAME,
+            version: SERVER_VERSION,
+            access_log: {
+                format: "json",
+                limit_bytes: DEFAULT_ACCESS_LOG_LIMIT,
+                backups: DEFAULT_ACCESS_LOG_BACKUPS,
+                max_line: DEFAULT_ACCESS_LOG_MAX_LINE,
+                max_memory: DEFAULT_ACCESS_LOG_MEMORY
+            },
+            connection: {
+                max_requests: DEFAULT_MAX_REQUESTS,
+                idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                request_timeout: DEFAULT_REQUEST_TIMEOUT,
+                max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES
+            },
+            scheduler: {
+                max_concurrency: DEFAULT_SCHEDULER_CONCURRENCY,
+                max_queue: DEFAULT_SCHEDULER_QUEUE,
+                max_attempts: DEFAULT_SCHEDULER_ATTEMPTS
+            },
+            breaker: {
+                threshold: DEFAULT_BREAKER_THRESHOLD,
+                reset_seconds: DEFAULT_BREAKER_RESET
+            },
+            recovery: {
+                max_attempts: DEFAULT_RECOVERY_ATTEMPTS
+            }
+        }
+    end
+
     // ---- demo handlers and router ------------------------------------------
 
     to handler_index(hi_request, hi_params)
@@ -2441,7 +3804,7 @@ module AppHttpd
     // ---- command line -------------------------------------------------------
 
     to usage(us_marker)
-        set us_lines to ["app-httpd - HTTP/1.1 micro web router, static asset server and JSON handler", "", "Usage:", "  rb run src/app-httpd.rb --request FILE [--root DIR]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive] [--max-requests N]", "  rb run src/app-httpd.rb --help", "", "Options:", "  --request FILE      parse one raw HTTP request file and print the response", "  --root DIR          serve unmatched GET/HEAD requests from DIR", "  --serve             read HTTP requests from standard input and write responses", "  --keep-alive        use the persistent-connection pipeline for --serve", "  --max-requests N    close after N requests in --keep-alive mode (0 disables)", "  --idle-timeout SEC  rejected by --serve; only connection_advance uses an explicit clock", "  --help              show this help", "", "The demo router exposes /, /health, /hello/:name and POST /echo.", "Redblue has no TCP listener API, so --serve reads a request stream from stdin;", "see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the core limitation."]
+        set us_lines to ["app-httpd - HTTP/1.1 micro web router, static asset server and JSON handler", "", "Usage:", "  rb run src/app-httpd.rb --request FILE [--root DIR] [--pipeline]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive]", "  rb run src/app-httpd.rb --serve [--root DIR] [--keep-alive] [--max-requests N]", "  rb run src/app-httpd.rb --serve [--access-log FILE] [--log-format F] [--state FILE]", "  rb run src/app-httpd.rb --log-verify FILE [--log-format F]", "  rb run src/app-httpd.rb --log-repair FILE [--log-format F]", "  rb run src/app-httpd.rb --print-config", "  rb run src/app-httpd.rb --help", "", "Options:", "  --request FILE      parse a raw HTTP request file and print the response", "  --pipeline          process every complete request in --request input", "  --root DIR          serve unmatched GET/HEAD requests from DIR", "  --serve             read HTTP requests from standard input and write responses", "  --keep-alive        use the persistent-connection pipeline for --serve", "  --max-requests N    close after N requests (0 disables the limit)", "  --access-log FILE   append durable JSON, common, or combined access entries", "  --log-format FORM   access log format: json (default), common, or combined", "  --log-limit N       rotate the access log after N bytes (0 disables)", "  --log-backups N     rotated access-log copies to keep (default 2)", "  --log-max-line N    maximum bytes per persisted access-log line", "  --state FILE        load and save persistent connection state across runs", "  --recovery N        retry idempotent 5xx responses up to N attempts", "  --max-connections N accept a bounded cooperative concurrency limit", "  --idle-timeout SEC  rejected by --serve; only connection_advance uses a clock", "  --log-verify FILE   validate an access log without rewriting it", "  --log-repair FILE   atomically rewrite an access log with only valid lines", "  --print-config      print effective defaults as JSON", "  --version           print the server name and version", "  --help              show this help", "", "The demo router exposes /, /health, /hello/:name and POST /echo.", "Redblue has no TCP listener, thread, fsync, or process-exit API; --serve reads", "a request stream from stdin and cooperative concurrency is bounded and", "deterministic. See docs/ledger/app-httpd.md for the tracked core limitations."]
         give back join(us_lines, "\n")
     end
 
@@ -2466,6 +3829,55 @@ module AppHttpd
         if rc_first is "help" or rc_first is "--help" or rc_first is "-h" then
             give back {ok: yes, output: usage(0), message: ""}
         end
+        if rc_first is "--version" or rc_first is "version" or rc_first is "-v" then
+            give back {ok: yes, output: SERVER_NAME + " " + SERVER_VERSION, message: ""}
+        end
+        if rc_first is "--print-config" or rc_first is "print-config" then
+            give back {ok: yes, output: json.stringify(config_snapshot(0)), message: ""}
+        end
+        if rc_first is "--log-verify" or rc_first is "--log-repair" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: rc_first + " needs a file path."}
+            end
+            set rcl_path to rc_arguments[1]
+            set rcl_options to {format: "json", max_line: DEFAULT_ACCESS_LOG_MAX_LINE, limit_bytes: DEFAULT_ACCESS_LOG_LIMIT, backups: DEFAULT_ACCESS_LOG_BACKUPS}
+            set rcl_i to 2
+            while rcl_i < length(rc_arguments)
+                if rc_arguments[rcl_i] is "--log-format" then
+                    if rcl_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-format needs a value."}
+                    end
+                    if access_log_format_ok(rc_arguments[rcl_i + 1]) is no then
+                        give back {ok: no, output: "", message: "unknown log format: " + rc_arguments[rcl_i + 1]}
+                    end
+                    set rcl_options.format to lowercase(trim(rc_arguments[rcl_i + 1]))
+                    set rcl_i to rcl_i + 2
+                else if rc_arguments[rcl_i] is "--log-max-line" then
+                    if rcl_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-max-line needs a number."}
+                    end
+                    set rcl_max to parse_int(rc_arguments[rcl_i + 1])
+                    if rcl_max is nothing then
+                        give back {ok: no, output: "", message: "--log-max-line needs a positive number."}
+                    end
+                    if rcl_max <= 0 then
+                        give back {ok: no, output: "", message: "--log-max-line needs a positive number."}
+                    end
+                    set rcl_options.max_line to floor(rcl_max)
+                    set rcl_i to rcl_i + 2
+                else
+                    give back {ok: no, output: "", message: "unknown option: " + rc_arguments[rcl_i]}
+                end
+            end
+            if rc_first is "--log-verify" then
+                set rcl_result to access_log_verify(rcl_path, rcl_options)
+                set rcl_report to {valid: rcl_result.valid, invalid: rcl_result.invalid, total: rcl_result.total, bytes: rcl_result.bytes, ok: rcl_result.ok, message: rcl_result.message}
+                give back {ok: rcl_result.ok, output: json.stringify(rcl_report), message: rcl_result.message}
+            end
+            set rcl_repair to access_log_repair(rcl_path, rcl_options)
+            set rcl_repair_report to {valid: rcl_repair.valid, dropped: rcl_repair.dropped, ok: rcl_repair.ok, message: rcl_repair.message}
+            give back {ok: rcl_repair.ok, output: json.stringify(rcl_repair_report), message: rcl_repair.message}
+        end
         if rc_first is "--request" then
             if length(rc_arguments) < 2 then
                 give back {ok: no, output: "", message: "--request needs a file path."}
@@ -2479,6 +3891,13 @@ module AppHttpd
                 give back {ok: no, output: "", message: "cannot read " + rc_path + ": " + rc_read.message}
             end
             set rc_root to nothing
+            set rc_pipeline to no
+            set rc_access_log to ""
+            set rc_log_format to "json"
+            set rc_log_limit to DEFAULT_ACCESS_LOG_LIMIT
+            set rc_log_backups to DEFAULT_ACCESS_LOG_BACKUPS
+            set rc_log_max_line to DEFAULT_ACCESS_LOG_MAX_LINE
+            set rc_recovery to 1
             set rc_i to 2
             while rc_i < length(rc_arguments)
                 if rc_arguments[rc_i] is "--root" then
@@ -2487,19 +3906,146 @@ module AppHttpd
                     end
                     set rc_root to rc_arguments[rc_i + 1]
                     set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--pipeline" then
+                    set rc_pipeline to yes
+                    set rc_i to rc_i + 1
+                else if rc_arguments[rc_i] is "--access-log" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--access-log needs a file path."}
+                    end
+                    set rc_access_log to rc_arguments[rc_i + 1]
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-format" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-format needs a value."}
+                    end
+                    if access_log_format_ok(rc_arguments[rc_i + 1]) is no then
+                        give back {ok: no, output: "", message: "unknown log format: " + rc_arguments[rc_i + 1]}
+                    end
+                    set rc_log_format to lowercase(trim(rc_arguments[rc_i + 1]))
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-limit" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-limit needs a number."}
+                    end
+                    set rc_log_limit_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_log_limit_value is nothing then
+                        give back {ok: no, output: "", message: "--log-limit needs a non-negative number."}
+                    end
+                    if rc_log_limit_value < 0 then
+                        give back {ok: no, output: "", message: "--log-limit needs a non-negative number."}
+                    end
+                    set rc_log_limit to floor(rc_log_limit_value)
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-backups" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-backups needs a number."}
+                    end
+                    set rc_log_backups_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_log_backups_value is nothing then
+                        give back {ok: no, output: "", message: "--log-backups needs a non-negative number."}
+                    end
+                    if rc_log_backups_value < 0 then
+                        give back {ok: no, output: "", message: "--log-backups needs a non-negative number."}
+                    end
+                    set rc_log_backups to floor(rc_log_backups_value)
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-max-line" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-max-line needs a number."}
+                    end
+                    set rc_log_max_line_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_log_max_line_value is nothing then
+                        give back {ok: no, output: "", message: "--log-max-line needs a positive number."}
+                    end
+                    if rc_log_max_line_value <= 0 then
+                        give back {ok: no, output: "", message: "--log-max-line needs a positive number."}
+                    end
+                    set rc_log_max_line to floor(rc_log_max_line_value)
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--recovery" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--recovery needs a number."}
+                    end
+                    set rc_recovery_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_recovery_value is nothing then
+                        give back {ok: no, output: "", message: "--recovery needs a positive number."}
+                    end
+                    if rc_recovery_value < 1 then
+                        give back {ok: no, output: "", message: "--recovery needs a positive number."}
+                    end
+                    set rc_recovery to floor(rc_recovery_value)
+                    if rc_recovery > 10 then
+                        set rc_recovery to 10
+                    end
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--max-connections" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--max-connections needs a number."}
+                    end
+                    set rc_max_connections_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_max_connections_value is nothing then
+                        give back {ok: no, output: "", message: "--max-connections needs a positive number."}
+                    end
+                    if rc_max_connections_value <= 0 then
+                        give back {ok: no, output: "", message: "--max-connections needs a positive number."}
+                    end
+                    set rc_i to rc_i + 2
                 else
                     give back {ok: no, output: "", message: "unknown option: " + rc_arguments[rc_i]}
                 end
             end
-            set rc_result to process_request(rc_read.text, demo_router(0), rc_root)
-            if rc_result.need_more is yes then
-                give back {ok: no, output: "", message: "incomplete request: " + rc_result.message}
+            set rc_router to demo_router(0)
+            set rc_recovery_options to {max_attempts: rc_recovery}
+            set rc_results to []
+            set rc_output to ""
+            if rc_pipeline is yes then
+                set rc_served to serve_text_collect(rc_read.text, rc_router, rc_root, rc_recovery_options)
+                set rc_output to rc_served.output
+                set rc_results to rc_served.results
+                if rc_served.count is 0 and length(rc_served.errors) > 0 then
+                    give back {ok: no, output: "", message: "incomplete request: " + rc_served.errors[0]}
+                end
+            else
+                set rc_result to process_request_recovering(rc_read.text, rc_router, rc_root, rc_recovery_options)
+                if rc_result.need_more is yes then
+                    give back {ok: no, output: "", message: "incomplete request: " + rc_result.message}
+                end
+                set rc_output to rc_result.output
+                set rc_results to [rc_result]
             end
-            give back {ok: yes, output: rc_result.output, message: ""}
+            if is_text(rc_access_log) and trim(rc_access_log) is not "" then
+                set rc_log_options to {path: rc_access_log, format: rc_log_format, limit_bytes: rc_log_limit, backups: rc_log_backups, max_line: rc_log_max_line}
+                set rc_log_loaded to access_log_load(rc_access_log, rc_log_options)
+                if rc_log_loaded.ok is no then
+                    give back {ok: no, output: rc_output, message: "cannot load access log: " + rc_log_loaded.message}
+                end
+                set rc_log to rc_log_loaded.log
+                set rc_log_index to 0
+                for each rc_logged in rc_results
+                    set rc_log_entry to access_log_record(rc_logged.request, rc_logged.response, {clock: rc_log_index})
+                    set rc_log_appended to access_log_append(rc_log, rc_log_entry)
+                    if rc_log_appended.ok is no then
+                        give back {ok: no, output: rc_output, message: rc_log_appended.message}
+                    end
+                    set rc_log to rc_log_appended.log
+                    set rc_log_index to rc_log_index + 1
+                end
+            end
+            give back {ok: yes, output: rc_output, message: ""}
         end
         if rc_first is "--serve" or rc_first is "serve" then
             set rc_root to nothing
             set rc_keep to no
+            set rc_access_log to ""
+            set rc_log_format to "json"
+            set rc_log_limit to DEFAULT_ACCESS_LOG_LIMIT
+            set rc_log_backups to DEFAULT_ACCESS_LOG_BACKUPS
+            set rc_log_max_line to DEFAULT_ACCESS_LOG_MAX_LINE
+            set rc_state_path to ""
+            set rc_recovery to 1
+            set rc_max_connections to DEFAULT_SCHEDULER_CONCURRENCY
+            set rc_max_connections_set to no
             set rc_options to {max_requests: DEFAULT_MAX_REQUESTS, idle_timeout: DEFAULT_IDLE_TIMEOUT}
             set rc_i to 1
             while rc_i < length(rc_arguments)
@@ -2525,6 +4071,96 @@ module AppHttpd
                     end
                     set rc_options.max_requests to floor(rc_number)
                     set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--access-log" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--access-log needs a file path."}
+                    end
+                    set rc_access_log to rc_arguments[rc_i + 1]
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-format" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-format needs a value."}
+                    end
+                    if access_log_format_ok(rc_arguments[rc_i + 1]) is no then
+                        give back {ok: no, output: "", message: "unknown log format: " + rc_arguments[rc_i + 1]}
+                    end
+                    set rc_log_format to lowercase(trim(rc_arguments[rc_i + 1]))
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-limit" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-limit needs a number."}
+                    end
+                    set rc_log_limit_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_log_limit_value is nothing then
+                        give back {ok: no, output: "", message: "--log-limit needs a non-negative number."}
+                    end
+                    if rc_log_limit_value < 0 then
+                        give back {ok: no, output: "", message: "--log-limit needs a non-negative number."}
+                    end
+                    set rc_log_limit to floor(rc_log_limit_value)
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-backups" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-backups needs a number."}
+                    end
+                    set rc_log_backups_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_log_backups_value is nothing then
+                        give back {ok: no, output: "", message: "--log-backups needs a non-negative number."}
+                    end
+                    if rc_log_backups_value < 0 then
+                        give back {ok: no, output: "", message: "--log-backups needs a non-negative number."}
+                    end
+                    set rc_log_backups to floor(rc_log_backups_value)
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--log-max-line" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--log-max-line needs a number."}
+                    end
+                    set rc_log_max_line_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_log_max_line_value is nothing then
+                        give back {ok: no, output: "", message: "--log-max-line needs a positive number."}
+                    end
+                    if rc_log_max_line_value <= 0 then
+                        give back {ok: no, output: "", message: "--log-max-line needs a positive number."}
+                    end
+                    set rc_log_max_line to floor(rc_log_max_line_value)
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--state" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--state needs a file path."}
+                    end
+                    set rc_state_path to rc_arguments[rc_i + 1]
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--recovery" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--recovery needs a number."}
+                    end
+                    set rc_recovery_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_recovery_value is nothing then
+                        give back {ok: no, output: "", message: "--recovery needs a positive number."}
+                    end
+                    if rc_recovery_value < 1 then
+                        give back {ok: no, output: "", message: "--recovery needs a positive number."}
+                    end
+                    set rc_recovery to floor(rc_recovery_value)
+                    if rc_recovery > 10 then
+                        set rc_recovery to 10
+                    end
+                    set rc_i to rc_i + 2
+                else if rc_arguments[rc_i] is "--max-connections" then
+                    if rc_i + 1 >= length(rc_arguments) then
+                        give back {ok: no, output: "", message: "--max-connections needs a number."}
+                    end
+                    set rc_max_connections_value to parse_int(rc_arguments[rc_i + 1])
+                    if rc_max_connections_value is nothing then
+                        give back {ok: no, output: "", message: "--max-connections needs a positive number."}
+                    end
+                    if rc_max_connections_value <= 0 then
+                        give back {ok: no, output: "", message: "--max-connections needs a positive number."}
+                    end
+                    set rc_max_connections to floor(rc_max_connections_value)
+                    set rc_max_connections_set to yes
+                    set rc_i to rc_i + 2
                 else if rc_arguments[rc_i] is "--idle-timeout" then
                     if rc_i + 1 >= length(rc_arguments) then
                         give back {ok: no, output: "", message: "--idle-timeout needs a number."}
@@ -2541,7 +4177,33 @@ module AppHttpd
                     give back {ok: no, output: "", message: "unknown option: " + rc_arguments[rc_i]}
                 end
             end
-            if rc_keep is yes then
+            set rc_hardened to no
+            if is_text(rc_access_log) and trim(rc_access_log) is not "" then
+                set rc_hardened to yes
+            end
+            if is_text(rc_state_path) and trim(rc_state_path) is not "" then
+                set rc_hardened to yes
+            end
+            if rc_recovery > 1 then
+                set rc_hardened to yes
+            end
+            if rc_max_connections_set is yes then
+                set rc_hardened to yes
+            end
+            if rc_hardened is yes then
+                set rc_hardened_options to {
+                    max_requests: rc_options.max_requests,
+                    access_log: rc_access_log,
+                    log_format: rc_log_format,
+                    log_limit: rc_log_limit,
+                    log_backups: rc_log_backups,
+                    log_max_line: rc_log_max_line,
+                    state: rc_state_path,
+                    max_attempts: rc_recovery,
+                    max_concurrency: rc_max_connections
+                }
+                serve_stdio_hardened(demo_router(0), rc_root, rc_hardened_options)
+            else if rc_keep is yes then
                 serve_stdio_connection(demo_router(0), rc_root, rc_options)
             else
                 serve_stdio(demo_router(0), rc_root)

@@ -5,6 +5,11 @@ and JSON request handler. It implements the HTTP wire format as ordinary text
 in and text out: parse a request, match a route, serve a file from a document
 root, and serialize a response without needing a live network listener.
 
+Slice 3 adds production hardening around that protocol core: a durable
+access journal with rotation and repair, checksummed connection-state
+snapshots, a bounded cooperative request scheduler, idempotent-only recovery
+retries, a circuit breaker, and CLI introspection for defaults and journals.
+
 ## Features
 
 - HTTP/1.1 request parser for the request line, headers, query string, and
@@ -55,6 +60,23 @@ root, and serialize a response without needing a live network listener.
 - A demo router with `/`, `/health`, `/hello/:name`, and `POST /echo`.
 - `serve_text` for pipelined request streams, `serve_connection` for persistent
   sessions, and a stdin/stdout adapter for replaying raw requests.
+- A durable access journal in `json`, `common`, or `combined` format with
+  byte-based rotation, line-length limits, load/verify/repair helpers, backup
+  preservation, and recovery from a missing primary via the newest rotated copy.
+- Checksummed connection-state snapshots that round-trip buffers, request
+  counts, clocks, timeout fields, and errors; writes keep a `.bak` rollback
+  copy, loads recover a valid backup, and corrupt or version-incompatible state
+  is rejected instead of partially applied.
+- A bounded cooperative scheduler with FIFO job ids, `max_concurrency`,
+  `max_queue`, and `max_attempts`, plus retry handling restricted to
+  idempotent methods and transient `500`/`502`/`503`/`504` responses.
+- A deterministic circuit breaker with closed/open/half-open states and an
+  injected clock, and `process_request_recovering`/`serve_text_*` helpers that
+  expose `X-Recovery-Attempts` when a retry occurred.
+- CLI completeness for hardening: `--version`, `--print-config`,
+  `--log-verify`, `--log-repair`, `--log-max-line`, durable `--access-log`
+  support for `--request` and `--serve`, `--state` persistence, `--recovery`,
+  and `--max-connections`.
 
 ## Layout
 
@@ -64,32 +86,51 @@ apps/app-httpd/
   rb.toml
   redblue.manifest
   src/app-httpd.rb              parser, router, static server, JSON helpers, CLI
+  src/app-httpd.rbl             canonical Redblue entry point
   modules/AppHttpd.rb           import link for `rb test`
   src/modules/AppHttpd.rb       import link for running from `src/`
   tests/app-httpd_test.rb       deterministic unit and integration tests
+  tests/app-httpd_slice3_test.rbl  Slice 3 hardening tests (canonical)
+  tests/app-httpd_slice3_test.rb   `.rb` mirror for `rb test` discovery
   tests/fixtures/public/        static assets used by the tests
 ```
+
+`src/app-httpd.rbl` is the canonical entry for new runs.  It imports the
+implementation in `src/app-httpd.rb`, so existing `rb run src/app-httpd.rb`
+commands and both module import links continue to work.
 
 ## Run
 
 From `apps/app-httpd`:
 
 ```sh
-rb run src/app-httpd.rb --help
-rb run src/app-httpd.rb --request tests/fixtures/request.txt
-rb run src/app-httpd.rb --request tests/fixtures/request.txt --root tests/fixtures/public
-rb run src/app-httpd.rb --serve --root tests/fixtures/public
-rb run src/app-httpd.rb --serve --keep-alive --max-requests 100
+rb run src/app-httpd.rbl --help
+rb run src/app-httpd.rbl --request tests/fixtures/request.txt
+rb run src/app-httpd.rbl --request tests/fixtures/request.txt --root tests/fixtures/public
+rb run src/app-httpd.rbl --serve --root tests/fixtures/public
+rb run src/app-httpd.rbl --serve --keep-alive --max-requests 100
+rb run src/app-httpd.rbl --version
+rb run src/app-httpd.rbl --print-config
+rb run src/app-httpd.rbl --request tests/fixtures/request.txt --pipeline --access-log access.log
+rb run src/app-httpd.rbl --request tests/fixtures/request.txt --access-log access.log --log-format combined
+rb run src/app-httpd.rbl --serve --access-log access.log --log-limit 1048576 --log-backups 2 --state state.json --recovery 2 --max-connections 4
+rb run src/app-httpd.rbl --log-verify access.log
+rb run src/app-httpd.rbl --log-repair access.log --log-format json
 ```
 
 `--request FILE` parses one raw HTTP request and prints the serialized response.
+With `--pipeline` it processes every complete request in the file and appends
+one access-journal record per response when `--access-log FILE` is present.
 `--serve` reads a stream of HTTP requests from standard input and writes the
 responses. With `--keep-alive` it uses the persistent-connection pipeline and
 accepts `--max-requests N`; without that flag it keeps the original
-line-oriented replay behaviour. The demo router is used by both commands. The
-CLI rejects `--idle-timeout` in either mode because the blocking stdin adapter
-has no nonblocking read or background timer; library callers advance time
-deterministically with `connection_advance`.
+line-oriented replay behaviour. Supplying `--access-log`, `--state`,
+`--recovery N`, or `--max-connections N` selects the hardened adapter, which
+journals each response, persists connection progress, retries idempotent
+transient responses, and bounds cooperative work. The demo router is used by
+both commands. The CLI rejects `--idle-timeout` in either mode because the
+blocking stdin adapter has no nonblocking read or background timer; library
+callers advance time deterministically with `connection_advance`.
 
 Example request file:
 
@@ -177,6 +218,34 @@ Important functions:
 | `line_stream_feed(buffer, line, router, root)` | `{buffer, output, count}` for one LF-delimited line |
 | `serve_line_stream(lines, router, root)` | `{output, count}` over a list of LF-delimited lines |
 | `serve_stdio(router, root)` | reads requests from standard input |
+| `new_access_log(options)` | access-journal state with path/format/limits |
+| `access_log_record(request, response, options)` | journal entry record |
+| `access_log_line(entry, format)` | `json`, `common`, or `combined` line |
+| `access_log_append(log, entry)` | `{ok, log, message}` append/rotate result |
+| `access_log_load(path, options)` | `{ok, log, recovered, message}` |
+| `access_log_verify(path, options)` | `{ok, valid, invalid, total, bytes, message}` |
+| `access_log_repair(path, options)` | `{ok, valid, dropped, message}` |
+| `access_log_stats(log)` | journal counters |
+| `connection_snapshot(connection)` | serializable connection record |
+| `connection_restore(snapshot, options)` | `{ok, connection, message}` |
+| `save_connection_state(path, connection)` | `{ok, message}` |
+| `load_connection_state(path)` | `{ok, connection, recovered, message}` |
+| `verify_connection_state(path)` | `{ok, valid, message}` |
+| `new_scheduler(options)` | bounded scheduler state |
+| `scheduler_submit(scheduler, raw, options)` | queues complete requests |
+| `scheduler_tick(scheduler, router, root)` | processes one bounded batch |
+| `scheduler_drain(scheduler, router, root)` | drains queued/retried jobs |
+| `scheduler_stats(scheduler)` | queue/completion/concurrency counters |
+| `serve_scheduler(raw, router, root, options)` | submit/drain summary |
+| `new_breaker(options)` | circuit-breaker state |
+| `breaker_allow(breaker, clock)` | `{breaker, allowed}` |
+| `breaker_record(breaker, success, clock)` | updated breaker |
+| `breaker_snapshot(breaker)` | breaker counters |
+| `process_request_recovering(raw, router, root, options)` | parse/route/retry result |
+| `serve_text_recovering(raw, router, root, options)` | pipeline with recovery |
+| `serve_text_collect(raw, router, root, options)` | pipeline plus per-request results |
+| `serve_stdio_hardened(router, root, options)` | durable stdin adapter |
+| `config_snapshot(marker)` | effective defaults as a record |
 | `demo_router(marker)` | router for the built-in demo endpoints |
 | `run_command(arguments)` | `{ok, output, message}` |
 | `main(arguments)` | CLI entry point |
@@ -334,6 +403,66 @@ end
 `{"ok": true, "received": ...}`. Invalid or empty JSON produces a `400`
 response.
 
+## Durable access journal
+
+```redblue
+set log to AppHttpd.new_access_log({
+    path: "access.log",
+    format: "json",
+    limit_bytes: 1048576,
+    backups: 2,
+    max_line: 8192
+})
+set appended to AppHttpd.access_log_append(log, AppHttpd.access_log_record(request, response, {clock: 1}))
+set verified to AppHttpd.access_log_verify("access.log", {format: "json"})
+```
+
+Each line is one JSON object, a common-log line, or a combined-log line.
+`limit_bytes: 0` disables rotation, `backups: 0` deletes the current journal on
+rotation, and `max_line` rejects an oversized line before it is written.
+`access_log_load` recovers a missing primary from `FILE.1`; `access_log_verify`
+reports `valid`/`invalid`/`total` counts; `access_log_repair` atomically
+rewrites only valid lines and leaves `FILE.bak` when a primary existed. Records
+strip CR/LF and replace double quotes so a hostile request target cannot forge
+a new journal line.
+
+## Persistent connection state
+
+```redblue
+set save to AppHttpd.save_connection_state("state.json", connection)
+set loaded to AppHttpd.load_connection_state("state.json")
+if loaded.ok is yes then
+    set connection to loaded.connection
+end
+```
+
+State is a versioned JSON envelope with a SHA-256 checksum. Writes keep a
+`FILE.bak` copy of the previous valid primary, and a corrupt or missing primary
+is restored from that backup. `load_connection_state` never applies an
+unsupported version or a checksum mismatch; callers can use
+`verify_connection_state` to check a file without changing it.
+
+## Cooperative scheduling and recovery
+
+```redblue
+set scheduler to AppHttpd.new_scheduler({max_concurrency: 4, max_queue: 1024, max_attempts: 2})
+set submitted to AppHttpd.scheduler_submit(scheduler, raw_request_stream, {})
+set tick to AppHttpd.scheduler_tick(submitted.scheduler, router, nothing)
+set drained to AppHttpd.scheduler_drain(tick.scheduler, router, nothing)
+```
+
+A tick processes at most `max_concurrency` FIFO jobs. A retryable transient
+response is re-queued only for `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, or
+`TRACE`, and only until `max_attempts`. `process_request_recovering` provides
+the same policy for one request and adds `X-Recovery-Attempts` when a retry
+occurred. `serve_text_recovering` and `serve_text_collect` apply it to a
+pipeline; `serve_scheduler` submits and drains a complete stream. The scheduler
+is cooperative and deterministic, not a thread pool; see HTTPD-010.
+
+The circuit breaker starts closed, opens after `threshold` failures, blocks
+until `reset_seconds` elapse, then allows a half-open probe; a success closes it
+and a failure reopens it. All transitions use an injected clock.
+
 ## Tests
 
 From `apps/app-httpd`:
@@ -357,6 +486,14 @@ keep-alive, `Connection` tokens, request limits, header/body limits, and
 injected-clock timeouts; the demo router end to end; CLI request replay; and
 the rejected `--idle-timeout` CLI option.
 
+Slice 3 adds `tests/app-httpd_slice3_test.rbl` and its byte-identical `.rb`
+mirror. They cover journal formats, append/load/rotation, missing-primary
+recovery, corrupt-line repair, overlong-line rejection, checksummed state
+round-trips, backup recovery without clobbering a good backup, FIFO scheduler
+batching and queue bounds, idempotent-only retries, recovery headers, breaker
+states, CLI version/config/verify/repair/pipeline behavior, log-max-line
+validation, and option rejection.
+
 ## Core limitations
 
 The Redblue standard library exposes an HTTP client (`network.get` and
@@ -372,6 +509,11 @@ clock. Arbitrary binary byte ranges are limited by the text-only file API, and
 a full-file read of a non-UTF-8 asset returns `500` because `files.read` is
 UTF-8-only. The files API exposes no `lstat`, `readlink`, or `realpath`, so
 final-component file symlinks cannot be distinguished from regular files;
-directory-component and root links are rejected when observable. The CLI also cannot return a non-zero
-process status. These gaps are recorded as `HTTPD-001` through `HTTPD-008` in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+directory-component and root links are rejected when observable. There is no
+`fsync` for durable journal or state writes, no file locking or exclusive
+create for multi-process writers, no pre-read size or streaming read for
+journals and state, no directory-creation API, and no keyed MAC to authenticate
+state. The hardened stdin adapter also has no explicit EOF signal, so it treats
+blank reads as end-of-stream. The CLI cannot return a non-zero process status.
+These gaps are recorded as `HTTPD-001` through `HTTPD-014` in
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` and `docs/ledger/app-httpd.md`.
