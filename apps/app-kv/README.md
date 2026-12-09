@@ -13,8 +13,14 @@ backup can be taken while writes continue.
 - Append-only WAL with one SHA-256 checksum per record.
 - Atomic multi-key transactions committed as one checksummed batch record.
 - Crash recovery that stops at the first torn, corrupt, or out-of-sequence
-  record and repairs the log so later appends remain recoverable.
+  record and repairs the log so later appends remain recoverable. A UTF-8 BOM
+  on the first record and CRLF line endings are normalized during replay.
+- Read-only WAL integrity inspection (`check`) that never repairs or truncates.
 - Automatic prefix scans and deterministic, key-sorted listings.
+- Atomic `append` and `rename` operations, prefix counts, and aliases for common
+  commands (`set`, `exists`, `move`, `info`).
+- Optional cooperative writer lease with PID liveness, heartbeat age, stale
+  owner reclamation, and session-checked release.
 - MVCC version chains with immutable, consistent snapshots and historical reads
   by committed sequence number.
 - Snapshot-isolated transactions with first-committer-wins write conflict
@@ -28,13 +34,16 @@ backup can be taken while writes continue.
 ## Layout
 
 - `src/app-kv.rb` - store, WAL, recovery, MVCC, transactions, compaction,
-  backup/restore, and CLI.
+  backup/restore, writer lease, and CLI.
+- `src/app-kv.rbl` - canonical Redblue entry point for new runs.
 - `tests/app-kv_test.rb` - core WAL, recovery, transaction, compaction, and CLI
   tests.
 - `tests/app-kv_mvcc_test.rb` - snapshot isolation, historical reads, version
   chains, and conflict detection tests.
 - `tests/app-kv_backup_test.rb` - online backup, manifest validation, restore,
   and backup CLI tests.
+- `tests/app-kv_slice3_test.rbl` (mirrored as `.rb`) - BOM/CRLF recovery,
+  integrity checks, CLI completeness, lease behavior, and edge-case tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -42,53 +51,71 @@ backup can be taken while writes continue.
 From `apps/app-kv`:
 
 ```sh
-rb run src/app-kv.rb put greeting hello
-rb run src/app-kv.rb get greeting
-rb run src/app-kv.rb keys
-rb run src/app-kv.rb list
-rb run src/app-kv.rb scan user:
-rb run src/app-kv.rb stats
-rb run src/app-kv.rb snapshot
-rb run src/app-kv.rb compact
-rb run src/app-kv.rb backup /tmp/app-kv.bak
-rb run src/app-kv.rb backup-info /tmp/app-kv.bak
-rb run src/app-kv.rb restore /tmp/app-kv.bak
+rb run src/app-kv.rbl put greeting hello
+rb run src/app-kv.rbl append greeting !
+rb run src/app-kv.rbl get greeting
+rb run src/app-kv.rbl keys
+rb run src/app-kv.rbl list
+rb run src/app-kv.rbl scan user:
+rb run src/app-kv.rbl count user:
+rb run src/app-kv.rbl rename greeting welcome
+rb run src/app-kv.rbl stats
+rb run src/app-kv.rbl check
+rb run src/app-kv.rbl snapshot
+rb run src/app-kv.rbl compact
+rb run src/app-kv.rbl backup /tmp/app-kv.bak
+rb run src/app-kv.rbl backup-info /tmp/app-kv.bak
+rb run src/app-kv.rbl restore /tmp/app-kv.bak
 ```
 
 The default store is `.app-kv.wal` in the current directory. Choose another path
-with `--db` or `-f` before the command:
+with `--db`/`-f` (separate or attached as `--db=PATH`/`-f=PATH`) before the
+command:
 
 ```sh
-rb run src/app-kv.rb --db /tmp/example.wal put greeting hello
+rb run src/app-kv.rbl --db /tmp/example.wal put greeting hello
+rb run src/app-kv.rbl --db=/tmp/example.wal --lock /tmp/example.wal.lock put greeting hello
 ```
+
+`--lock PATH` enables the cooperative writer lease. `--lock-stale-age SECONDS`
+allows a live but silent owner to be reclaimed after its heartbeat ages out, and
+`--no-lock` disables the lease. The lease is advisory because Redblue exposes no
+OS-level file locking.
 
 ## CLI commands
 
 | Command | Description |
 | --- | --- |
-| `put KEY VALUE...` | Store a value. |
+| `put KEY VALUE...` | Store a value (alias `set`). |
+| `append KEY VALUE...` | Append text to a value, creating it if needed. |
 | `get KEY` | Print a value or fail when the key is missing. |
 | `getat KEY SEQ` | Print a key as of a committed sequence number. |
 | `delete KEY` | Delete a key; deleting a missing key is harmless. |
-| `has KEY` | Print `yes` or `no`. |
+| `rename OLD NEW` | Atomically move a value (alias `move`). |
+| `has KEY` | Print `yes` or `no` (alias `exists`). |
 | `keys [PREFIX]` | List matching keys in sorted order. |
 | `list [PREFIX]` | List matching `key = value` entries. |
 | `scan PREFIX` | List entries whose keys start with `PREFIX`. |
+| `count [PREFIX]` | Print the number of matching keys. |
 | `versions KEY` | List the MVCC versions of a key in commit order. |
 | `snapshot` | Show the current snapshot sequence, epoch, and key count. |
-| `stats` | Show key count, WAL record count, sequence, epoch, and recovery state. |
+| `stats` | Show key count, WAL record count, sequence, epoch, bytes, and recovery state (alias `info`). |
+| `check` | Validate the WAL and report whether repair is needed without modifying it. |
 | `compact` | Rewrite the WAL with only the live key set. |
 | `recover` | Open the store, replay the WAL, and report any repair. |
 | `backup PATH` | Write a consistent online backup. |
 | `backup-info PATH` | Validate a backup and print its manifest summary. |
 | `restore PATH` | Atomically restore a backup into the configured store. |
+| `lock-info [PATH]` | Show a cooperative writer lease state. |
+| `version` | Print the app-kv version. |
 | `txn --put KEY VALUE ... --delete KEY ...` | Commit a batch atomically. |
 | `help` | Show usage. |
 
-`help`, `backup-info`, unknown commands, and commands with missing or malformed
-arguments are handled without opening the live store, so they cannot repair or
-truncate a corrupt WAL. `restore` validates its backup before replacing the
-target.
+`help`, `version`, `check`, `lock-info`, `backup-info`, unknown commands, and
+commands with missing or malformed arguments are handled without opening the
+live store, so they cannot repair or truncate a corrupt WAL. `check` inspects
+the WAL read-only and reports `needs_repair`; `restore` validates its backup
+before replacing the target.
 
 ## Module API
 
@@ -132,10 +159,14 @@ Important functions:
 
 | Function | Result |
 | --- | --- |
+| `version()` | app-kv version string. |
 | `open_store(path)` | `{ok, state, repaired, dropped, records, message}` |
+| `check_store(path)` | read-only `{ok, exists, records, next_seq, dropped, epoch, keys, bytes, terminated, normalized, needs_repair, message}` |
 | `put(state, key, value)` | `{ok, state, message}` |
+| `append_value(state, key, suffix)` | `{ok, state, existed, value, message}` |
 | `get(state, key)` | `{ok, found, value, message}` |
 | `delete(state, key)` | `{ok, state, existed, message}` |
+| `rename_key(state, old_key, new_key)` | `{ok, state, existed, message}` |
 | `key_exists(state, key)` | `yes` or `no` |
 | `key_list(state)` | sorted list of keys |
 | `entry_list(state)` | sorted list of `{key, value}` records |
@@ -157,6 +188,8 @@ Important functions:
 | `tx_scan(tx, prefix)` | sorted matching records visible to the transaction |
 | `tx_put(tx, key, value)` | `{ok, tx, message}` |
 | `tx_delete(tx, key)` | `{ok, tx, message}` |
+| `tx_append(tx, key, suffix)` | `{ok, tx, existed, message}` considering pending writes |
+| `tx_rename(tx, old_key, new_key)` | `{ok, tx, existed, message}` considering pending writes |
 | `commit(tx)` | `{ok, state, applied, conflict, message}` |
 | `rollback(tx)` | `{ok, state, message}` |
 | `compact(state)` | `{ok, state, before_records, after_records, message}` |
@@ -164,7 +197,18 @@ Important functions:
 | `read_backup(path)` | `{ok, header, records, lines, entries, versions, message}` |
 | `backup_info(path)` | `{ok, path, seq, records, keys, created, checksum, source, message}` |
 | `restore(backup_path, target_path)` | `{ok, state, restored, seq, records, keys, message}` |
-| `stats(state)` | `{ok, keys, records, next_seq, epoch, repaired, dropped, recovered, path, message}` |
+| `stats(state)` | `{ok, keys, records, next_seq, epoch, repaired, dropped, recovered, path, bytes, message}` |
+| `current_pid(root)` | OS process id read from `root/self/stat`, or `0`. |
+| `default_lock_path(db_path)` | `db_path + ".lock"` or `""`. |
+| `lock_payload(pid, session)` | a fresh lease payload record. |
+| `lock_valid(owner)` | `yes` or `no` for a lease payload. |
+| `read_lock(path)` | `{ok, owner, message}` without reclaiming. |
+| `lock_status(path, root)` | `{ok, path, locked, stale, owner, message}`. |
+| `acquire_lock(path, pid, session, root)` | `{ok, acquired, stale, owner, message}`. |
+| `acquire_lock_aged(path, pid, session, root, max_age)` | same, reclaiming a heartbeat older than `max_age`. |
+| `release_lock(path, pid)` | `{ok, message}` when owned by `pid`. |
+| `release_lock_session(path, pid, session)` | `{ok, released, message}` when both match. |
+| `run_command_locked(path, args, lock_path, stale_age)` | run a CLI command inside the lease. |
 
 `state` values are immutable records. Every mutation returns a new `state`; use
 the returned state for later calls. `scan`, `snapshot_scan`, and `tx_scan`
@@ -254,10 +298,17 @@ repaired WAL always ends with a newline: if the file is non-empty but its final
 byte is not `\n` (for example after an export stripped it, or a crash persisted
 all bytes but not the terminator), the valid prefix is rewritten with a trailing
 newline. A whitespace-only tail without a newline is normalized the same way, so
-the next append can never concatenate two records onto one line. Whenever
-anything was dropped or normalized, the valid prefix is written to a temporary
-file and atomically renamed over the WAL, so the next append cannot sit behind a
-corrupt record.
+the next append can never concatenate two records onto one line. A UTF-8 BOM at
+the start of the file and CRLF line endings are stripped before checksum
+validation and the WAL is rewritten with canonical LF records. Whenever anything
+was dropped or normalized, the valid prefix is written to a temporary file and
+atomically renamed over the WAL, so the next append cannot sit behind a corrupt
+record.
+
+`check_store(path)` (CLI `check`) performs the same replay inspection without
+writing, so operators can detect a torn tail, BOM/CRLF normalization, dropped
+records, or a sequence gap before opening the store. `open_store` then repairs
+the same condition atomically.
 
 `compact` writes the live key set as one batch record to a temporary file and
 renames it over the WAL. It also collapses the version chains to the live values
@@ -275,13 +326,19 @@ compaction are rejected on commit.
 - **Consistency**: every replayed record is validated before it is applied, and
   keys must be non-empty text while values must be text.
 - **Isolation**: transactions read a fixed MVCC snapshot, buffer operations
-  until `commit`, and use first-committer-wins conflict detection. The store is
-  designed for one writer per process.
+  until `commit`, and use first-committer-wins conflict detection. A commit also
+  detects a WAL that was truncated or reset after the transaction read its
+  snapshot. The store is designed for one writer per process.
+- **Concurrency**: `--lock PATH` enables an advisory cooperative writer lease.
+  A lease records the owner PID, session, heartbeat, and heartbeat count; a
+  stale owner (dead PID, invalid payload, or aged heartbeat) can be reclaimed.
+  Because Redblue has no atomic exclusive-create or OS file lock, a small
+  check-then-rename race remains and the lease cannot replace real file locking.
 - **Durability**: the WAL is appended before the in-memory state changes. The
   Redblue standard library does not expose `fsync`/`fdatasync`, so durability
   against sudden power loss relies on the operating system's writeback policy.
   This and the absence of cross-process file locking are recorded in
-  `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+  `docs/ledger/app-kv.md` and the shared findings ledger.
 
 ## Tests
 
@@ -303,3 +360,12 @@ compaction epochs, online backups, malformed manifests, manifest and body
 tampering, forged manifest counts and sequence gaps, filesystem failures during
 backup and restore, empty and compacted-empty backup/restore round trips, restore,
 and backup/restore round trips.
+
+The Slice 3 suite adds global option parsing (`--db=PATH`, `-f=PATH`,
+`--lock=PATH`, `--lock-stale-age`, `--no-lock`), version reporting, BOM and CRLF
+recovery and read-only `check`/`check_store` integrity reporting, append/rename
+with MVCC-visible batches, transaction append/rename including pending writes,
+WAL reset conflict detection, cooperative lease acquisition/reentrancy/stale
+reclamation/session release, lease-protected CLI commands, BOM-tolerant backup
+reads, stricter manifest validation, and directory/missing-parent path failures
+without partial files.

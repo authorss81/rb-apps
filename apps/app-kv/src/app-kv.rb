@@ -5,8 +5,112 @@ module AppKv
     constant OP_PUT to "put"
     constant OP_DELETE to "delete"
     constant OP_BATCH to "batch"
+    constant APP_NAME to "app-kv"
+    constant APP_VERSION to "0.1.0"
+    constant LOCK_SUFFIX to ".lock"
     to default_path()
         give back DEFAULT_PATH
+    end
+    to version()
+        give back APP_VERSION
+    end
+    to value_or(vo_value, vo_fallback)
+        if is_number(vo_value) then
+            give back vo_value
+        end
+        give back vo_fallback
+    end
+    to field_or(fo_record, fo_name, fo_fallback)
+        if not is_record(fo_record) then
+            give back fo_fallback
+        end
+        for each fo_key in keys(fo_record)
+            if fo_key is fo_name then
+                set fo_found to collections.field(fo_record, fo_key)
+                if fo_found is not nothing then
+                    give back fo_found
+                end
+                give back fo_fallback
+            end
+        end
+        give back fo_fallback
+    end
+    to strip_bom(sbm_text)
+        if not is_text(sbm_text) then
+            give back ""
+        end
+        if starts_with(sbm_text, "\uFEFF") then
+            give back text.slice(sbm_text, 1, length(sbm_text) - 1)
+        end
+        give back sbm_text
+    end
+    to normalize_line(nml_line)
+        if not is_text(nml_line) then
+            give back ""
+        end
+        if ends_with(nml_line, "\r") then
+            give back text.slice(nml_line, 0, length(nml_line) - 1)
+        end
+        give back nml_line
+    end
+    to current_pid(cp_root)
+        set cp_text to ""
+        try
+            set cp_text to files.read(cp_root + "/self/stat")
+        catch error of Error cp_problem
+            give back 0
+        end
+        set cp_space to text.index_of(cp_text, " ")
+        if cp_space is nothing then
+            give back 0
+        end
+        set cp_value to 0
+        try
+            set cp_value to to_number(text.slice(cp_text, 0, cp_space))
+        catch error of Error cp_error
+            give back 0
+        end
+        if floor(cp_value) is not cp_value then
+            give back 0
+        end
+        if cp_value <= 0 then
+            give back 0
+        end
+        give back cp_value
+    end
+    to unique_temp_path(utp_base, utp_tag)
+        if not is_text(utp_base) then
+            give back ""
+        end
+        if trim(utp_base) is "" then
+            give back ""
+        end
+        set utp_now to time.now()
+        set utp_seed to to_text(current_pid("/proc")) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
+        set utp_counter to 0
+        set utp_candidate to utp_base + "." + to_text(utp_tag) + "." + utp_seed
+        while files.exists(utp_candidate) and utp_counter < 100
+            set utp_counter to utp_counter + 1
+            set utp_candidate to utp_base + "." + to_text(utp_tag) + "." + utp_seed + "." + to_text(utp_counter)
+        end
+        if files.exists(utp_candidate) then
+            give back ""
+        end
+        give back utp_candidate
+    end
+    to remove_file_quiet(rfq_path)
+        if files.exists(rfq_path) then
+            try
+                files.delete(rfq_path)
+            catch error
+                give back nothing
+            end
+        end
+        give back nothing
+    end
+    to new_session(ns_pid)
+        set ns_now to time.now()
+        give back to_text(ns_pid) + "-" + to_text(ns_now.seconds) + "-" + to_text(ns_now.nanoseconds)
     end
     to empty_entries()
         give back collections.defaultdict(nothing)
@@ -343,12 +447,18 @@ module AppKv
         if not files.exists(op_path) then
             give back {ok: yes, state: op_state, repaired: no, dropped: 0, records: 0, message: ""}
         end
-        set op_lines to []
+        set op_raw to ""
         try
-            set op_lines to files.lines(op_path)
+            set op_raw to files.read(op_path)
         catch error of Error op_problem
             give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, message: "Cannot read store: " + op_problem.message}
         end
+        set op_text to strip_bom(op_raw)
+        set op_normalized to no
+        if op_text is not op_raw then
+            set op_normalized to yes
+        end
+        set op_lines to text.split(op_text, "\n")
         set op_entries to empty_entries()
         set op_versions to empty_versions()
         set op_history to []
@@ -359,11 +469,15 @@ module AppKv
         set op_broken to no
         set op_epoch to 0
         for each op_line in op_lines
-            if trim(op_line) is not "" then
+            set op_clean_line to normalize_line(op_line)
+            if op_clean_line is not op_line then
+                set op_normalized to yes
+            end
+            if trim(op_clean_line) is not "" then
                 if op_broken is yes then
                     set op_dropped to op_dropped + 1
                 else
-                    set op_parsed to parse_record_line(op_line)
+                    set op_parsed to parse_record_line(op_clean_line)
                     if op_parsed.ok is no then
                         set op_broken to yes
                         set op_dropped to op_dropped + 1
@@ -379,7 +493,7 @@ module AppKv
                                 set op_epoch to op_parsed.record.gen
                             end
                         end
-                        set op_valid_lines to push(op_valid_lines, op_line)
+                        set op_valid_lines to push(op_valid_lines, op_clean_line)
                         set op_records to op_records + 1
                         set op_expected to op_expected + 1
                     end
@@ -388,9 +502,14 @@ module AppKv
         end
         set op_repaired to no
         set op_needs_repair to op_broken
+        if op_normalized is yes then
+            set op_needs_repair to yes
+        end
         if op_broken is no then
-            if wal_terminated(op_path) is no then
-                set op_needs_repair to yes
+            if op_raw is not "" then
+                if ends_with(op_raw, "\n") is no then
+                    set op_needs_repair to yes
+                end
             end
         end
         if op_needs_repair is yes then
@@ -402,6 +521,80 @@ module AppKv
         end
         set op_state to {path: op_path, entries: op_entries, versions: op_versions, history: op_history, next_seq: op_expected, records: op_records, repaired: op_repaired, dropped: op_dropped, recovered: op_records > 0, epoch: op_epoch}
         give back {ok: yes, state: op_state, repaired: op_repaired, dropped: op_dropped, records: op_records, message: ""}
+    end
+    to check_store(ck_path)
+        if not is_text(ck_path) then
+            give back {ok: no, path: ck_path, exists: no, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Store path must be text."}
+        end
+        if trim(ck_path) is "" then
+            give back {ok: no, path: ck_path, exists: no, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Store path must not be empty."}
+        end
+        if not files.exists(ck_path) then
+            give back {ok: yes, path: ck_path, exists: no, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: ""}
+        end
+        set ck_raw to ""
+        try
+            set ck_raw to files.read(ck_path)
+        catch error of Error ck_problem
+            give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: " + ck_problem.message}
+        end
+        set ck_text to strip_bom(ck_raw)
+        set ck_normalized to no
+        if ck_text is not ck_raw then
+            set ck_normalized to yes
+        end
+        set ck_terminated to yes
+        if ck_text is not "" then
+            if ends_with(ck_text, "\n") is no then
+                set ck_terminated to no
+            end
+        end
+        set ck_entries to empty_entries()
+        set ck_expected to 1
+        set ck_records to 0
+        set ck_dropped to 0
+        set ck_broken to no
+        set ck_epoch to 0
+        for each ck_line in text.split(ck_text, "\n")
+            set ck_clean_line to normalize_line(ck_line)
+            if ck_clean_line is not ck_line then
+                set ck_normalized to yes
+            end
+            if trim(ck_clean_line) is not "" then
+                if ck_broken is yes then
+                    set ck_dropped to ck_dropped + 1
+                else
+                    set ck_parsed to parse_record_line(ck_clean_line)
+                    if ck_parsed.ok is no then
+                        set ck_broken to yes
+                        set ck_dropped to ck_dropped + 1
+                    else if ck_parsed.record.seq is not ck_expected then
+                        set ck_broken to yes
+                        set ck_dropped to ck_dropped + 1
+                    else
+                        set ck_entries to apply_record(ck_entries, ck_parsed.record)
+                        if is_number(ck_parsed.record.gen) then
+                            if ck_parsed.record.gen > ck_epoch then
+                                set ck_epoch to ck_parsed.record.gen
+                            end
+                        end
+                        set ck_records to ck_records + 1
+                        set ck_expected to ck_expected + 1
+                    end
+                end
+            end
+        end
+        set ck_needs_repair to no
+        if ck_broken is yes then
+            set ck_needs_repair to yes
+        end
+        if ck_normalized is yes then
+            set ck_needs_repair to yes
+        end
+        if ck_terminated is no then
+            set ck_needs_repair to yes
+        end
+        give back {ok: yes, path: ck_path, exists: yes, records: ck_records, next_seq: ck_expected, dropped: ck_dropped, epoch: ck_epoch, keys: length(ck_entries.entries), bytes: length(ck_raw), terminated: ck_terminated, normalized: ck_normalized, needs_repair: ck_needs_repair, message: ""}
     end
     to put(pu_state, pu_key, pu_value)
         if not is_key(pu_key) then
@@ -477,6 +670,46 @@ module AppKv
         end
         set wb_next_state to {path: wb_state.path, entries: apply_record(wb_state.entries, wb_record), versions: versions_apply_record(wb_state.versions, wb_record), history: push(wb_state.history, wb_record), next_seq: wb_state.next_seq + 1, records: wb_state.records + 1, repaired: wb_state.repaired, dropped: wb_state.dropped, recovered: wb_state.recovered, epoch: wb_state.epoch}
         give back {ok: yes, state: wb_next_state, applied: length(wb_ops), message: ""}
+    end
+    to append_value(av_state, av_key, av_suffix)
+        if not is_key(av_key) then
+            give back {ok: no, state: av_state, existed: no, value: nothing, message: "Key must be non-empty text."}
+        end
+        if not is_text(av_suffix) then
+            give back {ok: no, state: av_state, existed: no, value: nothing, message: "Value must be text."}
+        end
+        set av_existing to lookup(av_state.entries, av_key)
+        set av_base to ""
+        if av_existing.found is yes then
+            set av_base to av_existing.value
+        end
+        set av_combined to av_base + av_suffix
+        set av_put to put(av_state, av_key, av_combined)
+        if av_put.ok is no then
+            give back {ok: no, state: av_state, existed: av_existing.found, value: nothing, message: av_put.message}
+        end
+        give back {ok: yes, state: av_put.state, existed: av_existing.found, value: av_combined, message: ""}
+    end
+    to rename_key(rk_state, rk_old, rk_new)
+        if not is_key(rk_old) then
+            give back {ok: no, state: rk_state, existed: no, message: "Key must be non-empty text."}
+        end
+        if not is_key(rk_new) then
+            give back {ok: no, state: rk_state, existed: no, message: "New key must be non-empty text."}
+        end
+        set rk_existing to lookup(rk_state.entries, rk_old)
+        if rk_existing.found is no then
+            give back {ok: no, state: rk_state, existed: no, message: "Key not found: " + rk_old + "."}
+        end
+        if rk_old is rk_new then
+            give back {ok: yes, state: rk_state, existed: yes, message: ""}
+        end
+        set rk_ops to [{op: OP_PUT, key: rk_new, value: rk_existing.value}, {op: OP_DELETE, key: rk_old}]
+        set rk_written to write_batch(rk_state, rk_ops)
+        if rk_written.ok is no then
+            give back {ok: no, state: rk_state, existed: yes, message: rk_written.message}
+        end
+        give back {ok: yes, state: rk_written.state, existed: yes, message: ""}
     end
     to make_snapshot(ms_state, ms_seq)
         set ms_entries to entries_at(ms_state.versions, ms_seq)
@@ -594,9 +827,62 @@ module AppKv
         set td_op to {op: OP_DELETE, key: td_key}
         give back {ok: yes, tx: {state: td_tx.state, ops: push(td_tx.ops, td_op), snapshot: td_tx.snapshot, read_seq: td_tx.read_seq, epoch: td_tx.epoch}, message: ""}
     end
+    to tx_effective(txeff_tx, txeff_key)
+        set txeff_found to lookup(txeff_tx.snapshot.entries, txeff_key)
+        set txeff_exists to txeff_found.found
+        set txeff_value to txeff_found.value
+        for each txeff_op in txeff_tx.ops
+            if txeff_op.key is txeff_key then
+                if txeff_op.op is OP_PUT then
+                    set txeff_exists to yes
+                    set txeff_value to txeff_op.value
+                else
+                    set txeff_exists to no
+                    set txeff_value to nothing
+                end
+            end
+        end
+        give back {found: txeff_exists, value: txeff_value}
+    end
+    to tx_append(ta_tx, ta_key, ta_suffix)
+        if not is_key(ta_key) then
+            give back {ok: no, tx: ta_tx, existed: no, message: "Key must be non-empty text."}
+        end
+        if not is_text(ta_suffix) then
+            give back {ok: no, tx: ta_tx, existed: no, message: "Value must be text."}
+        end
+        set ta_existing to tx_effective(ta_tx, ta_key)
+        set ta_base to ""
+        if ta_existing.found is yes then
+            set ta_base to ta_existing.value
+        end
+        set ta_added to tx_put(ta_tx, ta_key, ta_base + ta_suffix)
+        give back {ok: ta_added.ok, tx: ta_added.tx, existed: ta_existing.found, message: ta_added.message}
+    end
+    to tx_rename(tr_tx, tr_old, tr_new)
+        if not is_key(tr_old) then
+            give back {ok: no, tx: tr_tx, existed: no, message: "Key must be non-empty text."}
+        end
+        if not is_key(tr_new) then
+            give back {ok: no, tx: tr_tx, existed: no, message: "New key must be non-empty text."}
+        end
+        set tr_existing to tx_effective(tr_tx, tr_old)
+        if tr_existing.found is no then
+            give back {ok: no, tx: tr_tx, existed: no, message: "Key not found: " + tr_old + "."}
+        end
+        if tr_old is tr_new then
+            give back {ok: yes, tx: tr_tx, existed: yes, message: ""}
+        end
+        set tr_deleted to tx_delete(tr_tx, tr_old)
+        set tr_added to tx_put(tr_deleted.tx, tr_new, tr_existing.value)
+        give back {ok: tr_added.ok, tx: tr_added.tx, existed: yes, message: tr_added.message}
+    end
     to check_conflicts(cc_tx, cc_current)
         if cc_tx.epoch is not cc_current.epoch then
             give back {conflict: yes, message: "Store was compacted after the transaction began."}
+        end
+        if cc_current.next_seq - 1 < cc_tx.read_seq then
+            give back {conflict: yes, message: "Store was reset or truncated after the transaction began."}
         end
         for each cc_key in write_keys(cc_tx.ops)
             if latest_seq(cc_current.versions, cc_key) > cc_tx.read_seq then
@@ -663,10 +949,253 @@ module AppKv
         give back {ok: yes, state: cp_next_state, before_records: cp_before, after_records: cp_after, message: ""}
     end
     to stats(st_state)
-        give back {ok: yes, keys: length(st_state.entries.entries), records: st_state.records, next_seq: st_state.next_seq, epoch: st_state.epoch, repaired: st_state.repaired, dropped: st_state.dropped, recovered: st_state.recovered, path: st_state.path, message: ""}
+        set st_bytes to 0
+        if files.exists(st_state.path) then
+            try
+                set st_bytes to length(files.read(st_state.path))
+            catch error of Error st_problem
+                set st_bytes to 0
+            end
+        end
+        give back {ok: yes, keys: length(st_state.entries.entries), records: st_state.records, next_seq: st_state.next_seq, epoch: st_state.epoch, repaired: st_state.repaired, dropped: st_state.dropped, recovered: st_state.recovered, path: st_state.path, bytes: st_bytes, message: ""}
     end
     to close_store(cs_state)
         give back {ok: yes, state: cs_state, message: ""}
+    end
+    to lock_payload(lp_pid, lp_session)
+        set lp_now to time.now().seconds
+        give back {pid: lp_pid, session: lp_session, app: APP_NAME, version: APP_VERSION, started_epoch: lp_now, heartbeat: lp_now, beats: 0}
+    end
+    to lock_valid(lv_owner)
+        if not is_record(lv_owner) then
+            give back no
+        end
+        set lv_pid to field_or(lv_owner, "pid", nothing)
+        if not is_number(lv_pid) then
+            give back no
+        end
+        if lv_pid <= 0 then
+            give back no
+        end
+        if floor(lv_pid) is not lv_pid then
+            give back no
+        end
+        set lv_session to field_or(lv_owner, "session", nothing)
+        if not is_text(lv_session) then
+            give back no
+        end
+        if trim(lv_session) is "" then
+            give back no
+        end
+        set lv_app to field_or(lv_owner, "app", APP_NAME)
+        if not is_text(lv_app) then
+            give back no
+        end
+        if lv_app is not "" and lv_app is not APP_NAME then
+            give back no
+        end
+        set lv_beats to field_or(lv_owner, "beats", 0)
+        if not is_number(lv_beats) then
+            give back no
+        end
+        if lv_beats < 0 then
+            give back no
+        end
+        set lv_heartbeat to field_or(lv_owner, "heartbeat", 0)
+        if not is_number(lv_heartbeat) then
+            give back no
+        end
+        if lv_heartbeat < 0 then
+            give back no
+        end
+        give back yes
+    end
+    to read_lock(rl_path)
+        if not is_text(rl_path) then
+            give back {ok: no, owner: nothing, message: "no lock path given"}
+        end
+        if trim(rl_path) is "" then
+            give back {ok: no, owner: nothing, message: "no lock path given"}
+        end
+        if files.exists(rl_path) is no then
+            give back {ok: no, owner: nothing, message: "lock not found: " + rl_path}
+        end
+        set rl_text to ""
+        try
+            set rl_text to files.read(rl_path)
+        catch error of Error rl_problem
+            give back {ok: no, owner: nothing, message: "cannot read lock " + rl_path + ": " + rl_problem.message}
+        end
+        set rl_owner to nothing
+        try
+            set rl_owner to json.parse(text.trim(strip_bom(rl_text)))
+        catch error of Error rl_parse_problem
+            give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
+        end
+        if not is_record(rl_owner) then
+            give back {ok: no, owner: nothing, message: "lock payload is not an object"}
+        end
+        if lock_valid(rl_owner) is no then
+            give back {ok: no, owner: nothing, message: "lock payload is invalid"}
+        end
+        give back {ok: yes, owner: rl_owner, message: ""}
+    end
+    to pid_alive(pa_pid, pa_root)
+        set pa_number to value_or(pa_pid, 0)
+        if pa_number <= 0 then
+            give back no
+        end
+        if floor(pa_number) is not pa_number then
+            give back no
+        end
+        give back files.exists(pa_root + "/" + to_text(pa_number))
+    end
+    to lock_status(ls_path, ls_root)
+        if not is_text(ls_path) then
+            give back {ok: no, path: ls_path, locked: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if trim(ls_path) is "" then
+            give back {ok: no, path: ls_path, locked: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if files.exists(ls_path) is no then
+            give back {ok: yes, path: ls_path, locked: no, stale: no, owner: nothing, message: ""}
+        end
+        set ls_read to read_lock(ls_path)
+        if ls_read.ok is no then
+            give back {ok: yes, path: ls_path, locked: yes, stale: yes, owner: nothing, message: ls_read.message}
+        end
+        set ls_pid to field_or(ls_read.owner, "pid", 0)
+        if pid_alive(ls_pid, ls_root) is yes then
+            give back {ok: yes, path: ls_path, locked: yes, stale: no, owner: ls_read.owner, message: ""}
+        end
+        give back {ok: yes, path: ls_path, locked: yes, stale: yes, owner: ls_read.owner, message: ""}
+    end
+    to acquire_lock_internal(ali_path, ali_pid, ali_session, ali_root, ali_max_age)
+        if not is_text(ali_path) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if trim(ali_path) is "" then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if not is_number(ali_pid) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock pid must be a whole number"}
+        end
+        if ali_pid <= 0 then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock pid must be a whole number"}
+        end
+        if floor(ali_pid) is not ali_pid then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock pid must be a whole number"}
+        end
+        if not is_text(ali_session) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock session must be text"}
+        end
+        if trim(ali_session) is "" then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock session must not be empty"}
+        end
+        set ali_stale to no
+        if files.exists(ali_path) is yes then
+            set ali_current to lock_status(ali_path, ali_root)
+            if ali_current.locked is yes then
+                set ali_owner_pid to value_or(field_or(ali_current.owner, "pid", 0), 0)
+                if ali_owner_pid is not ali_pid then
+                    set ali_reclaim to no
+                    if ali_current.stale is yes then
+                        set ali_reclaim to yes
+                    else if value_or(ali_max_age, 0) > 0 then
+                        set ali_heartbeat to field_or(ali_current.owner, "heartbeat", nothing)
+                        if is_number(ali_heartbeat) then
+                            if time.now().seconds - ali_heartbeat > ali_max_age then
+                                set ali_reclaim to yes
+                            end
+                        end
+                    end
+                    if ali_reclaim is no then
+                        give back {ok: no, acquired: no, stale: no, owner: ali_current.owner, message: "another app-kv writer holds the lock (pid " + to_text(ali_owner_pid) + ")"}
+                    end
+                    set ali_stale to yes
+                end
+            else
+                set ali_stale to yes
+            end
+        end
+        set ali_payload to lock_payload(ali_pid, ali_session)
+        set ali_temporary to unique_temp_path(ali_path, "lock")
+        if ali_temporary is "" then
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot choose a lock temporary path for " + ali_path}
+        end
+        try
+            files.write(ali_temporary, json.stringify(ali_payload) + "\n")
+            files.rename(ali_temporary, ali_path)
+        catch error of Error ali_problem
+            remove_file_quiet(ali_temporary)
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + ali_path + ": " + ali_problem.message}
+        end
+        give back {ok: yes, acquired: yes, stale: ali_stale, owner: ali_payload, message: ""}
+    end
+    to acquire_lock(al_path, al_pid, al_session, al_root)
+        give back acquire_lock_internal(al_path, al_pid, al_session, al_root, 0)
+    end
+    to acquire_lock_aged(ala_path, ala_pid, ala_session, ala_root, ala_max_age)
+        give back acquire_lock_internal(ala_path, ala_pid, ala_session, ala_root, ala_max_age)
+    end
+    to release_lock_session(rls_path, rls_pid, rls_session)
+        if not is_text(rls_path) then
+            give back {ok: no, released: no, message: "no lock path given"}
+        end
+        if trim(rls_path) is "" then
+            give back {ok: no, released: no, message: "no lock path given"}
+        end
+        if files.exists(rls_path) is no then
+            give back {ok: yes, released: no, message: ""}
+        end
+        set rls_current to read_lock(rls_path)
+        if rls_current.ok is no then
+            give back {ok: no, released: no, message: "lock is not valid: " + rls_current.message}
+        end
+        set rls_owner_pid to value_or(field_or(rls_current.owner, "pid", 0), 0)
+        set rls_owner_session to to_text(field_or(rls_current.owner, "session", ""))
+        if rls_owner_pid is not rls_pid or rls_owner_session is not rls_session then
+            give back {ok: no, released: no, message: "lock is owned by another session"}
+        end
+        try
+            files.delete(rls_path)
+        catch error of Error rls_problem
+            give back {ok: no, released: no, message: "cannot remove lock " + rls_path + ": " + rls_problem.message}
+        end
+        give back {ok: yes, released: yes, message: ""}
+    end
+    to release_lock(rl_path, rl_pid)
+        if not is_text(rl_path) then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if trim(rl_path) is "" then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if files.exists(rl_path) is no then
+            give back {ok: yes, message: ""}
+        end
+        set rl_current to read_lock(rl_path)
+        if rl_current.ok is yes then
+            set rl_owner_pid to value_or(field_or(rl_current.owner, "pid", 0), 0)
+            if rl_owner_pid is not rl_pid then
+                give back {ok: no, message: "lock is owned by pid " + to_text(rl_owner_pid)}
+            end
+        end
+        try
+            files.delete(rl_path)
+        catch error of Error rl_problem
+            give back {ok: no, message: "cannot remove lock " + rl_path + ": " + rl_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to default_lock_path(dlp_db)
+        if not is_text(dlp_db) then
+            give back ""
+        end
+        if trim(dlp_db) is "" then
+            give back ""
+        end
+        give back dlp_db + LOCK_SUFFIX
     end
     to split_header(sh_text)
         set sh_index to text.index_of(sh_text, "\n")
@@ -722,13 +1251,14 @@ module AppKv
         catch error of Error rb_problem
             give back backup_failure("Cannot read backup: " + rb_problem.message)
         end
+        set rb_text to strip_bom(rb_text)
         set rb_split to split_header(rb_text)
         if trim(rb_split.header_text) is "" then
             give back backup_failure("Backup has no manifest.")
         end
         set rb_header to nothing
         try
-            set rb_header to json.parse(rb_split.header_text)
+            set rb_header to json.parse(text.trim(rb_split.header_text))
         catch error of Error rb_parse_error
             give back backup_failure("Backup manifest is not valid JSON.")
         end
@@ -753,6 +1283,21 @@ module AppKv
         if not is_text(rb_header.body_sha256) then
             give back backup_failure("Backup manifest has no body checksum.")
         end
+        if not is_text(field_or(rb_header, "source", nothing)) then
+            give back backup_failure("Backup manifest has no source.")
+        end
+        if not is_number(field_or(rb_header, "created", nothing)) then
+            give back backup_failure("Backup manifest has no creation time.")
+        end
+        if rb_header.seq < 0 or floor(rb_header.seq) is not rb_header.seq then
+            give back backup_failure("Backup manifest sequence must be a non-negative whole number.")
+        end
+        if rb_header.records < 0 or floor(rb_header.records) is not rb_header.records then
+            give back backup_failure("Backup manifest record count must be a non-negative whole number.")
+        end
+        if rb_header.keys < 0 or floor(rb_header.keys) is not rb_header.keys then
+            give back backup_failure("Backup manifest key count must be a non-negative whole number.")
+        end
         if hash_sha256(rb_split.body) is not rb_header.body_sha256 then
             give back backup_failure("Backup body checksum does not match its manifest.")
         end
@@ -763,8 +1308,9 @@ module AppKv
         set rb_expected to 1
         if rb_split.body is not "" then
             for each rb_line in text.split(rb_split.body, "\n")
-                if trim(rb_line) is not "" then
-                    set rb_parsed to parse_record_line(rb_line)
+                set rb_clean_line to normalize_line(rb_line)
+                if trim(rb_clean_line) is not "" then
+                    set rb_parsed to parse_record_line(rb_clean_line)
                     if rb_parsed.ok is no then
                         give back backup_failure("Backup record is invalid: " + rb_parsed.message)
                     end
@@ -774,7 +1320,7 @@ module AppKv
                     set rb_entries to apply_record(rb_entries, rb_parsed.record)
                     set rb_versions to versions_apply_record(rb_versions, rb_parsed.record)
                     set rb_records to push(rb_records, rb_parsed.record)
-                    set rb_lines to push(rb_lines, rb_line)
+                    set rb_lines to push(rb_lines, rb_clean_line)
                     set rb_expected to rb_expected + 1
                 end
             end
@@ -825,7 +1371,7 @@ module AppKv
         give back fe_entry.key + " = " + fe_entry.value
     end
     to usage()
-        give back "app-kv - embedded ACID key-value store with an append-only WAL\n\nUsage:\n  rb run src/app-kv.rb [--db PATH] <command> [options]\n\nCommands:\n  put KEY VALUE...            Store a value\n  get KEY                     Print a value\n  getat KEY SEQ               Print a key as of a committed sequence\n  delete KEY                  Delete a key\n  has KEY                     Print yes or no\n  keys [PREFIX]               List keys, optionally by prefix\n  list [PREFIX]               List key = value entries\n  scan PREFIX                 List entries under a prefix\n  versions KEY                Show the MVCC versions of a key\n  snapshot                    Show the current MVCC snapshot\n  stats                       Show store statistics\n  compact                     Rewrite the WAL with only live keys\n  recover                     Open the store and report recovery\n  backup PATH                 Write a consistent online backup\n  backup-info PATH            Validate and describe a backup\n  restore PATH                Restore a backup into the configured store\n  txn [--put KEY VALUE]... [--delete KEY]...\n                              Commit a batch atomically\n  help                        Show this help\n\nThe default store is .app-kv.wal. Every mutation is appended to the WAL\nbefore it is applied in memory, and every record carries a SHA-256 checksum.\nTorn or corrupt tails are dropped and repaired on open. MVCC snapshots read a\nconsistent committed view, and backups are validated by a manifest checksum."
+        give back "app-kv - embedded ACID key-value store with an append-only WAL\n\nUsage:\n  rb run src/app-kv.rb [--db PATH] [--lock PATH] <command> [options]\n\nGlobal options:\n  --db PATH, -f PATH        Select the store WAL (also --db=PATH, -f=PATH)\n  --lock PATH               Cooperative writer lease (also --lock=PATH)\n  --lock-stale-age SECONDS  Reclaim a heartbeat lease older than SECONDS\n  --no-lock                 Disable the writer lease\n\nCommands:\n  put KEY VALUE...            Store a value (alias: set)\n  append KEY VALUE...         Append text to a value, creating it if needed\n  get KEY                     Print a value\n  getat KEY SEQ               Print a key as of a committed sequence\n  delete KEY                  Delete a key\n  rename OLD NEW              Atomically move a value (alias: move)\n  has KEY                     Print yes or no (alias: exists)\n  keys [PREFIX]               List keys, optionally by prefix\n  list [PREFIX]               List key = value entries\n  scan PREFIX                 List entries under a prefix\n  count [PREFIX]              Print the number of matching keys\n  versions KEY                Show the MVCC versions of a key\n  snapshot                    Show the current MVCC snapshot\n  stats                       Show store statistics (alias: info)\n  check                       Validate the WAL without repairing it\n  compact                     Rewrite the WAL with only live keys\n  recover                     Open the store and report recovery\n  backup PATH                 Write a consistent online backup\n  backup-info PATH            Validate and describe a backup\n  restore PATH                Restore a backup into the configured store\n  lock-info [PATH]            Show the cooperative writer lease state\n  version                     Print the app-kv version\n  txn [--put KEY VALUE]... [--delete KEY]...\n                              Commit a batch atomically\n  help                        Show this help\n\nThe default store is .app-kv.wal. Every mutation is appended to the WAL\nbefore it is applied in memory, and every record carries a SHA-256 checksum.\nTorn or corrupt tails are dropped and repaired on open. BOM and CRLF line\nendings are normalized while replaying. MVCC snapshots read a consistent\ncommitted view, and backups are validated by a manifest checksum."
     end
     to command_error(ce_message)
         give back {ok: no, output: "", message: ce_message, changed: no}
@@ -857,12 +1403,22 @@ module AppKv
         give back {ok: yes, ops: pt_ops, message: ""}
     end
     to validate_command_arguments(vc_command, vc_rest)
-        if not list_contains(["put", "get", "delete", "del", "remove", "has", "keys", "list", "scan", "stats", "recover", "compact", "txn", "transaction", "getat", "get-at", "versions", "snapshot", "backup"], vc_command) then
+        if not list_contains(["put", "set", "append", "get", "delete", "del", "remove", "rename", "move", "has", "exists", "keys", "list", "scan", "count", "stats", "info", "recover", "compact", "txn", "transaction", "getat", "get-at", "versions", "snapshot", "backup"], vc_command) then
             give back {ok: no, message: "Unknown command '" + vc_command + "'. Try 'help'."}
         end
-        if vc_command is "put" then
+        if vc_command is "put" or vc_command is "set" then
             if length(vc_rest) < 2 then
                 give back {ok: no, message: "put needs a key and a value."}
+            end
+        end
+        if vc_command is "append" then
+            if length(vc_rest) < 2 then
+                give back {ok: no, message: "append needs a key and a value."}
+            end
+        end
+        if vc_command is "rename" or vc_command is "move" then
+            if length(vc_rest) < 2 then
+                give back {ok: no, message: "rename needs an old key and a new key."}
             end
         end
         if vc_command is "get" then
@@ -875,7 +1431,7 @@ module AppKv
                 give back {ok: no, message: "delete needs a key."}
             end
         end
-        if vc_command is "has" then
+        if vc_command is "has" or vc_command is "exists" then
             if length(vc_rest) < 1 then
                 give back {ok: no, message: "has needs a key."}
             end
@@ -925,6 +1481,33 @@ module AppKv
         if rc_command is "help" or rc_command is "--help" or rc_command is "-h" then
             give back command_success(usage(), no)
         end
+        if rc_command is "version" or rc_command is "--version" or rc_command is "-v" then
+            give back command_success(version(), no)
+        end
+        if rc_command is "check" or rc_command is "verify" then
+            set rc_check to check_store(rc_path)
+            if rc_check.ok is no then
+                give back command_error(rc_check.message)
+            end
+            set rc_lines to ["path: " + rc_check.path, "exists: " + to_text(rc_check.exists), "records: " + to_text(rc_check.records), "keys: " + to_text(rc_check.keys), "next_seq: " + to_text(rc_check.next_seq), "epoch: " + to_text(rc_check.epoch), "dropped: " + to_text(rc_check.dropped), "bytes: " + to_text(rc_check.bytes), "terminated: " + to_text(rc_check.terminated), "normalized: " + to_text(rc_check.normalized), "needs_repair: " + to_text(rc_check.needs_repair)]
+            give back command_success(join(rc_lines, "\n"), rc_check.needs_repair)
+        end
+        if rc_command is "lock-info" or rc_command is "lock" then
+            set rc_lock_path to default_lock_path(rc_path)
+            if length(rc_rest) > 0 then
+                set rc_lock_path to rc_rest[0]
+            end
+            set rc_lock_state to lock_status(rc_lock_path, "/proc")
+            if rc_lock_state.ok is no then
+                give back command_error(rc_lock_state.message)
+            end
+            set rc_lines to ["path: " + rc_lock_state.path, "locked: " + to_text(rc_lock_state.locked), "stale: " + to_text(rc_lock_state.stale)]
+            if rc_lock_state.owner is not nothing then
+                set rc_lines to push(rc_lines, "pid: " + to_text(field_or(rc_lock_state.owner, "pid", 0)))
+                set rc_lines to push(rc_lines, "session: " + to_text(field_or(rc_lock_state.owner, "session", "")))
+            end
+            give back command_success(join(rc_lines, "\n"), no)
+        end
         if rc_command is "backup-info" or rc_command is "inspect-backup" then
             if length(rc_rest) < 1 then
                 give back command_error("backup-info needs a path.")
@@ -959,7 +1542,7 @@ module AppKv
             give back command_error(rc_opened.message)
         end
         set rc_state to rc_opened.state
-        if rc_command is "put" then
+        if rc_command is "put" or rc_command is "set" then
             if length(rc_rest) < 2 then
                 give back command_error("put needs a key and a value.")
             end
@@ -970,6 +1553,28 @@ module AppKv
                 give back command_error(rc_result.message)
             end
             give back command_success("Stored " + rc_key + ".", yes)
+        end
+        if rc_command is "append" then
+            if length(rc_rest) < 2 then
+                give back command_error("append needs a key and a value.")
+            end
+            set rc_key to rc_rest[0]
+            set rc_value to join(skip(rc_rest, 1), " ")
+            set rc_result to append_value(rc_state, rc_key, rc_value)
+            if rc_result.ok is no then
+                give back command_error(rc_result.message)
+            end
+            give back command_success("Appended to " + rc_key + ".", yes)
+        end
+        if rc_command is "rename" or rc_command is "move" then
+            if length(rc_rest) < 2 then
+                give back command_error("rename needs an old key and a new key.")
+            end
+            set rc_result to rename_key(rc_state, rc_rest[0], rc_rest[1])
+            if rc_result.ok is no then
+                give back command_error(rc_result.message)
+            end
+            give back command_success("Renamed " + rc_rest[0] + " to " + rc_rest[1] + ".", yes)
         end
         if rc_command is "get" then
             if length(rc_rest) < 1 then
@@ -997,11 +1602,18 @@ module AppKv
             end
             give back command_success("Deleted " + rc_rest[0] + ".", yes)
         end
-        if rc_command is "has" then
+        if rc_command is "has" or rc_command is "exists" then
             if length(rc_rest) < 1 then
                 give back command_error("has needs a key.")
             end
             give back command_success(to_text(key_exists(rc_state, rc_rest[0])), no)
+        end
+        if rc_command is "count" then
+            set rc_prefix to ""
+            if length(rc_rest) > 0 then
+                set rc_prefix to rc_rest[0]
+            end
+            give back command_success(to_text(length(scan(rc_state, rc_prefix))), no)
         end
         if rc_command is "keys" then
             set rc_prefix to ""
@@ -1047,9 +1659,9 @@ module AppKv
             end
             give back command_success(join(rc_lines, "\n"), no)
         end
-        if rc_command is "stats" then
+        if rc_command is "stats" or rc_command is "info" then
             set rc_summary to stats(rc_state)
-            set rc_lines to ["keys: " + to_text(rc_summary.keys), "records: " + to_text(rc_summary.records), "next_seq: " + to_text(rc_summary.next_seq), "epoch: " + to_text(rc_summary.epoch), "repaired: " + to_text(rc_summary.repaired), "dropped: " + to_text(rc_summary.dropped), "recovered: " + to_text(rc_summary.recovered)]
+            set rc_lines to ["keys: " + to_text(rc_summary.keys), "records: " + to_text(rc_summary.records), "next_seq: " + to_text(rc_summary.next_seq), "epoch: " + to_text(rc_summary.epoch), "bytes: " + to_text(rc_summary.bytes), "repaired: " + to_text(rc_summary.repaired), "dropped: " + to_text(rc_summary.dropped), "recovered: " + to_text(rc_summary.recovered)]
             give back command_success(join(rc_lines, "\n"), no)
         end
         if rc_command is "recover" then
@@ -1152,19 +1764,106 @@ module AppKv
         end
         give back command_error("Unknown command '" + rc_command + "'. Try 'help'.")
     end
+    to parse_lock_age(pla_text)
+        set pla_age to 0
+        try
+            set pla_age to to_number(pla_text)
+        catch error of Error pla_problem
+            give back {ok: no, value: 0, message: "Lock stale age must be a whole non-negative number."}
+        end
+        if floor(pla_age) is not pla_age then
+            give back {ok: no, value: 0, message: "Lock stale age must be a whole non-negative number."}
+        end
+        if pla_age < 0 then
+            give back {ok: no, value: 0, message: "Lock stale age must be a whole non-negative number."}
+        end
+        give back {ok: yes, value: pla_age, message: ""}
+    end
     to parse_store_args(psa_arguments)
         set psa_path to default_path()
-        set psa_args to psa_arguments
-        if length(psa_args) >= 1 then
-            if psa_args[0] is "--db" or psa_args[0] is "-f" then
-                if length(psa_args) < 2 then
-                    give back {ok: no, path: psa_path, args: psa_args, message: "--db needs a path."}
+        set psa_lock to nothing
+        set psa_lock_age to 0
+        set psa_index to 0
+        while psa_index < length(psa_arguments)
+            set psa_token to psa_arguments[psa_index]
+            if psa_token is "--db" or psa_token is "-f" then
+                if psa_index + 1 >= length(psa_arguments) then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--db needs a path."}
                 end
-                set psa_path to psa_args[1]
-                set psa_args to skip(psa_args, 2)
+                set psa_path to psa_arguments[psa_index + 1]
+                set psa_index to psa_index + 2
+            else if starts_with(psa_token, "--db=") then
+                set psa_path to text.slice(psa_token, length("--db="), length(psa_token) - length("--db="))
+                set psa_index to psa_index + 1
+            else if starts_with(psa_token, "-f=") then
+                set psa_path to text.slice(psa_token, length("-f="), length(psa_token) - length("-f="))
+                set psa_index to psa_index + 1
+            else if psa_token is "--lock" then
+                if psa_index + 1 >= length(psa_arguments) then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock needs a path."}
+                end
+                set psa_lock to psa_arguments[psa_index + 1]
+                set psa_index to psa_index + 2
+            else if starts_with(psa_token, "--lock=") then
+                set psa_lock to text.slice(psa_token, length("--lock="), length(psa_token) - length("--lock="))
+                if trim(psa_lock) is "" then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock needs a path."}
+                end
+                set psa_index to psa_index + 1
+            else if psa_token is "--lock-stale-age" then
+                if psa_index + 1 >= length(psa_arguments) then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: "--lock-stale-age needs a value."}
+                end
+                set psa_parsed_age to parse_lock_age(psa_arguments[psa_index + 1])
+                if psa_parsed_age.ok is no then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: psa_parsed_age.message}
+                end
+                set psa_lock_age to psa_parsed_age.value
+                set psa_index to psa_index + 2
+            else if starts_with(psa_token, "--lock-stale-age=") then
+                set psa_parsed_age to parse_lock_age(text.slice(psa_token, length("--lock-stale-age="), length(psa_token) - length("--lock-stale-age=")))
+                if psa_parsed_age.ok is no then
+                    give back {ok: no, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: psa_parsed_age.message}
+                end
+                set psa_lock_age to psa_parsed_age.value
+                set psa_index to psa_index + 1
+            else if psa_token is "--no-lock" then
+                set psa_lock to nothing
+                set psa_index to psa_index + 1
+            else
+                give back {ok: yes, path: psa_path, args: skip(psa_arguments, psa_index), lock: psa_lock, lock_stale_age: psa_lock_age, message: ""}
             end
         end
-        give back {ok: yes, path: psa_path, args: psa_args, message: ""}
+        give back {ok: yes, path: psa_path, args: [], lock: psa_lock, lock_stale_age: psa_lock_age, message: ""}
+    end
+    to run_command_locked(rcl_path, rcl_arguments, rcl_lock, rcl_stale_age)
+        if rcl_lock is nothing then
+            give back run_command(rcl_path, rcl_arguments)
+        end
+        if not is_text(rcl_lock) then
+            give back command_error("Lock path must be text.")
+        end
+        if trim(rcl_lock) is "" then
+            give back run_command(rcl_path, rcl_arguments)
+        end
+        if paths_alias(rcl_lock, rcl_path) then
+            give back command_error("Lock path must differ from the store path.")
+        end
+        set rcl_pid to current_pid("/proc")
+        if rcl_pid <= 0 then
+            give back command_error("Cannot determine the process id for the writer lease.")
+        end
+        set rcl_session to new_session(rcl_pid)
+        set rcl_acquired to acquire_lock_aged(rcl_lock, rcl_pid, rcl_session, "/proc", rcl_stale_age)
+        if rcl_acquired.ok is no or rcl_acquired.acquired is no then
+            give back command_error(rcl_acquired.message)
+        end
+        set rcl_result to run_command(rcl_path, rcl_arguments)
+        set rcl_released to release_lock_session(rcl_lock, rcl_pid, rcl_session)
+        if rcl_released.ok is no then
+            give back command_error(rcl_released.message)
+        end
+        give back rcl_result
     end
     to main(mn_arguments)
         set mn_parsed to parse_store_args(mn_arguments)
@@ -1172,7 +1871,7 @@ module AppKv
             console.error("Error: " + mn_parsed.message)
             give back nothing
         end
-        set mn_result to run_command(mn_parsed.path, mn_parsed.args)
+        set mn_result to run_command_locked(mn_parsed.path, mn_parsed.args, mn_parsed.lock, mn_parsed.lock_stale_age)
         if mn_result.ok is yes then
             if mn_result.output is not "" then
                 say mn_result.output
