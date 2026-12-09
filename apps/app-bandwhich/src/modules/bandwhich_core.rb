@@ -750,6 +750,77 @@ module Bandwhich
         end
         give back ept_ip + ":" + to_text(ept_port)
     end
+    // ---- capture, DNS, history and filtering helpers --------------------
+    to dns_new_state()
+        import bandwhich_protocol
+        give back bandwhich_protocol.bp_dns_default()
+    end
+    to dns_read_hosts(hosts_path)
+        import bandwhich_protocol
+        set drh_text to ""
+        try
+            set drh_text to files.read(hosts_path)
+        catch error
+            set drh_text to ""
+        end
+        give back bandwhich_protocol.bp_parse_hosts(drh_text)
+    end
+    to dns_enrich_report(der_report, der_state, der_now, der_limit, der_hosts)
+        import bandwhich_protocol
+        set der_result to bandwhich_protocol.bp_dns_enrich(der_state, der_report.connections, der_now, der_limit, der_hosts)
+        set der_report.connections to der_result.connections
+        set der_report.dns_pending to der_result.pending
+        set der_report.dns_resolved to der_result.resolved
+        give back {report: der_report, state: der_result.state, requested: der_result.requested, resolved: der_result.resolved}
+    end
+    to history_new_state(ttl_seconds, max_entries)
+        import bandwhich_protocol
+        give back bandwhich_protocol.bp_empty_history(ttl_seconds, max_entries)
+    end
+    to history_update_report(hur_report, hur_state, hur_now, hur_seconds)
+        import bandwhich_protocol
+        set hur_work to bandwhich_protocol.bp_track_connections(hur_state, hur_report.connections, hur_now, hur_seconds)
+        set hur_report.history_connections to bandwhich_protocol.bp_history_records(hur_work, hur_now, no)
+        set hur_report.retained_connections to length(hur_report.history_connections)
+        set hur_report.history_expired to hur_work.expired
+        give back {report: hur_report, state: hur_work}
+    end
+    to interface_diff(ifd_previous, ifd_current)
+        import bandwhich_protocol
+        set ifd_diff to bandwhich_protocol.bp_diff_interfaces(ifd_previous, ifd_current)
+        give back {diff: ifd_diff, message: bandwhich_protocol.bp_interface_event(ifd_diff)}
+    end
+    to capture_diagnostics()
+        import bandwhich_protocol
+        set cgd_proc to files.exists("/proc/net/dev")
+        set cgd_bpf to files.exists("/dev/bpf0")
+        set cgd_platform to bandwhich_protocol.bp_platform(cgd_proc, cgd_bpf)
+        set cgd_errors to []
+        set cgd_interfaces to []
+        set cgd_connections to []
+        if cgd_platform is "linux" then
+            set cgd_sources to ["/proc/net/dev", "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"]
+            for each cgd_source in cgd_sources
+                if files.exists(cgd_source) is yes then
+                    try
+                        set cgd_text to files.read(cgd_source)
+                        if text.ends_with(cgd_source, "/dev") then
+                            set cgd_interfaces to parse_net_dev(cgd_text)
+                        end
+                    catch error of Error cgd_problem
+                        set cgd_errors to push(cgd_errors, bandwhich_protocol.bp_capture_error(cgd_source, to_text(cgd_problem.message)))
+                    end
+                end
+            end
+        end
+        try
+            set cgd_connections to collect_connections(0)
+        catch error
+            set cgd_connections to []
+        end
+        set cgd_status to bandwhich_protocol.bp_capture_status(cgd_platform, cgd_interfaces, cgd_connections, cgd_errors)
+        give back cgd_status
+    end
     to is_connection_visible(icv_connection)
         if icv_connection.active is yes then
             give back yes
@@ -759,8 +830,71 @@ module Bandwhich
         end
         give back no
     end
+    to filter_rows(frl_rows, frl_state, frl_tab)
+        import bandwhich_protocol
+        set frl_filtered to frl_rows
+        set frl_query to ""
+        if frl_state.filter is not nothing then
+            set frl_query to frl_state.filter
+        end
+        set frl_host to ""
+        if frl_state.host_filter is not nothing then
+            set frl_host to frl_state.host_filter
+        end
+        if frl_tab is "connections" then
+            if frl_state.show_all is no and frl_state.show_history is no then
+                set frl_filtered to filter(frl_filtered, is_connection_visible)
+            end
+            if frl_host is not "" then
+                set frl_filtered to bandwhich_protocol.bp_filter_hosts(frl_filtered, frl_host)
+            end
+            if frl_query is not "" then
+                set frl_filtered to bandwhich_protocol.bp_filter_connections(frl_filtered, frl_query)
+            end
+        else
+            if frl_query is not "" then
+                set frl_filtered to bandwhich_protocol.bp_filter_processes(frl_filtered, frl_query)
+            end
+        end
+        give back frl_filtered
+    end
+    to normalize_sort_field(nsf_field, nsf_fallback)
+        import bandwhich_protocol
+        give back bandwhich_protocol.bp_normalize_sort(nsf_field, nsf_fallback)
+    end
+    to pcap_report_from_text(prt_text, prt_local_ips, prt_max_records, prt_now)
+        import bandwhich_protocol
+        set prt_parsed to bandwhich_protocol.bp_parse_pcap(prt_text, prt_max_records)
+        if prt_parsed.ok is no then
+            give back {ok: no, error: prt_parsed.reason, report: nothing, parsed: prt_parsed}
+        end
+        set prt_packets to bandwhich_protocol.bp_pcap_packets(prt_parsed)
+        set prt_seconds to bandwhich_protocol.bp_pcap_duration(prt_packets)
+        if prt_seconds <= 0 then
+            set prt_seconds to 1
+        end
+        set prt_flows to bandwhich_protocol.bp_aggregate_flows(prt_packets, prt_local_ips)
+        set prt_connections to bandwhich_protocol.bp_add_flow_rates(prt_flows, prt_seconds)
+        set prt_rx to 0
+        set prt_tx to 0
+        for each prt_connection in prt_connections
+            set prt_rx to prt_rx + prt_connection.rx_rate
+            set prt_tx to prt_tx + prt_connection.tx_rate
+        end
+        set prt_report to {seconds: prt_seconds, time_text: time.format(time.now().seconds, "%H:%M:%S"), interfaces: [], connections: prt_connections, processes: [], totals: {rx_rate: prt_rx, tx_rate: prt_tx}, active_connections: length(prt_connections), process_count: 0, interface_events: {added: [], removed: [], reset: [], added_count: 0, removed_count: 0, reset_count: 0}, history_connections: [], retained_connections: 0, capture: {platform: "pcap", mode: "pcap", healthy: yes, permission_denied: no, messages: [], summary: "capturing from pcap", recovery: ""}, pcap: {packet_count: prt_parsed.packet_count, byte_count: prt_parsed.byte_count, linktype: prt_parsed.linktype, truncated: prt_parsed.truncated, nano: prt_parsed.nano}}
+        give back {ok: yes, error: "", report: prt_report, parsed: prt_parsed, packets: prt_packets}
+    end
+    to read_pcap_report(rpr_path, rpr_local_ips, rpr_max_records, rpr_now)
+        set rpr_text to ""
+        try
+            set rpr_text to files.read(rpr_path)
+        catch error of Error rpr_problem
+            give back {ok: no, error: "cannot read " + rpr_path + ": " + to_text(rpr_problem.message), report: nothing, parsed: nothing, packets: []}
+        end
+        give back pcap_report_from_text(rpr_text, rpr_local_ips, rpr_max_records, rpr_now)
+    end
     to initial_state(ins_page_size)
-        give back {tab: "processes", selected: 0, offset: 0, page_size: ins_page_size, sort_field: "rx_rate", sort_desc: yes, paused: no, show_help: no, show_all: no, message: "", running: yes}
+        give back {tab: "processes", selected: 0, offset: 0, page_size: ins_page_size, sort_field: "rx_rate", sort_desc: yes, paused: no, show_help: no, show_all: no, message: "", running: yes, filter: "", host_filter: "", show_history: no, dns_enabled: yes, auto: no}
     end
     to keep_visible(kpv_state, kpv_count)
         if kpv_count <= 0 then
@@ -788,6 +922,14 @@ module Bandwhich
                 give back {field: "protocol", desc: no}
             else if cys_state.sort_field is "protocol" then
                 give back {field: "state_text", desc: no}
+            else if cys_state.sort_field is "state_text" then
+                give back {field: "host", desc: no}
+            else if cys_state.sort_field is "host" then
+                give back {field: "process", desc: no}
+            else if cys_state.sort_field is "process" then
+                give back {field: "remote_ip", desc: no}
+            else if cys_state.sort_field is "remote_ip" then
+                give back {field: "local_port", desc: no}
             end
             give back {field: "rx_rate", desc: yes}
         end
@@ -869,6 +1011,55 @@ module Bandwhich
             set apk_state.message to ""
         else if apk_command is "c" or apk_command is "clear" then
             set apk_state.message to ""
+        else if text.starts_with(apk_command, "/") then
+            set apk_state.filter to text.trim(text.slice(apk_command, 1, length(apk_command) - 1))
+            set apk_state.selected to 0
+            set apk_state.offset to 0
+            if apk_state.filter is "" then
+                set apk_state.message to "Filter cleared"
+            else
+                set apk_state.message to "Filter: " + apk_state.filter
+            end
+        else if text.starts_with(apk_command, ":host ") then
+            set apk_state.host_filter to text.trim(text.slice(apk_command, 6, length(apk_command) - 6))
+            set apk_state.selected to 0
+            set apk_state.offset to 0
+            set apk_state.message to "Host filter: " + apk_state.host_filter
+        else if text.starts_with(apk_command, ":filter ") then
+            set apk_state.filter to text.trim(text.slice(apk_command, 8, length(apk_command) - 8))
+            set apk_state.selected to 0
+            set apk_state.offset to 0
+            set apk_state.message to "Filter: " + apk_state.filter
+        else if text.starts_with(apk_command, ":sort ") then
+            set apk_state.sort_field to normalize_sort_field(text.trim(text.slice(apk_command, 6, length(apk_command) - 6)), apk_state.sort_field)
+            if apk_state.sort_field is "rx_rate" or apk_state.sort_field is "tx_rate" or apk_state.sort_field is "connections" then
+                set apk_state.sort_desc to yes
+            else
+                set apk_state.sort_desc to no
+            end
+            set apk_state.selected to 0
+            set apk_state.offset to 0
+            set apk_state.message to "Sorted by " + apk_state.sort_field
+        else if apk_command is ":history" then
+            if apk_state.show_history is yes then
+                set apk_state.show_history to no
+                set apk_state.message to "History hidden"
+            else
+                set apk_state.show_history to yes
+                set apk_state.message to "History shown"
+            end
+        else if apk_command is ":dns" then
+            if apk_state.dns_enabled is yes then
+                set apk_state.dns_enabled to no
+                set apk_state.message to "DNS resolution off"
+            else
+                set apk_state.dns_enabled to yes
+                set apk_state.message to "DNS resolution on"
+            end
+        else if apk_command is ":clear" or apk_command is "x" then
+            set apk_state.filter to ""
+            set apk_state.host_filter to ""
+            set apk_state.message to "Filters cleared"
         else if apk_command is "" or apk_command is "r" or apk_command is "refresh" then
             set apk_state.message to "Refreshed"
         else
@@ -880,9 +1071,17 @@ module Bandwhich
         set rwf_rows to rwf_report.processes
         if rwf_state.tab is "connections" then
             set rwf_rows to rwf_report.connections
-            if rwf_state.show_all is no then
-                set rwf_rows to filter(rwf_rows, is_connection_visible)
+            set rwf_history to rwf_report.history_connections
+            if rwf_state.show_history is yes and rwf_history is not nothing then
+                if length(rwf_history) > 0 then
+                    for each rwf_retained in rwf_history
+                        set rwf_rows to push(rwf_rows, rwf_retained)
+                    end
+                end
             end
+            set rwf_rows to filter_rows(rwf_rows, rwf_state, "connections")
+        else
+            set rwf_rows to filter_rows(rwf_rows, rwf_state, "processes")
         end
         give back sort_records(rwf_rows, rwf_state.sort_field, rwf_state.sort_desc)
     end
@@ -898,7 +1097,15 @@ module Bandwhich
         if ccr_selected is yes then
             set ccr_marker to ">"
         end
-        give back ccr_marker + " " + fit(text.uppercase(ccr_connection.protocol), 5) + " " + fit_right(to_text(ccr_connection.pid), 7) + " " + fit_right(format_rate(ccr_connection.rx_rate), 11) + " " + fit_right(format_rate(ccr_connection.tx_rate), 11) + " " + fit(endpoint_text(ccr_connection.local_ip, ccr_connection.local_port), 22) + " -> " + fit(endpoint_text(ccr_connection.remote_ip, ccr_connection.remote_port), 22) + " " + fit(ccr_connection.state_text, 12) + " " + fit(ccr_connection.process, 20)
+        set ccr_host to ccr_connection.host
+        if ccr_host is nothing then
+            set ccr_host to ""
+        end
+        set ccr_active to " "
+        if ccr_connection.active is no then
+            set ccr_active to "~"
+        end
+        give back ccr_marker + ccr_active + fit(text.uppercase(ccr_connection.protocol), 5) + " " + fit_right(to_text(ccr_connection.pid), 7) + " " + fit_right(format_rate(ccr_connection.rx_rate), 11) + " " + fit_right(format_rate(ccr_connection.tx_rate), 11) + " " + fit(endpoint_text(ccr_connection.local_ip, ccr_connection.local_port), 22) + " -> " + fit(endpoint_text(ccr_connection.remote_ip, ccr_connection.remote_port), 22) + " " + fit(ccr_connection.state_text, 12) + " " + fit(ccr_host, 20) + " " + fit(ccr_connection.process, 20)
     end
     to interface_row(inr_interface)
         give back fit(inr_interface.name, 12) + " " + fit_right(format_rate(inr_interface.rx_rate), 13) + " " + fit_right(format_rate(inr_interface.tx_rate), 13) + " " + fit_right(format_bytes(inr_interface.rx_delta), 12) + " " + fit_right(format_bytes(inr_interface.tx_delta), 12)
@@ -911,6 +1118,34 @@ module Bandwhich
         set rsc_lines to []
         set rsc_lines to push(rsc_lines, ansi_clear(0))
         set rsc_lines to push(rsc_lines, HEARTBEAT + "  " + rsc_report.time_text + "  RX " + format_rate(rsc_report.totals.rx_rate) + "  TX " + format_rate(rsc_report.totals.tx_rate) + "  " + to_text(rsc_report.active_connections) + " conns  " + to_text(rsc_report.process_count) + " procs")
+        set rsc_retained to rsc_report.retained_connections
+        if rsc_retained is not nothing then
+            if rsc_retained > 0 then
+                set rsc_lines to push(rsc_lines, "Retained short-lived connections: " + to_text(rsc_retained))
+            end
+        end
+        set rsc_capture to rsc_report.capture
+        if rsc_capture is not nothing then
+            if rsc_capture.permission_denied is yes then
+                set rsc_lines to push(rsc_lines, "CAPTURE ERROR: " + rsc_capture.summary + " (" + rsc_capture.recovery + ")")
+            end
+        end
+        set rsc_events to rsc_report.interface_events
+        if rsc_events is not nothing then
+            set rsc_event_parts to []
+            if rsc_events.added_count > 0 then
+                set rsc_event_parts to push(rsc_event_parts, "added " + text.join(rsc_events.added, ","))
+            end
+            if rsc_events.removed_count > 0 then
+                set rsc_event_parts to push(rsc_event_parts, "removed " + text.join(rsc_events.removed, ","))
+            end
+            if rsc_events.reset_count > 0 then
+                set rsc_event_parts to push(rsc_event_parts, "reset " + text.join(rsc_events.reset, ","))
+            end
+            if length(rsc_event_parts) > 0 then
+                set rsc_lines to push(rsc_lines, "INTERFACES " + text.join(rsc_event_parts, "; "))
+            end
+        end
         set rsc_lines to push(rsc_lines, "IFACE        RX/s          TX/s          RX delta     TX delta")
         set rsc_interface_rows to sort_records(rsc_report.interfaces, "rx_rate", yes)
         set rsc_interface_limit to smaller(4, length(rsc_interface_rows))
@@ -925,12 +1160,25 @@ module Bandwhich
             set rsc_tab_text to "TAB  processes  [connections]"
         end
         set rsc_lines to push(rsc_lines, rsc_tab_text + "   sort=" + rsc_state.sort_field)
+        set rsc_filter_text to ""
+        if rsc_state.filter is not nothing and rsc_state.filter is not "" then
+            set rsc_filter_text to "filter=" + rsc_state.filter
+        end
+        if rsc_state.host_filter is not nothing and rsc_state.host_filter is not "" then
+            if rsc_filter_text is not "" then
+                set rsc_filter_text to rsc_filter_text + " "
+            end
+            set rsc_filter_text to rsc_filter_text + "host=" + rsc_state.host_filter
+        end
+        if rsc_filter_text is not "" then
+            set rsc_lines to push(rsc_lines, "FILTER " + rsc_filter_text)
+        end
         if rsc_state.paused is yes then
             set rsc_lines to push(rsc_lines, "PAUSED")
         end
         set rsc_rows to rows_for(rsc_report, rsc_state)
         if rsc_state.tab is "connections" then
-            set rsc_lines to push(rsc_lines, "  " + fit("PROTO", 5) + " " + fit_right("PID", 7) + " " + fit_right("RX/s", 11) + " " + fit_right("TX/s", 11) + " " + fit("LOCAL", 22) + " -> " + fit("REMOTE", 22) + " " + fit("STATE", 12) + " PROCESS")
+            set rsc_lines to push(rsc_lines, "  " + " " + fit("PROTO", 5) + " " + fit_right("PID", 7) + " " + fit_right("RX/s", 11) + " " + fit_right("TX/s", 11) + " " + fit("LOCAL", 22) + " -> " + fit("REMOTE", 22) + " " + fit("STATE", 12) + " " + fit("HOST", 20) + " PROCESS")
             if length(rsc_rows) is 0 then
                 set rsc_lines to push(rsc_lines, "  (no active connections)")
             else
@@ -954,18 +1202,19 @@ module Bandwhich
         if rsc_state.show_help is yes then
             set rsc_lines to push(rsc_lines, "Keys: tab switch panel, j/down next, k/up previous, g/home first, end last")
             set rsc_lines to push(rsc_lines, "      next/pgdn page down, prev/pgup page up, s sort, a show all")
+            set rsc_lines to push(rsc_lines, "      /TEXT filter, :host HOST filter, :sort FIELD, :history, :dns")
             set rsc_lines to push(rsc_lines, "      p pause, h/? help, c clear, r/Enter refresh, q quit")
         else
-            set rsc_lines to push(rsc_lines, "Keys: tab panel  j/k move  next/prev page  s sort  a all  p pause  h help  q quit")
+            set rsc_lines to push(rsc_lines, "Keys: tab panel  j/k move  next/prev page  s sort  a all  / filter  :host host  p pause  h help  q quit")
         end
         set rsc_lines to push(rsc_lines, "Selected " + to_text(rsc_state.selected + 1) + " of " + to_text(length(rsc_rows)) + "  " + rsc_state.message)
         give back text.join(rsc_lines, "\n")
     end
     to help_text(hlt_marker)
-        give back APP_NAME + " " + APP_VERSION + " - a Redblue bandwidth monitor\n\nUsage:\n  rb run src/app-bandwhich.rb               interactive monitor\n  rb run src/app-bandwhich.rb --once        print one report\n  rb run src/app-bandwhich.rb --json        print one report as JSON\n  rb run src/app-bandwhich.rb --interval=2  seconds between samples\n  rb run src/app-bandwhich.rb --connections start on the connection panel\n  rb run src/app-bandwhich.rb --all         include idle connections\n\nKeys:\n  tab             switch between processes and connections\n  j/down, k/up    move the selection\n  next/prev       page down or up\n  g/home, end     first or last row\n  s               cycle the sort field\n  a               show or hide idle connections\n  p               pause or resume sampling\n  h/?             toggle help\n  c               clear the status message\n  r/Enter         take a fresh sample\n  q               quit"
+        give back APP_NAME + " " + APP_VERSION + " - a Redblue bandwidth monitor\n\nUsage:\n  rb run src/app-bandwhich.rbl                 interactive monitor\n  rb run src/app-bandwhich.rbl --once          print one report\n  rb run src/app-bandwhich.rbl --json          print one report as JSON\n  rb run src/app-bandwhich.rbl --auto --frames=5  fixed-interval live frames\n  rb run src/app-bandwhich.rbl --interval=2    seconds between samples\n  rb run src/app-bandwhich.rbl --connections   start on the connection panel\n  rb run src/app-bandwhich.rbl --all           include idle connections\n  rb run src/app-bandwhich.rbl --filter=ssh    filter process/connection fields\n  rb run src/app-bandwhich.rbl --host=example  filter by resolved host or IP\n  rb run src/app-bandwhich.rbl --sort=tx_rate  choose the initial sort key\n  rb run src/app-bandwhich.rbl --pcap=FILE     replay a classic pcap capture\n  rb run src/app-bandwhich.rbl --local=IP      local address for pcap direction\n  rb run src/app-bandwhich.rbl --history-ttl=N keep short-lived rows N seconds\n  rb run src/app-bandwhich.rbl --max-connections=N bound retained connections\n  rb run src/app-bandwhich.rbl --no-dns        disable hostname lookups\n  rb run src/app-bandwhich.rbl --diagnose      print capture diagnostics\n\nKeys:\n  tab             switch between processes and connections\n  j/down, k/up    move the selection\n  next/prev       page down or up\n  g/home, end     first or last row\n  s               cycle the sort field\n  a               show or hide idle connections\n  /TEXT           filter the current panel\n  :host HOST      filter connections by host or remote IP\n  :sort FIELD     jump to a sort field (rx_rate, tx_rate, host, process)\n  :history        show retained short-lived connections\n  :dns            toggle hostname resolution\n  :clear / x      clear filters\n  p               pause or resume sampling\n  h/?             toggle help\n  c               clear the status message\n  r/Enter         take a fresh sample\n  q               quit\n\nRedblue exposes line-oriented input rather than raw key events; press Enter\nafter each command. The core has no raw socket, BPF, thread or async-DNS API.\nLive Linux capture reads /proc, pcap replay covers Linux/macOS captures, and the\nbounded DNS queue resolves from the hosts file without blocking sampling. See\ndocs/ledger/app-bandwhich.md."
     end
     to parse_args(par_arguments)
-        set par_options to {once: no, json: no, help: no, interval: 1, page_size: 15, all: no, tab: "processes"}
+        set par_options to {once: no, json: no, help: no, interval: 1, page_size: 15, all: no, tab: "processes", filter: "", host_filter: "", hosts_file: "/etc/hosts", sort_field: "", sort_set: no, dns: yes, history_ttl: 30, max_connections: 2048, frames: 0, auto: no, pcap: "", local_ips: [], diagnose: no, dns_step: 8}
         for each par_argument in par_arguments
             if par_argument is "--once" or par_argument is "-1" then
                 set par_options.once to yes
@@ -976,6 +1225,15 @@ module Bandwhich
                 set par_options.help to yes
             else if par_argument is "--all" then
                 set par_options.all to yes
+            else if par_argument is "--auto" then
+                set par_options.auto to yes
+            else if par_argument is "--diagnose" then
+                set par_options.diagnose to yes
+                set par_options.once to yes
+            else if par_argument is "--dns" then
+                set par_options.dns to yes
+            else if par_argument is "--no-dns" then
+                set par_options.dns to no
             else if par_argument is "--connections" or par_argument is "-c" then
                 set par_options.tab to "connections"
             else if par_argument is "--processes" then
@@ -1000,55 +1258,233 @@ module Bandwhich
                 if par_page_size is not nothing and par_page_size > 0 then
                     set par_options.page_size to math.floor(par_page_size)
                 end
+            else if text.starts_with(par_argument, "--frames=") then
+                set par_frames to nothing
+                try
+                    set par_frames to to_number(text.slice(par_argument, 9, length(par_argument) - 9))
+                catch error
+                    set par_frames to nothing
+                end
+                if par_frames is not nothing and par_frames >= 0 then
+                    set par_options.frames to math.floor(par_frames)
+                    if par_options.frames > 0 then
+                        set par_options.auto to yes
+                    end
+                end
+            else if text.starts_with(par_argument, "--filter=") then
+                set par_options.filter to text.slice(par_argument, 9, length(par_argument) - 9)
+            else if text.starts_with(par_argument, "--host=") then
+                set par_options.host_filter to text.slice(par_argument, 7, length(par_argument) - 7)
+            else if text.starts_with(par_argument, "--hosts-file=") then
+                set par_options.hosts_file to text.slice(par_argument, 13, length(par_argument) - 13)
+            else if text.starts_with(par_argument, "--sort=") then
+                set par_options.sort_field to normalize_sort_field(text.slice(par_argument, 7, length(par_argument) - 7), "rx_rate")
+                set par_options.sort_set to yes
+            else if text.starts_with(par_argument, "--pcap=") then
+                set par_options.pcap to text.slice(par_argument, 7, length(par_argument) - 7)
+                set par_options.once to yes
+            else if text.starts_with(par_argument, "--local=") then
+                set par_options.local_ips to push(par_options.local_ips, text.slice(par_argument, 8, length(par_argument) - 8))
+            else if text.starts_with(par_argument, "--history-ttl=") then
+                set par_ttl to nothing
+                try
+                    set par_ttl to to_number(text.slice(par_argument, 14, length(par_argument) - 14))
+                catch error
+                    set par_ttl to nothing
+                end
+                if par_ttl is not nothing and par_ttl >= 0 then
+                    set par_options.history_ttl to par_ttl
+                end
+            else if text.starts_with(par_argument, "--max-connections=") then
+                set par_max to nothing
+                try
+                    set par_max to to_number(text.slice(par_argument, 18, length(par_argument) - 18))
+                catch error
+                    set par_max to nothing
+                end
+                if par_max is not nothing and par_max > 0 then
+                    set par_options.max_connections to math.floor(par_max)
+                end
+            else if text.starts_with(par_argument, "--dns-step=") then
+                set par_step to nothing
+                try
+                    set par_step to to_number(text.slice(par_argument, 11, length(par_argument) - 11))
+                catch error
+                    set par_step to nothing
+                end
+                if par_step is not nothing and par_step > 0 then
+                    set par_options.dns_step to math.floor(par_step)
+                end
             end
         end
         give back par_options
     end
+    to build_live_report(bwl_previous, bwl_current, bwl_dns, bwl_history, bwl_hosts, bwl_options, bwl_now)
+        set bwl_report to build_report(bwl_previous, bwl_current)
+        set bwl_diff to interface_diff(bwl_previous.interfaces, bwl_current.interfaces)
+        set bwl_report.interface_events to bwl_diff.diff
+        set bwl_report.interface_message to bwl_diff.message
+        set bwl_report.capture to capture_diagnostics()
+        set bwl_dns_result to dns_enrich_report(bwl_report, bwl_dns, bwl_now, bwl_options.dns_step, bwl_hosts)
+        set bwl_report to bwl_dns_result.report
+        set bwl_history_result to history_update_report(bwl_report, bwl_history, bwl_now, bwl_report.seconds)
+        set bwl_report to bwl_history_result.report
+        give back {report: bwl_report, dns: bwl_dns_result.state, history: bwl_history_result.state, event: bwl_diff.message}
+    end
+    to apply_options_to_state(aos_state, aos_options)
+        set aos_state.show_all to aos_options.all
+        set aos_state.tab to aos_options.tab
+        set aos_state.filter to aos_options.filter
+        set aos_state.host_filter to aos_options.host_filter
+        set aos_state.auto to aos_options.auto
+        if aos_options.sort_set is yes then
+            set aos_state.sort_field to aos_options.sort_field
+            if aos_options.sort_field is "rx_rate" or aos_options.sort_field is "tx_rate" or aos_options.sort_field is "connections" then
+                set aos_state.sort_desc to yes
+            else
+                set aos_state.sort_desc to no
+            end
+        end
+        give back aos_state
+    end
+    to run_pcap(rpc_options)
+        set rpc_now to time.now().seconds
+        set rpc_result to read_pcap_report(rpc_options.pcap, rpc_options.local_ips, 100000, rpc_now)
+        if rpc_result.ok is no then
+            say "Error: " + rpc_result.error
+            give back nothing
+        end
+        set rpc_report to rpc_result.report
+        if rpc_options.dns is yes then
+            set rpc_hosts to dns_read_hosts(rpc_options.hosts_file)
+            set rpc_enriched to dns_enrich_report(rpc_report, dns_new_state(), rpc_now, rpc_options.dns_step, rpc_hosts)
+            set rpc_report to rpc_enriched.report
+        end
+        if rpc_options.json is yes then
+            say json.stringify(rpc_report)
+            give back nothing
+        end
+        set rpc_state to initial_state(rpc_options.page_size)
+        set rpc_state to apply_options_to_state(rpc_state, rpc_options)
+        set rpc_state.show_all to yes
+        set rpc_state.tab to "connections"
+        say render_screen(rpc_report, rpc_state)
+        give back nothing
+    end
+    to diagnose_output(dgo_status)
+        set dgo_lines to []
+        set dgo_lines to push(dgo_lines, APP_NAME + " capture diagnostics")
+        set dgo_lines to push(dgo_lines, "platform: " + dgo_status.platform)
+        set dgo_lines to push(dgo_lines, "mode: " + dgo_status.mode)
+        set dgo_lines to push(dgo_lines, "healthy: " + to_text(dgo_status.healthy))
+        set dgo_lines to push(dgo_lines, "permission denied: " + to_text(dgo_status.permission_denied))
+        set dgo_lines to push(dgo_lines, "summary: " + dgo_status.summary)
+        set dgo_lines to push(dgo_lines, "recovery: " + dgo_status.recovery)
+        for each dgo_message in dgo_status.messages
+            set dgo_lines to push(dgo_lines, "message: " + dgo_message)
+        end
+        give back text.join(dgo_lines, "\n")
+    end
     to run_once(ron_options)
+        if ron_options.diagnose is yes then
+            set ron_status to capture_diagnostics()
+            if ron_options.json is yes then
+                say json.stringify(ron_status)
+            else
+                say diagnose_output(ron_status)
+            end
+            give back nothing
+        end
+        if ron_options.pcap is not "" then
+            run_pcap(ron_options)
+            give back nothing
+        end
         set ron_previous to collect_snapshot(0)
         if ron_options.interval > 0 then
             time.sleep(ron_options.interval)
         end
         set ron_current to collect_snapshot(0)
-        set ron_report to build_report(ron_previous, ron_current)
+        set ron_now to time.now().seconds
+        set ron_hosts to dns_read_hosts(ron_options.hosts_file)
+        set ron_live to build_live_report(ron_previous, ron_current, dns_new_state(), history_new_state(ron_options.history_ttl, ron_options.max_connections), ron_hosts, ron_options, ron_now)
+        set ron_report to ron_live.report
         if ron_options.json is yes then
             say json.stringify(ron_report)
             give back nothing
         end
         set ron_state to initial_state(ron_options.page_size)
-        set ron_state.show_all to ron_options.all
-        set ron_state.tab to ron_options.tab
+        set ron_state to apply_options_to_state(ron_state, ron_options)
         say render_screen(ron_report, ron_state)
         give back nothing
     end
     to run_tui(rtu_options)
+        set rtu_hosts to dns_read_hosts(rtu_options.hosts_file)
+        set rtu_dns to dns_new_state()
+        set rtu_history to history_new_state(rtu_options.history_ttl, rtu_options.max_connections)
         set rtu_previous to collect_snapshot(0)
         if rtu_options.interval > 0 then
             time.sleep(rtu_options.interval)
         end
         set rtu_current to collect_snapshot(0)
-        set rtu_report to build_report(rtu_previous, rtu_current)
+        set rtu_now to time.now().seconds
+        set rtu_live to build_live_report(rtu_previous, rtu_current, rtu_dns, rtu_history, rtu_hosts, rtu_options, rtu_now)
+        set rtu_report to rtu_live.report
+        set rtu_dns to rtu_live.dns
+        set rtu_history to rtu_live.history
         set rtu_state to initial_state(rtu_options.page_size)
-        set rtu_state.show_all to rtu_options.all
-        set rtu_state.tab to rtu_options.tab
+        set rtu_state to apply_options_to_state(rtu_state, rtu_options)
+        set rtu_refreshes to 0
         while rtu_state.running is yes
             say render_screen(rtu_report, rtu_state)
-            print "> "
-            set rtu_key to ""
-            try
-                set rtu_key to input()
-            catch error
-                set rtu_key to "q"
-            end
-            set rtu_count to length(rows_for(rtu_report, rtu_state))
-            set rtu_state to apply_key(rtu_state, rtu_key, rtu_count)
-            if rtu_state.running is yes and rtu_state.paused is no then
-                set rtu_previous to rtu_current
-                if rtu_options.interval > 0 then
-                    time.sleep(rtu_options.interval)
+            set rtu_refreshes to rtu_refreshes + 1
+            if rtu_options.frames > 0 then
+                if rtu_refreshes >= rtu_options.frames then
+                    set rtu_state.running to no
                 end
-                set rtu_current to collect_snapshot(0)
-                set rtu_report to build_report(rtu_previous, rtu_current)
+            end
+            if rtu_state.running is yes then
+                if rtu_state.auto is yes then
+                    if rtu_options.interval > 0 then
+                        time.sleep(rtu_options.interval)
+                    end
+                    if rtu_state.paused is no then
+                        set rtu_previous to rtu_current
+                        set rtu_current to collect_snapshot(0)
+                        set rtu_now to time.now().seconds
+                        set rtu_live to build_live_report(rtu_previous, rtu_current, rtu_dns, rtu_history, rtu_hosts, rtu_options, rtu_now)
+                        set rtu_report to rtu_live.report
+                        set rtu_dns to rtu_live.dns
+                        set rtu_history to rtu_live.history
+                        if rtu_live.event is not "" then
+                            set rtu_state.message to rtu_live.event
+                        end
+                    end
+                else
+                    print "> "
+                    set rtu_key to ""
+                    try
+                        set rtu_key to input()
+                    catch error
+                        set rtu_key to "q"
+                    end
+                    set rtu_count to length(rows_for(rtu_report, rtu_state))
+                    set rtu_state to apply_key(rtu_state, rtu_key, rtu_count)
+                    if rtu_state.running is yes and rtu_state.paused is no then
+                        set rtu_previous to rtu_current
+                        if rtu_options.interval > 0 then
+                            time.sleep(rtu_options.interval)
+                        end
+                        set rtu_current to collect_snapshot(0)
+                        set rtu_now to time.now().seconds
+                        set rtu_live to build_live_report(rtu_previous, rtu_current, rtu_dns, rtu_history, rtu_hosts, rtu_options, rtu_now)
+                        set rtu_report to rtu_live.report
+                        set rtu_dns to rtu_live.dns
+                        set rtu_history to rtu_live.history
+                        if rtu_live.event is not "" then
+                            set rtu_state.message to rtu_live.event
+                        end
+                    end
+                end
             end
         end
         say "Goodbye."

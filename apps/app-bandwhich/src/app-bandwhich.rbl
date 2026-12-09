@@ -1,0 +1,7 @@
+// app-bandwhich canonical-Redblue entry point.
+//
+// The production implementation lives in src/modules/bandwhich_core.rb, which
+// remains the shared importable module used by the legacy entry, the canonical
+// entry and the deterministic test suite.
+import bandwhich_core
+bandwhich_core.main(sys.argv())

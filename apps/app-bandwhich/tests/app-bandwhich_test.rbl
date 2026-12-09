@@ -1,0 +1,562 @@
+// Canonical app-bandwhich hardening tests.
+//
+// These deterministic tests drive the pure packet/pcap/DNS/history layer and
+// the core filtering, rendering and CLI integration. Live /proc assertions at
+// the end only check types and ranges, never machine-specific traffic values.
+// ---- packet decoding ------------------------------------------------------
+test "bandwhich protocol: Ethernet decodes MAC addresses and VLAN tags"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set frame to BwFixtures.vlan_ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 1234, 80, 5)
+    set link to bp.bp_decode_ethernet(frame)
+    expect link.ok to be yes
+    expect link.ethertype to be 2048
+    expect link.offset to be 18
+    expect link.dst_mac to be "00:11:22:33:44:55"
+    expect link.src_mac to be "66:77:88:99:aa:bb"
+    set short to bp.bp_decode_ethernet([1, 2, 3])
+    expect short.ok to be no
+end
+test "bandwhich protocol: IPv4 TCP packets expose addresses ports flags and length"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set frame to BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 49152, 443, 7, 24)
+    set packet to bp.bp_parse_packet(frame)
+    expect packet.ok to be yes
+    expect packet.link_type to be "ethernet"
+    expect packet.family to be "ipv4"
+    expect packet.protocol to be "tcp"
+    expect packet.src_ip to be "10.0.0.2"
+    expect packet.dst_ip to be "8.8.8.8"
+    expect packet.src_port to be 49152
+    expect packet.dst_port to be 443
+    expect packet.payload_length to be 7
+    expect packet.wire_length to be length(frame)
+    expect text.contains(packet.tcp_flags, "PSH") to be yes
+    expect text.contains(packet.tcp_flags, "ACK") to be yes
+    expect packet.state_text to be "ESTABLISHED"
+end
+test "bandwhich protocol: IPv4 UDP and ICMP packets decode without ports on ICMP"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set udp to bp.bp_parse_packet(BwFixtures.ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 5353, 53, 9))
+    expect udp.ok to be yes
+    expect udp.protocol to be "udp"
+    expect udp.src_port to be 5353
+    expect udp.dst_port to be 53
+    expect udp.payload_length to be 9
+    set icmp to bp.bp_parse_packet(BwFixtures.ipv4_icmp(BwFixtures.private_net(), BwFixtures.public_net(), 6))
+    expect icmp.ok to be yes
+    expect icmp.protocol to be "icmp"
+    expect icmp.src_port to be 0
+    expect icmp.dst_port to be 0
+    expect icmp.payload_length to be 6
+end
+test "bandwhich protocol: IPv6 TCP and IPv4-mapped addresses decode"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set packet to bp.bp_parse_packet(BwFixtures.ipv6_tcp(BwFixtures.v6_one(), BwFixtures.v6_two(), 8080, 443, 4))
+    expect packet.ok to be yes
+    expect packet.family to be "ipv6"
+    expect packet.protocol to be "tcp"
+    expect packet.src_ip to be "2001:db8::1"
+    expect packet.dst_ip to be "2001:db8::2"
+    expect packet.src_port to be 8080
+    expect packet.dst_port to be 443
+    set mapped to bp.bp_format_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 10, 1, 1, 71], 0)
+    expect mapped to be "::ffff:10.1.1.71"
+end
+test "bandwhich protocol: malformed frames and raw IP frames fail safely"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    expect bp.bp_parse_packet([]).ok to be no
+    expect bp.bp_parse_packet([1, 2, 3]).ok to be no
+    set ethernet_garbage to BwFixtures.ethernet(34525)
+    set ethernet_garbage to BwFixtures.append_bytes(ethernet_garbage, [1, 2, 3])
+    expect bp.bp_parse_packet(ethernet_garbage).ok to be no
+    set raw_ipv4 to [69, 0, 0, 28, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 8, 8, 8, 8]
+    set raw_ipv4 to BwFixtures.append_bytes(raw_ipv4, BwFixtures.udp_header(1000, 53, 0))
+    set raw to bp.bp_parse_packet(raw_ipv4)
+    expect raw.ok to be yes
+    expect raw.link_type to be "raw"
+    expect raw.protocol to be "udp"
+end
+
+// ---- flow aggregation and pcap -------------------------------------------
+test "bandwhich protocol: flows aggregate upload and download by canonical endpoints"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set upload to bp.bp_parse_packet(BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 10, 24))
+    set download to bp.bp_parse_packet(BwFixtures.ipv4_tcp(BwFixtures.public_net(), BwFixtures.private_net(), 443, 5000, 20, 16))
+    set flows to bp.bp_aggregate_flows([upload, download], ["10.0.0.2"])
+    expect length(flows) to be 1
+    expect flows[0].local_ip to be "10.0.0.2"
+    expect flows[0].local_port to be 5000
+    expect flows[0].remote_ip to be "8.8.8.8"
+    expect flows[0].remote_port to be 443
+    expect flows[0].packets to be 2
+    expect flows[0].tx_bytes to be length(BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 10, 24))
+    expect flows[0].rx_bytes to be length(BwFixtures.ipv4_tcp(BwFixtures.public_net(), BwFixtures.private_net(), 443, 5000, 20, 16))
+    set rated to bp.bp_add_flow_rates(flows, 2)
+    expect rated[0].tx_rate to be flows[0].tx_bytes / 2
+    expect rated[0].rx_rate to be flows[0].rx_bytes / 2
+end
+test "bandwhich protocol: direction classification covers upload download loopback and external"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    expect bp.bp_direction("10.0.0.2", "8.8.8.8", ["10.0.0.2"]) to be "upload"
+    expect bp.bp_direction("8.8.8.8", "10.0.0.2", ["10.0.0.2"]) to be "download"
+    expect bp.bp_direction("10.0.0.2", "10.0.0.3", ["10.0.0.2", "10.0.0.3"]) to be "loopback"
+    expect bp.bp_direction("1.1.1.1", "8.8.8.8", ["10.0.0.2"]) to be "external"
+end
+test "bandwhich protocol: classic pcap parses little and big endian headers"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set frame to BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 3, 24)
+    set little to bp.bp_parse_pcap(BwFixtures.pcap([frame, frame], yes, no), 10)
+    expect little.ok to be yes
+    expect little.packet_count to be 2
+    expect little.linktype to be 1
+    expect little.byte_count to be length(frame) * 2
+    expect little.nano to be no
+    set big to bp.bp_parse_pcap(BwFixtures.pcap([frame], no, no), 10)
+    expect big.ok to be yes
+    expect big.packet_count to be 1
+    set nano to bp.bp_parse_pcap(BwFixtures.pcap([frame], yes, yes), 10)
+    expect nano.ok to be yes
+    expect nano.nano to be yes
+end
+test "bandwhich protocol: pcap rejects bad magic and bounds truncated records"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    expect bp.bp_parse_pcap([1, 2, 3, 4], 10).ok to be no
+    set frame to BwFixtures.ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 1000, 53, 2)
+    set good to BwFixtures.pcap([frame], yes, no)
+    set truncated to []
+    set index to 0
+    while index < length(good) - 4
+        set truncated to push(truncated, good[index])
+        set index to index + 1
+    end
+    set parsed to bp.bp_parse_pcap(truncated, 10)
+    expect parsed.ok to be yes
+    expect parsed.packet_count to be 0
+    expect parsed.truncated to be yes
+    set limited to bp.bp_parse_pcap(BwFixtures.pcap([frame, frame, frame], yes, no), 2)
+    expect limited.packet_count to be 2
+end
+test "bandwhich protocol: pcap packets carry timestamps and a duration"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set frame to BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 1, 24)
+    set parsed to bp.bp_parse_pcap(BwFixtures.pcap([frame, frame], yes, no), 10)
+    set packets to bp.bp_pcap_packets(parsed)
+    expect length(packets) to be 2
+    expect packets[0].timestamp to be 1000
+    expect packets[1].timestamp > 1001 to be yes
+    expect packets[1].timestamp < 1001.001 to be yes
+    expect bp.bp_pcap_duration(packets) > 0.99 to be yes
+    expect bp.bp_pcap_duration(packets) < 1.01 to be yes
+    expect bp.bp_pcap_duration([]) to be 0
+end
+
+// ---- hosts and asynchronous DNS queue ------------------------------------
+test "bandwhich protocol: hosts parsing ignores comments and keeps aliases"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set entries to bp.bp_parse_hosts("# comment\n127.0.0.1 localhost loopback\n10.0.0.2 alpha.example alpha\ninvalid line\n")
+    expect length(entries) to be 2
+    expect entries[0].ip to be "127.0.0.1"
+    expect entries[0].primary to be "localhost"
+    expect entries[0].names[1] to be "loopback"
+    expect bp.bp_hosts_lookup(entries, "10.0.0.2") to be "alpha.example"
+    expect bp.bp_hosts_lookup(entries, "9.9.9.9") to be ""
+    expect length(bp.bp_parse_hosts("")) to be 0
+end
+test "bandwhich protocol: DNS queue deduplicates and bounds pending requests"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set dns to bp.bp_empty_dns(4, 30, 5, 2)
+    set dns to bp.bp_dns_request(dns, "10.0.0.1", 10)
+    set dns to bp.bp_dns_request(dns, "10.0.0.1", 10)
+    expect length(dns.pending) to be 1
+    set dns to bp.bp_dns_request(dns, "10.0.0.2", 10)
+    set dns to bp.bp_dns_request(dns, "10.0.0.3", 10)
+    expect length(dns.pending) to be 2
+    expect dns.dropped to be 1
+    expect dns.pending[0] to be "10.0.0.2"
+    set dns to bp.bp_dns_request(dns, "", 10)
+    set dns to bp.bp_dns_request(dns, "0.0.0.0", 10)
+    expect length(dns.pending) to be 2
+end
+test "bandwhich protocol: DNS resolve step resolves hosts and negative-caches misses"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set hosts to bp.bp_parse_hosts("10.0.0.2 alpha\n")
+    set dns to bp.bp_empty_dns(8, 30, 5, 8)
+    set dns to bp.bp_dns_request(dns, "10.0.0.2", 10)
+    set dns to bp.bp_dns_request(dns, "9.9.9.9", 10)
+    set step to bp.bp_dns_resolve_step(dns, hosts, 11, 8)
+    expect step.resolved to be 1
+    expect step.unresolved to be 1
+    expect bp.bp_dns_lookup(step.state, "10.0.0.2", 12) to be "alpha"
+    expect bp.bp_dns_lookup(step.state, "9.9.9.9", 12) to be ""
+    expect bp.bp_dns_lookup(step.state, "10.0.0.2", 100) to be ""
+    set again to bp.bp_dns_request(step.state, "10.0.0.2", 100)
+    expect length(again.pending) to be 1
+end
+test "bandwhich protocol: DNS cache expires and evicts beyond capacity"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set dns to bp.bp_empty_dns(2, 10, 5, 8)
+    set dns to bp.bp_dns_complete(dns, "1.1.1.1", "one", 1, 10)
+    set dns to bp.bp_dns_complete(dns, "2.2.2.2", "two", 2, 10)
+    set dns to bp.bp_dns_complete(dns, "3.3.3.3", "three", 3, 10)
+    expect length(dns.entries) to be 2
+    expect bp.bp_dns_lookup(dns, "1.1.1.1", 4) to be ""
+    expect bp.bp_dns_lookup(dns, "3.3.3.3", 4) to be "three"
+    set pruned to bp.bp_dns_prune(dns, 100)
+    expect length(pruned.entries) to be 0
+end
+test "bandwhich protocol: DNS enrichment requests unknowns and resolves known hosts"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set connection_a to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "10.0.0.2", remote_port: 80, process: "alpha", host: "", pid: 1}
+    set connection_b to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 2, remote_ip: "9.9.9.9", remote_port: 443, process: "beta", host: "", pid: 2}
+    set hosts to bp.bp_parse_hosts("10.0.0.2 alpha.local\n")
+    set result to bp.bp_dns_enrich(bp.bp_dns_default(), [connection_a, connection_b], 10, 8, hosts)
+    expect result.connections[0].host to be "alpha.local"
+    expect result.connections[1].host to be ""
+    expect result.requested to be 2
+    expect result.resolved to be 1
+    expect length(result.state.pending) to be 0
+end
+
+// ---- bounded history and interface changes -------------------------------
+test "bandwhich protocol: history accumulates totals and retires missing connections"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set history to bp.bp_empty_history(30, 8)
+    set connection to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "x", pid: 10, inode: 5, state_text: "ESTABLISHED", rx_rate: 100, tx_rate: 50}
+    set history to bp.bp_track_connections(history, [connection], 10, 2)
+    expect length(history.entries) to be 1
+    expect history.entries[0].rx_total to be 200
+    expect history.entries[0].tx_total to be 100
+    expect history.entries[0].samples to be 1
+    set history to bp.bp_track_connections(history, [connection], 11, 2)
+    expect history.entries[0].rx_total to be 400
+    expect history.entries[0].samples to be 2
+    set history to bp.bp_track_connections(history, [], 12, 2)
+    expect history.entries[0].active to be no
+    expect history.retired to be 1
+    set history to bp.bp_track_connections(history, [], 50, 2)
+    expect length(history.entries) to be 0
+end
+test "bandwhich protocol: history stays bounded when many short flows arrive"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set history to bp.bp_empty_history(100, 3)
+    set index to 0
+    while index < 10
+        set connection to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1000 + index, remote_ip: "8.8.8.8", remote_port: 443, process: "p" + to_text(index), host: "", pid: index, inode: index, state_text: "ESTABLISHED", rx_rate: 1, tx_rate: 1}
+        set history to bp.bp_track_connections(history, [connection], index, 1)
+        set index to index + 1
+    end
+    expect length(history.entries) <= 3 to be yes
+    expect history.seen to be 10
+    set records to bp.bp_history_records(history, 20, no)
+    expect is_list(records) to be yes
+end
+test "bandwhich protocol: interface diff reports adds removes and counter resets"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set previous to [{name: "lo", rx_bytes: 100, tx_bytes: 100}, {name: "eth0", rx_bytes: 5, tx_bytes: 5}]
+    set current to [{name: "lo", rx_bytes: 50, tx_bytes: 200}, {name: "wlan0", rx_bytes: 1, tx_bytes: 1}]
+    set diff to bp.bp_diff_interfaces(previous, current)
+    expect diff.added_count to be 1
+    expect diff.added[0] to be "wlan0"
+    expect diff.removed_count to be 1
+    expect diff.removed[0] to be "eth0"
+    expect diff.reset_count to be 1
+    expect diff.reset[0] to be "lo"
+    set message to bp.bp_interface_event(diff)
+    expect text.contains(message, "interface added: wlan0") to be yes
+    expect text.contains(message, "interface removed: eth0") to be yes
+    expect text.contains(message, "counter reset: lo") to be yes
+    set clean to bp.bp_diff_interfaces(current, current)
+    expect bp.bp_interface_event(clean) to be ""
+end
+
+// ---- permission and platform handling ------------------------------------
+test "bandwhich protocol: permission errors are classified with recovery hints"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    expect bp.bp_is_permission_error("open: Permission denied") to be yes
+    expect bp.bp_is_permission_error("Operation not permitted") to be yes
+    expect bp.bp_is_permission_error("EACCES") to be yes
+    expect bp.bp_is_permission_error("EPERM") to be yes
+    expect bp.bp_is_permission_error("file not found") to be no
+    set error to bp.bp_capture_error("/dev/bpf0", "open: Operation not permitted")
+    expect error.permission to be yes
+    expect text.contains(error.recovery, "CAP_NET") to be yes
+    set missing to bp.bp_capture_error("/proc/net/dev", "no such file")
+    expect missing.permission to be no
+    expect text.contains(missing.recovery, "exists and is readable") to be yes
+end
+test "bandwhich protocol: capture status summarizes healthy and denied sources"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set healthy to bp.bp_capture_status("linux", [{name: "lo"}], [], [])
+    expect healthy.healthy to be yes
+    expect healthy.mode to be "proc"
+    expect healthy.permission_denied to be no
+    set denied to bp.bp_capture_status("macos", [], [], [bp.bp_capture_error("/dev/bpf0", "Permission denied")])
+    expect denied.platform to be "macos"
+    expect denied.mode to be "pcap"
+    expect denied.permission_denied to be yes
+    expect text.contains(denied.summary, "permission denied") to be yes
+    expect bp.bp_platform(yes, no) to be "linux"
+    expect bp.bp_platform(no, yes) to be "macos"
+    expect bp.bp_platform(no, no) to be "unknown"
+end
+
+// ---- filtering sorting and record access ---------------------------------
+test "bandwhich protocol: connection filters match process host address state and port"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set alpha to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "dns.example", state_text: "ESTABLISHED", pid: 10, state: "01"}
+    set beta to {protocol: "udp", local_ip: "10.0.0.2", local_port: 5353, remote_ip: "1.1.1.1", remote_port: 53, process: "beta", host: "", state_text: "ESTABLISHED", pid: 20, state: "01"}
+    set connections to [alpha, beta]
+    expect length(bp.bp_filter_connections(connections, "")) to be 2
+    expect length(bp.bp_filter_connections(connections, "alpha")) to be 1
+    expect length(bp.bp_filter_connections(connections, "dns.example")) to be 1
+    expect length(bp.bp_filter_connections(connections, "8.8.8.8")) to be 1
+    expect length(bp.bp_filter_connections(connections, "443")) to be 1
+    expect length(bp.bp_filter_connections(connections, "ESTABLISHED")) to be 2
+    expect length(bp.bp_filter_hosts(connections, "1.1.1.1")) to be 1
+    expect length(bp.bp_filter_hosts(connections, "example")) to be 1
+    expect length(bp.bp_filter_hosts(connections, "")) to be 2
+    set processes to [{pid: 10, name: "alpha", connections: 1}, {pid: 20, name: "beta", connections: 2}]
+    expect length(bp.bp_filter_processes(processes, "alp")) to be 1
+    expect length(bp.bp_filter_processes(processes, "20")) to be 1
+end
+test "bandwhich protocol: sort aliases normalize download upload host and process"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    expect bp.bp_normalize_sort("download", "rx_rate") to be "rx_rate"
+    expect bp.bp_normalize_sort("upload", "rx_rate") to be "tx_rate"
+    expect bp.bp_normalize_sort("hostname", "rx_rate") to be "host"
+    expect bp.bp_normalize_sort("proc", "rx_rate") to be "process"
+    expect bp.bp_normalize_sort("remote", "rx_rate") to be "remote_ip"
+    expect bp.bp_normalize_sort("state", "rx_rate") to be "state_text"
+    expect bp.bp_normalize_sort("", "rx_rate") to be "rx_rate"
+    expect bp.bp_normalize_sort("custom", "rx_rate") to be "custom"
+end
+test "bandwhich protocol: record access tolerates missing fields"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set record to {a: 1, b: "two"}
+    expect bp.bp_record_get(record, "a", 0) to be 1
+    expect bp.bp_record_get(record, "b", "") to be "two"
+    expect bp.bp_record_get(record, "missing", 7) to be 7
+    expect bp.bp_record_get(nothing, "a", 9) to be 9
+end
+
+// ---- core CLI state and report integration -------------------------------
+test "bandwhich core: parse_args reads every hardening flag"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set defaults to bandwhich_core.parse_args([])
+    expect defaults.filter to be ""
+    expect defaults.host_filter to be ""
+    expect defaults.hosts_file to be "/etc/hosts"
+    expect defaults.dns to be yes
+    expect defaults.history_ttl to be 30
+    expect defaults.max_connections to be 2048
+    expect defaults.frames to be 0
+    expect defaults.auto to be no
+    expect defaults.pcap to be ""
+    expect length(defaults.local_ips) to be 0
+    expect defaults.diagnose to be no
+    set options to bandwhich_core.parse_args(["--auto", "--frames=3", "--filter=ssh", "--host=example", "--hosts-file=/tmp/hosts", "--sort=upload", "--pcap=capture.pcap", "--local=10.0.0.2", "--local=::1", "--history-ttl=12", "--max-connections=99", "--dns-step=4", "--no-dns"])
+    expect options.auto to be yes
+    expect options.frames to be 3
+    expect options.filter to be "ssh"
+    expect options.host_filter to be "example"
+    expect options.hosts_file to be "/tmp/hosts"
+    expect options.sort_field to be "tx_rate"
+    expect options.sort_set to be yes
+    expect options.pcap to be "capture.pcap"
+    expect options.local_ips[0] to be "10.0.0.2"
+    expect options.local_ips[1] to be "::1"
+    expect options.history_ttl to be 12
+    expect options.max_connections to be 99
+    expect options.dns_step to be 4
+    expect options.dns to be no
+    expect options.once to be yes
+    set explicit to bandwhich_core.parse_args(["--dns", "--sort=host", "--frames=0"])
+    expect explicit.dns to be yes
+    expect explicit.sort_field to be "host"
+    expect explicit.auto to be no
+end
+test "bandwhich core: state carries filters history and DNS toggles"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set state to bandwhich_core.initial_state(8)
+    expect state.filter to be ""
+    expect state.host_filter to be ""
+    expect state.show_history to be no
+    expect state.dns_enabled to be yes
+    expect state.auto to be no
+    set state to bandwhich_core.apply_key(state, "/alpha", 10)
+    expect state.filter to be "alpha"
+    set state to bandwhich_core.apply_key(state, ":host dns.example", 10)
+    expect state.host_filter to be "dns.example"
+    set state to bandwhich_core.apply_key(state, ":sort upload", 10)
+    expect state.sort_field to be "tx_rate"
+    expect state.sort_desc to be yes
+    set state to bandwhich_core.apply_key(state, ":sort host", 10)
+    expect state.sort_field to be "host"
+    expect state.sort_desc to be no
+    set state to bandwhich_core.apply_key(state, ":history", 10)
+    expect state.show_history to be yes
+    set state to bandwhich_core.apply_key(state, ":dns", 10)
+    expect state.dns_enabled to be no
+    set state to bandwhich_core.apply_key(state, ":clear", 10)
+    expect state.filter to be ""
+    expect state.host_filter to be ""
+    set state to bandwhich_core.apply_key(state, "/beta", 10)
+    set state to bandwhich_core.apply_key(state, "x", 10)
+    expect state.filter to be ""
+    set state to bandwhich_core.apply_key(state, "/beta", 10)
+    set state to bandwhich_core.apply_key(state, "/", 10)
+    expect state.filter to be ""
+end
+test "bandwhich core: rows_for filters processes connections hosts and retained history"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set alpha to {pid: 10, name: "alpha", connections: 1, rx_rate: 30, tx_rate: 3, active: yes}
+    set beta to {pid: 20, name: "beta", connections: 2, rx_rate: 10, tx_rate: 1, active: yes}
+    set host_row to {pid: 10, name: "alpha", connections: 1, rx_rate: 5, tx_rate: 5, active: yes, protocol: "tcp", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "dns.example", state_text: "ESTABLISHED", state: "01"}
+    set other_row to {pid: 20, name: "beta", connections: 1, rx_rate: 1, tx_rate: 1, active: yes, protocol: "udp", local_ip: "10.0.0.2", local_port: 5353, remote_ip: "1.1.1.1", remote_port: 53, process: "beta", host: "", state_text: "ESTABLISHED", state: "01"}
+    set retained to {pid: 30, name: "gamma", connections: 0, rx_rate: 0, tx_rate: 0, active: no, protocol: "tcp", local_ip: "10.0.0.2", local_port: 6000, remote_ip: "9.9.9.9", remote_port: 80, process: "gamma", host: "", state_text: "ESTABLISHED", state: "01"}
+    set report to {processes: [alpha, beta], connections: [host_row, other_row], history_connections: [retained]}
+    set state to bandwhich_core.initial_state(10)
+    set state.filter to "alpha"
+    set rows to bandwhich_core.rows_for(report, state)
+    expect length(rows) to be 1
+    expect rows[0].pid to be 10
+    set state.filter to ""
+    set state.tab to "connections"
+    set rows to bandwhich_core.rows_for(report, state)
+    expect length(rows) to be 2
+    set state.filter to "dns.example"
+    set rows to bandwhich_core.rows_for(report, state)
+    expect length(rows) to be 1
+    expect rows[0].host to be "dns.example"
+    set state.filter to ""
+    set state.host_filter to "1.1.1.1"
+    set rows to bandwhich_core.rows_for(report, state)
+    expect length(rows) to be 1
+    expect rows[0].pid to be 20
+    set state.host_filter to ""
+    set state.show_all to yes
+    set state.show_history to yes
+    set rows to bandwhich_core.rows_for(report, state)
+    expect length(rows) to be 3
+    set state.sort_field to "host"
+    set state.sort_desc to no
+    set rows to bandwhich_core.rows_for(report, state)
+    expect length(rows) to be 3
+end
+test "bandwhich core: build_report still drives DNS history and interface events"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set before to {time_seconds: 1, time_text: "00:00:01", interfaces: [{name: "eth0", rx_bytes: 0, tx_bytes: 0}], connections: []}
+    set connection to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, state: "01", state_text: "ESTABLISHED", tx_queue: 3, rx_queue: 0, uid: 1, inode: 1, pid: 10, process: "alpha"}
+    set after to {time_seconds: 2, time_text: "00:00:02", interfaces: [{name: "eth0", rx_bytes: 1000, tx_bytes: 2000}, {name: "wlan0", rx_bytes: 1, tx_bytes: 1}], connections: [connection]}
+    set options to bandwhich_core.parse_args([])
+    set hosts to [{ip: "8.8.8.8", names: ["dns.example"], primary: "dns.example"}]
+    set live to bandwhich_core.build_live_report(before, after, bandwhich_core.dns_new_state(), bandwhich_core.history_new_state(30, 8), hosts, options, 2)
+    expect live.report.connections[0].host to be "dns.example"
+    expect live.report.interface_events.added_count to be 1
+    expect live.report.interface_events.added[0] to be "wlan0"
+    expect live.report.retained_connections to be 0
+    expect length(live.history.entries) to be 1
+    expect text.contains(live.report.capture.platform, "linux") or live.report.capture.platform is "macos" or live.report.capture.platform is "unknown" to be yes
+end
+test "bandwhich core: pcap report exposes flows totals and capture metadata"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set upload to BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 10, 24)
+    set download to BwFixtures.ipv4_tcp(BwFixtures.public_net(), BwFixtures.private_net(), 443, 5000, 20, 16)
+    set capture to BwFixtures.pcap([upload, download], yes, no)
+    set result to bandwhich_core.pcap_report_from_text(capture, ["10.0.0.2"], 100, 0)
+    expect result.ok to be yes
+    expect result.report.pcap.packet_count to be 2
+    expect result.report.pcap.byte_count to be length(upload) + length(download)
+    expect result.report.totals.tx_rate > 0 to be yes
+    expect result.report.totals.rx_rate > 0 to be yes
+    expect length(result.report.connections) to be 1
+    expect result.report.connections[0].packets to be 2
+    set missing to bandwhich_core.read_pcap_report("tests/fixtures/does-not-exist.pcap", [], 10, 0)
+    expect missing.ok to be no
+    expect text.contains(missing.error, "cannot read") to be yes
+    set bad to bandwhich_core.pcap_report_from_text([1, 2, 3, 4], [], 10, 0)
+    expect bad.ok to be no
+end
+test "bandwhich core: render shows host filter capture errors events and history"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set connection to {pid: 10, name: "alpha", connections: 1, rx_rate: 5, tx_rate: 5, active: yes, protocol: "tcp", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "dns.example", state_text: "ESTABLISHED", state: "01"}
+    set retained to {pid: 30, name: "gamma", connections: 0, rx_rate: 0, tx_rate: 0, active: no, protocol: "tcp", local_ip: "10.0.0.2", local_port: 6000, remote_ip: "9.9.9.9", remote_port: 80, process: "gamma", host: "", state_text: "ESTABLISHED", state: "01"}
+    set report to {seconds: 1, time_text: "12:00:00", interfaces: [{name: "eth0", rx_bytes: 1000, tx_bytes: 2000, rx_delta: 100, tx_delta: 200, rx_rate: 100, tx_rate: 200}], connections: [connection], processes: [], totals: {rx_rate: 5, tx_rate: 5}, active_connections: 1, process_count: 0, history_connections: [retained], retained_connections: 1, interface_events: {added: ["wlan0"], removed: [], reset: [], added_count: 1, removed_count: 0, reset_count: 0}, capture: {platform: "linux", mode: "proc", healthy: no, permission_denied: yes, messages: ["/proc/net/dev: permission denied"], summary: "permission denied", recovery: "use sudo"}}
+    set state to bandwhich_core.initial_state(20)
+    set state.tab to "connections"
+    set state.filter to "alpha"
+    set state.host_filter to "dns.example"
+    set state.show_history to yes
+    set screen to bandwhich_core.render_screen(report, state)
+    expect text.contains(screen, "HOST") to be yes
+    expect text.contains(screen, "dns.example") to be yes
+    expect text.contains(screen, "CAPTURE ERROR") to be yes
+    expect text.contains(screen, "INTERFACES added wlan0") to be yes
+    expect text.contains(screen, "FILTER filter=alpha host=dns.example") to be yes
+    expect text.contains(screen, "Retained short-lived connections: 1") to be yes
+    expect text.contains(screen, "history shown") to be yes
+end
+
+// ---- live /proc integration ----------------------------------------------
+test "bandwhich core: live diagnostics describe the running platform"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set status to bandwhich_core.capture_diagnostics()
+    expect is_text(status.platform) to be yes
+    expect status.platform is "linux" or status.platform is "macos" or status.platform is "unknown" to be yes
+    expect is_text(status.mode) to be yes
+    expect is_text(status.summary) to be yes
+    expect is_text(status.recovery) to be yes
+    expect is_list(status.messages) to be yes
+    expect status.healthy is yes or status.healthy is no to be yes
+end
+test "bandwhich core: live auto refresh keeps rates bounded and non negative"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set before to bandwhich_core.collect_snapshot(0)
+    set after to bandwhich_core.collect_snapshot(0)
+    set options to bandwhich_core.parse_args(["--interval=0", "--frames=2", "--history-ttl=5", "--max-connections=64"])
+    set hosts to bandwhich_core.dns_read_hosts("/etc/hosts")
+    set live to bandwhich_core.build_live_report(before, after, bandwhich_core.dns_new_state(), bandwhich_core.history_new_state(5, 64), hosts, options, 1)
+    expect live.report.totals.rx_rate >= 0 to be yes
+    expect live.report.totals.tx_rate >= 0 to be yes
+    expect live.report.retained_connections >= 0 to be yes
+    expect length(live.history.entries) >= 0 to be yes
+    for each interface in live.report.interfaces
+        expect interface.rx_rate >= 0 to be yes
+        expect interface.tx_rate >= 0 to be yes
+    end
+    for each connection in live.report.connections
+        expect connection.rx_rate >= 0 to be yes
+        expect connection.tx_rate >= 0 to be yes
+    end
+end

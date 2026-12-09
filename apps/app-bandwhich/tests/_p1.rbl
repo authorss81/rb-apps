@@ -1,0 +1,13 @@
+test "render see6"
+    import bandwhich_core
+    set connection to {pid: 10, name: "alpha", connections: 1, rx_rate: 5, tx_rate: 5, active: yes, protocol: "tcp", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "dns.example", state_text: "ESTABLISHED", state: "01"}
+    set retained to {pid: 30, name: "gamma", connections: 0, rx_rate: 0, tx_rate: 0, active: no, protocol: "tcp", local_ip: "10.0.0.2", local_port: 6000, remote_ip: "9.9.9.9", remote_port: 80, process: "gamma", host: "", state_text: "ESTABLISHED", state: "01"}
+    set report to {seconds: 1, time_text: "12:00:00", interfaces: [{name: "eth0", rx_bytes: 1000, tx_bytes: 2000, rx_delta: 100, tx_delta: 200, rx_rate: 100, tx_rate: 200}], connections: [connection], processes: [], totals: {rx_rate: 5, tx_rate: 5}, active_connections: 1, process_count: 0, history_connections: [retained], retained_connections: 1, interface_events: {added: ["wlan0"], removed: [], reset: [], added_count: 1, removed_count: 0, reset_count: 0}, capture: {platform: "linux", mode: "proc", healthy: no, permission_denied: yes, messages: ["/proc/net/dev: permission denied"], summary: "permission denied", recovery: "use sudo"}}
+    set state to bandwhich_core.initial_state(20)
+    set state.tab to "connections"
+    set state.filter to "alpha"
+    set state.host_filter to "dns.example"
+    set state.show_history to yes
+    set screen to bandwhich_core.render_screen(report, state)
+    expect text.contains(screen, "gamma") to be no
+end

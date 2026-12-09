@@ -1,0 +1,163 @@
+// Deterministic packet and pcap fixtures shared by the bandwhich tests.
+module bandwhich_testkit
+
+    to le16(b0_value)
+        set b0_n to math.floor(b0_value)
+        give back [b0_n % 256, math.floor(b0_n / 256) % 256]
+    end
+    to le32(b1_value)
+        set b1_n to math.floor(b1_value)
+        give back [b1_n % 256, math.floor(b1_n / 256) % 256, math.floor(b1_n / 65536) % 256, math.floor(b1_n / 16777216) % 256]
+    end
+    to be32(b2_value)
+        set b2_n to math.floor(b2_value)
+        give back [math.floor(b2_n / 16777216) % 256, math.floor(b2_n / 65536) % 256, math.floor(b2_n / 256) % 256, b2_n % 256]
+    end
+    to append_bytes(b3_target, b3_extra)
+        set b3_result to b3_target
+        for each b3_byte in b3_extra
+            set b3_result to push(b3_result, b3_byte)
+        end
+        give back b3_result
+    end
+    to ethernet(b4_ethertype)
+        give back [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, math.floor(b4_ethertype / 256), b4_ethertype % 256]
+    end
+    to payload(b5_count)
+        set b5_result to []
+        set b5_index to 0
+        while b5_index < b5_count
+            set b5_result to push(b5_result, 65 + b5_index % 26)
+            set b5_index to b5_index + 1
+        end
+        give back b5_result
+    end
+    to tcp_header(b6_src_port, b6_dst_port, b6_flags)
+        set b6_result to []
+        set b6_result to append_bytes(b6_result, [math.floor(b6_src_port / 256), b6_src_port % 256, math.floor(b6_dst_port / 256), b6_dst_port % 256])
+        set b6_result to append_bytes(b6_result, [0, 0, 0, 1, 0, 0, 0, 0, 80, b6_flags, 32, 0, 0, 0, 0, 0])
+        give back b6_result
+    end
+    to udp_header(b7_src_port, b7_dst_port, b7_payload_len)
+        set b7_length to 8 + b7_payload_len
+        give back [math.floor(b7_src_port / 256), b7_src_port % 256, math.floor(b7_dst_port / 256), b7_dst_port % 256, math.floor(b7_length / 256), b7_length % 256, 0, 0]
+    end
+    to ipv4_tcp(b8_src, b8_dst, b8_src_port, b8_dst_port, b8_payload_len, b8_flags)
+        set b8_total to 40 + b8_payload_len
+        set b8_ip to [69, 0, math.floor(b8_total / 256), b8_total % 256, 0, 1, 0, 0, 64, 6, 0, 0]
+        set b8_ip to append_bytes(b8_ip, b8_src)
+        set b8_ip to append_bytes(b8_ip, b8_dst)
+        set b8_frame to ethernet(2048)
+        set b8_frame to append_bytes(b8_frame, b8_ip)
+        set b8_frame to append_bytes(b8_frame, tcp_header(b8_src_port, b8_dst_port, b8_flags))
+        set b8_frame to append_bytes(b8_frame, payload(b8_payload_len))
+        give back b8_frame
+    end
+    to ipv4_udp(b9_src, b9_dst, b9_src_port, b9_dst_port, b9_payload_len)
+        set b9_total to 28 + b9_payload_len
+        set b9_ip to [69, 0, math.floor(b9_total / 256), b9_total % 256, 0, 2, 0, 0, 64, 17, 0, 0]
+        set b9_ip to append_bytes(b9_ip, b9_src)
+        set b9_ip to append_bytes(b9_ip, b9_dst)
+        set b9_frame to ethernet(2048)
+        set b9_frame to append_bytes(b9_frame, b9_ip)
+        set b9_frame to append_bytes(b9_frame, udp_header(b9_src_port, b9_dst_port, b9_payload_len))
+        set b9_frame to append_bytes(b9_frame, payload(b9_payload_len))
+        give back b9_frame
+    end
+    to ipv4_icmp(b10_src, b10_dst, b10_payload_len)
+        set b10_total to 24 + b10_payload_len
+        set b10_ip to [69, 0, math.floor(b10_total / 256), b10_total % 256, 0, 3, 0, 0, 64, 1, 0, 0]
+        set b10_ip to append_bytes(b10_ip, b10_src)
+        set b10_ip to append_bytes(b10_ip, b10_dst)
+        set b10_frame to ethernet(2048)
+        set b10_frame to append_bytes(b10_frame, b10_ip)
+        set b10_frame to append_bytes(b10_frame, [8, 0, 0, 0])
+        set b10_frame to append_bytes(b10_frame, payload(b10_payload_len))
+        give back b10_frame
+    end
+    to ipv6_tcp(b11_src, b11_dst, b11_src_port, b11_dst_port, b11_payload_len)
+        set b11_transport_length to 20 + b11_payload_len
+        set b11_header to [96, 0, 0, 0, math.floor(b11_transport_length / 256), b11_transport_length % 256, 6, 64]
+        set b11_header to append_bytes(b11_header, b11_src)
+        set b11_header to append_bytes(b11_header, b11_dst)
+        set b11_frame to ethernet(34525)
+        set b11_frame to append_bytes(b11_frame, b11_header)
+        set b11_frame to append_bytes(b11_frame, tcp_header(b11_src_port, b11_dst_port, 24))
+        set b11_frame to append_bytes(b11_frame, payload(b11_payload_len))
+        give back b11_frame
+    end
+    to vlan_ipv4_tcp(b12_src, b12_dst, b12_src_port, b12_dst_port, b12_payload_len)
+        set b12_inner to ipv4_tcp(b12_src, b12_dst, b12_src_port, b12_dst_port, b12_payload_len, 24)
+        set b12_result to [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 129, 0, 0, 5, 8, 0]
+        set b12_index to 14
+        while b12_index < length(b12_inner)
+            set b12_result to push(b12_result, b12_inner[b12_index])
+            set b12_index to b12_index + 1
+        end
+        give back b12_result
+    end
+    to pcap(b13_records, b13_little, b13_nano)
+        if b13_little is yes then
+            if b13_nano is yes then
+                set b13_header to [77, 60, 178, 161]
+            else
+                set b13_header to [212, 195, 178, 161]
+            end
+        else
+            if b13_nano is yes then
+                set b13_header to [161, 178, 60, 77]
+            else
+                set b13_header to [161, 178, 195, 212]
+            end
+        end
+        if b13_little is yes then
+            set b13_header to append_bytes(b13_header, le16(2))
+            set b13_header to append_bytes(b13_header, le16(4))
+            set b13_header to append_bytes(b13_header, le32(0))
+            set b13_header to append_bytes(b13_header, le32(0))
+            set b13_header to append_bytes(b13_header, le32(65535))
+            set b13_header to append_bytes(b13_header, le32(1))
+        else
+            set b13_header to append_bytes(b13_header, [0, 2, 0, 4])
+            set b13_header to append_bytes(b13_header, be32(0))
+            set b13_header to append_bytes(b13_header, be32(0))
+            set b13_header to append_bytes(b13_header, be32(65535))
+            set b13_header to append_bytes(b13_header, be32(1))
+        end
+        set b13_result to b13_header
+        set b13_index to 0
+        for each b13_frame in b13_records
+            if b13_little is yes then
+                set b13_result to append_bytes(b13_result, le32(1000 + b13_index))
+                set b13_result to append_bytes(b13_result, le32(b13_index))
+                set b13_result to append_bytes(b13_result, le32(length(b13_frame)))
+                set b13_result to append_bytes(b13_result, le32(length(b13_frame)))
+            else
+                set b13_result to append_bytes(b13_result, be32(1000 + b13_index))
+                set b13_result to append_bytes(b13_result, be32(b13_index))
+                set b13_result to append_bytes(b13_result, be32(length(b13_frame)))
+                set b13_result to append_bytes(b13_result, be32(length(b13_frame)))
+            end
+            set b13_result to append_bytes(b13_result, b13_frame)
+            set b13_index to b13_index + 1
+        end
+        give back b13_result
+    end
+    to private_net()
+        give back [10, 0, 0, 2]
+    end
+
+    to public_net()
+        give back [8, 8, 8, 8]
+    end
+
+    to v6_one()
+        give back [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    end
+
+    to v6_two()
+        give back [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    end
+
+    export all
+end

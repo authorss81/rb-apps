@@ -1,0 +1,1318 @@
+// bandwhich_protocol: pure packet, capture, DNS and lifecycle helpers.
+//
+// The live Linux collector still reads /proc because Redblue has no raw socket
+// or BPF API. This module supplies the packet-capture side of bandwhich that
+// can be fed from an injected capture (a classic pcap stream) on Linux or
+// macOS, plus the bounded DNS queue and connection-history bookkeeping the TUI
+// needs. Every function is pure so the fixed test suite can drive it.
+module bandwhich_protocol
+
+    constant PROTO_ICMP to 1
+    constant PROTO_TCP to 6
+    constant PROTO_UDP to 17
+    constant PROTO_ICMPV6 to 58
+    constant PROTO_IPV6_HOPOPT to 0
+    constant PROTO_IPV6_ROUTING to 43
+    constant PROTO_IPV6_FRAGMENT to 44
+    constant PROTO_IPV6_DSTOPTS to 60
+    constant ETHERTYPE_IPV4 to 2048
+    constant ETHERTYPE_IPV6 to 34525
+    constant ETHERTYPE_VLAN to 33024
+    constant ETHERTYPE_QINQ to 34984
+    constant PCAP_MAGIC_MICRO to 2712847316
+    constant PCAP_MAGIC_NANO to 2712812621
+    constant PCAP_LINKTYPE_ETHERNET to 1
+    constant PCAP_LINKTYPE_RAW to 101
+    constant PCAP_LINKTYPE_LINUX_SLL to 113
+    constant PCAP_LINKTYPE_LINUX_SLL2 to 276
+    constant DEFAULT_DNS_CAPACITY to 4096
+    constant DEFAULT_DNS_TTL to 300
+    constant DEFAULT_DNS_NEGATIVE_TTL to 60
+    constant DEFAULT_DNS_MAX_PENDING to 512
+    constant DEFAULT_HISTORY_TTL to 30
+    constant DEFAULT_HISTORY_MAX to 2048
+    constant DEFAULT_FILTER_FIELDS to ["process", "protocol", "state_text", "state", "local_ip", "remote_ip", "host", "local_port", "remote_port", "pid"]
+
+    // ---- byte and address helpers ---------------------------------------
+    to bp_bytes(b0_value)
+        if is_list(b0_value) then
+            give back b0_value
+        end
+        if is_text(b0_value) then
+            try
+                give back bytes.from_text(b0_value)
+            catch error
+                give back []
+            end
+        end
+        give back []
+    end
+    to bp_byte(b1_data, b1_index, b1_fallback)
+        if is_number(b1_index) is no then
+            give back b1_fallback
+        end
+        if b1_index < 0 or b1_index >= length(b1_data) then
+            give back b1_fallback
+        end
+        set b1_value to b1_data[b1_index]
+        if is_number(b1_value) is no then
+            give back b1_fallback
+        end
+        give back math.floor(b1_value) % 256
+    end
+    to bp_u16(b2_data, b2_offset)
+        give back bp_byte(b2_data, b2_offset, 0) * 256 + bp_byte(b2_data, b2_offset + 1, 0)
+    end
+    to bp_u32(b3_data, b3_offset)
+        give back bp_byte(b3_data, b3_offset, 0) * 16777216 + bp_byte(b3_data, b3_offset + 1, 0) * 65536 + bp_byte(b3_data, b3_offset + 2, 0) * 256 + bp_byte(b3_data, b3_offset + 3, 0)
+    end
+    to bp_u16_le(b4_data, b4_offset)
+        give back bp_byte(b4_data, b4_offset + 1, 0) * 256 + bp_byte(b4_data, b4_offset, 0)
+    end
+    to bp_u32_le(b5_data, b5_offset)
+        give back bp_byte(b5_data, b5_offset + 3, 0) * 16777216 + bp_byte(b5_data, b5_offset + 2, 0) * 65536 + bp_byte(b5_data, b5_offset + 1, 0) * 256 + bp_byte(b5_data, b5_offset, 0)
+    end
+    to bp_slice_bytes(b6_data, b6_start, b6_count)
+        set b6_result to []
+        if b6_count <= 0 then
+            give back b6_result
+        end
+        set b6_index to 0
+        while b6_index < b6_count
+            set b6_position to b6_start + b6_index
+            if b6_position >= length(b6_data) then
+                break
+            end
+            set b6_result to push(b6_result, bp_byte(b6_data, b6_position, 0))
+            set b6_index to b6_index + 1
+        end
+        give back b6_result
+    end
+    to bp_hex_digit(b7_value)
+        set b7_digits to "0123456789abcdef"
+        set b7_number to math.floor(b7_value)
+        if b7_number < 0 then
+            set b7_number to 0
+        end
+        give back text.slice(b7_digits, b7_number % 16, 1)
+    end
+    to bp_hex_pair(b8_value)
+        set b8_number to math.floor(b8_value)
+        if b8_number < 0 then
+            set b8_number to 0
+        end
+        give back bp_hex_digit(math.floor(b8_number / 16)) + bp_hex_digit(b8_number % 16)
+    end
+    to bp_hex_group(b9_value)
+        set b9_number to math.floor(b9_value)
+        if b9_number < 0 then
+            set b9_number to 0
+        end
+        set b9_result to ""
+        repeat 4 times
+            set b9_result to bp_hex_digit(b9_number % 16) + b9_result
+            set b9_number to math.floor(b9_number / 16)
+        end
+        give back b9_result
+    end
+    to bp_short_group(b10_value)
+        set b10_raw to bp_hex_group(b10_value)
+        set b10_index to 0
+        while b10_index < length(b10_raw)
+            if text.slice(b10_raw, b10_index, 1) is not "0" then
+                break
+            end
+            set b10_index to b10_index + 1
+        end
+        if b10_index >= length(b10_raw) then
+            give back "0"
+        end
+        give back text.slice(b10_raw, b10_index, length(b10_raw) - b10_index)
+    end
+    to bp_format_ipv4(b11_data, b11_offset)
+        give back to_text(bp_byte(b11_data, b11_offset, 0)) + "." + to_text(bp_byte(b11_data, b11_offset + 1, 0)) + "." + to_text(bp_byte(b11_data, b11_offset + 2, 0)) + "." + to_text(bp_byte(b11_data, b11_offset + 3, 0))
+    end
+    to bp_compress_groups(b12_groups)
+        set b12_best_start to -1
+        set b12_best_length to 0
+        set b12_index to 0
+        while b12_index < length(b12_groups)
+            if b12_groups[b12_index] is 0 then
+                set b12_run_end to b12_index
+                while b12_run_end < length(b12_groups)
+                    if b12_groups[b12_run_end] is not 0 then
+                        break
+                    end
+                    set b12_run_end to b12_run_end + 1
+                end
+                if b12_run_end - b12_index > b12_best_length then
+                    set b12_best_length to b12_run_end - b12_index
+                    set b12_best_start to b12_index
+                end
+                set b12_index to b12_run_end
+            else
+                set b12_index to b12_index + 1
+            end
+        end
+        if b12_best_length < 2 then
+            set b12_best_start to -1
+        end
+        set b12_parts to []
+        set b12_cursor to 0
+        while b12_cursor < length(b12_groups)
+            if b12_best_start >= 0 and b12_cursor is b12_best_start then
+                set b12_parts to push(b12_parts, "")
+                set b12_cursor to b12_best_start + b12_best_length
+            else
+                set b12_parts to push(b12_parts, bp_short_group(b12_groups[b12_cursor]))
+                set b12_cursor to b12_cursor + 1
+            end
+        end
+        set b12_joined to text.join(b12_parts, ":")
+        if b12_best_start is 0 then
+            set b12_joined to ":" + b12_joined
+        end
+        if b12_best_start >= 0 and b12_best_start + b12_best_length is length(b12_groups) then
+            set b12_joined to b12_joined + ":"
+        end
+        give back b12_joined
+    end
+    to bp_format_ipv6(b13_data, b13_offset)
+        set b13_groups to []
+        set b13_index to 0
+        while b13_index < 8
+            set b13_groups to push(b13_groups, bp_u16(b13_data, b13_offset + b13_index * 2))
+            set b13_index to b13_index + 1
+        end
+        set b13_mapped to yes
+        set b13_mapped_index to 0
+        while b13_mapped_index < 5
+            if b13_groups[b13_mapped_index] is not 0 then
+                set b13_mapped to no
+            end
+            set b13_mapped_index to b13_mapped_index + 1
+        end
+        if b13_mapped is yes and b13_groups[5] is 65535 then
+            give back "::ffff:" + to_text(math.floor(b13_groups[6] / 256)) + "." + to_text(b13_groups[6] % 256) + "." + to_text(math.floor(b13_groups[7] / 256)) + "." + to_text(b13_groups[7] % 256)
+        end
+        give back bp_compress_groups(b13_groups)
+    end
+    to bp_mac(b14_data, b14_offset)
+        give back bp_hex_pair(bp_byte(b14_data, b14_offset, 0)) + ":" + bp_hex_pair(bp_byte(b14_data, b14_offset + 1, 0)) + ":" + bp_hex_pair(bp_byte(b14_data, b14_offset + 2, 0)) + ":" + bp_hex_pair(bp_byte(b14_data, b14_offset + 3, 0)) + ":" + bp_hex_pair(bp_byte(b14_data, b14_offset + 4, 0)) + ":" + bp_hex_pair(bp_byte(b14_data, b14_offset + 5, 0))
+    end
+    to bp_protocol_name(b15_number)
+        if b15_number is PROTO_TCP then
+            give back "tcp"
+        end
+        if b15_number is PROTO_UDP then
+            give back "udp"
+        end
+        if b15_number is PROTO_ICMP then
+            give back "icmp"
+        end
+        if b15_number is PROTO_ICMPV6 then
+            give back "icmpv6"
+        end
+        give back "ip-" + to_text(b15_number)
+    end
+    // ---- link and network decoding --------------------------------------
+    to bp_decode_ethernet(b16_value)
+        set b16_data to bp_bytes(b16_value)
+        if length(b16_data) < 14 then
+            give back {ok: no, reason: "frame shorter than an Ethernet header", offset: 0, ethertype: 0, length: length(b16_data)}
+        end
+        set b16_offset to 12
+        set b16_ethertype to bp_u16(b16_data, 12)
+        set b16_depth to 0
+        while (b16_ethertype is ETHERTYPE_VLAN or b16_ethertype is ETHERTYPE_QINQ) and b16_depth < 2
+            if length(b16_data) < b16_offset + 6 then
+                give back {ok: no, reason: "truncated VLAN tag", offset: 0, ethertype: 0, length: length(b16_data)}
+            end
+            set b16_ethertype to bp_u16(b16_data, b16_offset + 4)
+            set b16_offset to b16_offset + 4
+            set b16_depth to b16_depth + 1
+        end
+        give back {ok: yes, reason: "", dst_mac: bp_mac(b16_data, 0), src_mac: bp_mac(b16_data, 6), ethertype: b16_ethertype, offset: b16_offset + 2, length: length(b16_data)}
+    end
+    to bp_ipv6_transport(b17_data, b17_offset, b17_header)
+        set b17_cursor to b17_offset + 40
+        set b17_next_header to b17_header
+        set b17_guard to 0
+        while b17_guard < 8
+            if b17_next_header is PROTO_IPV6_HOPOPT or b17_next_header is PROTO_IPV6_ROUTING or b17_next_header is PROTO_IPV6_DSTOPTS then
+                if b17_cursor + 2 > length(b17_data) then
+                    set b17_guard to 8
+                else
+                    set b17_extension_length to (bp_byte(b17_data, b17_cursor + 1, 0) + 1) * 8
+                    set b17_next_header to bp_byte(b17_data, b17_cursor, 0)
+                    set b17_cursor to b17_cursor + b17_extension_length
+                    set b17_guard to b17_guard + 1
+                end
+            else if b17_next_header is PROTO_IPV6_FRAGMENT then
+                if b17_cursor + 8 > length(b17_data) then
+                    set b17_guard to 8
+                else
+                    set b17_next_header to bp_byte(b17_data, b17_cursor, 0)
+                    set b17_cursor to b17_cursor + 8
+                    set b17_guard to b17_guard + 1
+                end
+            else
+                set b17_guard to 8
+            end
+        end
+        give back {next_header: b17_next_header, payload_offset: b17_cursor}
+    end
+    to bp_decode_ipv4(b18_data, b18_offset)
+        if b18_offset + 20 > length(b18_data) then
+            give back {ok: no, reason: "truncated IPv4 header"}
+        end
+        set b18_version to math.floor(bp_byte(b18_data, b18_offset, 0) / 16)
+        if b18_version is not 4 then
+            give back {ok: no, reason: "not an IPv4 packet"}
+        end
+        set b18_header_length to (bp_byte(b18_data, b18_offset, 0) % 16) * 4
+        if b18_header_length < 20 then
+            set b18_header_length to 20
+        end
+        set b18_total_length to bp_u16(b18_data, b18_offset + 2)
+        set b18_fragment_bits to bp_u16(b18_data, b18_offset + 6)
+        set b18_fragment_offset to b18_fragment_bits % 8192
+        set b18_protocol to bp_byte(b18_data, b18_offset + 9, 0)
+        set b18_payload_length to b18_total_length - b18_header_length
+        if b18_payload_length < 0 then
+            set b18_payload_length to 0
+        end
+        give back {ok: yes, reason: "", family: "ipv4", protocol_number: b18_protocol, protocol: bp_protocol_name(b18_protocol), src_ip: bp_format_ipv4(b18_data, b18_offset + 12), dst_ip: bp_format_ipv4(b18_data, b18_offset + 16), ttl: bp_byte(b18_data, b18_offset + 8, 0), payload_offset: b18_offset + b18_header_length, payload_length: b18_payload_length, total_length: b18_total_length, fragmented: b18_fragment_offset > 0, fragment_offset: b18_fragment_offset, header_length: b18_header_length}
+    end
+    to bp_decode_ipv6(b19_data, b19_offset)
+        if b19_offset + 40 > length(b19_data) then
+            give back {ok: no, reason: "truncated IPv6 header"}
+        end
+        set b19_version to math.floor(bp_byte(b19_data, b19_offset, 0) / 16)
+        if b19_version is not 6 then
+            give back {ok: no, reason: "not an IPv6 packet"}
+        end
+        set b19_initial_next to bp_byte(b19_data, b19_offset + 6, 0)
+        set b19_transport to bp_ipv6_transport(b19_data, b19_offset, b19_initial_next)
+        set b19_payload_length to bp_u16(b19_data, b19_offset + 4)
+        set b19_transport_payload to b19_payload_length - (b19_transport.payload_offset - b19_offset - 40)
+        if b19_transport_payload < 0 then
+            set b19_transport_payload to 0
+        end
+        give back {ok: yes, reason: "", family: "ipv6", protocol_number: b19_transport.next_header, protocol: bp_protocol_name(b19_transport.next_header), src_ip: bp_format_ipv6(b19_data, b19_offset + 8), dst_ip: bp_format_ipv6(b19_data, b19_offset + 24), ttl: bp_byte(b19_data, b19_offset + 7, 0), payload_offset: b19_transport.payload_offset, payload_length: b19_transport_payload, total_length: b19_payload_length + 40, fragmented: no, fragment_offset: 0, header_length: 40}
+    end
+    to bp_flag_text(b20_flags)
+        set b20_parts to []
+        if math.floor(b20_flags / 2) % 2 is 1 then
+            set b20_parts to push(b20_parts, "SYN")
+        end
+        if math.floor(b20_flags / 16) % 2 is 1 then
+            set b20_parts to push(b20_parts, "ACK")
+        end
+        if math.floor(b20_flags / 1) % 2 is 1 then
+            set b20_parts to push(b20_parts, "FIN")
+        end
+        if math.floor(b20_flags / 4) % 2 is 1 then
+            set b20_parts to push(b20_parts, "RST")
+        end
+        if math.floor(b20_flags / 8) % 2 is 1 then
+            set b20_parts to push(b20_parts, "PSH")
+        end
+        if math.floor(b20_flags / 32) % 2 is 1 then
+            set b20_parts to push(b20_parts, "URG")
+        end
+        if length(b20_parts) is 0 then
+            give back "NONE"
+        end
+        give back text.join(b20_parts, "|")
+    end
+    to bp_decode_tcp(b21_data, b21_offset, b21_available)
+        if b21_offset + 20 > length(b21_data) then
+            give back {ok: no, reason: "truncated TCP header"}
+        end
+        set b21_header_length to math.floor(bp_byte(b21_data, b21_offset + 12, 0) / 16) * 4
+        if b21_header_length < 20 then
+            set b21_header_length to 20
+        end
+        set b21_payload_length to b21_available - b21_header_length
+        if b21_payload_length < 0 then
+            set b21_payload_length to 0
+        end
+        set b21_flags to bp_byte(b21_data, b21_offset + 13, 0)
+        give back {ok: yes, reason: "", src_port: bp_u16(b21_data, b21_offset), dst_port: bp_u16(b21_data, b21_offset + 2), seq: bp_u32(b21_data, b21_offset + 4), ack: bp_u32(b21_data, b21_offset + 8), header_length: b21_header_length, tcp_flags: b21_flags, tcp_flags_text: bp_flag_text(b21_flags), payload_length: b21_payload_length, state_text: "ESTABLISHED"}
+    end
+    to bp_decode_udp(b22_data, b22_offset, b22_available)
+        if b22_offset + 8 > length(b22_data) then
+            give back {ok: no, reason: "truncated UDP header"}
+        end
+        set b22_udp_length to bp_u16(b22_data, b22_offset + 4)
+        set b22_payload_length to b22_udp_length - 8
+        if b22_payload_length < 0 or b22_payload_length > b22_available - 8 then
+            set b22_payload_length to b22_available - 8
+        end
+        if b22_payload_length < 0 then
+            set b22_payload_length to 0
+        end
+        give back {ok: yes, reason: "", src_port: bp_u16(b22_data, b22_offset), dst_port: bp_u16(b22_data, b22_offset + 2), payload_length: b22_payload_length, header_length: 8, state_text: "ESTABLISHED"}
+    end
+    to bp_decode_icmp(b23_data, b23_offset, b23_available, b23_protocol_number)
+        if b23_offset + 4 > length(b23_data) then
+            give back {ok: no, reason: "truncated ICMP header"}
+        end
+        set b23_payload_length to b23_available - 4
+        if b23_payload_length < 0 then
+            set b23_payload_length to 0
+        end
+        give back {ok: yes, reason: "", src_port: 0, dst_port: 0, icmp_type: bp_byte(b23_data, b23_offset, 0), icmp_code: bp_byte(b23_data, b23_offset + 1, 0), payload_length: b23_payload_length, header_length: 4, state_text: "ICMP"}
+    end
+    to bp_ip_version(b24b_data, b24b_offset)
+        if b24b_offset >= length(b24b_data) then
+            give back 0
+        end
+        give back math.floor(bp_byte(b24b_data, b24b_offset, 0) / 16)
+    end
+    to bp_parse_ip(b24_data, b24_offset)
+        if b24_offset >= length(b24_data) then
+            give back {ok: no, reason: "no IP header at offset"}
+        end
+        set b24_version to bp_ip_version(b24_data, b24_offset)
+        if b24_version is 4 then
+            give back bp_decode_ipv4(b24_data, b24_offset)
+        end
+        if b24_version is 6 then
+            give back bp_decode_ipv6(b24_data, b24_offset)
+        end
+        give back {ok: no, reason: "unknown IP version " + to_text(b24_version)}
+    end
+    to bp_record_get(b25_record, b25_name, b25_fallback)
+        if is_record(b25_record) is no then
+            give back b25_fallback
+        end
+        for each b25_key in keys(b25_record)
+            if b25_key is b25_name then
+                set b25_found to collections.field(b25_record, b25_key)
+                if b25_found is nothing then
+                    give back b25_fallback
+                end
+                give back b25_found
+            end
+        end
+        give back b25_fallback
+    end
+    to link_get(b26_record, b26_field, b26_fallback)
+        give back bp_record_get(b26_record, b26_field, b26_fallback)
+    end
+    to bp_parse_packet(b27_value)
+        set b27_data to bp_bytes(b27_value)
+        set b27_link to bp_decode_ethernet(b27_data)
+        set b27_ip_offset to 0
+        set b27_link_type to "ethernet"
+        if b27_link.ok is yes then
+            if b27_link.ethertype is ETHERTYPE_IPV4 or b27_link.ethertype is ETHERTYPE_IPV6 then
+                set b27_ip_offset to b27_link.offset
+            else if length(b27_data) > 0 and bp_ip_version(b27_data, 0) is not 0 then
+                set b27_link_type to "raw"
+                set b27_ip_offset to 0
+            else
+                give back {ok: no, reason: "unsupported EtherType " + to_text(b27_link.ethertype), wire_length: length(b27_data)}
+            end
+        else if length(b27_data) > 0 and bp_ip_version(b27_data, 0) is not 0 then
+            set b27_link_type to "raw"
+            set b27_ip_offset to 0
+        else
+            give back {ok: no, reason: "not an Ethernet or raw IP frame", wire_length: length(b27_data)}
+        end
+        set b27_ip to bp_parse_ip(b27_data, b27_ip_offset)
+        if b27_ip.ok is no then
+            give back {ok: no, reason: b27_ip.reason, wire_length: length(b27_data)}
+        end
+        set b27_transport to {ok: no, reason: "unsupported transport"}
+        if b27_ip.protocol_number is PROTO_TCP then
+            set b27_transport to bp_decode_tcp(b27_data, b27_ip.payload_offset, b27_ip.payload_length)
+        else if b27_ip.protocol_number is PROTO_UDP then
+            set b27_transport to bp_decode_udp(b27_data, b27_ip.payload_offset, b27_ip.payload_length)
+        else if b27_ip.protocol_number is PROTO_ICMP or b27_ip.protocol_number is PROTO_ICMPV6 then
+            set b27_transport to bp_decode_icmp(b27_data, b27_ip.payload_offset, b27_ip.payload_length, b27_ip.protocol_number)
+        end
+        set b27_src_port to 0
+        set b27_dst_port to 0
+        set b27_payload_length to 0
+        set b27_flags_text to ""
+        set b27_state_text to "UNKNOWN"
+        if b27_transport.ok is yes then
+            set b27_src_port to b27_transport.src_port
+            set b27_dst_port to b27_transport.dst_port
+            set b27_payload_length to b27_transport.payload_length
+            set b27_state_text to b27_transport.state_text
+            if b27_transport.tcp_flags_text is not nothing then
+                set b27_flags_text to b27_transport.tcp_flags_text
+            end
+        end
+        give back {ok: yes, reason: "", link_type: b27_link_type, src_mac: link_get(b27_link, "src_mac", ""), dst_mac: link_get(b27_link, "dst_mac", ""), family: b27_ip.family, protocol: b27_ip.protocol, protocol_number: b27_ip.protocol_number, src_ip: b27_ip.src_ip, dst_ip: b27_ip.dst_ip, src_port: b27_src_port, dst_port: b27_dst_port, payload_length: b27_payload_length, wire_length: length(b27_data), ttl: b27_ip.ttl, fragmented: b27_ip.fragmented, tcp_flags: b27_flags_text, state_text: b27_state_text, transport_ok: b27_transport.ok}
+    end
+    // ---- flow aggregation ------------------------------------------------
+    to bp_ip_in(b28_ips, b28_ip)
+        for each b28_candidate in b28_ips
+            if b28_candidate is b28_ip then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to bp_direction(b29_src_ip, b29_dst_ip, b29_local_ips)
+        set b29_src_local to bp_ip_in(b29_local_ips, b29_src_ip)
+        set b29_dst_local to bp_ip_in(b29_local_ips, b29_dst_ip)
+        if b29_src_local is yes and b29_dst_local is yes then
+            give back "loopback"
+        end
+        if b29_src_local is yes then
+            give back "upload"
+        end
+        if b29_dst_local is yes then
+            give back "download"
+        end
+        give back "external"
+    end
+    to bp_flow_key(b30_protocol, b30_local_ip, b30_local_port, b30_remote_ip, b30_remote_port)
+        give back b30_protocol + "|" + b30_local_ip + ":" + to_text(b30_local_port) + "|" + b30_remote_ip + ":" + to_text(b30_remote_port)
+    end
+    to bp_find_flow(b31_flows, b31_key)
+        for each b31_flow in b31_flows
+            if b31_flow.key is b31_key then
+                give back b31_flow
+            end
+        end
+        give back nothing
+    end
+    to bp_replace_flow(b32_flows, b32_updated)
+        set b32_result to []
+        set b32_replaced to no
+        for each b32_flow in b32_flows
+            if b32_flow.key is b32_updated.key and b32_replaced is no then
+                set b32_result to push(b32_result, b32_updated)
+                set b32_replaced to yes
+            else
+                set b32_result to push(b32_result, b32_flow)
+            end
+        end
+        if b32_replaced is no then
+            set b32_result to push(b32_result, b32_updated)
+        end
+        give back b32_result
+    end
+    to bp_aggregate_flows(b33_packets, b33_local_ips)
+        set b33_flows to []
+        set b33_index to 0
+        for each b33_packet in b33_packets
+            if b33_packet.ok is yes then
+                set b33_direction to bp_direction(b33_packet.src_ip, b33_packet.dst_ip, b33_local_ips)
+                set b33_local_ip to b33_packet.src_ip
+                set b33_local_port to b33_packet.src_port
+                set b33_remote_ip to b33_packet.dst_ip
+                set b33_remote_port to b33_packet.dst_port
+                if b33_direction is "download" then
+                    set b33_local_ip to b33_packet.dst_ip
+                    set b33_local_port to b33_packet.dst_port
+                    set b33_remote_ip to b33_packet.src_ip
+                    set b33_remote_port to b33_packet.src_port
+                end
+                if b33_direction is "external" then
+                    set b33_local_ip to b33_packet.src_ip
+                    set b33_local_port to b33_packet.src_port
+                    set b33_remote_ip to b33_packet.dst_ip
+                    set b33_remote_port to b33_packet.dst_port
+                end
+                set b33_key to bp_flow_key(b33_packet.protocol, b33_local_ip, b33_local_port, b33_remote_ip, b33_remote_port)
+                set b33_previous to bp_find_flow(b33_flows, b33_key)
+                set b33_packets_count to 1
+                set b33_rx_bytes to 0
+                set b33_tx_bytes to 0
+                set b33_first_seen to b33_index
+                if b33_previous is not nothing then
+                    set b33_packets_count to b33_previous.packets + 1
+                    set b33_rx_bytes to b33_previous.rx_bytes
+                    set b33_tx_bytes to b33_previous.tx_bytes
+                    set b33_first_seen to b33_previous.first_seen
+                end
+                if b33_direction is "upload" then
+                    set b33_tx_bytes to b33_tx_bytes + b33_packet.wire_length
+                else if b33_direction is "download" then
+                    set b33_rx_bytes to b33_rx_bytes + b33_packet.wire_length
+                else
+                    set b33_rx_bytes to b33_rx_bytes + b33_packet.wire_length
+                    set b33_tx_bytes to b33_tx_bytes + b33_packet.wire_length
+                end
+                set b33_flow to {key: b33_key, protocol: b33_packet.protocol, family: b33_packet.family, local_ip: b33_local_ip, local_port: b33_local_port, remote_ip: b33_remote_ip, remote_port: b33_remote_port, process: "", host: "", pid: 0, packets: b33_packets_count, rx_bytes: b33_rx_bytes, tx_bytes: b33_tx_bytes, first_seen: b33_first_seen, last_seen: b33_index, state_text: b33_packet.state_text}
+                set b33_flows to bp_replace_flow(b33_flows, b33_flow)
+            end
+            set b33_index to b33_index + 1
+        end
+        give back b33_flows
+    end
+    to bp_add_flow_rates(b34_flows, b34_seconds)
+        set b34_rated to []
+        for each b34_flow in b34_flows
+            set b34_rx_rate to 0
+            set b34_tx_rate to 0
+            if b34_seconds > 0 then
+                set b34_rx_rate to b34_flow.rx_bytes / b34_seconds
+                set b34_tx_rate to b34_flow.tx_bytes / b34_seconds
+            end
+            set b34_record to {key: b34_flow.key, protocol: b34_flow.protocol, family: b34_flow.family, local_ip: b34_flow.local_ip, local_port: b34_flow.local_port, remote_ip: b34_flow.remote_ip, remote_port: b34_flow.remote_port, process: b34_flow.process, host: b34_flow.host, pid: b34_flow.pid, packets: b34_flow.packets, rx_bytes: b34_flow.rx_bytes, tx_bytes: b34_flow.tx_bytes, first_seen: b34_flow.first_seen, last_seen: b34_flow.last_seen, state_text: b34_flow.state_text, rx_rate: b34_rx_rate, tx_rate: b34_tx_rate}
+            set b34_rated to push(b34_rated, b34_record)
+        end
+        give back b34_rated
+    end
+    // ---- classic pcap parsing -------------------------------------------
+    to bp_pcap_endianness(b35_data)
+        if length(b35_data) < 4 then
+            give back {ok: no, little: no, nano: no, reason: "pcap header too short"}
+        end
+        set b35_b0 to bp_byte(b35_data, 0, 0)
+        set b35_b1 to bp_byte(b35_data, 1, 0)
+        set b35_b2 to bp_byte(b35_data, 2, 0)
+        set b35_b3 to bp_byte(b35_data, 3, 0)
+        if b35_b0 is 212 and b35_b1 is 195 and b35_b2 is 178 and b35_b3 is 161 then
+            give back {ok: yes, little: yes, nano: no, reason: ""}
+        end
+        if b35_b0 is 161 and b35_b1 is 178 and b35_b2 is 195 and b35_b3 is 212 then
+            give back {ok: yes, little: no, nano: no, reason: ""}
+        end
+        if b35_b0 is 77 and b35_b1 is 60 and b35_b2 is 178 and b35_b3 is 161 then
+            give back {ok: yes, little: yes, nano: yes, reason: ""}
+        end
+        if b35_b0 is 161 and b35_b1 is 178 and b35_b2 is 60 and b35_b3 is 77 then
+            give back {ok: yes, little: no, nano: yes, reason: ""}
+        end
+        give back {ok: no, little: no, nano: no, reason: "unrecognised pcap magic"}
+    end
+    to bp_pcap_u32(b36_data, b36_offset, b36_little)
+        if b36_little is yes then
+            give back bp_u32_le(b36_data, b36_offset)
+        end
+        give back bp_u32(b36_data, b36_offset)
+    end
+    to bp_parse_pcap(b37_value, b37_max_records)
+        set b37_data to bp_bytes(b37_value)
+        set b37_endian to bp_pcap_endianness(b37_data)
+        if b37_endian.ok is no then
+            give back {ok: no, reason: b37_endian.reason, records: [], packet_count: 0, byte_count: 0, linktype: 0, truncated: no}
+        end
+        if length(b37_data) < 24 then
+            give back {ok: no, reason: "pcap global header too short", records: [], packet_count: 0, byte_count: 0, linktype: 0, truncated: no}
+        end
+        set b37_linktype to bp_pcap_u32(b37_data, 20, b37_endian.little)
+        set b37_records to []
+        set b37_offset to 24
+        set b37_truncated to no
+        set b37_byte_count to 0
+        while b37_offset + 16 <= length(b37_data)
+            if length(b37_records) >= b37_max_records then
+                break
+            end
+            set b37_ts_sec to bp_pcap_u32(b37_data, b37_offset, b37_endian.little)
+            set b37_ts_fraction to bp_pcap_u32(b37_data, b37_offset + 4, b37_endian.little)
+            set b37_incl_len to bp_pcap_u32(b37_data, b37_offset + 8, b37_endian.little)
+            set b37_orig_len to bp_pcap_u32(b37_data, b37_offset + 12, b37_endian.little)
+            set b37_offset to b37_offset + 16
+            if b37_incl_len < 0 or b37_offset + b37_incl_len > length(b37_data) then
+                set b37_truncated to yes
+                set b37_offset to length(b37_data)
+            else
+                set b37_frame to bp_slice_bytes(b37_data, b37_offset, b37_incl_len)
+                set b37_record to {ts_sec: b37_ts_sec, ts_fraction: b37_ts_fraction, incl_len: b37_incl_len, orig_len: b37_orig_len, frame: b37_frame}
+                set b37_records to push(b37_records, b37_record)
+                set b37_byte_count to b37_byte_count + b37_incl_len
+                set b37_offset to b37_offset + b37_incl_len
+            end
+        end
+        give back {ok: yes, reason: "", records: b37_records, packet_count: length(b37_records), byte_count: b37_byte_count, linktype: b37_linktype, truncated: b37_truncated, nano: b37_endian.nano}
+    end
+    to bp_pcap_packets(b38_parsed)
+        set b38_packets to []
+        if b38_parsed.ok is yes then
+            for each b38_record in b38_parsed.records
+                set b38_packet to bp_parse_packet(b38_record.frame)
+                set b38_packet.timestamp to b38_record.ts_sec + b38_record.ts_fraction / 1000000000
+                if b38_parsed.nano is no then
+                    set b38_packet.timestamp to b38_record.ts_sec + b38_record.ts_fraction / 1000000
+                end
+                set b38_packets to push(b38_packets, b38_packet)
+            end
+        end
+        give back b38_packets
+    end
+    to bp_pcap_duration(b39_packets)
+        if length(b39_packets) is 0 then
+            give back 0
+        end
+        set b39_first to b39_packets[0].timestamp
+        set b39_last to b39_packets[0].timestamp
+        for each b39_packet in b39_packets
+            if b39_packet.timestamp < b39_first then
+                set b39_first to b39_packet.timestamp
+            end
+            if b39_packet.timestamp > b39_last then
+                set b39_last to b39_packet.timestamp
+            end
+        end
+        if b39_last < b39_first then
+            give back 0
+        end
+        give back b39_last - b39_first
+    end
+    // ---- hosts file and asynchronous DNS queue --------------------------
+    to bp_not_empty(b40_value)
+        give back b40_value is not ""
+    end
+    to bp_is_ipv4_part(b41c_value)
+        if is_text(b41c_value) is no then
+            give back no
+        end
+        if b41c_value is "" then
+            give back no
+        end
+        set b41c_index to 0
+        while b41c_index < length(b41c_value)
+            set b41c_char to text.slice(b41c_value, b41c_index, 1)
+            if text.index_of("0123456789", b41c_char) is nothing then
+                give back no
+            end
+            set b41c_index to b41c_index + 1
+        end
+        set b41c_number to to_number(b41c_value)
+        if b41c_number < 0 or b41c_number > 255 then
+            give back no
+        end
+        give back yes
+    end
+    to bp_valid_host_ip(b41b_value)
+        if is_text(b41b_value) is no then
+            give back no
+        end
+        set b41b_trimmed to text.trim(b41b_value)
+        if b41b_trimmed is "" then
+            give back no
+        end
+        if text.contains(b41b_trimmed, ".") is yes and text.contains(b41b_trimmed, ":") is no then
+            set b41b_parts to text.split(b41b_trimmed, ".")
+            if length(b41b_parts) is not 4 then
+                give back no
+            end
+            for each b41b_part in b41b_parts
+                if bp_is_ipv4_part(b41b_part) is no then
+                    give back no
+                end
+            end
+            give back yes
+        end
+        if text.contains(b41b_trimmed, ":") is yes then
+            set b41b_index to 0
+            while b41b_index < length(b41b_trimmed)
+                set b41b_char to text.slice(b41b_trimmed, b41b_index, 1)
+                if text.index_of("0123456789abcdefABCDEF:.", b41b_char) is nothing then
+                    give back no
+                end
+                set b41b_index to b41b_index + 1
+            end
+            give back yes
+        end
+        give back no
+    end
+    to bp_parse_hosts(b41_value)
+        set b41_entries to []
+        if is_text(b41_value) is no then
+            give back b41_entries
+        end
+        for each b41_line in text.split(b41_value, "\n")
+            set b41_clean to b41_line
+            set b41_hash_index to text.index_of(b41_clean, "#")
+            if b41_hash_index is not nothing then
+                set b41_clean to text.slice(b41_clean, 0, b41_hash_index)
+            end
+            set b41_clean to text.replace(b41_clean, "\t", " ")
+            set b41_clean to text.replace(b41_clean, "\r", " ")
+            set b41_parts to text.split(b41_clean, " ")
+            set b41_words to []
+            for each b41_part in b41_parts
+                if b41_part is not "" then
+                    set b41_words to push(b41_words, b41_part)
+                end
+            end
+            if length(b41_words) >= 2 then
+                if bp_valid_host_ip(b41_words[0]) is yes then
+                    set b41_names to []
+                    set b41_index to 1
+                    while b41_index < length(b41_words)
+                        set b41_names to push(b41_names, b41_words[b41_index])
+                        set b41_index to b41_index + 1
+                    end
+                    set b41_entries to push(b41_entries, {ip: b41_words[0], names: b41_names, primary: b41_names[0]})
+                end
+            end
+        end
+        give back b41_entries
+    end
+    to bp_hosts_lookup(b42_entries, b42_ip)
+        for each b42_entry in b42_entries
+            if b42_entry.ip is b42_ip then
+                give back b42_entry.primary
+            end
+        end
+        give back ""
+    end
+    to bp_empty_dns(b43_capacity, b43_ttl, b43_negative_ttl, b43_max_pending)
+        give back {capacity: b43_capacity, ttl: b43_ttl, negative_ttl: b43_negative_ttl, max_pending: b43_max_pending, entries: [], pending: [], completed: 0, failed: 0, dropped: 0, evicted: 0, expire_hits: 0}
+    end
+    to bp_dns_default()
+        give back bp_empty_dns(DEFAULT_DNS_CAPACITY, DEFAULT_DNS_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_MAX_PENDING)
+    end
+
+    to bp_dns_find(b45_entries, b45_ip)
+        for each b45_entry in b45_entries
+            if b45_entry.ip is b45_ip then
+                give back b45_entry
+            end
+        end
+        give back nothing
+    end
+    to bp_dns_lookup(b46_state, b46_ip, b46_now)
+        set b46_entry to bp_dns_find(b46_state.entries, b46_ip)
+        if b46_entry is nothing then
+            give back ""
+        end
+        if b46_entry.expires <= b46_now then
+            give back ""
+        end
+        if b46_entry.status is not "resolved" then
+            give back ""
+        end
+        give back b46_entry.name
+    end
+    to bp_dns_prune(b47_state, b47_now)
+        set b47_kept to []
+        set b47_removed to 0
+        for each b47_entry in b47_state.entries
+            if b47_entry.expires > b47_now then
+                set b47_kept to push(b47_kept, b47_entry)
+            else
+                set b47_removed to b47_removed + 1
+            end
+        end
+        while length(b47_kept) > b47_state.capacity
+            set b47_oldest_index to 0
+            set b47_oldest_seen to b47_kept[0].last_seen
+            set b47_index to 1
+            while b47_index < length(b47_kept)
+                if b47_kept[b47_index].last_seen < b47_oldest_seen then
+                    set b47_oldest_seen to b47_kept[b47_index].last_seen
+                    set b47_oldest_index to b47_index
+                end
+                set b47_index to b47_index + 1
+            end
+            set b47_before to length(b47_kept)
+            set b47_rebuilt to []
+            set b47_cursor to 0
+            while b47_cursor < length(b47_kept)
+                if b47_cursor is not b47_oldest_index then
+                    set b47_rebuilt to push(b47_rebuilt, b47_kept[b47_cursor])
+                end
+                set b47_cursor to b47_cursor + 1
+            end
+            set b47_kept to b47_rebuilt
+            if length(b47_kept) >= b47_before then
+                break
+            end
+        end
+        set b47_state.entries to b47_kept
+        set b47_state.expired to b47_removed
+        set b47_state.evicted to b47_state.evicted + b47_removed
+        give back b47_state
+    end
+    to bp_dns_request(b48_state, b48_ip, b48_now)
+        if b48_ip is "" or b48_ip is "0.0.0.0" or b48_ip is "::" then
+            give back b48_state
+        end
+        set b48_entry to bp_dns_find(b48_state.entries, b48_ip)
+        if b48_entry is not nothing then
+            if b48_entry.expires > b48_now then
+                give back b48_state
+            end
+        end
+        for each b48_pending in b48_state.pending
+            if b48_pending is b48_ip then
+                give back b48_state
+            end
+        end
+        while length(b48_state.pending) >= b48_state.max_pending
+            set b48_rebuilt to []
+            set b48_cursor to 1
+            while b48_cursor < length(b48_state.pending)
+                set b48_rebuilt to push(b48_rebuilt, b48_state.pending[b48_cursor])
+                set b48_cursor to b48_cursor + 1
+            end
+            set b48_state.pending to b48_rebuilt
+            set b48_state.dropped to b48_state.dropped + 1
+        end
+        set b48_state.pending to push(b48_state.pending, b48_ip)
+        give back b48_state
+    end
+    to bp_dns_request_many(b49_state, b49_ips, b49_now)
+        for each b49_ip in b49_ips
+            set b49_state to bp_dns_request(b49_state, b49_ip, b49_now)
+        end
+        give back b49_state
+    end
+    to bp_dns_complete(b50_state, b50_ip, b50_name, b50_now, b50_ttl)
+        set b50_entry to {ip: b50_ip, name: b50_name, status: "resolved", expires: b50_now + b50_ttl, last_seen: b50_now, hits: 0}
+        set b50_kept to []
+        for each b50_existing in b50_state.entries
+            if b50_existing.ip is not b50_ip then
+                set b50_kept to push(b50_kept, b50_existing)
+            end
+        end
+        set b50_kept to push(b50_kept, b50_entry)
+        set b50_state.entries to b50_kept
+        set b50_rebuilt to []
+        for each b50_pending in b50_state.pending
+            if b50_pending is not b50_ip then
+                set b50_rebuilt to push(b50_rebuilt, b50_pending)
+            end
+        end
+        set b50_state.pending to b50_rebuilt
+        set b50_state.completed to b50_state.completed + 1
+        give back bp_dns_prune(b50_state, b50_now)
+    end
+    to bp_dns_fail(b51_state, b51_ip, b51_now)
+        set b51_entry to {ip: b51_ip, name: "", status: "failed", expires: b51_now + b51_state.negative_ttl, last_seen: b51_now, hits: 0}
+        set b51_kept to []
+        for each b51_existing in b51_state.entries
+            if b51_existing.ip is not b51_ip then
+                set b51_kept to push(b51_kept, b51_existing)
+            end
+        end
+        set b51_kept to push(b51_kept, b51_entry)
+        set b51_state.entries to b51_kept
+        set b51_rebuilt to []
+        for each b51_pending in b51_state.pending
+            if b51_pending is not b51_ip then
+                set b51_rebuilt to push(b51_rebuilt, b51_pending)
+            end
+        end
+        set b51_state.pending to b51_rebuilt
+        set b51_state.failed to b51_state.failed + 1
+        give back bp_dns_prune(b51_state, b51_now)
+    end
+    to bp_dns_take_pending(b52_state, b52_limit)
+        set b52_ips to []
+        set b52_kept to []
+        set b52_index to 0
+        for each b52_pending in b52_state.pending
+            if b52_index < b52_limit then
+                set b52_ips to push(b52_ips, b52_pending)
+            else
+                set b52_kept to push(b52_kept, b52_pending)
+            end
+            set b52_index to b52_index + 1
+        end
+        set b52_state.pending to b52_kept
+        give back {ips: b52_ips, state: b52_state}
+    end
+    to bp_dns_resolve_step(b53_state, b53_hosts_entries, b53_now, b53_limit)
+        set b53_taken to bp_dns_take_pending(b53_state, b53_limit)
+        set b53_work to b53_taken.state
+        set b53_resolved to 0
+        set b53_unresolved to 0
+        for each b53_ip in b53_taken.ips
+            set b53_name to bp_hosts_lookup(b53_hosts_entries, b53_ip)
+            if b53_name is not "" then
+                set b53_work to bp_dns_complete(b53_work, b53_ip, b53_name, b53_now, b53_work.ttl)
+                set b53_resolved to b53_resolved + 1
+            else
+                set b53_work to bp_dns_fail(b53_work, b53_ip, b53_now)
+                set b53_unresolved to b53_unresolved + 1
+            end
+        end
+        give back {state: b53_work, resolved: b53_resolved, unresolved: b53_unresolved}
+    end
+    to bp_dns_enrich(b54_state, b54_connections, b54_now, b54_limit, b54_hosts_entries)
+        set b54_work to b54_state
+        set b54_enriched to []
+        set b54_requests to []
+        set b54_resolved_now to 0
+        for each b54_connection in b54_connections
+            set b54_record to b54_connection
+            set b54_ip to b54_connection.remote_ip
+            set b54_host to bp_dns_lookup(b54_work, b54_ip, b54_now)
+            if b54_host is "" then
+                set b54_work to bp_dns_request(b54_work, b54_ip, b54_now)
+                set b54_requests to push(b54_requests, b54_ip)
+            end
+            set b54_record.host to b54_host
+            set b54_enriched to push(b54_enriched, b54_record)
+        end
+        set b54_step to bp_dns_resolve_step(b54_work, b54_hosts_entries, b54_now, b54_limit)
+        set b54_work to b54_step.state
+        set b54_resolved_now to b54_step.resolved
+        if b54_resolved_now > 0 then
+            set b54_refreshed to []
+            for each b54_connection in b54_enriched
+                set b54_record to b54_connection
+                set b54_record.host to bp_dns_lookup(b54_work, b54_connection.remote_ip, b54_now)
+                set b54_refreshed to push(b54_refreshed, b54_record)
+            end
+            set b54_enriched to b54_refreshed
+        end
+        give back {connections: b54_enriched, state: b54_work, requested: length(b54_requests), resolved: b54_resolved_now, pending: length(b54_work.pending)}
+    end
+    // ---- bounded connection history -------------------------------------
+    to bp_name_in(b55_names, b55_wanted)
+        for each b55_name in b55_names
+            if b55_name is b55_wanted then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to bp_connection_key(b56_connection)
+        set b56_protocol to ""
+        if b56_connection.protocol is not nothing then
+            set b56_protocol to b56_connection.protocol
+        end
+        set b56_inode to 0
+        if b56_connection.inode is not nothing then
+            set b56_inode to b56_connection.inode
+        end
+        set b56_pid to 0
+        if b56_connection.pid is not nothing then
+            set b56_pid to b56_connection.pid
+        end
+        give back b56_protocol + "|" + to_text(b56_connection.local_ip) + ":" + to_text(b56_connection.local_port) + "|" + to_text(b56_connection.remote_ip) + ":" + to_text(b56_connection.remote_port) + "|" + to_text(b56_inode) + "|" + to_text(b56_pid)
+    end
+    to bp_empty_history(b57_ttl, b57_max_entries)
+        give back {ttl: b57_ttl, max: b57_max_entries, entries: [], seen: 0, retired: 0, dropped: 0, expired: 0}
+    end
+    to bp_history_default()
+        give back bp_empty_history(DEFAULT_HISTORY_TTL, DEFAULT_HISTORY_MAX)
+    end
+
+    to bp_find_history(b59_entries, b59_key)
+        for each b59_entry in b59_entries
+            if b59_entry.key is b59_key then
+                give back b59_entry
+            end
+        end
+        give back nothing
+    end
+    to bp_prune_history(b60_state, b60_now)
+        set b60_kept to []
+        set b60_removed to 0
+        for each b60_entry in b60_state.entries
+            if b60_now - b60_entry.last_seen <= b60_state.ttl then
+                set b60_kept to push(b60_kept, b60_entry)
+            else
+                set b60_removed to b60_removed + 1
+            end
+        end
+        while length(b60_kept) > b60_state.max
+            set b60_oldest_index to -1
+            set b60_oldest_seen to 0
+            set b60_index to 0
+            while b60_index < length(b60_kept)
+                if b60_kept[b60_index].active is no then
+                    if b60_oldest_index < 0 or b60_kept[b60_index].last_seen < b60_oldest_seen then
+                        set b60_oldest_index to b60_index
+                        set b60_oldest_seen to b60_kept[b60_index].last_seen
+                    end
+                end
+                set b60_index to b60_index + 1
+            end
+            if b60_oldest_index < 0 then
+                set b60_oldest_index to 0
+            end
+            set b60_rebuilt to []
+            set b60_cursor to 0
+            while b60_cursor < length(b60_kept)
+                if b60_cursor is not b60_oldest_index then
+                    set b60_rebuilt to push(b60_rebuilt, b60_kept[b60_cursor])
+                end
+                set b60_cursor to b60_cursor + 1
+            end
+            if length(b60_rebuilt) >= length(b60_kept) then
+                break
+            end
+            set b60_kept to b60_rebuilt
+            set b60_removed to b60_removed + 1
+        end
+        set b60_state.entries to b60_kept
+        set b60_state.expired to b60_state.expired + b60_removed
+        give back b60_state
+    end
+    to bp_history_copy(b61_entry)
+        give back {key: b61_entry.key, protocol: b61_entry.protocol, local_ip: b61_entry.local_ip, local_port: b61_entry.local_port, remote_ip: b61_entry.remote_ip, remote_port: b61_entry.remote_port, process: b61_entry.process, host: b61_entry.host, pid: b61_entry.pid, state_text: b61_entry.state_text, active: b61_entry.active, first_seen: b61_entry.first_seen, last_seen: b61_entry.last_seen, rx_total: b61_entry.rx_total, tx_total: b61_entry.tx_total, rx_rate: b61_entry.rx_rate, tx_rate: b61_entry.tx_rate, samples: b61_entry.samples}
+    end
+    to bp_track_connections(b62_state, b62_connections, b62_now, b62_seconds)
+        set b62_seen_keys to []
+        set b62_work to []
+        set b62_retired to 0
+        for each b62_connection in b62_connections
+            set b62_key to bp_connection_key(b62_connection)
+            set b62_seen_keys to push(b62_seen_keys, b62_key)
+            set b62_previous to bp_find_history(b62_state.entries, b62_key)
+            set b62_rx_rate to 0
+            set b62_tx_rate to 0
+            if b62_connection.rx_rate is not nothing then
+                set b62_rx_rate to b62_connection.rx_rate
+            end
+            if b62_connection.tx_rate is not nothing then
+                set b62_tx_rate to b62_connection.tx_rate
+            end
+            set b62_entry to {key: b62_key, protocol: b62_connection.protocol, local_ip: b62_connection.local_ip, local_port: b62_connection.local_port, remote_ip: b62_connection.remote_ip, remote_port: b62_connection.remote_port, process: b62_connection.process, host: b62_connection.host, pid: b62_connection.pid, state_text: b62_connection.state_text, active: yes, first_seen: b62_now, last_seen: b62_now, rx_total: 0, tx_total: 0, rx_rate: 0, tx_rate: 0, samples: 0}
+            if b62_previous is not nothing then
+                set b62_entry to bp_history_copy(b62_previous)
+            end
+            set b62_entry.local_ip to b62_connection.local_ip
+            set b62_entry.local_port to b62_connection.local_port
+            set b62_entry.remote_ip to b62_connection.remote_ip
+            set b62_entry.remote_port to b62_connection.remote_port
+            set b62_entry.process to b62_connection.process
+            set b62_entry.host to b62_connection.host
+            set b62_entry.pid to b62_connection.pid
+            set b62_entry.state_text to b62_connection.state_text
+            set b62_entry.active to yes
+            set b62_entry.last_seen to b62_now
+            set b62_entry.rx_rate to b62_rx_rate
+            set b62_entry.tx_rate to b62_tx_rate
+            set b62_entry.rx_total to b62_entry.rx_total + b62_rx_rate * b62_seconds
+            set b62_entry.tx_total to b62_entry.tx_total + b62_tx_rate * b62_seconds
+            set b62_entry.samples to b62_entry.samples + 1
+            set b62_work to push(b62_work, b62_entry)
+        end
+        for each b62_existing in b62_state.entries
+            if bp_name_in(b62_seen_keys, b62_existing.key) is no then
+                if b62_existing.active is yes then
+                    set b62_copy to bp_history_copy(b62_existing)
+                    set b62_copy.active to no
+                    set b62_copy.rx_rate to 0
+                    set b62_copy.tx_rate to 0
+                    set b62_work to push(b62_work, b62_copy)
+                    set b62_retired to b62_retired + 1
+                else
+                    set b62_work to push(b62_work, b62_existing)
+                end
+            end
+        end
+        set b62_updated to b62_state
+        set b62_updated.entries to b62_work
+        set b62_updated.seen to b62_state.seen + length(b62_connections)
+        set b62_updated.retired to b62_state.retired + b62_retired
+        give back bp_prune_history(b62_updated, b62_now)
+    end
+    to bp_history_records(b63_state, b63_now, b63_include_active)
+        set b63_records to []
+        for each b63_entry in b63_state.entries
+            if b63_include_active is yes or b63_entry.active is no then
+                set b63_records to push(b63_records, {key: b63_entry.key, protocol: b63_entry.protocol, local_ip: b63_entry.local_ip, local_port: b63_entry.local_port, remote_ip: b63_entry.remote_ip, remote_port: b63_entry.remote_port, process: b63_entry.process, host: b63_entry.host, pid: b63_entry.pid, state_text: b63_entry.state_text, active: b63_entry.active, first_seen: b63_entry.first_seen, last_seen: b63_entry.last_seen, rx_total: b63_entry.rx_total, tx_total: b63_entry.tx_total, rx_rate: b63_entry.rx_rate, tx_rate: b63_entry.tx_rate, samples: b63_entry.samples})
+            end
+        end
+        give back b63_records
+    end
+    // ---- interface changes ----------------------------------------------
+    to bp_interface_names(b64_interfaces)
+        set b64_names to []
+        for each b64_interface in b64_interfaces
+            set b64_names to push(b64_names, b64_interface.name)
+        end
+        give back b64_names
+    end
+    to bp_diff_interfaces(b65_previous, b65_current)
+        set b65_before_names to bp_interface_names(b65_previous)
+        set b65_after_names to bp_interface_names(b65_current)
+        set b65_added to []
+        set b65_removed to []
+        set b65_reset to []
+        for each b65_name in b65_after_names
+            if bp_name_in(b65_before_names, b65_name) is no then
+                set b65_added to push(b65_added, b65_name)
+            end
+        end
+        for each b65_name in b65_before_names
+            if bp_name_in(b65_after_names, b65_name) is no then
+                set b65_removed to push(b65_removed, b65_name)
+            end
+        end
+        for each b65_interface in b65_current
+            set b65_old to nothing
+            for each b65_candidate in b65_previous
+                if b65_candidate.name is b65_interface.name then
+                    set b65_old to b65_candidate
+                end
+            end
+            if b65_old is not nothing then
+                if b65_interface.rx_bytes < b65_old.rx_bytes or b65_interface.tx_bytes < b65_old.tx_bytes then
+                    set b65_reset to push(b65_reset, b65_interface.name)
+                end
+            end
+        end
+        give back {added: b65_added, removed: b65_removed, reset: b65_reset, added_count: length(b65_added), removed_count: length(b65_removed), reset_count: length(b65_reset)}
+    end
+    to bp_interface_event(b66_state)
+        set b66_parts to []
+        if b66_state.added_count > 0 then
+            set b66_parts to push(b66_parts, "interface added: " + text.join(b66_state.added, ", "))
+        end
+        if b66_state.removed_count > 0 then
+            set b66_parts to push(b66_parts, "interface removed: " + text.join(b66_state.removed, ", "))
+        end
+        if b66_state.reset_count > 0 then
+            set b66_parts to push(b66_parts, "counter reset: " + text.join(b66_state.reset, ", "))
+        end
+        give back text.join(b66_parts, "; ")
+    end
+    // ---- capture permission diagnostics ---------------------------------
+    to bp_is_permission_error(b67_value)
+        if is_text(b67_value) is no then
+            give back no
+        end
+        set b67_lowered to text.lowercase(b67_value)
+        if text.contains(b67_lowered, "permission denied") then
+            give back yes
+        end
+        if text.contains(b67_lowered, "operation not permitted") then
+            give back yes
+        end
+        if text.contains(b67_lowered, "eacces") then
+            give back yes
+        end
+        if text.contains(b67_lowered, "eperm") then
+            give back yes
+        end
+        give back no
+    end
+    to bp_capture_error(b68_source, b68_message)
+        set b68_permission to no
+        if bp_is_permission_error(b68_message) is yes then
+            set b68_permission to yes
+        end
+        set b68_recovery to "retry with CAP_NET_ADMIN or run as root"
+        if b68_permission is no then
+            set b68_recovery to "check that " + b68_source + " exists and is readable"
+        end
+        give back {source: b68_source, message: b68_message, permission: b68_permission, recovery: b68_recovery}
+    end
+    to bp_capture_status(b69_platform, b69_interfaces, b69_connections, b69_errors)
+        set b69_permission_denied to no
+        set b69_messages to []
+        for each error in b69_errors
+            if error.permission is yes then
+                set b69_permission_denied to yes
+            end
+            set b69_messages to push(b69_messages, error.source + ": " + error.message)
+        end
+        set b69_healthy to length(b69_interfaces) > 0
+        set b69_mode to "proc"
+        if b69_platform is "macos" then
+            set b69_mode to "pcap"
+        end
+        if b69_healthy is no and length(b69_connections) is 0 then
+            set b69_healthy to no
+        end
+        set b69_summary to "capturing via " + b69_mode
+        if b69_permission_denied is yes then
+            set b69_summary to "capture permission denied; " + text.join(b69_messages, "; ")
+        else if length(b69_messages) > 0 then
+            set b69_summary to text.join(b69_messages, "; ")
+        end
+        give back {platform: b69_platform, mode: b69_mode, healthy: b69_healthy, permission_denied: b69_permission_denied, messages: b69_messages, summary: b69_summary, recovery: "grant CAP_NET_RAW/CAP_NET_ADMIN or run with sudo"}
+    end
+    to bp_platform(b70_proc_available, b70_bpf_available)
+        if b70_proc_available is yes then
+            give back "linux"
+        end
+        if b70_bpf_available is yes then
+            give back "macos"
+        end
+        give back "unknown"
+    end
+    // ---- filtering and sorting ------------------------------------------
+    to bp_lower(b71_value)
+        if is_text(b71_value) is no then
+            give back to_text(b71_value)
+        end
+        give back text.lowercase(b71_value)
+    end
+    to bp_field_text(b72_record, b72_field)
+        set b72_value to bp_record_get(b72_record, b72_field, nothing)
+        if b72_value is nothing then
+            give back ""
+        end
+        give back to_text(b72_value)
+    end
+    to bp_matches(b73_record, b73_fields, b73_query)
+        set b73_wanted to text.lowercase(text.trim(b73_query))
+        if b73_wanted is "" then
+            give back yes
+        end
+        for each b73_field in b73_fields
+            set b73_value to text.lowercase(bp_field_text(b73_record, b73_field))
+            if text.contains(b73_value, b73_wanted) then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to bp_filter_connections(b74_connections, b74_query)
+        set b74_result to []
+        for each b74_connection in b74_connections
+            if bp_matches(b74_connection, DEFAULT_FILTER_FIELDS, b74_query) is yes then
+                set b74_result to push(b74_result, b74_connection)
+            end
+        end
+        give back b74_result
+    end
+    to bp_filter_processes(b75_processes, b75_query)
+        set b75_result to []
+        for each b75_process in b75_processes
+            if bp_matches(b75_process, ["name", "pid", "connections"], b75_query) is yes then
+                set b75_result to push(b75_result, b75_process)
+            end
+        end
+        give back b75_result
+    end
+    to bp_filter_hosts(b76_connections, b76_host_query)
+        set b76_wanted to text.lowercase(text.trim(b76_host_query))
+        if b76_wanted is "" then
+            give back b76_connections
+        end
+        set b76_result to []
+        for each b76_connection in b76_connections
+            set b76_host to text.lowercase(bp_field_text(b76_connection, "host"))
+            set b76_remote to text.lowercase(bp_field_text(b76_connection, "remote_ip"))
+            if text.contains(b76_host, b76_wanted) or text.contains(b76_remote, b76_wanted) then
+                set b76_result to push(b76_result, b76_connection)
+            end
+        end
+        give back b76_result
+    end
+    to bp_normalize_sort(b77_field, b77_fallback)
+        set b77_lowered to text.lowercase(text.trim(b77_field))
+        set b77_aliases to [{source: "download", target: "rx_rate"}, {source: "upload", target: "tx_rate"}, {source: "download_rate", target: "rx_rate"}, {source: "upload_rate", target: "tx_rate"}, {source: "proc", target: "process"}, {source: "name", target: "process"}, {source: "hostname", target: "host"}, {source: "remote", target: "remote_ip"}, {source: "local", target: "local_ip"}, {source: "port", target: "remote_port"}, {source: "state", target: "state_text"}]
+        for each b77_alias in b77_aliases
+            if b77_lowered is b77_alias.source then
+                give back b77_alias.target
+            end
+        end
+        if b77_lowered is "" then
+            give back b77_fallback
+        end
+        give back b77_lowered
+    end
+    to bp_ids(b78_items, b78_field)
+        set b78_result to []
+        for each b78_item in b78_items
+            set b78_result to push(b78_result, bp_field_text(b78_item, b78_field))
+        end
+        give back b78_result
+    end
+    export all
+end
