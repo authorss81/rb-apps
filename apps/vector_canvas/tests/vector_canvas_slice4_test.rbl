@@ -1,0 +1,259 @@
+// Vector Canvas Slice 4 tests: deterministic fingerprints, document diffs,
+// snapshot discovery/restore, and the extended read-only CLI surface.
+//
+// Every fixture lives under tests/ and is removed again so repeated runs stay
+// clean even if one assertion fails late in a test.
+
+test "document fingerprints are deterministic and sensitive to content"
+    import VectorCanvas
+    set first to VectorCanvas.new_document("Fingerprint")
+    set first to VectorCanvas.add_node(first, "A", 0, 0)
+    set second to VectorCanvas.new_document("Fingerprint")
+    set second to VectorCanvas.add_node(second, "A", 0, 0)
+    set digest to VectorCanvas.document_digest(first)
+    expect starts_with(digest, "vc-") to be yes
+    expect length(digest) to be 19
+    expect VectorCanvas.document_digest(second) to be digest
+    set renamed to VectorCanvas.rename_node(second, "n1", "B")
+    expect VectorCanvas.document_digest(renamed) is not digest to be yes
+    set moved to VectorCanvas.move_node(first, "n1", 5, 5)
+    expect VectorCanvas.document_digest(moved) is not digest to be yes
+end
+
+test "document fingerprints survive a serialize and parse round trip"
+    import VectorCanvas
+    set doc to VectorCanvas.new_document("Round")
+    set doc to VectorCanvas.add_node_id(doc, "a", "Alpha", 0, 0)
+    set doc to VectorCanvas.add_node_id(doc, "b", "Beta", 20, 4)
+    set doc to VectorCanvas.connect(doc, "a", "b", "go")
+    set parsed to VectorCanvas.parse(VectorCanvas.serialize(doc))
+    expect VectorCanvas.document_digest(parsed) to be VectorCanvas.document_digest(doc)
+end
+
+test "diff_documents reports title node edge and geometry changes"
+    import VectorCanvas
+    set left to VectorCanvas.new_document("Left")
+    set left to VectorCanvas.add_node_id(left, "a", "A", 0, 0)
+    set left to VectorCanvas.add_node_id(left, "b", "B", 20, 0)
+    set left to VectorCanvas.connect(left, "a", "b", "go")
+    set right to VectorCanvas.new_document("Right")
+    set right to VectorCanvas.add_node_id(right, "a", "Changed", 1, 2)
+    set right to VectorCanvas.add_node_id(right, "c", "C", 40, 0)
+    set right to VectorCanvas.connect(right, "a", "c", "go")
+    set right to VectorCanvas.connect(right, "c", "c", "loop")
+    set diff to VectorCanvas.diff_documents(left, right)
+    expect diff.ok to be yes
+    set joined to text.join(diff.lines, " | ")
+    expect contains(joined, "title ~ Left -> Right") to be yes
+    expect contains(joined, "node ~ a label: A -> Changed") to be yes
+    expect contains(joined, "node ~ a position: 0,0 -> 1,2") to be yes
+    expect contains(joined, "node - b B") to be yes
+    expect contains(joined, "node + c C") to be yes
+    expect contains(joined, "edge - a -> b [go]") to be yes
+    expect contains(joined, "edge + a -> c [go]") to be yes
+    expect contains(joined, "edge + c -> c [loop]") to be yes
+    expect diff.added_nodes to be 1
+    expect diff.removed_nodes to be 1
+    expect diff.changed_nodes to be 1
+    expect diff.added_edges to be 2
+    expect diff.removed_edges to be 1
+end
+
+test "diff_documents reports no changes for identical models"
+    import VectorCanvas
+    set left to VectorCanvas.new_document("Same")
+    set left to VectorCanvas.add_node(left, "A", 0, 0)
+    set left to VectorCanvas.connect(left, "n1", "n1", "loop")
+    set right to VectorCanvas.parse(VectorCanvas.serialize(left))
+    set diff to VectorCanvas.diff_documents(left, right)
+    expect diff.changes to be 0
+    expect length(diff.lines) to be 0
+end
+
+test "diff_documents compares duplicate edges as a multiset"
+    import VectorCanvas
+    set left to VectorCanvas.new_document("Edges")
+    set left to VectorCanvas.add_node(left, "A", 0, 0)
+    set left to VectorCanvas.add_node(left, "B", 20, 0)
+    set left to VectorCanvas.connect(left, "n1", "n2", "go")
+    set left.edges to push(left.edges, left.edges[0])
+    set right to VectorCanvas.new_document("Edges")
+    set right to VectorCanvas.add_node(right, "A", 0, 0)
+    set right to VectorCanvas.add_node(right, "B", 20, 0)
+    set right to VectorCanvas.connect(right, "n1", "n2", "go")
+    set diff to VectorCanvas.diff_documents(left, right)
+    expect diff.added_edges to be 0
+    expect diff.removed_edges to be 1
+    expect diff.changes to be 1
+end
+
+test "snapshot discovery resolves latest oldest index basename and path"
+    import VectorCanvas
+    set path to "tests/.vc_s4_snap.txt"
+    set prefix to ".vc_s4_snap.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set first to VectorCanvas.new_document("Snap")
+    set first to VectorCanvas.add_node(first, "One", 0, 0)
+    expect VectorCanvas.save_document(path, first).ok to be yes
+    set snap_one to VectorCanvas.snapshot_document(path, 5)
+    expect snap_one.ok to be yes
+    set second to VectorCanvas.new_document("Snap")
+    set second to VectorCanvas.add_node(second, "Two", 10, 0)
+    expect VectorCanvas.save_document(path, second).ok to be yes
+    set snap_two to VectorCanvas.snapshot_document(path, 5)
+    expect snap_two.ok to be yes
+    set names to VectorCanvas.list_snapshots(path)
+    expect length(names) to be 2
+    expect VectorCanvas.resolve_snapshot(path, "latest") to be names[1]
+    expect VectorCanvas.resolve_snapshot(path, "newest") to be names[1]
+    expect VectorCanvas.resolve_snapshot(path, "oldest") to be names[0]
+    expect VectorCanvas.resolve_snapshot(path, "0") to be names[0]
+    expect VectorCanvas.resolve_snapshot(path, "1") to be names[1]
+    expect VectorCanvas.resolve_snapshot(path, path.filename(names[0])) to be names[0]
+    expect VectorCanvas.resolve_snapshot(path, names[1]) to be names[1]
+    expect VectorCanvas.resolve_snapshot(path, "9") to be ""
+    expect VectorCanvas.resolve_snapshot(path, "nope") to be ""
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+end
+
+test "restore_snapshot restores content and backs up the current file"
+    import VectorCanvas
+    set path to "tests/.vc_s4_restore.txt"
+    set prefix to ".vc_s4_restore.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    for each candidate in [path, path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first to VectorCanvas.new_document("Restore")
+    set first to VectorCanvas.add_node(first, "One", 0, 0)
+    expect VectorCanvas.save_document(path, first).ok to be yes
+    expect VectorCanvas.snapshot_document(path, 5).ok to be yes
+    set second to VectorCanvas.new_document("Restore")
+    set second to VectorCanvas.add_node(second, "Two", 10, 0)
+    expect VectorCanvas.save_document(path, second).ok to be yes
+    expect VectorCanvas.snapshot_document(path, 5).ok to be yes
+    set third to VectorCanvas.new_document("Restore")
+    set third to VectorCanvas.add_node(third, "Three", 20, 0)
+    expect VectorCanvas.save_document(path, third).ok to be yes
+    set restored to VectorCanvas.restore_snapshot(path, "latest")
+    expect restored.ok to be yes
+    expect restored.path is not "" to be yes
+    expect restored.backup to be path + ".bak"
+    expect VectorCanvas.load_document(path).doc.nodes[0].label to be "Two"
+    expect VectorCanvas.load_document(path + ".bak").doc.nodes[0].label to be "Three"
+    set oldest to VectorCanvas.restore_snapshot(path, "oldest")
+    expect oldest.ok to be yes
+    expect VectorCanvas.load_document(path).doc.nodes[0].label to be "One"
+    expect VectorCanvas.load_document(path + ".bak").doc.nodes[0].label to be "Two"
+    set unknown to VectorCanvas.restore_snapshot(path, "missing")
+    expect unknown.ok to be no
+    expect contains(unknown.error, "Unknown snapshot") to be yes
+    expect VectorCanvas.restore_snapshot("tests/.vc_s4_absent.txt", "latest").ok to be no
+    expect VectorCanvas.restore_snapshot("tests", "latest").ok to be no
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+    files.delete(path + ".bak")
+end
+
+test "CLI diff fingerprint and snapshot discovery work end to end"
+    import VectorCanvas
+    set left_path to "tests/.vc_s4_cli_left.txt"
+    set right_path to "tests/.vc_s4_cli_right.txt"
+    set prefix to ".vc_s4_cli_left.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    for each candidate in [left_path, right_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect VectorCanvas.run(["init", left_path, "Left"]).ok to be yes
+    expect VectorCanvas.run(["add", left_path, "A", "0", "0"]).ok to be yes
+    expect VectorCanvas.run(["init", right_path, "Right"]).ok to be yes
+    expect VectorCanvas.run(["add", right_path, "A", "5", "0"]).ok to be yes
+    set diffed to VectorCanvas.run(["diff", left_path, right_path])
+    expect diffed.ok to be yes
+    expect contains(diffed.output, "title ~ Left -> Right") to be yes
+    expect contains(diffed.output, "node ~ n1 position: 0,0 -> 5,0") to be yes
+    set compared to VectorCanvas.run(["compare", left_path, right_path])
+    expect compared.ok to be yes
+    expect contains(compared.output, "title ~") to be yes
+    set same to VectorCanvas.run(["diff", left_path, left_path])
+    expect same.ok to be yes
+    expect same.output to be "No differences."
+    set fingerprint to VectorCanvas.run(["fingerprint", left_path])
+    expect fingerprint.ok to be yes
+    expect contains(fingerprint.output, "fingerprint vc-") to be yes
+    expect contains(fingerprint.output, "nodes 1") to be yes
+    set checksum to VectorCanvas.run(["checksum", left_path])
+    expect checksum.ok to be yes
+    set snap to VectorCanvas.run(["snapshot", left_path, "2"])
+    expect snap.ok to be yes
+    set listed to VectorCanvas.run(["snapshots", left_path])
+    expect listed.ok to be yes
+    expect contains(listed.output, ".vc_s4_cli_left.txt.bak.") to be yes
+    set history to VectorCanvas.run(["history", left_path])
+    expect history.ok to be yes
+    expect contains(history.output, ".vc_s4_cli_left.txt.bak.") to be yes
+    set rollback to VectorCanvas.run(["rollback", left_path, "latest"])
+    expect rollback.ok to be yes
+    expect contains(rollback.output, "Restored") to be yes
+    expect files.exists(left_path + ".lock") to be no
+    expect VectorCanvas.run(["diff"]).error to be "diff needs <left> <right>."
+    expect VectorCanvas.run(["diff", left_path, "tests/.vc_s4_absent.txt"]).ok to be no
+    expect VectorCanvas.run(["fingerprint"]).error to be "fingerprint needs a file path."
+    expect VectorCanvas.run(["snapshots"]).error to be "snapshots needs a file path."
+    expect VectorCanvas.run(["restore-snapshot"]).error to be "restore-snapshot needs <file> <snapshot>."
+    set no_snaps to VectorCanvas.run(["snapshots", right_path])
+    expect no_snaps.ok to be yes
+    expect contains(no_snaps.output, "no snapshots") to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(left_path)
+    files.delete(right_path)
+    if files.exists(left_path + ".bak") then
+        files.delete(left_path + ".bak")
+    end
+end
+
+test "help documents diff fingerprint and snapshot restore commands"
+    import VectorCanvas
+    set help to VectorCanvas.usage()
+    expect contains(help, "snapshots <diagram.txt>") to be yes
+    expect contains(help, "restore-snapshot <diagram.txt>") to be yes
+    expect contains(help, "diff <left.txt> <right.txt>") to be yes
+    expect contains(help, "fingerprint <diagram.txt>") to be yes
+    expect contains(VectorCanvas.command_help("snapshots"), "list saved snapshots") to be yes
+    expect contains(VectorCanvas.command_help("restore-snapshot"), "restore a snapshot") to be yes
+    expect contains(VectorCanvas.command_help("diff"), "report node") to be yes
+    expect contains(VectorCanvas.command_help("fingerprint"), "deterministic document digest") to be yes
+    expect contains(VectorCanvas.run(["help", "diff"]).output, "diff <left.txt>") to be yes
+end

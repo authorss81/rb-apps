@@ -56,12 +56,21 @@ rb run src/main.rb <command> [arguments]
 | `restore <diagram.txt>` | Restore the diagram from its `.bak` copy. |
 | `recover <diagram.txt>` | Quarantine a corrupt diagram and restore or recreate it. |
 | `lock-status <diagram.txt>` | Report the cooperative lock owner and staleness. |
+| `snapshot <diagram.txt> [keep]` | Write a timestamped `<diagram.txt>.bak.<time>` snapshot and prune older ones (default keep 5). |
+| `snapshots <diagram.txt>` | List the saved snapshots for a diagram, oldest first. |
+| `restore-snapshot <diagram.txt> <latest|oldest|index|name>` | Restore a snapshot and back up the current file first. |
+| `diff <left.txt> <right.txt>` | Report title, node, edge, position and size differences. |
+| `fingerprint <diagram.txt>` | Print a deterministic digest for integrity checks and change detection. |
+| `gc <diagram.txt>` | Remove temporary writer files whose owning process is gone. |
 | `version` | Print the application version. |
 | `help [command]` | Print the command reference, optionally for one command. |
 
 Aliases: `new`=`init`, `mv`=`move`, `rm`/`del`=`remove`, `ls`=`list`,
 `cat`/`show`=`render`, `check`=`validate`, `export`=`svg`,
-`relabel`=`rename`, and `order`/`toposort`=`topo`.
+`relabel`=`rename`, `order`/`toposort`=`topo`, `savepoint`=`snapshot`,
+`cleanup`/`prune-temp`=`gc`, `history`/`snapshot-list`=`snapshots`,
+`rollback`/`restore-version`=`restore-snapshot`, `compare`=`diff`, and
+`digest`/`checksum`=`fingerprint`.
 
 A leading `--` ends option parsing, so a command name can be stated literally.
 `--version`/`-V` print the version and `--help`/`-h` print the reference.
@@ -90,9 +99,24 @@ edge lines may appear before the node lines they reference.
   dead processes or unknown owners older than five minutes are reclaimed.
 - Corrupt diagrams (files with content but no valid `title`, `node`, or `edge`
   line) are quarantined to `<diagram.txt>.corrupt.<seconds>-<nanos>`. If a
-  `.bak` copy is valid it is restored; otherwise a fresh empty diagram is
-  written so the command can continue. Unreadable regular files are recovered
-  the same way, while directories and special devices are refused.
+  `.bak` copy is valid it is restored; otherwise a corrupt `.bak` is also
+  quarantined and a fresh empty diagram is written so the command can continue.
+  Unreadable regular files are recovered the same way, while directories and
+  special devices are refused.
+- `snapshot` keeps bounded, timestamped history next to a diagram without
+  touching the single `.bak` used by `backup`/`restore`, and it prunes the
+  oldest snapshots down to the requested keep count.
+- `gc` reclaims `*.tmp.*` writer files left behind when a process dies mid-save,
+  using the recorded owner pid to avoid deleting a live writer's temporary
+  file.
+- `snapshots` lists only the versioned copies that belong to a diagram, and
+  `restore-snapshot` accepts `latest`, `oldest`, an index, a basename, or an
+  exact path. Restoring first copies the current diagram to `.bak`.
+- `fingerprint` hashes the canonical serialized document (two independent
+  polynomial accumulators over its UTF-8 bytes), so equal diagrams always get
+  equal digests and formatting-only differences do not create false changes.
+- `diff` compares node ids, labels, positions and sizes plus the multiset of
+  labelled edges, so it stays deterministic even when edge ids are regenerated.
 - Explicit node ids are trimmed, control-stripped, bounded, and restricted to
   `[A-Za-z0-9_-]` before they are stored, so every id can round-trip through
   the text format. Renaming an id rewrites all incident edges.

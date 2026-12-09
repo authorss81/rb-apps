@@ -30,3 +30,24 @@ unreadable-regular-file recovery through the existing quarantine/backup path,
 stricter validation (invalid ids, duplicate edge ids, empty endpoints), command
 help, filename-independent command aliases, and guaranteed lock release after
 unexpected failures. All of it builds on the same existing stdlib surface.
+
+The slice 2 persistence follow-up also required no new core features. It added
+bounded timestamped snapshots (`snapshot <diagram> [keep]`) with oldest-first
+pruning, orphan temporary-file reclamation (`gc <diagram>`) that consults the
+recorded owner PID before deleting a writer sibling, and corrupt-backup
+quarantine during recovery so a bad `.bak` cannot poison later recoveries.
+Snapshots use the same unique temporary sibling and atomic rename path as
+diagram saves, and the maintenance commands participate in the cooperative
+lock so they cannot race a mutating command on the same diagram.
+
+The slice 4 hardening pass also required no new core features. It added a
+deterministic document fingerprint (`fingerprint`, `digest`, `checksum`) built
+from two bounded polynomial accumulators over the serialized UTF-8 document, a
+read-only structural diff (`diff`, `compare`) that compares node ids, labels,
+positions, sizes and the multiset of labelled edges, snapshot discovery
+(`snapshots`, `history`) that lists only the versioned copies belonging to a
+diagram, and snapshot rollback (`restore-snapshot`, `rollback`) with exact path,
+basename, index, `latest` and `oldest` selectors. Rollback uses the existing
+atomic save-with-backup path so the current diagram is preserved in `.bak`
+before any restoration, and it participates in the same cooperative lock as
+other mutating commands.

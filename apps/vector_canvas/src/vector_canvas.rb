@@ -12,6 +12,10 @@ module VectorCanvas
     constant APP_VERSION to "0.2.0"
     constant LOCK_SUFFIX to ".lock"
     constant BACKUP_SUFFIX to ".bak"
+    constant SNAPSHOT_SUFFIX to ".bak."
+    constant TEMP_INFIX to ".tmp."
+    constant DEFAULT_SNAPSHOT_COUNT to 5
+    constant MAX_SNAPSHOT_COUNT to 100
     constant LOCK_STALE_SECONDS to 300
     constant MAX_LABEL_CHARS to 4096
     constant MAX_NODE_DIMENSION to 4096
@@ -2647,6 +2651,136 @@ module VectorCanvas
         give back text.join(sd_lines, "\n")
     end
 
+    // ---- deterministic fingerprints and document comparison -------------
+    to digest_hex8(value)
+        set dh_number to to_int_or(value, 0)
+        if dh_number < 0 then
+            set dh_number to 0
+        end
+        set dh_digits to "0123456789abcdef"
+        set dh_out to ""
+        set dh_i to 0
+        while dh_i < 8
+            set dh_digit to dh_number % 16
+            set dh_out to text.slice(dh_digits, dh_digit, 1) + dh_out
+            set dh_number to floor(dh_number / 16)
+            set dh_i to dh_i + 1
+        end
+        give back dh_out
+    end
+
+    // FNV-style polynomial rolling hashes over the UTF-8 serialized document.
+    // Two independent 31-bit accumulators keep the arithmetic inside exact
+    // integer range while making accidental collisions very unlikely.
+    to digest_text(value)
+        set dt_raw to bytes.from_text(to_text(value))
+        set dt_h1 to 1913347614
+        set dt_h2 to 5381
+        for each dt_byte in dt_raw
+            set dt_h1 to (dt_h1 * 131 + dt_byte + 1) % 2147483647
+            set dt_h2 to (dt_h2 * 65599 + dt_byte + 1) % 1000000007
+        end
+        give back digest_hex8(dt_h1) + digest_hex8(dt_h2)
+    end
+
+    to document_digest(doc)
+        give back "vc-" + digest_text(serialize(doc))
+    end
+
+    to edge_signature(edge)
+        set es_label to ""
+        if edge.label is not "" then
+            set es_label to " [" + edge.label + "]"
+        end
+        give back edge.source + " -> " + edge.target + es_label
+    end
+
+    to diff_documents(left, right)
+        set dd_lines to []
+        set dd_added_nodes to 0
+        set dd_removed_nodes to 0
+        set dd_changed_nodes to 0
+        set dd_added_edges to 0
+        set dd_removed_edges to 0
+        if left.title is not right.title then
+            set dd_lines to push(dd_lines, "title ~ " + left.title + " -> " + right.title)
+        end
+        set dd_left_map to node_map(left)
+        set dd_right_map to node_map(right)
+        for each dd_ln in left.nodes
+            set dd_rn to node_from_map(dd_right_map, dd_ln.id)
+            if dd_rn is nothing then
+                set dd_removed_nodes to dd_removed_nodes + 1
+                set dd_lines to push(dd_lines, "node - " + dd_ln.id + " " + dd_ln.label)
+            else
+                set dd_mark to no
+                if dd_ln.label is not dd_rn.label then
+                    set dd_mark to yes
+                    set dd_lines to push(dd_lines, "node ~ " + dd_ln.id + " label: " + dd_ln.label + " -> " + dd_rn.label)
+                end
+                if dd_ln.x is not dd_rn.x or dd_ln.y is not dd_rn.y then
+                    set dd_mark to yes
+                    set dd_lines to push(dd_lines, "node ~ " + dd_ln.id + " position: " + to_text(dd_ln.x) + "," + to_text(dd_ln.y) + " -> " + to_text(dd_rn.x) + "," + to_text(dd_rn.y))
+                end
+                if dd_ln.width is not dd_rn.width or dd_ln.height is not dd_rn.height then
+                    set dd_mark to yes
+                    set dd_lines to push(dd_lines, "node ~ " + dd_ln.id + " size: " + to_text(dd_ln.width) + "x" + to_text(dd_ln.height) + " -> " + to_text(dd_rn.width) + "x" + to_text(dd_rn.height))
+                end
+                if dd_mark is yes then
+                    set dd_changed_nodes to dd_changed_nodes + 1
+                end
+            end
+        end
+        for each dd_rn in right.nodes
+            if node_from_map(dd_left_map, dd_rn.id) is nothing then
+                set dd_added_nodes to dd_added_nodes + 1
+                set dd_lines to push(dd_lines, "node + " + dd_rn.id + " " + dd_rn.label)
+            end
+        end
+        set dd_right_counts to collections.defaultdict(0)
+        for each dd_re in right.edges
+            set dd_sig to edge_signature(dd_re)
+            set dd_slot to collections.get(dd_right_counts, dd_sig)
+            set dd_right_counts to collections.put(dd_slot.dict, dd_sig, dd_slot.value + 1)
+        end
+        for each dd_le in left.edges
+            set dd_sig to edge_signature(dd_le)
+            set dd_slot to collections.get(dd_right_counts, dd_sig)
+            if dd_slot.value > 0 then
+                set dd_right_counts to collections.put(dd_slot.dict, dd_sig, dd_slot.value - 1)
+            else
+                set dd_removed_edges to dd_removed_edges + 1
+                set dd_lines to push(dd_lines, "edge - " + dd_sig)
+            end
+        end
+        set dd_left_counts to collections.defaultdict(0)
+        for each dd_le in left.edges
+            set dd_sig to edge_signature(dd_le)
+            set dd_slot to collections.get(dd_left_counts, dd_sig)
+            set dd_left_counts to collections.put(dd_slot.dict, dd_sig, dd_slot.value + 1)
+        end
+        for each dd_re in right.edges
+            set dd_sig to edge_signature(dd_re)
+            set dd_slot to collections.get(dd_left_counts, dd_sig)
+            if dd_slot.value > 0 then
+                set dd_left_counts to collections.put(dd_slot.dict, dd_sig, dd_slot.value - 1)
+            else
+                set dd_added_edges to dd_added_edges + 1
+                set dd_lines to push(dd_lines, "edge + " + dd_sig)
+            end
+        end
+        give back {
+            ok: yes,
+            lines: dd_lines,
+            changes: length(dd_lines),
+            added_nodes: dd_added_nodes,
+            removed_nodes: dd_removed_nodes,
+            changed_nodes: dd_changed_nodes,
+            added_edges: dd_added_edges,
+            removed_edges: dd_removed_edges
+        }
+    end
+
     // ---- file helpers ----------------------------------------------------
     to vc_is_blank_text(value)
         if not is_text(value) then
@@ -2889,6 +3023,228 @@ module VectorCanvas
         give back {ok: yes, error: "", backup: sdb_backup.path}
     end
 
+    // ---- versioned snapshots and orphan cleanup -------------------------
+    to snapshot_stamp()
+        set sst_now to time.now()
+        give back to_text(sst_now.seconds) + "-" + text.pad(to_text(sst_now.nanoseconds), 9, "0")
+    end
+
+    to snapshot_prefix(value)
+        give back path.filename(to_text(value)) + SNAPSHOT_SUFFIX
+    end
+
+    to snapshot_parent(value)
+        set spn_parent to to_text(path.parent(to_text(value)))
+        if spn_parent is "" then
+            give back "."
+        end
+        give back spn_parent
+    end
+
+    to list_snapshots(value)
+        set lsn_base to snapshot_prefix(value)
+        set lsn_parent to snapshot_parent(value)
+        set lsn_out to []
+        set lsn_names to []
+        try
+            set lsn_names to path.list(lsn_parent)
+        catch lsn_list_error
+            set lsn_names to []
+        end
+        for each lsn_name in lsn_names
+            if starts_with(lsn_name, lsn_base) then
+                set lsn_rest to text.slice(lsn_name, length(lsn_base), length(lsn_name) - length(lsn_base))
+                if regex.is_match(lsn_rest, "^[0-9]+-[0-9]+(-[0-9]+)?$") then
+                    set lsn_out to push(lsn_out, lsn_parent + "/" + lsn_name)
+                end
+            end
+        end
+        give back sort(lsn_out)
+    end
+
+    to unique_snapshot_path(value)
+        set usn_base to to_text(value) + SNAPSHOT_SUFFIX + snapshot_stamp()
+        set usn_candidate to usn_base
+        set usn_attempt to 0
+        while files.exists(usn_candidate) and usn_attempt < 100
+            set usn_attempt to usn_attempt + 1
+            set usn_candidate to usn_base + "-" + to_text(usn_attempt)
+        end
+        if files.exists(usn_candidate) then
+            give back ""
+        end
+        give back usn_candidate
+    end
+
+    to prune_snapshots(value, keep)
+        set prn_keep to to_int_or(keep, DEFAULT_SNAPSHOT_COUNT)
+        if prn_keep < 1 then
+            set prn_keep to 1
+        end
+        if prn_keep > MAX_SNAPSHOT_COUNT then
+            set prn_keep to MAX_SNAPSHOT_COUNT
+        end
+        set prn_names to list_snapshots(value)
+        set prn_remove to length(prn_names) - prn_keep
+        set prn_removed to 0
+        set prn_skipped to 0
+        set prn_i to 0
+        while prn_i < prn_remove
+            set prn_target to prn_names[prn_i]
+            if files.exists(prn_target) is yes then
+                try
+                    files.delete(prn_target)
+                    set prn_removed to prn_removed + 1
+                catch prn_delete_error
+                    set prn_skipped to prn_skipped + 1
+                end
+            end
+            set prn_i to prn_i + 1
+        end
+        give back {removed: prn_removed, skipped: prn_skipped}
+    end
+
+    to snapshot_document(value, keep)
+        if vc_is_blank_text(value) then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: "no diagram path given"}
+        end
+        if files.exists(value) is no then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: "No such file: " + to_text(value)}
+        end
+        if vc_path_is_directory(value) is yes then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: "cannot snapshot diagram: path is a directory"}
+        end
+        if vc_path_is_special_device(value) is yes then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: "cannot snapshot diagram: path is not a regular file"}
+        end
+        set snp_read to vc_read_text_status(value)
+        if snp_read.ok is no then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: "cannot snapshot diagram: " + snp_read.message}
+        end
+        set snp_report to parse_report(snp_read.text)
+        if snp_report.recognized is 0 and snp_report.content > 0 then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: "cannot snapshot diagram: existing file is not a valid diagram"}
+        end
+        set snp_path to unique_snapshot_path(value)
+        if snp_path is "" then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: "cannot snapshot diagram: no unique snapshot path available"}
+        end
+        set snp_written to write_text_atomic(snp_path, snp_read.text)
+        if snp_written.ok is no then
+            give back {ok: no, path: "", pruned: 0, skipped: 0, error: snp_written.error}
+        end
+        set snp_pruned to prune_snapshots(value, keep)
+        give back {ok: yes, path: snp_path, pruned: snp_pruned.removed, skipped: snp_pruned.skipped, error: ""}
+    end
+
+    to snapshot_basename(value)
+        give back path.filename(to_text(value))
+    end
+
+    // Resolve a user-supplied snapshot selector to one of the snapshot files
+    // that belong to this diagram. Accepts an exact path, a basename, an
+    // integer index (oldest first), or the words "latest"/"newest"/"oldest".
+    to resolve_snapshot(value, requested)
+        set rs_names to list_snapshots(value)
+        if length(rs_names) is 0 then
+            give back ""
+        end
+        set rs_want to trim(to_text(requested))
+        if rs_want is "latest" or rs_want is "newest" then
+            give back rs_names[length(rs_names) - 1]
+        end
+        if rs_want is "oldest" then
+            give back rs_names[0]
+        end
+        for each rs_name in rs_names
+            if rs_name is rs_want or snapshot_basename(rs_name) is rs_want then
+                give back rs_name
+            end
+        end
+        if is_integer_text(rs_want) is yes then
+            set rs_index to to_int_or(rs_want, 0)
+            if rs_index >= 0 and rs_index < length(rs_names) then
+                give back rs_names[rs_index]
+            end
+        end
+        give back ""
+    end
+
+    to restore_snapshot(value, requested)
+        if vc_is_blank_text(value) then
+            give back {ok: no, path: "", backup: "", error: "no diagram path given", warnings: []}
+        end
+        if files.exists(value) is no then
+            give back {ok: no, path: "", backup: "", error: "No such file: " + to_text(value), warnings: []}
+        end
+        if vc_path_is_directory(value) is yes then
+            give back {ok: no, path: "", backup: "", error: "cannot restore snapshot: path is a directory", warnings: []}
+        end
+        if vc_is_blank_text(requested) then
+            give back {ok: no, path: "", backup: "", error: "no snapshot selector given", warnings: []}
+        end
+        set rss_path to resolve_snapshot(value, requested)
+        if rss_path is "" then
+            give back {ok: no, path: "", backup: "", error: "Unknown snapshot: " + to_text(requested), warnings: []}
+        end
+        set rss_loaded to load_document(rss_path)
+        if rss_loaded.ok is no then
+            give back {ok: no, path: rss_path, backup: "", error: "Cannot restore snapshot: " + rss_loaded.error, warnings: rss_loaded.warnings}
+        end
+        set rss_saved to save_document_with_backup(value, rss_loaded.doc)
+        if rss_saved.ok is no then
+            give back {ok: no, path: rss_path, backup: rss_saved.backup, error: rss_saved.error, warnings: rss_loaded.warnings}
+        end
+        give back {ok: yes, path: rss_path, backup: rss_saved.backup, error: "", warnings: rss_loaded.warnings}
+    end
+
+    to temp_owner_pid(name, prefix)
+        set top_rest to text.slice(name, length(prefix), length(name) - length(prefix))
+        set top_parts to text.split(top_rest, ".")
+        if length(top_parts) is 0 then
+            give back 0
+        end
+        give back to_int_or(top_parts[0], 0)
+    end
+
+    to gc_orphans(value, root)
+        if vc_is_blank_text(value) then
+            give back {ok: no, removed: 0, kept: 0, inspected: 0, error: "no diagram path given"}
+        end
+        set gco_parent to snapshot_parent(value)
+        set gco_prefix to path.filename(to_text(value)) + TEMP_INFIX
+        set gco_names to []
+        try
+            set gco_names to path.list(gco_parent)
+        catch gco_list_error
+            set gco_names to []
+        end
+        set gco_removed to 0
+        set gco_kept to 0
+        set gco_inspected to 0
+        for each gco_name in gco_names
+            if starts_with(gco_name, gco_prefix) then
+                set gco_rest to text.slice(gco_name, length(gco_prefix), length(gco_name) - length(gco_prefix))
+                if regex.is_match(gco_rest, "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9]+)?$") then
+                    set gco_inspected to gco_inspected + 1
+                    set gco_pid to temp_owner_pid(gco_name, gco_prefix)
+                    if gco_pid > 0 and pid_alive(gco_pid, root) is no then
+                        set gco_full to gco_parent + "/" + gco_name
+                        try
+                            files.delete(gco_full)
+                            set gco_removed to gco_removed + 1
+                        catch gco_delete_error
+                            set gco_kept to gco_kept + 1
+                        end
+                    else
+                        set gco_kept to gco_kept + 1
+                    end
+                end
+            end
+        end
+        give back {ok: yes, removed: gco_removed, kept: gco_kept, inspected: gco_inspected, error: ""}
+    end
+
     to unique_quarantine_path(path)
         set uqp_now to time.now()
         set uqp_base to path + ".corrupt." + to_text(uqp_now.seconds) + "-" + to_text(uqp_now.nanoseconds)
@@ -2932,7 +3288,7 @@ module VectorCanvas
     to load_or_recover_document(path)
         set lor_primary to load_document(path)
         if lor_primary.ok is yes then
-            give back {ok: yes, doc: lor_primary.doc, recovered: no, source: "primary", quarantine: "", backup: "", message: "", warnings: lor_primary.warnings}
+            give back {ok: yes, doc: lor_primary.doc, recovered: no, source: "primary", quarantine: "", backup_quarantine: "", backup: "", message: "", warnings: lor_primary.warnings}
         end
         set lor_recoverable to no
         if lor_primary.kind is "parse" then
@@ -2942,27 +3298,31 @@ module VectorCanvas
             set lor_recoverable to yes
         end
         if lor_recoverable is no then
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error, warnings: lor_primary.warnings}
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup_quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error, warnings: lor_primary.warnings}
         end
         set lor_quarantine to quarantine_document(path)
         if lor_quarantine is "" then
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error + " (cannot quarantine the corrupt diagram)", warnings: lor_primary.warnings}
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup_quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error + " (cannot quarantine the corrupt diagram)", warnings: lor_primary.warnings}
         end
         set lor_backup_path to path + BACKUP_SUFFIX
         set lor_backup to load_document(lor_backup_path)
         if lor_backup.ok is yes then
             set lor_restored to save_document(path, lor_backup.doc)
             if lor_restored.ok is yes then
-                give back {ok: yes, doc: lor_backup.doc, recovered: yes, source: "backup", quarantine: lor_quarantine, backup: lor_backup_path, message: "recovered from backup", warnings: lor_backup.warnings}
+                give back {ok: yes, doc: lor_backup.doc, recovered: yes, source: "backup", quarantine: lor_quarantine, backup_quarantine: "", backup: lor_backup_path, message: "recovered from backup", warnings: lor_backup.warnings}
             end
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "backup", quarantine: lor_quarantine, backup: lor_backup_path, message: "recovered a backup but cannot restore the diagram: " + lor_restored.error, warnings: lor_primary.warnings}
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "backup", quarantine: lor_quarantine, backup_quarantine: "", backup: lor_backup_path, message: "recovered a backup but cannot restore the diagram: " + lor_restored.error, warnings: lor_primary.warnings}
+        end
+        set lor_backup_quarantine to ""
+        if files.exists(lor_backup_path) is yes and vc_path_is_directory(lor_backup_path) is no and vc_path_is_special_device(lor_backup_path) is no then
+            set lor_backup_quarantine to quarantine_document(lor_backup_path)
         end
         set lor_fresh to new_document("Untitled")
         set lor_fresh_saved to save_document(path, lor_fresh)
         if lor_fresh_saved.ok is no then
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "quarantine", quarantine: lor_quarantine, backup: lor_backup_path, message: lor_primary.error + " (quarantined but cannot write a fresh diagram: " + lor_fresh_saved.error + ")", warnings: lor_primary.warnings}
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "quarantine", quarantine: lor_quarantine, backup_quarantine: lor_backup_quarantine, backup: lor_backup_path, message: lor_primary.error + " (quarantined but cannot write a fresh diagram: " + lor_fresh_saved.error + ")", warnings: lor_primary.warnings}
         end
-        give back {ok: yes, doc: lor_fresh, recovered: yes, source: "quarantine", quarantine: lor_quarantine, backup: lor_backup_path, message: lor_primary.error, warnings: lor_primary.warnings}
+        give back {ok: yes, doc: lor_fresh, recovered: yes, source: "quarantine", quarantine: lor_quarantine, backup_quarantine: lor_backup_quarantine, backup: lor_backup_path, message: lor_primary.error, warnings: lor_primary.warnings}
     end
 
     // ---- cooperative locking --------------------------------------------
@@ -3148,6 +3508,24 @@ module VectorCanvas
         if cc_name is "order" or cc_name is "toposort" then
             give back "topo"
         end
+        if cc_name is "savepoint" then
+            give back "snapshot"
+        end
+        if cc_name is "cleanup" or cc_name is "prune-temp" then
+            give back "gc"
+        end
+        if cc_name is "history" or cc_name is "snapshot-list" or cc_name is "snap-list" then
+            give back "snapshots"
+        end
+        if cc_name is "rollback" or cc_name is "restore-version" then
+            give back "restore-snapshot"
+        end
+        if cc_name is "compare" then
+            give back "diff"
+        end
+        if cc_name is "digest" or cc_name is "checksum" then
+            give back "fingerprint"
+        end
         give back cc_name
     end
 
@@ -3225,6 +3603,24 @@ module VectorCanvas
         if ch_name is "lock-status" then
             give back "lock-status <diagram.txt> - report the cooperative lock state"
         end
+        if ch_name is "snapshot" then
+            give back "snapshot <diagram.txt> [keep] - write a versioned .bak snapshot and prune old ones"
+        end
+        if ch_name is "snapshots" then
+            give back "snapshots <diagram.txt> - list saved snapshots, oldest first"
+        end
+        if ch_name is "restore-snapshot" then
+            give back "restore-snapshot <diagram.txt> <latest|oldest|index|name> - restore a snapshot and back up the current file"
+        end
+        if ch_name is "diff" then
+            give back "diff <left.txt> <right.txt> - report node, edge, title and geometry changes"
+        end
+        if ch_name is "fingerprint" then
+            give back "fingerprint <diagram.txt> - print a deterministic document digest"
+        end
+        if ch_name is "gc" then
+            give back "gc <diagram.txt> - remove temporary files left by dead writers"
+        end
         if ch_name is "version" then
             give back "version - print the application version"
         end
@@ -3263,12 +3659,20 @@ module VectorCanvas
             "  rb run src/main.rb restore <diagram.txt>",
             "  rb run src/main.rb recover <diagram.txt>",
             "  rb run src/main.rb lock-status <diagram.txt>",
+            "  rb run src/main.rb snapshot <diagram.txt> [keep]",
+            "  rb run src/main.rb snapshots <diagram.txt>",
+            "  rb run src/main.rb restore-snapshot <diagram.txt> <latest|oldest|index|name>",
+            "  rb run src/main.rb diff <left.txt> <right.txt>",
+            "  rb run src/main.rb fingerprint <diagram.txt>",
+            "  rb run src/main.rb gc <diagram.txt>",
             "  rb run src/main.rb version",
             "  rb run src/main.rb help [command]",
             "",
             "Aliases:",
             "  new=init, mv=move, rm/del=remove, ls=list, cat/show=render,",
-            "  check=validate, export=svg, relabel=rename, order/toposort=topo.",
+            "  check=validate, export=svg, relabel=rename, order/toposort=topo,",
+            "  savepoint=snapshot, cleanup/prune-temp=gc, history/snapshot-list=snapshots,",
+            "  rollback/restore-version=restore-snapshot, compare=diff, digest/checksum=fingerprint.",
             "",
             "Global flags:",
             "  --help, -h        Print this reference.",
@@ -3702,6 +4106,93 @@ module VectorCanvas
             end
             give back ok_result(f54_label)
         end
+        if f54_command is "snapshot" then
+            if length(f54_arguments) < 2 then
+                give back error_result("snapshot needs a file path.")
+            end
+            set f54_keep to DEFAULT_SNAPSHOT_COUNT
+            if length(f54_arguments) > 2 then
+                if is_integer_text(f54_arguments[2]) is no then
+                    give back error_result("snapshot needs a whole-number keep count.")
+                end
+                set f54_keep to to_int_or(f54_arguments[2], DEFAULT_SNAPSHOT_COUNT)
+            end
+            set f54_snapshot to snapshot_document(f54_arguments[1], f54_keep)
+            if f54_snapshot.ok is no then
+                give back error_result(f54_snapshot.error)
+            end
+            give back ok_result("Snapshot " + f54_snapshot.path + " (" + to_text(f54_snapshot.pruned) + " pruned)")
+        end
+        if f54_command is "snapshots" then
+            if length(f54_arguments) < 2 then
+                give back error_result("snapshots needs a file path.")
+            end
+            set f54_snap_names to list_snapshots(f54_arguments[1])
+            if length(f54_snap_names) is 0 then
+                give back ok_result("(no snapshots for " + f54_arguments[1] + ")")
+            end
+            give back ok_result(text.join(f54_snap_names, "\n"))
+        end
+        if f54_command is "restore-snapshot" then
+            if length(f54_arguments) < 3 then
+                give back error_result("restore-snapshot needs <file> <snapshot>.")
+            end
+            set f54_restore_snap to restore_snapshot(f54_arguments[1], f54_arguments[2])
+            if f54_restore_snap.ok is no then
+                give back error_result(f54_restore_snap.error)
+            end
+            set f54_message to "Restored " + f54_arguments[1] + " from " + f54_restore_snap.path
+            if f54_restore_snap.backup is not "" then
+                set f54_message to f54_message + " (previous state in " + f54_restore_snap.backup + ")"
+            end
+            set f54_report to ok_result(f54_message)
+            set f54_report.warnings to f54_restore_snap.warnings
+            give back f54_report
+        end
+        if f54_command is "diff" then
+            if length(f54_arguments) < 3 then
+                give back error_result("diff needs <left> <right>.")
+            end
+            set f54_diff_left to load_document(f54_arguments[1])
+            if f54_diff_left.ok is no then
+                give back error_result(f54_diff_left.error)
+            end
+            set f54_diff_right to load_document(f54_arguments[2])
+            if f54_diff_right.ok is no then
+                give back error_result(f54_diff_right.error)
+            end
+            set f54_difference to diff_documents(f54_diff_left.doc, f54_diff_right.doc)
+            if f54_difference.changes is 0 then
+                set f54_report to ok_result("No differences.")
+            else
+                set f54_report to ok_result(text.join(f54_difference.lines, "\n"))
+            end
+            set f54_report.warnings to chain(f54_diff_left.warnings, f54_diff_right.warnings)
+            give back f54_report
+        end
+        if f54_command is "fingerprint" then
+            if length(f54_arguments) < 2 then
+                give back error_result("fingerprint needs a file path.")
+            end
+            set f54_fp to load_document(f54_arguments[1])
+            if f54_fp.ok is no then
+                give back error_result(f54_fp.error)
+            end
+            set f54_fp_line to "fingerprint " + document_digest(f54_fp.doc) + " nodes " + to_text(length(f54_fp.doc.nodes)) + " edges " + to_text(length(f54_fp.doc.edges))
+            set f54_report to ok_result(f54_fp_line)
+            set f54_report.warnings to f54_fp.warnings
+            give back f54_report
+        end
+        if f54_command is "gc" then
+            if length(f54_arguments) < 2 then
+                give back error_result("gc needs a file path.")
+            end
+            set f54_gc to gc_orphans(f54_arguments[1], "/proc")
+            if f54_gc.ok is no then
+                give back error_result(f54_gc.error)
+            end
+            give back ok_result("Removed " + to_text(f54_gc.removed) + " orphan temporary file(s); kept " + to_text(f54_gc.kept))
+        end
         if f54_command is "backup" then
             if length(f54_arguments) < 2 then
                 give back error_result("backup needs a file path.")
@@ -3778,7 +4269,7 @@ module VectorCanvas
         end
         set rv_command to canonical_command(rv_args[0])
         set rv_mutating to no
-        if rv_command is in ["init", "add", "move", "resize", "rename", "rename-id", "remove", "connect", "disconnect", "label-edge", "clear", "copy", "title", "duplicate", "backup", "recover", "restore"] then
+        if rv_command is in ["init", "add", "move", "resize", "rename", "rename-id", "remove", "connect", "disconnect", "label-edge", "clear", "copy", "title", "duplicate", "backup", "recover", "restore", "snapshot", "restore-snapshot", "gc"] then
             set rv_mutating to yes
         end
         if rv_mutating is no or length(rv_args) < 2 then
@@ -3797,7 +4288,7 @@ module VectorCanvas
         end
         set rv_warnings to []
         set rv_probe_source to yes
-        if rv_command is "copy" or rv_command is "recover" or rv_command is "restore" or rv_command is "backup" then
+        if rv_command is "copy" or rv_command is "recover" or rv_command is "restore" or rv_command is "backup" or rv_command is "snapshot" or rv_command is "gc" then
             set rv_probe_source to no
         end
         if rv_probe_source is yes and files.exists(rv_path) is yes then

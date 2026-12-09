@@ -1,0 +1,240 @@
+// Vector Canvas Slice 2 edge-case tests.
+//
+// These deterministic tests cover versioned snapshots, retention pruning,
+// orphan temporary-file cleanup, corrupt-backup quarantine during recovery,
+// save-with-backup ordering, and the maintenance CLI surface. Every fixture is
+// created under tests/ and removed again so repeated runs stay clean.
+test "snapshot writes versioned copies and prunes by keep count"
+    import VectorCanvas
+    set path to "tests/.vc_s2_snap.txt"
+    set prefix to ".vc_s2_snap.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set doc to VectorCanvas.new_document("Snap")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    expect VectorCanvas.save_document(path, doc).ok to be yes
+    set first to VectorCanvas.snapshot_document(path, 2)
+    expect first.ok to be yes
+    expect first.path is not "" to be yes
+    expect files.exists(first.path) to be yes
+    expect files.read(first.path) is VectorCanvas.serialize(doc) to be yes
+    set second to VectorCanvas.snapshot_document(path, 2)
+    expect second.ok to be yes
+    expect second.path is not first.path to be yes
+    set third to VectorCanvas.snapshot_document(path, 2)
+    expect third.ok to be yes
+    expect third.pruned to be 1
+    set fourth to VectorCanvas.snapshot_document(path, 2)
+    expect fourth.ok to be yes
+    expect fourth.pruned to be 1
+    set seen to 0
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            set seen to seen + 1
+        end
+    end
+    expect seen to be 2
+    expect (length(VectorCanvas.list_snapshots(path)) is 2) to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+end
+
+test "snapshot clamps the keep count to at least one"
+    import VectorCanvas
+    set path to "tests/.vc_s2_snap_keep.txt"
+    set prefix to ".vc_s2_snap_keep.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set doc to VectorCanvas.new_document("Keep")
+    set doc to VectorCanvas.add_node(doc, "A", 0, 0)
+    expect VectorCanvas.save_document(path, doc).ok to be yes
+    expect VectorCanvas.snapshot_document(path, 0).ok to be yes
+    expect VectorCanvas.snapshot_document(path, 0).ok to be yes
+    set seen to 0
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            set seen to seen + 1
+        end
+    end
+    expect seen to be 1
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+end
+
+test "snapshot rejects missing corrupt and directory sources"
+    import VectorCanvas
+    set path to "tests/.vc_s2_snap_corrupt.txt"
+    set prefix to ".vc_s2_snap_corrupt.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set missing to VectorCanvas.snapshot_document("tests/.vc_s2_snap_missing.txt", 3)
+    expect missing.ok to be no
+    expect contains(missing.error, "No such file") to be yes
+    set directory to VectorCanvas.snapshot_document("tests", 3)
+    expect directory.ok to be no
+    expect contains(directory.error, "directory") to be yes
+    files.write(path, "not a diagram at all\n")
+    set corrupt to VectorCanvas.snapshot_document(path, 3)
+    expect corrupt.ok to be no
+    expect contains(corrupt.error, "not a valid diagram") to be yes
+    set seen to 0
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            set seen to seen + 1
+        end
+    end
+    expect seen to be 0
+    files.delete(path)
+end
+
+test "gc reclaims temporary files owned by dead processes and keeps live ones"
+    import VectorCanvas
+    set path to "tests/.vc_s2_gc.txt"
+    set prefix to ".vc_s2_gc.txt.tmp."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    set dead to "tests/" + prefix + "999999.1.000000000"
+    set live_pid to VectorCanvas.current_pid()
+    set live to "tests/" + prefix + to_text(live_pid) + ".1.000000000"
+    files.write(dead, "stale writer output")
+    if live_pid > 0 then
+        files.write(live, "live writer output")
+    end
+    set cleaned to VectorCanvas.gc_orphans(path, "/proc")
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be 1
+    expect files.exists(dead) to be no
+    if live_pid > 0 then
+        expect files.exists(live) to be yes
+        expect cleaned.kept to be 1
+        files.delete(live)
+    end
+    expect files.exists(path) to be no
+end
+
+test "recovery quarantines a corrupt backup before recreating the primary"
+    import VectorCanvas
+    set path to "tests/.vc_s2_recover_backup.txt"
+    set backup to path + ".bak"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc_s2_recover_backup.txt.corrupt.") or starts_with(name, ".vc_s2_recover_backup.txt.bak.corrupt.") then
+            files.delete("tests/" + name)
+        end
+    end
+    files.write(path, "primary is broken\n")
+    files.write(backup, "backup is broken too\n")
+    set recovered to VectorCanvas.load_or_recover_document(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "quarantine"
+    expect recovered.quarantine is not "" to be yes
+    expect files.exists(recovered.quarantine) to be yes
+    expect recovered.backup_quarantine is not "" to be yes
+    expect files.exists(recovered.backup_quarantine) to be yes
+    expect files.exists(backup) to be no
+    expect VectorCanvas.load_document(path).ok to be yes
+    expect length(VectorCanvas.load_document(path).doc.nodes) to be 0
+    files.delete(path)
+    files.delete(recovered.quarantine)
+    files.delete(recovered.backup_quarantine)
+end
+
+test "save_document_with_backup keeps the previous document in .bak"
+    import VectorCanvas
+    set path to "tests/.vc_s2_save_backup.txt"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first to VectorCanvas.new_document("Backup")
+    set first to VectorCanvas.add_node(first, "Original", 0, 0)
+    expect VectorCanvas.save_document(path, first).ok to be yes
+    set second to VectorCanvas.new_document("Backup")
+    set second to VectorCanvas.add_node(second, "Replacement", 10, 0)
+    set saved to VectorCanvas.save_document_with_backup(path, second)
+    expect saved.ok to be yes
+    expect saved.backup to be backup
+    expect files.exists(backup) to be yes
+    expect VectorCanvas.load_document(path).doc.nodes[0].label to be "Replacement"
+    expect VectorCanvas.load_document(backup).doc.nodes[0].label to be "Original"
+    files.delete(path)
+    files.delete(backup)
+end
+
+test "maintenance CLI commands snapshot and gc leave no lock behind"
+    import VectorCanvas
+    set path to "tests/.vc_s2_cli.txt"
+    set prefix to ".vc_s2_cli.txt.bak."
+    for each name in path.list("tests")
+        if starts_with(name, prefix) or starts_with(name, ".vc_s2_cli.txt.tmp.") then
+            files.delete("tests/" + name)
+        end
+    end
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(path + ".lock") then
+        files.delete(path + ".lock")
+    end
+    expect VectorCanvas.run(["init", path, "Maintenance"]).ok to be yes
+    expect VectorCanvas.run(["add", path, "A", "0", "0"]).ok to be yes
+    set snap to VectorCanvas.run(["snapshot", path, "1"])
+    expect snap.ok to be yes
+    expect contains(snap.output, "Snapshot") to be yes
+    expect files.exists(path + ".lock") to be no
+    set alias_snap to VectorCanvas.run(["savepoint", path, "1"])
+    expect alias_snap.ok to be yes
+    set dead to path + ".tmp.999999.1.000000000"
+    files.write(dead, "stale")
+    set cleaned to VectorCanvas.run(["gc", path])
+    expect cleaned.ok to be yes
+    expect contains(cleaned.output, "Removed 1") to be yes
+    expect files.exists(dead) to be no
+    expect files.exists(path + ".lock") to be no
+    set alias_gc to VectorCanvas.run(["cleanup", path])
+    expect alias_gc.ok to be yes
+    expect contains(alias_gc.output, "Removed 0") to be yes
+    expect contains(VectorCanvas.command_help("snapshot"), "snapshot") to be yes
+    expect contains(VectorCanvas.command_help("cleanup"), "gc") to be yes
+    expect contains(VectorCanvas.run(["help", "snapshot"]).output, "snapshot") to be yes
+    expect contains(VectorCanvas.run(["help", "gc"]).output, "gc") to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    files.delete(path)
+end
+
+test "maintenance CLI commands report missing paths and bad keep counts"
+    import VectorCanvas
+    expect VectorCanvas.run(["snapshot"]).error to be "snapshot needs a file path."
+    expect VectorCanvas.run(["gc"]).error to be "gc needs a file path."
+    expect VectorCanvas.run(["snapshot", "tests/.vc_s2_cli_missing.txt", "many"]).error to be "snapshot needs a whole-number keep count."
+    expect contains(VectorCanvas.run(["snapshot", "tests/.vc_s2_cli_missing.txt"]).error, "No such file") to be yes
+end
