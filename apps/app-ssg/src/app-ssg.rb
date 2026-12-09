@@ -22,6 +22,10 @@ module AppSsg
     constant DEFAULT_SITEMAP_PATH to "sitemap.xml"
     constant DEFAULT_TAXONOMY_FIELDS to ["tags", "categories"]
     constant PARTIAL_EXTENSIONS to [".html", ".htm", ".tmpl", ".part", ".partial"]
+    constant APP_VERSION to "0.1.0"
+    constant LOCK_SUFFIX to ".lock"
+    constant CACHE_BACKUP_SUFFIX to ".bak"
+    constant LOCK_STALE_SECONDS to 300
     // ---- Small text helpers ----------------------------------------------
     to slice_safe(ss_value, ss_start, ss_count)
         if ss_start < 0 then
@@ -3418,27 +3422,36 @@ module AppSsg
     to cache_load_impl(clp_path)
         set clp_empty to empty_cache_impl(nothing)
         if files.exists(clp_path) is no then
-            give back {ok: yes, cache: clp_empty, message: ""}
+            give back {ok: yes, cache: clp_empty, message: "", status: "missing"}
         end
         try
             set clp_source to files.read(clp_path)
         catch clp_error
-            give back {ok: yes, cache: clp_empty, message: "Cannot read cache: " + to_text(clp_error)}
+            give back {ok: yes, cache: clp_empty, message: "Cannot read cache: " + to_text(clp_error), status: "invalid"}
         end
         if trim(clp_source) is "" then
-            give back {ok: yes, cache: clp_empty, message: ""}
+            give back {ok: yes, cache: clp_empty, message: "", status: "empty"}
         end
         try
             set clp_parsed to json.parse(clp_source)
         catch clp_error
-            give back {ok: yes, cache: clp_empty, message: "Ignoring invalid cache: " + to_text(clp_error)}
+            give back {ok: yes, cache: clp_empty, message: "Ignoring invalid cache: " + to_text(clp_error), status: "invalid"}
         end
         if is_record(clp_parsed) is no then
-            give back {ok: yes, cache: clp_empty, message: "Ignoring cache with unexpected shape."}
+            give back {ok: yes, cache: clp_empty, message: "Ignoring cache with unexpected shape.", status: "invalid"}
         end
         set clp_version to field_get_impl(clp_parsed, "version")
         if clp_version.found is no or clp_version.value is not CACHE_VERSION then
-            give back {ok: yes, cache: clp_empty, message: "Ignoring cache from another version."}
+            give back {ok: yes, cache: clp_empty, message: "Ignoring cache from another version.", status: "version"}
+        end
+        set clp_checksum to field_get_impl(clp_parsed, "checksum")
+        if clp_checksum.found is yes then
+            if is_text(clp_checksum.value) is no then
+                give back {ok: yes, cache: clp_empty, message: "Ignoring cache with a malformed checksum.", status: "checksum"}
+            end
+            if clp_checksum.value is not cache_checksum_impl(clp_parsed) then
+                give back {ok: yes, cache: clp_empty, message: "Ignoring cache with a mismatched checksum.", status: "checksum"}
+            end
         end
         set clp_entries to field_get_impl(clp_parsed, "entries")
         set clp_artifacts to field_get_impl(clp_parsed, "artifacts")
@@ -3462,27 +3475,392 @@ module AppSsg
         set clp_raw_count to length(clp_raw_entries) + length(clp_raw_artifacts) + length(clp_raw_sources)
         set clp_kept_count to length(clp_cache.entries) + length(clp_cache.artifacts) + length(clp_cache.sources)
         if clp_raw_count > clp_kept_count then
-            give back {ok: yes, cache: clp_cache, message: "Ignored " + to_text(clp_raw_count - clp_kept_count) + " invalid cache record(s)."}
+            give back {ok: yes, cache: clp_cache, message: "Ignored " + to_text(clp_raw_count - clp_kept_count) + " invalid cache record(s).", status: "ok"}
         end
-        give back {ok: yes, cache: clp_cache, message: ""}
+        give back {ok: yes, cache: clp_cache, message: "", status: "ok"}
     end
     to cache_save_impl(cas_path, cas_cache)
         set cas_body to json.stringify(cas_cache)
-        set cas_tmp to cas_path + ".tmp"
+        set cas_written to write_file_atomic_impl(cas_path, cas_body)
+        if cas_written.ok is no then
+            give back {ok: no, message: "Cannot write cache " + cas_path + ": " + cas_written.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    // ---- Cache integrity, backup and recovery ----------------------------
+    to cache_field_list_impl(cfl_value, cfl_name)
+        set cfl_field to field_get_impl(cfl_value, cfl_name)
+        if cfl_field.found is yes and is_list(cfl_field.value) is yes then
+            give back cfl_field.value
+        end
+        give back []
+    end
+    to cache_checksum_impl(ccs_cache)
+        set ccs_payload to {entries: cache_field_list_impl(ccs_cache, "entries"), artifacts: cache_field_list_impl(ccs_cache, "artifacts"), sources: cache_field_list_impl(ccs_cache, "sources")}
+        give back hash_sha256(canonical_value_impl(ccs_payload))
+    end
+    to cache_seal_impl(csl_cache)
+        set csl_out to empty_cache_impl(nothing)
+        set csl_out.version to CACHE_VERSION
+        set csl_out.entries to cache_field_list_impl(csl_cache, "entries")
+        set csl_out.artifacts to cache_field_list_impl(csl_cache, "artifacts")
+        set csl_out.sources to cache_field_list_impl(csl_cache, "sources")
+        set csl_out.checksum to cache_checksum_impl(csl_out)
+        give back csl_out
+    end
+    to cache_validate_impl(cav_cache)
+        if is_record(cav_cache) is no then
+            give back {ok: no, status: "invalid", message: "Cache is not an object."}
+        end
+        set cav_version to field_get_impl(cav_cache, "version")
+        if cav_version.found is no or cav_version.value is not CACHE_VERSION then
+            give back {ok: no, status: "version", message: "Cache version mismatch."}
+        end
+        set cav_checksum to field_get_impl(cav_cache, "checksum")
+        if cav_checksum.found is yes then
+            if is_text(cav_checksum.value) is no then
+                give back {ok: no, status: "checksum", message: "Cache checksum is malformed."}
+            end
+            if cav_checksum.value is not cache_checksum_impl(cav_cache) then
+                give back {ok: no, status: "checksum", message: "Cache checksum does not match."}
+            end
+        end
+        give back {ok: yes, status: "ok", message: ""}
+    end
+    to cache_backup_path_impl(cbp_value)
+        give back to_text_value_impl(cbp_value) + CACHE_BACKUP_SUFFIX
+    end
+    to cache_load_with_recovery_impl(clr_path)
+        set clr_primary to cache_load_impl(clr_path)
+        set clr_backup_path to cache_backup_path_impl(clr_path)
+        if clr_primary.status is "missing" or clr_primary.status is "ok" then
+            give back {ok: yes, cache: clr_primary.cache, recovered: no, source: "primary", backup: clr_backup_path, quarantine: "", message: clr_primary.message, status: clr_primary.status}
+        end
+        // An empty file is a common symptom of an interrupted write, so try the
+        // backup before falling back to the (empty) primary cache.
+
+        set clr_backup to cache_load_impl(clr_backup_path)
+        if clr_backup.status is "ok" then
+            give back {ok: yes, cache: clr_backup.cache, recovered: yes, source: "backup", backup: clr_backup_path, quarantine: "", message: "Recovered cache from backup.", status: "recovered"}
+        end
+        give back {ok: yes, cache: clr_primary.cache, recovered: no, source: "primary", backup: clr_backup_path, quarantine: "", message: clr_primary.message, status: clr_primary.status}
+    end
+    to cache_backup_impl(cbk_path)
+        if files.exists(cbk_path) is no then
+            give back {ok: yes, path: cache_backup_path_impl(cbk_path), message: ""}
+        end
+        set cbk_existing to cache_load_impl(cbk_path)
+        if cbk_existing.status is not "ok" then
+            give back {ok: yes, path: cache_backup_path_impl(cbk_path), message: "Skipped backup of unreadable cache."}
+        end
         try
-            files.write(cas_tmp, cas_body)
-            try
-                files.rename(cas_tmp, cas_path)
-            catch cas_rename_error
-                files.write(cas_path, cas_body)
-                if files.exists(cas_tmp) is yes then
-                    files.delete(cas_tmp)
+            set cbk_source to files.read(cbk_path)
+        catch cbk_error
+            give back {ok: no, path: cache_backup_path_impl(cbk_path), message: "Cannot read cache for backup: " + to_text(cbk_error)}
+        end
+        set cbk_written to write_file_atomic_impl(cache_backup_path_impl(cbk_path), cbk_source)
+        if cbk_written.ok is no then
+            give back {ok: no, path: cache_backup_path_impl(cbk_path), message: cbk_written.message}
+        end
+        give back {ok: yes, path: cache_backup_path_impl(cbk_path), message: ""}
+    end
+    to cache_save_with_backup_impl(csb_path, csb_cache)
+        set csb_backup to cache_backup_impl(csb_path)
+        set csb_sealed to cache_seal_impl(csb_cache)
+        set csb_saved to cache_save_impl(csb_path, csb_sealed)
+        if csb_saved.ok is no then
+            give back {ok: no, message: csb_saved.message, backup: csb_backup.path, backup_ok: csb_backup.ok, backup_message: csb_backup.message}
+        end
+        if csb_backup.ok is no then
+            give back {ok: yes, message: csb_backup.message, backup: csb_backup.path, backup_ok: no, backup_message: csb_backup.message}
+        end
+        give back {ok: yes, message: "", backup: csb_backup.path, backup_ok: yes, backup_message: csb_backup.message}
+    end
+    // ---- Path safety and atomic file writes ------------------------------
+    to output_path_safe_impl(ops_value)
+        set ops_text to trim(to_text_value_impl(ops_value))
+        if ops_text is "" then
+            give back no
+        end
+        set ops_normal to text.replace(ops_text, "\\", "/")
+        if starts_with(ops_normal, "/") is yes then
+            give back no
+        end
+        if regex.is_match(ops_normal, "^[A-Za-z]:") is yes then
+            give back no
+        end
+        for each ops_part in text.split(ops_normal, "/")
+            if ops_part is ".." then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to same_path_impl(smp_left, smp_right)
+        if not is_text(smp_left) or not is_text(smp_right) then
+            give back no
+        end
+        set smp_left_text to to_text(path.normalize(smp_left))
+        set smp_right_text to to_text(path.normalize(smp_right))
+        try
+            set smp_left_text to to_text(path.resolve(smp_left))
+            set smp_right_text to to_text(path.resolve(smp_right))
+        catch smp_error
+            set smp_left_text to to_text(path.normalize(smp_left))
+            set smp_right_text to to_text(path.normalize(smp_right))
+        end
+        give back smp_left_text is smp_right_text
+    end
+    to path_within_impl(pwi_child, pwi_parent)
+        if not is_text(pwi_child) or not is_text(pwi_parent) then
+            give back no
+        end
+        set pwi_child_text to to_text(path.normalize(pwi_child))
+        set pwi_parent_text to to_text(path.normalize(pwi_parent))
+        try
+            set pwi_child_text to to_text(path.resolve(pwi_child))
+            set pwi_parent_text to to_text(path.resolve(pwi_parent))
+        catch pwi_error
+            set pwi_child_text to to_text(path.normalize(pwi_child))
+            set pwi_parent_text to to_text(path.normalize(pwi_parent))
+        end
+        if pwi_child_text is pwi_parent_text then
+            give back yes
+        end
+        set pwi_prefix to pwi_parent_text
+        if ends_with(pwi_prefix, "/") is no then
+            set pwi_prefix to pwi_prefix + "/"
+        end
+        if starts_with(pwi_child_text, pwi_prefix) is yes then
+            give back yes
+        end
+        give back no
+    end
+    to current_pid_impl()
+        try
+            set asp_stat to files.read("/proc/self/stat")
+            set asp_words to text.split(asp_stat, " ")
+            if length(asp_words) > 0 then
+                set asp_pid to number_value_impl(asp_words[0], 0)
+                if asp_pid > 0 then
+                    give back asp_pid
                 end
             end
-            give back {ok: yes, message: ""}
-        catch cas_error
-            give back {ok: no, message: "Cannot write cache " + cas_path + ": " + to_text(cas_error)}
+        catch asp_error
+            give back 0
         end
+        give back 0
+    end
+    to pid_alive_impl(pa_pid)
+        set pa_number to number_value_impl(pa_pid, 0)
+        if pa_number <= 0 then
+            give back no
+        end
+        give back files.exists("/proc/" + to_text(pa_number))
+    end
+    to unique_temp_path_impl(utp_path, utp_suffix)
+        set utp_now to time.now()
+        set utp_base to utp_path + utp_suffix + "." + to_text(current_pid_impl()) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
+        set utp_candidate to utp_base
+        set utp_attempt to 0
+        while files.exists(utp_candidate) and utp_attempt < 100
+            set utp_attempt to utp_attempt + 1
+            set utp_candidate to utp_base + "-" + to_text(utp_attempt)
+        end
+        if files.exists(utp_candidate) then
+            give back nothing
+        end
+        give back utp_candidate
+    end
+    to write_file_atomic_impl(wfa_path, wfa_content)
+        set wfa_text to to_text_value_impl(wfa_path)
+        if trim(wfa_text) is "" then
+            give back {ok: no, path: wfa_text, message: "No file path given."}
+        end
+        set wfa_parent to path.parent(wfa_text)
+        if wfa_parent is not nothing then
+            if files.exists(wfa_parent) is no then
+                give back {ok: no, path: wfa_text, message: "Output directory does not exist: " + to_text(wfa_parent) + ". Redblue has no mkdir API."}
+            end
+        end
+        set wfa_tmp to unique_temp_path_impl(wfa_text, ".tmp")
+        if wfa_tmp is nothing then
+            give back {ok: no, path: wfa_text, message: "Cannot write " + wfa_text + ": no temporary path available."}
+        end
+        try
+            files.write(wfa_tmp, wfa_content)
+            try
+                files.rename(wfa_tmp, wfa_text)
+            catch wfa_rename_error
+                files.write(wfa_text, wfa_content)
+                if files.exists(wfa_tmp) is yes then
+                    files.delete(wfa_tmp)
+                end
+            end
+            give back {ok: yes, path: wfa_text, message: ""}
+        catch wfa_error
+            if files.exists(wfa_tmp) is yes then
+                try
+                    files.delete(wfa_tmp)
+                catch wfa_cleanup_error
+                    set wfa_cleanup_error to wfa_cleanup_error
+                end
+            end
+            give back {ok: no, path: wfa_text, message: "Cannot write " + wfa_text + ": " + to_text(wfa_error)}
+        end
+    end
+    // ---- Build locking ----------------------------------------------------
+    to lock_session_impl()
+        set aslsn_now to time.now()
+        give back to_text(current_pid_impl()) + "-" + to_text(aslsn_now.seconds) + "-" + to_text(aslsn_now.nanoseconds)
+    end
+    to lock_payload_impl(aslp_pid, aslp_session)
+        set aslp_now to time.now().seconds
+        give back {pid: aslp_pid, session: aslp_session, epoch: aslp_now, started_at: time.format(aslp_now, "%Y-%m-%d %H:%M:%S"), app: "app-ssg", version: APP_VERSION}
+    end
+    to lock_read_impl(aslr_path)
+        if trim(to_text_value_impl(aslr_path)) is "" then
+            give back {ok: no, owner: nothing, message: "No lock path given."}
+        end
+        if files.exists(aslr_path) is no then
+            give back {ok: no, owner: nothing, message: "Lock not found: " + to_text_value_impl(aslr_path)}
+        end
+        try
+            set aslr_text to files.read(aslr_path)
+        catch aslr_error
+            give back {ok: no, owner: nothing, message: "Cannot read lock: " + to_text(aslr_error)}
+        end
+        if trim(aslr_text) is "" then
+            give back {ok: no, owner: nothing, message: "Lock is empty."}
+        end
+        set aslr_owner to nothing
+        try
+            set aslr_owner to json.parse(aslr_text)
+        catch aslr_error
+            give back {ok: no, owner: nothing, message: "Lock is not valid JSON."}
+        end
+        if is_record(aslr_owner) is no then
+            give back {ok: no, owner: nothing, message: "Lock payload is not an object."}
+        end
+        give back {ok: yes, owner: aslr_owner, message: ""}
+    end
+    to lock_epoch_recent_impl(asler_epoch, asler_now)
+        if asler_epoch <= 0 then
+            give back no
+        end
+        if asler_epoch > asler_now + LOCK_STALE_SECONDS then
+            give back no
+        end
+        if asler_now - asler_epoch <= LOCK_STALE_SECONDS then
+            give back yes
+        end
+        give back no
+    end
+    to lock_stale_impl(asls_path)
+        set asls_current to lock_read_impl(asls_path)
+        if asls_current.ok is no then
+            give back yes
+        end
+        set asls_pid to number_value_impl(field_get_impl(asls_current.owner, "pid").value, 0)
+        if asls_pid > 0 then
+            if asls_pid is current_pid_impl() then
+                give back no
+            end
+            if pid_alive_impl(asls_pid) is yes then
+                give back no
+            end
+            give back yes
+        end
+        set asls_epoch to number_value_impl(field_get_impl(asls_current.owner, "epoch").value, 0)
+        if lock_epoch_recent_impl(asls_epoch, time.now().seconds) is yes then
+            give back no
+        end
+        give back yes
+    end
+    to lock_status_impl(aslt_path)
+        if trim(to_text_value_impl(aslt_path)) is "" then
+            give back {held: no, stale: no, owner: nothing, message: "No lock path given."}
+        end
+        if files.exists(aslt_path) is no then
+            give back {held: no, stale: no, owner: nothing, message: ""}
+        end
+        set aslt_current to lock_read_impl(aslt_path)
+        if aslt_current.ok is no then
+            give back {held: no, stale: yes, owner: nothing, message: aslt_current.message}
+        end
+        if lock_stale_impl(aslt_path) is yes then
+            give back {held: no, stale: yes, owner: aslt_current.owner, message: ""}
+        end
+        give back {held: yes, stale: no, owner: aslt_current.owner, message: ""}
+    end
+    to acquire_lock_impl(asal_path, asal_pid, asal_session)
+        if trim(to_text_value_impl(asal_path)) is "" then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "No lock path given."}
+        end
+        set asal_stale to no
+        if files.exists(asal_path) is yes then
+            set asal_current to lock_read_impl(asal_path)
+            if asal_current.ok is yes then
+                set asal_owner_pid to number_value_impl(field_get_impl(asal_current.owner, "pid").value, 0)
+                if asal_owner_pid > 0 then
+                    if asal_owner_pid is not asal_pid then
+                        if pid_alive_impl(asal_owner_pid) is yes then
+                            give back {ok: no, acquired: no, stale: no, owner: asal_current.owner, message: "Another app-ssg build is already running (pid " + to_text(asal_owner_pid) + ")."}
+                        end
+                        set asal_stale to yes
+                    end
+                else
+                    if lock_stale_impl(asal_path) is no then
+                        give back {ok: no, acquired: no, stale: no, owner: asal_current.owner, message: "Lock " + asal_path + " is held by an unknown process."}
+                    end
+                    set asal_stale to yes
+                end
+            else
+                set asal_stale to yes
+            end
+        end
+        set asal_payload to lock_payload_impl(asal_pid, asal_session)
+        set asal_write to write_file_atomic_impl(asal_path, json.stringify(asal_payload) + "\n")
+        if asal_write.ok is no then
+            give back {ok: no, acquired: no, stale: asal_stale, owner: asal_payload, message: asal_write.message}
+        end
+        set asal_verified to lock_read_impl(asal_path)
+        if asal_verified.ok is no then
+            give back {ok: no, acquired: no, stale: asal_stale, owner: asal_payload, message: "Cannot verify lock " + asal_path + ": " + asal_verified.message}
+        end
+        set asal_verified_session to to_text_value_impl(field_get_impl(asal_verified.owner, "session").value)
+        if asal_verified_session is not asal_session then
+            give back {ok: no, acquired: no, stale: asal_stale, owner: asal_verified.owner, message: "Another app-ssg build acquired lock " + asal_path + "."}
+        end
+        give back {ok: yes, acquired: yes, stale: asal_stale, owner: asal_payload, message: ""}
+    end
+    to release_lock_impl(asrl_path, asrl_pid)
+        if trim(to_text_value_impl(asrl_path)) is "" then
+            give back {ok: no, message: "No lock path given."}
+        end
+        if files.exists(asrl_path) is no then
+            give back {ok: yes, message: ""}
+        end
+        set asrl_current to lock_read_impl(asrl_path)
+        if asrl_current.ok is yes then
+            set asrl_owner_pid to number_value_impl(field_get_impl(asrl_current.owner, "pid").value, 0)
+            if asrl_owner_pid > 0 and asrl_owner_pid is not asrl_pid then
+                give back {ok: no, message: "Lock is owned by pid " + to_text(asrl_owner_pid) + "."}
+            end
+        end
+        try
+            files.delete(asrl_path)
+        catch asrl_error
+            give back {ok: no, message: "Cannot remove lock " + asrl_path + ": " + to_text(asrl_error)}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to cache_lock_path_impl(ascl_options)
+        set ascl_path to to_text_value_impl(option_get_impl(ascl_options, "lock_path", ""))
+        if ascl_path is "" then
+            set ascl_path to cache_path_impl(ascl_options) + LOCK_SUFFIX
+        end
+        give back ascl_path
     end
     to page_fingerprint_impl(pfg_source_hash, pfg_layout_key, pfg_layout_hash, pfg_partials_hash, pfg_site_hash, pfg_summaries_hash, pfg_flags)
         give back hash_sha256(join([to_text(CACHE_VERSION), pfg_source_hash, pfg_layout_key, pfg_layout_hash, pfg_partials_hash, pfg_site_hash, pfg_summaries_hash, pfg_flags], "|"))
@@ -3695,10 +4073,9 @@ module AppSsg
             give back {ok: yes, path: waf_path, written: no, skipped: yes, hash: waf_hash, message: ""}
         end
         if truthy_impl(waf_write) is yes then
-            try
-                files.write(waf_path, waf_content)
-            catch waf_error
-                give back {ok: no, path: waf_path, written: no, skipped: no, hash: waf_hash, message: "Cannot write " + waf_path + ": " + to_text(waf_error)}
+            set waf_written to write_file_atomic_impl(waf_path, waf_content)
+            if waf_written.ok is no then
+                give back {ok: no, path: waf_path, written: no, skipped: no, hash: waf_hash, message: waf_written.message}
             end
         end
         give back {ok: yes, path: waf_path, written: truthy_impl(waf_write) is yes, skipped: no, hash: waf_hash, message: ""}
@@ -3758,14 +4135,18 @@ module AppSsg
             end
             for each eaf_tax_page in eaf_built.pages
                 set eaf_rel to to_text_value_impl(map_get_impl(eaf_tax_page, "output").value)
-                set eaf_path to to_text(path.join(eaf_output_dir, eaf_rel))
-                set eaf_content to to_text_value_impl(map_get_impl(eaf_tax_page, "content").value)
-                set eaf_written to write_artifact_impl(eaf_path, eaf_content, eaf_write, eaf_artifacts)
-                if eaf_written.ok is no then
-                    set eaf_errors to push(eaf_errors, eaf_written.message)
+                if output_path_safe_impl(eaf_rel) is no then
+                    set eaf_errors to push(eaf_errors, "Unsafe taxonomy output path '" + eaf_rel + "'.")
                 else
-                    set eaf_outputs to push(eaf_outputs, eaf_path)
-                    set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                    set eaf_path to to_text(path.join(eaf_output_dir, eaf_rel))
+                    set eaf_content to to_text_value_impl(map_get_impl(eaf_tax_page, "content").value)
+                    set eaf_written to write_artifact_impl(eaf_path, eaf_content, eaf_write, eaf_artifacts)
+                    if eaf_written.ok is no then
+                        set eaf_errors to push(eaf_errors, eaf_written.message)
+                    else
+                        set eaf_outputs to push(eaf_outputs, eaf_path)
+                        set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                    end
                 end
             end
         end
@@ -3778,17 +4159,21 @@ module AppSsg
         end
         if eaf_feed_on is yes then
             set eaf_feed_path to artifact_path_impl(eaf_options, ["feed", "rss", "feed_path", "rss_path"], DEFAULT_FEED_PATH)
-            set eaf_feed to render_feed_impl(eaf_pages, eaf_options)
-            if eaf_feed.ok is no then
-                set eaf_errors to push(eaf_errors, eaf_feed.message)
+            if output_path_safe_impl(eaf_feed_path) is no then
+                set eaf_errors to push(eaf_errors, "Unsafe feed output path '" + eaf_feed_path + "'.")
             else
-                set eaf_path to to_text(path.join(eaf_output_dir, eaf_feed_path))
-                set eaf_written to write_artifact_impl(eaf_path, eaf_feed.output, eaf_write, eaf_artifacts)
-                if eaf_written.ok is no then
-                    set eaf_errors to push(eaf_errors, eaf_written.message)
+                set eaf_feed to render_feed_impl(eaf_pages, eaf_options)
+                if eaf_feed.ok is no then
+                    set eaf_errors to push(eaf_errors, eaf_feed.message)
                 else
-                    set eaf_outputs to push(eaf_outputs, eaf_path)
-                    set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                    set eaf_path to to_text(path.join(eaf_output_dir, eaf_feed_path))
+                    set eaf_written to write_artifact_impl(eaf_path, eaf_feed.output, eaf_write, eaf_artifacts)
+                    if eaf_written.ok is no then
+                        set eaf_errors to push(eaf_errors, eaf_written.message)
+                    else
+                        set eaf_outputs to push(eaf_outputs, eaf_path)
+                        set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                    end
                 end
             end
         end
@@ -3798,25 +4183,29 @@ module AppSsg
         end
         if eaf_sitemap_on is yes then
             set eaf_sitemap_path to artifact_path_impl(eaf_options, ["sitemap", "sitemap_path"], DEFAULT_SITEMAP_PATH)
-            set eaf_sitemap_extra to option_get_impl(eaf_options, "extra_pages", [])
-            if is_list(eaf_sitemap_extra) is no then
-                set eaf_sitemap_extra to []
-            end
-            for each eaf_tax_page in eaf_taxonomy_pages
-                set eaf_sitemap_extra to append_unique_impl(eaf_sitemap_extra, eaf_tax_page)
-            end
-            set eaf_sitemap_options to options_with_impl(eaf_options, "extra_pages", eaf_sitemap_extra)
-            set eaf_sitemap to render_sitemap_impl(eaf_pages, eaf_sitemap_options)
-            if eaf_sitemap.ok is no then
-                set eaf_errors to push(eaf_errors, eaf_sitemap.message)
+            if output_path_safe_impl(eaf_sitemap_path) is no then
+                set eaf_errors to push(eaf_errors, "Unsafe sitemap output path '" + eaf_sitemap_path + "'.")
             else
-                set eaf_path to to_text(path.join(eaf_output_dir, eaf_sitemap_path))
-                set eaf_written to write_artifact_impl(eaf_path, eaf_sitemap.output, eaf_write, eaf_artifacts)
-                if eaf_written.ok is no then
-                    set eaf_errors to push(eaf_errors, eaf_written.message)
+                set eaf_sitemap_extra to option_get_impl(eaf_options, "extra_pages", [])
+                if is_list(eaf_sitemap_extra) is no then
+                    set eaf_sitemap_extra to []
+                end
+                for each eaf_tax_page in eaf_taxonomy_pages
+                    set eaf_sitemap_extra to append_unique_impl(eaf_sitemap_extra, eaf_tax_page)
+                end
+                set eaf_sitemap_options to options_with_impl(eaf_options, "extra_pages", eaf_sitemap_extra)
+                set eaf_sitemap to render_sitemap_impl(eaf_pages, eaf_sitemap_options)
+                if eaf_sitemap.ok is no then
+                    set eaf_errors to push(eaf_errors, eaf_sitemap.message)
                 else
-                    set eaf_outputs to push(eaf_outputs, eaf_path)
-                    set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                    set eaf_path to to_text(path.join(eaf_output_dir, eaf_sitemap_path))
+                    set eaf_written to write_artifact_impl(eaf_path, eaf_sitemap.output, eaf_write, eaf_artifacts)
+                    if eaf_written.ok is no then
+                        set eaf_errors to push(eaf_errors, eaf_written.message)
+                    else
+                        set eaf_outputs to push(eaf_outputs, eaf_path)
+                        set eaf_artifacts to cache_artifact_put_impl(eaf_artifacts, eaf_path, eaf_written.hash)
+                    end
                 end
             end
         end
@@ -3864,16 +4253,28 @@ module AppSsg
         set bs_cache to empty_cache_impl(nothing)
         set bs_cache_message to ""
         set bs_cache_errors to []
+        set bs_cache_recovered to no
+        set bs_cache_source to "primary"
         set bs_cache_record to option_get_impl(bs_options, "cache_record", nothing)
         if bs_cache_on is yes then
             if bs_cache_record is not nothing and is_record(bs_cache_record) then
                 set bs_cache to bs_cache_record
             else
-                set bs_cache_loaded to cache_load_impl(bs_cache_path)
-                set bs_cache to bs_cache_loaded.cache
-                set bs_cache_message to bs_cache_loaded.message
+                set bs_cache_recover to option_get_impl(bs_options, "cache_recover", yes)
+                if truthy_impl(bs_cache_recover) is yes then
+                    set bs_cache_loaded to cache_load_with_recovery_impl(bs_cache_path)
+                    set bs_cache to bs_cache_loaded.cache
+                    set bs_cache_message to bs_cache_loaded.message
+                    set bs_cache_recovered to bs_cache_loaded.recovered
+                    set bs_cache_source to bs_cache_loaded.source
+                else
+                    set bs_cache_loaded to cache_load_impl(bs_cache_path)
+                    set bs_cache to bs_cache_loaded.cache
+                    set bs_cache_message to bs_cache_loaded.message
+                end
             end
         end
+        set bs_lenient to option_get_impl(bs_options, "lenient", no)
         set bs_files to collect_content_files_impl(bs_content_dir)
         set bs_docs to []
         set bs_errors to []
@@ -3892,8 +4293,8 @@ module AppSsg
                 end
             end
         end
-        if length(bs_errors) > 0 then
-            give back {ok: no, pages: [], outputs: [], errors: bs_errors, message: "Failed to load " + to_text(length(bs_errors)) + " content file(s).", rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: collect_watch_snapshot_impl(bs_options), cache: bs_cache, cache_path: bs_cache_path, cache_errors: bs_cache_errors}
+        if length(bs_errors) > 0 and truthy_impl(bs_lenient) is no then
+            give back {ok: no, pages: [], outputs: [], errors: bs_errors, message: "Failed to load " + to_text(length(bs_errors)) + " content file(s).", rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: collect_watch_snapshot_impl(bs_options), cache: bs_cache, cache_path: bs_cache_path, cache_message: bs_cache_message, cache_errors: bs_cache_errors, cache_recovered: bs_cache_recovered, cache_source: bs_cache_source}
         end
         set bs_summaries to []
         for each bs_doc in bs_docs
@@ -3915,7 +4316,17 @@ module AppSsg
         end
         set bs_duplicate_errors to duplicate_page_errors_impl(bs_summaries)
         if length(bs_duplicate_errors) > 0 then
-            give back {ok: no, pages: [], outputs: [], errors: bs_duplicate_errors, message: "Duplicate page output(s).", rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: collect_watch_snapshot_impl(bs_options), cache: bs_cache, cache_path: bs_cache_path, cache_errors: bs_cache_errors}
+            give back {ok: no, pages: [], outputs: [], errors: bs_duplicate_errors, message: "Duplicate page output(s).", rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: collect_watch_snapshot_impl(bs_options), cache: bs_cache, cache_path: bs_cache_path, cache_message: bs_cache_message, cache_errors: bs_cache_errors, cache_recovered: bs_cache_recovered, cache_source: bs_cache_source}
+        end
+        set bs_unsafe_errors to []
+        for each bs_doc in bs_docs
+            set bs_page_output to to_text_value_impl(map_get_impl(bs_doc.page, "output").value)
+            if output_path_safe_impl(bs_page_output) is no then
+                set bs_unsafe_errors to push(bs_unsafe_errors, "Unsafe page output path '" + bs_page_output + "' from " + to_text_value_impl(map_get_impl(bs_doc.page, "source").value) + ".")
+            end
+        end
+        if length(bs_unsafe_errors) > 0 then
+            give back {ok: no, pages: [], outputs: [], errors: bs_unsafe_errors, message: "Unsafe page output path(s).", rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: collect_watch_snapshot_impl(bs_options), cache: bs_cache, cache_path: bs_cache_path, cache_message: bs_cache_message, cache_errors: bs_cache_errors, cache_recovered: bs_cache_recovered, cache_source: bs_cache_source}
         end
         set bs_summaries_hash to hash_sha256(canonical_value_impl(bs_summaries))
         set bs_partials_hash to hash_sha256(canonical_value_impl(bs_partials))
@@ -4011,11 +4422,11 @@ module AppSsg
                         else
                             set bs_output_hash to hash_sha256(bs_rendered.output)
                             if truthy_impl(bs_write) is yes then
-                                try
-                                    files.write(bs_output_path, bs_rendered.output)
+                                set bs_written to write_file_atomic_impl(bs_output_path, bs_rendered.output)
+                                if bs_written.ok is no then
+                                    set bs_errors to push(bs_errors, bs_written.message)
+                                else
                                     set bs_outputs to push(bs_outputs, bs_output_path)
-                                catch bs_error
-                                    set bs_errors to push(bs_errors, "Cannot write " + bs_output_path + ": " + to_text(bs_error))
                                 end
                             else
                                 set bs_outputs to push(bs_outputs, bs_output_path)
@@ -4079,12 +4490,17 @@ module AppSsg
         set bs_snapshot to collect_watch_snapshot_impl(bs_options)
         if bs_cache_on is yes and truthy_impl(bs_write) is yes then
             set bs_cache.sources to bs_snapshot
-            set bs_cache_saved to cache_save_impl(bs_cache_path, bs_cache)
+            set bs_cache_backup_on to option_get_impl(bs_options, "cache_backup", no)
+            if truthy_impl(bs_cache_backup_on) is yes then
+                set bs_cache_saved to cache_save_with_backup_impl(bs_cache_path, bs_cache)
+            else
+                set bs_cache_saved to cache_save_impl(bs_cache_path, cache_seal_impl(bs_cache))
+            end
             if bs_cache_saved.ok is no then
                 set bs_cache_errors to push(bs_cache_errors, bs_cache_saved.message)
             end
         end
-        set bs_result to {ok: yes, pages: bs_built_pages, outputs: bs_outputs, errors: bs_errors, message: "Built " + to_text(length(bs_outputs)) + " page(s).", rebuilt: bs_rebuilt, skipped: bs_skipped, removed: bs_removed, artifacts: bs_cache.artifacts, taxonomy_pages: bs_artifact_result.taxonomy_pages, taxonomies: bs_artifact_result.taxonomies, dependencies: bs_dependencies, snapshot: bs_snapshot, cache: bs_cache, cache_path: bs_cache_path, cache_message: bs_cache_message, cache_errors: bs_cache_errors}
+        set bs_result to {ok: yes, pages: bs_built_pages, outputs: bs_outputs, errors: bs_errors, message: "Built " + to_text(length(bs_outputs)) + " page(s).", rebuilt: bs_rebuilt, skipped: bs_skipped, removed: bs_removed, artifacts: bs_cache.artifacts, taxonomy_pages: bs_artifact_result.taxonomy_pages, taxonomies: bs_artifact_result.taxonomies, dependencies: bs_dependencies, snapshot: bs_snapshot, cache: bs_cache, cache_path: bs_cache_path, cache_message: bs_cache_message, cache_errors: bs_cache_errors, cache_recovered: bs_cache_recovered, cache_source: bs_cache_source}
         if length(bs_errors) > 0 then
             set bs_result.ok to no
             set bs_result.message to "Built with errors."
@@ -4184,8 +4600,117 @@ module AppSsg
         give back {ok: wsx_last.ok, iterations: wsx_index, changes: wsx_last.changes, changed: wsx_last.changed, affected: wsx_last.affected, rebuilt: wsx_last.rebuilt, skipped: wsx_last.skipped, removed: wsx_last.removed, result: wsx_last.result, snapshot: wsx_last.snapshot, cache: wsx_last.cache, message: wsx_message}
     end
     // ---- CLI -------------------------------------------------------------
+    to version_impl()
+        give back "app-ssg " + APP_VERSION + " (cache v" + to_text(CACHE_VERSION) + ")"
+    end
+    to result_error_impl(rem_message)
+        give back {ok: no, pages: [], outputs: [], errors: [rem_message], message: rem_message, rebuilt: [], skipped: [], removed: [], artifacts: [], taxonomy_pages: [], taxonomies: [], dependencies: [], snapshot: [], cache: empty_cache_impl(nothing), cache_path: "", cache_message: "", cache_errors: [], cache_recovered: no, cache_source: "primary", lock_path: "", lock_stale: no}
+    end
+    to expand_arguments_impl(exa_arguments, exa_start)
+        set exa_out to []
+        set exa_i to 0
+        while exa_i < length(exa_arguments)
+            set exa_arg to exa_arguments[exa_i]
+            set exa_expanded to no
+            if exa_i >= exa_start and starts_with(exa_arg, "--") is yes then
+                set exa_sep to text.index_of(exa_arg, "=")
+                if exa_sep is not nothing then
+                    if exa_sep > 2 then
+                        set exa_out to push(exa_out, slice_safe(exa_arg, 0, exa_sep))
+                        set exa_out to push(exa_out, slice_safe(exa_arg, exa_sep + 1, length(exa_arg) - exa_sep - 1))
+                        set exa_expanded to yes
+                    end
+                end
+            end
+            if exa_expanded is no then
+                set exa_out to push(exa_out, exa_arg)
+            end
+            set exa_i to exa_i + 1
+        end
+        give back exa_out
+    end
+    to clean_impl(cln_options)
+        set cln_content to to_text_value_impl(option_get_impl(cln_options, "content_dir", DEFAULT_CONTENT_DIR))
+        set cln_output to to_text_value_impl(option_get_impl(cln_options, "output_dir", DEFAULT_OUTPUT_DIR))
+        set cln_write to option_get_impl(cln_options, "write", yes)
+        if same_path_impl(cln_content, cln_output) is yes then
+            set cln_refusal to "Refusing to clean: output directory matches content directory."
+            give back {ok: no, removed: [], skipped: [], errors: [cln_refusal], message: cln_refusal}
+        end
+        set cln_cache_path to cache_path_impl(cln_options)
+        set cln_candidates to []
+        set cln_loaded to cache_load_impl(cln_cache_path)
+        for each cln_entry in cln_loaded.cache.entries
+            set cln_out_field to field_get_impl(cln_entry, "output_path")
+            if cln_out_field.found is yes then
+                set cln_candidates to append_unique_impl(cln_candidates, to_text_value_impl(cln_out_field.value))
+            end
+        end
+        for each cln_artifact in cln_loaded.cache.artifacts
+            set cln_path_field to field_get_impl(cln_artifact, "path")
+            if cln_path_field.found is yes then
+                set cln_candidates to append_unique_impl(cln_candidates, to_text_value_impl(cln_path_field.value))
+            end
+        end
+        set cln_candidates to append_unique_impl(cln_candidates, to_text(path.join(cln_output, DEFAULT_FEED_PATH)))
+        set cln_candidates to append_unique_impl(cln_candidates, to_text(path.join(cln_output, DEFAULT_SITEMAP_PATH)))
+        set cln_feed_path to artifact_path_impl(cln_options, ["feed", "rss", "feed_path", "rss_path"], "")
+        if cln_feed_path is not "" then
+            set cln_candidates to append_unique_impl(cln_candidates, to_text(path.join(cln_output, cln_feed_path)))
+        end
+        set cln_sitemap_path to artifact_path_impl(cln_options, ["sitemap", "sitemap_path"], "")
+        if cln_sitemap_path is not "" then
+            set cln_candidates to append_unique_impl(cln_candidates, to_text(path.join(cln_output, cln_sitemap_path)))
+        end
+        set cln_lock_path to to_text_value_impl(option_get_impl(cln_options, "lock_path", ""))
+        if cln_lock_path is not "" then
+            set cln_candidates to append_unique_impl(cln_candidates, cln_lock_path)
+        end
+        set cln_candidates to append_unique_impl(cln_candidates, cln_cache_path)
+        set cln_candidates to append_unique_impl(cln_candidates, cln_cache_path + CACHE_BACKUP_SUFFIX)
+        set cln_candidates to append_unique_impl(cln_candidates, cln_cache_path + LOCK_SUFFIX)
+        set cln_removed to []
+        set cln_skipped to []
+        set cln_errors to []
+        for each cln_file in cln_candidates
+            set cln_state_file to no
+            if cln_file is cln_cache_path or cln_file is cln_cache_path + CACHE_BACKUP_SUFFIX or cln_file is cln_cache_path + LOCK_SUFFIX then
+                set cln_state_file to yes
+            end
+            if cln_lock_path is not "" and cln_file is cln_lock_path then
+                set cln_state_file to yes
+            end
+            if cln_file is "" then
+                set cln_skipped to push(cln_skipped, cln_file)
+            else if path_within_impl(cln_file, cln_content) is yes then
+                set cln_skipped to push(cln_skipped, cln_file)
+            else if path_within_impl(cln_file, cln_output) is no and cln_state_file is no then
+                set cln_skipped to push(cln_skipped, cln_file)
+            else if files.exists(cln_file) is no then
+                set cln_skipped to push(cln_skipped, cln_file)
+            else if truthy_impl(cln_write) is yes then
+                try
+                    files.delete(cln_file)
+                    set cln_removed to push(cln_removed, cln_file)
+                catch cln_delete_error
+                    set cln_errors to push(cln_errors, "Cannot remove " + cln_file + ": " + to_text(cln_delete_error))
+                end
+            else
+                set cln_removed to push(cln_removed, cln_file)
+            end
+        end
+        set cln_ok to yes
+        if length(cln_errors) > 0 then
+            set cln_ok to no
+        end
+        set cln_message to "Cleaned " + to_text(length(cln_removed)) + " file(s)."
+        if truthy_impl(cln_write) is no then
+            set cln_message to "Would clean " + to_text(length(cln_removed)) + " file(s)."
+        end
+        give back {ok: cln_ok, removed: cln_removed, skipped: cln_skipped, errors: cln_errors, message: cln_message}
+    end
     to usage_impl()
-        set us_lines to ["app-ssg - a static site generator with frontmatter, templates and clean HTML", "", "Usage:", "  rb run src/app-ssg.rb build [options]", "  rb run src/app-ssg.rb watch [options]", "  rb run src/app-ssg.rb render FILE [--layout FILE]", "  rb run src/app-ssg.rb --help", "", "Build options:", "  --content DIR      Content directory (default: content)", "  --output DIR       Output directory (default: public)", "  --layout FILE      Layout template (default: layout.html)", "  --drafts           Include pages marked draft: yes", "  --dry-run          Render without writing files", "  --prune            Remove outputs for deleted sources", "  --site KEY=VALUE   Set a site value (repeatable)", "  --partials-dir DIR Load templates from a partials directory", "  --cache            Reuse the incremental rebuild cache", "  --cache-file FILE  Cache file (default: OUTPUT/.ssg-cache.json)", "  --incremental      Alias for --cache", "  --sitemap [FILE]   Emit sitemap.xml (default) or FILE", "  --feed [FILE]      Emit feed.xml (default) or FILE", "  --rss [FILE]       Alias for --feed", "  --taxonomy [NAMES] Emit taxonomy pages for tags,categories", "  --taxonomy-dir DIR Write taxonomy pages below DIR", "  --taxonomy-flat    Write taxonomy pages as flat files", "  --artifacts        Emit taxonomy pages, feed and sitemap", "  --base-url URL     Absolute site URL used by feeds and sitemaps", "  --feed-title T     Feed channel title", "  --feed-description D Feed channel description", "", "Watch options:", "  --once             Scan and rebuild once", "  --iterations N     Number of watch scans (default: 1)", "  --interval SECONDS Delay between scans", "", "Markdown files may start with a --- frontmatter block. Templates support", "variables, conditionals, loops and includes."]
+        set us_lines to ["app-ssg - a static site generator with frontmatter, templates and clean HTML", "", "Usage:", "  rb run src/app-ssg.rb build [options]", "  rb run src/app-ssg.rb watch [options]", "  rb run src/app-ssg.rb render FILE [--layout FILE]", "  rb run src/app-ssg.rb clean [options]", "  rb run src/app-ssg.rb version", "  rb run src/app-ssg.rb --help", "", "Build options:", "  --content DIR      Content directory (default: content)", "  --output DIR       Output directory (default: public)", "  --layout FILE      Layout template (default: layout.html)", "  --drafts           Include pages marked draft: yes", "  --dry-run          Render without writing files", "  --prune            Remove outputs for deleted sources", "  --lenient          Keep building when a content file fails", "  --site KEY=VALUE   Set a site value (repeatable)", "  --partials-dir DIR Load templates from a partials directory", "  --cache            Reuse the incremental rebuild cache", "  --cache-file FILE  Cache file (default: OUTPUT/.ssg-cache.json)", "  --cache-backup     Keep a .bak copy of the cache", "  --no-cache-backup  Do not keep a cache backup", "  --no-cache-recover Do not recover from a cache backup", "  --incremental      Alias for --cache", "  --lock             Guard the build with a lock file", "  --lock-file FILE   Lock file (default: CACHE.lock)", "  --sitemap [FILE]   Emit sitemap.xml (default) or FILE", "  --feed [FILE]      Emit feed.xml (default) or FILE", "  --rss [FILE]       Alias for --feed", "  --taxonomy [NAMES] Emit taxonomy pages for tags,categories", "  --taxonomy-dir DIR Write taxonomy pages below DIR", "  --taxonomy-flat    Write taxonomy pages as flat files", "  --artifacts        Emit taxonomy pages, feed and sitemap", "  --base-url URL     Absolute site URL used by feeds and sitemaps", "  --feed-title T     Feed channel title", "  --feed-description D Feed channel description", "", "Watch options:", "  --once             Scan and rebuild once", "  --iterations N     Number of watch scans (default: 1)", "  --interval SECONDS Delay between scans", "", "Clean options:", "  --content DIR      Protected content directory (default: content)", "  --output DIR       Output directory to clean (default: public)", "  --cache-file FILE  Cache file to remove", "  --dry-run          Report files without deleting them", "", "Options may also be written as --name=value. Markdown files may start with", "a --- frontmatter block. Templates support variables, conditionals, loops", "and includes."]
         give back join(us_lines, "\n")
     end
     to cli_error_impl(ce_message)
@@ -4232,8 +4757,43 @@ module AppSsg
         end
         give back cme_out
     end
+    to option_requires_value_impl(orv_name)
+        for each orv_item in ["--content", "--output", "--layout", "--lock-file", "--site", "--cache-file", "--cache-path", "--taxonomy-dir", "--base-url", "--feed-title", "--feed-description", "--feed-limit", "--partials-dir", "--iterations", "--interval"]
+            if orv_name is orv_item then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to missing_option_value_impl(mov_arguments, mov_start)
+        set mov_i to mov_start
+        while mov_i < length(mov_arguments)
+            set mov_arg to mov_arguments[mov_i]
+            if option_requires_value_impl(mov_arg) is yes then
+                set mov_has_value to mov_i + 1 < length(mov_arguments)
+                if mov_has_value is yes then
+                    set mov_next to mov_arguments[mov_i + 1]
+                    if is_text(mov_next) and starts_with(mov_next, "--") is yes then
+                        set mov_has_value to no
+                    end
+                end
+                if mov_has_value is no then
+                    give back {ok: no, message: "Missing value for " + mov_arg}
+                end
+                set mov_i to mov_i + 2
+            else
+                set mov_i to mov_i + 1
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
     to parse_build_options_impl(pbo_arguments, pbo_start)
-        set pbo_options to {content_dir: DEFAULT_CONTENT_DIR, output_dir: DEFAULT_OUTPUT_DIR, layout: DEFAULT_LAYOUT, write: yes, drafts: no, site: map_new_impl(nothing), cache: no, cache_path: "", incremental: no, prune: no, sitemap: no, feed: no, rss: no, taxonomy: no, taxonomies: nothing, taxonomy_dir: "", taxonomy_flat: no, artifacts: no, base_url: "", feed_title: "", feed_description: "", feed_limit: 20, partials_dir: "", once: no, iterations: 1, interval: 0, follow: no}
+        set pbo_arguments to expand_arguments_impl(pbo_arguments, pbo_start)
+        set pbo_options to {content_dir: DEFAULT_CONTENT_DIR, output_dir: DEFAULT_OUTPUT_DIR, layout: DEFAULT_LAYOUT, write: yes, drafts: no, site: map_new_impl(nothing), cache: no, cache_path: "", incremental: no, prune: no, lenient: no, lock: no, lock_path: "", cache_backup: no, cache_recover: yes, sitemap: no, feed: no, rss: no, taxonomy: no, taxonomies: nothing, taxonomy_dir: "", taxonomy_flat: no, artifacts: no, base_url: "", feed_title: "", feed_description: "", feed_limit: 20, partials_dir: "", once: no, iterations: 1, interval: 0, follow: no}
+        set pbo_missing to missing_option_value_impl(pbo_arguments, pbo_start)
+        if pbo_missing.ok is no then
+            give back {ok: no, options: pbo_options, message: pbo_missing.message}
+        end
         set pbo_i to pbo_start
         while pbo_i < length(pbo_arguments)
             set pbo_arg to pbo_arguments[pbo_i]
@@ -4254,6 +4814,31 @@ module AppSsg
                 set pbo_i to pbo_i + 1
             else if pbo_arg is "--prune" then
                 set pbo_options.prune to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--lenient" or pbo_arg is "--continue-on-error" then
+                set pbo_options.lenient to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--strict" then
+                set pbo_options.lenient to no
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--lock" then
+                set pbo_options.lock to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--no-lock" then
+                set pbo_options.lock to no
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--lock-file" and pbo_i + 1 < length(pbo_arguments) then
+                set pbo_options.lock_path to pbo_arguments[pbo_i + 1]
+                set pbo_options.lock to yes
+                set pbo_i to pbo_i + 2
+            else if pbo_arg is "--cache-backup" then
+                set pbo_options.cache_backup to yes
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--no-cache-backup" then
+                set pbo_options.cache_backup to no
+                set pbo_i to pbo_i + 1
+            else if pbo_arg is "--no-cache-recover" then
+                set pbo_options.cache_recover to no
                 set pbo_i to pbo_i + 1
             else if pbo_arg is "--site" and pbo_i + 1 < length(pbo_arguments) then
                 set pbo_pair to pbo_arguments[pbo_i + 1]
@@ -4370,6 +4955,7 @@ module AppSsg
         give back {ok: yes, options: pbo_options, message: ""}
     end
     to run_command_impl(rc_arguments)
+        set rc_arguments to expand_arguments_impl(rc_arguments, 1)
         if length(rc_arguments) is 0 then
             give back cli_error_impl("No command. Try 'help'.")
         end
@@ -4377,12 +4963,26 @@ module AppSsg
         if rc_command is "help" or rc_command is "--help" or rc_command is "-h" then
             give back cli_success_impl(usage_impl())
         end
+        if rc_command is "version" or rc_command is "--version" or rc_command is "-v" then
+            give back cli_success_impl(version_impl())
+        end
+        if rc_command is "clean" then
+            set rc_clean_parsed to parse_build_options_impl(rc_arguments, 1)
+            if rc_clean_parsed.ok is no then
+                give back cli_error_impl(rc_clean_parsed.message)
+            end
+            set rc_cleaned to clean_impl(rc_clean_parsed.options)
+            if rc_cleaned.ok is no then
+                give back cli_error_impl(combine_message_errors_impl(rc_cleaned.message, rc_cleaned.errors))
+            end
+            give back cli_success_impl(rc_cleaned.message)
+        end
         if rc_command is "build" then
             set rc_parsed to parse_build_options_impl(rc_arguments, 1)
             if rc_parsed.ok is no then
                 give back cli_error_impl(rc_parsed.message)
             end
-            set rc_built to build_site_impl(rc_parsed.options)
+            set rc_built to build_site(rc_parsed.options)
             if rc_built.ok is no then
                 give back cli_error_impl(combine_message_errors_impl(rc_built.message, rc_built.errors))
             end
@@ -4693,7 +5293,29 @@ module AppSsg
         give back read_layout_source_impl(rls_options, rls_layout)
     end
     to build_site(bs_options)
-        give back build_site_impl(bs_options)
+        set bsw_lock_on to option_get_impl(bs_options, "lock", no)
+        if truthy_impl(bsw_lock_on) is no then
+            give back build_site_impl(bs_options)
+        end
+        set bsw_lock_path to cache_lock_path_impl(bs_options)
+        set bsw_lock_pid to current_pid_impl()
+        set bsw_lock_session to lock_session_impl()
+        set bsw_lock_acquired to acquire_lock_impl(bsw_lock_path, bsw_lock_pid, bsw_lock_session)
+        if bsw_lock_acquired.ok is no then
+            set bsw_failure to result_error_impl(bsw_lock_acquired.message)
+            set bsw_failure.lock_path to bsw_lock_path
+            give back bsw_failure
+        end
+        set bsw_built to build_site_impl(bs_options)
+        set bsw_released to release_lock_impl(bsw_lock_path, bsw_lock_pid)
+        set bsw_built.lock_path to bsw_lock_path
+        set bsw_built.lock_stale to bsw_lock_acquired.stale
+        if bsw_released.ok is no then
+            set bsw_built.ok to no
+            set bsw_built.errors to push(bsw_built.errors, bsw_released.message)
+            set bsw_built.message to "Built with errors."
+        end
+        give back bsw_built
     end
     to usage()
         give back usage_impl()
@@ -4920,12 +5542,78 @@ module AppSsg
     to build_site_incremental(bsi_options)
         set bsi_map to normalize_context_impl(bsi_options)
         set bsi_map to map_put_impl(bsi_map, "cache", yes)
-        give back build_site_impl(bsi_map)
+        give back build_site(bsi_map)
     end
     to build_site_cached(bsi_options)
         set bsi_map to normalize_context_impl(bsi_options)
         set bsi_map to map_put_impl(bsi_map, "cache", yes)
-        give back build_site_impl(bsi_map)
+        give back build_site(bsi_map)
+    end
+    to version()
+        give back version_impl()
+    end
+    to clean(cln_options)
+        give back clean_impl(cln_options)
+    end
+    to expand_arguments(exa_arguments, exa_start)
+        give back expand_arguments_impl(exa_arguments, exa_start)
+    end
+    to write_file_atomic(wfa_path, wfa_content)
+        give back write_file_atomic_impl(wfa_path, wfa_content)
+    end
+    to output_path_safe(ops_value)
+        give back output_path_safe_impl(ops_value)
+    end
+    to same_path(smp_left, smp_right)
+        give back same_path_impl(smp_left, smp_right)
+    end
+    to path_within(pwi_child, pwi_parent)
+        give back path_within_impl(pwi_child, pwi_parent)
+    end
+    to current_pid()
+        give back current_pid_impl()
+    end
+    to pid_alive(pa_pid)
+        give back pid_alive_impl(pa_pid)
+    end
+    to cache_checksum(ccs_cache)
+        give back cache_checksum_impl(ccs_cache)
+    end
+    to cache_seal(csl_cache)
+        give back cache_seal_impl(csl_cache)
+    end
+    to cache_validate(cav_cache)
+        give back cache_validate_impl(cav_cache)
+    end
+    to cache_backup_path(cbp_value)
+        give back cache_backup_path_impl(cbp_value)
+    end
+    to cache_backup(cbk_path)
+        give back cache_backup_impl(cbk_path)
+    end
+    to cache_load_with_recovery(clr_path)
+        give back cache_load_with_recovery_impl(clr_path)
+    end
+    to cache_save_with_backup(csb_path, csb_cache)
+        give back cache_save_with_backup_impl(csb_path, csb_cache)
+    end
+    to cache_lock_path(ascl_options)
+        give back cache_lock_path_impl(ascl_options)
+    end
+    to lock_session()
+        give back lock_session_impl()
+    end
+    to lock_read(aslr_path)
+        give back lock_read_impl(aslr_path)
+    end
+    to lock_status(aslt_path)
+        give back lock_status_impl(aslt_path)
+    end
+    to acquire_lock(asal_path, asal_pid, asal_session)
+        give back acquire_lock_impl(asal_path, asal_pid, asal_session)
+    end
+    to release_lock(asrl_path, asrl_pid)
+        give back release_lock_impl(asrl_path, asrl_pid)
     end
     export all
 end

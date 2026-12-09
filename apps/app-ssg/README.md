@@ -33,14 +33,34 @@ and wraps each page in a template.
   instead of failing the build.
 - Dependency-tracked watch mode that hashes content, layouts, partials and site
   configuration, then reports changed files and affected sources.
+- Persistence hardening: the cache is written atomically and sealed with a
+  SHA-256 checksum. With `--cache-backup` a `.bak` copy is kept, and corrupt,
+  truncated or empty primary caches are transparently recovered from the
+  backup. Malformed, stale-version or checksum-mismatched caches are ignored
+  instead of crashing the build, and corrupt primaries are never copied over a
+  good backup.
+- Concurrency hardening: `--lock` guards a build with an advisory lock file.
+  Live owners block competing builds, while stale, dead-process, malformed or
+  abandoned locks are reclaimed safely. Locks are released even when a build
+  fails, and page, artifact and cache writes are atomic.
+- Error recovery and safety: `--lenient` keeps building valid pages when one
+  source file is malformed, and unsafe output paths that escape the output
+  directory are rejected. `clean` removes generated outputs, custom feed,
+  sitemap and lock files, and cache state without touching content or deleting
+  cache entries that point outside the output directory.
+- CLI completeness: `version`, `clean`, `--help`, `--name=value` options and
+  descriptive validation errors for unknown flags, missing values (even when
+  followed by another flag) and invalid numbers.
 
 ## Layout
 
 - `src/app-ssg.rb` - frontmatter parser, Markdown renderer, template engine,
-  site builder and CLI.
-- `modules/AppSsg.rb` and `src/modules/AppSsg.rb` - import links so
-  `import AppSsg` resolves from the project root and from `src/`.
+  site builder, persistence/concurrency helpers and CLI.
 - `tests/app-ssg_test.rb` - deterministic unit and integration tests.
+- `tests/app-ssg_hardening_test.rbl` - persistence, locking, recovery, CLI and
+  edge-case tests.
+- `tests/app-ssg_edge_cases_test.rbl` - recovery, cleanup safety, missing-value
+  validation and path-traversal edge cases.
 - `tests/fixtures/` - content, layout and output fixtures used by the tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
@@ -51,23 +71,30 @@ From `apps/app-ssg`:
 ```sh
 rb run src/app-ssg.rb build --content content --output public --layout layout.html
 rb run src/app-ssg.rb build --cache --taxonomy tags,categories --feed --sitemap --base-url https://example.com
+rb run src/app-ssg.rb build --cache --lock
 rb run src/app-ssg.rb watch --cache --once
 rb run src/app-ssg.rb render content/index.md --layout layout.html
+rb run src/app-ssg.rb clean --output public
+rb run src/app-ssg.rb version
 rb run src/app-ssg.rb --help
 rb test
 ```
 
 `build` accepts `--content DIR`, `--output DIR`, `--layout FILE`, `--drafts`,
-`--dry-run`, `--prune`, `--partials-dir DIR` and repeated `--site KEY=VALUE`
-options. Incremental options are `--cache`, `--cache-file FILE`,
-`--cache-path FILE` and `--incremental`. Artifact options are `--artifacts`,
-`--sitemap [FILE]`, `--feed [FILE]`, `--rss [FILE]`, `--taxonomy [NAMES]`,
-`--taxonomy-dir DIR`, `--taxonomy-flat`, `--base-url URL`, `--feed-title T` and
-`--feed-description D`. Feed and sitemap output requires an absolute base URL
-from `--base-url` or a `site.url` value; the builder reports a configuration
-error instead of emitting relative URLs. `watch` accepts the same build options
-plus `--once`, `--iterations N` and `--interval SECONDS`. `render` accepts a
-Markdown file and an optional `--layout FILE`.
+`--dry-run`, `--prune`, `--lenient`, `--partials-dir DIR` and repeated
+`--site KEY=VALUE` options. Incremental options are `--cache`,
+`--cache-file FILE`, `--cache-path FILE`, `--cache-backup`,
+`--no-cache-backup`, `--no-cache-recover` and `--incremental`. Concurrency
+options are `--lock`, `--no-lock` and `--lock-file FILE`. Artifact options are
+`--artifacts`, `--sitemap [FILE]`, `--feed [FILE]`, `--rss [FILE]`,
+`--taxonomy [NAMES]`, `--taxonomy-dir DIR`, `--taxonomy-flat`, `--base-url URL`,
+`--feed-title T` and `--feed-description D`. Any option may also be written as
+`--name=value`. Feed and sitemap output requires an absolute base URL from
+`--base-url` or a `site.url` value; the builder reports a configuration error
+instead of emitting relative URLs. `watch` accepts the same build options plus
+`--once`, `--iterations N` and `--interval SECONDS`. `render` accepts a Markdown
+file and an optional `--layout FILE`. `clean` accepts `--content DIR`,
+`--output DIR`, `--cache-file FILE` and `--dry-run`.
 
 The output directory must already exist because Redblue has no directory
 creation API; the builder reports a clear error instead of creating it.
@@ -121,14 +148,20 @@ The builder exposes these values while rendering a layout:
 
 The builder result also exposes `rebuilt`, `skipped`, `removed`, `artifacts`,
 `taxonomy_pages`, `taxonomies`, `dependencies`, `snapshot`, `cache`,
-`cache_path`, `cache_message` and `cache_errors`. Feed, sitemap and taxonomy
-helpers are available directly, for example `AppSsg.render_feed(pages, options)`,
+`cache_path`, `cache_message`, `cache_errors`, `cache_recovered`,
+`cache_source`, `lock_path` and `lock_stale`. Feed, sitemap and taxonomy helpers
+are available directly, for example `AppSsg.render_feed(pages, options)`,
 `AppSsg.build_feed(pages, options)`, `AppSsg.render_sitemap(pages, options)`,
 `AppSsg.collect_taxonomies(pages, options)` and
 `AppSsg.build_taxonomy_pages(pages, options)`. Cache helpers include
-`AppSsg.cache_load(path)`, `AppSsg.cache_save(path, cache)` and
-`AppSsg.page_fingerprint(...)`. Watch helpers include `AppSsg.watch_tick(options,
-state)`, `AppSsg.watch_site(options)` and
+`AppSsg.cache_load(path)`, `AppSsg.cache_save(path, cache)`,
+`AppSsg.cache_seal(cache)`, `AppSsg.cache_validate(cache)`,
+`AppSsg.cache_load_with_recovery(path)`,
+`AppSsg.cache_save_with_backup(path, cache)` and
+`AppSsg.page_fingerprint(...)`. Lock helpers include `AppSsg.lock_status(path)`,
+`AppSsg.acquire_lock(path, pid, session)`, `AppSsg.release_lock(path, pid)` and
+`AppSsg.cache_lock_path(options)`. Watch helpers include
+`AppSsg.watch_tick(options, state)`, `AppSsg.watch_site(options)` and
 `AppSsg.affected_sources(changes, dependencies)`.
 
 ```redblue

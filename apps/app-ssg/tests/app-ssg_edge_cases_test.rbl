@@ -1,0 +1,206 @@
+test "cache recovery treats an empty primary as corrupt and restores the backup"
+    import AppSsg
+    set path to "tests/fixtures/public/.edge-empty-cache.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "empty.md", fingerprint: "backup-one", output_hash: "h"}]
+    files.write(backup, json.stringify(AppSsg.cache_seal(cache)))
+    files.write(path, "")
+    set recovered to AppSsg.cache_load_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "backup"
+    expect recovered.status to be "recovered"
+    expect AppSsg.cache_find(recovered.cache, "empty.md").fingerprint to be "backup-one"
+    files.delete(backup)
+    set lonely to AppSsg.cache_load_with_recovery(path)
+    expect lonely.recovered to be no
+    expect lonely.source to be "primary"
+    expect lonely.status to be "empty"
+    files.delete(path)
+end
+test "cache recovery falls back to the primary when both copies are invalid"
+    import AppSsg
+    set path to "tests/fixtures/public/.edge-double-cache.json"
+    set backup to path + ".bak"
+    files.write(path, "{not json")
+    files.write(backup, "still not json")
+    set recovered to AppSsg.cache_load_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be no
+    expect recovered.source to be "primary"
+    expect recovered.status to be "invalid"
+    expect length(recovered.cache.entries) to be 0
+    files.delete(path)
+    files.delete(backup)
+end
+test "cache backup skips corrupt primary files and still saves a sealed cache"
+    import AppSsg
+    set path to "tests/fixtures/public/.edge-backup-cache.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "{broken cache")
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "a.md", fingerprint: "fresh", output_hash: "h"}]
+    set saved to AppSsg.cache_save_with_backup(path, cache)
+    expect saved.ok to be yes
+    expect files.exists(backup) to be no
+    set primary to AppSsg.cache_load(path)
+    expect primary.status to be "ok"
+    expect AppSsg.cache_find(primary.cache, "a.md").fingerprint to be "fresh"
+    files.delete(path)
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+end
+test "build can ignore a corrupt primary without consulting the backup"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set path to output_dir + "/.edge-norecover-cache.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set stale to AppSsg.empty_cache(nothing)
+    set stale.entries to [{source: "tests/fixtures/content/about.md", fingerprint: "stale", output_hash: "stale"}]
+    files.write(backup, json.stringify(AppSsg.cache_seal(stale)))
+    files.write(path, "{broken")
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: path, cache_recover: no})
+    expect built.ok to be yes
+    expect built.cache_recovered to be no
+    expect built.cache_source to be "primary"
+    expect length(built.rebuilt) to be 2
+    for each artifact in built.outputs
+        if files.exists(artifact) then
+            files.delete(artifact)
+        end
+    end
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "clean removes custom feed sitemap and lock files but protects outside paths"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to output_dir + "/.edge-clean-cache.json"
+    set lock_path to output_dir + "/.edge-custom.lock"
+    set feed_path to "edge-feed.xml"
+    set sitemap_path to "edge-sitemap.xml"
+    for each candidate in [cache_path, cache_path + ".bak", lock_path, output_dir + "/" + feed_path, output_dir + "/" + sitemap_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, feed: feed_path, sitemap: sitemap_path, base_url: "https://example.com"})
+    expect built.ok to be yes
+    expect files.exists(output_dir + "/" + feed_path) to be yes
+    expect files.exists(output_dir + "/" + sitemap_path) to be yes
+    files.write(lock_path, "{}")
+    set cleaned to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, cache_path: cache_path, feed: feed_path, sitemap: sitemap_path, lock_path: lock_path, write: yes})
+    expect cleaned.ok to be yes
+    expect files.exists(output_dir + "/" + feed_path) to be no
+    expect files.exists(output_dir + "/" + sitemap_path) to be no
+    expect files.exists(lock_path) to be no
+    expect files.exists("tests/fixtures/content/index.md") to be yes
+    for each artifact in built.outputs
+        if files.exists(artifact) then
+            files.delete(artifact)
+        end
+    end
+    for each candidate in [cache_path, cache_path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "clean refuses to delete cache entries outside the output directory"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to output_dir + "/.edge-safety-cache.json"
+    set outside to "tests/fixtures/edge-outside.txt"
+    set outside_artifact to "tests/fixtures/edge-outside-artifact.txt"
+    files.write(outside, "keep me")
+    files.write(outside_artifact, "keep me too")
+    set cache to {version: 1, entries: [{source: "escape.md", fingerprint: "f", output_hash: "h", output_path: outside}], artifacts: [{path: outside_artifact, hash: "h"}], sources: []}
+    files.write(cache_path, json.stringify(cache))
+    set cleaned to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, cache_path: cache_path, write: yes})
+    expect cleaned.ok to be yes
+    expect files.exists(outside) to be yes
+    expect files.exists(outside_artifact) to be yes
+    expect files.exists(cache_path) to be no
+    files.delete(outside)
+    files.delete(outside_artifact)
+end
+test "cli reports missing values before another flag is parsed"
+    import AppSsg
+    for each args in [["build", "--content", "--output", "tests/fixtures/public"], ["build", "--cache-file", "--dry-run"], ["clean", "--lock-file", "--dry-run"], ["build", "--site", "--drafts"], ["watch", "--interval"]]
+        set result to AppSsg.run_command(args)
+        expect result.ok to be no
+        expect contains(result.message, "Missing value for") to be yes
+    end
+    set valid to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run"])
+    expect valid.ok to be yes
+end
+test "locks reclaim dead pids and release malformed lock files"
+    import AppSsg
+    set lock_path to "tests/fixtures/public/.edge-dead.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to AppSsg.current_pid()
+    files.write(lock_path, json.stringify({pid: 2147483647, session: "dead", epoch: time.now().seconds, app: "app-ssg", version: "0.1.0"}))
+    set status to AppSsg.lock_status(lock_path)
+    expect status.held to be no
+    expect status.stale to be yes
+    set acquired to AppSsg.acquire_lock(lock_path, pid, "fresh")
+    expect acquired.ok to be yes
+    expect acquired.stale to be yes
+    expect AppSsg.release_lock(lock_path, pid).ok to be yes
+    expect files.exists(lock_path) to be no
+    files.write(lock_path, "not a lock")
+    set released to AppSsg.release_lock(lock_path, pid)
+    expect released.ok to be yes
+    expect files.exists(lock_path) to be no
+end
+test "build releases its lock even when the build fails"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set lock_path to output_dir + "/.edge-fail.lock"
+    set cache_path to output_dir + "/.edge-fail-cache.json"
+    for each candidate in [lock_path, cache_path, cache_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/missing-content", output_dir: output_dir, layout_source: "", write: no, drafts: no, cache: yes, cache_path: cache_path, lock: yes, lock_path: lock_path})
+    expect built.ok to be no
+    expect files.exists(lock_path) to be no
+    for each candidate in [lock_path, cache_path, cache_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "path safety rejects mixed traversal and drive prefixes"
+    import AppSsg
+    expect AppSsg.output_path_safe("a/../b.html") to be no
+    expect AppSsg.output_path_safe("..\\escape.html") to be no
+    expect AppSsg.output_path_safe("C:\\site\\page.html") to be no
+    expect AppSsg.output_path_safe("/absolute/page.html") to be no
+    expect AppSsg.output_path_safe("") to be no
+    expect AppSsg.output_path_safe("nested/..evil/page.html") to be yes
+    expect AppSsg.output_path_safe("nested/./page.html") to be yes
+end

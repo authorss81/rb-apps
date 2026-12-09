@@ -1,0 +1,289 @@
+test "cache sealing validates payloads and detects tampering"
+    import AppSsg
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "a.md", fingerprint: "f", output_hash: "h"}]
+    set cache.artifacts to [{path: "public/feed.xml", hash: "h"}]
+    set sealed to AppSsg.cache_seal(cache)
+    expect length(sealed.checksum) to be 64
+    expect AppSsg.cache_checksum(sealed) to be sealed.checksum
+    set validated to AppSsg.cache_validate(sealed)
+    expect validated.ok to be yes
+    expect validated.status to be "ok"
+    set tampered to AppSsg.cache_seal(cache)
+    set tampered.entries to []
+    set tampered_check to AppSsg.cache_validate(tampered)
+    expect tampered_check.ok to be no
+    expect tampered_check.status to be "checksum"
+    expect AppSsg.cache_validate(nothing).ok to be no
+    set wrong_version to AppSsg.cache_validate({version: 999, entries: [], artifacts: [], sources: []})
+    expect wrong_version.ok to be no
+    expect wrong_version.status to be "version"
+    set malformed to AppSsg.cache_validate({version: 1, entries: [], artifacts: [], sources: [], checksum: 7})
+    expect malformed.ok to be no
+    expect malformed.status to be "checksum"
+end
+test "cache save keeps a backup and recovery repairs a corrupt primary"
+    import AppSsg
+    set path to "tests/fixtures/public/.hardening-cache.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first_cache to AppSsg.empty_cache(nothing)
+    set first_cache.entries to [{source: "a.md", fingerprint: "one", output_hash: "h1"}]
+    set first_save to AppSsg.cache_save_with_backup(path, first_cache)
+    expect first_save.ok to be yes
+    expect files.exists(path) to be yes
+    expect files.exists(backup) to be no
+    set second_cache to AppSsg.empty_cache(nothing)
+    set second_cache.entries to [{source: "a.md", fingerprint: "two", output_hash: "h2"}]
+    set second_save to AppSsg.cache_save_with_backup(path, second_cache)
+    expect second_save.ok to be yes
+    expect files.exists(backup) to be yes
+    set backup_loaded to AppSsg.cache_load(backup)
+    expect backup_loaded.status to be "ok"
+    expect AppSsg.cache_find(backup_loaded.cache, "a.md").fingerprint to be "one"
+    files.write(path, "{broken cache")
+    set corrupt to AppSsg.cache_load(path)
+    expect corrupt.status to be "invalid"
+    set recovered to AppSsg.cache_load_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "backup"
+    expect AppSsg.cache_find(recovered.cache, "a.md").fingerprint to be "one"
+    set repaired to AppSsg.cache_save_with_backup(path, recovered.cache)
+    expect repaired.ok to be yes
+    set primary_again to AppSsg.cache_load(path)
+    expect primary_again.status to be "ok"
+    expect AppSsg.cache_find(primary_again.cache, "a.md").fingerprint to be "one"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache load reports missing empty version and checksum states"
+    import AppSsg
+    set path to "tests/fixtures/public/.hardening-status-cache.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set missing to AppSsg.cache_load(path)
+    expect missing.status to be "missing"
+    expect length(missing.cache.entries) to be 0
+    files.write(path, "")
+    expect AppSsg.cache_load(path).status to be "empty"
+    files.write(path, "not json")
+    set invalid to AppSsg.cache_load(path)
+    expect invalid.status to be "invalid"
+    expect contains(invalid.message, "Ignoring invalid cache") to be yes
+    files.write(path, "{\"version\": 2, \"entries\": [], \"artifacts\": [], \"sources\": []}")
+    expect AppSsg.cache_load(path).status to be "version"
+    files.write(path, "{\"version\": 1, \"entries\": [], \"artifacts\": [], \"sources\": [], \"checksum\": \"deadbeef\"}")
+    set bad_checksum to AppSsg.cache_load(path)
+    expect bad_checksum.status to be "checksum"
+    expect length(bad_checksum.cache.entries) to be 0
+    set no_backup to AppSsg.cache_load_with_recovery(path)
+    expect no_backup.recovered to be no
+    expect no_backup.status to be "checksum"
+    files.delete(path)
+end
+test "locks guard a build and recover stale or malformed lock files"
+    import AppSsg
+    set lock_path to "tests/fixtures/public/.hardening.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set missing to AppSsg.lock_status(lock_path)
+    expect missing.held to be no
+    expect missing.stale to be no
+    set pid to AppSsg.current_pid()
+    expect pid > 0 to be yes
+    set session to AppSsg.lock_session()
+    set acquired to AppSsg.acquire_lock(lock_path, pid, session)
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    expect acquired.stale to be no
+    set held to AppSsg.lock_status(lock_path)
+    expect held.held to be yes
+    expect held.stale to be no
+    set conflict to AppSsg.acquire_lock(lock_path, pid + 1, "other")
+    expect conflict.ok to be no
+    expect contains(conflict.message, "already running") to be yes
+    set wrong_release to AppSsg.release_lock(lock_path, pid + 1)
+    expect wrong_release.ok to be no
+    expect AppSsg.release_lock(lock_path, pid).ok to be yes
+    expect files.exists(lock_path) to be no
+    files.write(lock_path, json.stringify({pid: 0, session: "old", epoch: time.now().seconds - 10000, app: "app-ssg", version: "0.1.0"}))
+    set stale_status to AppSsg.lock_status(lock_path)
+    expect stale_status.held to be no
+    expect stale_status.stale to be yes
+    set stale_acquire to AppSsg.acquire_lock(lock_path, pid, "fresh")
+    expect stale_acquire.ok to be yes
+    expect stale_acquire.stale to be yes
+    expect AppSsg.release_lock(lock_path, pid).ok to be yes
+    files.write(lock_path, json.stringify({pid: 0, session: "recent", epoch: time.now().seconds, app: "app-ssg", version: "0.1.0"}))
+    expect AppSsg.lock_status(lock_path).held to be yes
+    expect AppSsg.acquire_lock(lock_path, pid, "blocked").ok to be no
+    files.write(lock_path, "not a lock")
+    expect AppSsg.lock_status(lock_path).stale to be yes
+    set malformed_acquire to AppSsg.acquire_lock(lock_path, pid, "recovered")
+    expect malformed_acquire.ok to be yes
+    expect malformed_acquire.stale to be yes
+    expect AppSsg.release_lock(lock_path, pid).ok to be yes
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+end
+test "build with a lock releases it and refuses a live competing lock"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to output_dir + "/.hardening-build-cache.json"
+    set lock_path to output_dir + "/.hardening-build.lock"
+    for each candidate in [cache_path, cache_path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(lock_path, json.stringify({pid: 1, session: "other", epoch: time.now().seconds, app: "app-ssg", version: "0.1.0"}))
+    set blocked to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: cache_path, lock: yes, lock_path: lock_path})
+    expect blocked.ok to be no
+    expect contains(blocked.message, "already running") to be yes
+    files.delete(lock_path)
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: cache_path, lock: yes, lock_path: lock_path})
+    expect built.ok to be yes
+    expect built.lock_path to be lock_path
+    expect built.lock_stale to be no
+    expect files.exists(lock_path) to be no
+    expect files.exists(cache_path) to be yes
+    for each artifact in built.outputs
+        if files.exists(artifact) then
+            files.delete(artifact)
+        end
+    end
+    for each candidate in [cache_path, cache_path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "clean removes generated files protects content and supports dry runs"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to output_dir + "/.hardening-clean-cache.json"
+    set options to {content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: cache_path, feed: yes, sitemap: yes, base_url: "https://example.com"}
+    set built to AppSsg.build_site(options)
+    expect built.ok to be yes
+    expect files.exists(cache_path) to be yes
+    expect files.exists(output_dir + "/feed.xml") to be yes
+    set dry to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, cache_path: cache_path, write: no})
+    expect dry.ok to be yes
+    expect contains(dry.message, "Would clean") to be yes
+    expect files.exists(cache_path) to be yes
+    set cleaned to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, cache_path: cache_path, write: yes})
+    expect cleaned.ok to be yes
+    expect contains(cleaned.message, "Cleaned") to be yes
+    expect files.exists(cache_path) to be no
+    expect files.exists(output_dir + "/feed.xml") to be no
+    expect files.exists(output_dir + "/sitemap.xml") to be no
+    expect files.exists(output_dir + "/about.html") to be no
+    set refused to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/content", cache_path: cache_path, write: yes})
+    expect refused.ok to be no
+    expect contains(refused.message, "Refusing to clean") to be yes
+    for each candidate in [cache_path, cache_path + ".bak", cache_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cli exposes version equals syntax clean and descriptive errors"
+    import AppSsg
+    set version to AppSsg.run_command(["version"])
+    expect version.ok to be yes
+    expect contains(version.output, "app-ssg") to be yes
+    expect contains(version.output, "0.1.0") to be yes
+    expect AppSsg.run_command(["--version"]).ok to be yes
+    set help to AppSsg.run_command(["help"])
+    expect contains(help.output, "clean") to be yes
+    expect contains(help.output, "version") to be yes
+    expect contains(help.output, "--lock") to be yes
+    set equals to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run"])
+    expect equals.ok to be yes
+    expect contains(equals.output, "Built") to be yes
+    set missing_value to AppSsg.run_command(["build", "--content"])
+    expect missing_value.ok to be no
+    set bad_number to AppSsg.run_command(["build", "--feed-limit=abc", "--dry-run"])
+    expect bad_number.ok to be no
+    expect contains(bad_number.message, "Invalid numeric value") to be yes
+    set unknown to AppSsg.run_command(["build", "--nope=1"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown build option") to be yes
+    set cleaned to AppSsg.run_command(["clean", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--cache-file=tests/fixtures/public/.hardening-cli-cache.json", "--dry-run"])
+    expect cleaned.ok to be yes
+    expect contains(cleaned.output, "Would clean") to be yes
+    expect AppSsg.run_command(["render", "tests/fixtures/content/index.md", "--layout=none"]).ok to be yes
+end
+test "unsafe page and artifact output paths are rejected"
+    import AppSsg
+    set path to "tests/fixtures/content/traversal-temp.md"
+    files.write(path, "---\ntitle: Escape\noutput: ../escape.html\n---\n# Escape\n")
+    set escaped to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no})
+    expect escaped.ok to be no
+    expect contains(join(escaped.errors, ","), "Unsafe page output path") to be yes
+    files.write(path, "---\ntitle: Escape\noutput: /tmp/escape.html\n---\n# Escape\n")
+    set absolute to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no})
+    expect absolute.ok to be no
+    expect contains(join(absolute.errors, ","), "Unsafe page output path") to be yes
+    files.delete(path)
+    set unsafe_feed to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no, feed: "../feed.xml", base_url: "https://example.com"})
+    expect unsafe_feed.ok to be no
+    expect contains(join(unsafe_feed.errors, ","), "Unsafe feed output path") to be yes
+    set unsafe_sitemap to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no, sitemap: "../../sitemap.xml", base_url: "https://example.com"})
+    expect unsafe_sitemap.ok to be no
+    expect contains(join(unsafe_sitemap.errors, ","), "Unsafe sitemap output path") to be yes
+    expect AppSsg.output_path_safe("../x") to be no
+    expect AppSsg.output_path_safe("/x") to be no
+    expect AppSsg.output_path_safe("nested/x.html") to be yes
+end
+test "lenient builds keep good pages when one source is malformed"
+    import AppSsg
+    set path to "tests/fixtures/content/lenient-temp.md"
+    files.write(path, "---\nnot a key value\n---\nBody\n")
+    set strict to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no})
+    expect strict.ok to be no
+    expect length(strict.pages) to be 0
+    set lenient to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", layout_source: "", write: no, drafts: no, lenient: yes})
+    expect lenient.ok to be no
+    expect contains(join(lenient.errors, ","), "Invalid frontmatter") to be yes
+    expect length(lenient.pages) > 0 to be yes
+    files.delete(path)
+end
+test "atomic writes succeed and fail cleanly for missing directories"
+    import AppSsg
+    set path to "tests/fixtures/public/.atomic-temp.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set written to AppSsg.write_file_atomic(path, "hello\n")
+    expect written.ok to be yes
+    expect files.read(path) to be "hello\n"
+    set missing to AppSsg.write_file_atomic("tests/fixtures/missing-dir/atomic.txt", "x")
+    expect missing.ok to be no
+    expect contains(missing.message, "Output directory does not exist") to be yes
+    expect AppSsg.same_path(path, path) to be yes
+    expect AppSsg.same_path(path, "tests/fixtures/public/../public/.atomic-temp.txt") to be yes
+    expect AppSsg.path_within(path, "tests/fixtures/public") to be yes
+    expect AppSsg.path_within("tests/fixtures/content/index.md", "tests/fixtures/public") to be no
+    files.delete(path)
+end
+test "cache lock path supports defaults and custom locations"
+    import AppSsg
+    set default_lock to AppSsg.cache_lock_path({output_dir: "tests/fixtures/public", cache: yes})
+    expect default_lock to be "tests/fixtures/public/.ssg-cache.json.lock"
+    set custom_lock to AppSsg.cache_lock_path({output_dir: "tests/fixtures/public", cache: yes, cache_path: "tests/fixtures/public/.custom.json", lock_path: "tests/fixtures/public/.custom.lock"})
+    expect custom_lock to be "tests/fixtures/public/.custom.lock"
+    expect AppSsg.cache_backup_path("tests/fixtures/public/.custom.json") to be "tests/fixtures/public/.custom.json.bak"
+    expect AppSsg.cache_validate({version: 1, entries: [], artifacts: [], sources: []}).ok to be yes
+end
