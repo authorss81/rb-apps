@@ -1,0 +1,548 @@
+test "persistence: atomic document writes, hashes and verification"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s3_atomic.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set source to "# Hello\n\nBody.\n"
+    set saved to MarkdownStore.save_document(path, source)
+    expect saved.ok to be yes
+    expect files.exists(path) to be yes
+    set loaded to MarkdownStore.load_document(path)
+    expect loaded.ok to be yes
+    expect loaded.text is source to be yes
+    expect loaded.hash to be MarkdownStore.document_hash(source)
+    expect starts_with(loaded.hash, "sha256:") to be yes
+    expect length(loaded.hash) to be 71
+    expect MarkdownStore.hash_format_ok(loaded.hash) to be yes
+    expect MarkdownStore.hash_format_ok("md5:abc") to be no
+    expect MarkdownStore.hash_format_ok("sha256:" + text.pad("", 63, "a")) to be no
+    expect MarkdownStore.hash_format_ok("sha256:" + text.pad("", 64, "A")) to be no
+    expect MarkdownStore.hash_format_ok(nothing) to be no
+    set checked to MarkdownStore.verify_document(path)
+    expect checked.ok to be yes
+    expect checked.blocks to be 2
+    expect checked.headings to be 1
+    expect checked.bytes to be length(bytes.from_text(source))
+    expect checked.hash to be loaded.hash
+    expect MarkdownStore.save_document("", "x").ok to be no
+    expect MarkdownStore.save_document("tests", "x").ok to be no
+    files.delete(path)
+end
+
+test "persistence: checked saves detect external edits and never write on conflict"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s3_checked.md"
+    set missing_path to "tests/.markdown_ide_s3_checked_missing.md"
+    for each candidate in [path, missing_path, missing_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "one").ok to be yes
+    set expected to MarkdownStore.load_document(path).hash
+    set accepted to MarkdownStore.save_document_checked(path, "two", expected)
+    expect accepted.ok to be yes
+    expect accepted.conflict to be no
+    expect MarkdownStore.load_document(path).text to be "two"
+    files.write(path, "external")
+    set conflict to MarkdownStore.save_document_checked(path, "three", expected)
+    expect conflict.ok to be no
+    expect conflict.conflict to be yes
+    expect contains(conflict.error, "changed since it was loaded") to be yes
+    expect MarkdownStore.load_document(path).text to be "external"
+    set missing to MarkdownStore.save_document_checked(missing_path, "x", expected)
+    expect missing.ok to be no
+    expect missing.conflict to be yes
+    expect files.exists(missing_path) to be no
+    set unchecked to MarkdownStore.save_document_checked(path, "four", nothing)
+    expect unchecked.ok to be yes
+    expect MarkdownStore.load_document(path).text to be "four"
+    files.delete(path)
+end
+
+test "persistence: backups restore a missing primary and expose the backup hash"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s3_recovery.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "first").ok to be yes
+    set backed to MarkdownStore.backup_document(path)
+    expect backed.ok to be yes
+    expect backed.path to be backup
+    expect MarkdownStore.load_document(backup).text to be "first"
+    expect MarkdownStore.save_document(path, "second").ok to be yes
+    set healthy to MarkdownStore.load_document_with_recovery(path)
+    expect healthy.ok to be yes
+    expect healthy.recovered to be no
+    expect healthy.source to be "primary"
+    expect healthy.text to be "second"
+    files.delete(path)
+    set recovered to MarkdownStore.load_document_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "backup"
+    expect recovered.text to be "first"
+    expect recovered.hash to be MarkdownStore.document_hash("first")
+    expect files.exists(path) to be yes
+    expect MarkdownStore.load_document(path).text to be "first"
+    files.delete(path)
+    files.delete(backup)
+end
+
+test "persistence: unsafe paths are rejected and quarantine preserves bytes"
+    import MarkdownStore
+    set missing to "tests/.markdown_ide_s3_absent.md"
+    if files.exists(missing) then
+        files.delete(missing)
+    end
+    set no_source to MarkdownStore.backup_document(missing)
+    expect no_source.ok to be yes
+    expect no_source.path to be ""
+    expect MarkdownStore.backup_document("tests").ok to be no
+    expect MarkdownStore.backup_document("/dev/null").ok to be no
+    expect MarkdownStore.load_document(missing).kind to be "missing"
+    expect MarkdownStore.load_document("tests").kind to be "io"
+    expect MarkdownStore.load_document("").kind to be "missing"
+    set path to "tests/.markdown_ide_s3_quarantine.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "corrupt")
+    set quarantined to MarkdownStore.quarantine_file(path, ".corrupt")
+    expect quarantined is not "" to be yes
+    expect files.exists(path) to be no
+    expect files.exists(quarantined) to be yes
+    expect files.read(quarantined) to be "corrupt"
+    files.delete(quarantined)
+end
+
+test "concurrency: lock tokens, stale reclaim and live-owner refusal"
+    import MarkdownStore
+    set lock_path to "tests/.markdown_ide_s3_lock.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to MarkdownStore.current_pid()
+    expect pid > 0 to be yes
+    set acquired to MarkdownStore.acquire_lock(lock_path, pid, "one")
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    expect acquired.stale to be no
+    expect files.exists(lock_path) to be yes
+    set wrong to MarkdownStore.release_lock_token(lock_path, pid, "two")
+    expect wrong.ok to be no
+    expect contains(wrong.error, "session") to be yes
+    expect files.exists(lock_path) to be yes
+    set right to MarkdownStore.release_lock_token(lock_path, pid, "one")
+    expect right.ok to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownStore.release_lock_token(lock_path, pid, "one").ok to be yes
+    files.write(lock_path, json.stringify({app: "markdown_ide", pid: 999999, session: "dead", epoch: 1}) + "\n")
+    expect MarkdownStore.lock_stale(lock_path) to be yes
+    set stale to MarkdownStore.acquire_lock(lock_path, pid, "mine")
+    expect stale.ok to be yes
+    expect stale.stale to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "mine").ok to be yes
+    if MarkdownStore.pid_alive(1) then
+        files.write(lock_path, json.stringify({app: "markdown_ide", pid: 1, session: "other", epoch: time.now().seconds}) + "\n")
+        set refused to MarkdownStore.acquire_lock(lock_path, pid, "mine")
+        expect refused.ok to be no
+        expect contains(refused.error, "already using") to be yes
+        files.delete(lock_path)
+    end
+    expect files.exists(lock_path) to be no
+end
+
+test "concurrency: locked saves honor expected hashes and always release"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s3_locked.md"
+    set backup to path + ".bak"
+    set lock_path to MarkdownStore.default_lock_path(path)
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "one").ok to be yes
+    set expected to MarkdownStore.load_document(path).hash
+    set accepted to MarkdownStore.save_document_locked(path, "two", {expected_hash: expected})
+    expect accepted.ok to be yes
+    expect accepted.locked to be yes
+    expect accepted.released to be yes
+    expect accepted.conflict to be no
+    expect files.exists(lock_path) to be no
+    expect MarkdownStore.load_document(path).text to be "two"
+    set refused to MarkdownStore.save_document_locked(path, "three", {expected_hash: expected})
+    expect refused.ok to be no
+    expect refused.conflict to be yes
+    expect refused.released to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownStore.load_document(path).text to be "two"
+    set missing_path to "tests/.markdown_ide_s3_locked_missing.md"
+    if files.exists(missing_path) then
+        files.delete(missing_path)
+    end
+    set missing to MarkdownStore.save_document_locked(missing_path, "x", {expected_hash: expected})
+    expect missing.ok to be no
+    expect missing.conflict to be yes
+    expect files.exists(missing_path) to be no
+    set backed to MarkdownStore.save_document_locked(path, "four", {backup: yes})
+    expect backed.ok to be yes
+    expect backed.backup to be backup
+    expect backed.released to be yes
+    expect MarkdownStore.load_document(backup).text to be "two"
+    expect MarkdownStore.load_document(path).text to be "four"
+    expect files.exists(lock_path) to be no
+    files.delete(path)
+    files.delete(backup)
+end
+
+test "session: round trip preserves text, cursor and dirty state"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.markdown_ide_s3_session.json"
+    set backup to session_path + ".bak"
+    set lock_path to session_path + ".lock"
+    for each candidate in [session_path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to MarkdownEditor.new_editor("# Title\n\nbody\n", "tests/.markdown_ide_s3_doc.md")
+    set state to MarkdownEditor.goto_position(state, 3, 2)
+    set state to MarkdownEditor.insert_text(state, "X")
+    set saved to MarkdownStore.save_session(state, session_path)
+    expect saved.ok to be yes
+    expect files.exists(session_path) to be yes
+    set loaded to MarkdownStore.load_session(session_path)
+    expect loaded.ok to be yes
+    expect loaded.state.path to be state.path
+    expect loaded.state.cursor_line to be state.cursor_line
+    expect loaded.state.cursor_col to be state.cursor_col
+    expect loaded.state.dirty to be yes
+    expect MarkdownEditor.text_of(loaded.state) to be MarkdownEditor.text_of(state)
+    expect loaded.integrity to be MarkdownStore.session_integrity(MarkdownStore.session_core(state))
+    expect MarkdownStore.save_session(state, "tests").ok to be no
+    expect MarkdownStore.load_session("tests").kind to be "io"
+    expect MarkdownStore.load_session("tests/.markdown_ide_s3_absent.json").kind to be "missing"
+    files.delete(session_path)
+end
+
+test "session: malformed, versioned and tampered sessions are rejected"
+    import MarkdownStore
+    set session_path to "tests/.markdown_ide_s3_tamper.json"
+    if files.exists(session_path) then
+        files.delete(session_path)
+    end
+    files.write(session_path, "{not json")
+    set malformed to MarkdownStore.load_session(session_path)
+    expect malformed.ok to be no
+    expect malformed.kind to be "parse"
+    files.write(session_path, json.stringify({format: "other", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: "sha256:" + text.pad("", 64, "a")}))
+    expect MarkdownStore.load_session(session_path).kind to be "schema"
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 99, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: "sha256:" + text.pad("", 64, "a")}))
+    expect MarkdownStore.load_session(session_path).kind to be "version"
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: "sha256:deadbeef"}))
+    set malformed_hash to MarkdownStore.load_session(session_path)
+    expect malformed_hash.kind to be "integrity"
+    expect contains(malformed_hash.error, "malformed") to be yes
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: "sha256:" + text.pad("", 64, "a")}))
+    set mismatch to MarkdownStore.load_session(session_path)
+    expect mismatch.kind to be "integrity"
+    expect contains(mismatch.error, "does not match") to be yes
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: -1, cursor_col: 0, dirty: no, text: "x", integrity: "sha256:" + text.pad("", 64, "a")}))
+    expect MarkdownStore.load_session(session_path).kind to be "schema"
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: "maybe", text: "x", integrity: "sha256:" + text.pad("", 64, "a")}))
+    expect MarkdownStore.load_session(session_path).kind to be "schema"
+    files.delete(session_path)
+end
+
+test "session: recovery restores backups, quarantines corrupt primaries and handles missing files"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.markdown_ide_s3_recover_session.json"
+    set backup to session_path + ".bak"
+    set lock_path to session_path + ".lock"
+    for each candidate in [session_path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first to MarkdownEditor.new_editor("first session", "doc.md")
+    expect MarkdownStore.save_session_with_backup(first, session_path).ok to be yes
+    set second to MarkdownEditor.new_editor("second session", "doc.md")
+    set saved_second to MarkdownStore.save_session_with_backup(second, session_path)
+    expect saved_second.ok to be yes
+    expect saved_second.backup to be backup
+    expect MarkdownEditor.text_of(MarkdownStore.load_session(backup).state) to be "first session"
+    expect MarkdownEditor.text_of(MarkdownStore.load_session(session_path).state) to be "second session"
+    files.write(session_path, "not a session")
+    set recovered to MarkdownStore.load_session_with_recovery(session_path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "backup"
+    expect MarkdownEditor.text_of(recovered.state) to be "first session"
+    expect recovered.quarantine is not "" to be yes
+    expect files.exists(recovered.quarantine) to be yes
+    expect MarkdownEditor.text_of(MarkdownStore.load_session(session_path).state) to be "first session"
+    files.delete(session_path)
+    set missing to MarkdownStore.load_session_with_recovery(session_path)
+    expect missing.ok to be yes
+    expect missing.recovered to be yes
+    expect MarkdownEditor.text_of(missing.state) to be "first session"
+    expect files.exists(session_path) to be yes
+    set orphan to "tests/.markdown_ide_s3_orphan_session.json"
+    if files.exists(orphan) then
+        files.delete(orphan)
+    end
+    files.write(orphan, "not a session")
+    set orphaned to MarkdownStore.load_session_with_recovery(orphan)
+    expect orphaned.ok to be no
+    expect orphaned.quarantine is not "" to be yes
+    expect files.exists(orphan) to be no
+    if files.exists(orphaned.quarantine) then
+        files.delete(orphaned.quarantine)
+    end
+    for each candidate in [session_path, backup, lock_path, recovered.quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "session: locked saves detect expected integrity and always release"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.markdown_ide_s3_locked_session.json"
+    set backup to session_path + ".bak"
+    set lock_path to session_path + ".lock"
+    for each candidate in [session_path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first to MarkdownEditor.new_editor("one", "doc.md")
+    expect MarkdownStore.save_session_locked(first, session_path, {backup: yes}).ok to be yes
+    set expected to MarkdownStore.load_session(session_path).integrity
+    set second to MarkdownEditor.new_editor("two", "doc.md")
+    set accepted to MarkdownStore.save_session_locked(second, session_path, {expected_integrity: expected, backup: yes})
+    expect accepted.ok to be yes
+    expect accepted.conflict to be no
+    expect accepted.released to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownEditor.text_of(MarkdownStore.load_session(session_path).state) to be "two"
+    set third to MarkdownEditor.new_editor("three", "doc.md")
+    set refused to MarkdownStore.save_session_locked(third, session_path, {expected_integrity: expected})
+    expect refused.ok to be no
+    expect refused.conflict to be yes
+    expect refused.released to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownEditor.text_of(MarkdownStore.load_session(session_path).state) to be "two"
+    set cleared to MarkdownStore.clear_session(session_path)
+    expect cleared.ok to be yes
+    expect cleared.removed to be 2
+    expect files.exists(session_path) to be no
+    expect files.exists(backup) to be no
+end
+
+test "cli: verify, hash, backup, get-line, append and recover flags"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s3_cli.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Demo"]).ok to be yes
+    set verified to MarkdownIde.run(["--verify", path])
+    expect verified.ok to be yes
+    expect contains(verified.output, "lines") to be yes
+    expect contains(verified.output, "blocks") to be yes
+    expect contains(verified.output, "headings") to be yes
+    expect contains(verified.output, "sha256:") to be yes
+    set hashed to MarkdownIde.run(["--hash", path])
+    expect hashed.ok to be yes
+    expect hashed.output to be MarkdownStore.load_document(path).hash
+    set backed to MarkdownIde.run(["--backup", path])
+    expect backed.ok to be yes
+    expect files.exists(backup) to be yes
+    expect MarkdownIde.run(["--append", path, "tail"]).ok to be yes
+    expect contains(MarkdownStore.load_document(path).text, "tail") to be yes
+    set line to MarkdownIde.run(["--get-line", path, "1"])
+    expect line.ok to be yes
+    expect line.output to be "# Demo"
+    set no_recovery to MarkdownIde.run(["--recover", path])
+    expect no_recovery.ok to be yes
+    expect contains(no_recovery.output, "No recovery needed") to be yes
+    files.delete(path)
+    set recovered to MarkdownIde.run(["--recover", path])
+    expect recovered.ok to be yes
+    expect contains(recovered.output, "Recovered") to be yes
+    expect MarkdownStore.load_document(path).text to be "# Demo\n"
+    expect MarkdownIde.run(["--verify"]).ok to be no
+    expect MarkdownIde.run(["--hash", "tests/.markdown_ide_s3_cli_absent.md"]).ok to be no
+    expect MarkdownIde.run(["--backup", "tests/.markdown_ide_s3_cli_absent.md"]).ok to be no
+    expect MarkdownIde.run(["--recover", "tests/.markdown_ide_s3_cli_absent.md"]).ok to be no
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "cli: session save and load flags round trip"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s3_cli_session.md"
+    set session_path to "tests/.markdown_ide_s3_cli_session.json"
+    set default_session to path + ".session.json"
+    for each candidate in [path, session_path, session_path + ".bak", session_path + ".lock", default_session, default_session + ".bak", default_session + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Session"]).ok to be yes
+    set saved to MarkdownIde.run(["--session-save", path, session_path])
+    expect saved.ok to be yes
+    expect files.exists(session_path) to be yes
+    set loaded to MarkdownStore.load_session(session_path)
+    expect loaded.ok to be yes
+    expect contains(MarkdownStore.session_core(loaded.state).text, "# Session") to be yes
+    set shown to MarkdownIde.run(["--session-load", session_path])
+    expect shown.ok to be yes
+    expect contains(shown.output, "SESSION " + session_path) to be yes
+    expect contains(shown.output, "# Session") to be yes
+    expect contains(shown.output, "HTML PREVIEW") to be yes
+    set defaulted to MarkdownIde.run(["--session-save", path])
+    expect defaulted.ok to be yes
+    expect files.exists(default_session) to be yes
+    expect MarkdownIde.run(["--session-load", "tests/.markdown_ide_s3_absent_session.json"]).ok to be no
+    for each candidate in [path, session_path, session_path + ".bak", session_path + ".lock", default_session, default_session + ".bak", default_session + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "cli: line input validation and end-of-options handling"
+    import MarkdownIde
+    set path to "tests/.markdown_ide_s3_cli_validation.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Valid"]).ok to be yes
+    set zero_line to MarkdownIde.run(["--set-line", path, "0", "x"])
+    expect zero_line.ok to be no
+    expect contains(zero_line.message, "at least 1") to be yes
+    set large_line to MarkdownIde.run(["--set-line", path, "99", "x"])
+    expect large_line.ok to be no
+    expect contains(large_line.message, "out of range") to be yes
+    set zero_column to MarkdownIde.run(["--insert", path, "1", "0", "x"])
+    expect zero_column.ok to be no
+    expect contains(zero_column.message, "at least 1") to be yes
+    set large_column to MarkdownIde.run(["--insert", path, "1", "99", "x"])
+    expect large_column.ok to be no
+    expect contains(large_column.message, "out of range") to be yes
+    set absent_line to MarkdownIde.run(["--get-line", path, "99"])
+    expect absent_line.ok to be no
+    expect contains(absent_line.message, "out of range") to be yes
+    set bad_number to MarkdownIde.run(["--get-line", path, "abc"])
+    expect bad_number.ok to be no
+    expect contains(bad_number.message, "whole number") to be yes
+    set no_path to MarkdownIde.run(["--get-line", path])
+    expect no_path.ok to be no
+    set init_existing to MarkdownIde.run(["--init", path, "Again"])
+    expect init_existing.ok to be no
+    expect contains(init_existing.message, "already exists") to be yes
+    set opened to MarkdownIde.run(["--", path])
+    expect opened.ok to be yes
+    expect opened.interactive to be yes
+    expect opened.state.path to be path
+    expect MarkdownIde.run(["--"]).ok to be no
+    set unknown to MarkdownIde.run(["--not-a-real-flag"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown option") to be yes
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "parser and renderer: CRLF, unclosed fences, unicode slugs and escaping"
+    import MarkdownParser
+    import MarkdownHtml
+    import MarkdownInline
+    set document to MarkdownParser.parse("Title\r\n=====\r\n\r\nText\rmore\r\n\r\n```rb\r\nunclosed")
+    expect length(document.blocks) to be 3
+    expect document.blocks[0].type to be "heading"
+    expect document.blocks[0].level to be 1
+    expect document.blocks[0].text to be "Title"
+    expect document.blocks[1].type to be "paragraph"
+    expect document.blocks[1].text to be "Text more"
+    expect document.blocks[2].type to be "code"
+    expect document.blocks[2].language to be "rb"
+    expect document.blocks[2].text to be "unclosed"
+    expect document.blocks[2].closed to be no
+    set empty to MarkdownParser.parse("")
+    expect length(empty.blocks) to be 0
+    expect length(empty.outline) to be 0
+    expect empty.line_count to be 0
+    set unicode to MarkdownParser.parse("# Café 日本\n\n## Café 日本\n")
+    expect length(unicode.outline) to be 2
+    expect unicode.outline[0].slug to be "caf"
+    expect unicode.outline[1].slug to be "caf-2"
+    set escaped to MarkdownHtml.render_fragment("<script>alert(1)</script>")
+    expect contains(escaped, "&lt;script&gt;") to be yes
+    expect contains(escaped, "<script>") to be no
+    set broken to MarkdownInline.parse("[broken")
+    expect MarkdownInline.render(broken) to be "[broken"
+end
+
+test "editor: cursor clamping, multiline insert and single-line delete edges"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("one\ntwo\nthree", nothing)
+    set state to MarkdownEditor.goto_position(state, 99, 99)
+    expect state.cursor_line to be 2
+    expect state.cursor_col to be 5
+    set state to MarkdownEditor.goto_position(state, -5, -5)
+    expect state.cursor_line to be 0
+    expect state.cursor_col to be 0
+    set state to MarkdownEditor.new_editor("alpha\nbeta", nothing)
+    set state to MarkdownEditor.goto_position(state, 2, 2)
+    set state to MarkdownEditor.insert_text(state, "XY\nZ")
+    expect MarkdownEditor.text_of(state) to be "alpha\nbXY\nZeta"
+    expect state.cursor_line to be 2
+    expect state.cursor_col to be 1
+    set state to MarkdownEditor.backspace(state)
+    expect MarkdownEditor.text_of(state) to be "alpha\nbXY\neta"
+    expect state.cursor_col to be 0
+    set state to MarkdownEditor.move_left(state)
+    expect state.cursor_line to be 1
+    expect state.cursor_col to be 3
+    set state to MarkdownEditor.new_editor("only", nothing)
+    set state to MarkdownEditor.delete_line(state)
+    expect MarkdownEditor.text_of(state) to be ""
+    expect MarkdownEditor.line_count(state) to be 1
+    expect state.dirty to be yes
+    set state to MarkdownEditor.new_editor("a bb\nccc", nothing)
+    expect MarkdownEditor.character_count(state) to be 7
+    expect MarkdownEditor.word_count(state) to be 3
+    set state to MarkdownEditor.replace_text(state, "x\r\ny\r\n")
+    expect MarkdownEditor.text_of(state) to be "x\ny"
+end

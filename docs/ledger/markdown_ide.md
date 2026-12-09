@@ -1,0 +1,17 @@
+# markdown_ide findings ledger
+
+This file records markdown_ide-specific `[BLOCKED_BY_CORE]` items. The shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by the markdown_ide slice.
+
+| ID | Status | Target | Summary |
+|---|---|---|---|
+| MDI-001 | [BLOCKED_BY_CORE] | markdown_ide / stdlib files | No `fsync`, `fdatasync`, or explicit flush API exists. Document, backup, session, quarantine, and lock writes use a unique temporary sibling followed by an atomic rename, so an interrupted process leaves the previous file intact, but the rename cannot be forced to stable storage before success; power-loss durability depends on the operating system writeback policy. |
+| MDI-002 | [BLOCKED_BY_CORE] | markdown_ide / core concurrency | No file-locking, advisory-lock, or atomic exclusive-create API exists. `acquire_lock` uses a cooperative `<file>.lock` containing the PID, session token, and epoch and reclaims locks whose owner is dead or whose epoch is older than `LOCK_STALE_SECONDS`; two processes can still race between the stale check and the atomic rename. |
+| MDI-003 | [BLOCKED_BY_CORE] | markdown_ide / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI validates flags, paths, options, and persistence conflicts and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so scripts must inspect stderr or call `run_cli` and check `ok`. |
+| MDI-004 | [BLOCKED_BY_CORE] | markdown_ide / stdlib files | No `lstat`, `readlink`, `realpath`, inode, or hardlink-identity API is exposed. The CLI rejects lexical aliases by normalized path comparison, but a symlink or hardlink that names the same document, backup, session, or lock remains undetectable. |
+| MDI-005 | [BLOCKED_BY_CORE] | markdown_ide / stdlib files | No `stat`, file-type, or modification-time API exists. Documents and sessions reject directories and known special trees (`/dev`, `/proc`, `/sys`) and cap payloads after reading, but an arbitrary FIFO outside those trees is indistinguishable from a regular file and `files.read` blocks until a writer appears. Lock staleness uses the recorded epoch and PID liveness instead of lock mtime. |
+| MDI-006 | [BLOCKED_BY_CORE] | markdown_ide / stdlib process | No portable process-id or process-liveness API is exposed. `current_pid()` reads Linux `/proc/self/stat` and returns `0` when `/proc` is unavailable, while lock staleness probes `/proc/<pid>`; on non-Linux hosts or restricted containers the lock degrades to a best-effort file. |
+| MDI-007 | [BLOCKED_BY_CORE] | markdown_ide / stdlib files | No directory-creation API exists (`files.mkdir` / `files.mkdir_all`). Document, backup, session, quarantine, and lock writes require their parent directory to exist; the CLI reports a descriptive `Error: ...` instead of creating nested folders. |
+| MDI-008 | [BLOCKED_BY_CORE] | markdown_ide / core modules | Module imports resolve `<Name>.rb` only, so a module whose canonical source is `<name>.rbl` cannot be imported directly (`import MarkdownStore` fails with `Cannot find module 'MarkdownStore'`). The slice keeps the implementation in `markdown_store.rbl` and adds a `MarkdownStore.rb` symlink so imports resolve while `rb test` still discovers the `.rbl` source. |
+| MDI-009 | [BLOCKED_BY_CORE] | markdown_ide / core stdin | Redblue exposes line-oriented `input()` but no raw or single-key terminal event API, so the live editor accepts command lines followed by Enter instead of reacting to individual keypresses or raw terminal events. |
