@@ -943,6 +943,10 @@ module AppRestic
             set og_value to og_options.force
         else if og_name is "metadata" then
             set og_value to og_options.metadata
+        else if og_name is "defer_delete" then
+            set og_value to og_options.defer_delete
+        else if og_name is "note" then
+            set og_value to og_options.note
         end
         if og_value is nothing then
             give back og_default
@@ -1032,18 +1036,28 @@ module AppRestic
             end
         end
         set li_bad_entry to no
+        set li_seen_chunks to []
         for each li_chunk in li_parsed.chunks
             if valid_chunk_record(li_chunk) is no then
                 set li_bad_entry to yes
+            else if list_contains(li_seen_chunks, li_chunk.id) then
+                set li_bad_entry to yes
+            else
+                set li_seen_chunks to push(li_seen_chunks, li_chunk.id)
             end
         end
+        set li_seen_packs to []
         for each li_pack in index_packs(li_parsed)
             if valid_pack_record(li_pack) is no then
                 set li_bad_entry to yes
+            else if list_contains(li_seen_packs, li_pack.id) then
+                set li_bad_entry to yes
+            else
+                set li_seen_packs to push(li_seen_packs, li_pack.id)
             end
         end
         if li_bad_entry is yes then
-            give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index contains an invalid chunk or pack entry."}
+            give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index contains an invalid chunk or pack entry (malformed or duplicate)."}
         end
         if is_text(li_repo.master_key) and length(li_repo.master_key) >= 2 then
             if li_parsed.mac is not index_mac(li_parsed, li_repo.master_key) then
@@ -1073,13 +1087,18 @@ module AppRestic
             end
         end
         set ls_bad_entry to no
+        set ls_seen to []
         for each ls_id in ls_parsed.ids
             if is_valid_id(ls_id) is no then
                 set ls_bad_entry to yes
+            else if list_contains(ls_seen, ls_id) then
+                set ls_bad_entry to yes
+            else
+                set ls_seen to push(ls_seen, ls_id)
             end
         end
         if ls_bad_entry is yes then
-            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list contains an invalid snapshot id."}
+            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list contains an invalid or duplicate snapshot id."}
         end
         if is_text(ls_repo.master_key) and length(ls_repo.master_key) >= 2 then
             if ls_parsed.mac is not snapshots_mac(ls_parsed.ids, ls_repo.master_key) then
@@ -1963,6 +1982,38 @@ module AppRestic
         give back lfr_deleted
     end
 
+    // Acquire a lock unless this process already owns it.  Mutating operations
+    // use this so direct API callers get real mutual exclusion, while callers
+    // that already hold the lock (for example the CLI) keep their outer lock.
+    to lock_enter(le_store, le_options)
+        set le_owner to to_text(option_get(le_options, "owner", current_owner()))
+        set le_inspected to lock_inspect(le_store, le_options)
+        if le_inspected.locked is yes and le_inspected.malformed is no then
+            if lock_is_mine(le_inspected.lock, le_owner) is yes then
+                set le_token to ""
+                if le_inspected.lock.token is not nothing then
+                    set le_token to to_text(le_inspected.lock.token)
+                end
+                give back {ok: yes, acquired: no, token: le_token, lock: le_inspected.lock, code: "", message: ""}
+            end
+        end
+        set le_acquired to lock_acquire(le_store, le_options)
+        if le_acquired.ok is no then
+            give back {ok: no, acquired: no, token: "", lock: le_acquired.lock, code: le_acquired.code, message: le_acquired.message}
+        end
+        give back {ok: yes, acquired: yes, token: le_acquired.token, lock: le_acquired.lock, code: "", message: ""}
+    end
+
+    to lock_leave(ll_store, ll_entry)
+        if ll_entry is nothing then
+            give back {ok: yes, code: "", message: ""}
+        end
+        if ll_entry.acquired is not yes then
+            give back {ok: yes, code: "", message: ""}
+        end
+        give back lock_release(ll_store, ll_entry.token)
+    end
+
     // ---- Source collection ------------------------------------------------
 
     to path_excluded(pe_path, pe_full, pe_patterns)
@@ -2127,10 +2178,25 @@ module AppRestic
         give back nothing
     end
 
-    to backup(bk_repo, bk_sources, bk_options)
-        set bk_lock to lock_guard(bk_repo.store, {owner: option_get(bk_options, "owner", current_owner()), stale_seconds: option_get(bk_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(bk_options, "force", no)})
-        if bk_lock.ok is no then
-            give back {ok: no, code: bk_lock.code, repo: bk_repo, snapshot: nothing, summary: nothing, lock: bk_lock.lock, errors: [bk_lock.message], message: bk_lock.message}
+    to backup_impl(bk_repo, bk_sources, bk_options)
+        set bk_disk_index to load_index(bk_repo)
+        if bk_disk_index.ok is no then
+            give back {ok: no, code: bk_disk_index.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_disk_index.message], message: bk_disk_index.message}
+        end
+        set bk_repo.index to bk_disk_index.index
+        set bk_disk_snapshots to load_snapshots(bk_repo)
+        if bk_disk_snapshots.ok is no then
+            give back {ok: no, code: bk_disk_snapshots.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_disk_snapshots.message], message: bk_disk_snapshots.message}
+        end
+        set bk_repo.snapshots to bk_disk_snapshots.snapshots
+        set bk_parent to option_get(bk_options, "parent", nothing)
+        if bk_parent is not nothing and bk_parent is not "" then
+            if is_valid_id(bk_parent) is no then
+                give back {ok: no, code: "invalid_parent", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Parent snapshot id is malformed: " + to_text(bk_parent)], message: "Parent snapshot id is malformed: " + to_text(bk_parent)}
+            end
+            if list_contains(bk_repo.snapshots.ids, bk_parent) is no then
+                give back {ok: no, code: "parent_missing", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Parent snapshot not found: " + to_text(bk_parent)], message: "Parent snapshot not found: " + to_text(bk_parent)}
+            end
         end
         set bk_collected to collect_source_files(bk_sources, option_get(bk_options, "excludes", []))
         if bk_collected.ok is no then
@@ -2359,6 +2425,87 @@ module AppRestic
         give back key_id_for(rkm_repo.master_key) is rkm_repo.config.key_id
     end
 
+    // Re-read and authenticate the config from the store instead of trusting
+    // the in-memory record.  This catches a config tampered after open.
+    to check_config(cc_repo)
+        set cc_read to store_get(cc_repo.store, CONFIG_KEY)
+        if cc_read.ok is no or cc_read.found is no then
+            give back {ok: no, code: "config_missing", errors: ["Repository config is missing or unreadable."]}
+        end
+        set cc_parsed to nothing
+        try
+            set cc_parsed to json.parse(cc_read.text)
+        catch cc_parse_error
+            give back {ok: no, code: "config_corrupt", errors: ["Repository config is not valid JSON."]}
+        end
+        if not is_record(cc_parsed) then
+            give back {ok: no, code: "config_corrupt", errors: ["Repository config is malformed."]}
+        end
+        set cc_errors to []
+        if is_text(cc_repo.master_key) and length(cc_repo.master_key) >= 2 then
+            if cc_parsed.mac is not config_mac(cc_parsed, cc_repo.master_key) then
+                append("cc_errors", "Repository config authentication code does not match its contents.")
+            end
+            if cc_parsed.key_id is not nothing and cc_parsed.key_id is not "" then
+                if key_id_for(cc_repo.master_key) is not cc_parsed.key_id then
+                    append("cc_errors", "Repository config key id does not match the master key (key mismatch).")
+                end
+            end
+        end
+        if length(cc_errors) > 0 then
+            give back {ok: no, code: "config_tampered", errors: cc_errors}
+        end
+        give back {ok: yes, code: "", errors: []}
+    end
+
+    // Report objects that exist in the store but are not described by the
+    // committed index or snapshot list.  These are safe to delete with prune,
+    // but their presence signals an interrupted write.
+    to check_orphans(co_repo, co_index_ok, co_snapshots_ok)
+        set co_errors to []
+        if co_index_ok is no then
+            give back {errors: co_errors}
+        end
+        set co_index_ids to []
+        for each co_chunk in index_payload(co_repo.index).chunks
+            append("co_index_ids", co_chunk.id)
+        end
+        set co_index_pack_ids to []
+        for each co_pack in index_packs(co_repo.index)
+            append("co_index_pack_ids", co_pack.id)
+        end
+        set co_chunk_list to store_list(co_repo.store, "chunk-")
+        if co_chunk_list.ok is yes then
+            for each co_key in co_chunk_list.keys
+                set co_id to text.slice(co_key, 6, length(co_key) - 6)
+                if is_valid_id(co_id) is yes and list_contains(co_index_ids, co_id) is no then
+                    append("co_errors", "Orphan chunk object " + co_id + " is not referenced by the index; run prune to remove it.")
+                end
+            end
+        end
+        set co_pack_list to store_list(co_repo.store, "pack-")
+        if co_pack_list.ok is yes then
+            for each co_key in co_pack_list.keys
+                set co_id to text.slice(co_key, 5, length(co_key) - 5)
+                if is_valid_id(co_id) is yes and list_contains(co_index_pack_ids, co_id) is no then
+                    append("co_errors", "Orphan pack object " + co_id + " is not referenced by the index; run prune to remove it.")
+                end
+            end
+        end
+        if co_snapshots_ok is yes then
+            set co_snapshot_list to store_list(co_repo.store, "snapshot-")
+            if co_snapshot_list.ok is yes then
+                for each co_key in co_snapshot_list.keys
+                    set co_id to text.slice(co_key, 9, length(co_key) - 9)
+                    if is_valid_id(co_id) is yes and list_contains(co_repo.snapshots.ids, co_id) is no then
+                        append("co_errors", "Orphan snapshot object " + co_id + " is not referenced by the snapshot list; run prune to remove it.")
+                    end
+                end
+            end
+        end
+        give back {errors: co_errors}
+    end
+
     to check_lock_errors(cl_repo)
         set cl_errors to []
         set cl_info to lock_inspect(cl_repo.store, {})
@@ -2395,15 +2542,28 @@ module AppRestic
         for each ck_lock_error in ck_lock.errors
             append("ck_errors", ck_lock_error)
         end
+        set ck_config to check_config(ck_repo)
+        for each ck_config_error in ck_config.errors
+            append("ck_errors", ck_config_error)
+        end
+        if ck_code is "" and ck_config.code is not "" then
+            set ck_code to ck_config.code
+        end
         set ck_disk_index to load_index(ck_repo)
         if ck_disk_index.ok is no then
             append("ck_errors", ck_disk_index.message)
+            if ck_code is "" then
+                set ck_code to ck_disk_index.code
+            end
         else
             set ck_repo.index to ck_disk_index.index
         end
         set ck_disk_snapshots to load_snapshots(ck_repo)
         if ck_disk_snapshots.ok is no then
             append("ck_errors", ck_disk_snapshots.message)
+            if ck_code is "" then
+                set ck_code to ck_disk_snapshots.code
+            end
         else
             set ck_repo.snapshots to ck_disk_snapshots.snapshots
         end
@@ -2491,6 +2651,13 @@ module AppRestic
                 end
             end
         end
+        set ck_orphans to check_orphans(ck_repo, ck_disk_index.ok, ck_disk_snapshots.ok)
+        for each ck_orphan_error in ck_orphans.errors
+            append("ck_errors", ck_orphan_error)
+            if ck_code is "" then
+                set ck_code to "orphan_object"
+            end
+        end
         if length(ck_errors) = 0 and ck_key_ok is no then
             append("ck_errors", "Repository key verification failed.")
         end
@@ -2536,10 +2703,20 @@ module AppRestic
     end
 
     to prune_repo(pr_repo)
-        set pr_lock to lock_guard(pr_repo.store, {owner: current_owner(), stale_seconds: DEFAULT_LOCK_STALE_SECONDS})
-        if pr_lock.ok is no then
-            give back {ok: no, code: pr_lock.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, lock: pr_lock.lock, message: pr_lock.message}
+        give back prune_repo_with(pr_repo, {})
+    end
+
+    to prune_repo_with(pr_repo, pr_options)
+        set pr_entry to lock_enter(pr_repo.store, {owner: option_get(pr_options, "owner", current_owner()), stale_seconds: option_get(pr_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(pr_options, "force", no)})
+        if pr_entry.ok is no then
+            give back {ok: no, code: pr_entry.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, lock: pr_entry.lock, message: pr_entry.message}
         end
+        set pr_result to prune_impl(pr_repo, pr_options)
+        lock_leave(pr_repo.store, pr_entry)
+        give back pr_result
+    end
+
+    to prune_impl(pr_repo, pr_options)
         if repo_key_matches(pr_repo) is no then
             give back {ok: no, code: "key_mismatch", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: "Repository master key does not match config key id (key mismatch)."}
         end
@@ -2557,8 +2734,28 @@ module AppRestic
         if pr_refs.ok is no then
             give back {ok: no, code: "snapshot_corrupt", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: pr_refs.message}
         end
+        // Refuse to prune when a snapshot references a chunk the index does
+        // not describe, otherwise the garbage pass below could delete live data.
+        set pr_missing_index to []
+        for each pr_ref in pr_refs.refs
+            if index_find(pr_repo.index, pr_ref).found is no then
+                append("pr_missing_index", pr_ref)
+            end
+        end
+        if length(pr_missing_index) > 0 then
+            give back {ok: no, code: "index_inconsistent", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: "Snapshot references " + to_text(length(pr_missing_index)) + " chunk(s) missing from the index; refusing to prune."}
+        end
+        // Verify every referenced chunk object exists before touching anything.
+        set pr_missing_objects to []
+        for each pr_ref in pr_refs.refs
+            if store_has(pr_repo.store, chunk_key(pr_ref)) is no then
+                append("pr_missing_objects", pr_ref)
+            end
+        end
+        if length(pr_missing_objects) > 0 then
+            give back {ok: no, code: "chunk_missing", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: "Repository is missing " + to_text(length(pr_missing_objects)) + " referenced chunk object(s); run check before pruning."}
+        end
         set pr_kept_packs to []
-        set pr_dead_packs to []
         set pr_pre_errors to []
         set pr_error_code to "tampered_pack"
         for each pr_pack in index_packs(pr_repo.index)
@@ -2574,55 +2771,105 @@ module AppRestic
                 else
                     append("pr_kept_packs", pr_pack)
                 end
-            else
-                append("pr_dead_packs", pr_pack)
             end
         end
         if length(pr_pre_errors) > 0 then
             give back {ok: no, code: pr_error_code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, errors: pr_pre_errors, message: join(pr_pre_errors, " ")}
         end
         set pr_kept to []
-        set pr_removed to 0
-        set pr_errors to []
         for each pr_chunk in index_payload(pr_repo.index).chunks
             if list_contains(pr_refs.refs, pr_chunk.id) then
                 append("pr_kept", pr_chunk)
-            else
-                set pr_deleted to store_delete(pr_repo.store, chunk_key(pr_chunk.id))
-                if pr_deleted.ok is no then
-                    append("pr_errors", pr_deleted.message)
-                else
-                    set pr_removed to pr_removed + 1
-                end
             end
         end
-        set pr_removed_packs to 0
-        for each pr_pack in pr_dead_packs
-            set pr_pack_deleted to store_delete(pr_repo.store, pack_key(pr_pack.id))
-            if pr_pack_deleted.ok is no then
-                append("pr_errors", pr_pack_deleted.message)
-            else
-                set pr_removed_packs to pr_removed_packs + 1
-            end
-        end
-        if length(pr_errors) > 0 then
-            give back {ok: no, code: "prune_failed", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), errors: pr_errors, message: join(pr_errors, " ")}
-        end
+        // Commit the smaller, consistent index BEFORE deleting any object.  A
+        // crash here leaves only unreferenced garbage, never a dangling index.
         set pr_repo.index to {version: FORMAT_VERSION, generation: index_generation(pr_repo.index), chunks: pr_kept, packs: pr_kept_packs, checksum: ""}
         set pr_saved to save_index(pr_repo)
         if pr_saved.ok is no then
-            give back {ok: no, code: pr_saved.code, repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), message: pr_saved.message}
+            give back {ok: no, code: pr_saved.code, repo: pr_repo, removed: 0, kept: length(pr_kept), removed_packs: 0, kept_packs: length(pr_kept_packs), message: pr_saved.message}
         end
-        give back {ok: yes, code: "", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), message: ""}
+        if option_get(pr_options, "defer_delete", no) is yes then
+            give back {ok: yes, code: "", repo: pr_repo, removed: 0, kept: length(pr_kept), removed_packs: 0, kept_packs: length(pr_kept_packs), deferred: yes, message: ""}
+        end
+        set pr_kept_ids to []
+        for each pr_chunk in pr_kept
+            append("pr_kept_ids", pr_chunk.id)
+        end
+        set pr_kept_pack_ids to []
+        for each pr_pack in pr_kept_packs
+            append("pr_kept_pack_ids", pr_pack.id)
+        end
+        set pr_removed to 0
+        set pr_removed_packs to 0
+        set pr_removed_snapshots to 0
+        set pr_errors to []
+        set pr_listed_chunks to store_list(pr_repo.store, "chunk-")
+        if pr_listed_chunks.ok is yes then
+            for each pr_key in pr_listed_chunks.keys
+                set pr_id to text.slice(pr_key, 6, length(pr_key) - 6)
+                if is_valid_id(pr_id) is yes and list_contains(pr_kept_ids, pr_id) is no then
+                    set pr_deleted to store_delete(pr_repo.store, pr_key)
+                    if pr_deleted.ok is no then
+                        append("pr_errors", pr_deleted.message)
+                    else if pr_deleted.removed is yes then
+                        set pr_removed to pr_removed + 1
+                    end
+                end
+            end
+        end
+        set pr_listed_packs to store_list(pr_repo.store, "pack-")
+        if pr_listed_packs.ok is yes then
+            for each pr_key in pr_listed_packs.keys
+                set pr_id to text.slice(pr_key, 5, length(pr_key) - 5)
+                if is_valid_id(pr_id) is yes and list_contains(pr_kept_pack_ids, pr_id) is no then
+                    set pr_deleted to store_delete(pr_repo.store, pr_key)
+                    if pr_deleted.ok is no then
+                        append("pr_errors", pr_deleted.message)
+                    else if pr_deleted.removed is yes then
+                        set pr_removed_packs to pr_removed_packs + 1
+                    end
+                end
+            end
+        end
+        set pr_listed_snapshots to store_list(pr_repo.store, "snapshot-")
+        if pr_listed_snapshots.ok is yes then
+            for each pr_key in pr_listed_snapshots.keys
+                set pr_id to text.slice(pr_key, 9, length(pr_key) - 9)
+                if is_valid_id(pr_id) is yes and list_contains(pr_repo.snapshots.ids, pr_id) is no then
+                    set pr_deleted to store_delete(pr_repo.store, pr_key)
+                    if pr_deleted.ok is no then
+                        append("pr_errors", pr_deleted.message)
+                    else if pr_deleted.removed is yes then
+                        set pr_removed_snapshots to pr_removed_snapshots + 1
+                    end
+                end
+            end
+        end
+        if length(pr_errors) > 0 then
+            give back {ok: no, code: "prune_partial", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), removed_snapshots: pr_removed_snapshots, errors: pr_errors, message: "Index committed, but some garbage objects could not be deleted: " + join(pr_errors, " ")}
+        end
+        give back {ok: yes, code: "", repo: pr_repo, removed: pr_removed, kept: length(pr_kept), removed_packs: pr_removed_packs, kept_packs: length(pr_kept_packs), removed_snapshots: pr_removed_snapshots, message: ""}
     end
 
     to forget_snapshot(fs_repo, fs_id, fs_options)
-        set fs_lock to lock_guard(fs_repo.store, {owner: option_get(fs_options, "owner", current_owner()), stale_seconds: option_get(fs_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(fs_options, "force", no)})
-        if fs_lock.ok is no then
-            give back {ok: no, code: fs_lock.code, repo: fs_repo, lock: fs_lock.lock, message: fs_lock.message}
+        set fs_entry to lock_enter(fs_repo.store, {owner: option_get(fs_options, "owner", current_owner()), stale_seconds: option_get(fs_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS), force: option_get(fs_options, "force", no)})
+        if fs_entry.ok is no then
+            give back {ok: no, code: fs_entry.code, repo: fs_repo, lock: fs_entry.lock, message: fs_entry.message}
         end
+        set fs_result to forget_impl(fs_repo, fs_id, fs_options)
+        lock_leave(fs_repo.store, fs_entry)
+        give back fs_result
+    end
+
+    to forget_impl(fs_repo, fs_id, fs_options)
+        set fs_disk to load_snapshots(fs_repo)
+        if fs_disk.ok is no then
+            give back {ok: no, code: fs_disk.code, repo: fs_repo, message: fs_disk.message}
+        end
+        set fs_repo.snapshots to fs_disk.snapshots
         if list_contains(fs_repo.snapshots.ids, fs_id) is no then
-            give back {ok: no, code: "snapshot_missing", repo: fs_repo, message: "Snapshot not found: " + fs_id}
+            give back {ok: no, code: "snapshot_missing", repo: fs_repo, message: "Snapshot not found: " + to_text(fs_id)}
         end
         set fs_ids to []
         for each fs_existing in fs_repo.snapshots.ids
@@ -2630,16 +2877,19 @@ module AppRestic
                 append("fs_ids", fs_existing)
             end
         end
-        if option_get(fs_options, "keep_file", no) is no then
-            set fs_deleted to store_delete(fs_repo.store, snapshot_key(fs_id))
-            if fs_deleted.ok is no then
-                give back {ok: no, code: "snapshot_delete_failed", repo: fs_repo, message: fs_deleted.message}
-            end
-        end
+        // Commit the new snapshot list first so a crash can only leave an
+        // orphan snapshot object, never a list that points at a missing one.
         set fs_repo.snapshots to snapshots_normalized(fs_ids)
         set fs_saved to save_snapshots(fs_repo)
         if fs_saved.ok is no then
             give back {ok: no, code: fs_saved.code, repo: fs_repo, message: fs_saved.message}
+        end
+        if option_get(fs_options, "keep_file", no) is yes or option_get(fs_options, "defer_delete", no) is yes then
+            give back {ok: yes, code: "", repo: fs_repo, message: ""}
+        end
+        set fs_deleted to store_delete(fs_repo.store, snapshot_key(fs_id))
+        if fs_deleted.ok is no then
+            give back {ok: no, code: "snapshot_delete_failed", repo: fs_repo, message: "Snapshot list was updated but the snapshot object could not be deleted; run prune to finish cleanup. " + fs_deleted.message}
         end
         give back {ok: yes, code: "", repo: fs_repo, message: ""}
     end
