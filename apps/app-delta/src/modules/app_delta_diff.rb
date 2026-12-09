@@ -208,6 +208,36 @@ module app_delta_diff
         give back ff_file
     end
 
+    to dd_header_starts_new_file(file, old_line, new_line)
+        if file.is_git is no then
+            give back yes
+        end
+        if length(file.hunks) > 0 then
+            give back yes
+        end
+        set hn_old_text to app_delta_util.du_text(old_line)
+        set hn_new_text to app_delta_util.du_text(new_line)
+        set hn_old to ""
+        set hn_new to ""
+        if text.starts_with(hn_old_text, "--- ") then
+            set hn_old to dd_strip_path(text.slice(hn_old_text, 4, length(hn_old_text) - 4))
+        end
+        if text.starts_with(hn_new_text, "+++ ") then
+            set hn_new to dd_strip_path(text.slice(hn_new_text, 4, length(hn_new_text) - 4))
+        end
+        set hn_candidates to []
+        set hn_paths to [dd_strip_path(file.old_path), dd_strip_path(file.new_path), dd_strip_path(file.rename_from), dd_strip_path(file.rename_to)]
+        for each hn_path in hn_paths
+            if hn_path is not "" then
+                set hn_candidates to push(hn_candidates, hn_path)
+            end
+        end
+        if app_delta_util.du_contains(hn_candidates, hn_old) or app_delta_util.du_contains(hn_candidates, hn_new) then
+            give back no
+        end
+        give back yes
+    end
+
     to dd_parse_diff(content)
         set pd_text to app_delta_util.du_text(content)
         set pd_crlf to text.contains(pd_text, "\r\n")
@@ -266,7 +296,7 @@ module app_delta_diff
                     set pd_current to dd_new_file()
                     set pd_current.crlf to pd_crlf
                 end
-            else if text.starts_with(pd_line, "--- ") and text.starts_with(pd_next, "+++ ") and pd_current.is_git is no and pd_current.old_path is not "" and pd_in_hunk is no then
+            else if text.starts_with(pd_line, "--- ") and text.starts_with(pd_next, "+++ ") and pd_current.old_path is not "" and pd_in_hunk is no and dd_header_starts_new_file(pd_current, pd_line, pd_next) is yes then
                 if pd_pending is not nothing then
                     set pd_current.hunks to push(pd_current.hunks, pd_pending)
                     set pd_pending to nothing

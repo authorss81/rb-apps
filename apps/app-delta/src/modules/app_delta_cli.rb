@@ -340,9 +340,6 @@ module AppDeltaCli
         end
         set pr_options to dc_apply_env_width(options, env)
         set pr_profile to app_delta_util.du_color_profile(pr_options.color, env, tty)
-        if options.highlight is no then
-            set pr_profile to "none"
-        end
         set pr_theme_name to app_delta_util.du_resolve_theme(pr_options.theme, env)
         set pr_theme to app_delta_util.du_theme_palette(pr_theme_name)
         set pr_mode to dc_resolve_mode(pr_options, tty)
@@ -398,7 +395,7 @@ module AppDeltaCli
                 set mn_had_error to yes
                 set mn_error_message to mn_loaded.message
             else
-                if mn_content is not "" then
+                if mn_options.raw is no and mn_content is not "" then
                     if text.ends_with(mn_content, "\n") is no then
                         set mn_content to mn_content + "\n"
                     end

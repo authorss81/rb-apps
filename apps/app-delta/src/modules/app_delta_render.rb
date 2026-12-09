@@ -98,7 +98,11 @@ module app_delta_render
                 set rc_span to {start: rc_start, finish: rc_finish}
             end
         end
-        set rc_highlight to app_delta_util.du_highlight_line(rc_display, language, state)
+        set rc_language to language
+        if options.highlight is no then
+            set rc_language to nothing
+        end
+        set rc_highlight to app_delta_util.du_highlight_line(rc_display, rc_language, state)
         set rc_tokens to rc_highlight.tokens
         if rc_span is not nothing then
             set rc_tokens to dr_split_tokens(rc_tokens, rc_span.start, rc_span.finish)

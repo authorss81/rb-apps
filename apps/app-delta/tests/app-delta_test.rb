@@ -778,3 +778,111 @@ test "delta: viewer and pager treat EOF and blank input as quit"
     expect app_delta_render.dr_pager_should_quit(" q ") to be yes
     expect app_delta_render.dr_pager_should_quit(" ") to be no
 end
+
+test "delta: no-highlight disables token colours but keeps structural styling"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-    return True\n+    def greet(name):\n"
+    set env to {term: "xterm-256color", colorterm: "truecolor", colorfgbg: "", bat_theme: "", delta_theme: "", no_color: "", force_color: "", columns: "", home: ""}
+    set highlighted to app_delta_cli.dc_default_options()
+    set highlighted.mode to "unified"
+    set highlighted.color to "always"
+    set highlighted.theme to "github"
+    set highlighted_result to app_delta_cli.dc_process(sample, highlighted, env, yes)
+    expect highlighted_result.ok to be yes
+    expect text.contains(highlighted_result.output, "\u001b[38;2;207;34;46;1m") to be yes
+    set plain to app_delta_cli.dc_default_options()
+    set plain.mode to "unified"
+    set plain.color to "always"
+    set plain.theme to "github"
+    set plain.highlight to no
+    set plain_result to app_delta_cli.dc_process(sample, plain, env, yes)
+    expect plain_result.ok to be yes
+    expect text.contains(plain_result.output, "\u001b[38;2;207;34;46;1m") to be no
+    expect text.contains(plain_result.output, "\u001b[38;2;5;80;174;1m") to be yes
+    expect text.contains(plain_result.output, "def greet(name):") to be yes
+    expect text.contains(plain_result.output, "\u001b[") to be yes
+end
+
+test "delta: mixed git and plain file sections stay separate"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-old\n+new\n--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n"
+    set parsed to app_delta_diff.dd_parse_diff(sample)
+    expect parsed.ok to be yes
+    expect length(parsed.files) to be 2
+    expect parsed.files[0].new_path to be "x.txt"
+    expect parsed.files[0].adds to be 1
+    expect parsed.files[0].dels to be 1
+    expect length(parsed.files[0].hunks) to be 1
+    expect parsed.files[1].status to be "added"
+    expect parsed.files[1].new_path to be "added.txt"
+    expect parsed.files[1].adds to be 2
+    expect parsed.files[1].dels to be 0
+    expect length(parsed.files[1].hunks) to be 1
+end
+
+test "delta: git binary patches and rename only sections render headers"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git a/logo.png b/logo.png\nnew file mode 100644\nGIT binary patch\nliteral 5\nMcmZ?wbhEHb\n\ndiff --git a/old.txt b/new.txt\nsimilarity index 90%\nrename from old.txt\nrename to new.txt\n"
+    set options to app_delta_cli.dc_default_options()
+    set options.mode to "unified"
+    set options.color to "never"
+    set env to {term: "dumb", colorterm: "", colorfgbg: "", bat_theme: "", delta_theme: "", no_color: "", force_color: "", columns: "", home: ""}
+    set result to app_delta_cli.dc_process(sample, options, env, no)
+    expect result.ok to be yes
+    expect length(result.files) to be 2
+    expect result.files[0].status to be "added"
+    expect result.files[0].is_binary to be yes
+    expect text.contains(result.output, "GIT binary patch") to be yes
+    expect text.contains(result.output, "binary") to be yes
+    expect result.files[1].status to be "renamed"
+    expect text.contains(result.output, "old.txt -> new.txt") to be yes
+    expect text.contains(result.output, "similarity 90%") to be yes
+    expect text.contains(result.output, "\u001b[") to be no
+end
+
+test "delta: no-highlight also disables token colours in side by side mode"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-    return True\n+    def greet(name):\n"
+    set env to {term: "xterm-256color", colorterm: "truecolor", colorfgbg: "", bat_theme: "", delta_theme: "", no_color: "", force_color: "", columns: "", home: ""}
+    set plain to app_delta_cli.dc_default_options()
+    set plain.mode to "side"
+    set plain.width to 90
+    set plain.color to "always"
+    set plain.theme to "github"
+    set plain.highlight to no
+    set plain_result to app_delta_cli.dc_process(sample, plain, env, yes)
+    expect plain_result.ok to be yes
+    expect text.contains(plain_result.output, "\u001b[38;2;207;34;46;1m") to be no
+    expect text.contains(plain_result.output, "def greet(name):") to be yes
+    expect text.contains(plain_result.output, " | ") to be yes
+    expect text.contains(plain_result.output, "\u001b[") to be yes
+end
+
+test "delta: adjacent added sections split even when both start at dev null"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+a\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+b\n"
+    set parsed to app_delta_diff.dd_parse_diff(sample)
+    expect parsed.ok to be yes
+    expect length(parsed.files) to be 2
+    expect parsed.files[0].status to be "added"
+    expect parsed.files[0].new_path to be "a.txt"
+    expect parsed.files[0].adds to be 1
+    expect parsed.files[1].status to be "added"
+    expect parsed.files[1].new_path to be "b.txt"
+    expect parsed.files[1].adds to be 1
+end
