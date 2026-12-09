@@ -1,0 +1,231 @@
+test "persistence: lock session tokens include nanoseconds for uniqueness"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_extra_lock.json"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "1")
+    set saved to Spreadsheet.save_workbook_locked(sheet, path, {backup: no})
+    expect saved.ok to be yes
+    expect saved.released to be yes
+    expect files.exists(lock_path) to be no
+    expect saved.owner.session is "" to be no
+    expect contains(saved.owner.session, "-") to be yes
+    files.delete(path)
+end
+
+test "persistence: backup save refuses to overwrite a valid backup with a corrupt primary"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_extra_backup.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1")
+    expect Spreadsheet.save_workbook(first, path).ok to be yes
+    set second to Spreadsheet.set_cell(first, "A1", "2")
+    expect Spreadsheet.save_workbook_with_backup(second, path).ok to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(backup).sheet, "A1") to be 1
+    files.write(path, "{broken")
+    set third to Spreadsheet.set_cell(second, "A1", "3")
+    set failed to Spreadsheet.save_workbook_with_backup(third, path)
+    expect failed.ok to be no
+    expect contains(failed.error, "cannot back up workbook") to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(backup).sheet, "A1") to be 1
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "persistence: recovery restores missing primary from backup and reports unusable backup details"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_extra_recover.json"
+    set backup to path + ".bak"
+    set corrupt to "tests/.spreadsheet_slice2_extra_recover.json.corrupt.marker"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set sheet to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "42")
+    expect Spreadsheet.save_workbook(sheet, backup).ok to be yes
+    expect files.exists(path) to be no
+    set recovered to Spreadsheet.load_workbook_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "backup"
+    expect Spreadsheet.get_value(recovered.sheet, "A1") to be 42
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 42
+
+    files.delete(path)
+    files.write(backup, "")
+    set bad_backup to Spreadsheet.load_workbook_with_recovery(path)
+    expect bad_backup.ok to be no
+    expect bad_backup.source to be "backup"
+    expect contains(bad_backup.error, "backup is not usable") to be yes
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "cli: conflicting and malformed option combinations are rejected"
+    import Spreadsheet
+    expect Spreadsheet.parse_arguments(["data.csv", "--load", "book.json"]).error to be "Cannot combine a CSV path with --load."
+    expect Spreadsheet.parse_arguments(["--recover"]).error to be "--recover requires --load."
+    expect Spreadsheet.parse_arguments(["--backup"]).error to be "--backup requires --save."
+    expect Spreadsheet.parse_arguments(["--expect-integrity", "sha256:" + text.pad("", 64, "a")]).error to be "--expect-integrity requires --save."
+    expect Spreadsheet.parse_arguments(["--export-formulas"]).error to be "--export-formulas requires --export."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "1"]).error to be "--lock-timeout requires --save."
+    expect Spreadsheet.parse_arguments(["--delimiter", ";"]).error to be "--delimiter requires a CSV path or --export."
+    expect Spreadsheet.parse_arguments(["--verify"]).error to be "--verify requires a CSV path or --load file."
+    expect Spreadsheet.parse_arguments(["--verify", "a.csv", "--save", "b.json"]).error to be "Cannot combine --verify with --save."
+    expect Spreadsheet.parse_arguments(["--verify", "a.csv", "--export", "b.csv"]).error to be "Cannot combine --verify with --export."
+    expect Spreadsheet.parse_arguments(["--verify", "a.csv", "--set", "A1=1"]).error to be "Cannot combine --verify with --set."
+    expect Spreadsheet.parse_arguments(["--save", "same.json", "--load", "same.json"]).error to be "Save path must differ from input path."
+    expect Spreadsheet.parse_arguments(["same.csv", "--export", "same.csv"]).error to be "Export path must differ from input path."
+    expect Spreadsheet.parse_arguments(["--save", "a.json", "--export", "a.json"]).error to be "Save and export paths must differ."
+    expect Spreadsheet.parse_arguments(["--width", "0"]).error to be "--width must be a positive integer."
+    expect Spreadsheet.parse_arguments(["--height", "-1"]).error to be "--height must be a positive integer."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "-1"]).error to be "--lock-timeout must be a non-negative integer."
+    expect Spreadsheet.parse_arguments(["--lock-timeout", "61"]).error to be "--lock-timeout exceeds the maximum wait (60 seconds)."
+    expect Spreadsheet.parse_arguments(["--unknown"]).error to be "Unknown option: --unknown"
+end
+
+test "csv: import/export handles BOM, CRLF, quoted delimiters, and formula injection prefixes"
+    import Spreadsheet
+    set bom to bytes.text([239, 187, 191])
+    set csv_text to bom + "name;note\r\n" + "widget;\"line1\nline2\"\r\n" + "x;\"=SUM(A1:A2)\"\r\n"
+    set loaded to Spreadsheet.load_csv_status_with_delimiter(csv_text, ";")
+    expect loaded.ok to be yes
+    expect Spreadsheet.get_value(loaded.sheet, "A1") to be "name"
+    expect Spreadsheet.get_value(loaded.sheet, "B2") to be "line1\nline2"
+    expect Spreadsheet.get_input(loaded.sheet, "B3") to be "=SUM(A1:A2)"
+
+    set sheet to Spreadsheet.create_sheet(3, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "=1+1")
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "@cmd")
+    set sheet to Spreadsheet.set_cell(sheet, "A3", "  +SUM(A1:A2)")
+    set values_csv to Spreadsheet.export_csv_options(sheet, {formulas: no, delimiter: ";"})
+    expect contains(values_csv, "2") to be yes
+    expect contains(values_csv, "'@cmd") to be yes
+    expect contains(values_csv, "'") to be yes
+    expect contains(values_csv, "+SUM(A1:A2)") to be yes
+    set formulas_csv to Spreadsheet.export_csv_options(sheet, {formulas: yes, delimiter: ";"})
+    expect contains(formulas_csv, "'=1+1") to be yes
+    expect contains(formulas_csv, "'@cmd") to be yes
+end
+
+test "grid: out-of-bounds and capacity limits fail safely without corrupting the sheet"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(1, 1)
+    set before to Spreadsheet.get_value(sheet, "A1")
+    set unchanged to Spreadsheet.set_cell(sheet, "B2", "99")
+    expect Spreadsheet.get_value(unchanged, "A1") to be before
+    expect Spreadsheet.has_cell(unchanged, "B2") to be no
+
+    set cleared to Spreadsheet.clear_cell(unchanged, "Z9")
+    expect Spreadsheet.has_cell(cleared, "A1") to be no
+
+    set small to Spreadsheet.create_sheet(1, 1)
+    set small to Spreadsheet.set_cell(small, "A1", "1")
+    set overflow to Spreadsheet.set_cell(small, "A2", "2")
+    expect Spreadsheet.get_value(overflow, "A1") to be 1
+    expect Spreadsheet.has_cell(overflow, "A2") to be no
+end
+
+test "tui: navigation and commands clamp, validate, and report errors"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set state to Spreadsheet.initial_state(sheet)
+    set moved to Spreadsheet.move_state(state, 99, 99)
+    expect moved.cursor_row to be 1
+    expect moved.cursor_col to be 1
+    set moved2 to Spreadsheet.move_state(moved, -99, -99)
+    expect moved2.cursor_row to be 0
+    expect moved2.cursor_col to be 0
+
+    set bad_goto to Spreadsheet.goto_state(state, "ZZZ999999")
+    expect contains(bad_goto.message, "Invalid reference") to be yes
+
+    set named to Spreadsheet.apply_command(state, "name Budget")
+    expect named.sheet.name to be "Budget"
+    set bad_name to Spreadsheet.apply_command(named, "name bad\nname")
+    expect contains(bad_name.message, "Rename failed") to be yes
+
+    set bad_move to Spreadsheet.apply_command(state, "move up -1")
+    expect contains(bad_move.message, "must not be negative") to be yes
+
+    set unknown to Spreadsheet.apply_command(state, "nope")
+    expect unknown.message to be "Unknown command: nope"
+end
+
+test "verify: workbook and csv verification report sizes and reject missing files"
+    import Spreadsheet
+    set wb to "tests/.spreadsheet_slice2_extra_verify.json"
+    set csv_path to "tests/.spreadsheet_slice2_extra_verify.csv"
+    for each candidate in [wb, csv_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set sheet to Spreadsheet.create_sheet(4, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "10")
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "=A1*2")
+    expect Spreadsheet.save_workbook(sheet, wb).ok to be yes
+    set verified to Spreadsheet.verify_workbook_file(wb)
+    expect verified.ok to be yes
+    expect verified.rows to be 4
+    expect verified.cols to be 3
+    expect verified.cells to be 2
+    expect verified.used_rows to be 2
+    expect verified.used_cols to be 2
+    expect verified.integrity is "" to be no
+
+    set missing_wb to Spreadsheet.verify_workbook_file("tests/.spreadsheet_slice2_extra_missing.json")
+    expect missing_wb.ok to be no
+    expect missing_wb.kind to be "missing"
+
+    expect Spreadsheet.write_csv_options_atomic(sheet, csv_path, {delimiter: ";"}).ok to be yes
+    set verified_csv to Spreadsheet.verify_csv_file_with_delimiter(csv_path, ";")
+    expect verified_csv.ok to be yes
+    expect verified_csv.cells to be 2
+    expect verified_csv.used_rows to be 2
+    expect verified_csv.used_cols to be 2
+
+    set bad_csv to Spreadsheet.verify_csv_file_with_delimiter("tests/.spreadsheet_slice2_extra_missing.csv", ";")
+    expect bad_csv.ok to be no
+    expect bad_csv.kind to be "missing"
+
+    for each candidate in [wb, csv_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "cli: end-of-options and delimiter/tab parsing work for file-like values"
+    import Spreadsheet
+    set parsed to Spreadsheet.parse_arguments(["--", "-data.csv"])
+    expect parsed.error is nothing to be yes
+    expect parsed.path to be "-data.csv"
+
+    set export_delim to Spreadsheet.parse_arguments(["--export", "out.tsv", "--delimiter", "\t"])
+    expect export_delim.error is nothing to be yes
+    expect export_delim.delimiter to be "\t"
+    expect export_delim.export_path to be "out.tsv"
+
+    set verify_loaded to Spreadsheet.parse_arguments(["--load", "book.json", "--verify"])
+    expect verify_loaded.error is nothing to be yes
+    expect verify_loaded.verify to be yes
+    expect verify_loaded.load_path to be "book.json"
+end

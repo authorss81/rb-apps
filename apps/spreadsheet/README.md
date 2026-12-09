@@ -17,10 +17,13 @@ workbook format.
 - Functions for aggregation, math, text, logic, and error handling.
 - Deterministic rendering with cursor highlighting, scrolling, column sizing,
   truncation, and control-character sanitizing (including ESC/C0/C1 bytes).
-- CSV import/export with quoting for commas, quotes, and newlines, plus an
-  option to export formulas instead of computed values. Text values that begin
-  with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR, LF) after
-  optional leading whitespace are neutralized on export to reduce CSV
+- CSV import/export with quoting for delimiters, quotes, and newlines, plus an
+  option to export formulas instead of computed values. The delimiter is
+  configurable through `--delimiter` (for example `;`, `|`, or tab) and through
+  the TUI `delimiter` argument; both paths use the same RFC-4180-style quoting,
+  BOM stripping, and CRLF handling as the default comma format. Text values
+  that begin with spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, tab, CR, LF)
+  after optional leading whitespace are neutralized on export to reduce CSV
   formula-injection risk. Imports strip a UTF-8 BOM, tolerate CRLF rows, and
   reject payloads above the size cap before parsing.
 - CLI validation rejects conflicting inputs, including a CSV path combined with
@@ -29,6 +32,8 @@ workbook format.
   the same file after normalization. `--` ends option parsing so paths that
   begin with `-` remain usable, and `--width`/`--height` reject non-integer,
   non-positive, blank, or out-of-range values instead of silently falling back.
+  `--delimiter` must be exactly one safe character, is rejected for quotes and
+  line breaks, and requires a CSV input or `--export`.
   `--verify` is read-only, so it is rejected when combined with mutating options
   such as `--save`, `--export`, `--backup`, `--recover`, `--set`,
   `--sheet-name`, `--interactive`, or `--expect-integrity`.
@@ -101,6 +106,10 @@ workbook format.
 - `tests/spreadsheet_slice2_edge_test.rbl` — Slice 2 follow-up coverage for
   save-time sheet structure validation, BOM-preserving loads, multiline quoted
   CSV round trips, and read-only `--verify` option conflicts.
+- `tests/spreadsheet_slice2_csv_dialect_test.rbl` — Slice 2 hardening coverage
+  for configurable CSV delimiters: delimiter validation, quoted/CRLF/BOM
+  parsing, tab and semicolon round trips, atomic file exports, CLI parsing
+  conflicts, and TUI import/export with a delimiter argument.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
@@ -113,6 +122,7 @@ rb run src/main.rb data.csv
 rb run src/main.rb data.csv --interactive
 rb run src/main.rb --set 'A1=5' --set 'A2=6' --set 'A3==SUM(A1:A2)' --export out.csv
 rb run src/main.rb data.csv --set 'C2==A2*B2' --save book.json --backup
+rb run src/main.rb data.csv --delimiter ';' --export out.csv
 rb run src/main.rb --load book.json --recover --export out.csv
 rb run src/main.rb --load book.json --verify
 rb run src/main.rb --load book.json --save next.json --expect-integrity 'sha256:...'
@@ -126,6 +136,7 @@ rb run src/main.rb --load book.json --save next.json --expect-integrity 'sha256:
 | `--set REF=VALUE` | Set a cell before rendering or exporting. Repeatable. |
 | `--export FILE` | Write the sheet to a CSV file atomically. |
 | `--export-formulas` | Export formula text instead of computed values. |
+| `--delimiter CHAR` | CSV delimiter for import and export (default `,`). |
 | `--sheet-name NAME` | Set the worksheet name before saving or rendering. |
 | `--load FILE` | Load a native workbook instead of a CSV file. |
 | `--save FILE` | Save a native workbook atomically. |
@@ -209,8 +220,8 @@ name TEXT                   rename the worksheet
 load FILE                   load a native workbook
 recover FILE                quarantine a corrupt workbook and restore its backup
 save FILE [backup]          save a native workbook atomically
-import FILE                 replace the sheet from CSV
-export FILE [formulas]      write the sheet to CSV (optionally formula text)
+import FILE [delimiter CHAR]                 replace the sheet from CSV
+export FILE [formulas] [delimiter CHAR]      write the sheet to CSV
 render                      show the current grid
 help / ?                    show command help
 quit / exit / q             leave the TUI

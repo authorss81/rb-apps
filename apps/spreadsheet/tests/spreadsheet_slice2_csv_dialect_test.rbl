@@ -1,0 +1,143 @@
+test "csv: delimiter validation accepts safe single characters"
+    import Spreadsheet
+    expect Spreadsheet.csv_delimiter_error(",") to be ""
+    expect Spreadsheet.csv_delimiter_error(";") to be ""
+    expect Spreadsheet.csv_delimiter_error("|") to be ""
+    expect Spreadsheet.csv_delimiter_error("\t") to be ""
+    expect Spreadsheet.csv_delimiter_error("ab") to be "delimiter must be exactly one character"
+    expect Spreadsheet.csv_delimiter_error("") to be "delimiter must be exactly one character"
+    expect Spreadsheet.csv_delimiter_error("\"") to be "delimiter must not be a quote"
+    expect Spreadsheet.csv_delimiter_error("\n") to be "delimiter must not be a line break"
+    expect Spreadsheet.csv_delimiter_error("\r") to be "delimiter must not be a line break"
+    expect Spreadsheet.csv_delimiter_error(nothing) to be "delimiter must be text"
+    expect Spreadsheet.csv_delimiter_or_default(";") to be ";"
+    expect Spreadsheet.csv_delimiter_or_default("") to be ","
+    expect Spreadsheet.csv_delimiter_or_default(nothing) to be ","
+end
+
+test "csv: the delimiter-aware parser honors quotes, escapes, CRLF, and blanks"
+    import Spreadsheet
+    expect Spreadsheet.parse_csv_delimited("a;b\n1;2\n", ";") to be [["a", "b"], ["1", "2"]]
+    expect Spreadsheet.parse_csv_delimited("a;;b", ";") to be [["a", "", "b"]]
+    expect Spreadsheet.parse_csv_delimited("a;b\r\nc;d\r\n", ";") to be [["a", "b"], ["c", "d"]]
+    expect Spreadsheet.parse_csv_delimited("\"a\"\"b\";c", ";") to be [["a\"b", "c"]]
+    expect Spreadsheet.parse_csv_delimited("\"line1\nline2\";x", ";") to be [["line1\nline2", "x"]]
+    expect Spreadsheet.parse_csv_delimited("\"abc", ";") to be [["abc"]]
+    expect Spreadsheet.parse_csv_delimited("", ";") to be []
+    expect Spreadsheet.parse_csv_delimited("a,b", ",") to be [["a", "b"]]
+end
+
+test "csv: semicolon export quotes the delimiter, quotes, and newlines"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "a;b")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "say \"hi\"")
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "line1\nline2")
+    set out to Spreadsheet.export_csv_options(sheet, {delimiter: ";"})
+    expect out to be "\"a;b\";\"say \"\"hi\"\"\"\n\"line1\nline2\";"
+    set loaded to Spreadsheet.load_csv_with_delimiter(out, ";")
+    expect Spreadsheet.get_value(loaded, "A1") to be "a;b"
+    expect Spreadsheet.get_value(loaded, "B1") to be "say \"hi\""
+    expect Spreadsheet.get_value(loaded, "A2") to be "line1\nline2"
+end
+
+test "csv: tab-delimited export and import round-trip"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(2, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "left")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "mid\ttab")
+    set sheet to Spreadsheet.set_cell(sheet, "C1", "=LEN(B1)")
+    set out to Spreadsheet.export_csv_options(sheet, {delimiter: "\t"})
+    expect out to be "left\t\"mid\ttab\"\t7"
+    set loaded to Spreadsheet.load_csv_with_delimiter(out, "\t")
+    expect Spreadsheet.get_value(loaded, "A1") to be "left"
+    expect Spreadsheet.get_value(loaded, "B1") to be "mid\ttab"
+    expect Spreadsheet.get_value(loaded, "C1") to be 7
+end
+
+test "csv: BOM and CRLF are removed for a custom delimiter"
+    import Spreadsheet
+    set bom to bytes.text([239, 187, 191])
+    set body to bom + "name;qty\r\nwidget;3\r\n"
+    set status to Spreadsheet.load_csv_status_with_delimiter(body, ";")
+    expect status.ok to be yes
+    expect Spreadsheet.get_value(status.sheet, "A1") to be "name"
+    expect Spreadsheet.get_value(status.sheet, "B1") to be "qty"
+    expect Spreadsheet.get_value(status.sheet, "A2") to be "widget"
+    expect Spreadsheet.get_value(status.sheet, "B2") to be 3
+end
+
+test "csv: default comma behavior is preserved"
+    import Spreadsheet
+    set sheet to Spreadsheet.create_sheet(2, 2)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "a,b")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "=1+1")
+    expect Spreadsheet.export_csv(sheet) to be "\"a,b\",2"
+    set loaded to Spreadsheet.load_csv("\"a,b\",2")
+    expect Spreadsheet.get_value(loaded, "A1") to be "a,b"
+    expect Spreadsheet.get_value(loaded, "B1") to be 2
+end
+
+test "csv: custom delimiters survive an atomic file round-trip"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_delimiter.csv"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "name")
+    set sheet to Spreadsheet.set_cell(sheet, "B1", "note;with;separators")
+    set sheet to Spreadsheet.set_cell(sheet, "A2", "row")
+    set sheet to Spreadsheet.set_cell(sheet, "B2", "=1+2")
+    set written to Spreadsheet.write_csv_options_atomic(sheet, path, {delimiter: ";"})
+    expect written.ok to be yes
+    expect contains(files.read(path), ";") to be yes
+    set loaded to Spreadsheet.read_csv_status_with_delimiter(path, ";")
+    expect loaded.ok to be yes
+    expect Spreadsheet.get_value(loaded.sheet, "A1") to be "name"
+    expect Spreadsheet.get_value(loaded.sheet, "B1") to be "note;with;separators"
+    expect Spreadsheet.get_value(loaded.sheet, "B2") to be 3
+    set verified to Spreadsheet.verify_csv_file_with_delimiter(path, ";")
+    expect verified.ok to be yes
+    expect verified.used_cols to be 2
+    files.delete(path)
+end
+
+test "cli: delimiter options are parsed and validated"
+    import Spreadsheet
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter", ";"]).delimiter to be ";"
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter", ";"]).error is nothing to be yes
+    expect Spreadsheet.parse_arguments(["--delimiter=;", "--export", "out.csv"]).delimiter to be ";"
+    expect Spreadsheet.parse_arguments(["--delimiter=;", "--export", "out.csv"]).error is nothing to be yes
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter", "\t"]).delimiter to be "\t"
+    expect Spreadsheet.parse_arguments(["data.csv", "--verify", "--delimiter", ";"]).error is nothing to be yes
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--export", "out.csv", "--delimiter", ";"]).error is nothing to be yes
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter", "--export", "out.csv"]).error to be "--delimiter is invalid: delimiter must be exactly one character"
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter", "ab"]).error to be "--delimiter is invalid: delimiter must be exactly one character"
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter", "\""]).error to be "--delimiter is invalid: delimiter must not be a quote"
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter", "\n"]).error to be "--delimiter is invalid: delimiter must not be a line break"
+    expect Spreadsheet.parse_arguments(["data.csv", "--delimiter"]).error to be "--delimiter needs a character."
+    expect Spreadsheet.parse_arguments(["--delimiter", ";"]).error to be "--delimiter requires a CSV path or --export."
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--delimiter", ";"]).error to be "--delimiter requires a CSV path or --export."
+end
+
+test "tui: export and import accept a custom delimiter"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_delimiter_tui.csv"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set sheet to Spreadsheet.create_sheet(3, 3)
+    set sheet to Spreadsheet.set_cell(sheet, "A1", "alpha;beta")
+    set state to Spreadsheet.initial_state(sheet)
+    set state to Spreadsheet.apply_command(state, "export " + path + " delimiter ;")
+    expect contains(state.message, "Exported") to be yes
+    expect files.exists(path) to be yes
+    set imported to Spreadsheet.initial_state(Spreadsheet.empty_sheet())
+    set imported to Spreadsheet.apply_command(imported, "import " + path + " delimiter ;")
+    expect contains(imported.message, "Imported") to be yes
+    expect Spreadsheet.get_value(imported.sheet, "A1") to be "alpha;beta"
+    set invalid to Spreadsheet.apply_command(Spreadsheet.initial_state(sheet), "export " + path + " delimiter ab")
+    expect contains(invalid.message, "delimiter must be exactly one character") to be yes
+    files.delete(path)
+end

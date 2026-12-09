@@ -19,6 +19,7 @@ module Spreadsheet
     constant SPREADSHEET_VERSION to "0.3.0"
     constant MAX_WORKBOOK_BYTES to 4194304
     constant MAX_CSV_BYTES to 4194304
+    constant CSV_DELIMITER to ","
     constant MAX_SHEET_ROWS to 100000
     constant MAX_SHEET_COLS to 4096
     constant MAX_SHEET_CELLS to 200000
@@ -2375,6 +2376,29 @@ module Spreadsheet
     end
 
     // ---- CSV import and export ------------------------------------------
+    to csv_delimiter_error(cde_value)
+        if is_text(cde_value) is no then
+            give back "delimiter must be text"
+        end
+        if length(cde_value) is not 1 then
+            give back "delimiter must be exactly one character"
+        end
+        if cde_value is "\"" then
+            give back "delimiter must not be a quote"
+        end
+        if cde_value is "\r" or cde_value is "\n" then
+            give back "delimiter must not be a line break"
+        end
+        give back ""
+    end
+
+    to csv_delimiter_or_default(cdd_value)
+        if csv_delimiter_error(cdd_value) is "" then
+            give back cdd_value
+        end
+        give back CSV_DELIMITER
+    end
+
     to csv_dangerous_prefix(v71a_text)
         if is_text(v71a_text) is no then
             give back no
@@ -2407,13 +2431,23 @@ module Spreadsheet
         give back v71b_out
     end
 
-    to csv_escape(v71_value)
-        set v71_out to format_value(v71_value)
-        if contains(v71_out, ",") or contains(v71_out, "\"") or contains(v71_out, "\n") or contains(v71_out, "\r") then
-            set v71_out to text.replace(v71_out, "\"", "\"\"")
-            give back "\"" + v71_out + "\""
+    to csv_escape_delimited(ced_value, ced_delimiter)
+        set ced_out to format_value(ced_value)
+        set ced_needs_quotes to contains(ced_out, ",") or contains(ced_out, "\"") or contains(ced_out, "\n") or contains(ced_out, "\r")
+        if ced_delimiter is not "," and ced_delimiter is not "" then
+            if contains(ced_out, ced_delimiter) then
+                set ced_needs_quotes to yes
+            end
         end
-        give back v71_out
+        if ced_needs_quotes is yes then
+            set ced_out to text.replace(ced_out, "\"", "\"\"")
+            give back "\"" + ced_out + "\""
+        end
+        give back ced_out
+    end
+
+    to csv_escape(v71_value)
+        give back csv_escape_delimited(v71_value, CSV_DELIMITER)
     end
 
     to export_value(v72_cell, v72_use_formulas)
@@ -2480,6 +2514,10 @@ module Spreadsheet
         if v73_opts.formulas is yes then
             set v73_use_formulas to yes
         end
+        set v73_delimiter to CSV_DELIMITER
+        if v73_opts.delimiter is not nothing then
+            set v73_delimiter to csv_delimiter_or_default(v73_opts.delimiter)
+        end
         set v73_bounds to export_bounds(v73_sheet, v73_opts)
         set v73_start_row to v73_bounds.start_row
         set v73_start_col to v73_bounds.start_col
@@ -2501,9 +2539,9 @@ module Spreadsheet
                 if v73_index >= 0 then
                     set v73_cell to v73_sheet.cells[v73_index]
                 end
-                set v73_cells to push(v73_cells, csv_escape(export_value(v73_cell, v73_use_formulas)))
+                set v73_cells to push(v73_cells, csv_escape_delimited(export_value(v73_cell, v73_use_formulas), v73_delimiter))
             end
-            set v73_lines to push(v73_lines, text.join(v73_cells, ","))
+            set v73_lines to push(v73_lines, text.join(v73_cells, v73_delimiter))
         end
         give back text.join(v73_lines, "\n")
     end
@@ -2512,8 +2550,120 @@ module Spreadsheet
         give back export_csv_options(v74_sheet, {})
     end
 
+    to csv_rows_to_sheet(csr_rows)
+        set csr_row_count to length(csr_rows)
+        set csr_col_count to 0
+        for each csr_row in csr_rows
+            if length(csr_row) > csr_col_count then
+                set csr_col_count to length(csr_row)
+            end
+        end
+        if csr_row_count > MAX_SHEET_ROWS then
+            set csr_row_count to MAX_SHEET_ROWS
+        end
+        if csr_col_count > MAX_SHEET_COLS then
+            set csr_col_count to MAX_SHEET_COLS
+        end
+        if csr_row_count < DEFAULT_ROWS then
+            set csr_row_count to DEFAULT_ROWS
+        end
+        if csr_col_count < DEFAULT_COLS then
+            set csr_col_count to DEFAULT_COLS
+        end
+        set csr_sheet to create_sheet(csr_row_count, csr_col_count)
+        set csr_row_index to 0
+        for each csr_row in csr_rows
+            if csr_row_index >= csr_sheet.rows then
+                break
+            end
+            set csr_col_index to 0
+            for each csr_value in csr_row
+                if csr_col_index >= csr_sheet.cols then
+                    break
+                end
+                if to_text(csr_value) is not "" then
+                    set csr_ref to position_to_ref(csr_row_index, csr_col_index)
+                    set csr_sheet to store_input(csr_sheet, csr_ref, csr_value)
+                end
+                set csr_col_index to csr_col_index + 1
+            end
+            set csr_row_index to csr_row_index + 1
+        end
+        give back recalculate(csr_sheet)
+    end
+
+    to parse_csv_delimited(pcd_text, pcd_delimiter)
+        set pcd_rows to []
+        set pcd_row to []
+        set pcd_field to ""
+        set pcd_index to 0
+        set pcd_in_quotes to no
+        set pcd_length to length(pcd_text)
+        while pcd_index < pcd_length
+            set pcd_ch to text.slice(pcd_text, pcd_index, 1)
+            if pcd_in_quotes is yes then
+                if pcd_ch is "\"" then
+                    set pcd_escaped to no
+                    if pcd_index + 1 < pcd_length then
+                        if text.slice(pcd_text, pcd_index + 1, 1) is "\"" then
+                            set pcd_escaped to yes
+                        end
+                    end
+                    if pcd_escaped is yes then
+                        set pcd_field to pcd_field + "\""
+                        set pcd_index to pcd_index + 2
+                    else
+                        set pcd_in_quotes to no
+                        set pcd_index to pcd_index + 1
+                    end
+                else
+                    set pcd_field to pcd_field + pcd_ch
+                    set pcd_index to pcd_index + 1
+                end
+            else if pcd_ch is "\"" then
+                if pcd_field is "" then
+                    set pcd_in_quotes to yes
+                else
+                    set pcd_field to pcd_field + pcd_ch
+                end
+                set pcd_index to pcd_index + 1
+            else if pcd_ch is pcd_delimiter then
+                set pcd_row to push(pcd_row, pcd_field)
+                set pcd_field to ""
+                set pcd_index to pcd_index + 1
+            else if pcd_ch is "\n" then
+                set pcd_row to push(pcd_row, pcd_field)
+                set pcd_rows to push(pcd_rows, pcd_row)
+                set pcd_row to []
+                set pcd_field to ""
+                set pcd_index to pcd_index + 1
+            else if pcd_ch is "\r" then
+                set pcd_row to push(pcd_row, pcd_field)
+                set pcd_rows to push(pcd_rows, pcd_row)
+                set pcd_row to []
+                set pcd_field to ""
+                if pcd_index + 1 < pcd_length then
+                    if text.slice(pcd_text, pcd_index + 1, 1) is "\n" then
+                        set pcd_index to pcd_index + 2
+                    else
+                        set pcd_index to pcd_index + 1
+                    end
+                else
+                    set pcd_index to pcd_index + 1
+                end
+            else
+                set pcd_field to pcd_field + pcd_ch
+                set pcd_index to pcd_index + 1
+            end
+        end
+        if pcd_field is not "" or length(pcd_row) > 0 then
+            set pcd_row to push(pcd_row, pcd_field)
+            set pcd_rows to push(pcd_rows, pcd_row)
+        end
+        give back pcd_rows
+    end
+
     to load_csv(v76_text_value)
-        set v76_sheet to empty_sheet()
         set v76_body to v76_text_value
         if is_text(v76_body) is yes then
             set v76_bom to bytes.text([239, 187, 191])
@@ -2521,46 +2671,22 @@ module Spreadsheet
                 set v76_body to text.slice(v76_body, 1, length(v76_body) - 1)
             end
         end
-        set v76_rows to csv.parse(v76_body)
-        set v76_row_count to length(v76_rows)
-        set v76_col_count to 0
-        for each v76_row in v76_rows
-            if length(v76_row) > v76_col_count then
-                set v76_col_count to length(v76_row)
+        give back csv_rows_to_sheet(csv.parse(v76_body))
+    end
+
+    to load_csv_with_delimiter(lcd_text_value, lcd_delimiter)
+        set lcd_delim to csv_delimiter_or_default(lcd_delimiter)
+        if lcd_delim is CSV_DELIMITER then
+            give back load_csv(lcd_text_value)
+        end
+        set lcd_body to lcd_text_value
+        if is_text(lcd_body) is yes then
+            set lcd_bom to bytes.text([239, 187, 191])
+            if starts_with(lcd_body, lcd_bom) then
+                set lcd_body to text.slice(lcd_body, 1, length(lcd_body) - 1)
             end
         end
-        if v76_row_count > MAX_SHEET_ROWS then
-            set v76_row_count to MAX_SHEET_ROWS
-        end
-        if v76_col_count > MAX_SHEET_COLS then
-            set v76_col_count to MAX_SHEET_COLS
-        end
-        if v76_row_count < DEFAULT_ROWS then
-            set v76_row_count to DEFAULT_ROWS
-        end
-        if v76_col_count < DEFAULT_COLS then
-            set v76_col_count to DEFAULT_COLS
-        end
-        set v76_sheet to create_sheet(v76_row_count, v76_col_count)
-        set v76_row_index to 0
-        for each v76_row in v76_rows
-            if v76_row_index >= v76_sheet.rows then
-                break
-            end
-            set v76_col_index to 0
-            for each v76_value in v76_row
-                if v76_col_index >= v76_sheet.cols then
-                    break
-                end
-                if to_text(v76_value) is not "" then
-                    set v76_ref to position_to_ref(v76_row_index, v76_col_index)
-                    set v76_sheet to store_input(v76_sheet, v76_ref, v76_value)
-                end
-                set v76_col_index to v76_col_index + 1
-            end
-            set v76_row_index to v76_row_index + 1
-        end
-        give back recalculate(v76_sheet)
+        give back csv_rows_to_sheet(parse_csv_delimited(lcd_body, lcd_delim))
     end
 
     to workbook_blank(wbl_value)
@@ -3501,6 +3627,16 @@ module Spreadsheet
         give back lcs_result
     end
 
+    to load_csv_status_with_delimiter(lcsd_text_value, lcsd_delimiter)
+        set lcsd_result to {ok: no, kind: "parse", sheet: nothing, error: ""}
+        try
+            set lcsd_result to {ok: yes, kind: "", sheet: load_csv_with_delimiter(lcsd_text_value, lcsd_delimiter), error: ""}
+        catch error of Error lcsd_problem
+            set lcsd_result to {ok: no, kind: "parse", sheet: nothing, error: "cannot parse CSV: " + to_text(lcsd_problem.message)}
+        end
+        give back lcsd_result
+    end
+
     to read_csv_status(rcs_file_path)
         if workbook_blank(rcs_file_path) then
             give back {ok: no, kind: "missing", sheet: nothing, error: "no input path given"}
@@ -3521,6 +3657,26 @@ module Spreadsheet
         give back load_csv_status(rcs_read.text)
     end
 
+    to read_csv_status_with_delimiter(rcsd_file_path, rcsd_delimiter)
+        if workbook_blank(rcsd_file_path) then
+            give back {ok: no, kind: "missing", sheet: nothing, error: "no input path given"}
+        end
+        if files.exists(rcsd_file_path) is no then
+            give back {ok: no, kind: "missing", sheet: nothing, error: "file not found: " + rcsd_file_path}
+        end
+        if workbook_path_is_directory(rcsd_file_path) is yes then
+            give back {ok: no, kind: "io", sheet: nothing, error: "cannot read file: path is a directory"}
+        end
+        if workbook_path_is_special(rcsd_file_path) is yes then
+            give back {ok: no, kind: "io", sheet: nothing, error: "cannot read file: path is not a regular file"}
+        end
+        set rcsd_read to workbook_read_bounded(rcsd_file_path, MAX_CSV_BYTES)
+        if rcsd_read.ok is no then
+            give back {ok: no, kind: "io", sheet: nothing, error: "cannot read file: " + rcsd_read.error}
+        end
+        give back load_csv_status_with_delimiter(rcsd_read.text, rcsd_delimiter)
+    end
+
     to verify_workbook_file(vwf_file_path)
         set vwf_loaded to load_workbook(vwf_file_path)
         if vwf_loaded.ok is no then
@@ -3537,6 +3693,15 @@ module Spreadsheet
         end
         set vcf_bounds to used_bounds(vcf_loaded.sheet)
         give back {ok: yes, kind: "", rows: vcf_loaded.sheet.rows, cols: vcf_loaded.sheet.cols, cells: length(workbook_sorted_cells(vcf_loaded.sheet)), used_rows: vcf_bounds.rows, used_cols: vcf_bounds.cols, integrity: "", error: ""}
+    end
+
+    to verify_csv_file_with_delimiter(vcfd_file_path, vcfd_delimiter)
+        set vcfd_loaded to read_csv_status_with_delimiter(vcfd_file_path, vcfd_delimiter)
+        if vcfd_loaded.ok is no then
+            give back {ok: no, kind: vcfd_loaded.kind, rows: 0, cols: 0, cells: 0, used_rows: 0, used_cols: 0, integrity: "", error: vcfd_loaded.error}
+        end
+        set vcfd_bounds to used_bounds(vcfd_loaded.sheet)
+        give back {ok: yes, kind: "", rows: vcfd_loaded.sheet.rows, cols: vcfd_loaded.sheet.cols, cells: length(workbook_sorted_cells(vcfd_loaded.sheet)), used_rows: vcfd_bounds.rows, used_cols: vcfd_bounds.cols, integrity: "", error: ""}
     end
 
     to write_csv_options_atomic(wca_sheet, wca_file_path, wca_options)
@@ -3854,7 +4019,7 @@ module Spreadsheet
             give back v93_state
         end
         if v93_command is "help" or v93_command is "?" then
-            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas], import <file>, render, quit"
+            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas] [delimiter <char>], import <file> [delimiter <char>], render, quit"
             give back v93_state
         end
         if v93_command is "name" then
@@ -3988,12 +4153,30 @@ module Spreadsheet
                 give back v93_state
             end
             set v93_export_formulas to no
-            if length(v93_words) >= 3 then
-                if lowercase(v93_words[2]) is "formulas" then
+            set v93_export_delimiter to nothing
+            set v93_export_index to 2
+            while v93_export_index < length(v93_words)
+                set v93_export_word to lowercase(v93_words[v93_export_index])
+                if v93_export_word is "formulas" then
                     set v93_export_formulas to yes
+                    set v93_export_index to v93_export_index + 1
+                else if v93_export_word is "delimiter" then
+                    if v93_export_index + 1 >= length(v93_words) then
+                        set v93_state.message to "export delimiter needs a character."
+                        give back v93_state
+                    end
+                    set v93_export_delimiter to v93_words[v93_export_index + 1]
+                    set v93_export_delimiter_error to csv_delimiter_error(v93_export_delimiter)
+                    if v93_export_delimiter_error is not "" then
+                        set v93_state.message to "Export failed: " + v93_export_delimiter_error
+                        give back v93_state
+                    end
+                    set v93_export_index to v93_export_index + 2
+                else
+                    set v93_export_index to v93_export_index + 1
                 end
             end
-            set v93_exported to write_csv_options_atomic(v93_state.sheet, v93_words[1], {formulas: v93_export_formulas})
+            set v93_exported to write_csv_options_atomic(v93_state.sheet, v93_words[1], {formulas: v93_export_formulas, delimiter: v93_export_delimiter})
             if v93_exported.ok is no then
                 set v93_state.message to "Export failed: " + v93_exported.error
                 give back v93_state
@@ -4006,7 +4189,18 @@ module Spreadsheet
                 set v93_state.message to "import needs a file path."
                 give back v93_state
             end
-            set v93_imported to read_csv_status(v93_words[1])
+            set v93_import_delimiter to nothing
+            if length(v93_words) >= 4 then
+                if lowercase(v93_words[2]) is "delimiter" then
+                    set v93_import_delimiter to v93_words[3]
+                    set v93_import_delimiter_error to csv_delimiter_error(v93_import_delimiter)
+                    if v93_import_delimiter_error is not "" then
+                        set v93_state.message to "Import failed: " + v93_import_delimiter_error
+                        give back v93_state
+                    end
+                end
+            end
+            set v93_imported to read_csv_status_with_delimiter(v93_words[1], v93_import_delimiter)
             if v93_imported.ok is no then
                 set v93_state.message to "Import failed: " + v93_imported.error
                 give back v93_state
@@ -4094,7 +4288,7 @@ module Spreadsheet
     end
 
     to parse_arguments(v96_arguments)
-        set v96_options to {path: nothing, export_path: nothing, load_path: nothing, save_path: nothing, backup: no, recover: no, version: no, interactive: no, help: no, verify: no, expect_integrity: nothing, export_formulas: no, sheet_name: nothing, lock_timeout: 0, width: 6, height: 10, sets: [], error: nothing}
+        set v96_options to {path: nothing, export_path: nothing, load_path: nothing, save_path: nothing, backup: no, recover: no, version: no, interactive: no, help: no, verify: no, expect_integrity: nothing, export_formulas: no, sheet_name: nothing, lock_timeout: 0, delimiter: nothing, width: 6, height: 10, sets: [], error: nothing}
         set v96_i to 0
         set v96_end_options to no
         while v96_i < length(v96_arguments)
@@ -4248,6 +4442,27 @@ module Spreadsheet
                 end
                 set v96_options.expect_integrity to v96_expected_text
                 set v96_i to v96_i + 1
+            else if v96_argument is "--delimiter" then
+                if v96_i + 1 >= length(v96_arguments) then
+                    set v96_options.error to "--delimiter needs a character."
+                    give back v96_options
+                end
+                set v96_delimiter_error to csv_delimiter_error(v96_arguments[v96_i + 1])
+                if v96_delimiter_error is not "" then
+                    set v96_options.error to "--delimiter is invalid: " + v96_delimiter_error
+                    give back v96_options
+                end
+                set v96_options.delimiter to v96_arguments[v96_i + 1]
+                set v96_i to v96_i + 2
+            else if text.starts_with(v96_argument, "--delimiter=") then
+                set v96_delimiter_text to text.slice(v96_argument, 12, length(v96_argument) - 12)
+                set v96_delimiter_error to csv_delimiter_error(v96_delimiter_text)
+                if v96_delimiter_error is not "" then
+                    set v96_options.error to "--delimiter is invalid: " + v96_delimiter_error
+                    give back v96_options
+                end
+                set v96_options.delimiter to v96_delimiter_text
+                set v96_i to v96_i + 1
             else if v96_argument is "--lock-timeout" then
                 if v96_i + 1 >= length(v96_arguments) then
                     set v96_options.error to "--lock-timeout needs a number of seconds."
@@ -4340,6 +4555,12 @@ module Spreadsheet
             set v96_options.error to "--lock-timeout requires --save."
             give back v96_options
         end
+        if v96_options.delimiter is not nothing then
+            if v96_options.path is nothing and v96_options.export_path is nothing then
+                set v96_options.error to "--delimiter requires a CSV path or --export."
+                give back v96_options
+            end
+        end
         if v96_options.verify is yes and v96_options.path is nothing and v96_options.load_path is nothing then
             set v96_options.error to "--verify requires a CSV path or --load file."
             give back v96_options
@@ -4414,6 +4635,7 @@ module Spreadsheet
             "  --set REF=VALUE     set a cell before rendering or exporting",
             "  --export FILE       write the sheet to a CSV file",
             "  --export-formulas   export formula text instead of computed values",
+            "  --delimiter CHAR    CSV delimiter for import/export (default comma)",
             "  --sheet-name NAME   set the worksheet name before saving or rendering",
             "  --load FILE         load a native workbook file",
             "  --save FILE         save a native workbook file atomically",
@@ -4429,7 +4651,7 @@ module Spreadsheet
             "  --help, -h          show this help",
             "",
             "Formula examples: =A1+B1, =SUM(A1:A10), =IF(A1>0,1,0), =AVERAGE(B1:B4)",
-            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas], import <file>, render, quit"
+            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas] [delimiter <char>], import <file> [delimiter <char>], render, quit"
         ]
         give back text.join(v97_lines, "\n")
     end
@@ -4476,7 +4698,7 @@ module Spreadsheet
                 set v99_verify_path to v99_options.load_path
                 set v99_verified to verify_workbook_file(v99_options.load_path)
             else if v99_options.path is not nothing then
-                set v99_verified to verify_csv_file(v99_options.path)
+                set v99_verified to verify_csv_file_with_delimiter(v99_options.path, v99_options.delimiter)
             end
             if v99_verified.ok is no then
                 console.error("Error: " + v99_verified.error)
@@ -4513,7 +4735,7 @@ module Spreadsheet
                 say "Quarantined " + v99_loaded.quarantine
             end
         else if v99_options.path is not nothing then
-            set v99_csv to read_csv_status(v99_options.path)
+            set v99_csv to read_csv_status_with_delimiter(v99_options.path, v99_options.delimiter)
             if v99_csv.ok is no then
                 console.error("Error: " + v99_csv.error)
                 give back nothing
@@ -4538,7 +4760,7 @@ module Spreadsheet
             end
         end
         if v99_options.export_path is not nothing then
-            set v99_exported to write_csv_options_atomic(v99_sheet, v99_options.export_path, {formulas: v99_options.export_formulas})
+            set v99_exported to write_csv_options_atomic(v99_sheet, v99_options.export_path, {formulas: v99_options.export_formulas, delimiter: v99_options.delimiter})
             if v99_exported.ok is no then
                 console.error("Error: " + v99_exported.error)
                 give back nothing
