@@ -1,0 +1,185 @@
+// app-ssg Slice 3 follow-up hardening.
+//
+// These tests exercise one-step cache repair, metadata edge cases and the
+// status/help aliases that complete the CLI surface. Every test uses fixed
+// fixtures and removes the files it creates.
+test "cache repair restores a backup and quarantines the corrupt primary"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-repair-cache.json"
+    set backup to path + ".bak"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first_cache to AppSsg.empty_cache(nothing)
+    set first_cache.entries to [{source: "a.md", fingerprint: "one", output_hash: "h1"}]
+    expect AppSsg.cache_save_with_backup(path, first_cache).ok to be yes
+    set second_cache to AppSsg.empty_cache(nothing)
+    set second_cache.entries to [{source: "b.md", fingerprint: "two", output_hash: "h2"}]
+    expect AppSsg.cache_save_with_backup(path, second_cache).ok to be yes
+    files.write(path, "{broken primary")
+    set repaired to AppSsg.cache_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.source to be "backup"
+    expect repaired.quarantined to be quarantine
+    expect repaired.entries to be 1
+    expect files.exists(quarantine) to be yes
+    expect contains(files.read(quarantine), "{broken primary") to be yes
+    set primary to AppSsg.cache_load(path)
+    expect primary.status to be "ok"
+    expect AppSsg.cache_find(primary.cache, "a.md").fingerprint to be "one"
+    set healthy to AppSsg.cache_health(path)
+    expect healthy.status to be "ok"
+    expect healthy.primary_ok to be yes
+    expect healthy.recoverable to be no
+    set again to AppSsg.cache_repair(path)
+    expect again.ok to be yes
+    expect again.repaired to be no
+    expect contains(again.message, "healthy") to be yes
+    set missing to AppSsg.cache_repair("tests/fixtures/public/.slice3-repair-missing.json")
+    expect missing.ok to be yes
+    expect missing.repaired to be no
+    expect contains(missing.message, "No cache") to be yes
+    expect AppSsg.cache_repair("").ok to be no
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache repair refuses when no good backup exists"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-unrepairable.json"
+    set backup to path + ".bak"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "{broken primary")
+    set result to AppSsg.cache_repair(path)
+    expect result.ok to be no
+    expect result.repaired to be no
+    expect contains(result.message, "Cannot repair cache") to be yes
+    expect files.exists(quarantine) to be no
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "page metadata handles long paragraphs fences and empty bodies"
+    import AppSsg
+    set path to "tests/fixtures/content/slice3-meta-edge.md"
+    set paragraph to "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega. "
+    set body to "# Heading\n\n"
+    set index to 0
+    while index < 6
+        set body to body + paragraph
+        set index to index + 1
+    end
+    set body to body + "\n\nSecond paragraph stays out."
+    files.write(path, body)
+    set loaded to AppSsg.page_from_file(path, "")
+    expect loaded.ok to be yes
+    set excerpt to AppSsg.map_get(loaded.page, "excerpt").value
+    expect length(excerpt) > 200 to be yes
+    expect ends_with(excerpt, "...") to be yes
+    expect contains(excerpt, "Second paragraph") to be no
+    expect AppSsg.map_get(loaded.page, "word_count").value > 100 to be yes
+    expect AppSsg.map_get(loaded.page, "reading_time").value >= 1 to be yes
+    files.write(path, "```\ncode only\n```\n\nReal paragraph text.\n")
+    set fenced to AppSsg.page_from_file(path, "")
+    expect fenced.ok to be yes
+    set fenced_excerpt to AppSsg.map_get(fenced.page, "excerpt").value
+    expect contains(fenced_excerpt, "Real paragraph text.") to be yes
+    expect contains(fenced_excerpt, "code only") to be no
+    files.write(path, "---\ntitle: Empty\n---\n")
+    set empty to AppSsg.page_from_file(path, "")
+    expect empty.ok to be yes
+    expect AppSsg.map_get(empty.page, "word_count").value to be 0
+    expect AppSsg.map_get(empty.page, "reading_time").value to be 0
+    expect AppSsg.map_get(empty.page, "excerpt").found to be no
+    expect AppSsg.word_count("  Hello,   world!  ") to be 2
+    expect AppSsg.word_count("one\ttwo\nthree") to be 3
+    files.delete(path)
+end
+test "lock helpers handle missing malformed and ownership edge cases"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-lock-edge.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set missing to AppSsg.lock_status(path)
+    expect missing.held to be no
+    expect missing.stale to be no
+    expect missing.pid to be 0
+    expect missing.session to be ""
+    expect AppSsg.lock_refresh(path, 1, "session").ok to be no
+    expect AppSsg.lock_refresh("", 1, "session").ok to be no
+    files.write(path, "not json")
+    set malformed to AppSsg.lock_status(path)
+    expect malformed.held to be no
+    expect malformed.stale to be yes
+    expect malformed.pid to be 0
+    expect malformed.session to be ""
+    expect contains(malformed.message, "not valid JSON") to be yes
+    set pid to AppSsg.current_pid()
+    set session to "slice3-edge-session"
+    expect AppSsg.acquire_lock(path, pid, session).ok to be yes
+    set status to AppSsg.lock_status(path)
+    expect status.epoch > 0 to be yes
+    expect status.age >= 0 to be yes
+    expect AppSsg.lock_refresh(path, pid, session).ok to be yes
+    expect AppSsg.release_lock_session(path, pid, "").ok to be yes
+    expect files.exists(path) to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "cli cache repair aliases and command help stay consistent"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-cli-repair.json"
+    set backup to path + ".bak"
+    set quarantine to path + ".corrupt"
+    set lock_path to "tests/fixtures/public/.slice3-cli-repair.lock"
+    for each candidate in [path, backup, quarantine, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first_cache to AppSsg.empty_cache(nothing)
+    set first_cache.entries to [{source: "a.md", fingerprint: "one", output_hash: "h1"}]
+    expect AppSsg.cache_save_with_backup(path, first_cache).ok to be yes
+    set second_cache to AppSsg.empty_cache(nothing)
+    set second_cache.entries to [{source: "b.md", fingerprint: "two", output_hash: "h2"}]
+    expect AppSsg.cache_save_with_backup(path, second_cache).ok to be yes
+    files.write(path, "{broken primary")
+    set repaired to AppSsg.run_command(["cache-repair", "--cache-file", path])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "Repaired cache from backup") to be yes
+    expect files.exists(quarantine) to be yes
+    set status to AppSsg.run_command(["cache-check", "--cache-file", path])
+    expect status.ok to be yes
+    expect contains(status.output, "Cache ok") to be yes
+    set lock_alias to AppSsg.run_command(["lock-check", "--lock-file", lock_path])
+    expect lock_alias.ok to be yes
+    expect contains(lock_alias.output, "Lock free") to be yes
+    set render_help to AppSsg.run_command(["render", "-h"])
+    expect render_help.ok to be yes
+    expect contains(render_help.output, "Build options") to be yes
+    set missing_value to AppSsg.run_command(["cache-status", "--cache-file"])
+    expect missing_value.ok to be no
+    set bad_option to AppSsg.run_command(["cache-repair", "--nope=1"])
+    expect bad_option.ok to be no
+    expect contains(bad_option.message, "Unknown build option") to be yes
+    for each candidate in [path, backup, quarantine, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

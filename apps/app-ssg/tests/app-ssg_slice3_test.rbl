@@ -1,0 +1,177 @@
+// app-ssg Slice 3 hardening edge cases.
+//
+// These tests cover the production metadata, cache health/quarantine and
+// session-aware lock helpers added during hardening. They only touch fixed
+// fixtures and clean up every file they create.
+test "slice three page metadata exposes excerpts and reading time"
+    import AppSsg
+    set path to "tests/fixtures/content/slice3-meta.md"
+    files.write(path, "---\ntitle: Metadata\n---\n# Heading\n\nThis is the **first** paragraph.\n\nSecond paragraph stays out.\n")
+    set loaded to AppSsg.page_from_file(path, "tests/fixtures/content")
+    expect loaded.ok to be yes
+    set excerpt to AppSsg.map_get(loaded.page, "excerpt").value
+    expect contains(excerpt, "This is the first paragraph.") to be yes
+    expect contains(excerpt, "Second paragraph") to be no
+    expect AppSsg.map_get(loaded.page, "word_count").value > 0 to be yes
+    expect AppSsg.map_get(loaded.page, "reading_time").value >= 1 to be yes
+    files.write(path, "---\ntitle: Metadata\nexcerpt: Custom excerpt\n---\nBody words here.\n")
+    set custom to AppSsg.page_from_file(path, "")
+    expect custom.ok to be yes
+    expect AppSsg.map_get(custom.page, "excerpt").value to be "Custom excerpt"
+    files.write(path, "# Only heading\n\nBody text remains.\n")
+    set no_frontmatter to AppSsg.page_from_file(path, "")
+    expect no_frontmatter.ok to be yes
+    expect contains(AppSsg.map_get(no_frontmatter.page, "excerpt").value, "Body text remains.") to be yes
+    expect AppSsg.word_count("one  two\nthree") to be 3
+    expect AppSsg.word_count("") to be 0
+    files.delete(path)
+    files.write(path, "# Heading only\n")
+    set heading_only to AppSsg.page_from_file(path, "")
+    expect heading_only.ok to be yes
+    expect AppSsg.map_get(heading_only.page, "excerpt").found to be no
+    files.delete(path)
+end
+test "slice three cache health reports backups and quarantines corrupt primaries"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-health-cache.json"
+    set backup to path + ".bak"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first_cache to AppSsg.empty_cache(nothing)
+    set first_cache.entries to [{source: "a.md", fingerprint: "one", output_hash: "h1"}]
+    expect AppSsg.cache_save_with_backup(path, first_cache).ok to be yes
+    set health_one to AppSsg.cache_health(path)
+    expect health_one.status to be "ok"
+    expect health_one.primary_ok to be yes
+    expect health_one.entries to be 1
+    expect health_one.backup_exists to be no
+    expect health_one.recoverable to be no
+    set second_cache to AppSsg.empty_cache(nothing)
+    set second_cache.entries to [{source: "b.md", fingerprint: "two", output_hash: "h2"}]
+    expect AppSsg.cache_save_with_backup(path, second_cache).ok to be yes
+    set health_two to AppSsg.cache_health(path)
+    expect health_two.status to be "ok"
+    expect health_two.backup_exists to be yes
+    expect health_two.backup_status to be "ok"
+    expect health_two.recoverable to be no
+    files.write(path, "{broken cache")
+    set health_broken to AppSsg.cache_health(path)
+    expect health_broken.status to be "invalid"
+    expect health_broken.primary_ok to be no
+    expect health_broken.backup_status to be "ok"
+    expect health_broken.recoverable to be yes
+    set quarantined to AppSsg.cache_quarantine(path)
+    expect quarantined.ok to be yes
+    expect quarantined.skipped to be no
+    expect quarantined.path to be quarantine
+    expect files.exists(quarantine) to be yes
+    expect contains(files.read(quarantine), "{broken cache") to be yes
+    set valid_skip to AppSsg.cache_quarantine(backup)
+    expect valid_skip.ok to be yes
+    expect valid_skip.skipped to be yes
+    expect valid_skip.path to be ""
+    set recovered to AppSsg.cache_load_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "backup"
+    expect AppSsg.cache_find(recovered.cache, "a.md").fingerprint to be "one"
+    set missing to AppSsg.cache_quarantine("tests/fixtures/public/.slice3-no-cache.json")
+    expect missing.ok to be yes
+    expect missing.skipped to be yes
+    set cleaned to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: "tests/fixtures/public", cache_path: path, write: yes})
+    expect cleaned.ok to be yes
+    expect contains(cleaned.removed, quarantine) to be yes
+    expect files.exists(path) to be no
+    expect files.exists(backup) to be no
+    expect files.exists(quarantine) to be no
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "slice three lock heartbeats and session-aware release protect ownership"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-heartbeat.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to AppSsg.current_pid()
+    set session to "slice3-session"
+    set acquired to AppSsg.acquire_lock(path, pid, session)
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    set status to AppSsg.lock_status(path)
+    expect status.held to be yes
+    expect status.stale to be no
+    expect status.pid to be pid
+    expect status.session to be session
+    expect status.epoch > 0 to be yes
+    expect status.age >= 0 to be yes
+    set wrong_refresh to AppSsg.lock_refresh(path, pid, "other")
+    expect wrong_refresh.ok to be no
+    set refreshed to AppSsg.lock_refresh(path, pid, session)
+    expect refreshed.ok to be yes
+    expect refreshed.refreshed to be yes
+    expect AppSsg.lock_status(path).held to be yes
+    set wrong_pid to AppSsg.release_lock_session(path, pid + 1, session)
+    expect wrong_pid.ok to be no
+    expect files.exists(path) to be yes
+    set wrong_session to AppSsg.release_lock_session(path, pid, "other")
+    expect wrong_session.ok to be no
+    expect files.exists(path) to be yes
+    set released to AppSsg.release_lock_session(path, pid, session)
+    expect released.ok to be yes
+    expect files.exists(path) to be no
+    expect AppSsg.lock_refresh(path, pid, session).ok to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "slice three cli exposes cache and lock status plus command help"
+    import AppSsg
+    set cache_path to "tests/fixtures/public/.slice3-cli-cache.json"
+    set lock_path to "tests/fixtures/public/.slice3-cli.lock"
+    for each candidate in [cache_path, cache_path + ".bak", cache_path + ".corrupt", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "a.md", fingerprint: "f", output_hash: "h"}]
+    expect AppSsg.cache_save(cache_path, cache).ok to be yes
+    set cache_status to AppSsg.run_command(["cache-status", "--cache-file", cache_path])
+    expect cache_status.ok to be yes
+    expect contains(cache_status.output, "Cache ok") to be yes
+    expect contains(cache_status.output, "1 entr") to be yes
+    files.write(cache_path, "{bad cache")
+    set corrupt_status to AppSsg.run_command(["cache-status", "--cache-file", cache_path])
+    expect corrupt_status.ok to be yes
+    expect contains(corrupt_status.output, "Cache invalid") to be yes
+    set free_status to AppSsg.run_command(["lock-status", "--lock-file", lock_path])
+    expect free_status.ok to be yes
+    expect contains(free_status.output, "Lock free") to be yes
+    set pid to AppSsg.current_pid()
+    set session to AppSsg.lock_session()
+    expect AppSsg.acquire_lock(lock_path, pid, session).ok to be yes
+    set held_status to AppSsg.run_command(["lock-status", "--lock-file", lock_path])
+    expect held_status.ok to be yes
+    expect contains(held_status.output, "Lock held") to be yes
+    expect contains(held_status.output, to_text(pid)) to be yes
+    expect AppSsg.release_lock_session(lock_path, pid, session).ok to be yes
+    set build_help to AppSsg.run_command(["build", "--help"])
+    expect build_help.ok to be yes
+    expect contains(build_help.output, "Build options") to be yes
+    set clean_help to AppSsg.run_command(["clean", "--help"])
+    expect clean_help.ok to be yes
+    expect contains(clean_help.output, "Clean options") to be yes
+    for each candidate in [cache_path, cache_path + ".bak", cache_path + ".corrupt", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

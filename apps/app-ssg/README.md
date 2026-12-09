@@ -19,6 +19,9 @@ and wraps each page in a template.
   filters such as `upper`, `lower`, `trim`, `escape`, `length`, `default`,
   `join`, `first`, `last` and `reverse`.
 - Page defaults derived from filenames: title, slug, date, output path and URL.
+- Page metadata: automatic excerpts from the first body paragraph plus
+  `word_count` and `reading_time` (200 words per minute). Authored `excerpt`
+  values are preserved.
 - Draft filtering, per-page layouts, site values and deterministic slug-sorted
   output.
 - Taxonomy pages for `tags` and `categories` (or custom frontmatter fields),
@@ -38,22 +41,30 @@ and wraps each page in a template.
   truncated or empty primary caches are transparently recovered from the
   backup. Malformed, stale-version or checksum-mismatched caches are ignored
   instead of crashing the build, and corrupt primaries are never copied over a
-  good backup.
+  good backup. `cache_health`/`cache-status` report primary and backup state,
+  `cache_quarantine` preserves an unreadable cache as a `.corrupt` file before
+  recovery, and `cache_repair`/`cache-repair` restore a corrupt primary from a
+  good backup in one step.
 - Concurrency hardening: `--lock` guards a build with an advisory lock file.
   Live owners block competing builds, while stale, dead-process, malformed or
-  abandoned locks are reclaimed safely. Locks are released even when a build
-  fails, and page, artifact and cache writes are atomic.
+  abandoned locks are reclaimed safely. Locks carry a session id, can be
+  refreshed with `lock_refresh`, and are only released by the owning
+  pid/session pair. Locks are released even when a build fails, and page,
+  artifact and cache writes are atomic.
 - Error recovery and safety: `--lenient` keeps building valid pages when one
   source file is malformed, and unsafe output paths that escape the output
   directory are rejected. `clean` removes generated outputs, custom feed,
   sitemap and lock files, and cache state without touching content or deleting
   cache entries that point outside the output directory.
-- CLI completeness: `version`, `clean`, `--help`, `--name=value` options and
-  descriptive validation errors for unknown flags, missing values (even when
-  followed by another flag) and invalid numbers.
+- CLI completeness: `version`, `clean`, `cache-status`, `cache-repair`,
+  `lock-status`,
+  command-level `--help`, `--name=value` options and descriptive validation
+  errors for unknown flags, missing values (even when followed by another flag)
+  and invalid numbers.
 
 ## Layout
 
+- `src/app-ssg.rbl` - canonical pure-Redblue entry point.
 - `src/app-ssg.rb` - frontmatter parser, Markdown renderer, template engine,
   site builder, persistence/concurrency helpers and CLI.
 - `tests/app-ssg_test.rb` - deterministic unit and integration tests.
@@ -61,6 +72,8 @@ and wraps each page in a template.
   edge-case tests.
 - `tests/app-ssg_edge_cases_test.rbl` - recovery, cleanup safety, missing-value
   validation and path-traversal edge cases.
+- `tests/app-ssg_slice3_test.rbl` - page metadata, cache health/quarantine, lock
+  heartbeat/session ownership and status-command tests.
 - `tests/fixtures/` - content, layout and output fixtures used by the tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
@@ -75,6 +88,9 @@ rb run src/app-ssg.rb build --cache --lock
 rb run src/app-ssg.rb watch --cache --once
 rb run src/app-ssg.rb render content/index.md --layout layout.html
 rb run src/app-ssg.rb clean --output public
+rb run src/app-ssg.rb cache-status --cache-file public/.ssg-cache.json
+rb run src/app-ssg.rb cache-repair --cache-file public/.ssg-cache.json
+rb run src/app-ssg.rb lock-status --lock-file public/.ssg-cache.json.lock
 rb run src/app-ssg.rb version
 rb run src/app-ssg.rb --help
 rb test
@@ -149,7 +165,8 @@ The builder exposes these values while rendering a layout:
 The builder result also exposes `rebuilt`, `skipped`, `removed`, `artifacts`,
 `taxonomy_pages`, `taxonomies`, `dependencies`, `snapshot`, `cache`,
 `cache_path`, `cache_message`, `cache_errors`, `cache_recovered`,
-`cache_source`, `lock_path` and `lock_stale`. Feed, sitemap and taxonomy helpers
+`cache_source`, `lock_path` and `lock_stale`. Pages also expose `excerpt`,
+`word_count` and `reading_time`. Feed, sitemap and taxonomy helpers
 are available directly, for example `AppSsg.render_feed(pages, options)`,
 `AppSsg.build_feed(pages, options)`, `AppSsg.render_sitemap(pages, options)`,
 `AppSsg.collect_taxonomies(pages, options)` and
@@ -157,9 +174,12 @@ are available directly, for example `AppSsg.render_feed(pages, options)`,
 `AppSsg.cache_load(path)`, `AppSsg.cache_save(path, cache)`,
 `AppSsg.cache_seal(cache)`, `AppSsg.cache_validate(cache)`,
 `AppSsg.cache_load_with_recovery(path)`,
-`AppSsg.cache_save_with_backup(path, cache)` and
-`AppSsg.page_fingerprint(...)`. Lock helpers include `AppSsg.lock_status(path)`,
-`AppSsg.acquire_lock(path, pid, session)`, `AppSsg.release_lock(path, pid)` and
+`AppSsg.cache_save_with_backup(path, cache)`, `AppSsg.cache_health(path)`,
+`AppSsg.cache_quarantine(path)`, `AppSsg.cache_repair(path)` and
+`AppSsg.page_fingerprint(...)`. Lock helpers
+include `AppSsg.lock_status(path)`, `AppSsg.acquire_lock(path, pid, session)`,
+`AppSsg.lock_refresh(path, pid, session)`, `AppSsg.release_lock(path, pid)`,
+`AppSsg.release_lock_session(path, pid, session)` and
 `AppSsg.cache_lock_path(options)`. Watch helpers include
 `AppSsg.watch_tick(options, state)`, `AppSsg.watch_site(options)` and
 `AppSsg.affected_sources(changes, dependencies)`.

@@ -1,0 +1,8 @@
+// Canonical Redblue entry point for app-ssg.
+//
+// The production implementation lives in the adjacent src/app-ssg.rb module so
+// older tooling that imports AppSsg keeps working. This .rbl entry is the
+// canonical path for new runs and lets the package expose a pure-Redblue file
+// without duplicating the generator.
+import AppSsg
+AppSsg.main(sys.argv())

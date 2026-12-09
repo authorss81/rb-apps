@@ -2334,6 +2334,54 @@ module AppSsg
         end
         give back sort(cc_files)
     end
+    to count_words_impl(pwc_value)
+        set pwc_text to trim(to_text_value_impl(pwc_value))
+        if pwc_text is "" then
+            give back 0
+        end
+        set pwc_text to regex.replace(pwc_text, "[ \t\r\n]+", " ")
+        set pwc_count to 0
+        for each pwc_part in text.split(pwc_text, " ")
+            if trim(pwc_part) is not "" then
+                set pwc_count to pwc_count + 1
+            end
+        end
+        give back pwc_count
+    end
+    to page_excerpt_impl(pex_body)
+        set pex_lines to split_lines_impl(normalize_newlines_impl(pex_body))
+        set pex_block to []
+        set pex_started to no
+        set pex_in_code to no
+        for each pex_line in pex_lines
+            set pex_trimmed to trim(pex_line)
+            if pex_in_code is yes then
+                if regex.is_match(pex_trimmed, "^(`{3,}|~{3,})[ ]*$") is yes then
+                    set pex_in_code to no
+                end
+            else if pex_trimmed is "" then
+                if pex_started is yes then
+                    break
+                end
+            else if pex_started is yes then
+                set pex_block to push(pex_block, pex_line)
+            else
+                if regex.is_match(pex_trimmed, "^[ ]{0,3}#{1,6}[ ]+") is no then
+                    if regex.is_match(pex_trimmed, "^[ ]{0,3}(`{3,}|~{3,})") is yes then
+                        set pex_in_code to yes
+                    else
+                        set pex_block to push(pex_block, pex_line)
+                        set pex_started to yes
+                    end
+                end
+            end
+        end
+        if length(pex_block) is 0 then
+            give back ""
+        end
+        set pex_text to html_to_text_impl(render_markdown_impl(join(pex_block, "\n")))
+        give back truncate_text_impl(trim(pex_text), 200)
+    end
     to page_from_file_impl(pff_path, pff_root)
         set pff_source to ""
         try
@@ -2382,6 +2430,20 @@ module AppSsg
         set pff_page to map_put_impl(pff_page, "url", pff_url)
         set pff_page to map_put_impl(pff_page, "source", pff_path)
         set pff_page to map_put_impl(pff_page, "filename", pff_filename)
+        set pff_excerpt_field to map_get_impl(pff_page, "excerpt")
+        if pff_excerpt_field.found is no or to_text_value_impl(pff_excerpt_field.value) is "" then
+            set pff_generated_excerpt to page_excerpt_impl(pff_parsed.body)
+            if pff_generated_excerpt is not "" then
+                set pff_page to map_put_impl(pff_page, "excerpt", pff_generated_excerpt)
+            end
+        end
+        set pff_words to count_words_impl(html_to_text_impl(render_markdown_impl(pff_parsed.body)))
+        set pff_minutes to floor(pff_words / 200)
+        if pff_words > 0 and pff_minutes < 1 then
+            set pff_minutes to 1
+        end
+        set pff_page to map_put_impl(pff_page, "word_count", pff_words)
+        set pff_page to map_put_impl(pff_page, "reading_time", pff_minutes)
         give back {ok: yes, page: pff_page, body: pff_parsed.body, message: ""}
     end
     to duplicate_page_errors_impl(dpe_pages)
@@ -3545,6 +3607,70 @@ module AppSsg
         end
         give back {ok: yes, cache: clr_primary.cache, recovered: no, source: "primary", backup: clr_backup_path, quarantine: "", message: clr_primary.message, status: clr_primary.status}
     end
+    to cache_health_impl(chh_path)
+        set chh_primary to cache_load_impl(chh_path)
+        set chh_backup_path to cache_backup_path_impl(chh_path)
+        set chh_backup to cache_load_impl(chh_backup_path)
+        set chh_recoverable to no
+        if chh_primary.status is not "ok" and chh_primary.status is not "missing" and chh_backup.status is "ok" then
+            set chh_recoverable to yes
+        end
+        set chh_primary_ok to no
+        if chh_primary.status is "ok" then
+            set chh_primary_ok to yes
+        end
+        give back {ok: yes, path: chh_path, status: chh_primary.status, primary_ok: chh_primary_ok, entries: length(chh_primary.cache.entries), artifacts: length(chh_primary.cache.artifacts), sources: length(chh_primary.cache.sources), message: chh_primary.message, backup_path: chh_backup_path, backup_exists: files.exists(chh_backup_path), backup_status: chh_backup.status, backup_entries: length(chh_backup.cache.entries), recoverable: chh_recoverable}
+    end
+    to cache_quarantine_impl(cqu_path)
+        if trim(to_text_value_impl(cqu_path)) is "" then
+            give back {ok: no, skipped: yes, path: "", status: "missing", message: "No cache path given."}
+        end
+        if files.exists(cqu_path) is no then
+            give back {ok: yes, skipped: yes, path: "", status: "missing", message: "No cache to quarantine."}
+        end
+        set cqu_loaded to cache_load_impl(cqu_path)
+        if cqu_loaded.status is "ok" then
+            give back {ok: yes, skipped: yes, path: "", status: "ok", message: "Cache is valid; nothing to quarantine."}
+        end
+        try
+            set cqu_source to files.read(cqu_path)
+        catch cqu_error
+            give back {ok: no, skipped: no, path: "", status: cqu_loaded.status, message: "Cannot read cache for quarantine: " + to_text(cqu_error)}
+        end
+        set cqu_target to cqu_path + ".corrupt"
+        set cqu_written to write_file_atomic_impl(cqu_target, cqu_source)
+        if cqu_written.ok is no then
+            give back {ok: no, skipped: no, path: cqu_target, status: cqu_loaded.status, message: cqu_written.message}
+        end
+        give back {ok: yes, skipped: no, path: cqu_target, status: cqu_loaded.status, message: "Quarantined cache at " + cqu_target + "."}
+    end
+    to cache_repair_impl(crep_path)
+        set crep_text to trim(to_text_value_impl(crep_path))
+        if crep_text is "" then
+            give back {ok: no, repaired: no, quarantined: "", path: "", source: "", entries: 0, message: "No cache path given."}
+        end
+        set crep_primary to cache_load_impl(crep_text)
+        if crep_primary.status is "ok" then
+            give back {ok: yes, repaired: no, quarantined: "", path: crep_text, source: "primary", entries: length(crep_primary.cache.entries), message: "Cache is healthy; nothing to repair."}
+        end
+        if crep_primary.status is "missing" then
+            give back {ok: yes, repaired: no, quarantined: "", path: crep_text, source: "primary", entries: 0, message: "No cache to repair."}
+        end
+        set crep_recovered to cache_load_with_recovery_impl(crep_text)
+        if crep_recovered.recovered is no then
+            give back {ok: no, repaired: no, quarantined: "", path: crep_text, source: crep_recovered.source, entries: 0, message: "Cannot repair cache: " + crep_recovered.message}
+        end
+        set crep_quarantine to cache_quarantine_impl(crep_text)
+        if crep_quarantine.ok is no then
+            give back {ok: no, repaired: no, quarantined: "", path: crep_text, source: crep_recovered.source, entries: length(crep_recovered.cache.entries), message: crep_quarantine.message}
+        end
+        set crep_sealed to cache_seal_impl(crep_recovered.cache)
+        set crep_saved to cache_save_impl(crep_text, crep_sealed)
+        if crep_saved.ok is no then
+            give back {ok: no, repaired: no, quarantined: crep_quarantine.path, path: crep_text, source: crep_recovered.source, entries: length(crep_recovered.cache.entries), message: crep_saved.message}
+        end
+        give back {ok: yes, repaired: yes, quarantined: crep_quarantine.path, path: crep_text, source: crep_recovered.source, entries: length(crep_recovered.cache.entries), message: "Repaired cache from " + crep_recovered.source + "."}
+    end
     to cache_backup_impl(cbk_path)
         if files.exists(cbk_path) is no then
             give back {ok: yes, path: cache_backup_path_impl(cbk_path), message: ""}
@@ -3779,19 +3905,29 @@ module AppSsg
     end
     to lock_status_impl(aslt_path)
         if trim(to_text_value_impl(aslt_path)) is "" then
-            give back {held: no, stale: no, owner: nothing, message: "No lock path given."}
+            give back {held: no, stale: no, owner: nothing, pid: 0, session: "", epoch: 0, age: 0, message: "No lock path given."}
         end
         if files.exists(aslt_path) is no then
-            give back {held: no, stale: no, owner: nothing, message: ""}
+            give back {held: no, stale: no, owner: nothing, pid: 0, session: "", epoch: 0, age: 0, message: ""}
         end
         set aslt_current to lock_read_impl(aslt_path)
         if aslt_current.ok is no then
-            give back {held: no, stale: yes, owner: nothing, message: aslt_current.message}
+            give back {held: no, stale: yes, owner: nothing, pid: 0, session: "", epoch: 0, age: 0, message: aslt_current.message}
+        end
+        set aslt_pid to number_value_impl(field_get_impl(aslt_current.owner, "pid").value, 0)
+        set aslt_session to to_text_value_impl(field_get_impl(aslt_current.owner, "session").value)
+        set aslt_epoch to number_value_impl(field_get_impl(aslt_current.owner, "epoch").value, 0)
+        set aslt_age to 0
+        if aslt_epoch > 0 then
+            set aslt_age to time.now().seconds - aslt_epoch
+            if aslt_age < 0 then
+                set aslt_age to 0
+            end
         end
         if lock_stale_impl(aslt_path) is yes then
-            give back {held: no, stale: yes, owner: aslt_current.owner, message: ""}
+            give back {held: no, stale: yes, owner: aslt_current.owner, pid: aslt_pid, session: aslt_session, epoch: aslt_epoch, age: aslt_age, message: ""}
         end
-        give back {held: yes, stale: no, owner: aslt_current.owner, message: ""}
+        give back {held: yes, stale: no, owner: aslt_current.owner, pid: aslt_pid, session: aslt_session, epoch: aslt_epoch, age: aslt_age, message: ""}
     end
     to acquire_lock_impl(asal_path, asal_pid, asal_session)
         if trim(to_text_value_impl(asal_path)) is "" then
@@ -3852,6 +3988,58 @@ module AppSsg
             files.delete(asrl_path)
         catch asrl_error
             give back {ok: no, message: "Cannot remove lock " + asrl_path + ": " + to_text(asrl_error)}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to lock_refresh_impl(lkref_path, lkref_pid, lkref_session)
+        if trim(to_text_value_impl(lkref_path)) is "" then
+            give back {ok: no, refreshed: no, owner: nothing, message: "No lock path given."}
+        end
+        set lkref_current to lock_read_impl(lkref_path)
+        if lkref_current.ok is no then
+            give back {ok: no, refreshed: no, owner: nothing, message: lkref_current.message}
+        end
+        set lkref_owner_pid to number_value_impl(field_get_impl(lkref_current.owner, "pid").value, 0)
+        set lkref_owner_session to to_text_value_impl(field_get_impl(lkref_current.owner, "session").value)
+        if lkref_owner_pid is not lkref_pid or lkref_owner_session is not lkref_session then
+            give back {ok: no, refreshed: no, owner: lkref_current.owner, message: "Lock is owned by another build."}
+        end
+        set lkref_payload to lock_payload_impl(lkref_pid, lkref_session)
+        set lkref_write to write_file_atomic_impl(lkref_path, json.stringify(lkref_payload) + "\n")
+        if lkref_write.ok is no then
+            give back {ok: no, refreshed: no, owner: lkref_payload, message: lkref_write.message}
+        end
+        set lkref_verified to lock_read_impl(lkref_path)
+        if lkref_verified.ok is no then
+            give back {ok: no, refreshed: no, owner: lkref_payload, message: lkref_verified.message}
+        end
+        if to_text_value_impl(field_get_impl(lkref_verified.owner, "session").value) is not lkref_session then
+            give back {ok: no, refreshed: no, owner: lkref_verified.owner, message: "Lock ownership changed while refreshing."}
+        end
+        give back {ok: yes, refreshed: yes, owner: lkref_verified.owner, message: ""}
+    end
+    to release_lock_session_impl(lkrel_path, lkrel_pid, lkrel_session)
+        if trim(to_text_value_impl(lkrel_path)) is "" then
+            give back {ok: no, message: "No lock path given."}
+        end
+        if files.exists(lkrel_path) is no then
+            give back {ok: yes, message: ""}
+        end
+        set lkrel_current to lock_read_impl(lkrel_path)
+        if lkrel_current.ok is yes then
+            set lkrel_owner_pid to number_value_impl(field_get_impl(lkrel_current.owner, "pid").value, 0)
+            set lkrel_owner_session to to_text_value_impl(field_get_impl(lkrel_current.owner, "session").value)
+            if lkrel_owner_pid > 0 and lkrel_owner_pid is not lkrel_pid then
+                give back {ok: no, message: "Lock is owned by pid " + to_text(lkrel_owner_pid) + "."}
+            end
+            if lkrel_session is not "" and lkrel_owner_session is not "" and lkrel_owner_session is not lkrel_session then
+                give back {ok: no, message: "Lock is owned by another session."}
+            end
+        end
+        try
+            files.delete(lkrel_path)
+        catch lkrel_error
+            give back {ok: no, message: "Cannot remove lock " + lkrel_path + ": " + to_text(lkrel_error)}
         end
         give back {ok: yes, message: ""}
     end
@@ -4668,13 +4856,14 @@ module AppSsg
         end
         set cln_candidates to append_unique_impl(cln_candidates, cln_cache_path)
         set cln_candidates to append_unique_impl(cln_candidates, cln_cache_path + CACHE_BACKUP_SUFFIX)
+        set cln_candidates to append_unique_impl(cln_candidates, cln_cache_path + ".corrupt")
         set cln_candidates to append_unique_impl(cln_candidates, cln_cache_path + LOCK_SUFFIX)
         set cln_removed to []
         set cln_skipped to []
         set cln_errors to []
         for each cln_file in cln_candidates
             set cln_state_file to no
-            if cln_file is cln_cache_path or cln_file is cln_cache_path + CACHE_BACKUP_SUFFIX or cln_file is cln_cache_path + LOCK_SUFFIX then
+            if cln_file is cln_cache_path or cln_file is cln_cache_path + CACHE_BACKUP_SUFFIX or cln_file is cln_cache_path + ".corrupt" or cln_file is cln_cache_path + LOCK_SUFFIX then
                 set cln_state_file to yes
             end
             if cln_lock_path is not "" and cln_file is cln_lock_path then
@@ -4710,7 +4899,7 @@ module AppSsg
         give back {ok: cln_ok, removed: cln_removed, skipped: cln_skipped, errors: cln_errors, message: cln_message}
     end
     to usage_impl()
-        set us_lines to ["app-ssg - a static site generator with frontmatter, templates and clean HTML", "", "Usage:", "  rb run src/app-ssg.rb build [options]", "  rb run src/app-ssg.rb watch [options]", "  rb run src/app-ssg.rb render FILE [--layout FILE]", "  rb run src/app-ssg.rb clean [options]", "  rb run src/app-ssg.rb version", "  rb run src/app-ssg.rb --help", "", "Build options:", "  --content DIR      Content directory (default: content)", "  --output DIR       Output directory (default: public)", "  --layout FILE      Layout template (default: layout.html)", "  --drafts           Include pages marked draft: yes", "  --dry-run          Render without writing files", "  --prune            Remove outputs for deleted sources", "  --lenient          Keep building when a content file fails", "  --site KEY=VALUE   Set a site value (repeatable)", "  --partials-dir DIR Load templates from a partials directory", "  --cache            Reuse the incremental rebuild cache", "  --cache-file FILE  Cache file (default: OUTPUT/.ssg-cache.json)", "  --cache-backup     Keep a .bak copy of the cache", "  --no-cache-backup  Do not keep a cache backup", "  --no-cache-recover Do not recover from a cache backup", "  --incremental      Alias for --cache", "  --lock             Guard the build with a lock file", "  --lock-file FILE   Lock file (default: CACHE.lock)", "  --sitemap [FILE]   Emit sitemap.xml (default) or FILE", "  --feed [FILE]      Emit feed.xml (default) or FILE", "  --rss [FILE]       Alias for --feed", "  --taxonomy [NAMES] Emit taxonomy pages for tags,categories", "  --taxonomy-dir DIR Write taxonomy pages below DIR", "  --taxonomy-flat    Write taxonomy pages as flat files", "  --artifacts        Emit taxonomy pages, feed and sitemap", "  --base-url URL     Absolute site URL used by feeds and sitemaps", "  --feed-title T     Feed channel title", "  --feed-description D Feed channel description", "", "Watch options:", "  --once             Scan and rebuild once", "  --iterations N     Number of watch scans (default: 1)", "  --interval SECONDS Delay between scans", "", "Clean options:", "  --content DIR      Protected content directory (default: content)", "  --output DIR       Output directory to clean (default: public)", "  --cache-file FILE  Cache file to remove", "  --dry-run          Report files without deleting them", "", "Options may also be written as --name=value. Markdown files may start with", "a --- frontmatter block. Templates support variables, conditionals, loops", "and includes."]
+        set us_lines to ["app-ssg - a static site generator with frontmatter, templates and clean HTML", "", "Usage:", "  rb run src/app-ssg.rb build [options]", "  rb run src/app-ssg.rb watch [options]", "  rb run src/app-ssg.rb render FILE [--layout FILE]", "  rb run src/app-ssg.rb clean [options]", "  rb run src/app-ssg.rb cache-status [--cache-file FILE]", "  rb run src/app-ssg.rb cache-repair [--cache-file FILE]", "  rb run src/app-ssg.rb lock-status [--lock-file FILE]", "  rb run src/app-ssg.rb version", "  rb run src/app-ssg.rb --help", "", "Build options:", "  --content DIR      Content directory (default: content)", "  --output DIR       Output directory (default: public)", "  --layout FILE      Layout template (default: layout.html)", "  --drafts           Include pages marked draft: yes", "  --dry-run          Render without writing files", "  --prune            Remove outputs for deleted sources", "  --lenient          Keep building when a content file fails", "  --site KEY=VALUE   Set a site value (repeatable)", "  --partials-dir DIR Load templates from a partials directory", "  --cache            Reuse the incremental rebuild cache", "  --cache-file FILE  Cache file (default: OUTPUT/.ssg-cache.json)", "  --cache-backup     Keep a .bak copy of the cache", "  --no-cache-backup  Do not keep a cache backup", "  --no-cache-recover Do not recover from a cache backup", "  --incremental      Alias for --cache", "  --lock             Guard the build with a lock file", "  --lock-file FILE   Lock file (default: CACHE.lock)", "  --sitemap [FILE]   Emit sitemap.xml (default) or FILE", "  --feed [FILE]      Emit feed.xml (default) or FILE", "  --rss [FILE]       Alias for --feed", "  --taxonomy [NAMES] Emit taxonomy pages for tags,categories", "  --taxonomy-dir DIR Write taxonomy pages below DIR", "  --taxonomy-flat    Write taxonomy pages as flat files", "  --artifacts        Emit taxonomy pages, feed and sitemap", "  --base-url URL     Absolute site URL used by feeds and sitemaps", "  --feed-title T     Feed channel title", "  --feed-description D Feed channel description", "", "Watch options:", "  --once             Scan and rebuild once", "  --iterations N     Number of watch scans (default: 1)", "  --interval SECONDS Delay between scans", "", "Clean options:", "  --content DIR      Protected content directory (default: content)", "  --output DIR       Output directory to clean (default: public)", "  --cache-file FILE  Cache file to remove", "  --dry-run          Report files without deleting them", "", "Options may also be written as --name=value. Markdown files may start with", "a --- frontmatter block. Templates support variables, conditionals, loops", "and includes."]
         give back join(us_lines, "\n")
     end
     to cli_error_impl(ce_message)
@@ -4965,6 +5154,57 @@ module AppSsg
         end
         if rc_command is "version" or rc_command is "--version" or rc_command is "-v" then
             give back cli_success_impl(version_impl())
+        end
+        set rc_help_requested to no
+        for each rc_arg in rc_arguments
+            if rc_arg is "--help" or rc_arg is "-h" then
+                set rc_help_requested to yes
+            end
+        end
+        if rc_help_requested is yes then
+            give back cli_success_impl(usage_impl())
+        end
+        if rc_command is "cache-status" or rc_command is "cache-check" then
+            set rc_cache_parsed to parse_build_options_impl(rc_arguments, 1)
+            if rc_cache_parsed.ok is no then
+                give back cli_error_impl(rc_cache_parsed.message)
+            end
+            set rc_health to cache_health_impl(cache_path_impl(rc_cache_parsed.options))
+            set rc_health_message to "Cache " + rc_health.status + ": " + to_text(rc_health.entries) + " entr(ies), " + to_text(rc_health.artifacts) + " artifact(s), " + to_text(rc_health.sources) + " source(s)."
+            if rc_health.recoverable is yes then
+                set rc_health_message to rc_health_message + " Backup recovery is available."
+            end
+            give back cli_success_impl(rc_health_message)
+        end
+        if rc_command is "cache-repair" then
+            set rc_repair_parsed to parse_build_options_impl(rc_arguments, 1)
+            if rc_repair_parsed.ok is no then
+                give back cli_error_impl(rc_repair_parsed.message)
+            end
+            set rc_repaired to cache_repair_impl(cache_path_impl(rc_repair_parsed.options))
+            if rc_repaired.ok is no then
+                give back cli_error_impl(rc_repaired.message)
+            end
+            give back cli_success_impl(rc_repaired.message)
+        end
+        if rc_command is "lock-status" or rc_command is "lock-check" then
+            set rc_lock_parsed to parse_build_options_impl(rc_arguments, 1)
+            if rc_lock_parsed.ok is no then
+                give back cli_error_impl(rc_lock_parsed.message)
+            end
+            set rc_lock_path to cache_lock_path_impl(rc_lock_parsed.options)
+            set rc_lock_state to lock_status_impl(rc_lock_path)
+            set rc_lock_word to "free"
+            if rc_lock_state.held is yes then
+                set rc_lock_word to "held"
+            else if rc_lock_state.stale is yes then
+                set rc_lock_word to "stale"
+            end
+            set rc_lock_message to "Lock " + rc_lock_word + ": " + rc_lock_path
+            if rc_lock_state.pid > 0 then
+                set rc_lock_message to rc_lock_message + " (pid " + to_text(rc_lock_state.pid) + ")"
+            end
+            give back cli_success_impl(rc_lock_message)
         end
         if rc_command is "clean" then
             set rc_clean_parsed to parse_build_options_impl(rc_arguments, 1)
@@ -5307,7 +5547,7 @@ module AppSsg
             give back bsw_failure
         end
         set bsw_built to build_site_impl(bs_options)
-        set bsw_released to release_lock_impl(bsw_lock_path, bsw_lock_pid)
+        set bsw_released to release_lock_session_impl(bsw_lock_path, bsw_lock_pid, bsw_lock_session)
         set bsw_built.lock_path to bsw_lock_path
         set bsw_built.lock_stale to bsw_lock_acquired.stale
         if bsw_released.ok is no then
@@ -5614,6 +5854,27 @@ module AppSsg
     end
     to release_lock(asrl_path, asrl_pid)
         give back release_lock_impl(asrl_path, asrl_pid)
+    end
+    to release_lock_session(lkrel_path, lkrel_pid, lkrel_session)
+        give back release_lock_session_impl(lkrel_path, lkrel_pid, lkrel_session)
+    end
+    to lock_refresh(lkref_path, lkref_pid, lkref_session)
+        give back lock_refresh_impl(lkref_path, lkref_pid, lkref_session)
+    end
+    to cache_health(chh_path)
+        give back cache_health_impl(chh_path)
+    end
+    to cache_quarantine(cqu_path)
+        give back cache_quarantine_impl(cqu_path)
+    end
+    to cache_repair(crep_path)
+        give back cache_repair_impl(crep_path)
+    end
+    to page_excerpt(pex_body)
+        give back page_excerpt_impl(pex_body)
+    end
+    to word_count(pwc_value)
+        give back count_words_impl(pwc_value)
     end
     export all
 end
