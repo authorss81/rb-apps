@@ -590,6 +590,17 @@ to redact_request_like(rrl_record)
     if record_has_key(rrl_record, "actual") and is_text(rrl_record.actual) then
         set rrl_record.actual to redact_text(rrl_record.actual)
     end
+    if record_has_key(rrl_record, "tags") and is_list(rrl_record.tags) then
+        set rrl_tags to []
+        for each rrl_tag in rrl_record.tags
+            if is_text(rrl_tag) then
+                append("rrl_tags", redact_text(rrl_tag))
+            else
+                append("rrl_tags", rrl_tag)
+            end
+        end
+        set rrl_record.tags to rrl_tags
+    end
     if record_has_key(rrl_record, "request") then
         set rrl_record.request to redact_request_like(rrl_record.request)
     end
@@ -976,7 +987,7 @@ to recover_history(rh_path)
         if rh_backup.ok is no then
             give back {ok: no, entries: [], valid: 0, invalid: 0, backup: "", backup_used: yes, recovered: no, restored: no, fresh: no, repaired: 0, error: rh_backup.error}
         end
-        if rh_backup.invalid > 0 then
+        if rh_backup.invalid > 0 and length(rh_backup.entries) is 0 then
             give back {ok: no, entries: [], valid: 0, invalid: rh_backup.invalid, backup: "", backup_used: yes, recovered: no, restored: no, fresh: no, repaired: 0, error: "history is missing and its backup is corrupt"}
         end
         set rh_kept to history_bounded_entries(rh_backup.entries)
@@ -985,7 +996,8 @@ to recover_history(rh_path)
         if rh_restore.ok is no then
             give back {ok: no, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: "", backup_used: yes, recovered: no, restored: no, fresh: no, repaired: 0, error: "history is missing; could not restore backup: " + as_text(rh_restore.error)}
         end
-        give back {ok: yes, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: "", backup_used: yes, recovered: no, restored: yes, fresh: no, repaired: rh_backup.valid - length(rh_kept), error: "history missing; used backup"}
+        set rh_repaired to rh_backup.invalid + rh_backup.valid - length(rh_kept)
+        give back {ok: yes, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: "", backup_used: yes, recovered: rh_backup.invalid > 0, restored: yes, fresh: no, repaired: rh_repaired, error: "history missing; used backup"}
     end
     set rh_primary to history_snapshot(rh_path)
     if rh_primary.ok is no then
@@ -993,7 +1005,7 @@ to recover_history(rh_path)
             give back {ok: no, entries: [], valid: 0, invalid: 0, backup: "", backup_used: no, recovered: no, restored: no, fresh: no, repaired: 0, error: rh_primary.error}
         end
         set rh_backup to history_snapshot(rh_backup_path)
-        if rh_backup.ok is no or rh_backup.invalid > 0 then
+        if rh_backup.ok is no or (rh_backup.invalid > 0 and length(rh_backup.entries) is 0) then
             give back {ok: no, entries: [], valid: 0, invalid: 0, backup: "", backup_used: yes, recovered: no, restored: no, fresh: no, repaired: 0, error: rh_primary.error}
         end
         set rh_kept to history_bounded_entries(rh_backup.entries)
@@ -1002,19 +1014,21 @@ to recover_history(rh_path)
         if rh_restore.ok is no then
             give back {ok: no, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: rh_quarantined, backup_used: yes, recovered: yes, restored: no, fresh: no, repaired: 0, error: "could not restore history backup: " + as_text(rh_restore.error)}
         end
-        give back {ok: yes, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: rh_quarantined, backup_used: yes, recovered: yes, restored: yes, fresh: no, repaired: rh_backup.valid - length(rh_kept), error: rh_primary.error}
+        set rh_repaired to rh_backup.invalid + rh_backup.valid - length(rh_kept)
+        give back {ok: yes, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: rh_quarantined, backup_used: yes, recovered: yes, restored: yes, fresh: no, repaired: rh_repaired, error: rh_primary.error}
     end
     if rh_primary.invalid is 0 then
         give back {ok: yes, entries: rh_primary.entries, valid: rh_primary.valid, invalid: 0, backup: "", backup_used: no, recovered: no, restored: no, fresh: no, repaired: 0, error: nothing}
     end
     if rh_primary.valid is 0 and files.exists(rh_backup_path) is yes then
         set rh_backup to history_snapshot(rh_backup_path)
-        if rh_backup.ok is yes and rh_backup.invalid is 0 and length(rh_backup.entries) > 0 then
+        if rh_backup.ok is yes and length(rh_backup.entries) > 0 then
             set rh_kept to history_bounded_entries(rh_backup.entries)
             set rh_quarantined to quarantine(rh_path)
             set rh_restore to atomic_write(rh_path, history_lines_content(rh_kept), "history")
             if rh_restore.ok is yes then
-                give back {ok: yes, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: rh_quarantined, backup_used: yes, recovered: yes, restored: yes, fresh: no, repaired: rh_primary.invalid + rh_backup.valid - length(rh_kept), error: "history was corrupt; used backup"}
+                set rh_repaired to rh_primary.invalid + rh_backup.invalid + rh_backup.valid - length(rh_kept)
+                give back {ok: yes, entries: rh_kept, valid: length(rh_kept), invalid: 0, backup: rh_quarantined, backup_used: yes, recovered: yes, restored: yes, fresh: no, repaired: rh_repaired, error: "history was corrupt; used backup"}
             end
         end
     end
@@ -1290,6 +1304,7 @@ to append_history(ah_path, ah_entry, ah_limit)
     set ah_existing_entries to []
     set ah_existing_invalid to 0
     set ah_backup_recovered to no
+    set ah_backup_repaired to 0
     if files.exists(ah_path) is no and files.exists(ah_path + BACKUP_SUFFIX) is yes then
         set ah_recovery to recover_history(ah_path)
         if ah_recovery.ok is no then
@@ -1298,6 +1313,7 @@ to append_history(ah_path, ah_entry, ah_limit)
         end
         if ah_recovery.restored is yes then
             set ah_backup_recovered to yes
+            set ah_backup_repaired to ah_recovery.repaired
         end
     end
     if files.exists(ah_path) is yes then
@@ -1346,7 +1362,7 @@ to append_history(ah_path, ah_entry, ah_limit)
     end
     release_lock(ah_lock_path, ah_pid)
     set ah_pruned to length(ah_existing_entries) + 1 - length(ah_plan.entries)
-    set ah_repaired to ah_existing_invalid
+    set ah_repaired to ah_existing_invalid + ah_backup_repaired
     set ah_recovered to no
     if ah_pruned > 0 or ah_repaired > 0 or ah_backup_recovered is yes then
         set ah_recovered to yes
@@ -1360,6 +1376,7 @@ to repair_history(rh_path)
     if trim(rh_path) is "" then
         give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: "no history path given"}
     end
+    set rh_recovery_repaired to 0
     if files.exists(rh_path) is no then
         set rh_recovery to recover_history(rh_path)
         if rh_recovery.ok is no then
@@ -1368,13 +1385,14 @@ to repair_history(rh_path)
         if rh_recovery.fresh is yes then
             give back {ok: yes, repaired: 0, valid: 0, invalid: 0, fresh: yes, backup: "", error: nothing}
         end
+        set rh_recovery_repaired to rh_recovery.repaired
     end
     set rh_loaded to load_history_relaxed(rh_path)
     if rh_loaded.ok is no then
         give back {ok: no, repaired: 0, valid: 0, invalid: 0, fresh: no, backup: "", error: rh_loaded.error}
     end
     if rh_loaded.invalid is 0 and rh_loaded.size <= MAX_STATE_FILE_BYTES and rh_loaded.count <= MAX_HISTORY_FILE_LINES then
-        give back {ok: yes, repaired: 0, valid: rh_loaded.valid, invalid: 0, fresh: no, backup: "", error: nothing}
+        give back {ok: yes, repaired: rh_recovery_repaired, valid: rh_loaded.valid, invalid: 0, fresh: no, backup: "", error: nothing}
     end
     set rh_pid to current_pid()
     set rh_lock_path to default_lock_path(rh_path)
@@ -1417,7 +1435,7 @@ to repair_history(rh_path)
     if rh_written.ok is no then
         give back {ok: no, repaired: 0, valid: rh_reloaded.valid, invalid: rh_reloaded.invalid, fresh: no, backup: "", error: rh_written.error}
     end
-    set rh_repaired to rh_reloaded.invalid + rh_plan.dropped + rh_recovered_repairs
+    set rh_repaired to rh_reloaded.invalid + rh_plan.dropped + rh_recovered_repairs + rh_recovery_repaired
     give back {ok: yes, repaired: rh_repaired, valid: length(rh_plan.entries), invalid: 0, fresh: no, backup: rh_written.backup, error: nothing}
 end
 to import_entry_valid(iev_entry)

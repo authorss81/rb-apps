@@ -1,4 +1,15 @@
 module ApiAssertions
+    to strip_body_bom(sbb_text)
+        if is_text(sbb_text) is no then
+            give back ""
+        end
+        if length(sbb_text) >= 1 then
+            if text.slice(sbb_text, 0, 1) is "\uFEFF" then
+                give back text.slice(sbb_text, 1, length(sbb_text) - 1)
+            end
+        end
+        give back sbb_text
+    end
     to normalize_operator(ao_operator)
         if ao_operator is nothing then
             give back "equals"
@@ -251,7 +262,7 @@ module ApiAssertions
         set re_head to lowercase(re_tokens[0])
         if re_head is "json" then
             try
-                set re_current to json.parse(re_response.body)
+                set re_current to json.parse(strip_body_bom(re_response.body))
             catch re_json_error
                 give back {ok: no, value: nothing, error: "response body is not valid JSON"}
             end
@@ -261,7 +272,7 @@ module ApiAssertions
             set re_start to 1
         else
             try
-                set re_current to json.parse(re_response.body)
+                set re_current to json.parse(strip_body_bom(re_response.body))
             catch re_json_error
                 give back {ok: no, value: nothing, error: "response body is not valid JSON"}
             end

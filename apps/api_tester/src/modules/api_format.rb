@@ -1,6 +1,17 @@
 module ApiFormat
     constant MAX_PRETTY_BYTES to 262144
     constant MAX_PRETTY_DEPTH to 128
+    to strip_body_bom(sbb_text)
+        if is_text(sbb_text) is no then
+            give back ""
+        end
+        if length(sbb_text) >= 1 then
+            if text.slice(sbb_text, 0, 1) is "\uFEFF" then
+                give back text.slice(sbb_text, 1, length(sbb_text) - 1)
+            end
+        end
+        give back sbb_text
+    end
     to indent_text(it_level)
         set it_parts to []
         set it_i to 0
@@ -170,7 +181,7 @@ module ApiFormat
             give back fb_text
         end
         try
-            set fb_parsed to json.parse(fb_text)
+            set fb_parsed to json.parse(strip_body_bom(fb_text))
             if is_record(fb_parsed) or is_list(fb_parsed) then
                 give back pretty_json(fb_parsed, 0)
             end
@@ -454,6 +465,7 @@ module ApiFormat
     to format_history_summary(fh_summary)
         set fh_flaky to af_record_get(fh_summary, "flaky", [])
         set fh_lines to ["History: " + to_text(af_record_get(fh_summary, "runs", 0)) + " runs, " + to_text(af_record_get(fh_summary, "passed_runs", 0)) + " passed, " + to_text(af_record_get(fh_summary, "failed_runs", 0)) + " failed, " + to_text(af_record_get(fh_summary, "pass_rate", 0)) + "% pass rate"]
+        set fh_lines to push(fh_lines, "Attempts: " + to_text(af_record_get(fh_summary, "total_attempts", 0)) + ", retried requests: " + to_text(af_record_get(fh_summary, "retried_requests", 0)) + ", dry runs: " + to_text(af_record_get(fh_summary, "dry_runs", 0)) + ", regressions: " + to_text(af_record_get(fh_summary, "regressed_runs", 0)))
         set fh_total to to_text(af_record_get(fh_summary, "total_entries", 0))
         set fh_window to to_text(af_record_get(fh_summary, "summarized_entries", 0))
         if fh_total is not fh_window then

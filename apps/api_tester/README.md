@@ -25,8 +25,9 @@ bodies, and checks declarative assertions.
   History writes are bounded by a per-entry byte cap, a line-count cap, and a
   projected file-size cap that drops the oldest entries before rewriting.
   A missing or fully corrupt history is restored from its `.bak` copy before an
-  append, and `--repair-history` can run on its own to compact history without
-  executing a suite.
+  append, and a partially corrupt `.bak` is salvaged by keeping its valid
+  entries and dropping damaged lines. `--repair-history` can run on its own to
+  compact history without executing a suite.
   Requested output, history, or `--update-baseline` write failures fail the run.
   `--history-clear` resets the active history and removes its `.bak` copy so a
   cleared file cannot be silently restored, and the list, history-summary,
@@ -50,9 +51,10 @@ bodies, and checks declarative assertions.
   host, bracketed IPv6 hosts must be closed, and explicit ports must be numeric
   and between 1 and 65535.
 - Hide URL credentials, query values, and fragments in reports, list output,
-  and history with `--redact-urls`.
-- Sanitize control characters in text, JSON, TAP, and JUnit output, and bound
-  pretty-printing to keep hostile response bodies from expanding work.
+  tags, and history with `--redact-urls`.
+- Sanitize control characters in text, JSON, TAP, and JUnit output, bound
+  pretty-printing to keep hostile response bodies from expanding work, and
+  tolerate a UTF-8 BOM on JSON response bodies.
 - Plan request batches with `--concurrency`, and retry transient failures with
   `--retries` and `--retry-delay`.
 - Filter by name/URL or tag, cap work with `--max-requests`, stop early with
@@ -89,6 +91,7 @@ apps/api_tester/
   tests/api_tester_slice3_history_export_verify_test.rbl  canonical-Redblue history export and read-only verification tests
   tests/api_tester_slice3_history_import_test.rbl  canonical-Redblue history import, merge, and recovery tests
   tests/api_tester_slice3_recovery_hardening_test.rbl  canonical-Redblue corrupt-primary backup recovery tests
+  tests/api_tester_slice3_backup_salvage_test.rbl  canonical-Redblue partial-backup salvage, redaction, summary, and BOM tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
@@ -284,6 +287,8 @@ rb test tests/api_tester_slice3_persistence_test.rbl
 rb test tests/api_tester_slice3_cli_completion_test.rbl
 rb test tests/api_tester_slice3_history_export_verify_test.rbl
 rb test tests/api_tester_slice3_history_import_test.rbl
+rb test tests/api_tester_slice3_recovery_hardening_test.rbl
+rb test tests/api_tester_slice3_backup_salvage_test.rbl
 ```
 
 `rb test` discovers the existing `.rb` suites; the canonical-Redblue edge,
@@ -303,14 +308,16 @@ run-scoped deterministic flaky detection, state-file caps, corrupt report
 quarantine plus primary restoration, path-alias rejection, stale lock takeover
 with environment-independent PID discovery, reordered baseline comparison,
 suite byte/request caps, history projected-size pruning, overlong-line repair,
-control-character sanitization in every output format, URL and request-id
+control-character sanitization in every output format, URL, request-id, and tag
 redaction in reports, lists, history, and history summaries, exact-key path
 lookup, standalone history repair, history window statistics, history `.bak`
-recovery for missing and corrupt primaries, history clearing and backup
-removal, history export/verify/import round-trips with checksum tamper,
-oversized-line, JSON-array, alias, and backup-recovery cases, output
-persistence for list/summary/export/verify/import/repair/clear actions,
-complete malformed-suite report schemas, bracketed-IPv6 URL redaction, bounded
+recovery for missing and corrupt primaries, salvage of valid entries from
+partially corrupt backups during load, append, import, and repair, history
+clearing and backup removal, history export/verify/import round-trips with
+checksum tamper, oversized-line, JSON-array, alias, and backup-recovery cases,
+output persistence for list/summary/export/verify/import/repair/clear actions,
+complete malformed-suite report schemas, bracketed-IPv6 URL redaction, BOM
+tolerant JSON response assertions and pretty-printing, bounded
 response/report sizes, JSON list output, strict baseline policies, and
 end-to-end suite execution through the production runner with fake transports.
 
@@ -334,9 +341,11 @@ compacts a history, including files that exceed the line or byte cap, before the
 new entry is appended. Recovered `.bak` contents are bounded to the 10,000-line
 and 8 MiB caps before they are written back, so a repaired primary remains
 loadable. When the primary history is missing or completely unreadable, a valid
-`.bak` copy is restored before appending; a corrupt primary is quarantined and
-replaced from `.bak`. `--history-clear` atomically empties the primary even when
-it is corrupt and then removes the `.bak` copy so old entries cannot come back.
+`.bak` copy is restored before appending; if the backup itself is partially
+corrupt, its valid entries are salvaged and the damaged lines are dropped. A
+corrupt primary is quarantined and replaced from `.bak`. `--history-clear`
+atomically empties the primary even when it is corrupt and then removes the
+`.bak` copy so old entries cannot come back.
 History lines are capped at 64 KiB, history files at 10,000 lines, and history
 reads at 8.25 MiB. `--history-import` accepts both checksummed JSONL produced
 by `--history-export` and a plain JSON array, validates each candidate against

@@ -126,3 +126,15 @@ record, list, JSON, hashing, time, regular-expression, and file APIs and add no
 new `[BLOCKED_BY_CORE]` entries. The durability, concurrency, locking,
 canonical-file-identity, numeric-precision, pre-read-size, process-liveness, and
 exit-status limits recorded as API-003 through API-011 still apply.
+
+The Slice 3 backup-salvage pass relaxed recovery so a partially corrupt `.bak`
+is salvaged instead of rejected when the primary is missing, unreadable, or
+fully corrupt. Valid backup entries are restored and damaged lines are dropped,
+with `repaired` counts carried through load, append, import, and standalone
+repair. The same pass redacts URL values inside tags, reports attempt, retry,
+dry-run, and regression totals in the history summary text, and tolerates a
+UTF-8 BOM on JSON response bodies for assertions and pretty-printing. These use
+only existing Redblue text, record, list, JSON, hashing, time, and file APIs and
+add no new `[BLOCKED_BY_CORE]` entries. The durability, concurrency, locking,
+canonical-file-identity, numeric-precision, pre-read-size, process-liveness, and
+exit-status limits recorded as API-003 through API-011 still apply.

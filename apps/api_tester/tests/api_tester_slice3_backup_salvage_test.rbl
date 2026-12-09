@@ -1,0 +1,249 @@
+test "state: missing primary salvages valid entries from a partially corrupt backup"
+    import ApiState
+    set path to "tests/.at_s3bs_missing.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "salvage", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 10)
+    set second to ApiState.history_entry({name: "salvage", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 20)
+    files.write(backup, ApiState.encode_history_line(first) + "\nbroken backup line\n" + ApiState.encode_history_line(second) + "\n")
+    set recovered to ApiState.recover_history(path)
+    expect recovered.ok to be yes
+    expect recovered.restored to be yes
+    expect recovered.backup_used to be yes
+    expect recovered.recovered to be yes
+    expect recovered.valid to be 2
+    expect recovered.invalid to be 0
+    expect recovered.repaired to be 1
+    set loaded to ApiState.load_history(path)
+    expect loaded.ok to be yes
+    expect loaded.valid to be 2
+    expect loaded.invalid to be 0
+    expect loaded.entries[0].epoch to be 10
+    expect loaded.entries[1].epoch to be 20
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3bs_missing.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "state: fully corrupt primary salvages a partially corrupt backup"
+    import ApiState
+    set path to "tests/.at_s3bs_corrupt.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "salvage", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 100)
+    set second to ApiState.history_entry({name: "salvage", requests: [{name: "beta", ok: yes, passed: 2, failed: 0}], ok: yes}, 200)
+    files.write(path, "corrupt primary one\ncorrupt primary two\n")
+    files.write(backup, ApiState.encode_history_line(first) + "\nbad backup line\n" + ApiState.encode_history_line(second) + "\n")
+    set recovered to ApiState.recover_history(path)
+    expect recovered.ok to be yes
+    expect recovered.restored to be yes
+    expect recovered.recovered to be yes
+    expect recovered.valid to be 2
+    expect recovered.invalid to be 0
+    expect recovered.repaired to be 3
+    set loaded to ApiState.load_history(path)
+    expect loaded.ok to be yes
+    expect loaded.valid to be 2
+    expect loaded.invalid to be 0
+    expect loaded.entries[0].epoch to be 100
+    expect loaded.entries[1].epoch to be 200
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3bs_corrupt.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "state: append and repair salvage partially corrupt backups"
+    import ApiState
+    set path to "tests/.at_s3bs_append.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "salvage", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 10)
+    set second to ApiState.history_entry({name: "salvage", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 20)
+    set third to ApiState.history_entry({name: "salvage", requests: [{name: "gamma", ok: yes, passed: 1, failed: 0}], ok: yes}, 30)
+    files.write(backup, ApiState.encode_history_line(first) + "\nbad backup line\n" + ApiState.encode_history_line(second) + "\n")
+    set appended to ApiState.append_history(path, third, 10)
+    expect appended.ok to be yes
+    expect appended.appended to be yes
+    expect appended.recovered to be yes
+    expect appended.repaired to be 1
+    expect appended.count to be 3
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 3
+    expect loaded.invalid to be 0
+    expect loaded.entries[0].epoch to be 10
+    expect loaded.entries[1].epoch to be 20
+    expect loaded.entries[2].epoch to be 30
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3bs_append.") then
+            files.delete("tests/" + item)
+        end
+    end
+    set repair_path to "tests/.at_s3bs_repair.jsonl"
+    set repair_backup to repair_path + ".bak"
+    for each item in [repair_path, repair_backup, repair_path + ".tmp", repair_path + ".lock", repair_path + ".lock.bak", repair_path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    files.write(repair_backup, ApiState.encode_history_line(first) + "\nbad backup line\n" + ApiState.encode_history_line(second) + "\n")
+    set repaired to ApiState.repair_history(repair_path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be 1
+    expect repaired.valid to be 2
+    expect repaired.invalid to be 0
+    set reloaded to ApiState.load_history(repair_path)
+    expect reloaded.valid to be 2
+    expect reloaded.invalid to be 0
+    expect reloaded.entries[0].epoch to be 10
+    expect reloaded.entries[1].epoch to be 20
+    for each item in [repair_path, repair_backup, repair_path + ".tmp", repair_path + ".lock", repair_path + ".lock.bak", repair_path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3bs_repair.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "tester: standalone repair salvages a missing primary from a partially corrupt backup"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3bs_cli_repair.jsonl"
+    set backup to path + ".bak"
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "salvage", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 400)
+    set second to ApiState.history_entry({name: "salvage", requests: [{name: "beta", ok: yes, passed: 1, failed: 0}], ok: yes}, 500)
+    files.write(backup, ApiState.encode_history_line(first) + "\nbad backup line\n" + ApiState.encode_history_line(second) + "\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--repair-history"])
+    expect result.ok to be yes
+    expect result.action to be "repair-history"
+    expect result.history_repaired to be 1
+    expect contains(result.text, "History repaired: 2 valid entries") to be yes
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 2
+    expect loaded.invalid to be 0
+    for each item in [path, backup, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3bs_cli_repair.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "state: import salvages a partially corrupt target before merging"
+    import ApiState
+    import ApiTesterFixtures
+    set path to "tests/.at_s3bs_import.jsonl"
+    set backup to path + ".bak"
+    set source to "tests/.at_s3bs_import_source.jsonl"
+    for each item in [path, backup, source, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first to ApiState.history_entry({name: "salvage", requests: [{name: "alpha", ok: yes, passed: 1, failed: 0}], ok: yes}, 10)
+    set second to ApiState.history_entry({name: "salvage", requests: [{name: "beta", ok: no, passed: 0, failed: 1}], ok: no}, 20)
+    set third to ApiState.history_entry({name: "salvage", requests: [{name: "gamma", ok: yes, passed: 1, failed: 0}], ok: yes}, 30)
+    files.write(backup, ApiState.encode_history_line(first) + "\nbad backup line\n" + ApiState.encode_history_line(second) + "\n")
+    files.write(source, ApiState.encode_history_line(third) + "\n")
+    set result to ApiTesterFixtures.run_cli_sample(["--history", path, "--history-import", source, "--history-limit", "10", "--format", "json"])
+    expect result.ok to be yes
+    expect result.action to be "import-history"
+    expect result.history_import.recovered to be yes
+    expect result.history_import.existing to be 2
+    expect result.history_import.imported to be 1
+    expect result.history_import.count to be 3
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 3
+    expect loaded.invalid to be 0
+    expect loaded.entries[0].epoch to be 10
+    expect loaded.entries[1].epoch to be 20
+    expect loaded.entries[2].epoch to be 30
+    for each item in [path, backup, source, path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    for each item in path.list("tests")
+        if starts_with(item, ".at_s3bs_import.") then
+            files.delete("tests/" + item)
+        end
+    end
+end
+test "state: redaction hides URLs in tags ids and nested request fields"
+    import ApiState
+    set entry to {version: 1, epoch: 1, name: "GET http://user:secret@example.test/x?token=abc#frag", tags: ["http://user:secret@example.test/t?key=zzz"], requests: [{name: "http://user:secret@example.test/y?token=abc", id: "http://user:secret@example.test/z?key=zzz", request: {url: "http://user:secret@example.test/y?token=abc", tags: ["http://user:secret@example.test/t?key=zzz"], body: "see http://user:secret@example.test/b?token=abc#frag"}}]}
+    set safe to ApiState.redact_history_entry(entry)
+    set safe_text to json.stringify(safe)
+    expect contains(safe_text, "secret") to be no
+    expect contains(safe_text, "token=abc") to be no
+    expect contains(safe_text, "key=zzz") to be no
+    expect contains(safe_text, "frag") to be no
+    expect contains(safe_text, "REDACTED") to be yes
+    set original_text to json.stringify(entry)
+    expect contains(original_text, "secret") to be yes
+    expect contains(original_text, "token=abc") to be yes
+    expect contains(original_text, "key=zzz") to be yes
+end
+test "format: summary text includes attempts retries dry runs and regressions"
+    import ApiFormat
+    set summary to {runs: 2, passed_runs: 1, failed_runs: 1, pass_rate: 50, total_attempts: 4, retried_requests: 1, dry_runs: 1, regressed_runs: 1, total_entries: 2, summarized_entries: 2, flaky: ["alpha"]}
+    set text to ApiFormat.format_history_summary(summary)
+    expect contains(text, "History: 2 runs") to be yes
+    expect contains(text, "Attempts: 4") to be yes
+    expect contains(text, "retried requests: 1") to be yes
+    expect contains(text, "dry runs: 1") to be yes
+    expect contains(text, "regressions: 1") to be yes
+    expect contains(text, "Flaky: alpha") to be yes
+end
+test "assertions and format tolerate a UTF-8 BOM on response JSON"
+    import ApiAssertions
+    import ApiFormat
+    set response to {ok: yes, body: "\uFEFF{\"ok\": true, \"n\": 2}", error: nothing}
+    set resolved to ApiAssertions.resolve(response, "json.ok")
+    expect resolved.ok to be yes
+    expect resolved.value to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "equals", value: 2}).passed to be yes
+    set pretty to ApiFormat.format_body(response.body)
+    expect starts_with(pretty, "{\n") to be yes
+    expect contains(pretty, "\"ok\": true") to be yes
+    expect contains(pretty, "\uFEFF") to be no
+end
