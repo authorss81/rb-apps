@@ -6,6 +6,7 @@ module RbRedis
     constant DEFAULT_MAX_INPUT to 1048576
     constant DEFAULT_MAX_CLIENTS to 10000
     constant DEFAULT_MAX_OUTPUT to 67108864
+    constant MAX_STRING_SIZE to 536870912
     constant INT64_MAX_DIGITS to "9223372036854775807"
     constant INT64_MIN_MAG to "9223372036854775808"
     constant SNAPSHOT_FORMAT to "rb-redis-snapshot"
@@ -503,7 +504,7 @@ module RbRedis
         give back enc_output
     end
     to command_specs()
-        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
+        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "getex", arity: -2, flags: ["write", "fast"]}, {name: "rename", arity: 3, flags: ["write"]}, {name: "renamenx", arity: 3, flags: ["write", "fast"]}, {name: "copy", arity: -3, flags: ["write"]}, {name: "touch", arity: -2, flags: ["readonly", "fast"]}, {name: "unlink", arity: -2, flags: ["write"]}, {name: "randomkey", arity: 1, flags: ["readonly", "fast"]}, {name: "scan", arity: -2, flags: ["readonly"]}, {name: "getrange", arity: 4, flags: ["readonly"]}, {name: "setrange", arity: 4, flags: ["write", "denyoom"]}, {name: "substr", arity: 4, flags: ["readonly"]}, {name: "expire", arity: -3, flags: ["write", "fast"]}, {name: "pexpire", arity: -3, flags: ["write", "fast"]}, {name: "expireat", arity: -3, flags: ["write", "fast"]}, {name: "pexpireat", arity: -3, flags: ["write", "fast"]}, {name: "ttl", arity: 2, flags: ["readonly", "fast"]}, {name: "pttl", arity: 2, flags: ["readonly", "fast"]}, {name: "persist", arity: 2, flags: ["write", "fast"]}, {name: "expiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "pexpiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
     end
     to command_spec_find(csf_name)
         set csf_lower to lowercase(csf_name)
@@ -717,6 +718,173 @@ module RbRedis
         end
         give back {entries: std_result, existed: std_existed}
     end
+    to now_millis(nwm_server)
+        if not is_record(nwm_server) then
+            give back 0
+        end
+        if not is_number(nwm_server.clock) then
+            give back 0
+        end
+        give back nwm_server.clock * 1000
+    end
+    to expire_index(exi_server, exi_key)
+        if not is_record(exi_server) or not is_list(exi_server.expires) then
+            give back nothing
+        end
+        set exi_i to 0
+        while exi_i < length(exi_server.expires)
+            set exi_entry to exi_server.expires[exi_i]
+            if is_record(exi_entry) and exi_entry.key is exi_key then
+                give back exi_i
+            end
+            set exi_i to exi_i + 1
+        end
+        give back nothing
+    end
+    to expire_at(exa_server, exa_key)
+        set exa_i to expire_index(exa_server, exa_key)
+        if exa_i is nothing then
+            give back nothing
+        end
+        set exa_entry to exa_server.expires[exa_i]
+        if not is_number(exa_entry.at) then
+            give back nothing
+        end
+        give back exa_entry.at
+    end
+    to expire_set(exs_server, exs_key, exs_at)
+        set exs_list to []
+        set exs_done to no
+        if is_list(exs_server.expires) then
+            for each exs_entry in exs_server.expires
+                if is_record(exs_entry) and exs_entry.key is exs_key then
+                    if exs_done is no then
+                        set exs_list to push(exs_list, {key: exs_key, at: exs_at})
+                        set exs_done to yes
+                    end
+                else
+                    set exs_list to push(exs_list, exs_entry)
+                end
+            end
+        end
+        if exs_done is no then
+            set exs_list to push(exs_list, {key: exs_key, at: exs_at})
+        end
+        set exs_server.expires to exs_list
+        give back exs_server
+    end
+    to expire_delete(exd_server, exd_key)
+        set exd_list to []
+        if is_list(exd_server.expires) then
+            for each exd_entry in exd_server.expires
+                if not is_record(exd_entry) or exd_entry.key is not exd_key then
+                    set exd_list to push(exd_list, exd_entry)
+                end
+            end
+        end
+        set exd_server.expires to exd_list
+        give back exd_server
+    end
+    to key_expired(kex_server, kex_key)
+        set kex_at to expire_at(kex_server, kex_key)
+        if kex_at is nothing then
+            give back no
+        end
+        if kex_at <= now_millis(kex_server) then
+            give back yes
+        end
+        give back no
+    end
+    to purge_expired(pge_server)
+        if not is_record(pge_server) then
+            give back pge_server
+        end
+        if not is_list(pge_server.expires) then
+            set pge_server.expires to []
+            give back pge_server
+        end
+        set pge_now to now_millis(pge_server)
+        set pge_keep to []
+        set pge_changed to no
+        for each pge_entry in pge_server.expires
+            set pge_drop to no
+            if not is_record(pge_entry) or not is_text(pge_entry.key) or not is_number(pge_entry.at) then
+                set pge_drop to yes
+            else if pge_entry.at <= pge_now then
+                set pge_deleted to store_delete(pge_server.store, pge_entry.key)
+                if pge_deleted.existed is yes then
+                    set pge_server.store to pge_deleted.entries
+                    set pge_server to touch_key(pge_server, pge_entry.key)
+                end
+                set pge_drop to yes
+            else if store_get(pge_server.store, pge_entry.key).found is no then
+                set pge_drop to yes
+            end
+            if pge_drop is yes then
+                set pge_changed to yes
+            else
+                set pge_keep to push(pge_keep, pge_entry)
+            end
+        end
+        if pge_changed is yes then
+            set pge_server.expires to pge_keep
+        end
+        give back pge_server
+    end
+    to expiry_deadline(edl_mode, edl_value, edl_now)
+        if edl_mode is "EX" then
+            give back edl_now + edl_value * 1000
+        end
+        if edl_mode is "PX" then
+            give back edl_now + edl_value
+        end
+        if edl_mode is "EXAT" then
+            give back edl_value * 1000
+        end
+        if edl_mode is "PXAT" then
+            give back edl_value
+        end
+        give back nothing
+    end
+    to expire_apply(exa_server, exa_key, exa_at, exa_mode)
+        set exa_found to store_get(exa_server.store, exa_key)
+        if exa_found.found is no then
+            give back {server: exa_server, response: encode_integer(0)}
+        end
+        set exa_current to expire_at(exa_server, exa_key)
+        set exa_ok to yes
+        if exa_mode is "NX" then
+            if exa_current is not nothing then
+                set exa_ok to no
+            end
+        else if exa_mode is "XX" then
+            if exa_current is nothing then
+                set exa_ok to no
+            end
+        else if exa_mode is "GT" then
+            if exa_current is nothing or exa_at <= exa_current then
+                set exa_ok to no
+            end
+        else if exa_mode is "LT" then
+            if exa_current is not nothing and exa_at >= exa_current then
+                set exa_ok to no
+            end
+        end
+        if exa_ok is no then
+            give back {server: exa_server, response: encode_integer(0)}
+        end
+        if exa_at <= now_millis(exa_server) then
+            set exa_deleted to store_delete(exa_server.store, exa_key)
+            if exa_deleted.existed is yes then
+                set exa_server.store to exa_deleted.entries
+                set exa_server to touch_key(exa_server, exa_key)
+            end
+            set exa_server to expire_delete(exa_server, exa_key)
+        else
+            set exa_server to expire_set(exa_server, exa_key, exa_at)
+        end
+        give back {server: exa_server, response: encode_integer(1)}
+    end
     to bracket_match(brm_pattern, brm_start, brm_char)
         set brm_i to brm_start + 1
         set brm_negate to no
@@ -927,7 +1095,7 @@ module RbRedis
         give back bst_server
     end
     to new_server(nsv_marker)
-        give back {store: [], clients: [], listeners: [], versions: [], next_client: 1, next_listener: 1, max_input: DEFAULT_MAX_INPUT, max_output: DEFAULT_MAX_OUTPUT, max_clients: DEFAULT_MAX_CLIENTS, idle_timeout: 0, clock: 0, shutting_down: no, version: SERVER_VERSION, persistence_path: nothing, aof_path: nothing, last_saved: 0, last_load: 0, dirty: 0, stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0, rejected: 0, events: 0, ticks: 0, idle_closed: 0, shutdowns: 0, reads: 0, writes: 0, partial_writes: 0, listener_accepts: 0, listener_rejects: 0, rounds: 0, saves: 0, loads: 0, aof_appends: 0, aof_replayed: 0, aof_recovered: 0, transactions: 0, watch_conflicts: 0}}
+        give back {store: [], clients: [], listeners: [], versions: [], expires: [], next_client: 1, next_listener: 1, max_input: DEFAULT_MAX_INPUT, max_output: DEFAULT_MAX_OUTPUT, max_clients: DEFAULT_MAX_CLIENTS, idle_timeout: 0, clock: 0, shutting_down: no, version: SERVER_VERSION, persistence_path: nothing, aof_path: nothing, last_saved: 0, last_load: 0, dirty: 0, stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0, rejected: 0, events: 0, ticks: 0, idle_closed: 0, shutdowns: 0, reads: 0, writes: 0, partial_writes: 0, listener_accepts: 0, listener_rejects: 0, rounds: 0, saves: 0, loads: 0, aof_appends: 0, aof_replayed: 0, aof_recovered: 0, transactions: 0, watch_conflicts: 0}}
     end
     to configure_server(cfs_server, cfs_options)
         if not is_record(cfs_server) then
@@ -1284,12 +1452,19 @@ module RbRedis
             give back {ok: no, text: "", entries: 0, message: "server is not an object"}
         end
         set sne_entries to []
+        set sne_expires to []
         if is_list(sne_server.store) then
             for each sne_entry in sne_server.store
-                set sne_entries to push(sne_entries, {key: arg_text(sne_entry.key), value: arg_text(sne_entry.value)})
+                if key_expired(sne_server, sne_entry.key) is no then
+                    set sne_entries to push(sne_entries, {key: arg_text(sne_entry.key), value: arg_text(sne_entry.value)})
+                    set sne_expiry to expire_at(sne_server, sne_entry.key)
+                    if sne_expiry is not nothing then
+                        set sne_expires to push(sne_expires, {key: arg_text(sne_entry.key), at: sne_expiry})
+                    end
+                end
             end
         end
-        set sne_payload to {format: SNAPSHOT_FORMAT, version: SNAPSHOT_VERSION, server_version: SERVER_VERSION, clock: sne_server.clock, saved_at: sne_server.clock, entries: sne_entries}
+        set sne_payload to {format: SNAPSHOT_FORMAT, version: SNAPSHOT_VERSION, server_version: SERVER_VERSION, clock: sne_server.clock, saved_at: sne_server.clock, entries: sne_entries, expires: sne_expires}
         set sne_text to json.stringify(sne_payload)
         give back {ok: yes, text: hash_sha256(sne_text) + " " + sne_text + "\n", entries: length(sne_entries), payload: sne_payload, message: ""}
     end
@@ -1346,6 +1521,18 @@ module RbRedis
                 set snd_store to store_set(snd_store, snd_entry.key, snd_entry.value)
             end
         end
+        set snd_expire_holder to {expires: []}
+        if is_list(snd_payload.expires) then
+            for each snd_expiry in snd_payload.expires
+                if is_record(snd_expiry) and is_text(snd_expiry.key) and is_number(snd_expiry.at) then
+                    if snd_expiry.at >= 0 then
+                        if store_get(snd_store, snd_expiry.key).found is yes then
+                            set snd_expire_holder to expire_set(snd_expire_holder, snd_expiry.key, snd_expiry.at)
+                        end
+                    end
+                end
+            end
+        end
         set snd_clock to 0
         if is_number(snd_payload.clock) then
             set snd_clock to snd_payload.clock
@@ -1353,7 +1540,7 @@ module RbRedis
                 set snd_clock to 0
             end
         end
-        give back {ok: yes, store: snd_store, clock: snd_clock, entries: length(snd_store), duplicates: snd_duplicates, skipped: snd_skipped, message: ""}
+        give back {ok: yes, store: snd_store, clock: snd_clock, expires: snd_expire_holder.expires, entries: length(snd_store), duplicates: snd_duplicates, skipped: snd_skipped, message: ""}
     end
     to save_snapshot(sav_server, sav_path)
         if not is_record(sav_server) then
@@ -1365,6 +1552,7 @@ module RbRedis
         if trim(sav_path) is "" then
             give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "snapshot path must not be empty"}
         end
+        set sav_server to purge_expired(sav_server)
         set sav_encoded to snapshot_encode(sav_server)
         if sav_encoded.ok is no then
             give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: sav_encoded.message}
@@ -1432,6 +1620,11 @@ module RbRedis
                         set loa_versions to push(loa_versions, {key: loa_entry.key, version: 1})
                     end
                     set loa_server.versions to loa_versions
+                    if is_list(loa_decoded.expires) then
+                        set loa_server.expires to loa_decoded.expires
+                    else
+                        set loa_server.expires to []
+                    end
                     if loa_decoded.clock > loa_server.clock then
                         set loa_server.clock to loa_decoded.clock
                     end
@@ -1481,12 +1674,18 @@ module RbRedis
         if trim(aof_path) is "" then
             give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "append-only file path must not be empty"}
         end
+        set aof_server to purge_expired(aof_server)
         set aof_content to ""
         set aof_count to 0
         if is_list(aof_server.store) then
             for each aof_entry in aof_server.store
                 set aof_content to aof_content + encode_command(["SET", arg_text(aof_entry.key), arg_text(aof_entry.value)])
                 set aof_count to aof_count + 1
+                set aof_deadline to expire_at(aof_server, aof_entry.key)
+                if aof_deadline is not nothing then
+                    set aof_content to aof_content + encode_command(["PEXPIREAT", arg_text(aof_entry.key), to_text(aof_deadline)])
+                    set aof_count to aof_count + 1
+                end
             end
         end
         set aof_temporary to aof_path + TEMP_SUFFIX
@@ -1506,6 +1705,7 @@ module RbRedis
         if not is_list(exc_command) or length(exc_command) is 0 then
             give back exc_no
         end
+        set exc_server to purge_expired(exc_server)
         set exc_name to uppercase(arg_text(exc_command[0]))
         set exc_client to client_find(exc_server, exc_id)
         if exc_name is "MULTI" then
@@ -1609,6 +1809,7 @@ module RbRedis
         if not is_list(exc_command) or length(exc_command) is 0 then
             give back exc_no
         end
+        set exc_server to purge_expired(exc_server)
         set exc_name to uppercase(arg_text(exc_command[0]))
         if exc_name is "PING" then
             if length(exc_command) is 1 then
@@ -1626,10 +1827,92 @@ module RbRedis
             give back {server: exc_server, response: encode_bulk(arg_text(exc_command[1])), close: no}
         end
         if exc_name is "SET" then
-            if length(exc_command) is not 3 then
+            if length(exc_command) < 3 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'set' command"), close: no}
             end
-            set exc_server to store_write(exc_server, arg_text(exc_command[1]), arg_text(exc_command[2]))
+            set exc_set_key to arg_text(exc_command[1])
+            set exc_set_value to arg_text(exc_command[2])
+            set exc_set_nx to no
+            set exc_set_xx to no
+            set exc_set_get to no
+            set exc_set_keepttl to no
+            set exc_set_expire to ""
+            set exc_set_expire_value to 0
+            set exc_set_i to 3
+            while exc_set_i < length(exc_command)
+                set exc_set_opt to uppercase(arg_text(exc_command[exc_set_i]))
+                if exc_set_opt is "NX" then
+                    if exc_set_xx is yes then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_set_nx to yes
+                    set exc_set_i to exc_set_i + 1
+                else if exc_set_opt is "XX" then
+                    if exc_set_nx is yes then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_set_xx to yes
+                    set exc_set_i to exc_set_i + 1
+                else if exc_set_opt is "GET" then
+                    set exc_set_get to yes
+                    set exc_set_i to exc_set_i + 1
+                else if exc_set_opt is "KEEPTTL" then
+                    if exc_set_expire is not "" then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_set_keepttl to yes
+                    set exc_set_i to exc_set_i + 1
+                else if exc_set_opt is "EX" or exc_set_opt is "PX" or exc_set_opt is "EXAT" or exc_set_opt is "PXAT" then
+                    if exc_set_expire is not "" or exc_set_keepttl is yes then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    if exc_set_i + 1 >= length(exc_command) then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_set_number to parse_int(arg_text(exc_command[exc_set_i + 1]))
+                    if exc_set_number is nothing or exc_set_number <= 0 then
+                        give back {server: exc_server, response: encode_error("invalid expire time in 'set' command"), close: no}
+                    end
+                    set exc_set_expire to exc_set_opt
+                    set exc_set_expire_value to exc_set_number
+                    set exc_set_i to exc_set_i + 2
+                else
+                    give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                end
+            end
+            set exc_set_found to store_get(exc_server.store, exc_set_key)
+            set exc_set_blocked to no
+            if exc_set_nx is yes and exc_set_found.found is yes then
+                set exc_set_blocked to yes
+            end
+            if exc_set_xx is yes and exc_set_found.found is no then
+                set exc_set_blocked to yes
+            end
+            if exc_set_blocked is yes then
+                if exc_set_get is yes and exc_set_found.found is yes then
+                    give back {server: exc_server, response: encode_bulk(exc_set_found.value), close: no}
+                end
+                give back {server: exc_server, response: encode_bulk(nothing), close: no}
+            end
+            set exc_set_old to nothing
+            if exc_set_found.found is yes then
+                set exc_set_old to exc_set_found.value
+            end
+            set exc_server to store_write(exc_server, exc_set_key, exc_set_value)
+            if exc_set_expire is "" and exc_set_keepttl is no then
+                set exc_server to expire_delete(exc_server, exc_set_key)
+            end
+            if exc_set_expire is not "" then
+                set exc_set_at to expiry_deadline(exc_set_expire, exc_set_expire_value, now_millis(exc_server))
+                set exc_server to expire_set(exc_server, exc_set_key, exc_set_at)
+                set exc_server to purge_expired(exc_server)
+            end
+            if exc_set_get is yes then
+                if exc_set_old is nothing then
+                    give back {server: exc_server, response: encode_bulk(nothing), close: no}
+                end
+                give back {server: exc_server, response: encode_bulk(exc_set_old), close: no}
+            end
             give back {server: exc_server, response: encode_simple("OK"), close: no}
         end
         if exc_name is "GET" then
@@ -1642,12 +1925,60 @@ module RbRedis
             end
             give back {server: exc_server, response: encode_bulk(exc_found.value), close: no}
         end
+        if exc_name is "GETEX" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'getex' command"), close: no}
+            end
+            set exc_getex_key to arg_text(exc_command[1])
+            set exc_getex_mode to ""
+            set exc_getex_value to 0
+            set exc_getex_i to 2
+            while exc_getex_i < length(exc_command)
+                set exc_getex_opt to uppercase(arg_text(exc_command[exc_getex_i]))
+                if exc_getex_opt is "PERSIST" then
+                    if exc_getex_mode is not "" then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_getex_mode to "PERSIST"
+                    set exc_getex_i to exc_getex_i + 1
+                else if exc_getex_opt is "EX" or exc_getex_opt is "PX" or exc_getex_opt is "EXAT" or exc_getex_opt is "PXAT" then
+                    if exc_getex_mode is not "" then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    if exc_getex_i + 1 >= length(exc_command) then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_getex_number to parse_int(arg_text(exc_command[exc_getex_i + 1]))
+                    if exc_getex_number is nothing or exc_getex_number <= 0 then
+                        give back {server: exc_server, response: encode_error("invalid expire time in 'getex' command"), close: no}
+                    end
+                    set exc_getex_mode to exc_getex_opt
+                    set exc_getex_value to exc_getex_number
+                    set exc_getex_i to exc_getex_i + 2
+                else
+                    give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                end
+            end
+            set exc_getex_found to store_get(exc_server.store, exc_getex_key)
+            if exc_getex_found.found is no then
+                give back {server: exc_server, response: encode_bulk(nothing), close: no}
+            end
+            if exc_getex_mode is "PERSIST" then
+                set exc_server to expire_delete(exc_server, exc_getex_key)
+            else if exc_getex_mode is not "" then
+                set exc_getex_at to expiry_deadline(exc_getex_mode, exc_getex_value, now_millis(exc_server))
+                set exc_server to expire_set(exc_server, exc_getex_key, exc_getex_at)
+                set exc_server to purge_expired(exc_server)
+            end
+            give back {server: exc_server, response: encode_bulk(exc_getex_found.value), close: no}
+        end
         if exc_name is "GETSET" then
             if length(exc_command) is not 3 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'getset' command"), close: no}
             end
             set exc_getset_found to store_get(exc_server.store, arg_text(exc_command[1]))
             set exc_server to store_write(exc_server, arg_text(exc_command[1]), arg_text(exc_command[2]))
+            set exc_server to expire_delete(exc_server, arg_text(exc_command[1]))
             if exc_getset_found.found is no then
                 give back {server: exc_server, response: encode_bulk(nothing), close: no}
             end
@@ -1664,6 +1995,7 @@ module RbRedis
             set exc_getdel_deleted to store_delete(exc_server.store, arg_text(exc_command[1]))
             set exc_server.store to exc_getdel_deleted.entries
             set exc_server to touch_key(exc_server, arg_text(exc_command[1]))
+            set exc_server to expire_delete(exc_server, arg_text(exc_command[1]))
             give back {server: exc_server, response: encode_bulk(exc_getdel_found.value), close: no}
         end
         if exc_name is "SETNX" then
@@ -1677,9 +2009,9 @@ module RbRedis
             set exc_server to store_write(exc_server, arg_text(exc_command[1]), arg_text(exc_command[2]))
             give back {server: exc_server, response: encode_integer(1), close: no}
         end
-        if exc_name is "DEL" then
+        if exc_name is "DEL" or exc_name is "UNLINK" then
             if length(exc_command) < 2 then
-                give back {server: exc_server, response: encode_error("wrong number of arguments for 'del' command"), close: no}
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
             end
             set exc_removed to 0
             set exc_i to 1
@@ -1690,6 +2022,7 @@ module RbRedis
                     set exc_removed to exc_removed + 1
                     set exc_server to touch_key(exc_server, arg_text(exc_command[exc_i]))
                 end
+                set exc_server to expire_delete(exc_server, arg_text(exc_command[exc_i]))
                 set exc_i to exc_i + 1
             end
             give back {server: exc_server, response: encode_integer(exc_removed), close: no}
@@ -1801,6 +2134,7 @@ module RbRedis
             set exc_msi to 1
             while exc_msi < length(exc_command)
                 set exc_server to store_write(exc_server, arg_text(exc_command[exc_msi]), arg_text(exc_command[exc_msi + 1]))
+                set exc_server to expire_delete(exc_server, arg_text(exc_command[exc_msi]))
                 set exc_msi to exc_msi + 2
             end
             give back {server: exc_server, response: encode_simple("OK"), close: no}
@@ -1819,6 +2153,7 @@ module RbRedis
                 set exc_server to touch_key(exc_server, exc_flush_entry.key)
             end
             set exc_server.store to []
+            set exc_server.expires to []
             give back {server: exc_server, response: encode_simple("OK"), close: no}
         end
         if exc_name is "TYPE" then
@@ -1830,6 +2165,346 @@ module RbRedis
                 give back {server: exc_server, response: encode_simple("string"), close: no}
             end
             give back {server: exc_server, response: encode_simple("none"), close: no}
+        end
+        if exc_name is "RENAME" or exc_name is "RENAMENX" then
+            if length(exc_command) is not 3 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_ren_src to arg_text(exc_command[1])
+            set exc_ren_dst to arg_text(exc_command[2])
+            set exc_ren_found to store_get(exc_server.store, exc_ren_src)
+            if exc_ren_found.found is no then
+                give back {server: exc_server, response: encode_error("no such key"), close: no}
+            end
+            if exc_ren_src is exc_ren_dst then
+                if exc_name is "RENAME" then
+                    give back {server: exc_server, response: encode_simple("OK"), close: no}
+                end
+                give back {server: exc_server, response: encode_integer(0), close: no}
+            end
+            if exc_name is "RENAMENX" then
+                if store_get(exc_server.store, exc_ren_dst).found is yes then
+                    give back {server: exc_server, response: encode_integer(0), close: no}
+                end
+            end
+            set exc_ren_value to exc_ren_found.value
+            set exc_ren_at to expire_at(exc_server, exc_ren_src)
+            set exc_ren_src_deleted to store_delete(exc_server.store, exc_ren_src)
+            set exc_server.store to exc_ren_src_deleted.entries
+            set exc_server to touch_key(exc_server, exc_ren_src)
+            set exc_ren_dst_deleted to store_delete(exc_server.store, exc_ren_dst)
+            set exc_server.store to exc_ren_dst_deleted.entries
+            set exc_server.store to store_set(exc_server.store, exc_ren_dst, exc_ren_value)
+            set exc_server to touch_key(exc_server, exc_ren_dst)
+            set exc_server to expire_delete(exc_server, exc_ren_src)
+            set exc_server to expire_delete(exc_server, exc_ren_dst)
+            if exc_ren_at is not nothing then
+                set exc_server to expire_set(exc_server, exc_ren_dst, exc_ren_at)
+            end
+            if exc_name is "RENAME" then
+                give back {server: exc_server, response: encode_simple("OK"), close: no}
+            end
+            give back {server: exc_server, response: encode_integer(1), close: no}
+        end
+        if exc_name is "COPY" then
+            if length(exc_command) < 3 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'copy' command"), close: no}
+            end
+            set exc_copy_src to arg_text(exc_command[1])
+            set exc_copy_dst to arg_text(exc_command[2])
+            set exc_copy_replace to no
+            set exc_copy_i to 3
+            while exc_copy_i < length(exc_command)
+                set exc_copy_opt to uppercase(arg_text(exc_command[exc_copy_i]))
+                if exc_copy_opt is "REPLACE" then
+                    set exc_copy_replace to yes
+                    set exc_copy_i to exc_copy_i + 1
+                else if exc_copy_opt is "DB" then
+                    if exc_copy_i + 1 >= length(exc_command) then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_copy_db to parse_int(arg_text(exc_command[exc_copy_i + 1]))
+                    if exc_copy_db is nothing then
+                        give back {server: exc_server, response: encode_error("value is not an integer or out of range"), close: no}
+                    end
+                    if exc_copy_db is not 0 then
+                        give back {server: exc_server, response: encode_error("DB index is out of range"), close: no}
+                    end
+                    set exc_copy_i to exc_copy_i + 2
+                else
+                    give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                end
+            end
+            if exc_copy_src is exc_copy_dst then
+                give back {server: exc_server, response: encode_error("source and destination objects are the same"), close: no}
+            end
+            set exc_copy_found to store_get(exc_server.store, exc_copy_src)
+            if exc_copy_found.found is no then
+                give back {server: exc_server, response: encode_integer(0), close: no}
+            end
+            if store_get(exc_server.store, exc_copy_dst).found is yes and exc_copy_replace is no then
+                give back {server: exc_server, response: encode_integer(0), close: no}
+            end
+            set exc_copy_at to expire_at(exc_server, exc_copy_src)
+            set exc_copy_deleted to store_delete(exc_server.store, exc_copy_dst)
+            set exc_server.store to exc_copy_deleted.entries
+            set exc_server.store to store_set(exc_server.store, exc_copy_dst, exc_copy_found.value)
+            set exc_server to touch_key(exc_server, exc_copy_dst)
+            set exc_server to expire_delete(exc_server, exc_copy_dst)
+            if exc_copy_at is not nothing then
+                set exc_server to expire_set(exc_server, exc_copy_dst, exc_copy_at)
+            end
+            give back {server: exc_server, response: encode_integer(1), close: no}
+        end
+        if exc_name is "TOUCH" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'touch' command"), close: no}
+            end
+            set exc_touch_count to 0
+            set exc_touch_i to 1
+            while exc_touch_i < length(exc_command)
+                if store_get(exc_server.store, arg_text(exc_command[exc_touch_i])).found is yes then
+                    set exc_touch_count to exc_touch_count + 1
+                end
+                set exc_touch_i to exc_touch_i + 1
+            end
+            give back {server: exc_server, response: encode_integer(exc_touch_count), close: no}
+        end
+        if exc_name is "RANDOMKEY" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'randomkey' command"), close: no}
+            end
+            if not is_list(exc_server.store) or length(exc_server.store) is 0 then
+                give back {server: exc_server, response: encode_bulk(nothing), close: no}
+            end
+            give back {server: exc_server, response: encode_bulk(exc_server.store[0].key), close: no}
+        end
+        if exc_name is "SCAN" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'scan' command"), close: no}
+            end
+            set exc_scan_cursor to parse_int(arg_text(exc_command[1]))
+            if exc_scan_cursor is nothing or exc_scan_cursor < 0 then
+                give back {server: exc_server, response: encode_error("invalid cursor"), close: no}
+            end
+            set exc_scan_pattern to "*"
+            set exc_scan_count to 10
+            set exc_scan_type to ""
+            set exc_scan_i to 2
+            while exc_scan_i < length(exc_command)
+                set exc_scan_opt to uppercase(arg_text(exc_command[exc_scan_i]))
+                if exc_scan_opt is "MATCH" then
+                    if exc_scan_i + 1 >= length(exc_command) then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_scan_pattern to arg_text(exc_command[exc_scan_i + 1])
+                    set exc_scan_i to exc_scan_i + 2
+                else if exc_scan_opt is "COUNT" then
+                    if exc_scan_i + 1 >= length(exc_command) then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_scan_count_value to parse_int(arg_text(exc_command[exc_scan_i + 1]))
+                    if exc_scan_count_value is nothing or exc_scan_count_value <= 0 then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_scan_count to exc_scan_count_value
+                    set exc_scan_i to exc_scan_i + 2
+                else if exc_scan_opt is "TYPE" then
+                    if exc_scan_i + 1 >= length(exc_command) then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    set exc_scan_type to lowercase(arg_text(exc_command[exc_scan_i + 1]))
+                    set exc_scan_i to exc_scan_i + 2
+                else
+                    give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                end
+            end
+            set exc_scan_matches to []
+            if is_list(exc_server.store) then
+                for each exc_scan_entry in exc_server.store
+                    if glob_match(exc_scan_pattern, exc_scan_entry.key) is yes then
+                        if exc_scan_type is "" or exc_scan_type is "string" then
+                            set exc_scan_matches to push(exc_scan_matches, exc_scan_entry.key)
+                        end
+                    end
+                end
+            end
+            set exc_scan_matches to sort(exc_scan_matches)
+            set exc_scan_total to length(exc_scan_matches)
+            set exc_scan_next to 0
+            set exc_scan_page to []
+            if exc_scan_cursor < exc_scan_total then
+                set exc_scan_page to take(skip(exc_scan_matches, exc_scan_cursor), exc_scan_count)
+                set exc_scan_next to exc_scan_cursor + length(exc_scan_page)
+                if exc_scan_next >= exc_scan_total then
+                    set exc_scan_next to 0
+                end
+            end
+            give back {server: exc_server, response: "*2" + CRLF + encode_bulk(to_text(exc_scan_next)) + encode_array(exc_scan_page), close: no}
+        end
+        if exc_name is "GETRANGE" or exc_name is "SUBSTR" then
+            if length(exc_command) is not 4 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_range_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            set exc_range_value to ""
+            if exc_range_found.found is yes then
+                set exc_range_value to arg_text(exc_range_found.value)
+            end
+            set exc_range_start to parse_int(arg_text(exc_command[2]))
+            set exc_range_end to parse_int(arg_text(exc_command[3]))
+            if exc_range_start is nothing or exc_range_end is nothing then
+                give back {server: exc_server, response: encode_error("value is not an integer or out of range"), close: no}
+            end
+            set exc_range_bytes to bytes_from_text(exc_range_value)
+            set exc_range_size to length(exc_range_bytes)
+            set exc_range_empty to no
+            if exc_range_start < 0 then
+                set exc_range_start to exc_range_size + exc_range_start
+            end
+            if exc_range_end < 0 then
+                set exc_range_end to exc_range_size + exc_range_end
+            end
+            if exc_range_start < 0 then
+                set exc_range_start to 0
+            end
+            if exc_range_size is 0 or exc_range_start >= exc_range_size or exc_range_end < 0 or exc_range_start > exc_range_end then
+                set exc_range_empty to yes
+            end
+            if exc_range_end >= exc_range_size then
+                set exc_range_end to exc_range_size - 1
+            end
+            if exc_range_empty is yes then
+                give back {server: exc_server, response: encode_bulk(""), close: no}
+            end
+            set exc_range_selected to take(skip(exc_range_bytes, exc_range_start), exc_range_end - exc_range_start + 1)
+            give back {server: exc_server, response: encode_bulk(bytes_text(exc_range_selected)), close: no}
+        end
+        if exc_name is "SETRANGE" then
+            if length(exc_command) is not 4 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'setrange' command"), close: no}
+            end
+            set exc_setrange_key to arg_text(exc_command[1])
+            set exc_setrange_offset to parse_int(arg_text(exc_command[2]))
+            if exc_setrange_offset is nothing or exc_setrange_offset < 0 then
+                give back {server: exc_server, response: encode_error("offset is out of range"), close: no}
+            end
+            set exc_setrange_found to store_get(exc_server.store, exc_setrange_key)
+            set exc_setrange_existing to ""
+            if exc_setrange_found.found is yes then
+                set exc_setrange_existing to arg_text(exc_setrange_found.value)
+            end
+            set exc_setrange_existing_bytes to bytes_from_text(exc_setrange_existing)
+            set exc_setrange_value_bytes to bytes_from_text(arg_text(exc_command[3]))
+            if exc_setrange_offset + length(exc_setrange_value_bytes) > MAX_STRING_SIZE then
+                give back {server: exc_server, response: encode_error("string exceeds maximum allowed size"), close: no}
+            end
+            if length(exc_setrange_value_bytes) is 0 then
+                give back {server: exc_server, response: encode_integer(length(exc_setrange_existing_bytes)), close: no}
+            end
+            set exc_setrange_result to []
+            set exc_setrange_i to 0
+            while exc_setrange_i < exc_setrange_offset
+                if exc_setrange_i < length(exc_setrange_existing_bytes) then
+                    set exc_setrange_result to push(exc_setrange_result, exc_setrange_existing_bytes[exc_setrange_i])
+                else
+                    set exc_setrange_result to push(exc_setrange_result, 0)
+                end
+                set exc_setrange_i to exc_setrange_i + 1
+            end
+            set exc_setrange_j to 0
+            while exc_setrange_j < length(exc_setrange_value_bytes)
+                set exc_setrange_result to push(exc_setrange_result, exc_setrange_value_bytes[exc_setrange_j])
+                set exc_setrange_j to exc_setrange_j + 1
+            end
+            set exc_setrange_k to exc_setrange_offset + length(exc_setrange_value_bytes)
+            while exc_setrange_k < length(exc_setrange_existing_bytes)
+                set exc_setrange_result to push(exc_setrange_result, exc_setrange_existing_bytes[exc_setrange_k])
+                set exc_setrange_k to exc_setrange_k + 1
+            end
+            set exc_setrange_new to bytes_text(exc_setrange_result)
+            set exc_server to store_write(exc_server, exc_setrange_key, exc_setrange_new)
+            give back {server: exc_server, response: encode_integer(byte_length(exc_setrange_new)), close: no}
+        end
+        if exc_name is "EXPIRE" or exc_name is "PEXPIRE" or exc_name is "EXPIREAT" or exc_name is "PEXPIREAT" then
+            if length(exc_command) < 3 or length(exc_command) > 4 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_exp_key to arg_text(exc_command[1])
+            set exc_exp_value to parse_int(arg_text(exc_command[2]))
+            if exc_exp_value is nothing then
+                give back {server: exc_server, response: encode_error("value is not an integer or out of range"), close: no}
+            end
+            set exc_exp_mode to ""
+            if length(exc_command) is 4 then
+                set exc_exp_mode to uppercase(arg_text(exc_command[3]))
+                if exc_exp_mode is not "NX" and exc_exp_mode is not "XX" and exc_exp_mode is not "GT" and exc_exp_mode is not "LT" then
+                    give back {server: exc_server, response: encode_error("Unsupported option " + exc_exp_mode), close: no}
+                end
+            end
+            set exc_exp_now to now_millis(exc_server)
+            set exc_exp_at to 0
+            if exc_name is "EXPIRE" then
+                set exc_exp_at to exc_exp_now + exc_exp_value * 1000
+            else if exc_name is "PEXPIRE" then
+                set exc_exp_at to exc_exp_now + exc_exp_value
+            else if exc_name is "EXPIREAT" then
+                set exc_exp_at to exc_exp_value * 1000
+            else
+                set exc_exp_at to exc_exp_value
+            end
+            set exc_exp_result to expire_apply(exc_server, exc_exp_key, exc_exp_at, exc_exp_mode)
+            give back {server: exc_exp_result.server, response: exc_exp_result.response, close: no}
+        end
+        if exc_name is "TTL" or exc_name is "PTTL" or exc_name is "EXPIRETIME" or exc_name is "PEXPIRETIME" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_ttl_key to arg_text(exc_command[1])
+            if store_get(exc_server.store, exc_ttl_key).found is no then
+                give back {server: exc_server, response: encode_integer(-2), close: no}
+            end
+            set exc_ttl_at to expire_at(exc_server, exc_ttl_key)
+            if exc_ttl_at is nothing then
+                give back {server: exc_server, response: encode_integer(-1), close: no}
+            end
+            set exc_ttl_now to now_millis(exc_server)
+            if exc_ttl_at <= exc_ttl_now then
+                set exc_ttl_deleted to store_delete(exc_server.store, exc_ttl_key)
+                if exc_ttl_deleted.existed is yes then
+                    set exc_server.store to exc_ttl_deleted.entries
+                    set exc_server to touch_key(exc_server, exc_ttl_key)
+                end
+                set exc_server to expire_delete(exc_server, exc_ttl_key)
+                give back {server: exc_server, response: encode_integer(-2), close: no}
+            end
+            if exc_name is "TTL" then
+                set exc_ttl_seconds to floor((exc_ttl_at - exc_ttl_now + 500) / 1000)
+                if exc_ttl_seconds < 0 then
+                    set exc_ttl_seconds to 0
+                end
+                give back {server: exc_server, response: encode_integer(exc_ttl_seconds), close: no}
+            end
+            if exc_name is "PTTL" then
+                give back {server: exc_server, response: encode_integer(exc_ttl_at - exc_ttl_now), close: no}
+            end
+            if exc_name is "EXPIRETIME" then
+                give back {server: exc_server, response: encode_integer(floor(exc_ttl_at / 1000)), close: no}
+            end
+            give back {server: exc_server, response: encode_integer(exc_ttl_at), close: no}
+        end
+        if exc_name is "PERSIST" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'persist' command"), close: no}
+            end
+            if store_get(exc_server.store, arg_text(exc_command[1])).found is no then
+                give back {server: exc_server, response: encode_integer(0), close: no}
+            end
+            if expire_at(exc_server, arg_text(exc_command[1])) is nothing then
+                give back {server: exc_server, response: encode_integer(0), close: no}
+            end
+            set exc_server to expire_delete(exc_server, arg_text(exc_command[1]))
+            give back {server: exc_server, response: encode_integer(1), close: no}
         end
         if exc_name is "SELECT" then
             if length(exc_command) is not 2 then
@@ -1981,7 +2656,7 @@ module RbRedis
             give back {server: exc_server, response: encode_error("unknown subcommand for 'command' command"), close: no}
         end
         if exc_name is "INFO" then
-            set exc_info_lines to ["# Server", "redis_version:7.0.0", "rb_redis_version:" + SERVER_VERSION, "# Clients", "connected_clients:" + to_text(length(exc_server.clients)), "maxclients:" + to_text(exc_server.max_clients), "# Stats", "total_connections_received:" + to_text(exc_server.stats.accepted), "rejected_connections:" + to_text(exc_server.stats.rejected), "total_commands_processed:" + to_text(exc_server.stats.commands), "total_events_processed:" + to_text(exc_server.stats.events), "total_ticks_processed:" + to_text(exc_server.stats.ticks), "idle_clients_closed:" + to_text(exc_server.stats.idle_closed), "server_shutdowns:" + to_text(exc_server.stats.shutdowns), "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in), "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out), "listener_accepts:" + to_text(exc_server.stats.listener_accepts), "listener_rejects:" + to_text(exc_server.stats.listener_rejects), "read_events:" + to_text(exc_server.stats.reads), "write_events:" + to_text(exc_server.stats.writes), "partial_writes:" + to_text(exc_server.stats.partial_writes), "loop_rounds:" + to_text(exc_server.stats.rounds), "# Persistence", "loading:0", "rdb_last_save_time:" + to_text(exc_server.last_saved), "rdb_changes_since_last_save:" + to_text(exc_server.dirty), "rdb_saves:" + to_text(exc_server.stats.saves), "rdb_loads:" + to_text(exc_server.stats.loads), "aof_appends:" + to_text(exc_server.stats.aof_appends), "aof_replayed:" + to_text(exc_server.stats.aof_replayed), "aof_recovered:" + to_text(exc_server.stats.aof_recovered), "# Transactions", "executed_transactions:" + to_text(exc_server.stats.transactions), "watch_conflicts:" + to_text(exc_server.stats.watch_conflicts), "# Listeners", "registered_listeners:" + to_text(length(exc_server.listeners)), "# Keyspace", "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"]
+            set exc_info_lines to ["# Server", "redis_version:7.0.0", "rb_redis_version:" + SERVER_VERSION, "# Clients", "connected_clients:" + to_text(length(exc_server.clients)), "maxclients:" + to_text(exc_server.max_clients), "# Stats", "total_connections_received:" + to_text(exc_server.stats.accepted), "rejected_connections:" + to_text(exc_server.stats.rejected), "total_commands_processed:" + to_text(exc_server.stats.commands), "total_events_processed:" + to_text(exc_server.stats.events), "total_ticks_processed:" + to_text(exc_server.stats.ticks), "idle_clients_closed:" + to_text(exc_server.stats.idle_closed), "server_shutdowns:" + to_text(exc_server.stats.shutdowns), "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in), "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out), "listener_accepts:" + to_text(exc_server.stats.listener_accepts), "listener_rejects:" + to_text(exc_server.stats.listener_rejects), "read_events:" + to_text(exc_server.stats.reads), "write_events:" + to_text(exc_server.stats.writes), "partial_writes:" + to_text(exc_server.stats.partial_writes), "loop_rounds:" + to_text(exc_server.stats.rounds), "# Persistence", "loading:0", "rdb_last_save_time:" + to_text(exc_server.last_saved), "rdb_changes_since_last_save:" + to_text(exc_server.dirty), "rdb_saves:" + to_text(exc_server.stats.saves), "rdb_loads:" + to_text(exc_server.stats.loads), "aof_appends:" + to_text(exc_server.stats.aof_appends), "aof_replayed:" + to_text(exc_server.stats.aof_replayed), "aof_recovered:" + to_text(exc_server.stats.aof_recovered), "# Transactions", "executed_transactions:" + to_text(exc_server.stats.transactions), "watch_conflicts:" + to_text(exc_server.stats.watch_conflicts), "# Listeners", "registered_listeners:" + to_text(length(exc_server.listeners)), "# Keyspace", "db0:keys=" + to_text(length(exc_server.store)) + ",expires=" + to_text(length(exc_server.expires)) + ",avg_ttl=0"]
             give back {server: exc_server, response: encode_bulk(join(exc_info_lines, CRLF) + CRLF), close: no}
         end
         if exc_name is "SAVE" or exc_name is "BGSAVE" then
@@ -2818,7 +3493,7 @@ module RbRedis
         give back {ok: no, supported: no, blocked_by_core: yes, listener: nothing, port: lst_port, message: "TCP listener API is unavailable in Redblue v0.8.0; drive the event loop with accept/data/close events recorded as REDIS-001"}
     end
     to usage(usg_marker)
-        set usg_lines to [SERVER_NAME + " - RESP2 key-value server with a deterministic multi-client event loop", "", "Usage:", "  rb run src/rb-redis.rbl --events FILE [--save FILE]", "  rb run src/rb-redis.rbl --command TEXT [--save FILE]", "  rb run src/rb-redis.rbl --listen PORT", "  rb run src/rb-redis.rbl --version", "  rb run src/rb-redis.rbl --help", "", "Modes:", "  --events FILE    run a JSON list of accept/data/close events", "  --command TEXT   run one command for client 1 and print the RESP reply", "  --listen PORT    report the core TCP listener limitation", "  --version        print the server name and version", "  --help           show this help", "", "Persistence and limits (may appear before the mode or after its arguments):", "  --load FILE      load a checksummed snapshot before running", "  --snapshot FILE  alias for --load", "  --save FILE      save a checksummed snapshot after running", "  --aof FILE       replay FILE first, then append command mode writes to it", "  --max-input N    set the per-client input buffer limit", "  --max-output N   set the per-client output buffer limit", "  --max-clients N  set the connection admission limit", "  --idle-timeout N reap clients idle for N logical clock units", "  --now N          set the initial logical clock", "", "Events are objects such as {\"kind\":\"accept\",\"client\":1},", "{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"}, and", "{\"kind\":\"close\",\"client\":1}. See README.md for the wire format."]
+        set usg_lines to [SERVER_NAME + " - RESP2 key-value server with a deterministic multi-client event loop", "", "Usage:", "  rb run src/rb-redis.rbl --events FILE [--save FILE]", "  rb run src/rb-redis.rbl --command TEXT [--save FILE]", "  rb run src/rb-redis.rbl --command-file FILE [--save FILE]", "  rb run src/rb-redis.rbl --listen PORT", "  rb run src/rb-redis.rbl --version", "  rb run src/rb-redis.rbl --help", "", "Modes:", "  --events FILE    run a JSON list of accept/data/close events", "  --command TEXT   run one command for client 1 and print the RESP reply", "  --command-file FILE  run every command in FILE for client 1 and print the RESP replies", "  --listen PORT    report the core TCP listener limitation", "  --version        print the server name and version", "  --help           show this help", "", "Persistence and limits (may appear before the mode or after its arguments):", "  --load FILE      load a checksummed snapshot before running", "  --snapshot FILE  alias for --load", "  --save FILE      save a checksummed snapshot after running", "  --aof FILE       replay FILE first, then append command mode writes to it", "  --max-input N    set the per-client input buffer limit", "  --max-output N   set the per-client output buffer limit", "  --max-clients N  set the connection admission limit", "  --idle-timeout N reap clients idle for N logical clock units", "  --now N          set the initial logical clock", "", "Events are objects such as {\"kind\":\"accept\",\"client\":1},", "{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"}, and", "{\"kind\":\"close\",\"client\":1}. See README.md for the wire format."]
         give back join(usg_lines, "\n")
     end
     to read_file_text(rft_path)
@@ -2997,6 +3672,63 @@ module RbRedis
         end
         if rmc_first is "version" or rmc_first is "--version" or rmc_first is "-v" then
             give back {ok: yes, output: SERVER_NAME + " " + SERVER_VERSION, message: "", server: nothing, transcript: []}
+        end
+        if rmc_first is "--command-file" or rmc_first is "command-file" then
+            if rmc_i + 1 >= length(rmc_arguments) then
+                give back {ok: no, output: "", message: rmc_first + " needs a file", server: nothing, transcript: []}
+            end
+            set rcf_path to rmc_arguments[rmc_i + 1]
+            set rcf_trailing to cli_consume_options(rmc_arguments, rmc_i + 2, rmc_state)
+            if rcf_trailing.ok is no then
+                give back {ok: no, output: "", message: rcf_trailing.message, server: nothing, transcript: []}
+            end
+            set rmc_state to rcf_trailing.state
+            if rcf_trailing.index < length(rmc_arguments) then
+                give back {ok: no, output: "", message: "unexpected argument: " + rmc_arguments[rcf_trailing.index], server: nothing, transcript: []}
+            end
+            if files.exists(rcf_path) is no then
+                give back {ok: no, output: "", message: "command file not found: " + rcf_path, server: nothing, transcript: []}
+            end
+            set rcf_read to read_file_text(rcf_path)
+            if rcf_read.ok is no then
+                give back {ok: no, output: "", message: "cannot read " + rcf_path + ": " + rcf_read.message, server: nothing, transcript: []}
+            end
+            set rcf_payload to rcf_read.text
+            if ends_with(rcf_payload, "\n") is no then
+                set rcf_payload to rcf_payload + "\n"
+            end
+            set rcf_built to cli_build_server(rmc_state)
+            if rcf_built.ok is no then
+                give back {ok: no, output: "", message: rcf_built.message, server: rcf_built.server, transcript: []}
+            end
+            set rcf_server to rcf_built.server
+            set rcf_accepted to accept_client(rcf_server, 1)
+            if rcf_accepted.ok is no then
+                give back {ok: no, output: "", message: rcf_accepted.message, server: rcf_accepted.server, transcript: []}
+            end
+            set rcf_server to rcf_accepted.server
+            set rcf_ran to execute_text(rcf_server, 1, rcf_payload)
+            set rcf_aof_written to 0
+            if rcf_ran.ok is yes and rmc_state.aof_path is not nothing then
+                for each rcf_command in aof_commands_from_chunk([rcf_payload])
+                    set rcf_aof_step to aof_append(rmc_state.aof_path, rcf_command)
+                    if rcf_aof_step.ok is no then
+                        give back {ok: no, output: rcf_ran.response, message: rcf_aof_step.message, server: rcf_ran.server, transcript: []}
+                    end
+                    set rcf_aof_written to rcf_aof_written + 1
+                end
+                set rcf_aof_server to rcf_ran.server
+                set rcf_aof_server.aof_path to rmc_state.aof_path
+                set rcf_ran.server to rcf_aof_server
+            end
+            if rcf_ran.ok is yes and rmc_state.save_path is not nothing then
+                set rcf_saved to save_snapshot(rcf_ran.server, rmc_state.save_path)
+                if rcf_saved.ok is no then
+                    give back {ok: no, output: rcf_ran.response, message: rcf_saved.message, server: rcf_saved.server, transcript: []}
+                end
+                set rcf_ran.server to rcf_saved.server
+            end
+            give back {ok: rcf_ran.ok, output: rcf_ran.response, message: rcf_ran.message, server: rcf_ran.server, transcript: [], aof_appended: rcf_aof_written}
         end
         if rmc_first is "--listen" or rmc_first is "listen" then
             if rmc_i + 1 >= length(rmc_arguments) then

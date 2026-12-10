@@ -1,0 +1,313 @@
+test "features: TTL lifecycle flags persist and clock driven expiry"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set created to RbRedis.execute_text(server, 1, "SET session token EX 10\r\n")
+    expect created.response to be "+OK\r\n"
+    set server to created.server
+    expect RbRedis.execute_text(server, 1, "TTL session\r\n").response to be ":10\r\n"
+    set pttl to RbRedis.execute_text(server, 1, "PTTL session\r\n")
+    expect pttl.response to be ":10000\r\n"
+    set server to pttl.server
+    expect RbRedis.execute_text(server, 1, "EXPIRETIME session\r\n").response to be ":10\r\n"
+    expect RbRedis.execute_text(server, 1, "PEXPIRETIME session\r\n").response to be ":10000\r\n"
+    set persisted to RbRedis.execute_text(server, 1, "PERSIST session\r\n")
+    expect persisted.response to be ":1\r\n"
+    set server to persisted.server
+    expect RbRedis.execute_text(server, 1, "TTL session\r\n").response to be ":-1\r\n"
+    expect RbRedis.execute_text(server, 1, "PERSIST session\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "EXPIRE missing 5\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "TTL missing\r\n").response to be ":-2\r\n"
+    expect RbRedis.execute_text(server, 1, "PTTL missing\r\n").response to be ":-2\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET flag v\r\n").server
+    expect RbRedis.execute_text(server, 1, "EXPIRE flag 5 NX\r\n").response to be ":1\r\n"
+    expect RbRedis.execute_text(server, 1, "EXPIRE flag 10 NX\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "EXPIRE flag 3 XX\r\n").response to be ":1\r\n"
+    expect RbRedis.execute_text(server, 1, "EXPIRE flag 5 GT\r\n").response to be ":1\r\n"
+    expect RbRedis.execute_text(server, 1, "EXPIRE flag 2 GT\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "EXPIRE flag 1 LT\r\n").response to be ":1\r\n"
+    expect RbRedis.execute_text(server, 1, "EXPIRE flag 2 LT\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "TTL flag\r\n").response to be ":1\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "EXPIRE flag 5 BOGUS\r\n").response, "Unsupported option") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "EXPIRE flag nope\r\n").response, "not an integer") to be yes
+    set server.clock to 1
+    expect RbRedis.execute_text(server, 1, "TTL flag\r\n").response to be ":-2\r\n"
+    set server to RbRedis.execute_text(server, 1, "GET flag\r\n").server
+    expect RbRedis.execute_text(server, 1, "GET flag\r\n").response to be "$-1\r\n"
+    expect RbRedis.execute_text(server, 1, "DBSIZE\r\n").response to be ":1\r\n"
+end
+test "features: SET NX XX GET KEEPTTL and absolute expiry options"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set created to RbRedis.execute_text(server, 1, "SET k one NX\r\n")
+    expect created.response to be "+OK\r\n"
+    set server to created.server
+    set blocked to RbRedis.execute_text(server, 1, "SET k two NX\r\n")
+    expect blocked.response to be "$-1\r\n"
+    set server to blocked.server
+    expect RbRedis.execute_text(server, 1, "GET k\r\n").response to be "$3\r\none\r\n"
+    set replaced to RbRedis.execute_text(server, 1, "SET k two XX\r\n")
+    expect replaced.response to be "+OK\r\n"
+    set server to replaced.server
+    expect RbRedis.execute_text(server, 1, "SET absent two XX\r\n").response to be "$-1\r\n"
+    set old to RbRedis.execute_text(server, 1, "SET k three GET\r\n")
+    expect old.response to be "$3\r\ntwo\r\n"
+    set server to old.server
+    expect RbRedis.execute_text(server, 1, "GET k\r\n").response to be "$5\r\nthree\r\n"
+    expect RbRedis.execute_text(server, 1, "SET fresh value GET\r\n").response to be "$-1\r\n"
+    expect RbRedis.execute_text(server, 1, "GET fresh\r\n").response to be "$5\r\nvalue\r\n"
+    set with_ex to RbRedis.execute_text(server, 1, "SET k five EX 2\r\n")
+    expect with_ex.response to be "+OK\r\n"
+    set server to with_ex.server
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":2\r\n"
+    set kept to RbRedis.execute_text(server, 1, "SET k six KEEPTTL\r\n")
+    expect kept.response to be "+OK\r\n"
+    set server to kept.server
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":2\r\n"
+    set cleared to RbRedis.execute_text(server, 1, "SET k seven\r\n")
+    expect cleared.response to be "+OK\r\n"
+    set server to cleared.server
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":-1\r\n"
+    set absolute to RbRedis.execute_text(server, 1, "SET abs value EXAT 5\r\n")
+    expect absolute.response to be "+OK\r\n"
+    set server to absolute.server
+    expect RbRedis.execute_text(server, 1, "TTL abs\r\n").response to be ":5\r\n"
+    set px to RbRedis.execute_text(server, 1, "SET px value PX 1500\r\n")
+    expect px.response to be "+OK\r\n"
+    set server to px.server
+    expect RbRedis.execute_text(server, 1, "PTTL px\r\n").response to be ":1500\r\n"
+    expect RbRedis.execute_text(server, 1, "TTL px\r\n").response to be ":2\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "SET bad value EX 0\r\n").response, "invalid expire time") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET bad value EX nope\r\n").response, "invalid expire time") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET bad value NX XX\r\n").response, "syntax error") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET bad value EX 5 KEEPTTL\r\n").response, "syntax error") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET bad value BOGUS\r\n").response, "syntax error") to be yes
+    set server.clock to 2
+    set past to RbRedis.execute_text(server, 1, "SET past value EXAT 1\r\n")
+    expect past.response to be "+OK\r\n"
+    set server to past.server
+    expect RbRedis.execute_text(server, 1, "EXISTS past\r\n").response to be ":0\r\n"
+end
+test "features: GETEX adjusts or clears expiry without changing the value"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET g value EX 10\r\n").server
+    set cleared to RbRedis.execute_text(server, 1, "GETEX g PERSIST\r\n")
+    expect cleared.response to be "$5\r\nvalue\r\n"
+    set server to cleared.server
+    expect RbRedis.execute_text(server, 1, "TTL g\r\n").response to be ":-1\r\n"
+    set renewed to RbRedis.execute_text(server, 1, "GETEX g EX 5\r\n")
+    expect renewed.response to be "$5\r\nvalue\r\n"
+    set server to renewed.server
+    expect RbRedis.execute_text(server, 1, "TTL g\r\n").response to be ":5\r\n"
+    expect RbRedis.execute_text(server, 1, "GETEX missing\r\n").response to be "$-1\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "GETEX g BOGUS\r\n").response, "syntax error") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "GETEX g EX 0\r\n").response, "invalid expire time") to be yes
+    expect RbRedis.execute_text(server, 1, "GET g\r\n").response to be "$5\r\nvalue\r\n"
+end
+test "features: RENAME RENAMENX COPY TOUCH UNLINK RANDOMKEY manage keys"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MSET a 1 b 2 c 3\r\n").server
+    set renamed to RbRedis.execute_text(server, 1, "RENAME a x\r\n")
+    expect renamed.response to be "+OK\r\n"
+    set server to renamed.server
+    expect RbRedis.execute_text(server, 1, "GET x\r\n").response to be "$1\r\n1\r\n"
+    expect RbRedis.execute_text(server, 1, "EXISTS a\r\n").response to be ":0\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "RENAME missing x\r\n").response, "no such key") to be yes
+    expect RbRedis.execute_text(server, 1, "RENAME x x\r\n").response to be "+OK\r\n"
+    expect RbRedis.execute_text(server, 1, "RENAMENX x b\r\n").response to be ":0\r\n"
+    set moved to RbRedis.execute_text(server, 1, "RENAMENX x y\r\n")
+    expect moved.response to be ":1\r\n"
+    set server to moved.server
+    expect RbRedis.execute_text(server, 1, "GET y\r\n").response to be "$1\r\n1\r\n"
+    set copied to RbRedis.execute_text(server, 1, "COPY y z\r\n")
+    expect copied.response to be ":1\r\n"
+    set server to copied.server
+    expect RbRedis.execute_text(server, 1, "GET z\r\n").response to be "$1\r\n1\r\n"
+    expect RbRedis.execute_text(server, 1, "COPY y z\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "COPY y z REPLACE\r\n").response to be ":1\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "COPY y y\r\n").response, "same") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "COPY y z DB 1\r\n").response, "DB index") to be yes
+    expect RbRedis.execute_text(server, 1, "COPY y q DB 0\r\n").response to be ":1\r\n"
+    expect RbRedis.execute_text(server, 1, "TOUCH y z q missing\r\n").response to be ":3\r\n"
+    expect RbRedis.execute_text(server, 1, "UNLINK y z q\r\n").response to be ":3\r\n"
+    expect RbRedis.execute_text(server, 1, "EXISTS y z q\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "RANDOMKEY\r\n").response to be "$1\r\nb\r\n"
+    expect RbRedis.execute_text(server, 1, "FLUSHDB\r\n").response to be "+OK\r\n"
+    expect RbRedis.execute_text(server, 1, "RANDOMKEY\r\n").response to be "$-1\r\n"
+end
+test "features: RENAME and COPY move or clear expiry deadlines"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET source s EX 100\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET dest d EX 5\r\n").server
+    set server to RbRedis.execute_text(server, 1, "RENAME source dest\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL dest\r\n").response to be ":100\r\n"
+    set server to RbRedis.execute_text(server, 1, "COPY dest clone\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL clone\r\n").response to be ":100\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET plain p\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET other o EX 50\r\n").server
+    set server to RbRedis.execute_text(server, 1, "RENAME plain other\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL other\r\n").response to be ":-1\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET timed t EX 20\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET dest2 d EX 5\r\n").server
+    set server to RbRedis.execute_text(server, 1, "COPY timed dest2 REPLACE\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL dest2\r\n").response to be ":20\r\n"
+end
+test "features: expiration invalidates WATCH when a transaction begins"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET watched value EX 1\r\n").server
+    set server to RbRedis.execute_text(server, 1, "WATCH watched\r\n").server
+    set server.clock to 2
+    set conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET other 1\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(conflict.server.store, "other").found to be no
+    expect RbRedis.store_get(conflict.server.store, "watched").found to be no
+    expect conflict.server.stats.watch_conflicts to be 1
+end
+test "features: SCAN pages keys with MATCH COUNT TYPE and rejects bad options"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MSET user:1 a user:2 b user:3 c other d\r\n").server
+    set first to RbRedis.execute_text(server, 1, "SCAN 0 COUNT 2\r\n")
+    expect starts_with(first.response, "*2\r\n$1\r\n2\r\n") to be yes
+    expect contains(first.response, "other") to be yes
+    expect contains(first.response, "user:1") to be yes
+    set second to RbRedis.execute_text(server, 1, "SCAN 2 COUNT 2\r\n")
+    expect starts_with(second.response, "*2\r\n$1\r\n0\r\n") to be yes
+    expect contains(second.response, "user:2") to be yes
+    expect contains(second.response, "user:3") to be yes
+    set matched to RbRedis.execute_text(server, 1, "SCAN 0 MATCH user:* COUNT 10\r\n")
+    expect starts_with(matched.response, "*2\r\n$1\r\n0\r\n*3\r\n") to be yes
+    set classed to RbRedis.execute_text(server, 1, "SCAN 0 MATCH user:[12] COUNT 10\r\n")
+    expect starts_with(classed.response, "*2\r\n$1\r\n0\r\n*2\r\n") to be yes
+    set typed to RbRedis.execute_text(server, 1, "SCAN 0 TYPE string COUNT 10\r\n")
+    expect starts_with(typed.response, "*2\r\n$1\r\n0\r\n*4\r\n") to be yes
+    set untyped to RbRedis.execute_text(server, 1, "SCAN 0 TYPE list COUNT 10\r\n")
+    expect untyped.response to be "*2\r\n$1\r\n0\r\n*0\r\n"
+    expect RbRedis.execute_text(server, 1, "SCAN 99 COUNT 2\r\n").response to be "*2\r\n$1\r\n0\r\n*0\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "SCAN -1\r\n").response, "invalid cursor") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SCAN nope\r\n").response, "invalid cursor") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SCAN 0 COUNT 0\r\n").response, "syntax error") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SCAN 0 MATCH\r\n").response, "syntax error") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SCAN 0 BOGUS x\r\n").response, "syntax error") to be yes
+end
+test "features: GETRANGE SUBSTR and SETRANGE handle offsets and bounds"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET s \"Hello World\"\r\n").server
+    expect RbRedis.execute_text(server, 1, "GETRANGE s 0 4\r\n").response to be "$5\r\nHello\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE s -5 -1\r\n").response to be "$5\r\nWorld\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE s 6 100\r\n").response to be "$5\r\nWorld\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE s 5 2\r\n").response to be "$0\r\n\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE s -100 2\r\n").response to be "$3\r\nHel\r\n"
+    expect RbRedis.execute_text(server, 1, "SUBSTR s 0 4\r\n").response to be "$5\r\nHello\r\n"
+    expect RbRedis.execute_text(server, 1, "GETRANGE missing 0 4\r\n").response to be "$0\r\n\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "GETRANGE s nope 4\r\n").response, "not an integer") to be yes
+    set replaced to RbRedis.execute_text(server, 1, "SETRANGE s 6 Redis\r\n")
+    expect replaced.response to be ":11\r\n"
+    set server to replaced.server
+    expect RbRedis.execute_text(server, 1, "GET s\r\n").response to be "$11\r\nHello Redis\r\n"
+    expect RbRedis.execute_text(server, 1, "SETRANGE s 11 !\r\n").response to be ":12\r\n"
+    expect RbRedis.execute_text(server, 1, "GET s\r\n").response to be "$12\r\nHello Redis!\r\n"
+    expect RbRedis.execute_text(server, 1, "SETRANGE fresh 0 abc\r\n").response to be ":3\r\n"
+    expect RbRedis.execute_text(server, 1, "GET fresh\r\n").response to be "$3\r\nabc\r\n"
+    expect RbRedis.execute_text(server, 1, "SETRANGE fresh 2 \"\"\r\n").response to be ":3\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "SETRANGE s -1 x\r\n").response, "offset is out of range") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SETRANGE s nope x\r\n").response, "offset is out of range") to be yes
+end
+test "features: snapshots and AOF persist absolute expiry deadlines"
+    import RbRedis
+    set snapshot_path to "tests/.rb_redis_features.snapshot"
+    set aof_path to "tests/.rb_redis_features.aof"
+    for each stale in [snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET durable value EX 100\r\n").server
+    set encoded to RbRedis.snapshot_encode(server)
+    expect encoded.ok to be yes
+    set decoded to RbRedis.snapshot_decode(encoded.text)
+    expect decoded.ok to be yes
+    expect length(decoded.expires) to be 1
+    expect decoded.expires[0].key to be "durable"
+    expect decoded.expires[0].at to be 100000
+    set saved to RbRedis.save_snapshot(server, snapshot_path)
+    expect saved.ok to be yes
+    set loaded to RbRedis.load_snapshot(RbRedis.new_server(0), snapshot_path)
+    expect loaded.ok to be yes
+    expect RbRedis.execute_text(loaded.server, 1, "TTL durable\r\n").response to be ":100\r\n"
+    set loaded_server to loaded.server
+    set loaded_server.clock to 50
+    expect RbRedis.execute_text(loaded_server, 1, "TTL durable\r\n").response to be ":50\r\n"
+    set loaded_server.clock to 100
+    expect RbRedis.execute_text(loaded_server, 1, "TTL durable\r\n").response to be ":-2\r\n"
+    expect RbRedis.execute_text(loaded_server, 1, "DBSIZE\r\n").response to be ":0\r\n"
+    set aof_server to RbRedis.new_server(0)
+    set aof_server to RbRedis.accept_client(aof_server, 1).server
+    set aof_server to RbRedis.execute_text(aof_server, 1, "SET aofkey val EX 30\r\n").server
+    set rewritten to RbRedis.aof_rewrite(aof_server, aof_path)
+    expect rewritten.ok to be yes
+    expect rewritten.commands to be 2
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), aof_path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 2
+    expect RbRedis.store_get(replayed.server.store, "aofkey").value to be "val"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL aofkey\r\n").response to be ":30\r\n"
+    set replayed_server to replayed.server
+    set replayed_server.clock to 30
+    expect RbRedis.execute_text(replayed_server, 1, "TTL aofkey\r\n").response to be ":-2\r\n"
+    set old_payload to {format: "rb-redis-snapshot", version: 1, clock: 1, entries: [{key: "old", value: "v"}]}
+    set old_body to json.stringify(old_payload)
+    set old_decoded to RbRedis.snapshot_decode(hash_sha256(old_body) + " " + old_body)
+    expect old_decoded.ok to be yes
+    expect length(old_decoded.expires) to be 0
+    for each stale in [snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "features: CLI command-file runs pipelines and persists AOF state"
+    import RbRedis
+    set command_path to "tests/.rb_redis_features_commands.txt"
+    set snapshot_path to "tests/.rb_redis_features_cli.snapshot"
+    set aof_path to "tests/.rb_redis_features_cli.aof"
+    for each stale in [command_path, snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(command_path, "SET file value\nINCR counter\nINCR counter\n")
+    set ran to RbRedis.run_command(["--command-file", command_path, "--save", snapshot_path, "--aof", aof_path])
+    expect ran.ok to be yes
+    expect ran.output to be "+OK\r\n:1\r\n:2\r\n"
+    expect ran.aof_appended to be 3
+    expect files.exists(aof_path) to be yes
+    expect files.exists(snapshot_path) to be yes
+    set loaded to RbRedis.run_command(["--load", snapshot_path, "--command", "GET", "file"])
+    expect loaded.ok to be yes
+    expect loaded.output to be "$5\r\nvalue\r\n"
+    set replayed to RbRedis.run_command(["--aof", aof_path, "--command", "GET", "counter"])
+    expect replayed.ok to be yes
+    expect replayed.output to be "$1\r\n2\r\n"
+    expect RbRedis.run_command(["--command-file", "tests/.rb_redis_missing_commands.txt"]).ok to be no
+    expect RbRedis.run_command(["--command-file"]).ok to be no
+    for each stale in [command_path, snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

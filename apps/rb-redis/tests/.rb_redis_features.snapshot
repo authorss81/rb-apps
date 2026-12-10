@@ -1,0 +1,1 @@
+574a65d7d21db056e019202805074395c8b977fc3598fd2f1b63f5293616df19 {"format": "rb-redis-snapshot", "version": 1, "server_version": "0.2.0", "clock": 0, "saved_at": 0, "entries": [{"key": "durable", "value": "value"}], "expires": [{"key": "durable", "at": 100000}]}
