@@ -24,6 +24,7 @@ constant FZ_BACKUP_SUFFIX to ".bak"
 constant FZ_TEMP_SUFFIX to ".tmp"
 constant FZ_MAX_HISTORY_LINE_BYTES to 65536
 constant FZ_MAX_HISTORY_FILE_LINES to 100000
+constant FZ_MAX_INPUT_BYTES_LIMIT to 1000000000000
 to fz_ph(fz_ph__ph_name)
     give back FZ_LBRACE + fz_ph__ph_name + FZ_RBRACE
 end
@@ -53,6 +54,19 @@ to fz_clamp(fz_clamp__fcl_value, fz_clamp__fcl_low, fz_clamp__fcl_high)
         give back fz_clamp__fcl_high
     end
     give back fz_clamp__fcl_value
+end
+to fz_wrap_index(fz_wrap_index__fwi_value, fz_wrap_index__fwi_count)
+    if fz_wrap_index__fwi_count <= 0 then
+        give back 0
+    end
+    set fz_wrap_index__fwi_out to fz_wrap_index__fwi_value
+    while fz_wrap_index__fwi_out < 0
+        set fz_wrap_index__fwi_out to fz_wrap_index__fwi_out + fz_wrap_index__fwi_count
+    end
+    while fz_wrap_index__fwi_out >= fz_wrap_index__fwi_count
+        set fz_wrap_index__fwi_out to fz_wrap_index__fwi_out - fz_wrap_index__fwi_count
+    end
+    give back fz_wrap_index__fwi_out
 end
 to fz_min(fz_min__fmn_left, fz_min__fmn_right)
     if fz_min__fmn_left < fz_min__fmn_right then
@@ -91,6 +105,15 @@ to fz_list_has(fz_list_has__flh_values, fz_list_has__flh_value)
         end
     end
     give back no
+end
+to fz_unique_values(fz_unique_values__fuv_values)
+    set fz_unique_values__fuv_out to []
+    for each fz_unique_values__fuv_value in fz_unique_values__fuv_values
+        if fz_list_has(fz_unique_values__fuv_out, fz_unique_values__fuv_value) is no then
+            set fz_unique_values__fuv_out to push(fz_unique_values__fuv_out, fz_unique_values__fuv_value)
+        end
+    end
+    give back fz_unique_values__fuv_out
 end
 to fz_is_digit_char(fz_is_digit_char__fdc_char)
     if fz_is_digit_char__fdc_char is "" then
@@ -1057,6 +1080,9 @@ to fz_ensure_visible(fz_ensure_visible__fev_state)
         give back fz_ensure_visible__fev_state
     end
     set fz_ensure_visible__fev_state.cursor to fz_clamp(fz_ensure_visible__fev_state.cursor, 0, length(fz_ensure_visible__fev_state.filtered) - 1)
+    if fz_ensure_visible__fev_state.page_size < 1 then
+        set fz_ensure_visible__fev_state.page_size to 1
+    end
     if fz_ensure_visible__fev_state.cursor < fz_ensure_visible__fev_state.offset then
         set fz_ensure_visible__fev_state.offset to fz_ensure_visible__fev_state.cursor
     end
@@ -1086,7 +1112,12 @@ to fz_move_cursor(fz_move_cursor__fmc_state, fz_move_cursor__fmc_delta)
         set fz_move_cursor__fmc_state.offset to 0
         give back fz_move_cursor__fmc_state
     end
-    set fz_move_cursor__fmc_state.cursor to fz_clamp(fz_move_cursor__fmc_state.cursor + fz_move_cursor__fmc_delta, 0, length(fz_move_cursor__fmc_state.filtered) - 1)
+    set fz_move_cursor__fmc_next to fz_move_cursor__fmc_state.cursor + fz_move_cursor__fmc_delta
+    if fz_get_field(fz_move_cursor__fmc_state, "cycle", no) is yes then
+        set fz_move_cursor__fmc_state.cursor to fz_wrap_index(fz_move_cursor__fmc_next, length(fz_move_cursor__fmc_state.filtered))
+    else
+        set fz_move_cursor__fmc_state.cursor to fz_clamp(fz_move_cursor__fmc_next, 0, length(fz_move_cursor__fmc_state.filtered) - 1)
+    end
     set fz_move_cursor__fmc_state.preview_offset to 0
     give back fz_ensure_visible(fz_move_cursor__fmc_state)
 end
@@ -1357,6 +1388,45 @@ to fz_shell_quote_list(fz_shell_quote_list__fql_items)
     end
     give back text.join(fz_shell_quote_list__fql_parts, " ")
 end
+to fz_template_token(fz_template_token__ftt_name, fz_template_token__ftt_state, fz_template_token__ftt_targets, fz_template_token__ftt_current, fz_template_token__ftt_current_index, fz_template_token__ftt_raw_join, fz_template_token__ftt_quoted_join)
+    if fz_template_token__ftt_name is "" then
+        give back fz_shell_quote(fz_template_token__ftt_current)
+    end
+    if fz_template_token__ftt_name is "+" then
+        give back fz_template_token__ftt_quoted_join
+    end
+    if fz_template_token__ftt_name is "+r" then
+        give back fz_template_token__ftt_raw_join
+    end
+    if fz_template_token__ftt_name is "r" then
+        give back to_text(fz_template_token__ftt_current)
+    end
+    if fz_template_token__ftt_name is "q" then
+        give back fz_shell_quote(fz_template_token__ftt_state.query)
+    end
+    if fz_template_token__ftt_name is "qr" then
+        give back fz_template_token__ftt_state.query
+    end
+    if fz_template_token__ftt_name is "n" then
+        give back to_text(length(fz_template_token__ftt_targets))
+    end
+    if fz_template_token__ftt_name is "index" then
+        give back fz_template_token__ftt_current_index
+    end
+    if fz_template_token__ftt_name is "0" then
+        give back fz_template_token__ftt_quoted_join
+    end
+    if length(fz_template_token__ftt_name) is 1 and fz_is_digit_char(fz_template_token__ftt_name) then
+        set fz_template_token__ftt_position to to_number(fz_template_token__ftt_name)
+        if fz_template_token__ftt_position >= 1 and fz_template_token__ftt_position <= 9 then
+            if fz_template_token__ftt_position <= length(fz_template_token__ftt_targets) then
+                give back fz_shell_quote(fz_template_token__ftt_targets[fz_template_token__ftt_position - 1])
+            end
+            give back ""
+        end
+    end
+    give back nothing
+end
 to fz_expand_template(fz_expand_template__fet_template, fz_expand_template__fet_state)
     set fz_expand_template__fet_targets to fz_output_items(fz_expand_template__fet_state)
     set fz_expand_template__fet_current to fz_current_item(fz_expand_template__fet_state)
@@ -1367,24 +1437,32 @@ to fz_expand_template(fz_expand_template__fet_template, fz_expand_template__fet_
     end
     set fz_expand_template__fet_raw_join to text.join(fz_expand_template__fet_targets, " ")
     set fz_expand_template__fet_quoted_join to fz_shell_quote_list(fz_expand_template__fet_targets)
-    set fz_expand_template__fet_out to to_text(fz_expand_template__fet_template)
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("+r"), fz_expand_template__fet_raw_join)
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("+"), fz_expand_template__fet_quoted_join)
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("r"), fz_expand_template__fet_current)
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph(""), fz_shell_quote(fz_expand_template__fet_current))
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("qr"), fz_expand_template__fet_state.query)
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("q"), fz_shell_quote(fz_expand_template__fet_state.query))
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("n"), to_text(length(fz_expand_template__fet_targets)))
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("index"), fz_expand_template__fet_current_index)
-    set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, fz_ph("0"), fz_expand_template__fet_quoted_join)
-    set fz_expand_template__fet_i to 1
-    while fz_expand_template__fet_i <= 9
-        set fz_expand_template__fet_replacement to ""
-        if fz_expand_template__fet_i <= length(fz_expand_template__fet_targets) then
-            set fz_expand_template__fet_replacement to fz_shell_quote(fz_expand_template__fet_targets[fz_expand_template__fet_i - 1])
+    set fz_expand_template__fet_template to to_text(fz_expand_template__fet_template)
+    set fz_expand_template__fet_n to length(fz_expand_template__fet_template)
+    set fz_expand_template__fet_out to ""
+    set fz_expand_template__fet_i to 0
+    while fz_expand_template__fet_i < fz_expand_template__fet_n
+        set fz_expand_template__fet_char to fz_char_at(fz_expand_template__fet_template, fz_expand_template__fet_i)
+        if fz_expand_template__fet_char is not FZ_LBRACE then
+            set fz_expand_template__fet_out to fz_expand_template__fet_out + fz_expand_template__fet_char
+            set fz_expand_template__fet_i to fz_expand_template__fet_i + 1
+        else
+            set fz_expand_template__fet_rest to text.slice(fz_expand_template__fet_template, fz_expand_template__fet_i, fz_expand_template__fet_n - fz_expand_template__fet_i)
+            set fz_expand_template__fet_close to text.index_of(fz_expand_template__fet_rest, FZ_RBRACE)
+            if fz_expand_template__fet_close is nothing then
+                set fz_expand_template__fet_out to fz_expand_template__fet_out + fz_expand_template__fet_char
+                set fz_expand_template__fet_i to fz_expand_template__fet_i + 1
+            else
+                set fz_expand_template__fet_name to text.slice(fz_expand_template__fet_template, fz_expand_template__fet_i + 1, fz_expand_template__fet_close - 1)
+                set fz_expand_template__fet_value to fz_template_token(fz_expand_template__fet_name, fz_expand_template__fet_state, fz_expand_template__fet_targets, fz_expand_template__fet_current, fz_expand_template__fet_current_index, fz_expand_template__fet_raw_join, fz_expand_template__fet_quoted_join)
+                if fz_expand_template__fet_value is nothing then
+                    set fz_expand_template__fet_out to fz_expand_template__fet_out + text.slice(fz_expand_template__fet_template, fz_expand_template__fet_i, fz_expand_template__fet_close + 1)
+                else
+                    set fz_expand_template__fet_out to fz_expand_template__fet_out + to_text(fz_expand_template__fet_value)
+                end
+                set fz_expand_template__fet_i to fz_expand_template__fet_i + fz_expand_template__fet_close + 1
+            end
         end
-        set fz_expand_template__fet_out to text.replace(fz_expand_template__fet_out, FZ_LBRACE + to_text(fz_expand_template__fet_i) + FZ_RBRACE, fz_expand_template__fet_replacement)
-        set fz_expand_template__fet_i to fz_expand_template__fet_i + 1
     end
     give back fz_expand_template__fet_out
 end
@@ -1591,7 +1669,7 @@ to fz_page_size(fz_page_size__fps_height)
     give back fz_page_size__fps_size
 end
 to fz_initial_state(fz_initial_state__fis_candidates, fz_initial_state__fis_options, fz_initial_state__fis_bindings)
-    set fz_initial_state__fis_state to {query: "", candidates: fz_initial_state__fis_candidates, filtered: [], cursor: 0, selected: [], offset: 0, page_size: 0, preview: yes, preview_offset: 0, show_help: no, sort_mode: "score", running: yes, accepted: no, action: "", command: "", output: "", message: "", header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, bindings: fz_initial_state__fis_bindings, multi: yes, print_query: no, print0: no, color: no, exact: no, case_mode: "smart", no_sort: no, chunk_size: 0, workers: 1, max_results: 0, expect_keys: [], expect_key: "", options: fz_initial_state__fis_options}
+    set fz_initial_state__fis_state to {query: "", candidates: fz_initial_state__fis_candidates, filtered: [], cursor: 0, selected: [], offset: 0, page_size: 0, preview: yes, preview_offset: 0, show_help: no, sort_mode: "score", running: yes, accepted: no, action: "", command: "", output: "", message: "", header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, bindings: fz_initial_state__fis_bindings, multi: yes, print_query: no, print0: no, color: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, chunk_size: 0, workers: 1, max_results: 0, expect_keys: [], expect_key: "", options: fz_initial_state__fis_options}
     set fz_initial_state__fis_state.preview to fz_get_field(fz_initial_state__fis_options, "preview", yes)
     set fz_initial_state__fis_state.header to fz_get_field(fz_initial_state__fis_options, "header", "")
     set fz_initial_state__fis_state.prompt to fz_get_field(fz_initial_state__fis_options, "prompt", "> ")
@@ -1605,6 +1683,7 @@ to fz_initial_state(fz_initial_state__fis_candidates, fz_initial_state__fis_opti
     set fz_initial_state__fis_state.exact to fz_get_field(fz_initial_state__fis_options, "exact", no)
     set fz_initial_state__fis_state.case_mode to fz_get_field(fz_initial_state__fis_options, "case_mode", "smart")
     set fz_initial_state__fis_state.no_sort to fz_get_field(fz_initial_state__fis_options, "no_sort", no)
+    set fz_initial_state__fis_state.cycle to fz_get_field(fz_initial_state__fis_options, "cycle", no)
     set fz_initial_state__fis_state.chunk_size to fz_get_field(fz_initial_state__fis_options, "chunk_size", 0)
     set fz_initial_state__fis_state.workers to fz_get_field(fz_initial_state__fis_options, "workers", 1)
     set fz_initial_state__fis_state.max_results to fz_get_field(fz_initial_state__fis_options, "max_results", 0)
@@ -1747,7 +1826,7 @@ to fz_ansi_clear(fz_ansi_clear__fac_clear)
 end
 // ---- Command line --------------------------------------------------------
 to fz_default_options(fz_default_options__fdo_value)
-    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_results: 0, history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no}
+    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no}
 end
 to fz_parse_uint(fz_parse_uint__fpu_text)
     if regex.is_match(fz_parse_uint__fpu_text, "^[0-9]+$") is no then
@@ -1967,6 +2046,18 @@ to fz_parse_args(fz_parse_args__fpa_arguments)
             else if fz_parse_args__fpa_name is "--no-sort" then
                 set fz_parse_args__fpa_options.no_sort to yes
                 set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
+            else if fz_parse_args__fpa_name is "--cycle" then
+                set fz_parse_args__fpa_options.cycle to yes
+                set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
+            else if fz_parse_args__fpa_name is "--no-cycle" then
+                set fz_parse_args__fpa_options.cycle to no
+                set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
+            else if fz_parse_args__fpa_name is "--unique" then
+                set fz_parse_args__fpa_options.unique to yes
+                set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
+            else if fz_parse_args__fpa_name is "--no-unique" then
+                set fz_parse_args__fpa_options.unique to no
+                set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
             else if fz_parse_args__fpa_name is "--tac" then
                 set fz_parse_args__fpa_options.tac to yes
                 set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
@@ -2045,6 +2136,23 @@ to fz_parse_args(fz_parse_args__fpa_arguments)
             else if fz_parse_args__fpa_name is "--no-ignore-missing" then
                 set fz_parse_args__fpa_options.ignore_missing to no
                 set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
+            else if fz_parse_args__fpa_name is "--max-input-bytes" then
+                set fz_parse_args__fpa_take to fz_take_value(fz_parse_args__fpa_arguments, fz_parse_args__fpa_i, fz_parse_args__fpa_inline, fz_parse_args__fpa_name)
+                if fz_parse_args__fpa_take.error is not nothing then
+                    set fz_parse_args__fpa_options.error to fz_parse_args__fpa_take.error
+                    give back fz_parse_args__fpa_options
+                end
+                set fz_parse_args__fpa_number to fz_parse_uint(fz_parse_args__fpa_take.value)
+                if fz_parse_args__fpa_number is nothing then
+                    set fz_parse_args__fpa_options.error to fz_parse_args__fpa_name + " needs a non-negative number."
+                    give back fz_parse_args__fpa_options
+                end
+                if fz_parse_args__fpa_number > FZ_MAX_INPUT_BYTES_LIMIT then
+                    set fz_parse_args__fpa_options.error to fz_parse_args__fpa_name + " must be at most " + to_text(FZ_MAX_INPUT_BYTES_LIMIT) + "."
+                    give back fz_parse_args__fpa_options
+                end
+                set fz_parse_args__fpa_options.max_input_bytes to fz_parse_args__fpa_number
+                set fz_parse_args__fpa_i to fz_parse_args__fpa_take.next
             else if fz_parse_args__fpa_name is "--limit" or fz_parse_args__fpa_name is "--max-results" then
                 set fz_parse_args__fpa_take to fz_take_value(fz_parse_args__fpa_arguments, fz_parse_args__fpa_i, fz_parse_args__fpa_inline, fz_parse_args__fpa_name)
                 if fz_parse_args__fpa_take.error is not nothing then
@@ -2177,20 +2285,31 @@ to fz_load_candidates(fz_load_candidates__flc_options)
     set fz_load_candidates__flc_stdin to fz_get_field(fz_load_candidates__flc_options, "stdin_text", nothing)
     set fz_load_candidates__flc_read0 to fz_get_field(fz_load_candidates__flc_options, "read0", no)
     set fz_load_candidates__flc_ignore_missing to fz_get_field(fz_load_candidates__flc_options, "ignore_missing", no)
+    set fz_load_candidates__flc_max_bytes to fz_get_field(fz_load_candidates__flc_options, "max_input_bytes", 0)
     set fz_load_candidates__flc_warnings to []
     set fz_load_candidates__flc_skipped to 0
     set fz_load_candidates__flc_candidates to []
     for each fz_load_candidates__flc_path in fz_load_candidates__flc_paths
         set fz_load_candidates__flc_lines to []
+        set fz_load_candidates__flc_too_large to no
         if fz_load_candidates__flc_path is "-" and fz_load_candidates__flc_stdin is not nothing then
-            set fz_load_candidates__flc_lines to fz_split_records(fz_load_candidates__flc_stdin, fz_load_candidates__flc_read0)
+            if fz_load_candidates__flc_max_bytes > 0 and length(bytes.from_text(fz_load_candidates__flc_stdin)) > fz_load_candidates__flc_max_bytes then
+                set fz_load_candidates__flc_too_large to yes
+            else
+                set fz_load_candidates__flc_lines to fz_split_records(fz_load_candidates__flc_stdin, fz_load_candidates__flc_read0)
+            end
         else
             set fz_load_candidates__flc_read_path to fz_load_candidates__flc_path
             if fz_load_candidates__flc_path is "-" then
                 set fz_load_candidates__flc_read_path to "/dev/stdin"
             end
             try
-                set fz_load_candidates__flc_lines to fz_read_records(fz_load_candidates__flc_read_path, fz_load_candidates__flc_read0)
+                set fz_load_candidates__flc_content to files.read(fz_load_candidates__flc_read_path)
+                if fz_load_candidates__flc_max_bytes > 0 and length(bytes.from_text(fz_load_candidates__flc_content)) > fz_load_candidates__flc_max_bytes then
+                    set fz_load_candidates__flc_too_large to yes
+                else
+                    set fz_load_candidates__flc_lines to fz_split_records(fz_load_candidates__flc_content, fz_load_candidates__flc_read0)
+                end
             catch fz_load_candidates__flc_error
                 if fz_load_candidates__flc_ignore_missing is yes then
                     set fz_load_candidates__flc_warnings to push(fz_load_candidates__flc_warnings, "Cannot read " + fz_load_candidates__flc_path + ": " + to_text(fz_load_candidates__flc_error))
@@ -2199,6 +2318,17 @@ to fz_load_candidates(fz_load_candidates__flc_options)
                 else
                     give back {ok: no, candidates: [], header: "", message: "Cannot read " + fz_load_candidates__flc_path + ": " + to_text(fz_load_candidates__flc_error), warnings: fz_load_candidates__flc_warnings, skipped: fz_load_candidates__flc_skipped}
                 end
+            end
+        end
+        if fz_load_candidates__flc_too_large is yes then
+            set fz_load_candidates__flc_message to "Input " + fz_load_candidates__flc_path + " exceeds --max-input-bytes (" + to_text(fz_load_candidates__flc_max_bytes) + ")."
+            if fz_load_candidates__flc_ignore_missing is yes then
+                set fz_load_candidates__flc_warnings to push(fz_load_candidates__flc_warnings, fz_load_candidates__flc_message)
+                set fz_load_candidates__flc_skipped to fz_load_candidates__flc_skipped + 1
+                set fz_load_candidates__flc_lines to []
+            else
+                set fz_load_candidates__flc_skipped to fz_load_candidates__flc_skipped + 1
+                give back {ok: no, candidates: [], header: "", message: fz_load_candidates__flc_message, warnings: fz_load_candidates__flc_warnings, skipped: fz_load_candidates__flc_skipped}
             end
         end
         for each fz_load_candidates__flc_line in fz_load_candidates__flc_lines
@@ -2212,6 +2342,9 @@ to fz_load_candidates(fz_load_candidates__flc_options)
         set fz_load_candidates__flc_header_parts to fz_slice(fz_load_candidates__flc_candidates, 0, fz_load_candidates__flc_header_count)
         set fz_load_candidates__flc_header_text to text.join(fz_load_candidates__flc_header_parts, "\n")
         set fz_load_candidates__flc_candidates to fz_slice(fz_load_candidates__flc_candidates, fz_load_candidates__flc_header_count, length(fz_load_candidates__flc_candidates) - fz_load_candidates__flc_header_count)
+    end
+    if fz_get_field(fz_load_candidates__flc_options, "unique", no) is yes then
+        set fz_load_candidates__flc_candidates to fz_unique_values(fz_load_candidates__flc_candidates)
     end
     if fz_get_field(fz_load_candidates__flc_options, "tac", no) is yes then
         set fz_load_candidates__flc_candidates to fz_reverse_values(fz_load_candidates__flc_candidates)
@@ -2241,7 +2374,7 @@ to fz_filter_output(fz_filter_output__ffo_candidates, fz_filter_output__ffo_quer
     give back fz_filter_output_with_options(fz_filter_output__ffo_candidates, fz_filter_output__ffo_query, fz_filter_output__ffo_print_query, fz_filter_output__ffo_print0, {})
 end
 to fz_usage()
-    set fz_usage__fzu_lines to [FZ_APP_NAME + " " + FZ_APP_VERSION + " - interactive fuzzy finder with preview, multi-select and shell key bindings", "", "Usage:", "  rb run src/app-fzf.rb [options] --input FILE", "  rb run src/app-fzf.rb --filter QUERY --input FILE", "  find . -type f | rb run src/app-fzf.rb --filter QUERY --input -", "", "Options:", "  -i, --input FILE       read candidates from FILE, or - for stdin in --filter mode; positional files also work", "  -q, --query TEXT       start with an initial query", "  -f, --filter TEXT      print matches without opening the TUI", "  -b, --bind SPEC        add a key binding (repeatable)", "  -m, --multi            allow multiple selections (default)", "      --no-multi         replace the selection on each toggle", "      --preview          show the preview pane (default)", "      --no-preview       hide the preview pane", "      --preview-lines N  number of preview lines (default 12)", "      --preview-offset N start the preview at line N", "      --header TEXT      header shown above the query", "      --prompt TEXT      prompt prefix (default \"> \")", "      --width N          fixed TUI width (minimum 20)", "      --height N         fixed TUI height (minimum 5)", "      --color            highlight matched characters with ANSI color", "      --print-query      print the query before the selection", "      --print0           separate output items with NUL", "      --select-all       start with every match selected", "      --read0            read NUL-separated input records", "  -e, --exact            require exact substring matches for fuzzy terms", "      --case-sensitive   never ignore case", "      --ignore-case      always ignore case", "      --smart-case       ignore case unless the query has uppercase (default)", "      --no-sort          keep input order instead of score order", "      --tac              reverse the input order", "      --header-lines N   treat the first N input records as a header", "      --expect KEYS      keys that accept and print their name first", "      --history FILE     append accepted queries to FILE", "      --history-limit N  keep at most N history entries (default 1000)", "      --history-verify   verify the plain-text history file and exit", "      --history-clear    clear the history file and exit", "      --history-export   print the history file without opening the TUI", "      --history-import F merge another history file into --history FILE", "      --repair-history   drop invalid history lines and keep a backup", "      --ignore-missing   skip unreadable input files instead of failing", "      --limit N          print at most N matches (alias --max-results)", "      --chunk-size N     filter in deterministic batches of N records", "  -j, --workers N        deterministic batch plan (1-64, execution stays serial)", "      --backup           write FILE.bak before replacing an output file", "  -o, --output FILE      write the result to FILE, or - for stdout", "  -h, --help             show this help", "  -v, -V, --version      show the version", "", "Keys:", "  enter accept, tab toggle, ctrl-a select all, ctrl-d clear", "  j/k or ctrl-n/ctrl-p move, ctrl-u clear query, ctrl-w delete word", "  ctrl-r cycle sort, ctrl-/ toggle preview, ctrl-e/y scroll preview", "  ? help, q quit", "", "Binding syntax:", "  --bind 'ctrl-y:execute(echo " + fz_ph("+") + ")'", "  placeholders: " + fz_ph("") + " " + fz_ph("r") + " " + fz_ph("+") + " " + fz_ph("+r") + " " + fz_ph("q") + " " + fz_ph("qr") + " " + fz_ph("n") + " " + fz_ph("index") + " " + fz_ph("0") + " " + fz_ph("1") + ".." + fz_ph("9"), "", "Examples:", "  rb run src/app-fzf.rb --input files.txt --preview-lines 20", "  rb run src/app-fzf.rb --filter 'error !debug' --input app.log", "  rb run src/app-fzf.rb --input files.txt --bind 'ctrl-o:execute(code " + fz_ph("") + ")'"]
+    set fz_usage__fzu_lines to [FZ_APP_NAME + " " + FZ_APP_VERSION + " - interactive fuzzy finder with preview, multi-select and shell key bindings", "", "Usage:", "  rb run src/app-fzf.rb [options] --input FILE", "  rb run src/app-fzf.rb --filter QUERY --input FILE", "  find . -type f | rb run src/app-fzf.rb --filter QUERY --input -", "", "Options:", "  -i, --input FILE       read candidates from FILE, or - for stdin in --filter mode; positional files also work", "  -q, --query TEXT       start with an initial query", "  -f, --filter TEXT      print matches without opening the TUI", "  -b, --bind SPEC        add a key binding (repeatable)", "  -m, --multi            allow multiple selections (default)", "      --no-multi         replace the selection on each toggle", "      --preview          show the preview pane (default)", "      --no-preview       hide the preview pane", "      --preview-lines N  number of preview lines (default 12)", "      --preview-offset N start the preview at line N", "      --header TEXT      header shown above the query", "      --prompt TEXT      prompt prefix (default \"> \")", "      --width N          fixed TUI width (minimum 20)", "      --height N         fixed TUI height (minimum 5)", "      --color            highlight matched characters with ANSI color", "      --print-query      print the query before the selection", "      --print0           separate output items with NUL", "      --select-all       start with every match selected", "      --read0            read NUL-separated input records", "      --unique           drop duplicate candidates, keeping the first", "  -e, --exact            require exact substring matches for fuzzy terms", "      --case-sensitive   never ignore case", "      --ignore-case      always ignore case", "      --smart-case       ignore case unless the query has uppercase (default)", "      --no-sort          keep input order instead of score order", "      --cycle            wrap cursor movement at the top and bottom", "      --tac              reverse the input order", "      --header-lines N   treat the first N input records as a header", "      --expect KEYS      keys that accept and print their name first", "      --history FILE     append accepted queries to FILE", "      --history-limit N  keep at most N history entries (default 1000)", "      --history-verify   verify the plain-text history file and exit", "      --history-clear    clear the history file and exit", "      --history-export   print the history file without opening the TUI", "      --history-import F merge another history file into --history FILE", "      --repair-history   drop invalid history lines and keep a backup", "      --ignore-missing   skip unreadable input files instead of failing", "      --max-input-bytes N reject input files larger than N bytes", "      --limit N          print at most N matches (alias --max-results)", "      --chunk-size N     filter in deterministic batches of N records", "  -j, --workers N        deterministic batch plan (1-64, execution stays serial)", "      --backup           write FILE.bak before replacing an output file", "  -o, --output FILE      write the result to FILE, or - for stdout", "  -h, --help             show this help", "  -v, -V, --version      show the version", "", "Keys:", "  enter accept, tab toggle, ctrl-a select all, ctrl-d clear", "  j/k or ctrl-n/ctrl-p move, ctrl-u clear query, ctrl-w delete word", "  ctrl-r cycle sort, ctrl-/ toggle preview, ctrl-e/y scroll preview", "  ? help, q quit", "", "Binding syntax:", "  --bind 'ctrl-y:execute(echo " + fz_ph("+") + ")'", "  placeholders: " + fz_ph("") + " " + fz_ph("r") + " " + fz_ph("+") + " " + fz_ph("+r") + " " + fz_ph("q") + " " + fz_ph("qr") + " " + fz_ph("n") + " " + fz_ph("index") + " " + fz_ph("0") + " " + fz_ph("1") + ".." + fz_ph("9"), "", "Examples:", "  rb run src/app-fzf.rb --input files.txt --preview-lines 20", "  rb run src/app-fzf.rb --filter 'error !debug' --input app.log", "  rb run src/app-fzf.rb --input files.txt --bind 'ctrl-o:execute(code " + fz_ph("") + ")'"]
     give back text.join(fz_usage__fzu_lines, "\n")
 end
 to fz_version_text(fz_version_text__fvt_value)
@@ -2282,6 +2415,13 @@ to fz_write_file_safe(fz_write_file_safe__wfs_path, fz_write_file_safe__wfs_cont
                     set fz_write_file_safe__wfs_backed_up to yes
                 catch fz_write_file_safe__wfs_backup_error
                     set fz_write_file_safe__wfs_backed_up to no
+                end
+            end
+            if files.exists(fz_write_file_safe__wfs_backup_temp) then
+                try
+                    files.delete(fz_write_file_safe__wfs_backup_temp)
+                catch fz_write_file_safe__wfs_backup_cleanup_error
+                    set fz_write_file_safe__wfs_backup_cleanup_error to fz_write_file_safe__wfs_backup_cleanup_error
                 end
             end
             files.rename(fz_write_file_safe__wfs_temp, fz_write_file_safe__wfs_path)
@@ -2531,6 +2671,12 @@ to fz_history_append(fz_history_append__fha_path, fz_history_append__fha_query, 
     set fz_history_append__fha_value to to_text(fz_history_append__fha_query)
     if fz_history_append__fha_path is "" or fz_history_append__fha_value is "" then
         give back {ok: yes, entries: [], wrote: no, repaired: 0, recovered: no, message: ""}
+    end
+    if text.contains(fz_history_append__fha_value, "\n") or text.contains(fz_history_append__fha_value, "\r") or text.contains(fz_history_append__fha_value, FZ_NUL) then
+        give back {ok: no, entries: [], wrote: no, repaired: 0, recovered: no, message: "History entry must be a single line without NUL bytes."}
+    end
+    if length(bytes.from_text(fz_history_append__fha_value)) > FZ_MAX_HISTORY_LINE_BYTES then
+        give back {ok: no, entries: [], wrote: no, repaired: 0, recovered: no, message: "History entry is too long (maximum " + to_text(FZ_MAX_HISTORY_LINE_BYTES) + " bytes)."}
     end
     set fz_history_append__fha_recovery to fz_history_recover(fz_history_append__fha_path)
     if fz_history_append__fha_recovery.ok is no then

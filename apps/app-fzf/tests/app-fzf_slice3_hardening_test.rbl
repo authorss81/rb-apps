@@ -1,0 +1,59 @@
+test "template expansion never re-expands placeholder text from items"
+    import app_fzf_core
+    set item_q to app_fzf_core.fz_ph("q")
+    set item_2 to app_fzf_core.fz_ph("2")
+    set state to app_fzf_core.fz_initial_state([item_q, item_2, "plain"], {multi: yes}, [])
+    set state to app_fzf_core.fz_select_all(state)
+    set template to app_fzf_core.fz_ph("+r") + "|" + app_fzf_core.fz_ph("1") + "|" + app_fzf_core.fz_ph("2")
+    set expanded to app_fzf_core.fz_expand_template(template, state)
+    set expected to item_q + " " + item_2 + " plain|'" + item_q + "'|'" + item_2 + "'"
+    expect expanded to be expected
+    set placeholders to app_fzf_core.fz_ph("q") + "|" + app_fzf_core.fz_ph("qr") + "|" + app_fzf_core.fz_ph("n") + "|" + app_fzf_core.fz_ph("index")
+    expect app_fzf_core.fz_expand_template(placeholders, state) to be "''||3|0"
+    set unknown to "x " + app_fzf_core.fz_ph("bogus") + " " + bytes.text([123]) + "unterminated"
+    expect app_fzf_core.fz_expand_template(unknown, state) to be unknown
+end
+test "history append rejects unsafe records without touching the file"
+    import app_fzf_core
+    set path to "tests/app_fzf_slice3_unsafe_history.txt"
+    set backup to path + ".bak"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    files.write(path, "alpha\n")
+    set newline to app_fzf_core.fz_history_record(path, "bad\nline", 5)
+    expect newline.ok to be no
+    expect newline.wrote to be no
+    expect text.contains(newline.message, "single line") to be yes
+    set carriage to app_fzf_core.fz_history_record(path, "bad\rline", 5)
+    expect carriage.ok to be no
+    expect carriage.wrote to be no
+    set nul to bytes.text([0])
+    set embedded to app_fzf_core.fz_history_record(path, "bad" + nul + "line", 5)
+    expect embedded.ok to be no
+    expect embedded.wrote to be no
+    set oversized to app_fzf_core.fz_history_record(path, app_fzf_core.fz_repeat("x", 70000), 5)
+    expect oversized.ok to be no
+    expect oversized.wrote to be no
+    expect text.contains(oversized.message, "too long") to be yes
+    expect files.read(path) to be "alpha\n"
+    set normal to app_fzf_core.fz_history_record(path, "beta", 5)
+    expect normal.ok to be yes
+    expect normal.wrote to be yes
+    expect normal.entries to be ["alpha", "beta"]
+    expect files.read(path) to be "alpha\nbeta"
+    files.delete(path)
+end
+test "ensure visible normalizes a zero page size"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta", "gamma"], {multi: yes}, [])
+    set state.page_size to 0
+    set state.cursor to 2
+    set visible to app_fzf_core.fz_ensure_visible(state)
+    expect visible.page_size to be 1
+    expect visible.cursor to be 2
+    expect visible.offset to be 2
+end

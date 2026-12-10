@@ -1,0 +1,89 @@
+test "unique keeps the first occurrence and composes with header and tac"
+    import app_fzf_core
+    set path to "tests/app_fzf_production_unique.txt"
+    set second to "tests/app_fzf_production_unique2.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(second) then
+        files.delete(second)
+    end
+    files.write(path, "a\nb\na\nc\nb\n")
+    files.write(second, "c\nd\n")
+    set loaded to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, "--unique"]))
+    expect loaded.ok to be yes
+    expect loaded.candidates to be ["a", "b", "c"]
+    set plain to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path]))
+    expect plain.candidates to be ["a", "b", "a", "c", "b"]
+    set merged to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, second, "--unique"]))
+    expect merged.candidates to be ["a", "b", "c", "d"]
+    set reset to app_fzf_core.fz_parse_args(["--unique", "--no-unique"])
+    expect reset.unique to be no
+    set header to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, "--header-lines", "1", "--unique"]))
+    expect header.header to be "a"
+    expect header.candidates to be ["b", "a", "c"]
+    set tac to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, "--header-lines", "1", "--unique", "--tac"]))
+    expect tac.candidates to be ["c", "a", "b"]
+    set filtered to app_fzf_core.fz_run(["--filter", "", "--input", path, "--unique"])
+    expect filtered.output to be "a\nb\nc"
+    files.delete(path)
+    files.delete(second)
+end
+test "cycle wraps cursor movement while no-cycle clamps at the edges"
+    import app_fzf_core
+    set items to ["alpha", "beta", "gamma"]
+    set options to app_fzf_core.fz_parse_args(["--cycle"])
+    expect options.cycle to be yes
+    expect app_fzf_core.fz_parse_args(["--cycle", "--no-cycle"]).cycle to be no
+    set state to app_fzf_core.fz_initial_state(items, options, [])
+    expect state.cycle to be yes
+    set state to app_fzf_core.fz_apply_key(state, "k")
+    expect state.cursor to be 2
+    set state to app_fzf_core.fz_apply_key(state, "j")
+    expect state.cursor to be 0
+    set state to app_fzf_core.fz_apply_key(state, "k")
+    set state to app_fzf_core.fz_apply_key(state, "k")
+    expect state.cursor to be 1
+    set clamped to app_fzf_core.fz_initial_state(items, {cycle: no}, [])
+    set clamped to app_fzf_core.fz_apply_key(clamped, "k")
+    expect clamped.cursor to be 0
+    set clamped to app_fzf_core.fz_apply_key(clamped, "end")
+    set clamped to app_fzf_core.fz_apply_key(clamped, "j")
+    expect clamped.cursor to be 2
+    set paged to app_fzf_core.fz_initial_state(items, {cycle: yes, height: 5}, [])
+    set paged to app_fzf_core.fz_apply_key(paged, "pgup")
+    expect paged.cursor to be 1
+    set paged to app_fzf_core.fz_apply_key(paged, "pgdn")
+    expect paged.cursor to be 0
+end
+test "max input bytes fails strictly and skips gracefully when ignoring missing"
+    import app_fzf_core
+    set path to "tests/app_fzf_production_max_bytes.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "abcd")
+    set strict to app_fzf_core.fz_run(["--filter", "", "--input", path, "--max-input-bytes", "3"])
+    expect strict.ok to be no
+    expect text.contains(strict.message, "max-input-bytes") to be yes
+    set exact to app_fzf_core.fz_run(["--filter", "", "--input", path, "--max-input-bytes", "4"])
+    expect exact.ok to be yes
+    expect exact.output to be "abcd"
+    set relaxed to app_fzf_core.fz_run(["--filter", "", "--input", path, "--max-input-bytes", "3", "--ignore-missing"])
+    expect relaxed.ok to be yes
+    expect relaxed.output to be ""
+    set loaded to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", path, "--max-input-bytes", "3", "--ignore-missing"]))
+    expect loaded.ok to be yes
+    expect loaded.skipped to be 1
+    expect length(loaded.warnings) to be 1
+    expect text.contains(loaded.warnings[0], "max-input-bytes") to be yes
+    set stdin_options to app_fzf_core.fz_parse_args(["--input", "-", "--max-input-bytes", "3"])
+    set stdin_options.stdin_text to "abcdef"
+    set stdin_loaded to app_fzf_core.fz_load_candidates(stdin_options)
+    expect stdin_loaded.ok to be no
+    expect app_fzf_core.fz_parse_args(["--max-input-bytes", "-1"]).error to be "--max-input-bytes needs a non-negative number."
+    expect app_fzf_core.fz_parse_args(["--max-input-bytes", "x"]).error to be "--max-input-bytes needs a non-negative number."
+    expect text.contains(app_fzf_core.fz_parse_args(["--max-input-bytes", "1000000000001"]).error, "at most") to be yes
+    expect app_fzf_core.fz_parse_args(["--max-input-bytes"]).error to be "--max-input-bytes needs a value."
+    files.delete(path)
+end

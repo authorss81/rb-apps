@@ -50,13 +50,15 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
   `--output FILE`.
 - `--read0` NUL-delimited candidates with embedded newlines, `--exact` literal
   matching, and explicit `--case-sensitive`/`--ignore-case`/`--smart-case`.
-- `--header-lines`, `--tac`, `--no-sort`, `--chunk-size`, and a validated
-  `--workers` compatibility hint with a deterministic batch plan.
+- `--header-lines`, `--tac`, `--unique`, `--no-sort`, `--chunk-size`, and a
+  validated `--workers` compatibility hint with a deterministic batch plan.
+- `--cycle` cursor wrapping at the top and bottom of the match list.
 - `--expect` keys that print the pressed key before the query and selection.
 - Persistent query history (`--history`, `--history-limit`) with consecutive
   duplicate suppression, backup recovery, verification, repair, clear, export,
   and import actions.
-- `--ignore-missing` input skipping and `--limit`/`--max-results` output limits.
+- `--ignore-missing` input skipping, `--max-input-bytes` resource guards, and
+  `--limit`/`--max-results` output limits.
 - Safe output and history writes with atomic temp-file replacement, read-back
   verification, `--backup` snapshots, and `--output -` for stdout.
 
@@ -71,6 +73,10 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
   tests.
 - `tests/app-fzf_slice3_test.rbl` - history recovery, atomic writes, batching,
   limits, and error-recovery tests.
+- `tests/app-fzf_slice3_hardening_test.rbl` - template-injection, unsafe-history,
+  and zero-page navigation regression tests.
+- `tests/app-fzf_production_hardening_test.rbl` - unique input, cycling cursor,
+  and bounded-input production-guard tests.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Usage
@@ -121,7 +127,9 @@ rb run src/app-fzf.rb --history .fzf_history --history-import old_history.txt
 | `-e, --exact` / `--no-exact` | Treat fuzzy terms as literal substring matches. |
 | `--case-sensitive` / `--ignore-case` / `--smart-case` | Select the matching case mode. |
 | `--no-sort` | Keep input order instead of ranking by score. |
-| `--tac` | Reverse the candidate list after headers are removed. |
+| `--cycle` / `--no-cycle` | Wrap cursor movement at the top and bottom, or clamp at the edges. |
+| `--unique` / `--no-unique` | Drop duplicate candidates after header extraction, keeping the first occurrence. |
+| `--tac` | Reverse the candidate list after headers are removed and duplicates are dropped. |
 | `--header-lines N` | Remove the first `N` candidates and expose them as the header. |
 | `--expect LIST` | Comma-separated keys that accept and print before the result. |
 | `--history FILE` | Load and append accepted queries in `FILE`. |
@@ -132,6 +140,7 @@ rb run src/app-fzf.rb --history .fzf_history --history-import old_history.txt
 | `--history-import FILE` | Merge another plain-text history file into `--history FILE`, then exit. |
 | `--repair-history` | Drop invalid history lines and rewrite the file with a backup. |
 | `--ignore-missing` / `--no-ignore-missing` | Skip unreadable input files instead of failing the run. |
+| `--max-input-bytes N` | Reject or skip an input source larger than `N` bytes; `0` disables the guard. |
 | `--limit N` / `--max-results N` | Print at most `N` matches after ordering. |
 | `--chunk-size N` | Filter in deterministic batches of `N` candidates. |
 | `-j, --workers N` | Validated worker hint between 1 and 64 that derives a deterministic batch plan; results stay serial and identical. |
@@ -212,6 +221,10 @@ Placeholders in command strings:
 | `{0}` | Same as `{+}`. |
 | `{1}` ... `{9}` | Shell-quoted target item by position, or empty. |
 
+Placeholders are expanded in a single pass, so item or query text that happens
+to look like `{q}`, `{1}`, or another token is inserted literally and never
+re-expanded. Unknown or unterminated placeholders are preserved verbatim.
+
 Because Redblue has no process-execution API, an execute or reload binding
 returns the expanded command string as the app's output. A shell wrapper can
 then run it.
@@ -236,8 +249,10 @@ preview is enabled. It supports:
   input-order sort, so chunked and whole results are identical. `--workers`
   derives deterministic balanced batches, and serial, chunked, and worker-derived
   results match exactly.
-- Accepted queries are recorded in `--history` only when non-empty; consecutive
-  duplicates are skipped and the oldest entries are dropped past the limit.
+- Accepted queries are recorded in `--history` only when non-empty and
+  single-line; embedded newlines, carriage returns, NUL bytes, and oversized
+  entries are rejected without touching the file. Consecutive duplicates are
+  skipped and the oldest entries are dropped past the limit.
 - History maintenance is plain-text and deterministic: `--history-verify` reports
   corrupt NUL or oversized lines, `--repair-history` drops them with a `.bak`,
   and recovery restores a missing or unusable primary from `.bak` before append.
@@ -245,7 +260,15 @@ preview is enabled. It supports:
   `--history-clear` empties the file and removes its snapshot.
 - Output and history writes use a temporary sibling followed by `files.rename`.
   The result is read back for verification; if verification fails, the previous
-  content is restored and `--backup` snapshots it first.
+  content is restored and `--backup` snapshots it first. Temporary sidecars are
+  cleaned up even when a backup snapshot cannot be finalized.
+- `--unique` drops duplicate candidates after header extraction and before
+  `--tac`, so first-occurrence order is stable and header lines are untouched.
+- `--cycle` wraps cursor movement with modulo semantics for single steps and
+  page moves; `--no-cycle` keeps the original clamping behavior.
+- `--max-input-bytes` reads each source once, measures its UTF-8 byte size, and
+  fails in strict mode or records a warning and skipped source with
+  `--ignore-missing`; `0` disables the guard.
 - `--ignore-missing` records skipped input paths while strict mode still fails.
 - `--limit`/`--max-results` truncate after ranking or input-order ordering.
 - Invalid values (negative counts, worker counts outside 1..64, oversized
@@ -269,4 +292,7 @@ exact/case modes, chunked filtering, header/tac handling, history limits, safe
 writes with backups, expect keys, and option validation. The Slice 3 suite adds
 history verify/repair/recover/clear/export/import, atomic sidecar writes,
 worker-derived batching, output limits, ignore-missing recovery, and history CLI
-actions.
+actions. The Slice 3 hardening suite adds single-pass placeholder expansion,
+unsafe-history rejection, and zero-page navigation regressions. The production
+hardening suite adds unique-input ordering, cycling cursor wraps, and bounded
+input-byte rejection/skip behavior.
