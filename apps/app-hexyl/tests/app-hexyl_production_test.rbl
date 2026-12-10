@@ -1,0 +1,96 @@
+// app-hexyl production hardening tests: renderer loop safety, fractional
+// width formatting, recovered-store repair during prune, terminal-safe write
+// diagnostics, maintenance-mode flag conflicts, and messy real-world dumps.
+// File-backed cases use unique /tmp paths and clean up after themselves.
+
+test "hexyl production: reverse guards invalid widths and stale sizes"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.width to 0
+    set state to hx.hx_initial_state(options, [65, 66, 67, 68])
+    expect hx.hx_render_reverse(state) to be "00000000  41 42 43 44  |ABCD|"
+    set state.width to -4
+    expect text.contains(hx.hx_render_reverse(state), "41 42") to be yes
+    set state.width to "wide"
+    expect text.contains(hx.hx_render_reverse(state), "41 42") to be yes
+    set state.width to 3
+    set state.size to 100000
+    expect hx.hx_render_reverse(state) to be "00000000  41 42 43  |ABC|\n00000003  44  |D|"
+    set state.data to "not bytes"
+    expect hx.hx_render_reverse(state) to be ""
+end
+test "hexyl production: hex formatting floors fractional widths"
+    import hexyl_core as hx
+    expect hx.hx_hex_offset(16, 2.9) to be "10"
+    expect hx.hx_hex_offset(16, 8.9) to be "00000010"
+    expect hx.hx_hex_offset(255, 1.9) to be "ff"
+    expect hx.hx_hex_offset(16, 0.9) to be ""
+end
+test "hexyl production: prune repairs a recovered store with no missing paths"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-production-prune-recover.json"
+    set live to "/tmp/app-hexyl-production-live.bin"
+    store.hs_store_delete(path)
+    files.write(live, "ok")
+    set first to store.hs_bookmark_set(store.hs_default(), live, "keep", 1, 1).store
+    expect store.hs_store_write(path, first).ok to be yes
+    set second to store.hs_bookmark_set(first, live, "keep", 2, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    files.write(path, "{corrupt primary")
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set pruned to hx.hx_prune_store(options)
+    expect pruned.ok to be yes
+    expect pruned.removed to be 0
+    expect pruned.recovered to be yes
+    expect pruned.repaired to be yes
+    set after to store.hs_store_read(path)
+    expect after.ok to be yes
+    expect after.recovered to be no
+    expect store.hs_bookmark_get(after.store, live, "keep") to be 1
+    store.hs_store_delete(path)
+    files.delete(live)
+end
+test "hexyl production: write errors sanitize control characters"
+    import hexyl_core as hx
+    set esc to bytes.text([27])
+    set path to "/tmp/app-hexyl-production-missing-" + esc + "/out.txt"
+    set written to hx.hx_write_bytes(path, "data")
+    expect written.ok to be no
+    expect text.contains(written.message, esc) to be no
+    expect text.contains(written.message, "?") to be yes
+end
+test "hexyl production: maintenance modes reject mutating and input flags"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--prune-store", "--from-hex=/tmp/d"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--bookmark=x"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--save-session"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--check-store", "--bookmark=x"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--repair-store", "--restore-session"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--check-store", "--from-hex=/tmp/d"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--check-store", "--store=/tmp/s.json"]).errors) to be 0
+end
+test "hexyl production: hex dumps tolerate CRLF, stars and uppercase prefixes"
+    import hexyl_core as hx
+    set source to "00000000: 41 42 43 44  |ABCD|\r\n*\r\n00000010: 0X45 0x46  |EF|\r\n"
+    set parsed to hx.hx_parse_hex_dump(source)
+    expect parsed.ok to be yes
+    expect parsed.data to be [65, 66, 67, 68, 69, 70]
+    expect parsed.lines to be 2
+    expect parsed.skipped to be 0
+end
+test "hexyl production: json rendering caps rows at the visible limit"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/app-hexyl-production-limit.bin"
+    set options.width to 4
+    set options.rows to 3
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    set state.limit to 6
+    set rendered to hx.hx_render_json(state)
+    expect length(rendered.lines) to be 2
+    expect rendered.lines[0].offset to be 0
+    expect rendered.lines[1].offset to be 4
+    expect rendered.pages to be 1
+end

@@ -17,7 +17,6 @@ module HexylStore
     constant HS_MAX_ROWS to 200
     constant HS_MAX_BOOKMARKS to 4096
     constant HS_MAX_VIEWS to 4096
-
     to hs_record_field(record, field, fallback)
         if is_record(record) is no then
             give back fallback
@@ -58,11 +57,9 @@ module HexylStore
         end
         give back fallback
     end
-
     to hs_default()
         give back {version: HS_STORE_VERSION, bookmarks: [], views: []}
     end
-
     to hs_valid_offset(value)
         if is_number(value) is no then
             give back no
@@ -75,7 +72,6 @@ module HexylStore
         end
         give back yes
     end
-
     to hs_valid_color(value)
         if is_text(value) is no then
             give back no
@@ -85,7 +81,6 @@ module HexylStore
         end
         give back no
     end
-
     to hs_stamp(value)
         if is_number(value) is no then
             give back 0
@@ -95,7 +90,6 @@ module HexylStore
         end
         give back math.floor(value)
     end
-
     to hs_parse_bookmark(entry)
         if is_record(entry) is no then
             give back nothing
@@ -122,7 +116,6 @@ module HexylStore
         set hs_parse_bookmark__pb_updated to hs_stamp(hs_record_field(entry, "updated", 0))
         give back {path: hs_parse_bookmark__pb_path, name: hs_parse_bookmark__pb_name, offset: math.floor(hs_parse_bookmark__pb_offset), updated: hs_parse_bookmark__pb_updated}
     end
-
     to hs_parse_view(entry)
         if is_record(entry) is no then
             give back nothing
@@ -155,7 +148,6 @@ module HexylStore
         set hs_parse_view__pv_updated to hs_stamp(hs_record_field(entry, "updated", 0))
         give back {path: hs_parse_view__pv_path, offset: math.floor(hs_parse_view__pv_offset), width: hs_parse_view__pv_width, rows: hs_parse_view__pv_rows, color: hs_parse_view__pv_color, updated: hs_parse_view__pv_updated}
     end
-
     to hs_normalize(store)
         if is_record(store) is no then
             give back hs_default()
@@ -184,14 +176,12 @@ module HexylStore
         end
         give back {version: HS_STORE_VERSION, bookmarks: hs_normalize__nz_bookmarks, views: hs_normalize__nz_views}
     end
-
     to hs_store_backup_path(path)
         if is_text(path) is no or path is "" then
             give back nothing
         end
         give back path + ".bak"
     end
-
     to hs_bookmark_upsert(entries, entry)
         set hs_bookmark_upsert__bu_out to []
         set hs_bookmark_upsert__bu_replaced to no
@@ -214,7 +204,6 @@ module HexylStore
         end
         give back hs_bookmark_upsert__bu_out
     end
-
     to hs_view_upsert(entries, entry)
         set hs_view_upsert__vu_out to []
         set hs_view_upsert__vu_replaced to no
@@ -237,7 +226,6 @@ module HexylStore
         end
         give back hs_view_upsert__vu_out
     end
-
     to hs_tail(entries, limit)
         set hs_tail__tl_out to []
         if is_list(entries) is no then
@@ -261,7 +249,6 @@ module HexylStore
         end
         give back hs_tail__tl_out
     end
-
     to hs_store_compact(store)
         set hs_store_compact__sc_store to hs_normalize(store)
         set hs_store_compact__sc_bookmarks to []
@@ -274,7 +261,6 @@ module HexylStore
         end
         give back {version: HS_STORE_VERSION, bookmarks: hs_tail(hs_store_compact__sc_bookmarks, HS_MAX_BOOKMARKS), views: hs_tail(hs_store_compact__sc_views, HS_MAX_VIEWS)}
     end
-
     to hs_store_merge(left, right)
         set hs_store_merge__sm_left to hs_normalize(left)
         set hs_store_merge__sm_right to hs_normalize(right)
@@ -294,7 +280,6 @@ module HexylStore
         end
         give back {version: HS_STORE_VERSION, bookmarks: hs_tail(hs_store_merge__sm_bookmarks, HS_MAX_BOOKMARKS), views: hs_tail(hs_store_merge__sm_views, HS_MAX_VIEWS)}
     end
-
     to hs_bookmark_get(store, path, name)
         if is_text(path) is no or is_text(name) is no then
             give back nothing
@@ -308,7 +293,6 @@ module HexylStore
         end
         give back nothing
     end
-
     to hs_bookmark_set(store, path, name, offset, stamp)
         set hs_bookmark_set__bs_store to hs_normalize(store)
         if is_text(path) is no or path is "" then
@@ -344,7 +328,6 @@ module HexylStore
         set hs_bookmark_set__bs_store.bookmarks to hs_bookmark_set__bs_next
         give back {ok: yes, store: hs_bookmark_set__bs_store, message: "bookmarked " + hs_bookmark_set__bs_name + " at " + to_text(hs_bookmark_set__bs_entry.offset)}
     end
-
     to hs_bookmark_remove(store, path, name)
         set hs_bookmark_remove__br_store to hs_normalize(store)
         if is_text(path) is no or is_text(name) is no then
@@ -369,7 +352,6 @@ module HexylStore
         set hs_bookmark_remove__br_store.bookmarks to hs_bookmark_remove__br_next
         give back {ok: yes, store: hs_bookmark_remove__br_store, message: "removed bookmark " + hs_bookmark_remove__br_name}
     end
-
     to hs_bookmarks_for(store, path)
         if is_text(path) is no then
             give back []
@@ -383,12 +365,10 @@ module HexylStore
         end
         give back sort(hs_bookmarks_for__bf_matches, "name")
     end
-
     to hs_all_bookmarks(store)
         set hs_all_bookmarks__ab_store to hs_normalize(store)
         give back sort(hs_all_bookmarks__ab_store.bookmarks, "path")
     end
-
     to hs_view_get(store, path)
         if is_text(path) is no then
             give back nothing
@@ -401,7 +381,6 @@ module HexylStore
         end
         give back nothing
     end
-
     to hs_view_set(store, path, offset, width, rows, color, stamp)
         set hs_view_set__vs_store to hs_normalize(store)
         if is_text(path) is no or path is "" then
@@ -441,7 +420,6 @@ module HexylStore
         set hs_view_set__vs_store.views to hs_view_set__vs_next
         give back {ok: yes, store: hs_view_set__vs_store, message: "saved view state"}
     end
-
     to hs_store_json(store)
         set hs_store_json__sj_store to hs_normalize(store)
         set hs_store_json__sj_bookmarks to []
@@ -454,11 +432,9 @@ module HexylStore
         end
         give back json.stringify({version: HS_STORE_VERSION, bookmarks: hs_store_json__sj_bookmarks, views: hs_store_json__sj_views})
     end
-
     to hs_store_digest(store)
         give back hash.sha256(hs_store_json(store))
     end
-
     to hs_store_parse(source)
         if is_text(source) is no then
             give back {ok: no, store: hs_default(), message: "bookmark data is not text", recovered: yes, skipped: 0}
@@ -511,7 +487,6 @@ module HexylStore
         end
         give back {ok: yes, store: {version: HS_STORE_VERSION, bookmarks: hs_store_parse__sp_bookmarks, views: hs_store_parse__sp_views}, message: hs_store_parse__sp_message, recovered: hs_store_parse__sp_skipped > 0, skipped: hs_store_parse__sp_skipped}
     end
-
     to hs_store_read_backup(path, primary_message)
         set hs_store_read_backup__rb_backup to hs_store_backup_path(path)
         set hs_store_read_backup__rb_exists to no
@@ -535,7 +510,6 @@ module HexylStore
         end
         give back {ok: yes, store: hs_store_read_backup__rb_parsed.store, message: "recovered bookmarks from backup after: " + primary_message, recovered: yes, skipped: hs_store_read_backup__rb_parsed.skipped, backup: yes, fresh: no}
     end
-
     to hs_store_read(path)
         if path is nothing then
             give back {ok: yes, store: hs_default(), message: "no bookmark file configured", recovered: no, skipped: 0, fresh: yes}
@@ -564,7 +538,6 @@ module HexylStore
         end
         give back hs_store_read_backup(path, hs_store_read__sr_parsed.message)
     end
-
     to hs_store_write(path, store)
         if path is nothing then
             give back {ok: no, message: "bookmark file path is required", digest: ""}
@@ -609,7 +582,6 @@ module HexylStore
         end
         give back {ok: yes, message: "saved bookmarks", digest: hs_store_write__sw_digest, store: hs_store_write__sw_store}
     end
-
     to hs_store_write_cas(path, expected_digest, store)
         if path is nothing or is_text(path) is no or path is "" then
             set hs_store_write_cas__wc_written to hs_store_write(path, store)
@@ -650,12 +622,10 @@ module HexylStore
         set hs_store_write_cas__wc_written.conflict to no
         give back hs_store_write_cas__wc_written
     end
-
     to hs_store_counts(store)
         set hs_store_counts__sc_store to hs_normalize(store)
         give back {bookmarks: length(hs_store_counts__sc_store.bookmarks), views: length(hs_store_counts__sc_store.views)}
     end
-
     to hs_store_is_empty(store)
         set hs_store_is_empty__ie_counts to hs_store_counts(store)
         if hs_store_is_empty__ie_counts.bookmarks is 0 and hs_store_is_empty__ie_counts.views is 0 then
@@ -663,7 +633,6 @@ module HexylStore
         end
         give back no
     end
-
     to hs_store_paths(store)
         set hs_store_paths__sp_store to hs_normalize(store)
         set hs_store_paths__sp_out to []
@@ -691,7 +660,6 @@ module HexylStore
         end
         give back sort(hs_store_paths__sp_out)
     end
-
     to hs_store_remove_paths(store, paths)
         set hs_store_remove_paths__rp_store to hs_normalize(store)
         if is_list(paths) is no then
@@ -723,7 +691,6 @@ module HexylStore
         end
         give back {version: HS_STORE_VERSION, bookmarks: hs_store_remove_paths__rp_bookmarks, views: hs_store_remove_paths__rp_views}
     end
-
     to hs_store_delete(path)
         if is_text(path) is no or path is "" then
             give back {ok: no, message: "bookmark file path is required"}
@@ -742,6 +709,5 @@ module HexylStore
         end
         give back {ok: yes, message: "deleted bookmarks"}
     end
-
     export all
 end

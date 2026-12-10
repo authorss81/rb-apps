@@ -1,0 +1,55 @@
+// app-hexyl interoperability tests: GNU od-style hex dumps, plain continuous
+// hex input, and the interactive refresh command. These cover real-world dump
+// producers and keep the reload/refresh behavior documented in the README.
+
+test "hexyl interop: od-style dumps trim offsets and angle-bracket ASCII panels"
+    import hexyl_core as hx
+    set source to "000000 41 42 43 44 45 46 47 48  >ABCDEFGH<\n000010 49 4a\n"
+    set parsed to hx.hx_parse_hex_dump(source)
+    expect parsed.ok to be yes
+    expect length(parsed.data) to be 10
+    expect parsed.data[0] to be 65
+    expect parsed.data[7] to be 72
+    expect parsed.data[8] to be 73
+    expect parsed.data[9] to be 74
+    expect parsed.lines to be 2
+    expect parsed.skipped to be 0
+end
+test "hexyl interop: continuous plain hex input decodes as data, not an offset"
+    import hexyl_core as hx
+    set parsed to hx.hx_parse_hex_dump("41424344\n")
+    expect parsed.ok to be yes
+    expect parsed.data to be [65, 66, 67, 68]
+    expect parsed.skipped to be 0
+    set spaced to hx.hx_parse_hex_dump("4142 4344 4546\n")
+    expect spaced.data to be [65, 66, 67, 68, 69, 70]
+    expect spaced.skipped to be 0
+end
+test "hexyl interop: refresh re-reads the file and re-runs an active search"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-interop-refresh.bin"
+    files.write(path, "abcabc")
+    set options to hx.hx_default_options()
+    set options.path to path
+    set options.search to "bc"
+    set state to hx.hx_initial_state(options, [97, 98, 99, 97, 98, 99])
+    expect state.offset to be 1
+    files.write(path, "xxxxbc")
+    set refreshed to hx.hx_apply_command(state, "refresh")
+    expect refreshed.state.size to be 6
+    expect refreshed.state.offset to be 4
+    expect refreshed.state.message to be "refreshed"
+    files.delete(path)
+end
+test "hexyl interop: refresh keeps the previous data when the file disappears"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-interop-refresh-missing.bin"
+    files.write(path, "abc")
+    set options to hx.hx_default_options()
+    set options.path to path
+    set state to hx.hx_initial_state(options, [97, 98, 99])
+    files.delete(path)
+    set refreshed to hx.hx_apply_command(state, "refresh")
+    expect refreshed.state.size to be 3
+    expect text.contains(refreshed.state.message, "cannot read") to be yes
+end

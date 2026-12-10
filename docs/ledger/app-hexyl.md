@@ -37,7 +37,20 @@ versions. A resilience pass added `xxd`/traditional hex-dump offset parsing
 repair a corrupt primary from the last good backup when the caller holds the
 recovered digest, guarded `hx_visible_finish` against non-numeric limits, and
 added tests for backup-assisted recovery, backup cleanup on delete, view-limit
-guards and complete CLI alias coverage.
+guards and complete CLI alias coverage. An interoperability pass extended
+hex-dump input to GNU `od -A x` six-digit offsets, `>`/`<` ASCII panels, and
+single-token continuous plain hex, made the interactive `refresh` command
+re-read the file through the same helper as `reload`, and added tests for
+od-style dumps, plain hex decoding, refresh re-search and vanished-file
+recovery. A production-hardening pass made `hx_render_reverse` use the actual
+data length and fall back to the default width when a width is missing,
+non-numeric or non-positive (preventing a zero-width loop), floored fractional
+hex-offset widths, made `--prune-store` repair a store recovered from its
+backup even when no paths are missing and persist through compare-and-swap so a
+concurrent writer is reported instead of clobbered, sanitized reverse-write
+diagnostics against control characters, rejected maintenance modes combined
+with bookmark/session/hex-input flags, and added tests for CRLF/star/uppercase
+hex dumps and JSON row caps.
 
 These additions did not require new core features beyond HEXYL-006 to HEXYL-008:
 the hex formatter, byte classifier, ANSI styling, ASCII panel, offset/page

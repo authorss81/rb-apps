@@ -26,6 +26,8 @@ apps/app-hexyl/
   tests/app-hexyl_edge_test.rbl     parser, store-shape and statistics edge cases
   tests/app-hexyl_hardening_test.rbl defensive numeric, geometry and store inputs
   tests/app-hexyl_resilience_test.rbl xxd offsets, CAS recovery, limits and aliases
+  tests/app-hexyl_interop_test.rbl  od-style dumps, plain hex and refresh behavior
+  tests/app-hexyl_production_test.rbl reverse-loop safety, repair-on-prune and CLI conflicts
 ```
 
 ## Usage
@@ -104,6 +106,11 @@ cat FILE | rb run src/app-hexyl.rb -
 | `-O`, `--output PATH` | Write `--reverse` output to PATH instead of stdout. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the version. |
+
+`--from-hex` accepts `xxd` and `hexdump -C` offsets with or without a colon,
+traditional space-padded offsets, and GNU `od -A x` six-digit offsets. ASCII
+panels delimited by `|`, `>`, or `<` are ignored, and a dump that is a single
+continuous hex string is decoded as data rather than an offset.
 
 ## Interactive keys
 
@@ -211,6 +218,7 @@ in a terminal.
 rb test
 rb lint src/modules/hexyl_core.rb
 rb format --check src/modules/hexyl_core.rb
+rb format --check src/modules/hexyl_store.rbl
 ```
 
 ## Core limitations

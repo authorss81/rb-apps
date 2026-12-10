@@ -295,6 +295,7 @@ module Hexyl
         if is_number(width) is no then
             set width to OFFSET_DIGITS
         end
+        set width to math.floor(width)
         if width <= 0 then
             give back ""
         end
@@ -545,16 +546,27 @@ module Hexyl
                         set hx_parse_hex_dump__pd_colon to yes
                     end
                     set hx_parse_hex_dump__pd_is_offset to no
-                    if length(hx_parse_hex_dump__pd_first) >= 7 or hx_parse_hex_dump__pd_colon is yes then
+                    if hx_parse_hex_dump__pd_colon is yes then
+                        if hx_is_hex_text(hx_parse_hex_dump__pd_offset_text) is yes then
+                            set hx_parse_hex_dump__pd_is_offset to yes
+                        end
+                    else if length(hx_parse_hex_dump__pd_tokens) > 1 and length(hx_parse_hex_dump__pd_offset_text) >= 6 then
                         if hx_is_hex_text(hx_parse_hex_dump__pd_offset_text) is yes then
                             set hx_parse_hex_dump__pd_is_offset to yes
                         end
                     end
                     if hx_parse_hex_dump__pd_is_offset is yes then
-                        if hx_parse_hex_dump__pd_colon is yes and hx_parse_hex_dump__pd_bar is nothing then
-                            set hx_parse_hex_dump__pd_ascii to text.index_of(hx_parse_hex_dump__pd_line, "  ")
-                            if hx_parse_hex_dump__pd_ascii is not nothing then
-                                set hx_parse_hex_dump__pd_line to text.slice(hx_parse_hex_dump__pd_line, 0, hx_parse_hex_dump__pd_ascii)
+                        if hx_parse_hex_dump__pd_bar is nothing then
+                            if hx_parse_hex_dump__pd_colon is yes then
+                                set hx_parse_hex_dump__pd_ascii to text.index_of(hx_parse_hex_dump__pd_line, "  ")
+                                if hx_parse_hex_dump__pd_ascii is not nothing then
+                                    set hx_parse_hex_dump__pd_line to text.slice(hx_parse_hex_dump__pd_line, 0, hx_parse_hex_dump__pd_ascii)
+                                    set hx_parse_hex_dump__pd_tokens to hx_split_words(hx_parse_hex_dump__pd_line)
+                                end
+                            end
+                            set hx_parse_hex_dump__pd_gt to text.index_of(hx_parse_hex_dump__pd_line, ">")
+                            if hx_parse_hex_dump__pd_gt is not nothing then
+                                set hx_parse_hex_dump__pd_line to text.slice(hx_parse_hex_dump__pd_line, 0, hx_parse_hex_dump__pd_gt)
                                 set hx_parse_hex_dump__pd_tokens to hx_split_words(hx_parse_hex_dump__pd_line)
                             end
                         end
@@ -1485,19 +1497,28 @@ module Hexyl
             end
         end
         set hx_prune_store__pr_kept to length(hx_prune_store__pr_paths) - length(hx_prune_store__pr_missing)
-        if length(hx_prune_store__pr_missing) is 0 then
+        set hx_prune_store__pr_recovered to no
+        if hx_prune_store__pr_read.recovered is yes then
+            set hx_prune_store__pr_recovered to yes
+        end
+        if length(hx_prune_store__pr_missing) is 0 and hx_prune_store__pr_recovered is no then
             say "store " + hx_sanitize(hx_prune_store__pr_path) + ": nothing to prune (" + to_text(hx_prune_store__pr_kept) + " path(s) present)"
-            give back {ok: yes, path: hx_prune_store__pr_path, fresh: no, removed: 0, kept: hx_prune_store__pr_kept, paths: length(hx_prune_store__pr_paths)}
+            give back {ok: yes, path: hx_prune_store__pr_path, fresh: no, recovered: no, removed: 0, kept: hx_prune_store__pr_kept, paths: length(hx_prune_store__pr_paths)}
         end
         set hx_prune_store__pr_next to hexyl_store.hs_store_remove_paths(hx_prune_store__pr_read.store, hx_prune_store__pr_missing)
         set hx_prune_store__pr_counts to hexyl_store.hs_store_counts(hx_prune_store__pr_next)
-        set hx_prune_store__pr_written to hexyl_store.hs_store_write(hx_prune_store__pr_path, hx_prune_store__pr_next)
+        set hx_prune_store__pr_expected to hexyl_store.hs_store_digest(hx_prune_store__pr_read.store)
+        set hx_prune_store__pr_written to hexyl_store.hs_store_write_cas(hx_prune_store__pr_path, hx_prune_store__pr_expected, hx_prune_store__pr_next)
         if hx_prune_store__pr_written.ok is no then
             console.error("Error: " + hx_sanitize(hx_prune_store__pr_written.message))
             give back {ok: no, path: hx_prune_store__pr_path, message: hx_prune_store__pr_written.message}
         end
+        if length(hx_prune_store__pr_missing) is 0 then
+            say "repaired " + hx_sanitize(hx_prune_store__pr_path) + ": rewrote recovered store (" + to_text(hx_prune_store__pr_counts.bookmarks) + " bookmark(s), " + to_text(hx_prune_store__pr_counts.views) + " view(s))"
+            give back {ok: yes, path: hx_prune_store__pr_path, fresh: no, recovered: yes, repaired: yes, removed: 0, kept: hx_prune_store__pr_kept, paths: length(hx_prune_store__pr_paths), bookmarks: hx_prune_store__pr_counts.bookmarks, views: hx_prune_store__pr_counts.views}
+        end
         say "pruned " + hx_sanitize(hx_prune_store__pr_path) + ": removed " + to_text(length(hx_prune_store__pr_missing)) + " missing path(s), kept " + to_text(hx_prune_store__pr_kept) + " (" + to_text(hx_prune_store__pr_counts.bookmarks) + " bookmark(s), " + to_text(hx_prune_store__pr_counts.views) + " view(s))"
-        give back {ok: yes, path: hx_prune_store__pr_path, fresh: no, removed: length(hx_prune_store__pr_missing), kept: hx_prune_store__pr_kept, paths: length(hx_prune_store__pr_paths), bookmarks: hx_prune_store__pr_counts.bookmarks, views: hx_prune_store__pr_counts.views}
+        give back {ok: yes, path: hx_prune_store__pr_path, fresh: no, recovered: hx_prune_store__pr_recovered, removed: length(hx_prune_store__pr_missing), kept: hx_prune_store__pr_kept, paths: length(hx_prune_store__pr_paths), bookmarks: hx_prune_store__pr_counts.bookmarks, views: hx_prune_store__pr_counts.views}
     end
     to hx_store_report(options, repair)
         import hexyl_store
@@ -1534,6 +1555,31 @@ module Hexyl
         end
         say "repaired " + hx_sanitize(hx_store_report__sr_path) + ": rewrote compacted store"
         give back {ok: yes, path: hx_store_report__sr_path, fresh: no, recovered: hx_store_report__sr_recovered, bookmarks: hx_store_report__sr_counts.bookmarks, views: hx_store_report__sr_counts.views, repaired: yes}
+    end
+    to hx_reload_state(state)
+        set hx_reload_state__rs_next to hx_copy_state(state)
+        set hx_reload_state__rs_loaded to hx_load_file(state.path)
+        if hx_reload_state__rs_loaded.ok is no then
+            set hx_reload_state__rs_next.message to hx_reload_state__rs_loaded.message
+            give back hx_reload_state__rs_next
+        end
+        set hx_reload_state__rs_next.data to hx_reload_state__rs_loaded.data
+        set hx_reload_state__rs_next.size to length(hx_reload_state__rs_loaded.data)
+        set hx_reload_state__rs_next.offset to hx_clamp_offset(state.offset, hx_reload_state__rs_next.size)
+        set hx_reload_state__rs_next.search_match to nothing
+        set hx_reload_state__rs_next.search_length to 0
+        set hx_reload_state__rs_next.message to "reloaded " + to_text(hx_reload_state__rs_next.size) + " bytes"
+        if state.search is not nothing or state.search_hex is not nothing then
+            set hx_reload_state__rs_result to hx_run_search(hx_reload_state__rs_next, state.search_kind, yes, nothing)
+            set hx_reload_state__rs_next.offset to hx_reload_state__rs_result.offset
+            set hx_reload_state__rs_next.search to hx_reload_state__rs_result.search
+            set hx_reload_state__rs_next.search_hex to hx_reload_state__rs_result.search_hex
+            set hx_reload_state__rs_next.search_kind to hx_reload_state__rs_result.search_kind
+            set hx_reload_state__rs_next.search_length to hx_reload_state__rs_result.search_length
+            set hx_reload_state__rs_next.search_match to hx_reload_state__rs_result.search_match
+            set hx_reload_state__rs_next.message to hx_reload_state__rs_next.message + "; " + hx_reload_state__rs_result.message
+        end
+        give back hx_reload_state__rs_next
     end
     to hx_apply_command(state, line)
         import hexyl_store
@@ -1688,29 +1734,12 @@ module Hexyl
             set hx_apply_command__ac_state.search_match to hx_apply_command__ac_result.search_match
             set hx_apply_command__ac_state.message to hx_apply_command__ac_result.message
         else if hx_apply_command__ac_command is "reload" then
-            set hx_apply_command__ac_reloaded to hx_load_file(state.path)
-            if hx_apply_command__ac_reloaded.ok is no then
-                set hx_apply_command__ac_state.message to hx_apply_command__ac_reloaded.message
-            else
-                set hx_apply_command__ac_state.data to hx_apply_command__ac_reloaded.data
-                set hx_apply_command__ac_state.size to length(hx_apply_command__ac_reloaded.data)
-                set hx_apply_command__ac_state.offset to hx_clamp_offset(state.offset, hx_apply_command__ac_state.size)
-                set hx_apply_command__ac_state.search_match to nothing
-                set hx_apply_command__ac_state.search_length to 0
-                set hx_apply_command__ac_state.message to "reloaded " + to_text(hx_apply_command__ac_state.size) + " bytes"
-                if state.search is not nothing or state.search_hex is not nothing then
-                    set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, state.search_kind, yes, nothing)
-                    set hx_apply_command__ac_state.offset to hx_apply_command__ac_result.offset
-                    set hx_apply_command__ac_state.search to hx_apply_command__ac_result.search
-                    set hx_apply_command__ac_state.search_hex to hx_apply_command__ac_result.search_hex
-                    set hx_apply_command__ac_state.search_kind to hx_apply_command__ac_result.search_kind
-                    set hx_apply_command__ac_state.search_length to hx_apply_command__ac_result.search_length
-                    set hx_apply_command__ac_state.search_match to hx_apply_command__ac_result.search_match
-                    set hx_apply_command__ac_state.message to hx_apply_command__ac_state.message + "; " + hx_apply_command__ac_result.message
-                end
-            end
+            set hx_apply_command__ac_state to hx_reload_state(state)
         else if hx_apply_command__ac_command is "r" or hx_apply_command__ac_command is "refresh" then
-            set hx_apply_command__ac_state.message to "refreshed"
+            set hx_apply_command__ac_state to hx_reload_state(state)
+            if text.starts_with(to_text(hx_apply_command__ac_state.message), "cannot read") is no then
+                set hx_apply_command__ac_state.message to "refreshed"
+            end
         else if hx_apply_command__ac_command is "h" or hx_apply_command__ac_command is "help" or hx_apply_command__ac_command is "?" then
             set hx_apply_command__ac_state.show_help to hx_toggle(state.show_help)
             if hx_apply_command__ac_state.show_help is yes then
@@ -2305,6 +2334,9 @@ module Hexyl
             if hx_parse_args__pa_options.merge_store is not nothing then
                 set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--check-store and --repair-store cannot be combined with --merge-store")
             end
+            if hx_parse_args__pa_options.bookmark is not nothing or hx_parse_args__pa_options.goto_bookmark is not nothing or hx_parse_args__pa_options.save_session is yes or hx_parse_args__pa_options.restore_session is yes or hx_parse_args__pa_options.hex_input is not nothing then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--check-store and --repair-store cannot be combined with bookmark, session, or hex-input options")
+            end
         end
         if hx_parse_args__pa_options.prune_store is yes then
             if hx_parse_args__pa_options.check_store is yes or hx_parse_args__pa_options.repair_store is yes then
@@ -2318,6 +2350,9 @@ module Hexyl
             end
             if hx_parse_args__pa_options.list_bookmarks is yes then
                 set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--prune-store cannot be combined with --list-bookmarks")
+            end
+            if hx_parse_args__pa_options.bookmark is not nothing or hx_parse_args__pa_options.goto_bookmark is not nothing or hx_parse_args__pa_options.save_session is yes or hx_parse_args__pa_options.restore_session is yes or hx_parse_args__pa_options.hex_input is not nothing then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--prune-store cannot be combined with bookmark, session, or hex-input options")
             end
         end
         if hx_parse_args__pa_options.merge_store is not nothing and hx_parse_args__pa_options.list_bookmarks is yes then
@@ -2368,26 +2403,41 @@ module Hexyl
     to hx_render_reverse(state)
         set hx_render_reverse__rr_view to hx_view_from_state(state)
         set hx_render_reverse__rr_lines to []
+        if is_list(state.data) is no then
+            give back ""
+        end
+        set hx_render_reverse__rr_size to length(state.data)
+        if hx_render_reverse__rr_size <= 0 then
+            give back ""
+        end
+        set hx_render_reverse__rr_page_width to state.width
+        if is_number(hx_render_reverse__rr_page_width) is no then
+            set hx_render_reverse__rr_page_width to DEFAULT_WIDTH
+        end
+        set hx_render_reverse__rr_page_width to math.floor(hx_render_reverse__rr_page_width)
+        if hx_render_reverse__rr_page_width < 1 then
+            set hx_render_reverse__rr_page_width to DEFAULT_WIDTH
+        end
         set hx_render_reverse__rr_offset to 0
-        while hx_render_reverse__rr_offset < state.size
-            set hx_render_reverse__rr_width to state.width
-            if state.size - hx_render_reverse__rr_offset < hx_render_reverse__rr_width then
-                set hx_render_reverse__rr_width to state.size - hx_render_reverse__rr_offset
+        while hx_render_reverse__rr_offset < hx_render_reverse__rr_size
+            set hx_render_reverse__rr_width to hx_render_reverse__rr_page_width
+            if hx_render_reverse__rr_size - hx_render_reverse__rr_offset < hx_render_reverse__rr_width then
+                set hx_render_reverse__rr_width to hx_render_reverse__rr_size - hx_render_reverse__rr_offset
             end
-            set hx_render_reverse__rr_lines to push(hx_render_reverse__rr_lines, hx_render_line_view(state.data, hx_render_reverse__rr_offset, hx_render_reverse__rr_width, no, state.size, nothing, 0, hx_render_reverse__rr_view))
+            set hx_render_reverse__rr_lines to push(hx_render_reverse__rr_lines, hx_render_line_view(state.data, hx_render_reverse__rr_offset, hx_render_reverse__rr_width, no, hx_render_reverse__rr_size, nothing, 0, hx_render_reverse__rr_view))
             set hx_render_reverse__rr_offset to hx_render_reverse__rr_offset + hx_render_reverse__rr_width
         end
         give back text.join(hx_render_reverse__rr_lines, "\n")
     end
     to hx_write_bytes(path, data)
         if path is nothing or path is "" or path is "-" or path is "/dev/stdout" then
-            print(data)
+            print data
             give back {ok: yes, message: ""}
         end
         try
             bytes.write(to_text(path), bytes.from_text(data))
         catch error of Error hx_write_bytes__wb_problem
-            give back {ok: no, message: "cannot write " + to_text(path) + ": " + hx_write_bytes__wb_problem.message}
+            give back {ok: no, message: "cannot write " + hx_sanitize(to_text(path)) + ": " + hx_sanitize(to_text(hx_write_bytes__wb_problem.message))}
         end
         give back {ok: yes, message: ""}
     end
