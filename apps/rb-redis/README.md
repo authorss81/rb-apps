@@ -71,6 +71,12 @@ apps/rb-redis/
   tests/rb-redis_test.rb       deterministic unit and integration tests
   tests/rb-redis_slice2_hardening_test.rbl
                                persistence, transaction, and CLI edge cases
+  tests/rb-redis_slice2_features_test.rbl
+                               TTL, SET options, SCAN, range, rename, and
+                               snapshot/AOF expiry round-trip coverage
+  tests/rb-redis_slice2_edgecases_test.rbl
+                               option parsing, malformed numeric arguments,
+                               and restored-server client admission edges
   tests/rb-redis_edge_test.rbl additional atomic-write, recovery, metadata,
                                and CLI boundary edge cases
 ```

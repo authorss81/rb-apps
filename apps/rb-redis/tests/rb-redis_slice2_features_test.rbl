@@ -20,13 +20,27 @@ test "features: TTL lifecycle flags persist and clock driven expiry"
     expect RbRedis.execute_text(server, 1, "TTL missing\r\n").response to be ":-2\r\n"
     expect RbRedis.execute_text(server, 1, "PTTL missing\r\n").response to be ":-2\r\n"
     set server to RbRedis.execute_text(server, 1, "SET flag v\r\n").server
-    expect RbRedis.execute_text(server, 1, "EXPIRE flag 5 NX\r\n").response to be ":1\r\n"
-    expect RbRedis.execute_text(server, 1, "EXPIRE flag 10 NX\r\n").response to be ":0\r\n"
-    expect RbRedis.execute_text(server, 1, "EXPIRE flag 3 XX\r\n").response to be ":1\r\n"
-    expect RbRedis.execute_text(server, 1, "EXPIRE flag 5 GT\r\n").response to be ":1\r\n"
-    expect RbRedis.execute_text(server, 1, "EXPIRE flag 2 GT\r\n").response to be ":0\r\n"
-    expect RbRedis.execute_text(server, 1, "EXPIRE flag 1 LT\r\n").response to be ":1\r\n"
-    expect RbRedis.execute_text(server, 1, "EXPIRE flag 2 LT\r\n").response to be ":0\r\n"
+    set nx_first to RbRedis.execute_text(server, 1, "EXPIRE flag 5 NX\r\n")
+    expect nx_first.response to be ":1\r\n"
+    set server to nx_first.server
+    set nx_second to RbRedis.execute_text(server, 1, "EXPIRE flag 10 NX\r\n")
+    expect nx_second.response to be ":0\r\n"
+    set server to nx_second.server
+    set xx to RbRedis.execute_text(server, 1, "EXPIRE flag 3 XX\r\n")
+    expect xx.response to be ":1\r\n"
+    set server to xx.server
+    set gt_first to RbRedis.execute_text(server, 1, "EXPIRE flag 5 GT\r\n")
+    expect gt_first.response to be ":1\r\n"
+    set server to gt_first.server
+    set gt_second to RbRedis.execute_text(server, 1, "EXPIRE flag 2 GT\r\n")
+    expect gt_second.response to be ":0\r\n"
+    set server to gt_second.server
+    set lt_first to RbRedis.execute_text(server, 1, "EXPIRE flag 1 LT\r\n")
+    expect lt_first.response to be ":1\r\n"
+    set server to lt_first.server
+    set lt_second to RbRedis.execute_text(server, 1, "EXPIRE flag 2 LT\r\n")
+    expect lt_second.response to be ":0\r\n"
+    set server to lt_second.server
     expect RbRedis.execute_text(server, 1, "TTL flag\r\n").response to be ":1\r\n"
     expect contains(RbRedis.execute_text(server, 1, "EXPIRE flag 5 BOGUS\r\n").response, "Unsupported option") to be yes
     expect contains(RbRedis.execute_text(server, 1, "EXPIRE flag nope\r\n").response, "not an integer") to be yes
@@ -55,7 +69,9 @@ test "features: SET NX XX GET KEEPTTL and absolute expiry options"
     expect old.response to be "$3\r\ntwo\r\n"
     set server to old.server
     expect RbRedis.execute_text(server, 1, "GET k\r\n").response to be "$5\r\nthree\r\n"
-    expect RbRedis.execute_text(server, 1, "SET fresh value GET\r\n").response to be "$-1\r\n"
+    set fresh_set to RbRedis.execute_text(server, 1, "SET fresh value GET\r\n")
+    expect fresh_set.response to be "$-1\r\n"
+    set server to fresh_set.server
     expect RbRedis.execute_text(server, 1, "GET fresh\r\n").response to be "$5\r\nvalue\r\n"
     set with_ex to RbRedis.execute_text(server, 1, "SET k five EX 2\r\n")
     expect with_ex.response to be "+OK\r\n"
@@ -129,15 +145,23 @@ test "features: RENAME RENAMENX COPY TOUCH UNLINK RANDOMKEY manage keys"
     set server to copied.server
     expect RbRedis.execute_text(server, 1, "GET z\r\n").response to be "$1\r\n1\r\n"
     expect RbRedis.execute_text(server, 1, "COPY y z\r\n").response to be ":0\r\n"
-    expect RbRedis.execute_text(server, 1, "COPY y z REPLACE\r\n").response to be ":1\r\n"
+    set replaced_copy to RbRedis.execute_text(server, 1, "COPY y z REPLACE\r\n")
+    expect replaced_copy.response to be ":1\r\n"
+    set server to replaced_copy.server
     expect contains(RbRedis.execute_text(server, 1, "COPY y y\r\n").response, "same") to be yes
     expect contains(RbRedis.execute_text(server, 1, "COPY y z DB 1\r\n").response, "DB index") to be yes
-    expect RbRedis.execute_text(server, 1, "COPY y q DB 0\r\n").response to be ":1\r\n"
+    set copied_q to RbRedis.execute_text(server, 1, "COPY y q DB 0\r\n")
+    expect copied_q.response to be ":1\r\n"
+    set server to copied_q.server
     expect RbRedis.execute_text(server, 1, "TOUCH y z q missing\r\n").response to be ":3\r\n"
-    expect RbRedis.execute_text(server, 1, "UNLINK y z q\r\n").response to be ":3\r\n"
+    set unlinked to RbRedis.execute_text(server, 1, "UNLINK y z q\r\n")
+    expect unlinked.response to be ":3\r\n"
+    set server to unlinked.server
     expect RbRedis.execute_text(server, 1, "EXISTS y z q\r\n").response to be ":0\r\n"
     expect RbRedis.execute_text(server, 1, "RANDOMKEY\r\n").response to be "$1\r\nb\r\n"
-    expect RbRedis.execute_text(server, 1, "FLUSHDB\r\n").response to be "+OK\r\n"
+    set flushed to RbRedis.execute_text(server, 1, "FLUSHDB\r\n")
+    expect flushed.response to be "+OK\r\n"
+    set server to flushed.server
     expect RbRedis.execute_text(server, 1, "RANDOMKEY\r\n").response to be "$-1\r\n"
 end
 test "features: RENAME and COPY move or clear expiry deadlines"
@@ -217,18 +241,24 @@ test "features: GETRANGE SUBSTR and SETRANGE handle offsets and bounds"
     expect replaced.response to be ":11\r\n"
     set server to replaced.server
     expect RbRedis.execute_text(server, 1, "GET s\r\n").response to be "$11\r\nHello Redis\r\n"
-    expect RbRedis.execute_text(server, 1, "SETRANGE s 11 !\r\n").response to be ":12\r\n"
+    set bang to RbRedis.execute_text(server, 1, "SETRANGE s 11 !\r\n")
+    expect bang.response to be ":12\r\n"
+    set server to bang.server
     expect RbRedis.execute_text(server, 1, "GET s\r\n").response to be "$12\r\nHello Redis!\r\n"
-    expect RbRedis.execute_text(server, 1, "SETRANGE fresh 0 abc\r\n").response to be ":3\r\n"
+    set fresh_range to RbRedis.execute_text(server, 1, "SETRANGE fresh 0 abc\r\n")
+    expect fresh_range.response to be ":3\r\n"
+    set server to fresh_range.server
     expect RbRedis.execute_text(server, 1, "GET fresh\r\n").response to be "$3\r\nabc\r\n"
-    expect RbRedis.execute_text(server, 1, "SETRANGE fresh 2 \"\"\r\n").response to be ":3\r\n"
+    set empty_range to RbRedis.execute_text(server, 1, "SETRANGE fresh 2 \"\"\r\n")
+    expect empty_range.response to be ":3\r\n"
+    set server to empty_range.server
     expect contains(RbRedis.execute_text(server, 1, "SETRANGE s -1 x\r\n").response, "offset is out of range") to be yes
     expect contains(RbRedis.execute_text(server, 1, "SETRANGE s nope x\r\n").response, "offset is out of range") to be yes
 end
 test "features: snapshots and AOF persist absolute expiry deadlines"
     import RbRedis
-    set snapshot_path to "tests/.rb_redis_features.snapshot"
-    set aof_path to "tests/.rb_redis_features.aof"
+    set snapshot_path to "tests/.rb_redis_features_roundtrip.snapshot"
+    set aof_path to "tests/.rb_redis_features_roundtrip.aof"
     for each stale in [snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp"]
         if files.exists(stale) then
             files.delete(stale)
@@ -253,7 +283,9 @@ test "features: snapshots and AOF persist absolute expiry deadlines"
     set loaded_server.clock to 50
     expect RbRedis.execute_text(loaded_server, 1, "TTL durable\r\n").response to be ":50\r\n"
     set loaded_server.clock to 100
-    expect RbRedis.execute_text(loaded_server, 1, "TTL durable\r\n").response to be ":-2\r\n"
+    set expired_ttl to RbRedis.execute_text(loaded_server, 1, "TTL durable\r\n")
+    expect expired_ttl.response to be ":-2\r\n"
+    set loaded_server to expired_ttl.server
     expect RbRedis.execute_text(loaded_server, 1, "DBSIZE\r\n").response to be ":0\r\n"
     set aof_server to RbRedis.new_server(0)
     set aof_server to RbRedis.accept_client(aof_server, 1).server

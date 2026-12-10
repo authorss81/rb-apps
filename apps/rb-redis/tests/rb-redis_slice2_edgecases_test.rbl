@@ -1,0 +1,74 @@
+test "edge: EXPIRE GT and LT handle keys without an existing deadline"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET plain value\r\n").server
+    set gt_missing to RbRedis.execute_text(server, 1, "EXPIRE plain 5 GT\r\n")
+    expect gt_missing.response to be ":0\r\n"
+    set server to gt_missing.server
+    expect RbRedis.execute_text(server, 1, "TTL plain\r\n").response to be ":-1\r\n"
+    set first_lt to RbRedis.execute_text(server, 1, "EXPIRE plain 5 LT\r\n")
+    expect first_lt.response to be ":1\r\n"
+    set server to first_lt.server
+    expect RbRedis.execute_text(server, 1, "TTL plain\r\n").response to be ":5\r\n"
+    set later_lt to RbRedis.execute_text(server, 1, "EXPIRE plain 10 LT\r\n")
+    expect later_lt.response to be ":0\r\n"
+    set server to later_lt.server
+    set later_gt to RbRedis.execute_text(server, 1, "EXPIRE plain 10 GT\r\n")
+    expect later_gt.response to be ":1\r\n"
+    set server to later_gt.server
+    expect RbRedis.execute_text(server, 1, "TTL plain\r\n").response to be ":10\r\n"
+end
+test "edge: SET and GETEX reject non-integer expiry values cleanly"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET k value\r\n").server
+    expect contains(RbRedis.execute_text(server, 1, "SET bad value EX nope\r\n").response, "invalid expire time") to be yes
+    set server to RbRedis.execute_text(server, 1, "SET bad value PX nope\r\n").server
+    expect contains(RbRedis.execute_text(server, 1, "SET bad value EXAT nope\r\n").response, "invalid expire time") to be yes
+    set server to RbRedis.execute_text(server, 1, "SET bad value PXAT nope\r\n").server
+    expect contains(RbRedis.execute_text(server, 1, "GETEX k EX nope\r\n").response, "invalid expire time") to be yes
+    set server to RbRedis.execute_text(server, 1, "GETEX k PX nope\r\n").server
+    expect RbRedis.execute_text(server, 1, "GET k\r\n").response to be "$5\r\nvalue\r\n"
+    expect RbRedis.execute_text(server, 1, "DBSIZE\r\n").response to be ":1\r\n"
+end
+test "edge: SCAN and SETRANGE reject malformed numeric arguments"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET k value\r\n").server
+    expect contains(RbRedis.execute_text(server, 1, "SCAN nope\r\n").response, "invalid cursor") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SCAN -1\r\n").response, "invalid cursor") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SCAN 0 COUNT nope\r\n").response, "syntax error") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SCAN 0 COUNT 0\r\n").response, "syntax error") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SETRANGE k nope x\r\n").response, "offset is out of range") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SETRANGE k -1 x\r\n").response, "offset is out of range") to be yes
+    expect RbRedis.execute_text(server, 1, "GET k\r\n").response to be "$5\r\nvalue\r\n"
+end
+test "edge: restored servers auto-connect an explicit command client"
+    import RbRedis
+    set path to "tests/.rb_redis_edgecases.snapshot"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET restored value EX 40\r\n").server
+    set saved to RbRedis.save_snapshot(server, path)
+    expect saved.ok to be yes
+    set loaded to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect loaded.ok to be yes
+    expect length(loaded.server.clients) to be 0
+    set ttl to RbRedis.execute_text(loaded.server, 1, "TTL restored\r\n")
+    expect ttl.response to be ":40\r\n"
+    expect length(ttl.server.clients) to be 1
+    expect RbRedis.execute_text(ttl.server, 1, "GET restored\r\n").response to be "$5\r\nvalue\r\n"
+    files.delete(path)
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+end

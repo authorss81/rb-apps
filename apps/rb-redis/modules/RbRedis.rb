@@ -862,11 +862,15 @@ module RbRedis
                 set exa_ok to no
             end
         else if exa_mode is "GT" then
-            if exa_current is nothing or exa_at <= exa_current then
+            if exa_current is nothing then
+                set exa_ok to no
+            else if exa_at <= exa_current then
                 set exa_ok to no
             end
         else if exa_mode is "LT" then
-            if exa_current is not nothing and exa_at >= exa_current then
+            if exa_current is nothing then
+                set exa_ok to yes
+            else if exa_at >= exa_current then
                 set exa_ok to no
             end
         end
@@ -1371,7 +1375,10 @@ module RbRedis
         if eol_client.closing is yes then
             give back {server: eol_server, exceeded: no}
         end
-        if not is_number(eol_server.max_output) or eol_server.max_output <= 0 then
+        if not is_number(eol_server.max_output) then
+            give back {server: eol_server, exceeded: no}
+        end
+        if eol_server.max_output <= 0 then
             give back {server: eol_server, exceeded: no}
         end
         if byte_length(eol_client.output) <= eol_server.max_output then
@@ -1387,7 +1394,10 @@ module RbRedis
         if not is_text(cob_output) then
             give back {server: cob_server, output: cob_output, exceeded: no}
         end
-        if not is_number(cob_server.max_output) or cob_server.max_output <= 0 then
+        if not is_number(cob_server.max_output) then
+            give back {server: cob_server, output: cob_output, exceeded: no}
+        end
+        if cob_server.max_output <= 0 then
             give back {server: cob_server, output: cob_output, exceeded: no}
         end
         if byte_length(cob_output) <= cob_server.max_output then
@@ -1870,7 +1880,10 @@ module RbRedis
                         give back {server: exc_server, response: encode_error("syntax error"), close: no}
                     end
                     set exc_set_number to parse_int(arg_text(exc_command[exc_set_i + 1]))
-                    if exc_set_number is nothing or exc_set_number <= 0 then
+                    if exc_set_number is nothing then
+                        give back {server: exc_server, response: encode_error("invalid expire time in 'set' command"), close: no}
+                    end
+                    if exc_set_number <= 0 then
                         give back {server: exc_server, response: encode_error("invalid expire time in 'set' command"), close: no}
                     end
                     set exc_set_expire to exc_set_opt
@@ -1949,7 +1962,10 @@ module RbRedis
                         give back {server: exc_server, response: encode_error("syntax error"), close: no}
                     end
                     set exc_getex_number to parse_int(arg_text(exc_command[exc_getex_i + 1]))
-                    if exc_getex_number is nothing or exc_getex_number <= 0 then
+                    if exc_getex_number is nothing then
+                        give back {server: exc_server, response: encode_error("invalid expire time in 'getex' command"), close: no}
+                    end
+                    if exc_getex_number <= 0 then
                         give back {server: exc_server, response: encode_error("invalid expire time in 'getex' command"), close: no}
                     end
                     set exc_getex_mode to exc_getex_opt
@@ -2284,7 +2300,10 @@ module RbRedis
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'scan' command"), close: no}
             end
             set exc_scan_cursor to parse_int(arg_text(exc_command[1]))
-            if exc_scan_cursor is nothing or exc_scan_cursor < 0 then
+            if exc_scan_cursor is nothing then
+                give back {server: exc_server, response: encode_error("invalid cursor"), close: no}
+            end
+            if exc_scan_cursor < 0 then
                 give back {server: exc_server, response: encode_error("invalid cursor"), close: no}
             end
             set exc_scan_pattern to "*"
@@ -2304,7 +2323,10 @@ module RbRedis
                         give back {server: exc_server, response: encode_error("syntax error"), close: no}
                     end
                     set exc_scan_count_value to parse_int(arg_text(exc_command[exc_scan_i + 1]))
-                    if exc_scan_count_value is nothing or exc_scan_count_value <= 0 then
+                    if exc_scan_count_value is nothing then
+                        give back {server: exc_server, response: encode_error("syntax error"), close: no}
+                    end
+                    if exc_scan_count_value <= 0 then
                         give back {server: exc_server, response: encode_error("syntax error"), close: no}
                     end
                     set exc_scan_count to exc_scan_count_value
@@ -2386,7 +2408,10 @@ module RbRedis
             end
             set exc_setrange_key to arg_text(exc_command[1])
             set exc_setrange_offset to parse_int(arg_text(exc_command[2]))
-            if exc_setrange_offset is nothing or exc_setrange_offset < 0 then
+            if exc_setrange_offset is nothing then
+                give back {server: exc_server, response: encode_error("offset is out of range"), close: no}
+            end
+            if exc_setrange_offset < 0 then
                 give back {server: exc_server, response: encode_error("offset is out of range"), close: no}
             end
             set exc_setrange_found to store_get(exc_server.store, exc_setrange_key)
@@ -2881,6 +2906,13 @@ module RbRedis
         give back {ok: length(rne_errors) is 0, server: rne_server_state, processed: rne_processed, transcript: rne_transcript, errors: rne_errors, message: rne_message}
     end
     to execute_text(ext_server, ext_id, ext_data)
+        if client_find(ext_server, ext_id) is nothing then
+            set ext_accepted to accept_client(ext_server, ext_id)
+            if ext_accepted.ok is no then
+                give back {ok: no, server: ext_accepted.server, response: "", executed: 0, errors: [ext_accepted.message], message: ext_accepted.message}
+            end
+            set ext_server to ext_accepted.server
+        end
         set ext_fed to feed_client(ext_server, ext_id, ext_data)
         if ext_fed.ok is no then
             give back {ok: no, server: ext_fed.server, response: "", executed: 0, errors: ext_fed.errors, message: ext_fed.message}
