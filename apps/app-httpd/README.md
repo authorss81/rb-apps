@@ -94,6 +94,12 @@ apps/app-httpd/
   tests/app-httpd_slice3_test.rb   `.rb` mirror for `rb test` discovery
   tests/app-httpd_slice3_edge_test.rbl  Slice 3 edge-case tests (canonical)
   tests/app-httpd_slice3_edge_test.rb   `.rb` mirror for `rb test` discovery
+  tests/app-httpd_slice3_hardening_test.rbl  extra hardening tests (canonical)
+  tests/app-httpd_slice3_hardening_test.rb   `.rb` mirror for `rb test` discovery
+  tests/app-httpd_slice3_persistence_edge_test.rbl  persistence/recovery edge tests
+  tests/app-httpd_slice3_persistence_edge_test.rb   `.rb` mirror for `rb test` discovery
+  tests/app-httpd_slice3_recovery_edge_test.rbl  state recovery edge tests (canonical)
+  tests/app-httpd_slice3_recovery_edge_test.rb   `.rb` mirror for `rb test` discovery
   tests/fixtures/public/        static assets used by the tests
 ```
 
@@ -506,6 +512,26 @@ and recovery of malformed or partial requests. Because Redblue evaluates both
 operands of `and`/`or`, option and path guards use nested checks so a value of
 the wrong type (for example `limit_bytes: "x"`, `clock: nothing`, or a
 non-record header entry) is ignored or reported instead of raising.
+
+`tests/app-httpd_slice3_hardening_test.rbl` and its `.rb` mirror add nested
+guard coverage for non-text request streams and scheduler submissions,
+all-invalid journal repair, and missing or tampered connection-state files.
+`tests/app-httpd_slice3_persistence_edge_test.rbl` and its `.rb` mirror validate
+`common`/`combined` journal syntax during verify/repair, exact `max_line`
+boundaries, append/rotation backup contents, and defensive restoration of
+malformed persisted connection fields. `access_log_verify` and
+`access_log_repair` now parse plain-text journal shapes instead of accepting any
+non-blank line, while JSON journals still require an object per line.
+
+`tests/app-httpd_slice3_recovery_edge_test.rbl` and its `.rb` mirror add
+recovery-state coverage. Breaker, scheduler, access-journal, and connection
+records are normalized from missing or malformed fields instead of raising, a
+failed half-open breaker probe reopens until the reset window elapses, oversized
+connection snapshots and non-record saves are refused, overlong journal records
+are reported as invalid while valid entries still load, disabled journals stay
+in memory, rotated journals repair idempotently, pipelines stop cleanly at a
+malformed request, and the CLI verifies and repairs both empty and rotated
+journals.
 
 ## Core limitations
 

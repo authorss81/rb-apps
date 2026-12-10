@@ -2649,6 +2649,85 @@ module AppHttpd
         give back nal_log
     end
 
+    to access_log_normalize(aln_value)
+        set aln_log to new_access_log({})
+        if not is_record(aln_value) then
+            give back aln_log
+        end
+        set aln_path to ah_record_get(aln_value, "path", aln_log.path)
+        if is_text(aln_path) then
+            set aln_log.path to aln_path
+            if trim(aln_path) is not "" then
+                set aln_log.enabled to yes
+            end
+        end
+        set aln_enabled to ah_record_get(aln_value, "enabled", aln_log.enabled)
+        if aln_enabled is yes or aln_enabled is no then
+            set aln_log.enabled to aln_enabled
+        end
+        set aln_format to ah_record_get(aln_value, "format", aln_log.format)
+        if access_log_format_ok(aln_format) is yes then
+            set aln_log.format to lowercase(trim(aln_format))
+        end
+        set aln_limit to ah_record_get(aln_value, "limit_bytes", aln_log.limit_bytes)
+        if guard_number_at_least(aln_limit, 0) is yes then
+            set aln_log.limit_bytes to floor(aln_limit)
+        end
+        set aln_backups to ah_record_get(aln_value, "backups", aln_log.backups)
+        if guard_number_at_least(aln_backups, 0) is yes then
+            set aln_log.backups to floor(aln_backups)
+        end
+        set aln_max_line to ah_record_get(aln_value, "max_line", aln_log.max_line)
+        if guard_number_above(aln_max_line, 0) is yes then
+            set aln_log.max_line to floor(aln_max_line)
+        end
+        set aln_max_memory to ah_record_get(aln_value, "max_memory", aln_log.max_memory)
+        if guard_number_above(aln_max_memory, 0) is yes then
+            set aln_log.max_memory to floor(aln_max_memory)
+        end
+        set aln_entries to ah_record_get(aln_value, "entries", aln_log.entries)
+        if is_list(aln_entries) then
+            set aln_log.entries to aln_entries
+        end
+        set aln_bytes to ah_record_get(aln_value, "bytes", aln_log.bytes)
+        if guard_number_at_least(aln_bytes, 0) is yes then
+            set aln_log.bytes to floor(aln_bytes)
+        end
+        set aln_lines to ah_record_get(aln_value, "lines", aln_log.lines)
+        if guard_number_at_least(aln_lines, 0) is yes then
+            set aln_log.lines to floor(aln_lines)
+        end
+        set aln_dropped to ah_record_get(aln_value, "dropped", aln_log.dropped)
+        if guard_number_at_least(aln_dropped, 0) is yes then
+            set aln_log.dropped to floor(aln_dropped)
+        end
+        set aln_invalid to ah_record_get(aln_value, "invalid", aln_log.invalid)
+        if guard_number_at_least(aln_invalid, 0) is yes then
+            set aln_log.invalid to floor(aln_invalid)
+        end
+        set aln_rotations to ah_record_get(aln_value, "rotations", aln_log.rotations)
+        if guard_number_at_least(aln_rotations, 0) is yes then
+            set aln_log.rotations to floor(aln_rotations)
+        end
+        set aln_loaded to ah_record_get(aln_value, "loaded", aln_log.loaded)
+        if aln_loaded is yes or aln_loaded is no then
+            set aln_log.loaded to aln_loaded
+        end
+        set aln_recovered to ah_record_get(aln_value, "recovered", aln_log.recovered)
+        if aln_recovered is yes or aln_recovered is no then
+            set aln_log.recovered to aln_recovered
+        end
+        set aln_errors to ah_record_get(aln_value, "errors", aln_log.errors)
+        if is_list(aln_errors) then
+            set aln_log.errors to aln_errors
+        end
+        set aln_last_error to ah_record_get(aln_value, "last_error", aln_log.last_error)
+        if is_text(aln_last_error) then
+            set aln_log.last_error to aln_last_error
+        end
+        give back aln_log
+    end
+
     to access_log_sanitize(als_value)
         if not is_text(als_value) then
             give back ""
@@ -2789,6 +2868,18 @@ module AppHttpd
         give back all_line
     end
 
+    to access_log_common_valid(acv_line, acv_format)
+        set acv_pattern to "^[^ ]+ - - \\[[^]]+\\] \"[^\"]*\" [0-9]+ [0-9]+$"
+        if lowercase(trim(acv_format)) is "combined" then
+            set acv_pattern to "^[^ ]+ - - \\[[^]]+\\] \"[^\"]*\" [0-9]+ [0-9]+ \"[^\"]*\" \"[^\"]*\"$"
+        end
+        try
+            give back regex.is_match(acv_line, acv_pattern)
+        catch error
+            give back no
+        end
+    end
+
     to access_log_line_valid(alv_line, alv_format)
         if not is_text(alv_line) then
             give back no
@@ -2800,7 +2891,7 @@ module AppHttpd
             give back no
         end
         if lowercase(trim(alv_format)) is not "json" then
-            give back yes
+            give back access_log_common_valid(alv_line, alv_format)
         end
         set alv_value to nothing
         try
@@ -2849,7 +2940,10 @@ module AppHttpd
     end
 
     to access_log_append(ala_log, ala_entry)
-        set ala_updated to ala_log
+        if not is_record(ala_log) then
+            give back {ok: no, log: new_access_log({}), message: "access log state is not a record"}
+        end
+        set ala_updated to access_log_normalize(ala_log)
         set ala_line to access_log_line(ala_entry, ala_updated.format)
         if byte_length(ala_line) > ala_updated.max_line then
             set ala_updated.dropped to ala_updated.dropped + 1
@@ -3049,17 +3143,18 @@ module AppHttpd
     end
 
     to access_log_stats(als_log)
+        set als_ready to access_log_normalize(als_log)
         give back {
-            path: als_log.path,
-            enabled: als_log.enabled,
-            format: als_log.format,
-            lines: als_log.lines,
-            bytes: als_log.bytes,
-            dropped: als_log.dropped,
-            invalid: als_log.invalid,
-            rotations: als_log.rotations,
-            loaded: als_log.loaded,
-            recovered: als_log.recovered
+            path: als_ready.path,
+            enabled: als_ready.enabled,
+            format: als_ready.format,
+            lines: als_ready.lines,
+            bytes: als_ready.bytes,
+            dropped: als_ready.dropped,
+            invalid: als_ready.invalid,
+            rotations: als_ready.rotations,
+            loaded: als_ready.loaded,
+            recovered: als_ready.recovered
         }
     end
 
@@ -3121,8 +3216,14 @@ module AppHttpd
             clock: ah_record_get(crs_snapshot, "clock", 0)
         })
         set crs_conn.buffer to crs_buffer
-        set crs_conn.closed to ah_record_get(crs_snapshot, "closed", no)
-        set crs_conn.keep_alive to ah_record_get(crs_snapshot, "keep_alive", yes)
+        set crs_closed to ah_record_get(crs_snapshot, "closed", no)
+        if crs_closed is yes or crs_closed is no then
+            set crs_conn.closed to crs_closed
+        end
+        set crs_keep_alive to ah_record_get(crs_snapshot, "keep_alive", yes)
+        if crs_keep_alive is yes or crs_keep_alive is no then
+            set crs_conn.keep_alive to crs_keep_alive
+        end
         set crs_requests to ah_record_get(crs_snapshot, "requests", 0)
         if guard_number_at_least(crs_requests, 0) is yes then
             set crs_conn.requests to floor(crs_requests)
@@ -3135,7 +3236,10 @@ module AppHttpd
         if guard_number_at_least(crs_started, 0) is yes then
             set crs_conn.request_started to crs_started
         end
-        set crs_conn.timed_out to ah_record_get(crs_snapshot, "timed_out", no)
+        set crs_timed_out to ah_record_get(crs_snapshot, "timed_out", no)
+        if crs_timed_out is yes or crs_timed_out is no then
+            set crs_conn.timed_out to crs_timed_out
+        end
         set crs_reason to ah_record_get(crs_snapshot, "timeout_reason", "")
         if is_text(crs_reason) then
             set crs_conn.timeout_reason to crs_reason
@@ -3231,6 +3335,9 @@ module AppHttpd
         if not guard_nonblank_text(scs_path) then
             give back {ok: no, message: "no connection state path given"}
         end
+        if not is_record(scs_conn) then
+            give back {ok: no, message: "connection is not a record"}
+        end
         set scs_text to json.stringify(connection_state_envelope(scs_conn)) + "\n"
         if byte_length(scs_text) > MAX_CONNECTION_STATE_BYTES then
             give back {ok: no, message: "connection state is too large to write"}
@@ -3296,8 +3403,50 @@ module AppHttpd
         give back nb_breaker
     end
 
+    to breaker_normalize(bn_value)
+        set bn_breaker to new_breaker({})
+        if not is_record(bn_value) then
+            give back bn_breaker
+        end
+        set bn_threshold to ah_record_get(bn_value, "threshold", bn_breaker.threshold)
+        if guard_number_above(bn_threshold, 0) is yes then
+            set bn_breaker.threshold to floor(bn_threshold)
+        end
+        set bn_reset to ah_record_get(bn_value, "reset_seconds", bn_breaker.reset_seconds)
+        if guard_number_at_least(bn_reset, 0) is yes then
+            set bn_breaker.reset_seconds to floor(bn_reset)
+        end
+        set bn_failures to ah_record_get(bn_value, "failures", bn_breaker.failures)
+        if guard_number_at_least(bn_failures, 0) is yes then
+            set bn_breaker.failures to floor(bn_failures)
+        end
+        set bn_state to ah_record_get(bn_value, "state", bn_breaker.state)
+        if is_text(bn_state) then
+            if bn_state is "closed" or bn_state is "open" or bn_state is "half-open" then
+                set bn_breaker.state to bn_state
+            end
+        end
+        set bn_opened to ah_record_get(bn_value, "opened_at", bn_breaker.opened_at)
+        if guard_number_at_least(bn_opened, 0) is yes then
+            set bn_breaker.opened_at to bn_opened
+        end
+        set bn_clock to ah_record_get(bn_value, "clock", bn_breaker.clock)
+        if guard_number_at_least(bn_clock, 0) is yes then
+            set bn_breaker.clock to bn_clock
+        end
+        set bn_probes to ah_record_get(bn_value, "probes", bn_breaker.probes)
+        if guard_number_at_least(bn_probes, 0) is yes then
+            set bn_breaker.probes to floor(bn_probes)
+        end
+        set bn_error to ah_record_get(bn_value, "last_error", bn_breaker.last_error)
+        if is_text(bn_error) then
+            set bn_breaker.last_error to bn_error
+        end
+        give back bn_breaker
+    end
+
     to breaker_allow(ba_breaker, ba_clock)
-        set ba_updated to ba_breaker
+        set ba_updated to breaker_normalize(ba_breaker)
         set ba_now to ba_clock
         if not guard_number_at_least(ba_now, 0) then
             set ba_now to ba_updated.clock
@@ -3322,7 +3471,7 @@ module AppHttpd
     end
 
     to breaker_record(brb_breaker, brb_success, brb_clock)
-        set brb_updated to brb_breaker
+        set brb_updated to breaker_normalize(brb_breaker)
         set brb_now to brb_clock
         if not guard_number_at_least(brb_now, 0) then
             set brb_now to brb_updated.clock
@@ -3343,14 +3492,15 @@ module AppHttpd
     end
 
     to breaker_snapshot(bss_breaker)
+        set bss_ready to breaker_normalize(bss_breaker)
         give back {
-            threshold: bss_breaker.threshold,
-            reset_seconds: bss_breaker.reset_seconds,
-            failures: bss_breaker.failures,
-            state: bss_breaker.state,
-            opened_at: bss_breaker.opened_at,
-            clock: bss_breaker.clock,
-            probes: bss_breaker.probes
+            threshold: bss_ready.threshold,
+            reset_seconds: bss_ready.reset_seconds,
+            failures: bss_ready.failures,
+            state: bss_ready.state,
+            opened_at: bss_ready.opened_at,
+            clock: bss_ready.clock,
+            probes: bss_ready.probes
         }
     end
 
@@ -3406,8 +3556,70 @@ module AppHttpd
         give back nsc_scheduler
     end
 
+    to scheduler_normalize(sn_value)
+        set sn_scheduler to new_scheduler({})
+        if not is_record(sn_value) then
+            give back sn_scheduler
+        end
+        set sn_queue to ah_record_get(sn_value, "queue", sn_scheduler.queue)
+        if is_list(sn_queue) then
+            set sn_scheduler.queue to sn_queue
+        end
+        set sn_completed to ah_record_get(sn_value, "completed", sn_scheduler.completed)
+        if is_list(sn_completed) then
+            set sn_scheduler.completed to sn_completed
+        end
+        set sn_next to ah_record_get(sn_value, "next_id", sn_scheduler.next_id)
+        if guard_number_at_least(sn_next, 1) is yes then
+            set sn_scheduler.next_id to floor(sn_next)
+        end
+        set sn_concurrency to ah_record_get(sn_value, "max_concurrency", sn_scheduler.max_concurrency)
+        if guard_number_above(sn_concurrency, 0) is yes then
+            set sn_scheduler.max_concurrency to floor(sn_concurrency)
+            if sn_scheduler.max_concurrency > 64 then
+                set sn_scheduler.max_concurrency to 64
+            end
+        end
+        set sn_queue_max to ah_record_get(sn_value, "max_queue", sn_scheduler.max_queue)
+        if guard_number_above(sn_queue_max, 0) is yes then
+            set sn_scheduler.max_queue to floor(sn_queue_max)
+        end
+        set sn_attempts to ah_record_get(sn_value, "max_attempts", sn_scheduler.max_attempts)
+        if guard_number_above(sn_attempts, 0) is yes then
+            set sn_scheduler.max_attempts to floor(sn_attempts)
+            if sn_scheduler.max_attempts > 10 then
+                set sn_scheduler.max_attempts to 10
+            end
+        end
+        set sn_submitted to ah_record_get(sn_value, "total_submitted", sn_scheduler.total_submitted)
+        if guard_number_at_least(sn_submitted, 0) is yes then
+            set sn_scheduler.total_submitted to floor(sn_submitted)
+        end
+        set sn_total_completed to ah_record_get(sn_value, "total_completed", sn_scheduler.total_completed)
+        if guard_number_at_least(sn_total_completed, 0) is yes then
+            set sn_scheduler.total_completed to floor(sn_total_completed)
+        end
+        set sn_rejected to ah_record_get(sn_value, "rejected", sn_scheduler.rejected)
+        if guard_number_at_least(sn_rejected, 0) is yes then
+            set sn_scheduler.rejected to floor(sn_rejected)
+        end
+        set sn_retried to ah_record_get(sn_value, "retried", sn_scheduler.retried)
+        if guard_number_at_least(sn_retried, 0) is yes then
+            set sn_scheduler.retried to floor(sn_retried)
+        end
+        set sn_clock to ah_record_get(sn_value, "clock", sn_scheduler.clock)
+        if guard_number_at_least(sn_clock, 0) is yes then
+            set sn_scheduler.clock to sn_clock
+        end
+        set sn_errors to ah_record_get(sn_value, "errors", sn_scheduler.errors)
+        if is_list(sn_errors) then
+            set sn_scheduler.errors to sn_errors
+        end
+        give back sn_scheduler
+    end
+
     to scheduler_submit(ssb_scheduler, ssb_raw, ssb_options)
-        set ssb_updated to ssb_scheduler
+        set ssb_updated to scheduler_normalize(ssb_scheduler)
         set ssb_ids to []
         set ssb_accepted to 0
         set ssb_rejected to 0
@@ -3475,7 +3687,7 @@ module AppHttpd
     end
 
     to scheduler_tick(stc_scheduler, stc_router, stc_root)
-        set stc_updated to stc_scheduler
+        set stc_updated to scheduler_normalize(stc_scheduler)
         set stc_updated.clock to stc_updated.clock + 1
         set stc_slots to stc_updated.max_concurrency
         set stc_done to []
@@ -3525,7 +3737,7 @@ module AppHttpd
     end
 
     to scheduler_drain(sdr_scheduler, sdr_router, sdr_root)
-        set sdr_updated to sdr_scheduler
+        set sdr_updated to scheduler_normalize(sdr_scheduler)
         set sdr_output to ""
         set sdr_completed to []
         set sdr_errors to []
@@ -3546,14 +3758,15 @@ module AppHttpd
     end
 
     to scheduler_stats(sss_scheduler)
+        set sss_ready to scheduler_normalize(sss_scheduler)
         give back {
-            queued: length(sss_scheduler.queue),
-            completed: sss_scheduler.total_completed,
-            submitted: sss_scheduler.total_submitted,
-            rejected: sss_scheduler.rejected,
-            retried: sss_scheduler.retried,
-            concurrency: sss_scheduler.max_concurrency,
-            clock: sss_scheduler.clock
+            queued: length(sss_ready.queue),
+            completed: sss_ready.total_completed,
+            submitted: sss_ready.total_submitted,
+            rejected: sss_ready.rejected,
+            retried: sss_ready.retried,
+            concurrency: sss_ready.max_concurrency,
+            clock: sss_ready.clock
         }
     end
 

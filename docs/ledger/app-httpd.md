@@ -53,3 +53,27 @@ use nested checks or the `guard_*` helpers, so `limit_bytes: "x"`,
 are ignored or reported instead of raising. Response serialization also floors
 and range-checks the status before emitting the wire line. No new core APIs
 were required and no new blockers were added.
+
+A follow-up persistence pass tightened plain-text journal handling:
+`access_log_line_valid` now validates `common`/`combined` line shape with a
+deterministic regular expression instead of accepting every non-blank line, so
+`access_log_verify` and `access_log_repair` can detect and drop corrupt
+plain-text entries. `connection_restore` ignores non-boolean `closed`,
+`keep_alive`, and `timed_out` fields, and `access_log_append` reports a
+non-record journal state instead of raising. Additive coverage lives in
+`tests/app-httpd_slice3_persistence_edge_test.rbl` (with a `.rb` mirror) and the
+existing hardening test now also has a `.rb` mirror for `rb test` discovery.
+These changes use only existing core APIs, so no new `[BLOCKED_BY_CORE]` items
+were added.
+
+A final recovery-hardening pass makes the runtime state helpers defensive:
+`access_log_normalize`, `breaker_normalize`, and `scheduler_normalize` rebuild a
+known-good record from partial or malformed input, so `access_log_append`,
+`access_log_stats`, `breaker_allow`, `breaker_record`, `breaker_snapshot`,
+`scheduler_submit`, `scheduler_tick`, `scheduler_drain`, and `scheduler_stats`
+no longer raise "Cannot access property on non-object" or compare non-numbers
+when a caller supplies `nothing` or an empty record. `save_connection_state`
+now rejects a non-record connection and still refuses envelopes larger than
+`MAX_CONNECTION_STATE_BYTES`. Additive coverage lives in
+`tests/app-httpd_slice3_recovery_edge_test.rbl` (with a byte-identical `.rb`
+mirror). No new core APIs were required, so no new blockers were added.
