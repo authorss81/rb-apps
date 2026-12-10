@@ -1,0 +1,47 @@
+test "select produces expected output on golden dataset"
+    import app_xsv
+    set csv to "name,age,city\nAlice,30,NYC\nBob,25,LA\nCarol,35,SF\n"
+    set tmp_in to "tests/.axsv_gold_in.csv"
+    files.write(tmp_in, csv)
+    set res to app_xsv.run_command(["select", "name,city", tmp_in])
+    expect res.ok to be yes
+    expect res.output to be "name,city\nAlice,NYC\nBob,LA\nCarol,SF"
+end
+
+test "slice produces expected output on golden dataset"
+    import app_xsv
+    set csv to "name,age,city\nAlice,30,NYC\nBob,25,LA\nCarol,35,SF\n"
+    set tmp_in to "tests/.axsv_gold_slice.csv"
+    files.write(tmp_in, csv)
+    set res to app_xsv.run_command(["slice", tmp_in, "--start", "1", "--length", "2"])
+    expect res.ok to be yes
+    expect res.output to be "name,age,city\nBob,25,LA\nCarol,35,SF"
+end
+
+test "join inner and left produce correct row counts"
+    import app_xsv
+    set left_csv to "id,name\n1,Alice\n2,Bob\n3,Carol\n"
+    set right_csv to "id,score\n1,10\n2,20\n4,40\n"
+    set left_path to "tests/.axsv_left.csv"
+    set right_path to "tests/.axsv_right.csv"
+    files.write(left_path, left_csv)
+    files.write(right_path, right_csv)
+    set inner_res to app_xsv.run_command(["join", "id", left_path, "id", right_path])
+    expect inner_res.ok to be yes
+    set inner_lines to text.split(inner_res.output, "\n")
+    expect length(inner_lines) to be 3
+    set left_res to app_xsv.run_command(["join", "id", left_path, "id", right_path, "--left"])
+    expect left_res.ok to be yes
+    set left_lines to text.split(left_res.output, "\n")
+    expect length(left_lines) to be 4
+end
+
+test "malformed csv yields non-zero result with line-numbered diagnostic"
+    import app_xsv
+    set bad_csv to "a,b\n1,2\n1,2,3\n"
+    set tmp_bad to "tests/.axsv_bad.csv"
+    files.write(tmp_bad, bad_csv)
+    set res to app_xsv.run_command(["count", tmp_bad])
+    expect res.ok to be no
+    expect contains(res.message, "line") to be yes
+end

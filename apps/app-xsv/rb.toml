@@ -1,0 +1,4 @@
+[package]
+name = "app-xsv"
+version = "0.1.0"
+description = "Columnar CSV toolkit for selecting, slicing, searching, joining, indexing and frequency tables"

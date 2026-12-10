@@ -1,0 +1,201 @@
+// xsv_index: durable sidecar indexes for repeated xsv queries.
+//
+// Redblue has no mmap or seek API, so the index is a small JSON document that
+// is read into memory. It records the source fingerprint, schema, inferred
+// column types and per-column frequency tables. High-cardinality columns are
+// marked truncated instead of inflating the sidecar; queries fall back to a
+// direct scan for those columns.
+module xsv_index
+
+    constant INDEX_VERSION to 1
+    constant INDEX_APP to "app-xsv"
+
+    to zero_pad(i0_value, i0_width)
+        set i0_out to to_text(i0_value)
+        while length(i0_out) < i0_width
+            set i0_out to "0" + i0_out
+        end
+        give back i0_out
+    end
+
+    to path_for(i1_source)
+        give back i1_source + ".xsvidx"
+    end
+
+    to sort_pairs(i2_pairs, i2_field, i2_ascending, i2_limit)
+        set i2_max to 0
+        for each i2_pair in i2_pairs
+            set i2_count to math.floor(i2_pair[1])
+            if i2_count > i2_max then
+                set i2_max to i2_count
+            end
+        end
+        set i2_width to length(to_text(i2_max))
+        set i2_records to []
+        for each i2_pair in i2_pairs
+            set i2_count to math.floor(i2_pair[1])
+            set i2_key to ""
+            if i2_ascending is yes then
+                set i2_key to zero_pad(i2_count, i2_width) + "\u0001" + to_text(i2_pair[0])
+            else
+                set i2_key to zero_pad(i2_max - i2_count, i2_width) + "\u0001" + to_text(i2_pair[0])
+            end
+            append("i2_records", {field: i2_field, value: to_text(i2_pair[0]), count: i2_count, sort_key: i2_key})
+        end
+        set i2_ordered to sort(i2_records, "sort_key")
+        if i2_limit > 0 then
+            set i2_ordered to take(i2_ordered, i2_limit)
+        end
+        give back i2_ordered
+    end
+
+    to counter_pairs(i3_values)
+        set i3_counter to collections.counter(i3_values)
+        give back i3_counter.counts
+    end
+
+    to frequency_direct(i4_table, i4_index, i4_name, i4_ascending, i4_limit)
+        set i4_values to xsv_csv.column_values(i4_table.rows, i4_index)
+        set i4_pairs to counter_pairs(i4_values)
+        give back sort_pairs(i4_pairs, i4_name, i4_ascending, i4_limit)
+    end
+
+    to build_frequency_entry(i5_table, i5_index, i5_cap)
+        set i5_name to ""
+        if i5_index < length(i5_table.headers) then
+            set i5_name to i5_table.headers[i5_index]
+        else
+            set i5_name to "column_" + to_text(i5_index + 1)
+        end
+        set i5_values to xsv_csv.column_values(i5_table.rows, i5_index)
+        set i5_counter to collections.counter(i5_values)
+        set i5_distinct to length(i5_counter.counts)
+        set i5_truncated to no
+        set i5_pairs to i5_counter.counts
+        if i5_distinct > i5_cap then
+            set i5_truncated to yes
+            set i5_pairs to []
+        end
+        give back {index: i5_index, name: i5_name, distinct: i5_distinct, truncated: i5_truncated, values: i5_pairs}
+    end
+
+    to build_index_record(i6_table, i6_source, i6_cap)
+        set i6_frequencies to []
+        set i6_col to 0
+        while i6_col < i6_table.width
+            append("i6_frequencies", build_frequency_entry(i6_table, i6_col, i6_cap))
+            set i6_col to i6_col + 1
+        end
+        set i6_hash to ""
+        try
+            set i6_hash to hash.sha256(files.read(i6_source))
+        catch i6_hash_error
+            set i6_hash to ""
+        end
+        give back {
+            version: INDEX_VERSION,
+            app: INDEX_APP,
+            source: i6_source,
+            source_hash: i6_hash,
+            delimiter: i6_table.delimiter,
+            has_headers: i6_table.has_headers,
+            headers: i6_table.headers,
+            width: i6_table.width,
+            rows: length(i6_table.rows),
+            types: i6_table.types,
+            frequencies: i6_frequencies
+        }
+    end
+
+    to write_index(i7_path, i7_index)
+        try
+            files.write(i7_path, json.stringify(i7_index))
+        catch i7_error
+            give back {ok: no, path: i7_path, message: "cannot write index " + to_text(i7_path) + ": " + to_text(i7_error)}
+        end
+        give back {ok: yes, path: i7_path, message: ""}
+    end
+
+    to build_index(i8_table, i8_source, i8_path, i8_cap)
+        if i8_path is "" then
+            set i8_path to path_for(i8_source)
+        end
+        set i8_record to build_index_record(i8_table, i8_source, i8_cap)
+        set i8_written to write_index(i8_path, i8_record)
+        if i8_written.ok is no then
+            give back {ok: no, index: i8_record, path: i8_path, message: i8_written.message}
+        end
+        give back {ok: yes, index: i8_record, path: i8_path, message: ""}
+    end
+
+    to load_index(i9_path)
+        set i9_text to ""
+        try
+            set i9_text to files.read(i9_path)
+        catch i9_error
+            give back {ok: no, index: nothing, message: "cannot read index " + to_text(i9_path) + ": " + to_text(i9_error)}
+        end
+        set i9_record to nothing
+        try
+            set i9_record to json.parse(i9_text)
+        catch i9_parse_error
+            give back {ok: no, index: nothing, message: "index is not valid JSON: " + to_text(i9_parse_error)}
+        end
+        if is_record(i9_record) is no then
+            give back {ok: no, index: nothing, message: "index is not an object"}
+        end
+        if i9_record.version is not INDEX_VERSION then
+            give back {ok: no, index: nothing, message: "unsupported index version"}
+        end
+        if i9_record.app is not INDEX_APP then
+            give back {ok: no, index: nothing, message: "index belongs to another application"}
+        end
+        if is_list(i9_record.headers) is no or is_list(i9_record.frequencies) is no then
+            give back {ok: no, index: nothing, message: "index has no schema"}
+        end
+        give back {ok: yes, index: i9_record, message: ""}
+    end
+
+    to index_matches(i10_index, i10_source, i10_delimiter, i10_has_headers)
+        if i10_index.source is not i10_source then
+            give back no
+        end
+        if i10_index.delimiter is not i10_delimiter then
+            give back no
+        end
+        if i10_index.has_headers is not i10_has_headers then
+            give back no
+        end
+        set i10_hash to ""
+        try
+            set i10_hash to hash.sha256(files.read(i10_source))
+        catch i10_hash_error
+            give back no
+        end
+        give back i10_hash is i10_index.source_hash
+    end
+
+    to find_entry(i11_index, i11_column_index)
+        for each i11_entry in i11_index.frequencies
+            if i11_entry.index is i11_column_index then
+                give back i11_entry
+            end
+        end
+        give back nothing
+    end
+
+    to find_entry_by_name(i12_index, i12_name)
+        for each i12_entry in i12_index.frequencies
+            if i12_entry.name is i12_name then
+                give back i12_entry
+            end
+        end
+        give back nothing
+    end
+
+    to entry_records(i13_entry, i13_ascending, i13_limit)
+        give back sort_pairs(i13_entry.values, i13_entry.name, i13_ascending, i13_limit)
+    end
+
+    export all
+end

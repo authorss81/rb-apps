@@ -1,0 +1,429 @@
+// xsv_csv: RFC-4180-style CSV parsing, validation and deterministic writing.
+//
+// The parser keeps every value as text so quoting and type inference are never
+// lost on a round trip. A fast path delegates valid comma files to the core
+// csv.parse builtin; anything with a custom delimiter, blank lines or a
+// validation failure goes through the explicit scanner so diagnostics can name
+// the physical line instead of surfacing a panic.
+module xsv_csv
+
+    constant CSV_PARSE_CHUNK to 500000
+    constant CSV_WRITE_CHUNK to 500000
+    constant TYPE_SAMPLE to 64
+
+    // ---- small text helpers ---------------------------------------------
+    to strip_bom(b0_text)
+        if is_text(b0_text) is no then
+            give back ""
+        end
+        if length(b0_text) is 0 then
+            give back b0_text
+        end
+        if starts_with(b0_text, "\uFEFF") then
+            give back text.slice(b0_text, 1, length(b0_text) - 1)
+        end
+        give back b0_text
+    end
+
+    to strip_cr(b1_line)
+        if length(b1_line) > 0 and ends_with(b1_line, "\r") then
+            give back text.slice(b1_line, 0, length(b1_line) - 1)
+        end
+        give back b1_line
+    end
+
+    to cell(b2_row, b2_index)
+        if is_list(b2_row) is no then
+            give back ""
+        end
+        if b2_index < 0 or b2_index >= length(b2_row) then
+            give back ""
+        end
+        give back to_text(b2_row[b2_index])
+    end
+
+    to row_with_indexes(b3_row, b3_indexes)
+        set b3_out to []
+        for each b3_index in b3_indexes
+            append("b3_out", cell(b3_row, b3_index))
+        end
+        give back b3_out
+    end
+
+    to blank_width(b4_width)
+        set b4_out to []
+        set b4_i to 0
+        while b4_i < b4_width
+            append("b4_out", "")
+            set b4_i to b4_i + 1
+        end
+        give back b4_out
+    end
+
+    // ---- quote-aware line scanner ---------------------------------------
+    to line_quote_state(b5_line, b5_delimiter)
+        set b5_in_quotes to no
+        set b5_at_start to yes
+        set b5_i to 0
+        while b5_i < length(b5_line)
+            set b5_ch to text.slice(b5_line, b5_i, 1)
+            if b5_in_quotes is yes then
+                if b5_ch is "\"" then
+                    if b5_i + 1 < length(b5_line) and text.slice(b5_line, b5_i + 1, 1) is "\"" then
+                        set b5_i to b5_i + 1
+                    else
+                        set b5_in_quotes to no
+                    end
+                end
+            else
+                if b5_ch is b5_delimiter then
+                    set b5_at_start to yes
+                else if b5_ch is "\"" and b5_at_start is yes then
+                    set b5_in_quotes to yes
+                    set b5_at_start to no
+                else
+                    set b5_at_start to no
+                end
+            end
+            set b5_i to b5_i + 1
+        end
+        give back b5_in_quotes
+    end
+
+    to parse_quoted_line(b6_line, b6_delimiter)
+        set b6_out to []
+        set b6_current to ""
+        set b6_in_quotes to no
+        set b6_at_start to yes
+        set b6_closed to no
+        set b6_problem to ""
+        set b6_i to 0
+        while b6_i < length(b6_line)
+            set b6_ch to text.slice(b6_line, b6_i, 1)
+            if b6_in_quotes is yes then
+                if b6_ch is "\"" then
+                    if b6_i + 1 < length(b6_line) and text.slice(b6_line, b6_i + 1, 1) is "\"" then
+                        set b6_current to b6_current + "\""
+                        set b6_i to b6_i + 1
+                    else
+                        set b6_in_quotes to no
+                        set b6_closed to yes
+                    end
+                else
+                    set b6_current to b6_current + b6_ch
+                end
+            else
+                if b6_closed is yes then
+                    if b6_ch is b6_delimiter then
+                        append("b6_out", b6_current)
+                        set b6_current to ""
+                        set b6_closed to no
+                        set b6_at_start to yes
+                    else
+                        set b6_problem to "unexpected text after a closing quote"
+                        set b6_i to length(b6_line)
+                    end
+                else if b6_ch is b6_delimiter then
+                    append("b6_out", b6_current)
+                    set b6_current to ""
+                    set b6_at_start to yes
+                else if b6_ch is "\"" and b6_at_start is yes then
+                    set b6_in_quotes to yes
+                    set b6_at_start to no
+                else
+                    set b6_current to b6_current + b6_ch
+                    set b6_at_start to no
+                end
+            end
+            set b6_i to b6_i + 1
+        end
+        if b6_problem is "" and b6_in_quotes is yes then
+            set b6_problem to "unterminated quoted field"
+        end
+        append("b6_out", b6_current)
+        if b6_problem is not "" then
+            give back {ok: no, fields: [], message: b6_problem}
+        end
+        give back {ok: yes, fields: b6_out, message: ""}
+    end
+
+    // ---- explicit delimiter scanner -------------------------------------
+    to parse_delimited(b7_text, b7_delimiter)
+        set b7_lines to text.split(b7_text, "\n")
+        set b7_total to length(b7_lines)
+        set b7_rows to []
+        set b7_width to -1
+        set b7_start to 0
+        while b7_start < b7_total
+            set b7_stop to b7_start + CSV_PARSE_CHUNK
+            if b7_stop > b7_total then
+                set b7_stop to b7_total
+            end
+            set b7_i to b7_start
+            while b7_i < b7_stop
+                set b7_line_no to b7_i + 1
+                set b7_line to strip_cr(b7_lines[b7_i])
+                if b7_line is "" then
+                    set b7_i to b7_i + 1
+                else
+                    set b7_combined to b7_line
+                    set b7_next to b7_i + 1
+                    while line_quote_state(b7_combined, b7_delimiter) is yes
+                        if b7_next >= b7_total then
+                            give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": unterminated quoted field"}
+                        end
+                        set b7_combined to b7_combined + "\n" + strip_cr(b7_lines[b7_next])
+                        set b7_next to b7_next + 1
+                    end
+                    if text.contains(b7_combined, "\"") then
+                        set b7_parsed to parse_quoted_line(b7_combined, b7_delimiter)
+                        if b7_parsed.ok is no then
+                            give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": " + b7_parsed.message}
+                        end
+                        set b7_fields to b7_parsed.fields
+                    else
+                        set b7_fields to text.split(b7_combined, b7_delimiter)
+                    end
+                    if b7_width < 0 then
+                        set b7_width to length(b7_fields)
+                    else if length(b7_fields) is not b7_width then
+                        give back {ok: no, rows: [], width: b7_width, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": expected " + to_text(b7_width) + " fields, found " + to_text(length(b7_fields))}
+                    end
+                    append("b7_rows", b7_fields)
+                    set b7_i to b7_next
+                end
+            end
+            if b7_i > b7_start then
+                set b7_start to b7_i
+            else
+                set b7_start to b7_stop
+            end
+        end
+        if b7_width < 0 then
+            set b7_width to 0
+        end
+        give back {ok: yes, rows: b7_rows, width: b7_width, line: 0, message: ""}
+    end
+
+    to validate_builtin_rows(b8_rows)
+        if length(b8_rows) is 0 then
+            give back {ok: yes, width: 0, message: ""}
+        end
+        set b8_width to length(b8_rows[0])
+        set b8_i to 0
+        while b8_i < length(b8_rows)
+            if length(b8_rows[b8_i]) is not b8_width then
+                give back {ok: no, width: b8_width, message: "row " + to_text(b8_i + 1) + " has " + to_text(length(b8_rows[b8_i])) + " fields, expected " + to_text(b8_width)}
+            end
+            set b8_i to b8_i + 1
+        end
+        give back {ok: yes, width: b8_width, message: ""}
+    end
+
+    to can_use_builtin(b9_text, b9_delimiter)
+        if b9_delimiter is not "," then
+            give back no
+        end
+        if text.contains(b9_text, "\n\n") then
+            give back no
+        end
+        if text.contains(b9_text, "\r\n\r\n") then
+            give back no
+        end
+        if starts_with(b9_text, "\n") or starts_with(b9_text, "\r\n") then
+            give back no
+        end
+        give back yes
+    end
+
+    // ---- type inference --------------------------------------------------
+    to infer_value_type(b10_value)
+        set b10_text to to_text(b10_value)
+        if b10_text is "" then
+            give back "empty"
+        end
+        set b10_lower to lowercase(b10_text)
+        if b10_lower is "true" or b10_lower is "false" then
+            give back "boolean"
+        end
+        if regex.is_match(b10_text, "^-?[0-9]+$") then
+            give back "integer"
+        end
+        if regex.is_match(b10_text, "^-?([0-9]+[.][0-9]*|[0-9]*[.][0-9]+)([eE][-+]?[0-9]+)?$") then
+            give back "number"
+        end
+        give back "text"
+    end
+
+    to merge_types(b11_left, b11_right)
+        if b11_left is "empty" then
+            give back b11_right
+        end
+        if b11_right is "empty" then
+            give back b11_left
+        end
+        if b11_left is b11_right then
+            give back b11_left
+        end
+        if (b11_left is "integer" and b11_right is "number") or (b11_left is "number" and b11_right is "integer") then
+            give back "number"
+        end
+        give back "text"
+    end
+
+    to infer_types(b12_rows, b12_width)
+        set b12_types to []
+        set b12_sampled to 0
+        set b12_col to 0
+        while b12_col < b12_width
+            set b12_kind to "empty"
+            set b12_seen to 0
+            set b12_row to 0
+            while b12_row < length(b12_rows) and b12_seen < TYPE_SAMPLE
+                set b12_value to cell(b12_rows[b12_row], b12_col)
+                if b12_value is not "" then
+                    set b12_kind to merge_types(b12_kind, infer_value_type(b12_value))
+                    set b12_seen to b12_seen + 1
+                end
+                set b12_row to b12_row + 1
+            end
+            if b12_kind is "empty" then
+                set b12_kind to "text"
+            end
+            append("b12_types", b12_kind)
+            set b12_col to b12_col + 1
+        end
+        give back b12_types
+    end
+
+    // ---- table assembly --------------------------------------------------
+    to assemble_table(b13_rows, b13_delimiter, b13_has_headers)
+        if length(b13_rows) is 0 then
+            give back {ok: yes, table: {headers: [], rows: [], width: 0, delimiter: b13_delimiter, has_headers: b13_has_headers, types: [], source: ""}, message: ""}
+        end
+        set b13_width to length(b13_rows[0])
+        if b13_has_headers is yes then
+            set b13_headers to b13_rows[0]
+            set b13_data to skip(b13_rows, 1)
+        else
+            set b13_headers to []
+            set b13_i to 0
+            while b13_i < b13_width
+                append("b13_headers", "column_" + to_text(b13_i + 1))
+                set b13_i to b13_i + 1
+            end
+            set b13_data to b13_rows
+        end
+        set b13_types to infer_types(b13_data, b13_width)
+        give back {ok: yes, table: {headers: b13_headers, rows: b13_data, width: b13_width, delimiter: b13_delimiter, has_headers: b13_has_headers, types: b13_types, source: ""}, message: ""}
+    end
+
+    to parse_text(b14_text, b14_delimiter, b14_has_headers)
+        set b14_body to strip_bom(to_text(b14_text))
+        if b14_body is "" then
+            return assemble_table([], b14_delimiter, b14_has_headers)
+        end
+        if can_use_builtin(b14_body, b14_delimiter) is yes then
+            set b14_builtin to nothing
+            try
+                set b14_builtin to csv.parse(b14_body)
+            catch b14_builtin_error
+                set b14_builtin to nothing
+            end
+            if b14_builtin is not nothing then
+                set b14_check to validate_builtin_rows(b14_builtin)
+                if b14_check.ok is yes then
+                    set b14_assembled to assemble_table(b14_builtin, b14_delimiter, b14_has_headers)
+                    give back b14_assembled
+                end
+            end
+        end
+        set b14_scanned to parse_delimited(b14_body, b14_delimiter)
+        if b14_scanned.ok is no then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: ""}, line: b14_scanned.line, message: b14_scanned.message}
+        end
+        give back assemble_table(b14_scanned.rows, b14_delimiter, b14_has_headers)
+    end
+
+    to parse_file(b15_path, b15_delimiter, b15_has_headers)
+        set b15_text to ""
+        try
+            set b15_text to files.read(b15_path)
+        catch b15_error
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b15_delimiter, has_headers: b15_has_headers, types: [], source: b15_path}, line: 0, message: "cannot read " + to_text(b15_path) + ": " + to_text(b15_error)}
+        end
+        set b15_parsed to parse_text(b15_text, b15_delimiter, b15_has_headers)
+        set b15_parsed to {ok: b15_parsed.ok, table: {headers: b15_parsed.table.headers, rows: b15_parsed.table.rows, width: b15_parsed.table.width, delimiter: b15_parsed.table.delimiter, has_headers: b15_parsed.table.has_headers, types: b15_parsed.table.types, source: b15_path}, line: b15_parsed.line, message: b15_parsed.message}
+        give back b15_parsed
+    end
+
+    // ---- column access ---------------------------------------------------
+    to column_values(b16_rows, b16_index)
+        set b16_out to []
+        set b16_total to length(b16_rows)
+        set b16_start to 0
+        while b16_start < b16_total
+            set b16_stop to b16_start + CSV_WRITE_CHUNK
+            if b16_stop > b16_total then
+                set b16_stop to b16_total
+            end
+            set b16_chunk to skip(b16_rows, b16_start)
+            set b16_chunk to take(b16_chunk, b16_stop - b16_start)
+            for each b16_row in b16_chunk
+                append("b16_out", cell(b16_row, b16_index))
+            end
+            set b16_start to b16_stop
+        end
+        give back b16_out
+    end
+
+    // ---- deterministic writer -------------------------------------------
+    to encode_field(b17_value, b17_delimiter)
+        set b17_out to to_text(b17_value)
+        set b17_needs to no
+        if text.contains(b17_out, b17_delimiter) then
+            set b17_needs to yes
+        end
+        if text.contains(b17_out, "\"") or text.contains(b17_out, "\n") or text.contains(b17_out, "\r") then
+            set b17_needs to yes
+        end
+        if b17_needs is yes then
+            set b17_out to text.replace(b17_out, "\"", "\"\"")
+            give back "\"" + b17_out + "\""
+        end
+        give back b17_out
+    end
+
+    to encode_row(b18_row, b18_delimiter)
+        set b18_cells to []
+        for each b18_value in b18_row
+            append("b18_cells", encode_field(b18_value, b18_delimiter))
+        end
+        give back text.join(b18_cells, b18_delimiter)
+    end
+
+    to encode_rows(b19_rows, b19_delimiter)
+        set b19_out to []
+        set b19_total to length(b19_rows)
+        set b19_start to 0
+        while b19_start < b19_total
+            set b19_stop to b19_start + CSV_WRITE_CHUNK
+            if b19_stop > b19_total then
+                set b19_stop to b19_total
+            end
+            set b19_chunk to skip(b19_rows, b19_start)
+            set b19_chunk to take(b19_chunk, b19_stop - b19_start)
+            for each b19_row in b19_chunk
+                append("b19_out", encode_row(b19_row, b19_delimiter))
+            end
+            set b19_start to b19_stop
+        end
+        give back text.join(b19_out, "\n")
+    end
+
+    to render_rows(b20_rows, b20_delimiter)
+        give back encode_rows(b20_rows, b20_delimiter)
+    end
+
+    export all
+end

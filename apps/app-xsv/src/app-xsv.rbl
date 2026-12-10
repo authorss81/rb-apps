@@ -1,0 +1,13 @@
+// app-xsv canonical-Redblue entry point.
+//
+// The production code is split into xsv_csv (parsing and writing),
+// xsv_index (durable sidecar indexes) and app_xsv (the CLI). Keeping the
+// modules separate lets the deterministic suite exercise the pure layers
+// without spawning a process.
+import xsv_csv
+import xsv_index
+import app_xsv
+set axsv_result to app_xsv.main(sys.argv())
+if axsv_result.ok is no then
+    assert("app-xsv failed: " + axsv_result.message, "app-xsv succeeded")
+end

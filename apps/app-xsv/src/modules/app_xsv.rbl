@@ -1,0 +1,1204 @@
+// app_xsv: a columnar CSV toolkit for select, slice, search, join and
+// frequency queries. Parsing and writing live in xsv_csv; durable query
+// indexes live in xsv_index. Every command returns a result record so the
+// deterministic tests can drive it directly, while main turns a failed result
+// into a line-numbered, non-zero process exit.
+module app_xsv
+    import xsv_csv
+    import xsv_index
+
+    constant APP_NAME to "app-xsv"
+    constant APP_VERSION to "0.1.0"
+    constant AX_WRITE_CHUNK to 500000
+    constant AX_JOIN_CHUNK to 400000
+
+    // ---- generic helpers -------------------------------------------------
+    to list_contains(lc_list, lc_value)
+        for each lc_item in lc_list
+            if lc_item is lc_value then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to with_newline(wn_text)
+        if wn_text is "" then
+            give back ""
+        end
+        give back wn_text + "\n"
+    end
+
+    to int_option(io_value)
+        try
+            set io_number to to_number(io_value)
+            give back {ok: yes, value: math.floor(io_number), message: ""}
+        catch io_error
+            give back {ok: no, value: 0, message: "invalid number '" + to_text(io_value) + "'"}
+        end
+    end
+
+    to option_value(ov_args, ov_index, ov_inline, ov_had_equals)
+        if ov_had_equals is yes then
+            give back {ok: yes, value: ov_inline, next: ov_index + 1, message: ""}
+        end
+        if ov_index + 1 < length(ov_args) then
+            give back {ok: yes, value: ov_args[ov_index + 1], next: ov_index + 2, message: ""}
+        end
+        give back {ok: no, value: "", next: ov_index + 1, message: "missing value for " + ov_args[ov_index]}
+    end
+
+    to usage()
+        set us_lines to [
+            "app-xsv - a columnar CSV toolkit",
+            "",
+            "Usage:",
+            "  rb run src/app-xsv.rbl select <columns> <input.csv> [options]",
+            "  rb run src/app-xsv.rbl slice <input.csv> [--start N] [--length N] [--row N] [options]",
+            "  rb run src/app-xsv.rbl search <pattern> <input.csv> [--column NAME] [options]",
+            "  rb run src/app-xsv.rbl join <key1> <left.csv> <key2> <right.csv> [--left] [options]",
+            "  rb run src/app-xsv.rbl join <left.csv> <right.csv> --left-key K1 --right-key K2 [options]",
+            "  rb run src/app-xsv.rbl frequency <input.csv> [--column NAME] [--limit N] [options]",
+            "  rb run src/app-xsv.rbl index <input.csv> [--index PATH] [options]",
+            "  rb run src/app-xsv.rbl headers <input.csv> [options]",
+            "  rb run src/app-xsv.rbl count <input.csv> [options]",
+            "",
+            "Global options:",
+            "  -d, --delimiter CHAR   input delimiter (default comma)",
+            "  --no-headers           treat the first row as data",
+            "  -o, --output PATH      write the result to PATH instead of stdout",
+            "  --index PATH           sidecar index path (default INPUT.xsvidx)",
+            "  --no-index             ignore any existing index",
+            "  --cap N                maximum indexed distinct values per column",
+            "",
+            "Select columns may be names, 1-based numbers, ranges (2-4), open",
+            "ranges (2-), or exclusions (!name). Search patterns are regular",
+            "expressions unless --exact is given. Join defaults to an inner join;",
+            "use --left for a left outer join."
+        ]
+        give back text.join(us_lines, "\n")
+    end
+
+    to version()
+        give back APP_NAME + " " + APP_VERSION
+    end
+
+    to make_options()
+        give back {
+            delimiter: ",",
+            has_headers: yes,
+            index_path: "",
+            no_index: no,
+            input: "",
+            output: "",
+            column: "",
+            start: 0,
+            length: -1,
+            row: -1,
+            limit: 0,
+            ignore_case: no,
+            exact: no,
+            invert: no,
+            join_type: "inner",
+            left_key: "",
+            right_key: "",
+            force: no,
+            ascending: no,
+            cap: 200000,
+            help: no,
+            error: "",
+            positionals: []
+        }
+    end
+
+    // ---- argument parsing ------------------------------------------------
+    to parse_args(pa_args, pa_command)
+        set pa_opts to make_options()
+        set pa_positionals to []
+        set pa_i to 0
+        set pa_end to no
+        while pa_i < length(pa_args)
+            set pa_token to pa_args[pa_i]
+            set pa_name to pa_token
+            set pa_inline to ""
+            set pa_had_equals to no
+            if pa_end is no and starts_with(pa_token, "--") and text.contains(pa_token, "=") then
+                set pa_eq to text.index_of(pa_token, "=")
+                set pa_name to text.slice(pa_token, 0, pa_eq)
+                set pa_inline to text.slice(pa_token, pa_eq + 1, length(pa_token) - pa_eq - 1)
+                set pa_had_equals to yes
+            end
+            if pa_end is yes then
+                append("pa_positionals", pa_token)
+                set pa_i to pa_i + 1
+            else if pa_token is "--" then
+                set pa_end to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "-h" or pa_name is "--help" then
+                set pa_opts.help to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "-d" or pa_name is "--delimiter" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.delimiter to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "--no-headers" then
+                set pa_opts.has_headers to no
+                set pa_i to pa_i + 1
+            else if pa_name is "--headers" then
+                set pa_opts.has_headers to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "--input" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.input to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "-o" or pa_name is "--output" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.output to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "-c" or pa_name is "--column" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.column to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "--columns" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.column to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "--start" or (pa_name is "-s" and pa_command is "slice") then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_num to int_option(pa_got.value)
+                if pa_num.ok is no then
+                    set pa_opts.error to pa_num.message
+                    give back pa_opts
+                end
+                set pa_opts.start to pa_num.value
+                set pa_i to pa_got.next
+            else if pa_name is "--length" or (pa_name is "-l" and pa_command is "slice") then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_num to int_option(pa_got.value)
+                if pa_num.ok is no then
+                    set pa_opts.error to pa_num.message
+                    give back pa_opts
+                end
+                set pa_opts.length to pa_num.value
+                set pa_i to pa_got.next
+            else if pa_name is "--row" or (pa_name is "-i" and pa_command is "slice") then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_num to int_option(pa_got.value)
+                if pa_num.ok is no then
+                    set pa_opts.error to pa_num.message
+                    give back pa_opts
+                end
+                set pa_opts.row to pa_num.value
+                set pa_i to pa_got.next
+            else if pa_name is "--limit" or (pa_name is "-l" and pa_command is "frequency") then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_num to int_option(pa_got.value)
+                if pa_num.ok is no then
+                    set pa_opts.error to pa_num.message
+                    give back pa_opts
+                end
+                set pa_opts.limit to pa_num.value
+                set pa_i to pa_got.next
+            else if pa_name is "-a" or pa_name is "--asc" then
+                set pa_opts.ascending to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "-s" and (pa_command is "frequency" or pa_command is "search") then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.column to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "-i" and pa_command is "search" then
+                set pa_opts.ignore_case to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "--ignore-case" then
+                set pa_opts.ignore_case to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "--exact" then
+                set pa_opts.exact to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "-v" or pa_name is "--invert-match" then
+                set pa_opts.invert to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "--index" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.index_path to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "--no-index" then
+                set pa_opts.no_index to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "--force" then
+                set pa_opts.force to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "--cap" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_num to int_option(pa_got.value)
+                if pa_num.ok is no then
+                    set pa_opts.error to pa_num.message
+                    give back pa_opts
+                end
+                set pa_opts.cap to pa_num.value
+                set pa_i to pa_got.next
+            else if pa_name is "--type" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.join_type to lowercase(pa_got.value)
+                set pa_i to pa_got.next
+            else if pa_name is "--left" then
+                set pa_opts.join_type to "left"
+                set pa_i to pa_i + 1
+            else if pa_name is "--inner" then
+                set pa_opts.join_type to "inner"
+                set pa_i to pa_i + 1
+            else if pa_name is "--right" then
+                set pa_opts.join_type to "right"
+                set pa_i to pa_i + 1
+            else if pa_name is "--full" then
+                set pa_opts.join_type to "full"
+                set pa_i to pa_i + 1
+            else if pa_name is "--left-key" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.left_key to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "--right-key" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_opts.right_key to pa_got.value
+                set pa_i to pa_got.next
+            else if pa_name is "--no-case" then
+                set pa_opts.ignore_case to yes
+                set pa_i to pa_i + 1
+            else if pa_name is "--nulls" then
+                set pa_i to pa_i + 1
+            else if starts_with(pa_token, "-") then
+                set pa_opts.error to "unknown option " + pa_token
+                give back pa_opts
+            else
+                append("pa_positionals", pa_token)
+                set pa_i to pa_i + 1
+            end
+        end
+        if length(pa_opts.delimiter) is not 1 then
+            set pa_opts.error to "delimiter must be exactly one character"
+            give back pa_opts
+        end
+        if pa_opts.delimiter is "\"" or pa_opts.delimiter is "\n" or pa_opts.delimiter is "\r" then
+            set pa_opts.error to "delimiter must not be a quote or line break"
+            give back pa_opts
+        end
+        if pa_opts.start < 0 then
+            set pa_opts.error to "start must not be negative"
+        end
+        if pa_opts.length < -1 then
+            set pa_opts.error to "length must not be negative"
+        end
+        if pa_opts.row < -1 then
+            set pa_opts.error to "row must not be negative"
+        end
+        if pa_opts.limit < 0 then
+            set pa_opts.error to "limit must not be negative"
+        end
+        if pa_opts.cap < 0 then
+            set pa_opts.error to "cap must not be negative"
+        end
+        if pa_opts.join_type is not "inner" and pa_opts.join_type is not "left" and pa_opts.join_type is not "right" then
+            set pa_opts.error to "join type must be inner, left or right"
+        end
+        set pa_opts.positionals to pa_positionals
+        give back pa_opts
+    end
+
+    // ---- column resolution ----------------------------------------------
+    to resolve_token(rt_headers, rt_token)
+        if rt_token is "" then
+            give back {ok: no, indexes: [], message: "empty column"}
+        end
+        if regex.is_match(rt_token, "^[0-9]+$") then
+            set rt_number to to_number(rt_token)
+            set rt_index to math.floor(rt_number) - 1
+            if rt_index < 0 or rt_index >= length(rt_headers) then
+                give back {ok: no, indexes: [], message: "column " + rt_token + " is out of range"}
+            end
+            give back {ok: yes, indexes: [rt_index], message: ""}
+        end
+        set rt_dash to text.index_of(rt_token, "-")
+        if rt_dash is not nothing then
+            set rt_left to text.slice(rt_token, 0, rt_dash)
+            set rt_right to text.slice(rt_token, rt_dash + 1, length(rt_token) - rt_dash - 1)
+            set rt_left_ok to rt_left is ""
+            set rt_right_ok to rt_right is ""
+            if rt_left is not "" and regex.is_match(rt_left, "^[0-9]+$") then
+                set rt_left_ok to yes
+            end
+            if rt_right is not "" and regex.is_match(rt_right, "^[0-9]+$") then
+                set rt_right_ok to yes
+            end
+            if rt_left_ok is yes and rt_right_ok is yes and (rt_left is not "" or rt_right is not "") then
+                set rt_from to 1
+                set rt_to to length(rt_headers)
+                if rt_left is not "" then
+                    set rt_from to math.floor(to_number(rt_left))
+                end
+                if rt_right is not "" then
+                    set rt_to to math.floor(to_number(rt_right))
+                end
+                if rt_from < 1 or rt_to < 1 or rt_from > length(rt_headers) or rt_to > length(rt_headers) then
+                    give back {ok: no, indexes: [], message: "column range " + rt_token + " is out of range"}
+                end
+                set rt_out to []
+                if rt_from <= rt_to then
+                    set rt_step to rt_from
+                    while rt_step <= rt_to
+                        append("rt_out", rt_step - 1)
+                        set rt_step to rt_step + 1
+                    end
+                else
+                    set rt_step to rt_from
+                    while rt_step >= rt_to
+                        append("rt_out", rt_step - 1)
+                        set rt_step to rt_step - 1
+                    end
+                end
+                give back {ok: yes, indexes: rt_out, message: ""}
+            end
+        end
+        set rt_found to nothing
+        set rt_i to 0
+        while rt_i < length(rt_headers)
+            if rt_headers[rt_i] is rt_token then
+                set rt_found to rt_i
+                break
+            end
+            set rt_i to rt_i + 1
+        end
+        if rt_found is nothing then
+            give back {ok: no, indexes: [], message: "unknown column '" + rt_token + "'"}
+        end
+        give back {ok: yes, indexes: [rt_found], message: ""}
+    end
+
+    to resolve_columns(rc_headers, rc_spec)
+        if trim(rc_spec) is "" then
+            give back {ok: no, indexes: [], message: "no columns selected"}
+        end
+        set rc_include to []
+        set rc_exclude to []
+        set rc_has_exclude to no
+        set rc_has_include to no
+        for each rc_raw in text.split(rc_spec, ",")
+            set rc_token to trim(rc_raw)
+            if starts_with(rc_token, "!") then
+                set rc_has_exclude to yes
+                set rc_token to text.slice(rc_token, 1, length(rc_token) - 1)
+                set rc_resolved to resolve_token(rc_headers, rc_token)
+                if rc_resolved.ok is no then
+                    give back rc_resolved
+                end
+                for each rc_index in rc_resolved.indexes
+                    append("rc_exclude", rc_index)
+                end
+            else
+                set rc_has_include to yes
+                set rc_resolved to resolve_token(rc_headers, rc_token)
+                if rc_resolved.ok is no then
+                    give back rc_resolved
+                end
+                for each rc_index in rc_resolved.indexes
+                    append("rc_include", rc_index)
+                end
+            end
+        end
+        if rc_has_exclude is yes then
+            if rc_has_include is yes then
+                give back {ok: no, indexes: [], message: "cannot mix included and excluded columns"}
+            end
+            set rc_out to []
+            set rc_i to 0
+            while rc_i < length(rc_headers)
+                if list_contains(rc_exclude, rc_i) is no then
+                    append("rc_out", rc_i)
+                end
+                set rc_i to rc_i + 1
+            end
+            give back {ok: yes, indexes: rc_out, message: ""}
+        end
+        give back {ok: yes, indexes: rc_include, message: ""}
+    end
+
+    // ---- table loading and output ---------------------------------------
+    to load_input(li_opts, li_path)
+        give back xsv_csv.parse_file(li_path, li_opts.delimiter, li_opts.has_headers)
+    end
+
+    to finish_output(fo_opts, fo_text)
+        if fo_opts.output is not "" then
+            try
+                files.write(fo_opts.output, with_newline(fo_text))
+            catch fo_error
+                give back {ok: no, output: "", message: "cannot write " + to_text(fo_opts.output) + ": " + to_text(fo_error)}
+            end
+            give back {ok: yes, output: "", message: ""}
+        end
+        give back {ok: yes, output: fo_text, message: ""}
+    end
+
+    to build_selected_rows(bsr_rows, bsr_indexes)
+        set bsr_out to []
+        set bsr_total to length(bsr_rows)
+        set bsr_start to 0
+        while bsr_start < bsr_total
+            set bsr_stop to bsr_start + AX_WRITE_CHUNK
+            if bsr_stop > bsr_total then
+                set bsr_stop to bsr_total
+            end
+            set bsr_chunk to skip(bsr_rows, bsr_start)
+            set bsr_chunk to take(bsr_chunk, bsr_stop - bsr_start)
+            for each bsr_row in bsr_chunk
+                append("bsr_out", xsv_csv.row_with_indexes(bsr_row, bsr_indexes))
+            end
+            set bsr_start to bsr_stop
+        end
+        give back bsr_out
+    end
+
+    to selected_header(sh_table, sh_indexes)
+        set sh_out to []
+        for each sh_index in sh_indexes
+            append("sh_out", xsv_csv.cell(sh_table.headers, sh_index))
+        end
+        give back sh_out
+    end
+
+    // ---- select ----------------------------------------------------------
+    to run_select(rs_args)
+        set rs_opts to parse_args(skip(rs_args, 1), "select")
+        if rs_opts.error is not "" then
+            give back {ok: no, output: "", message: rs_opts.error}
+        end
+        if rs_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set rs_pos to rs_opts.positionals
+        set rs_spec to ""
+        set rs_path to rs_opts.input
+        if length(rs_pos) > 0 then
+            set rs_spec to rs_pos[0]
+        end
+        if length(rs_pos) > 1 then
+            if rs_path is not "" then
+                give back {ok: no, output: "", message: "input supplied twice"}
+            end
+            set rs_path to rs_pos[1]
+        end
+        if length(rs_pos) > 2 then
+            give back {ok: no, output: "", message: "too many select arguments"}
+        end
+        if rs_path is "" then
+            give back {ok: no, output: "", message: "select needs an input file"}
+        end
+        set rs_loaded to load_input(rs_opts, rs_path)
+        if rs_loaded.ok is no then
+            give back {ok: no, output: "", message: rs_loaded.message}
+        end
+        set rs_table to rs_loaded.table
+        set rs_resolved to resolve_columns(rs_table.headers, rs_spec)
+        if rs_resolved.ok is no then
+            give back {ok: no, output: "", message: rs_resolved.message}
+        end
+        set rs_rows to build_selected_rows(rs_table.rows, rs_resolved.indexes)
+        set rs_out_rows to []
+        if rs_table.has_headers is yes and rs_opts.has_headers is yes then
+            append("rs_out_rows", selected_header(rs_table, rs_resolved.indexes))
+        end
+        for each rs_row in rs_rows
+            append("rs_out_rows", rs_row)
+        end
+        give back finish_output(rs_opts, xsv_csv.encode_rows(rs_out_rows, rs_opts.delimiter))
+    end
+
+    // ---- slice -----------------------------------------------------------
+    to run_slice(rs2_args)
+        set rs2_opts to parse_args(skip(rs2_args, 1), "slice")
+        if rs2_opts.error is not "" then
+            give back {ok: no, output: "", message: rs2_opts.error}
+        end
+        if rs2_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set rs2_path to rs2_opts.input
+        if length(rs2_opts.positionals) > 0 then
+            if rs2_path is not "" then
+                give back {ok: no, output: "", message: "input supplied twice"}
+            end
+            set rs2_path to rs2_opts.positionals[0]
+        end
+        if length(rs2_opts.positionals) > 1 then
+            give back {ok: no, output: "", message: "too many slice arguments"}
+        end
+        if rs2_path is "" then
+            give back {ok: no, output: "", message: "slice needs an input file"}
+        end
+        set rs2_loaded to load_input(rs2_opts, rs2_path)
+        if rs2_loaded.ok is no then
+            give back {ok: no, output: "", message: rs2_loaded.message}
+        end
+        set rs2_table to rs2_loaded.table
+        set rs2_total to length(rs2_table.rows)
+        set rs2_rows to []
+        if rs2_opts.row >= 0 then
+            if rs2_opts.row < rs2_total then
+                set rs2_rows to take(skip(rs2_table.rows, rs2_opts.row), 1)
+            end
+        else if rs2_opts.start < rs2_total then
+            set rs2_rows to skip(rs2_table.rows, rs2_opts.start)
+            if rs2_opts.length >= 0 then
+                set rs2_rows to take(rs2_rows, rs2_opts.length)
+            end
+        end
+        set rs2_out_rows to []
+        if rs2_table.has_headers is yes and rs2_opts.has_headers is yes then
+            append("rs2_out_rows", rs2_table.headers)
+        end
+        for each rs2_row in rs2_rows
+            append("rs2_out_rows", rs2_row)
+        end
+        give back finish_output(rs2_opts, xsv_csv.encode_rows(rs2_out_rows, rs2_opts.delimiter))
+    end
+
+    // ---- search ----------------------------------------------------------
+    to row_matches(rm_row, rm_indexes, rm_pattern, rm_ignore, rm_exact)
+        set rm_wanted to rm_pattern
+        if rm_ignore is yes then
+            set rm_wanted to lowercase(rm_pattern)
+        end
+        for each rm_index in rm_indexes
+            set rm_value to xsv_csv.cell(rm_row, rm_index)
+            if rm_ignore is yes then
+                set rm_value to lowercase(rm_value)
+            end
+            if rm_exact is yes then
+                if rm_value is rm_wanted then
+                    give back yes
+                end
+            else if regex.is_match(rm_value, rm_wanted) then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to run_search(rs3_args)
+        set rs3_opts to parse_args(skip(rs3_args, 1), "search")
+        if rs3_opts.error is not "" then
+            give back {ok: no, output: "", message: rs3_opts.error}
+        end
+        if rs3_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set rs3_pos to rs3_opts.positionals
+        set rs3_pattern to ""
+        set rs3_path to rs3_opts.input
+        if length(rs3_pos) > 0 then
+            set rs3_pattern to rs3_pos[0]
+        end
+        if length(rs3_pos) > 1 then
+            if rs3_path is not "" then
+                give back {ok: no, output: "", message: "input supplied twice"}
+            end
+            set rs3_path to rs3_pos[1]
+        end
+        if length(rs3_pos) > 2 then
+            give back {ok: no, output: "", message: "too many search arguments"}
+        end
+        if rs3_path is "" then
+            give back {ok: no, output: "", message: "search needs an input file"}
+        end
+        if rs3_opts.exact is no then
+            try
+                set rs3_valid to regex.is_match("", rs3_pattern)
+            catch rs3_regex_error
+                give back {ok: no, output: "", message: "invalid search pattern: " + to_text(rs3_regex_error)}
+            end
+        end
+        set rs3_loaded to load_input(rs3_opts, rs3_path)
+        if rs3_loaded.ok is no then
+            give back {ok: no, output: "", message: rs3_loaded.message}
+        end
+        set rs3_table to rs3_loaded.table
+        set rs3_indexes to []
+        if rs3_opts.column is not "" then
+            set rs3_resolved to resolve_columns(rs3_table.headers, rs3_opts.column)
+            if rs3_resolved.ok is no then
+                give back {ok: no, output: "", message: rs3_resolved.message}
+            end
+            set rs3_indexes to rs3_resolved.indexes
+        else
+            set rs3_i to 0
+            while rs3_i < rs3_table.width
+                append("rs3_indexes", rs3_i)
+                set rs3_i to rs3_i + 1
+            end
+        end
+        set rs3_out_rows to []
+        if rs3_table.has_headers is yes and rs3_opts.has_headers is yes then
+            append("rs3_out_rows", rs3_table.headers)
+        end
+        set rs3_total to length(rs3_table.rows)
+        set rs3_start to 0
+        while rs3_start < rs3_total
+            set rs3_stop to rs3_start + AX_WRITE_CHUNK
+            if rs3_stop > rs3_total then
+                set rs3_stop to rs3_total
+            end
+            set rs3_chunk to skip(rs3_table.rows, rs3_start)
+            set rs3_chunk to take(rs3_chunk, rs3_stop - rs3_start)
+            for each rs3_row in rs3_chunk
+                set rs3_hit to row_matches(rs3_row, rs3_indexes, rs3_pattern, rs3_opts.ignore_case, rs3_opts.exact)
+                if rs3_opts.invert is yes then
+                    set rs3_hit to not rs3_hit
+                end
+                if rs3_hit is yes then
+                    append("rs3_out_rows", rs3_row)
+                end
+            end
+            set rs3_start to rs3_stop
+        end
+        give back finish_output(rs3_opts, xsv_csv.encode_rows(rs3_out_rows, rs3_opts.delimiter))
+    end
+
+    // ---- join ------------------------------------------------------------
+    to key_records(kr_rows, kr_index, kr_ignore)
+        set kr_out to []
+        set kr_total to length(kr_rows)
+        set kr_start to 0
+        while kr_start < kr_total
+            set kr_stop to kr_start + AX_WRITE_CHUNK
+            if kr_stop > kr_total then
+                set kr_stop to kr_total
+            end
+            set kr_chunk to skip(kr_rows, kr_start)
+            set kr_chunk to take(kr_chunk, kr_stop - kr_start)
+            for each kr_row in kr_chunk
+                set kr_key to xsv_csv.cell(kr_row, kr_index)
+                if kr_ignore is yes then
+                    set kr_key to lowercase(kr_key)
+                end
+                append("kr_out", {key: kr_key, row: kr_row})
+            end
+            set kr_start to kr_stop
+        end
+        give back kr_out
+    end
+
+    to combine_rows(cr_left, cr_right)
+        set cr_out to []
+        for each cr_value in cr_left
+            append("cr_out", cr_value)
+        end
+        for each cr_value in cr_right
+            append("cr_out", cr_value)
+        end
+        give back cr_out
+    end
+
+    to pad_right(pr_left, pr_width)
+        set pr_out to []
+        for each pr_value in pr_left
+            append("pr_out", pr_value)
+        end
+        set pr_i to 0
+        while pr_i < pr_width
+            append("pr_out", "")
+            set pr_i to pr_i + 1
+        end
+        give back pr_out
+    end
+
+    to emit_group(eg_lgroup, eg_rgroup, eg_right_width, eg_join_type)
+        set eg_out to []
+        set eg_left_count to length(eg_lgroup)
+        set eg_right_count to length(eg_rgroup)
+        if eg_left_count > 0 and eg_right_count > 0 then
+            for each eg_lrow in eg_lgroup
+                for each eg_rrow in eg_rgroup
+                    append("eg_out", combine_rows(eg_lrow, eg_rrow))
+                end
+            end
+        else if eg_left_count > 0 then
+            if eg_join_type is "left" then
+                for each eg_lrow in eg_lgroup
+                    append("eg_out", pad_right(eg_lrow, eg_right_width))
+                end
+            end
+        else if eg_right_count > 0 then
+            if eg_join_type is "right" then
+                for each eg_rrow in eg_rgroup
+                    append("eg_out", combine_rows([], eg_rrow))
+                end
+            end
+        end
+        give back eg_out
+    end
+
+    to merge_join(mj_left, mj_right, mj_right_width, mj_join_type)
+        set mj_combined to []
+        set mj_total to length(mj_left) + length(mj_right)
+        set mj_start to 0
+        while mj_start < length(mj_left)
+            set mj_stop to mj_start + AX_WRITE_CHUNK
+            if mj_stop > length(mj_left) then
+                set mj_stop to length(mj_left)
+            end
+            set mj_chunk to skip(mj_left, mj_start)
+            set mj_chunk to take(mj_chunk, mj_stop - mj_start)
+            for each mj_record in mj_chunk
+                append("mj_combined", {key: mj_record.key, row: mj_record.row, side: "L"})
+            end
+            set mj_start to mj_stop
+        end
+        set mj_start to 0
+        while mj_start < length(mj_right)
+            set mj_stop to mj_start + AX_WRITE_CHUNK
+            if mj_stop > length(mj_right) then
+                set mj_stop to length(mj_right)
+            end
+            set mj_chunk to skip(mj_right, mj_start)
+            set mj_chunk to take(mj_chunk, mj_stop - mj_start)
+            for each mj_record in mj_chunk
+                append("mj_combined", {key: mj_record.key, row: mj_record.row, side: "R"})
+            end
+            set mj_start to mj_stop
+        end
+        set mj_combined to sort(mj_combined, "key")
+        set mj_out to []
+        set mj_i to 0
+        set mj_lgroup to []
+        set mj_rgroup to []
+        set mj_curkey to ""
+        set mj_have_key to no
+        set mj_done to no
+        while mj_done is no
+            set mj_steps to 0
+            while mj_i < mj_total and mj_steps < AX_JOIN_CHUNK
+                set mj_steps to mj_steps + 1
+                set mj_record to mj_combined[mj_i]
+                if mj_have_key is no then
+                    set mj_curkey to mj_record.key
+                    set mj_have_key to yes
+                end
+                if mj_record.key is mj_curkey then
+                    if mj_record.side is "L" then
+                        append("mj_lgroup", mj_record.row)
+                    else
+                        append("mj_rgroup", mj_record.row)
+                    end
+                    set mj_i to mj_i + 1
+                else
+                    for each mj_row in emit_group(mj_lgroup, mj_rgroup, mj_right_width, mj_join_type)
+                        append("mj_out", mj_row)
+                    end
+                    set mj_lgroup to []
+                    set mj_rgroup to []
+                    set mj_curkey to mj_record.key
+                end
+            end
+            if mj_i >= mj_total then
+                if mj_have_key is yes then
+                    for each mj_row in emit_group(mj_lgroup, mj_rgroup, mj_right_width, mj_join_type)
+                        append("mj_out", mj_row)
+                    end
+                end
+                set mj_done to yes
+            end
+        end
+        give back mj_out
+    end
+
+    to join_paths(jp_opts)
+        set jp_pos to jp_opts.positionals
+        set jp_left_key to jp_opts.left_key
+        set jp_right_key to jp_opts.right_key
+        set jp_left_path to ""
+        set jp_right_path to ""
+        if jp_left_key is not "" or jp_right_key is not "" then
+            if length(jp_pos) < 2 then
+                give back {ok: no, message: "join needs two input files", left: "", right: "", left_key: "", right_key: ""}
+            end
+            set jp_left_path to jp_pos[0]
+            set jp_right_path to jp_pos[1]
+        else
+            if length(jp_pos) < 4 then
+                give back {ok: no, message: "join needs KEY1 LEFT KEY2 RIGHT", left: "", right: "", left_key: "", right_key: ""}
+            end
+            set jp_left_key to jp_pos[0]
+            set jp_left_path to jp_pos[1]
+            set jp_right_key to jp_pos[2]
+            set jp_right_path to jp_pos[3]
+        end
+        if jp_left_key is "" or jp_right_key is "" then
+            give back {ok: no, message: "join needs both key columns", left: "", right: "", left_key: "", right_key: ""}
+        end
+        give back {ok: yes, message: "", left: jp_left_path, right: jp_right_path, left_key: jp_left_key, right_key: jp_right_key}
+    end
+
+    to run_join(rj_args)
+        set rj_opts to parse_args(skip(rj_args, 1), "join")
+        if rj_opts.error is not "" then
+            give back {ok: no, output: "", message: rj_opts.error}
+        end
+        if rj_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set rj_paths to join_paths(rj_opts)
+        if rj_paths.ok is no then
+            give back {ok: no, output: "", message: rj_paths.message}
+        end
+        set rj_left_loaded to load_input(rj_opts, rj_paths.left)
+        if rj_left_loaded.ok is no then
+            give back {ok: no, output: "", message: rj_left_loaded.message}
+        end
+        set rj_right_loaded to load_input(rj_opts, rj_paths.right)
+        if rj_right_loaded.ok is no then
+            give back {ok: no, output: "", message: rj_right_loaded.message}
+        end
+        set rj_left_table to rj_left_loaded.table
+        set rj_right_table to rj_right_loaded.table
+        set rj_left_resolved to resolve_token(rj_left_table.headers, rj_paths.left_key)
+        if rj_left_resolved.ok is no then
+            give back {ok: no, output: "", message: rj_left_resolved.message}
+        end
+        set rj_right_resolved to resolve_token(rj_right_table.headers, rj_paths.right_key)
+        if rj_right_resolved.ok is no then
+            give back {ok: no, output: "", message: rj_right_resolved.message}
+        end
+        set rj_left_index to rj_left_resolved.indexes[0]
+        set rj_right_index to rj_right_resolved.indexes[0]
+        set rj_left_records to key_records(rj_left_table.rows, rj_left_index, rj_opts.ignore_case)
+        set rj_right_records to key_records(rj_right_table.rows, rj_right_index, rj_opts.ignore_case)
+        set rj_out_rows to []
+        set rj_join_type to rj_opts.join_type
+        if rj_join_type is "right" then
+            set rj_join_type to "left"
+            set rj_swap to rj_left_records
+            set rj_left_records to rj_right_records
+            set rj_right_records to rj_swap
+            set rj_swap_width to rj_left_table.width
+            set rj_left_table to rj_right_table
+            set rj_right_table_width to rj_swap_width
+        else
+            set rj_right_table_width to rj_right_table.width
+        end
+        if rj_opts.has_headers is yes then
+            set rj_header to []
+            for each rj_value in rj_left_table.headers
+                append("rj_header", rj_value)
+            end
+            for each rj_value in rj_right_table.headers
+                append("rj_header", rj_value)
+            end
+            append("rj_out_rows", rj_header)
+        end
+        set rj_joined to merge_join(rj_left_records, rj_right_records, rj_right_table_width, rj_join_type)
+        for each rj_row in rj_joined
+            append("rj_out_rows", rj_row)
+        end
+        set rj_dbg to 0
+        for each rj_dbgrow in rj_out_rows
+            set rj_dbg to rj_dbg + 1
+        end
+        give back finish_output(rj_opts, xsv_csv.encode_rows(rj_out_rows, rj_opts.delimiter))
+    end
+
+    // ---- frequency -------------------------------------------------------
+    to frequency_output_rows(for_table, for_indexes, for_ascending, for_limit)
+        set for_rows to []
+        for each for_index in for_indexes
+            set for_name to xsv_csv.cell(for_table.headers, for_index)
+            set for_records to xsv_index.frequency_direct(for_table, for_index, for_name, for_ascending, for_limit)
+            for each for_record in for_records
+                append("for_rows", [for_record.field, for_record.value, to_text(for_record.count)])
+            end
+        end
+        give back for_rows
+    end
+
+    to run_frequency(rf_args)
+        set rf_opts to parse_args(skip(rf_args, 1), "frequency")
+        if rf_opts.error is not "" then
+            give back {ok: no, output: "", message: rf_opts.error}
+        end
+        if rf_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set rf_path to rf_opts.input
+        if length(rf_opts.positionals) > 0 then
+            if rf_path is not "" then
+                give back {ok: no, output: "", message: "input supplied twice"}
+            end
+            set rf_path to rf_opts.positionals[0]
+        end
+        if length(rf_opts.positionals) > 1 then
+            give back {ok: no, output: "", message: "too many frequency arguments"}
+        end
+        if rf_path is "" then
+            give back {ok: no, output: "", message: "frequency needs an input file"}
+        end
+        set rf_loaded to load_input(rf_opts, rf_path)
+        if rf_loaded.ok is no then
+            give back {ok: no, output: "", message: rf_loaded.message}
+        end
+        set rf_table to rf_loaded.table
+        set rf_indexes to []
+        if rf_opts.column is not "" then
+            set rf_resolved to resolve_columns(rf_table.headers, rf_opts.column)
+            if rf_resolved.ok is no then
+                give back {ok: no, output: "", message: rf_resolved.message}
+            end
+            set rf_indexes to rf_resolved.indexes
+        else
+            set rf_i to 0
+            while rf_i < rf_table.width
+                append("rf_indexes", rf_i)
+                set rf_i to rf_i + 1
+            end
+        end
+        set rf_index_record to nothing
+        if rf_opts.no_index is no then
+            set rf_ipath to rf_opts.index_path
+            if rf_ipath is "" then
+                set rf_ipath to xsv_index.path_for(rf_path)
+            end
+            if files.exists(rf_ipath) then
+                set rf_loaded_index to xsv_index.load_index(rf_ipath)
+                if rf_loaded_index.ok is yes and xsv_index.index_matches(rf_loaded_index.index, rf_path, rf_opts.delimiter, rf_opts.has_headers) is yes then
+                    set rf_index_record to rf_loaded_index.index
+                end
+            end
+        end
+        set rf_out_rows to []
+        if rf_opts.has_headers is yes then
+            append("rf_out_rows", ["field", "value", "count"])
+        end
+        for each rf_index in rf_indexes
+            set rf_name to xsv_csv.cell(rf_table.headers, rf_index)
+            set rf_records to []
+            set rf_used_index to no
+            if rf_index_record is not nothing then
+                set rf_entry to xsv_index.find_entry(rf_index_record, rf_index)
+                if rf_entry is not nothing and rf_entry.truncated is no then
+                    set rf_records to xsv_index.entry_records(rf_entry, rf_opts.ascending, rf_opts.limit)
+                    set rf_used_index to yes
+                end
+            end
+            if rf_used_index is no then
+                set rf_records to xsv_index.frequency_direct(rf_table, rf_index, rf_name, rf_opts.ascending, rf_opts.limit)
+            end
+            for each rf_record in rf_records
+                append("rf_out_rows", [rf_record.field, rf_record.value, to_text(rf_record.count)])
+            end
+        end
+        give back finish_output(rf_opts, xsv_csv.encode_rows(rf_out_rows, rf_opts.delimiter))
+    end
+
+    // ---- index -----------------------------------------------------------
+    to run_index(ri_args)
+        set ri_opts to parse_args(skip(ri_args, 1), "index")
+        if ri_opts.error is not "" then
+            give back {ok: no, output: "", message: ri_opts.error}
+        end
+        if ri_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set ri_path to ri_opts.input
+        if length(ri_opts.positionals) > 0 then
+            if ri_path is not "" then
+                give back {ok: no, output: "", message: "input supplied twice"}
+            end
+            set ri_path to ri_opts.positionals[0]
+        end
+        if length(ri_opts.positionals) > 1 then
+            give back {ok: no, output: "", message: "too many index arguments"}
+        end
+        if ri_path is "" then
+            give back {ok: no, output: "", message: "index needs an input file"}
+        end
+        set ri_loaded to load_input(ri_opts, ri_path)
+        if ri_loaded.ok is no then
+            give back {ok: no, output: "", message: ri_loaded.message}
+        end
+        set ri_path_out to ri_opts.index_path
+        if ri_path_out is "" then
+            set ri_path_out to xsv_index.path_for(ri_path)
+        end
+        set ri_cap to ri_opts.cap
+        if ri_cap is 0 then
+            set ri_cap to 200000
+        end
+        set ri_built to xsv_index.build_index(ri_loaded.table, ri_path, ri_path_out, ri_cap)
+        if ri_built.ok is no then
+            give back {ok: no, output: "", message: ri_built.message}
+        end
+        set ri_message to "indexed " + to_text(length(ri_loaded.table.rows)) + " row(s), " + to_text(ri_loaded.table.width) + " column(s) -> " + ri_path_out
+        give back {ok: yes, output: ri_message, message: ""}
+    end
+
+    // ---- headers and count ----------------------------------------------
+    to run_headers(rh_args)
+        set rh_opts to parse_args(skip(rh_args, 1), "headers")
+        if rh_opts.error is not "" then
+            give back {ok: no, output: "", message: rh_opts.error}
+        end
+        if rh_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set rh_path to rh_opts.input
+        if length(rh_opts.positionals) > 0 then
+            if rh_path is not "" then
+                give back {ok: no, output: "", message: "input supplied twice"}
+            end
+            set rh_path to rh_opts.positionals[0]
+        end
+        if rh_path is "" then
+            give back {ok: no, output: "", message: "headers needs an input file"}
+        end
+        set rh_loaded to load_input(rh_opts, rh_path)
+        if rh_loaded.ok is no then
+            give back {ok: no, output: "", message: rh_loaded.message}
+        end
+        give back finish_output(rh_opts, text.join(rh_loaded.table.headers, rh_opts.delimiter))
+    end
+
+    to run_count(rc2_args)
+        set rc2_opts to parse_args(skip(rc2_args, 1), "count")
+        if rc2_opts.error is not "" then
+            give back {ok: no, output: "", message: rc2_opts.error}
+        end
+        if rc2_opts.help is yes then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        set rc2_path to rc2_opts.input
+        if length(rc2_opts.positionals) > 0 then
+            if rc2_path is not "" then
+                give back {ok: no, output: "", message: "input supplied twice"}
+            end
+            set rc2_path to rc2_opts.positionals[0]
+        end
+        if rc2_path is "" then
+            give back {ok: no, output: "", message: "count needs an input file"}
+        end
+        set rc2_loaded to load_input(rc2_opts, rc2_path)
+        if rc2_loaded.ok is no then
+            give back {ok: no, output: "", message: rc2_loaded.message}
+        end
+        give back finish_output(rc2_opts, to_text(length(rc2_loaded.table.rows)))
+    end
+
+    // ---- dispatch --------------------------------------------------------
+    to run_command(rc3_args)
+        if length(rc3_args) is 0 then
+            give back {ok: no, output: "", message: usage()}
+        end
+        set rc3_command to rc3_args[0]
+        if rc3_command is "help" or rc3_command is "--help" or rc3_command is "-h" then
+            give back {ok: yes, output: usage(), message: ""}
+        end
+        if rc3_command is "version" or rc3_command is "--version" or rc3_command is "-V" then
+            give back {ok: yes, output: version(), message: ""}
+        end
+        if rc3_command is "select" then
+            give back run_select(rc3_args)
+        end
+        if rc3_command is "slice" then
+            give back run_slice(rc3_args)
+        end
+        if rc3_command is "search" then
+            give back run_search(rc3_args)
+        end
+        if rc3_command is "join" then
+            give back run_join(rc3_args)
+        end
+        if rc3_command is "frequency" then
+            give back run_frequency(rc3_args)
+        end
+        if rc3_command is "index" then
+            give back run_index(rc3_args)
+        end
+        if rc3_command is "headers" then
+            give back run_headers(rc3_args)
+        end
+        if rc3_command is "count" then
+            give back run_count(rc3_args)
+        end
+        give back {ok: no, output: "", message: "unknown command '" + rc3_command + "'; try help"}
+    end
+
+    to main(ma_args)
+        set ma_result to run_command(ma_args)
+        if ma_result.ok is yes then
+            if ma_result.output is not "" then
+                say ma_result.output
+            end
+        else
+            console.error("app-xsv: " + ma_result.message)
+        end
+        give back ma_result
+    end
+
+    export all
+end
