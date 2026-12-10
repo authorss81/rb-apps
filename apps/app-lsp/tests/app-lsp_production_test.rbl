@@ -98,6 +98,22 @@ test "production cancel request id receives a jsonrpc response"
     expect p3_result.state.received to be 1
 end
 
+test "production scheduled cancel request id receives a jsonrpc response"
+    import AppLsp
+    set p3s_state to AppLsp.new_state(0)
+    set p3s_request to {jsonrpc: "2.0", id: 78, method: "$/cancelRequest", params: {id: 6}}
+    set p3s_result to AppLsp.serve_stream_scheduled(p3s_state, AppLsp.frame_message(p3s_request), {max_frame_bytes: 8388608})
+    expect length(p3s_result.errors) to be 0
+    expect length(p3s_result.messages) to be 1
+    expect p3s_result.messages[0].id to be 78
+    expect p3s_result.messages[0].result to be nothing
+    expect AppLsp.hrecord_get(p3s_result.messages[0], "error", nothing) to be nothing
+    expect p3s_result.state.cancelled[0] to be "number:6"
+    expect p3s_result.state.stats.cancellations to be 1
+    expect p3s_result.state.stats.requests to be 1
+    expect p3s_result.state.received to be 1
+end
+
 test "production persisted queue entries are sanitized"
     import AppLsp
     set p4_path to "tests/.app_lsp_production_sanitize.json"

@@ -141,3 +141,33 @@ cap as state loads before replacing the primary or backup snapshot.
 - No new core APIs were required; the new snapshot fields inherit LSP-003,
   LSP-004, and LSP-008. Verification: `rb test` passes 93 tests across five
   test files and `ops-core/verify.sh app-lsp target-repo` exits 0.
+
+## Reliability hardening follow-up (this run)
+
+- Preserved every existing `src/`, module-link, and test file. Fixed four
+  remaining edge cases found by probing the shipped implementation.
+- Snapshot writes now persist their own `stats.persisted` increment: the
+  hardened, scheduled, and live stdio drivers bump the counter before writing
+  and roll it back when the write fails. Previously a reloaded snapshot was
+  always one persisted write behind the live state, and the CLI `--verbose`
+  summary exposed the inconsistency.
+- Frame-report resynchronization now recognizes `Content-Length` headers with
+  optional horizontal whitespace before the colon and case-insensitive names,
+  matching the main header parser. A malformed frame followed by a valid
+  `Content-Length : N` frame is decoded instead of abandoned.
+- `find_word` and `count_word` reject an empty needle instead of calling
+  `text.index_of` with an empty string, which raised `RuntimeError`; these were
+  the last unguarded public text helpers.
+- `--verbose` is now implemented rather than only parsed. `run_command` returns
+  a deterministic `verbose` summary (command, paths, byte limit, and document,
+  message, error, processed, persisted, and stats counters), and `main` writes
+  it to stderr for successful and failed commands. `--quiet` still suppresses
+  normal stdout output.
+- Added `tests/app-lsp_reliability_test.rbl` covering persisted-counter
+  agreement across reloads and failed writes, scheduled-stream counters,
+  whitespace/case/LF resynchronization, empty needles, verbose success, verbose
+  failure, quiet suppression, and stream counter summaries.
+- No new core APIs were required and no new `[BLOCKED_BY_CORE]` items were
+  added; this slice inherits LSP-001 through LSP-010. Verification:
+  `rb test` passes 100 tests across six test files and
+  `ops-core/verify.sh app-lsp target-repo` exits 0.

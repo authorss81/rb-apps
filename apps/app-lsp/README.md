@@ -39,7 +39,9 @@ request queue, definition/completion navigation, and a complete CLI.
   each other's state.
 - A lossless frame report that distinguishes incomplete headers, missing or
   invalid `Content-Length`, oversized frames, and truncated bodies, and that
-  resynchronizes to the next frame when a header is malformed.
+  resynchronizes to the next frame when a header is malformed. Resynchronization
+  accepts case-insensitive header names and optional whitespace before the
+  colon, matching the main header parser.
 - A bounded, duplicate-rejecting request queue, `$/cancelRequest` tracking, and
   deterministic cancellation-aware scheduled streaming. Pending queue entries
   and cancellation keys are persisted in state snapshots and sanitized on
@@ -48,8 +50,13 @@ request queue, definition/completion navigation, and a complete CLI.
   persisted snapshots, recovered snapshots, rejected queue entries, and
   restarts. Every dispatched message increments `received` exactly once, and
   adopting a persisted snapshot on `--restore` bumps the `restarted` counter.
+  A successful snapshot already contains its own `persisted` increment, while a
+  failed write rolls the counter back so live and reloaded states agree.
 - A `--frame-report FILE` diagnostic command and inline `--option=value` forms
   (`--check=`, `--outline=`, `--serve=`, `--frame-report=`) for scripting.
+- `--verbose` emits a deterministic run summary to stderr (command, file,
+  state, frame byte limit, document/message/error/processed/persisted counts),
+  for successful and failed commands alike.
 - Strict JSON-RPC envelope checks: non-`2.0` versions, invalid ids, and
   non-object/non-array params are rejected with standard error codes before
   they reach a handler.
@@ -74,6 +81,9 @@ request queue, definition/completion navigation, and a complete CLI.
 - `tests/app-lsp_production_test.rbl` - persisted queue/cancellation state,
   request-form cancel acknowledgements, snapshot sanitisation, framing header
   edge cases, reference word boundaries, and CRLF-safe edits.
+- `tests/app-lsp_reliability_test.rbl` - persisted-counter agreement across
+  reloads and failed writes, whitespace-tolerant resynchronization, empty search
+  needles, and `--verbose` CLI summaries.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -89,6 +99,7 @@ rb run src/app-lsp.rbl --frame-report path/to/frames.txt
 rb run src/app-lsp.rbl --state .app-lsp.state --restore
 rb run src/app-lsp.rbl --state-info --state .app-lsp.state
 rb run src/app-lsp.rbl --recover --state .app-lsp.state
+rb run src/app-lsp.rbl --check path/to/file.rb --verbose
 rb run src/app-lsp.rbl --help
 rb run src/app-lsp.rbl --version
 ```
@@ -259,8 +270,10 @@ request queueing, definition/references/completion, document highlights,
 workspace symbol locations, stale-version edit protection,
 optimistic-concurrency saves, CLI replay, exactly-once receipt accounting,
 persisted restart counters, persisted queue/cancellation state, inline
-`--option=value` parsing, `--frame-report` fault summaries, and
-hardened-stream processed counts. It
+`--option=value` parsing, `--frame-report` fault summaries,
+hardened-stream processed counts, persisted-counter agreement across reloads
+and failed writes, whitespace-tolerant frame resynchronization, empty search
+needles, and `--verbose` CLI summaries. It
 also checks missing primary recovery, malformed persisted documents and counter
 types, malformed-value guards across every public helper, strict JSON-RPC
 version/id/params validation, and CLI option containers with wrong types.

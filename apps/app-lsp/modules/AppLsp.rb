@@ -153,6 +153,9 @@ module AppLsp
         if not is_text(fwd_text) or not is_text(fwd_word) then
             give back nothing
         end
+        if length(fwd_word) is 0 then
+            give back nothing
+        end
         set fwd_offset to 0
         set fwd_limit to length(fwd_text) - length(fwd_word)
         while fwd_offset <= fwd_limit
@@ -180,6 +183,9 @@ module AppLsp
 
     to count_word(cwd_text, cwd_word)
         if not is_text(cwd_text) or not is_text(cwd_word) then
+            give back 0
+        end
+        if length(cwd_word) is 0 then
             give back 0
         end
         set cwd_count to 0
@@ -1495,6 +1501,10 @@ module AppLsp
 
     // ---- lossless frame diagnostics ----------------------------------------
 
+    // Locate the next Content-Length header token so a malformed frame can
+    // resynchronize.  Header names are case-insensitive and may have optional
+    // horizontal whitespace before the colon, matching the main
+    // Content-Length parser.
     to hfind_header_token(fht_text, fht_from)
         if not is_text(fht_text) then
             give back nothing
@@ -1510,12 +1520,25 @@ module AppLsp
             give back nothing
         end
         set fht_lower to lowercase(fht_text)
-        set fht_rest to text.slice(fht_lower, fht_start, length(fht_lower) - fht_start)
-        set fht_rel to text.index_of(fht_rest, "content-length:")
-        if fht_rel is nothing then
-            give back nothing
+        set fht_needle to "content-length"
+        set fht_search to fht_start
+        while fht_search < length(fht_lower)
+            set fht_rest to text.slice(fht_lower, fht_search, length(fht_lower) - fht_search)
+            set fht_rel to text.index_of(fht_rest, fht_needle)
+            if fht_rel is nothing then
+                give back nothing
+            end
+            set fht_token to fht_search + fht_rel
+            set fht_after to fht_token + length(fht_needle)
+            while fht_after < length(fht_lower) and (char_at(fht_lower, fht_after) is " " or char_at(fht_lower, fht_after) is "\t")
+                set fht_after to fht_after + 1
+            end
+            if fht_after < length(fht_lower) and char_at(fht_lower, fht_after) is ":" then
+                give back fht_token
+            end
+            set fht_search to fht_token + length(fht_needle)
         end
-        give back fht_start + fht_rel
+        give back nothing
     end
 
     to parse_frames_report(prt_text, prt_max_bytes)
@@ -2125,11 +2148,15 @@ module AppLsp
                 set ssh_messages to push(ssh_messages, ssh_message)
             end
             if ssh_persist is yes then
+                // The snapshot must already contain this write's increment so a
+                // reloaded state reports the same persisted count as the live
+                // state.  Revert the counter if the write itself fails.
+                set ssh_next.stats to hstats_bump(ssh_next.stats, "persisted", 1)
                 set ssh_saved to hstate_save(ssh_path, ssh_next)
                 if ssh_saved.ok is yes then
                     set ssh_persisted to ssh_persisted + 1
-                    set ssh_next.stats to hstats_bump(ssh_next.stats, "persisted", 1)
                 else
+                    set ssh_next.stats to hstats_bump(ssh_next.stats, "persisted", -1)
                     set ssh_persist_error to ssh_saved.message
                     set ssh_errors to push(ssh_errors, {kind: "persist-failed", offset: 0, message: ssh_saved.message})
                 end
@@ -2156,22 +2183,18 @@ module AppLsp
             catch error
                 set sss_message to nothing
             end
-            set sss_cancel to no
             if is_record(sss_message) then
                 if hrecord_get(sss_message, "method", "") is "$/cancelRequest" then
                     set sss_params to hrecord_get(sss_message, "params", nothing)
                     if is_record(sss_params) then
                         set sss_id to hrecord_get(sss_params, "id", nothing)
-                        if sss_id is not nothing then
+                        if hvalid_id(sss_id) is yes then
                             set sss_next to hcancelled_add(sss_next, sss_id)
-                            set sss_cancel to yes
                         end
                     end
                 end
             end
-            if sss_cancel is no then
-                set sss_stage to push(sss_stage, {body: sss_body, message: sss_message})
-            end
+            set sss_stage to push(sss_stage, {body: sss_body, message: sss_message})
         end
         set sss_messages to []
         set sss_exit to no
@@ -2191,11 +2214,14 @@ module AppLsp
                 set sss_messages to push(sss_messages, sss_message)
             end
             if sss_persist is yes then
+                // Persist the incremented counter atomically with the snapshot
+                // and roll it back only when the write fails.
+                set sss_next.stats to hstats_bump(sss_next.stats, "persisted", 1)
                 set sss_saved to hstate_save(sss_path, sss_next)
                 if sss_saved.ok is yes then
                     set sss_persisted to sss_persisted + 1
-                    set sss_next.stats to hstats_bump(sss_next.stats, "persisted", 1)
                 else
+                    set sss_next.stats to hstats_bump(sss_next.stats, "persisted", -1)
                     set sss_persist_error to sss_saved.message
                     set sss_errors to push(sss_errors, {kind: "persist-failed", offset: 0, message: sss_saved.message})
                 end
@@ -2478,8 +2504,83 @@ module AppLsp
         give back par_options
     end
 
+    // Build a deterministic, machine-readable summary of a CLI run.  `main`
+    // prints it to stderr when --verbose is active, and tests can call this
+    // directly without spawning a daemon.
+    to hdescribe_result(hdr_result)
+        set hdr_lines to []
+        if not is_record(hdr_result) then
+            give back "ok: no"
+        end
+        set hdr_ok_text to "no"
+        if hrecord_get(hdr_result, "ok", no) is yes then
+            set hdr_ok_text to "yes"
+        end
+        set hdr_lines to push(hdr_lines, "ok: " + hdr_ok_text)
+        set hdr_options to hrecord_get(hdr_result, "options", nothing)
+        if is_record(hdr_options) then
+            set hdr_command to htext_or(hrecord_get(hdr_options, "command", ""), "")
+            if hdr_command is not "" then
+                set hdr_lines to push(hdr_lines, "command: " + hdr_command)
+            end
+            set hdr_file to hrecord_get(hdr_options, "file", nothing)
+            if is_text(hdr_file) then
+                set hdr_lines to push(hdr_lines, "file: " + hdr_file)
+            end
+            set hdr_state_path to hrecord_get(hdr_options, "state_path", nothing)
+            if is_text(hdr_state_path) then
+                set hdr_lines to push(hdr_lines, "state: " + hdr_state_path)
+            end
+            set hdr_max to hrecord_get(hdr_options, "max_frame_bytes", nothing)
+            if is_number(hdr_max) then
+                set hdr_lines to push(hdr_lines, "max_frame_bytes: " + to_text(hdr_max))
+            end
+        end
+        set hdr_state to hrecord_get(hdr_result, "state", nothing)
+        if is_record(hdr_state) then
+            set hdr_documents to hrecord_get(hdr_state, "documents", [])
+            if is_list(hdr_documents) then
+                set hdr_lines to push(hdr_lines, "documents: " + to_text(length(hdr_documents)))
+            end
+            set hdr_received to hrecord_get(hdr_state, "received", 0)
+            if is_number(hdr_received) then
+                set hdr_lines to push(hdr_lines, "received: " + to_text(hdr_received))
+            end
+            set hdr_stats to hrecord_get(hdr_state, "stats", nothing)
+            if is_record(hdr_stats) then
+                set hdr_lines to push(hdr_lines, "stats: requests=" + to_text(hrecord_get(hdr_stats, "requests", 0)) + " notifications=" + to_text(hrecord_get(hdr_stats, "notifications", 0)) + " errors=" + to_text(hrecord_get(hdr_stats, "errors", 0)))
+            end
+        end
+        set hdr_run to hrecord_get(hdr_result, "result", nothing)
+        if is_record(hdr_run) then
+            set hdr_messages to hrecord_get(hdr_run, "messages", [])
+            if is_list(hdr_messages) then
+                set hdr_lines to push(hdr_lines, "messages: " + to_text(length(hdr_messages)))
+            end
+            set hdr_errors to hrecord_get(hdr_run, "errors", [])
+            if is_list(hdr_errors) then
+                set hdr_lines to push(hdr_lines, "errors: " + to_text(length(hdr_errors)))
+            end
+            set hdr_processed to hrecord_get(hdr_run, "processed", nothing)
+            if is_number(hdr_processed) then
+                set hdr_lines to push(hdr_lines, "processed: " + to_text(hdr_processed))
+            end
+            set hdr_persisted to hrecord_get(hdr_run, "persisted", nothing)
+            if is_number(hdr_persisted) then
+                set hdr_lines to push(hdr_lines, "persisted: " + to_text(hdr_persisted))
+            end
+        end
+        set hdr_error to hrecord_get(hdr_result, "error", "")
+        if is_text(hdr_error) then
+            if hdr_error is not "" then
+                set hdr_lines to push(hdr_lines, "error: " + hdr_error)
+            end
+        end
+        give back text.join(hdr_lines, "\n")
+    end
+
     to hrun_result(hrr_ok, hrr_output, hrr_error, hrr_options, hrr_extra)
-        set hrr_base to {ok: hrr_ok, output: hrr_output, error: hrr_error, options: hrr_options, run_stdio: no, state: nothing, result: nothing}
+        set hrr_base to {ok: hrr_ok, output: hrr_output, error: hrr_error, options: hrr_options, run_stdio: no, state: nothing, result: nothing, verbose: ""}
         if is_record(hrr_extra) then
             for each hrr_key in keys(hrr_extra)
                 if hrr_key is "run_stdio" then
@@ -2489,6 +2590,11 @@ module AppLsp
                 else if hrr_key is "result" then
                     set hrr_base.result to collections.field(hrr_extra, hrr_key)
                 end
+            end
+        end
+        if is_record(hrr_options) then
+            if hrecord_get(hrr_options, "verbose", no) is yes then
+                set hrr_base.verbose to hdescribe_result(hrr_base)
             end
         end
         give back hrr_base
@@ -2630,10 +2736,10 @@ module AppLsp
                     end
                     if is_text(rso_state_path) then
                         if trim(rso_state_path) is not "" then
+                            set rso_state.stats to hstats_bump(rso_state.stats, "persisted", 1)
                             set rso_saved to save_state(rso_state_path, rso_state)
-                            if rso_saved.ok is yes then
-                                set rso_state.stats to hstats_bump(rso_state.stats, "persisted", 1)
-                            else
+                            if rso_saved.ok is no then
+                                set rso_state.stats to hstats_bump(rso_state.stats, "persisted", -1)
                                 console.error("Error: " + rso_saved.message)
                             end
                         end
@@ -2657,6 +2763,12 @@ module AppLsp
         if is_text(mna_output) and mna_output is not "" and hrecord_get(mna_result, "options", nothing) is not nothing then
             if hrecord_get(hrecord_get(mna_result, "options", nothing), "quiet", no) is no then
                 say mna_output
+            end
+        end
+        set mna_verbose to hrecord_get(mna_result, "verbose", "")
+        if is_text(mna_verbose) then
+            if mna_verbose is not "" then
+                console.error(mna_verbose)
             end
         end
         if hrecord_get(mna_result, "run_stdio", no) is yes then

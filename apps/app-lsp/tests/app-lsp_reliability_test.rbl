@@ -1,0 +1,162 @@
+// app-lsp Slice 2 reliability regression tests.
+//
+// These lock down the remaining production edge cases found while hardening
+// the existing server: persisted counters must match what a reloaded snapshot
+// reports, frame resynchronization must accept whitespace before the header
+// colon, empty search needles must be harmless, and --verbose must produce a
+// deterministic CLI summary.  Temporary paths live under tests/ and are
+// removed again.
+
+test "reliability hardened persistence records its own write before saving"
+    import AppLsp
+    set r1_path to "tests/.app_lsp_reliability_persist.json"
+    for each r1_cleanup in [r1_path, r1_path + ".bak"]
+        if files.exists(r1_cleanup) then
+            files.delete(r1_cleanup)
+        end
+    end
+    set r1_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///r1.rb", version: 1, text: "module R1\nend\n"}}}
+    set r1_change to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: "file:///r1.rb", version: 2}, contentChanges: [{text: "module R1x\nend\n"}]}}
+    set r1_result to AppLsp.serve_stream_hardened(AppLsp.new_state(0), AppLsp.frame_message(r1_open) + AppLsp.frame_message(r1_change), {state_path: r1_path, max_frame_bytes: 8388608})
+    expect length(r1_result.errors) to be 0
+    expect r1_result.persisted to be 2
+    expect r1_result.state.stats.persisted to be 2
+    set r1_loaded to AppLsp.load_state(r1_path)
+    expect r1_loaded.ok to be yes
+    expect r1_loaded.recovered to be no
+    expect r1_loaded.state.stats.persisted to be 2
+    expect length(r1_loaded.state.documents) to be 1
+    expect r1_loaded.state.documents[0].version to be 2
+    for each r1_cleanup in [r1_path, r1_path + ".bak"]
+        if files.exists(r1_cleanup) then
+            files.delete(r1_cleanup)
+        end
+    end
+end
+
+test "reliability scheduled persistence records its own write before saving"
+    import AppLsp
+    set r2_path to "tests/.app_lsp_reliability_sched.json"
+    for each r2_cleanup in [r2_path, r2_path + ".bak"]
+        if files.exists(r2_cleanup) then
+            files.delete(r2_cleanup)
+        end
+    end
+    set r2_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///r2.rb", version: 1, text: "module R2\nend\n"}}}
+    set r2_symbols to {jsonrpc: "2.0", id: 2, method: "textDocument/documentSymbol", params: {textDocument: {uri: "file:///r2.rb"}}}
+    set r2_result to AppLsp.serve_stream_scheduled(AppLsp.new_state(0), AppLsp.frame_message(r2_open) + AppLsp.frame_message(r2_symbols), {state_path: r2_path, max_frame_bytes: 8388608})
+    expect length(r2_result.errors) to be 0
+    expect r2_result.processed to be 2
+    expect r2_result.persisted to be 2
+    expect r2_result.state.stats.persisted to be 2
+    set r2_loaded to AppLsp.load_state(r2_path)
+    expect r2_loaded.ok to be yes
+    expect r2_loaded.state.stats.persisted to be 2
+    for each r2_cleanup in [r2_path, r2_path + ".bak"]
+        if files.exists(r2_cleanup) then
+            files.delete(r2_cleanup)
+        end
+    end
+end
+
+test "reliability failed persistence does not count a write"
+    import AppLsp
+    set r3_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///r3.rb", version: 1, text: "module R3\nend\n"}}}
+    set r3_result to AppLsp.serve_stream_hardened(AppLsp.new_state(0), AppLsp.frame_message(r3_open), {state_path: "tests/.app_lsp_reliability_missing_dir/state.json", max_frame_bytes: 8388608})
+    expect r3_result.persisted to be 0
+    expect r3_result.state.stats.persisted to be 0
+    expect length(r3_result.errors) to be 1
+    expect r3_result.errors[0].kind to be "persist-failed"
+    expect length(r3_result.state.documents) to be 1
+end
+
+test "reliability frame report resynchronizes to whitespace headers"
+    import AppLsp
+    set r4_bad to "Content-Length: nope\r\n\r\n{}"
+    set r4_spaced to "Content-Length : 2\r\n\r\n{}"
+    set r4_report to AppLsp.parse_frames_report(r4_bad + r4_spaced, 1024)
+    expect length(r4_report.errors) to be 1
+    expect r4_report.errors[0].kind to be "missing-content-length"
+    expect length(r4_report.bodies) to be 1
+    expect r4_report.bodies[0] to be "{}"
+
+    set r4_tabbed to "content-length\t:\t2\n\n{}"
+    set r4_tab_report to AppLsp.parse_frames_report(r4_bad + r4_tabbed, 1024)
+    expect length(r4_tab_report.errors) to be 1
+    expect length(r4_tab_report.bodies) to be 1
+    expect r4_tab_report.bodies[0] to be "{}"
+
+    set r4_lf to "Content-Length: 2\n\n{}"
+    set r4_lf_report to AppLsp.parse_frames_report(r4_bad + r4_lf, 1024)
+    expect length(r4_lf_report.bodies) to be 1
+    expect r4_lf_report.bodies[0] to be "{}"
+end
+
+test "reliability empty search needles are safe"
+    import AppLsp
+    expect AppLsp.find_word("alpha beta", "") to be nothing
+    expect AppLsp.count_word("alpha beta", "") to be 0
+    expect AppLsp.find_word(nothing, "") to be nothing
+    expect AppLsp.count_word(nothing, "") to be 0
+    expect AppLsp.find_word("", "") to be nothing
+    expect AppLsp.count_word("", "") to be 0
+    expect AppLsp.find_word("alpha beta", "beta") to be 6
+    expect AppLsp.count_word("alpha beta beta", "beta") to be 2
+end
+
+test "reliability verbose CLI returns a deterministic summary"
+    import AppLsp
+    set r5_source to "tests/.app_lsp_reliability_source.rbl"
+    if files.exists(r5_source) then
+        files.delete(r5_source)
+    end
+    files.write(r5_source, "module R5\n    to run()\n    end\nend\n")
+
+    set r5_check to AppLsp.run_command(["--verbose", "--check", r5_source])
+    expect r5_check.ok to be yes
+    expect contains(r5_check.verbose, "ok: yes") to be yes
+    expect contains(r5_check.verbose, "command: check") to be yes
+    expect contains(r5_check.verbose, "file: " + r5_source) to be yes
+    expect contains(r5_check.verbose, "max_frame_bytes:") to be yes
+
+    set r5_version to AppLsp.run_command(["--verbose", "--version"])
+    expect r5_version.ok to be yes
+    expect contains(r5_version.verbose, "command: version") to be yes
+
+    set r5_missing to AppLsp.run_command(["--verbose", "--check", "tests/.app_lsp_reliability_absent.rbl"])
+    expect r5_missing.ok to be no
+    expect contains(r5_missing.verbose, "ok: no") to be yes
+    expect contains(r5_missing.verbose, "error: cannot read") to be yes
+
+    set r5_quiet to AppLsp.run_command(["--quiet", "--check", r5_source])
+    expect r5_quiet.verbose to be ""
+    expect AppLsp.hdescribe_result(nothing) to be "ok: no"
+    if files.exists(r5_source) then
+        files.delete(r5_source)
+    end
+end
+
+test "reliability verbose summary reports stream counters"
+    import AppLsp
+    set r6_replay to "tests/.app_lsp_reliability_replay.frames"
+    for each r6_cleanup in [r6_replay, r6_replay + ".bak"]
+        if files.exists(r6_cleanup) then
+            files.delete(r6_cleanup)
+        end
+    end
+    set r6_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///r6.rb", version: 1, text: "module R6\nend\n"}}}
+    files.write(r6_replay, AppLsp.frame_message(r6_open))
+    set r6_run to AppLsp.run_command(["--verbose", "--serve", r6_replay, "--no-persist"])
+    expect r6_run.ok to be yes
+    expect contains(r6_run.verbose, "command: serve") to be yes
+    expect contains(r6_run.verbose, "messages: 1") to be yes
+    expect contains(r6_run.verbose, "processed: 1") to be yes
+    expect contains(r6_run.verbose, "documents: 1") to be yes
+    expect contains(r6_run.verbose, "received: 1") to be yes
+    expect contains(r6_run.verbose, "file: " + r6_replay) to be yes
+    for each r6_cleanup in [r6_replay, r6_replay + ".bak"]
+        if files.exists(r6_cleanup) then
+            files.delete(r6_cleanup)
+        end
+    end
+end
