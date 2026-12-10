@@ -19,6 +19,10 @@ module AppMarkdown
     constant MARKDOWN_EXTENSIONS to [".md", ".markdown", ".mdown", ".mkd"]
     constant MARKDOWN_MAX_BYTES to 16777216
     constant MARKDOWN_MAX_FILES to 10000
+    // `--name=--value` is split into two argv words before option parsing.  The
+    // marker preserves the "this came from an equals form" intent so a value
+    // that itself begins with `--` is not mistaken for the next option.
+    constant CLI_EQUALS_VALUE to "\u0001"
 
     // Redblue stores each function's `set` names in one shared namespace, so a
     // recursive call would overwrite its caller's working variables.  These
@@ -2528,6 +2532,9 @@ module AppMarkdown
         if adt_output is "" then
             give back {ok: no, output: "", message: "render --output needs a file path."}
         end
+        if MarkdownStore.paths_equal(adt_source, adt_output) is yes then
+            give back {ok: no, output: "", message: "render output must differ from the source file: " + adt_output}
+        end
         set adt_doc to MarkdownStore.load_document(adt_source)
         if adt_doc.ok is no then
             give back {ok: no, output: "", message: adt_doc.error}
@@ -2560,8 +2567,12 @@ module AppMarkdown
             else if starts_with(aea_arg, "--") is yes and text.index_of(aea_arg, "=") is not nothing then
                 set aea_index to text.index_of(aea_arg, "=")
                 if aea_index > 2 then
+                    set aea_value to text.slice(aea_arg, aea_index + 1, length(aea_arg) - aea_index - 1)
+                    if starts_with(aea_value, "--") is yes then
+                        set aea_value to CLI_EQUALS_VALUE + aea_value
+                    end
                     set aea_out to push(aea_out, text.slice(aea_arg, 0, aea_index))
-                    set aea_out to push(aea_out, text.slice(aea_arg, aea_index + 1, length(aea_arg) - aea_index - 1))
+                    set aea_out to push(aea_out, aea_value)
                 else
                     set aea_out to push(aea_out, aea_arg)
                 end
@@ -2588,10 +2599,15 @@ module AppMarkdown
         if aov_index + 1 >= length(aov_arguments) then
             give back {ok: no, value: "", next: aov_index + 1, message: "Option " + aov_name + " needs a value."}
         end
-        if starts_with(aov_arguments[aov_index + 1], "--") is yes then
+        set aov_candidate to aov_arguments[aov_index + 1]
+        if starts_with(aov_candidate, CLI_EQUALS_VALUE) is yes then
+            set aov_marker to length(CLI_EQUALS_VALUE)
+            give back {ok: yes, value: text.slice(aov_candidate, aov_marker, length(aov_candidate) - aov_marker), next: aov_index + 2, message: ""}
+        end
+        if starts_with(aov_candidate, "--") is yes then
             give back {ok: no, value: "", next: aov_index + 1, message: "Option " + aov_name + " needs a value."}
         end
-        give back {ok: yes, value: aov_arguments[aov_index + 1], next: aov_index + 2, message: ""}
+        give back {ok: yes, value: aov_candidate, next: aov_index + 2, message: ""}
     end
 
     to build_defaults(abd_ignored)
@@ -3008,6 +3024,9 @@ module AppMarkdown
         if amrt_output is "" then
             give back {ok: no, output: "", message: "render --output needs a file path.", source_hash: "", output_hash: "", path: ""}
         end
+        if MarkdownStore.paths_equal(amrt_source, amrt_output) is yes then
+            give back {ok: no, output: "", message: "render output must differ from the source file: " + amrt_output, source_hash: "", output_hash: "", path: ""}
+        end
         set amrt_doc to MarkdownStore.load_document(amrt_source)
         if amrt_doc.ok is no then
             give back {ok: no, output: "", message: amrt_doc.error, source_hash: "", output_hash: "", path: ""}
@@ -3024,6 +3043,9 @@ module AppMarkdown
         import MarkdownStore
         if amrtm_output is "" then
             give back {ok: no, output: "", message: "render --output needs a file path.", source_hash: "", output_hash: "", path: ""}
+        end
+        if MarkdownStore.paths_equal(amrtm_source, amrtm_output) is yes then
+            give back {ok: no, output: "", message: "render output must differ from the source file: " + amrtm_output, source_hash: "", output_hash: "", path: ""}
         end
         set amrtm_doc to MarkdownStore.load_document(amrtm_source)
         if amrtm_doc.ok is no then
@@ -3076,8 +3098,13 @@ module AppMarkdown
             if MarkdownStore.path_is_directory(abe_output) is no then
                 give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Output directory does not exist: " + abe_output, cache_path: "", lock_path: "", cache_status: "missing"}
             end
+        else if MarkdownStore.paths_equal(abe_source, abe_output) is yes then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Output path must differ from the source file: " + abe_output, cache_path: "", lock_path: "", cache_status: "missing"}
         end
         set abe_cache_path to build_cache_path(abe_source, abe_output, abe_source_is_dir, abe_cache_file)
+        if abe_cache_on is yes and abe_source_is_dir is no and MarkdownStore.paths_equal(abe_cache_path, abe_source) is yes then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Cache path must differ from the source file: " + abe_cache_path, cache_path: abe_cache_path, lock_path: "", cache_status: "missing"}
+        end
         set abe_cache_status to "disabled"
         set abe_entries to []
         if abe_cache_on is yes then

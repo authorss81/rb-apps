@@ -869,6 +869,19 @@ module MarkdownStore
         give back no
     end
 
+    to paths_equal(mspe_left, mspe_right)
+        if not is_text(mspe_left) or not is_text(mspe_right) then
+            give back no
+        end
+        if trim(mspe_left) is "" or trim(mspe_right) is "" then
+            give back no
+        end
+        if MarkdownStore.path_within(mspe_left, mspe_right) is no then
+            give back no
+        end
+        give back MarkdownStore.path_within(mspe_right, mspe_left)
+    end
+
     // ---- Advisory locks ---------------------------------------------------
     to lock_payload(mslp_pid, mslp_session)
         set mslp_epoch to time.now().seconds
