@@ -138,3 +138,13 @@ only existing Redblue text, record, list, JSON, hashing, time, and file APIs and
 add no new `[BLOCKED_BY_CORE]` entries. The durability, concurrency, locking,
 canonical-file-identity, numeric-precision, pre-read-size, process-liveness, and
 exit-status limits recorded as API-003 through API-011 still apply.
+
+The Slice 3 defaults/failure-threshold pass added suite-level `defaults`
+(`retries`, `retry_delay`, `tags`, `assertions`) that merge into request objects
+with per-request overrides, plus a `--max-failures N` stop policy alongside
+`--fail-fast`. Invalid default types fail before scheduling, and the report
+exposes the configured threshold. These use only existing Redblue text, record,
+list, JSON, and numeric APIs and add no new `[BLOCKED_BY_CORE]` entries. The
+durability, concurrency, locking, canonical-file-identity, numeric-precision,
+pre-read-size, process-liveness, and exit-status limits recorded as API-003
+through API-011 still apply.

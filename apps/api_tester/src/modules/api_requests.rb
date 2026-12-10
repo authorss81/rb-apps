@@ -419,6 +419,137 @@ module ApiRequests
         end
         give back yes
     end
+    to defaults_count(dc_value, dc_label)
+        if is_number(dc_value) then
+            set dc_number to math.floor(dc_value)
+            if dc_number < 0 then
+                give back {ok: no, value: nothing, error: "suite defaults " + dc_label + " must not be negative"}
+            end
+            give back {ok: yes, value: clamp_request_retries(dc_number), error: nothing}
+        end
+        if is_text(dc_value) then
+            if regex.is_match(trim(dc_value), "^[0-9]+$") then
+                set dc_number to nothing
+                try
+                    set dc_number to to_number(trim(dc_value))
+                catch dc_error
+                    give back {ok: no, value: nothing, error: "suite defaults " + dc_label + " is too large"}
+                end
+                give back {ok: yes, value: clamp_request_retries(dc_number), error: nothing}
+            end
+        end
+        give back {ok: no, value: nothing, error: "suite defaults " + dc_label + " must be a whole number"}
+    end
+    to defaults_decimal(dd_value, dd_label)
+        if is_number(dd_value) then
+            if dd_value < 0 then
+                give back {ok: no, value: nothing, error: "suite defaults " + dd_label + " must not be negative"}
+            end
+            give back {ok: yes, value: clamp_request_retry_delay(dd_value), error: nothing}
+        end
+        if is_text(dd_value) then
+            if regex.is_match(trim(dd_value), "^[0-9]+(\\.[0-9]+)?$") then
+                set dd_number to nothing
+                try
+                    set dd_number to to_number(trim(dd_value))
+                catch dd_error
+                    give back {ok: no, value: nothing, error: "suite defaults " + dd_label + " is too large"}
+                end
+                give back {ok: yes, value: clamp_request_retry_delay(dd_number), error: nothing}
+            end
+        end
+        give back {ok: no, value: nothing, error: "suite defaults " + dd_label + " must be a number"}
+    end
+    to parse_suite_defaults(psd_raw)
+        set psd_defaults to {retries: nothing, retry_delay: nothing, tags: [], assertions: []}
+        if psd_raw is nothing then
+            give back {ok: yes, defaults: psd_defaults, error: nothing}
+        end
+        if is_record(psd_raw) is no then
+            give back {ok: no, defaults: nothing, error: "suite defaults must be an object"}
+        end
+        if psd_raw.retries is not nothing then
+            set psd_retries to defaults_count(psd_raw.retries, "retries")
+            if psd_retries.ok is no then
+                give back {ok: no, defaults: nothing, error: psd_retries.error}
+            end
+            set psd_defaults.retries to psd_retries.value
+        end
+        if psd_raw.retry_delay is not nothing then
+            set psd_delay to defaults_decimal(psd_raw.retry_delay, "retry delay")
+            if psd_delay.ok is no then
+                give back {ok: no, defaults: nothing, error: psd_delay.error}
+            end
+            set psd_defaults.retry_delay to psd_delay.value
+        end
+        if psd_raw.tags is not nothing then
+            if is_list(psd_raw.tags) is no then
+                give back {ok: no, defaults: nothing, error: "suite defaults tags must be a list"}
+            end
+            set psd_tags to []
+            for each psd_tag in psd_raw.tags
+                if is_text(psd_tag) then
+                    if trim(psd_tag) is not "" then
+                        append("psd_tags", trim(psd_tag))
+                    end
+                else
+                    give back {ok: no, defaults: nothing, error: "suite defaults tags must contain text values"}
+                end
+            end
+            set psd_defaults.tags to psd_tags
+        end
+        if psd_raw.assertions is not nothing then
+            if is_list(psd_raw.assertions) is no then
+                give back {ok: no, defaults: nothing, error: "suite defaults assertions must be a list"}
+            end
+            set psd_defaults.assertions to psd_raw.assertions
+        end
+        give back {ok: yes, defaults: psd_defaults, error: nothing}
+    end
+    to merge_suite_defaults(msd_request, msd_defaults)
+        if is_record(msd_request) is no then
+            give back msd_request
+        end
+        if is_record(msd_defaults) is no then
+            give back msd_request
+        end
+        set msd_out to json.parse(json.stringify(msd_request))
+        if msd_defaults.retries is not nothing and msd_out.retries is nothing then
+            set msd_out.retries to msd_defaults.retries
+        end
+        if msd_defaults.retry_delay is not nothing and msd_out.retry_delay is nothing then
+            set msd_out.retry_delay to msd_defaults.retry_delay
+        end
+        if is_list(msd_defaults.tags) and length(msd_defaults.tags) > 0 then
+            if msd_out.tags is nothing then
+                set msd_out.tags to msd_defaults.tags
+            else if is_list(msd_out.tags) then
+                set msd_tags to []
+                for each msd_tag in msd_defaults.tags
+                    append("msd_tags", msd_tag)
+                end
+                for each msd_tag in msd_out.tags
+                    append("msd_tags", msd_tag)
+                end
+                set msd_out.tags to msd_tags
+            end
+        end
+        if is_list(msd_defaults.assertions) and length(msd_defaults.assertions) > 0 then
+            if msd_out.assertions is nothing then
+                set msd_out.assertions to msd_defaults.assertions
+            else if is_list(msd_out.assertions) then
+                set msd_assertions to []
+                for each msd_assertion in msd_defaults.assertions
+                    append("msd_assertions", msd_assertion)
+                end
+                for each msd_assertion in msd_out.assertions
+                    append("msd_assertions", msd_assertion)
+                end
+                set msd_out.assertions to msd_assertions
+            end
+        end
+        give back msd_out
+    end
     to parse_suite_limited(ps_raw, ps_max, ps_filter, ps_tag, ps_prefilter)
         set ps_name to "api_tester"
         set ps_source to nothing
@@ -445,6 +576,16 @@ module ApiRequests
         if length(ps_source) > MAX_SUITE_REQUESTS then
             give back {ok: no, suite: nothing, error: "suite has too many requests: " + to_text(length(ps_source)) + " (max " + to_text(MAX_SUITE_REQUESTS) + ")"}
         end
+        set ps_defaults to {retries: nothing, retry_delay: nothing, tags: [], assertions: []}
+        if is_record(ps_raw) then
+            if ps_raw.defaults is not nothing then
+                set ps_defaults_parsed to parse_suite_defaults(ps_raw.defaults)
+                if ps_defaults_parsed.ok is no then
+                    give back {ok: no, suite: nothing, error: ps_defaults_parsed.error}
+                end
+                set ps_defaults to ps_defaults_parsed.defaults
+            end
+        end
         set ps_limit to 0
         if is_number(ps_max) then
             set ps_limit to math.floor(ps_max)
@@ -460,7 +601,11 @@ module ApiRequests
         set ps_i to 0
         while ps_i < length(ps_source)
             set ps_scanned to ps_scanned + 1
-            set ps_parsed to parse_request(ps_source[ps_i], ps_i + 1)
+            set ps_request_raw to ps_source[ps_i]
+            if is_record(ps_request_raw) then
+                set ps_request_raw to merge_suite_defaults(ps_request_raw, ps_defaults)
+            end
+            set ps_parsed to parse_request(ps_request_raw, ps_i + 1)
             if ps_parsed.ok is no then
                 give back {ok: no, suite: nothing, error: ps_parsed.error}
             end

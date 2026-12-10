@@ -31,7 +31,7 @@ module ApiTester
     end
     to usage()
         set us_lines to ["api_tester - run HTTP requests, format responses and check assertions", "", "Usage:", "  rb run src/api_tester.rb <suite.json> [options]", "  rb run src/api_tester.rb --url URL [options]", "", "Options:", "  --url URL              request a single URL with GET", "  --method METHOD        GET or POST (default GET)", "  --data BODY, -d BODY   request body for POST", "  --assert PATH OP VALUE add an assertion; repeatable", "  --json                 print the report as JSON", "  --format FORMAT        text, json, tap or junit (default text)", "  --output PATH, -o PATH write output (report or action) to PATH", "  --history PATH         append this run to a checksummed history", "  --history-limit N      keep the newest N history entries (default 200)", "  --repair-history       drop corrupt history lines before appending", "  --history-clear        remove all history entries and the backup copy", "  --history-summary      print history statistics without running", "  --history-export       export history entries as JSONL (or JSON with --format json)", "  --history-verify       check history checksums and size limits without writing", "  --history-import PATH  merge exported (JSONL or JSON array) entries into history", "  --baseline PATH        compare this run with a saved baseline", "  --update-baseline      save this run as the baseline after comparing",
-        "  --redact-urls          hide URL credentials, query values and fragments", "  --fail-on-regression   fail when --baseline reports a regression", "  --fail-on-baseline-change  fail when --baseline gains, loses or fixes requests", "  --retries N, --retry N retry failed requests up to N times", "  --retry-delay SECONDS  delay between retries (default 0)", "  --concurrency N, --workers N  bound the request batch size (default 1)", "  --max-requests N       run at most N selected requests", "  --filter TEXT          only run requests matching name or URL", "  --tag TAG              only run requests with this tag", "  --fail-fast            stop after the first failing request", "  --fail-empty           fail when no requests are selected", "  --dry-run              list the execution plan without requests", "  --list                 list suite requests without running", "  --quiet                print only the final result line", "  --version, -V          show the version", "  --help, -h             show this help", "", "Suite files are JSON objects with a name and a requests list.", "Each request has name, method, url, body, tags, retries, retry_delay", "and assertions fields.", "Assertion paths may be body, json, json.items[0].name or body.length.", "Operators include equals, not equals, contains, starts with, ends with,", "matches, not matches, in, not in, greater than, less than, length equals,", "empty, exists, type is and json equals.", "", "The Redblue network API returns only the response body, so status codes", "and headers cannot be inspected; see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."]
+        "  --redact-urls          hide URL credentials, query values and fragments", "  --fail-on-regression   fail when --baseline reports a regression", "  --fail-on-baseline-change  fail when --baseline gains, loses or fixes requests", "  --retries N, --retry N retry failed requests up to N times", "  --retry-delay SECONDS  delay between retries (default 0)", "  --concurrency N, --workers N  bound the request batch size (default 1)", "  --max-requests N       run at most N selected requests", "  --filter TEXT          only run requests matching name or URL", "  --tag TAG              only run requests with this tag", "  --fail-fast            stop after the first failing request", "  --max-failures N       stop after N failed requests (default unlimited)", "  --fail-empty           fail when no requests are selected", "  --dry-run              list the execution plan without requests", "  --list                 list suite requests without running", "  --quiet                print only the final result line", "  --version, -V          show the version", "  --help, -h             show this help", "", "Suite files are JSON objects with a name and a requests list.", "Each request has name, method, url, body, tags, retries, retry_delay", "and assertions fields.", "Assertion paths may be body, json, json.items[0].name or body.length.", "Operators include equals, not equals, contains, starts with, ends with,", "matches, not matches, in, not in, greater than, less than, length equals,", "empty, exists, type is and json equals.", "", "The Redblue network API returns only the response body, so status codes", "and headers cannot be inspected; see docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."]
         give back join(us_lines, "\n")
     end
     to parse_count(pc_value, pc_name, pc_min, pc_max)
@@ -80,7 +80,7 @@ module ApiTester
         give back no
     end
     to parse_arguments(pa_arguments)
-        set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, history_limit: 200, history_limit_set: no, repair_history: no, history_clear: no, history_summary: no, history_export: no, history_verify: no, history_import: nothing, baseline: nothing, update_baseline: no, fail_on_regression: no, fail_on_baseline_change: no, redact_urls: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, fail_empty: no, dry_run: no, filter: "", tag: "", max_requests: 0, list: no, quiet: no, error: nothing}
+        set pa_result to {suite_path: nothing, url: nothing, method: "GET", method_set: no, data: nothing, data_set: no, assertions: [], json: no, help: no, version: no, output: nothing, format: "text", history: nothing, history_limit: 200, history_limit_set: no, repair_history: no, history_clear: no, history_summary: no, history_export: no, history_verify: no, history_import: nothing, baseline: nothing, update_baseline: no, fail_on_regression: no, fail_on_baseline_change: no, redact_urls: no, retries: 0, retry_delay: 0, concurrency: 1, fail_fast: no, fail_empty: no, dry_run: no, filter: "", tag: "", max_requests: 0, max_failures: 0, list: no, quiet: no, error: nothing}
         set pa_assertions to []
         set pa_i to 0
         set pa_end_options to no
@@ -115,6 +115,27 @@ module ApiTester
                 set pa_i to pa_i + 1
             else if pa_arg is "--fail-fast" then
                 set pa_result.fail_fast to yes
+                set pa_i to pa_i + 1
+            else if pa_arg is "--max-failures" then
+                set pa_i to pa_i + 1
+                if pa_i >= length(pa_arguments) then
+                    set pa_result.error to "--max-failures needs a value."
+                    give back pa_result
+                end
+                set pa_parsed to parse_count(pa_arguments[pa_i], "max failures", 1, 100000)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.max_failures to pa_parsed.value
+                set pa_i to pa_i + 1
+            else if starts_with(pa_arg, "--max-failures=") then
+                set pa_parsed to parse_count(text.slice(pa_arg, 15, length(pa_arg) - 15), "max failures", 1, 100000)
+                if pa_parsed.ok is no then
+                    set pa_result.error to pa_parsed.error
+                    give back pa_result
+                end
+                set pa_result.max_failures to pa_parsed.value
                 set pa_i to pa_i + 1
             else if pa_arg is "--fail-empty" or pa_arg is "--fail-on-empty" then
                 set pa_result.fail_empty to yes
@@ -876,7 +897,7 @@ module ApiTester
                 give back rc_result
             end
         end
-        set rc_options to {retries: rc_parsed.retries, retry_delay: rc_parsed.retry_delay, concurrency: rc_parsed.concurrency, fail_fast: rc_parsed.fail_fast, fail_empty: rc_parsed.fail_empty, dry_run: rc_parsed.dry_run, filter: rc_parsed.filter, tag: rc_parsed.tag, max_requests: rc_parsed.max_requests}
+        set rc_options to {retries: rc_parsed.retries, retry_delay: rc_parsed.retry_delay, concurrency: rc_parsed.concurrency, fail_fast: rc_parsed.fail_fast, max_failures: rc_parsed.max_failures, fail_empty: rc_parsed.fail_empty, dry_run: rc_parsed.dry_run, filter: rc_parsed.filter, tag: rc_parsed.tag, max_requests: rc_parsed.max_requests}
         set rc_report to ApiRunner.run_suite(rc_suite, rc_transport, rc_options, rc_sleeper)
         if rc_report.error is not nothing then
             set rc_result.error to rc_report.error

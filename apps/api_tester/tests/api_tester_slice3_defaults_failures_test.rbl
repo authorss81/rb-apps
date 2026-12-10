@@ -1,0 +1,165 @@
+test "requests: suite defaults apply retries delay tags and assertions"
+    import ApiRequests
+    set suite to {name: "defaults", defaults: {retries: "2", retry_delay: "0.5", tags: ["smoke"], assertions: [{path: "body", operator: "contains", value: "hello"}]}, requests: [
+        {name: "inherits", url: "http://example.test/text"},
+        {name: "overrides", url: "http://example.test/text", retries: 0, retry_delay: 1.5, tags: ["api"], assertions: [{path: "body", operator: "equals", value: "hello world"}]},
+        "http://example.test/json"
+    ]}
+    set parsed to ApiRequests.parse_suite(suite)
+    expect parsed.ok to be yes
+    expect length(parsed.suite.requests) to be 3
+    set inherited to parsed.suite.requests[0]
+    expect inherited.retries to be 2
+    expect inherited.retry_delay to be 0.5
+    expect inherited.tags to be ["smoke"]
+    expect length(inherited.assertions) to be 1
+    expect inherited.assertions[0].value to be "hello"
+    set overridden to parsed.suite.requests[1]
+    expect overridden.retries to be 0
+    expect overridden.retry_delay to be 1.5
+    expect overridden.tags to be ["smoke", "api"]
+    expect length(overridden.assertions) to be 2
+    expect overridden.assertions[0].value to be "hello"
+    expect overridden.assertions[1].value to be "hello world"
+    set shorthand to parsed.suite.requests[2]
+    expect shorthand.method to be "GET"
+    expect shorthand.retries is nothing to be yes
+    expect shorthand.tags to be []
+    expect shorthand.assertions to be []
+end
+
+test "requests: suite defaults validate every supported field"
+    import ApiRequests
+    set defaults_text to ApiRequests.parse_suite({defaults: "no", requests: [{url: "http://example.test/text"}]})
+    expect defaults_text.ok to be no
+    expect contains(defaults_text.error, "suite defaults must be an object") to be yes
+    set bad_retries to ApiRequests.parse_suite({defaults: {retries: -1}, requests: [{url: "http://example.test/text"}]})
+    expect bad_retries.ok to be no
+    expect contains(bad_retries.error, "retries must not be negative") to be yes
+    set text_retries to ApiRequests.parse_suite({defaults: {retries: "many"}, requests: [{url: "http://example.test/text"}]})
+    expect text_retries.ok to be no
+    expect contains(text_retries.error, "retries must be a whole number") to be yes
+    set bad_delay to ApiRequests.parse_suite({defaults: {retry_delay: -1}, requests: [{url: "http://example.test/text"}]})
+    expect bad_delay.ok to be no
+    expect contains(bad_delay.error, "retry delay must not be negative") to be yes
+    set text_delay to ApiRequests.parse_suite({defaults: {retry_delay: "soon"}, requests: [{url: "http://example.test/text"}]})
+    expect text_delay.ok to be no
+    expect contains(text_delay.error, "retry delay must be a number") to be yes
+    set bad_tags to ApiRequests.parse_suite({defaults: {tags: "no"}, requests: [{url: "http://example.test/text"}]})
+    expect bad_tags.ok to be no
+    expect contains(bad_tags.error, "tags must be a list") to be yes
+    set non_text_tags to ApiRequests.parse_suite({defaults: {tags: [1]}, requests: [{url: "http://example.test/text"}]})
+    expect non_text_tags.ok to be no
+    expect contains(non_text_tags.error, "tags must contain text values") to be yes
+    set bad_assertions to ApiRequests.parse_suite({defaults: {assertions: "no"}, requests: [{url: "http://example.test/text"}]})
+    expect bad_assertions.ok to be no
+    expect contains(bad_assertions.error, "assertions must be a list") to be yes
+    set untouched to ApiRequests.parse_suite({name: "plain", requests: [{url: "http://example.test/text"}]})
+    expect untouched.ok to be yes
+    expect untouched.suite.requests[0].retries is nothing to be yes
+end
+
+test "runner: suite defaults reach execution and default assertions"
+    import ApiRequests
+    import ApiTesterFixtures
+    set suite to ApiRequests.parse_suite({name: "default run", defaults: {assertions: [{path: "body", operator: "equals", value: "hello world"}]}, requests: [{name: "alpha", url: "http://example.test/text"}]}).suite
+    set report to ApiTesterFixtures.run_suite_options(suite, {}, nothing)
+    expect report.ok to be yes
+    expect report.total_assertions to be 1
+    expect report.passed_assertions to be 1
+    expect report.requests[0].assertions[0].passed to be yes
+    set state to "tests/.api_tester_retry_state.json"
+    set sleeps to "tests/.api_tester_sleeps.txt"
+    for each item in [state, sleeps]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    files.write(state, json.stringify({attempts: 0, fail_until: 1, body: "retry-ok"}))
+    set retry_suite to ApiRequests.parse_suite({name: "default retry", defaults: {retries: 1, retry_delay: 0}, requests: [{name: "flaky", url: "http://example.test/retry"}]}).suite
+    set retry_report to ApiTesterFixtures.run_suite_retry(retry_suite, {retries: 0})
+    expect retry_report.ok to be yes
+    expect retry_report.requests[0].attempts to be 2
+    expect retry_report.retries_used to be 1
+    for each item in [state, sleeps]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+
+test "runner: max-failures stops after a deterministic failure threshold"
+    import ApiRequests
+    import ApiTesterFixtures
+    set requests to [
+        ApiRequests.parse_request({name: "bad one", url: "http://example.test/error"}, 1).request,
+        ApiRequests.parse_request({name: "good one", url: "http://example.test/text"}, 2).request,
+        ApiRequests.parse_request({name: "bad two", url: "http://example.test/error"}, 3).request,
+        ApiRequests.parse_request({name: "good two", url: "http://example.test/text"}, 4).request
+    ]
+    set suite to {name: "threshold", requests: requests}
+    set one to ApiTesterFixtures.run_suite_options(suite, {max_failures: 1}, nothing)
+    expect one.ok to be no
+    expect one.max_failures to be 1
+    expect one.total_requests to be 1
+    expect one.failed_requests to be 1
+    expect one.not_run to be 3
+    expect one.requests[0].name to be "bad one"
+    set two to ApiTesterFixtures.run_suite_options(suite, {max_failures: 2}, nothing)
+    expect two.ok to be no
+    expect two.max_failures to be 2
+    expect two.total_requests to be 3
+    expect two.passed_requests to be 1
+    expect two.failed_requests to be 2
+    expect two.not_run to be 1
+    set wide to ApiTesterFixtures.run_suite_options(suite, {max_failures: 10}, nothing)
+    expect wide.ok to be no
+    expect wide.total_requests to be 4
+    expect wide.failed_requests to be 2
+    expect wide.not_run to be 0
+    set unlimited to ApiTesterFixtures.run_suite_options(suite, {max_failures: -5}, nothing)
+    expect unlimited.total_requests to be 4
+    expect unlimited.not_run to be 0
+    set fast to ApiTesterFixtures.run_suite_options(suite, {fail_fast: yes}, nothing)
+    expect fast.total_requests to be 1
+    expect fast.not_run to be 3
+    set dry to ApiTesterFixtures.run_suite_options(suite, {dry_run: yes, max_failures: 1}, nothing)
+    expect dry.ok to be yes
+    expect dry.total_requests to be 4
+    expect dry.not_run to be 0
+end
+
+test "tester: max-failures CLI parsing validation usage and execution"
+    import ApiTester
+    import ApiTesterFixtures
+    set parsed to ApiTester.parse_arguments(["suite.json", "--max-failures", "2"])
+    expect parsed.error is nothing to be yes
+    expect parsed.max_failures to be 2
+    set inline to ApiTester.parse_arguments(["suite.json", "--max-failures=3"])
+    expect inline.error is nothing to be yes
+    expect inline.max_failures to be 3
+    expect contains(ApiTester.parse_arguments(["suite.json", "--max-failures", "0"]).error, "between 1 and 100000") to be yes
+    expect contains(ApiTester.parse_arguments(["suite.json", "--max-failures"]).error, "--max-failures needs a value") to be yes
+    expect contains(ApiTester.usage(), "--max-failures") to be yes
+    set path to "tests/.at_s3d_cli_suite.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, json.stringify({name: "cli threshold", requests: [
+        {name: "bad one", url: "http://example.test/error"},
+        {name: "good one", url: "http://example.test/text"},
+        {name: "bad two", url: "http://example.test/error"},
+        {name: "good two", url: "http://example.test/text"}
+    ]}))
+    set result to ApiTesterFixtures.run_cli_sample([path, "--max-failures", "2", "--format", "json"])
+    expect result.ok to be no
+    expect result.action to be "run"
+    expect result.report.max_failures to be 2
+    expect result.report.failed_requests to be 2
+    expect result.report.not_run to be 1
+    expect result.report.total_requests to be 3
+    set rendered to json.parse(result.text)
+    expect rendered.failed_requests to be 2
+    expect rendered.not_run to be 1
+    files.delete(path)
+end

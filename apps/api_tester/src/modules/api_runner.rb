@@ -8,6 +8,8 @@ constant DEFAULT_CONCURRENCY to 1
 constant MAX_CONCURRENCY to 64
 constant DEFAULT_MAX_REQUESTS to 0
 constant MAX_REQUESTS_LIMIT to 100000
+constant DEFAULT_MAX_FAILURES to 0
+constant MAX_FAILURES_LIMIT to 100000
 to ar_text(atx_value)
     if atx_value is nothing then
         give back ""
@@ -71,7 +73,7 @@ to ar_bool(ab_value, ab_fallback)
     give back ab_fallback
 end
 to normalize_options(nrm_raw)
-    set nrm_options to {retries: DEFAULT_RETRIES, retry_delay: DEFAULT_RETRY_DELAY, concurrency: DEFAULT_CONCURRENCY, fail_fast: no, dry_run: no, fail_empty: no, filter: "", tag: "", max_requests: DEFAULT_MAX_REQUESTS}
+    set nrm_options to {retries: DEFAULT_RETRIES, retry_delay: DEFAULT_RETRY_DELAY, concurrency: DEFAULT_CONCURRENCY, fail_fast: no, dry_run: no, fail_empty: no, filter: "", tag: "", max_requests: DEFAULT_MAX_REQUESTS, max_failures: DEFAULT_MAX_FAILURES}
     if is_record(nrm_raw) is no then
         give back nrm_options
     end
@@ -84,6 +86,7 @@ to normalize_options(nrm_raw)
     set nrm_options.filter to ar_text(ar_record_get(nrm_raw, "filter", ""))
     set nrm_options.tag to ar_text(ar_record_get(nrm_raw, "tag", ""))
     set nrm_options.max_requests to ar_clamp(ar_int(ar_record_get(nrm_raw, "max_requests", DEFAULT_MAX_REQUESTS), DEFAULT_MAX_REQUESTS), 0, MAX_REQUESTS_LIMIT)
+    set nrm_options.max_failures to ar_clamp(ar_int(ar_record_get(nrm_raw, "max_failures", DEFAULT_MAX_FAILURES), DEFAULT_MAX_FAILURES), 0, MAX_FAILURES_LIMIT)
     give back nrm_options
 end
 to request_matches(rm_request, rm_filter_text, rm_tag_text)
@@ -190,11 +193,11 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     import ApiAssertions
     set rsx_options to normalize_options(rsx_raw_options)
     if is_record(rsx_suite) is no then
-        give back {name: "api_tester", requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite must be an object with a requests list"}
+        give back {name: "api_tester", requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, max_failures: rsx_options.max_failures, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite must be an object with a requests list"}
     end
     set rsx_all to ar_record_get(rsx_suite, "requests", nothing)
     if is_list(rsx_all) is no then
-        give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite requests must be a list"}
+        give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, max_failures: rsx_options.max_failures, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite requests must be a list"}
     end
     set rsx_selected to rsx_all
     set rsx_filtered_out to 0
@@ -271,6 +274,9 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
                 if rsx_options.fail_fast is yes then
                     set rsx_fail_fast_hit to yes
                 end
+                if rsx_options.max_failures > 0 and rsx_failed_requests >= rsx_options.max_failures then
+                    set rsx_fail_fast_hit to yes
+                end
             end
             set rsx_attempts_used to ar_record_get(rsx_response, "attempts", 1)
             if rsx_attempts_used > 1 then
@@ -297,6 +303,6 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     if rsx_options.fail_empty is yes and rsx_empty is yes then
         set rsx_ok to no
     end
-    give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: rsx_entries, total_requests: length(rsx_entries), selected_requests: length(rsx_selected), passed_requests: rsx_passed_requests, failed_requests: rsx_failed_requests, skipped_requests: rsx_skipped_requests, not_run: rsx_not_run, filtered_out: rsx_filtered_out + rsx_limited_out, total_assertions: rsx_total_assertions, passed_assertions: rsx_passed_assertions, failed_assertions: rsx_failed_assertions, retries_used: rsx_retries_used, batches: length(rsx_batches), batch_sizes: rsx_batch_sizes, concurrency: rsx_options.concurrency, empty: rsx_empty, fail_empty: rsx_options.fail_empty, ok: rsx_ok, dry_run: rsx_options.dry_run, error: nothing}
+    give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: rsx_entries, total_requests: length(rsx_entries), selected_requests: length(rsx_selected), passed_requests: rsx_passed_requests, failed_requests: rsx_failed_requests, skipped_requests: rsx_skipped_requests, not_run: rsx_not_run, filtered_out: rsx_filtered_out + rsx_limited_out, total_assertions: rsx_total_assertions, passed_assertions: rsx_passed_assertions, failed_assertions: rsx_failed_assertions, retries_used: rsx_retries_used, batches: length(rsx_batches), batch_sizes: rsx_batch_sizes, concurrency: rsx_options.concurrency, max_failures: rsx_options.max_failures, empty: rsx_empty, fail_empty: rsx_options.fail_empty, ok: rsx_ok, dry_run: rsx_options.dry_run, error: nothing}
 end
 export all

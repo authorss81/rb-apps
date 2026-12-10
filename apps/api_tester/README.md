@@ -56,11 +56,14 @@ bodies, and checks declarative assertions.
   pretty-printing to keep hostile response bodies from expanding work, and
   tolerate a UTF-8 BOM on JSON response bodies.
 - Plan request batches with `--concurrency`, and retry transient failures with
-  `--retries` and `--retry-delay`.
+  `--retries` and `--retry-delay`. Suite-level `defaults` can supply shared
+  retry policy, tags, and assertions that individual requests override or
+  extend.
 - Filter by name/URL or tag, cap work with `--max-requests`, stop early with
-  `--fail-fast`, fail an empty selection with `--fail-empty`, and plan without
-  network calls with `--dry-run`. Reports expose the selected count and the
-  deterministic batch plan.
+  `--fail-fast` or after `N` failures with `--max-failures`, fail an empty
+  selection with `--fail-empty`, and plan without network calls with
+  `--dry-run`. Reports expose the selected count and the deterministic batch
+  plan.
 - `--list` can emit the selected suite as JSON for tooling, and
   `--history-summary --history-limit N` summarizes only the newest `N` runs
   while reporting attempt, retry, dry-run, and regression totals.
@@ -92,6 +95,7 @@ apps/api_tester/
   tests/api_tester_slice3_history_import_test.rbl  canonical-Redblue history import, merge, and recovery tests
   tests/api_tester_slice3_recovery_hardening_test.rbl  canonical-Redblue corrupt-primary backup recovery tests
   tests/api_tester_slice3_backup_salvage_test.rbl  canonical-Redblue partial-backup salvage, redaction, summary, and BOM tests
+  tests/api_tester_slice3_defaults_failures_test.rbl  canonical-Redblue suite-defaults and max-failures tests
   tests/api_tester_fixtures.rb   deterministic fake transports
   src/modules/ApiTesterFixtures.rb  symlink to the test fixtures for imports
 ```
@@ -169,6 +173,7 @@ rb run src/api_tester.rb suite.json --dry-run
 | `--tag TAG` | Match a request tag. |
 | `--max-requests N` | Cap selected requests. |
 | `--fail-fast` | Stop after the first failed request. |
+| `--max-failures N` | Stop after `N` failed requests (default unlimited). |
 | `--fail-empty` | Fail the run when no requests are selected. |
 | `--dry-run` | Build the plan and skip transport calls/assertions. |
 | `--list` | List selected requests without running them; use `--format json` for machine-readable output. |
@@ -197,6 +202,35 @@ request object with a `url` field is also accepted. Each request may contain:
 Suite files are capped at 8 MiB and 100,000 requests. Strings that parse as
 numbers but overflow core numeric limits are rejected with an `is too large`
 diagnostic instead of silently wrapping.
+
+### Suite defaults
+
+A suite may include a `defaults` object with `retries`, `retry_delay`, `tags`,
+and `assertions`. Defaults apply to every request object that omits those
+fields; request-level `retries` and `retry_delay` override the default, while
+request-level `tags` and `assertions` are appended after the defaults. URL
+shorthand strings do not inherit defaults. Invalid default types are reported
+before any request is scheduled.
+
+```json
+{
+  "name": "moderated smoke",
+  "defaults": {
+    "retries": 1,
+    "retry_delay": 0.25,
+    "tags": ["smoke"],
+    "assertions": [
+      {"path": "json.ok", "operator": "equals", "value": true}
+    ]
+  },
+  "requests": [
+    {"name": "health", "url": "https://example.com/health"},
+    {"name": "create", "method": "POST", "url": "https://example.com/items", "assertions": [
+      {"path": "json.name", "operator": "equals", "value": "widget"}
+    ]}
+  ]
+}
+```
 
 ```json
 {
@@ -289,6 +323,7 @@ rb test tests/api_tester_slice3_history_export_verify_test.rbl
 rb test tests/api_tester_slice3_history_import_test.rbl
 rb test tests/api_tester_slice3_recovery_hardening_test.rbl
 rb test tests/api_tester_slice3_backup_salvage_test.rbl
+rb test tests/api_tester_slice3_defaults_failures_test.rbl
 ```
 
 `rb test` discovers the existing `.rb` suites; the canonical-Redblue edge,
