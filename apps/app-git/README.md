@@ -71,6 +71,9 @@ has no directory-creation API.
 | `log [ID]` | Show first-parent history from HEAD or `ID`. |
 | `checkout ID [--target DIR]` | Write a commit or tree into an existing directory. |
 | `status` | Compare HEAD with the work tree. |
+| `stats` | Show object database counts. |
+| `fsck` | Verify object database and metadata integrity. |
+| `unlock` | Remove a stale repository lock file. |
 | `refs` | List refs and HEAD. |
 | `branch [NAME]` | List branches or create one at HEAD. |
 | `rev-parse NAME` | Resolve a ref, branch, HEAD, or object id. |

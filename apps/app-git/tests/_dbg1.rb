@@ -1,0 +1,15 @@
+import AppGit
+set root to "tests/.dbg1"
+AppGit.remove_repo(root)
+set r to AppGit.run_command(root, ["init"])
+say(r.ok)
+say(r.message)
+set h to AppGit.run_command(root, ["hash-object", "-w", "--text", "hello"])
+say(h.ok)
+say(h.message)
+say(h.output)
+set s to AppGit.run_command(root, ["stats"])
+say(s.ok)
+say(s.message)
+say(s.output)
+AppGit.remove_repo(root)

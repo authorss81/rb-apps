@@ -419,3 +419,116 @@ test "CLI reports invalid commands arguments and missing objects"
     expect contains(AppGit.run_command(root, ["wat"]).message, "Unknown command") to be yes
     AppGit.remove_repo(root)
 end
+
+test "CLI stats and fsck report healthy repositories and detect corruption"
+    import AppGit
+    set root to "tests/.app_git_fsck"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["hash-object", "-w", "--text", "hello"]).ok to be yes
+    set stats to AppGit.run_command(root, ["stats"])
+    expect stats.ok to be yes
+    expect contains(stats.output, "objects: 1") to be yes
+    expect contains(stats.output, "blobs: 1") to be yes
+    expect contains(stats.output, "trees: 0") to be yes
+    expect contains(stats.output, "commits: 0") to be yes
+    set fsck to AppGit.run_command(root, ["fsck"])
+    expect fsck.ok to be yes
+    expect contains(fsck.output, "ok 1 objects verified") to be yes
+
+    set repo to AppGit.open_repo(root).repo
+    set original to files.read(repo.objects_path)
+    set tampered to replace(original, "\"hello\"", "\"evil\"")
+    files.write(repo.objects_path, tampered)
+    set bad to AppGit.run_command(root, ["fsck"])
+    expect bad.ok to be no
+    expect contains(bad.message, "integrity") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "CLI fsck detects missing ref targets and malformed metadata"
+    import AppGit
+    set root to "tests/.app_git_fsck_refs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(repo.refs_path, "[{\"name\":\"refs/heads/main\",\"id\":\"deadbeef\"}]")
+    set result to AppGit.run_command(root, ["fsck"])
+    expect result.ok to be no
+    expect contains(result.message, "missing object") to be yes
+
+    files.write(repo.refs_path, "not json")
+    set bad_refs to AppGit.run_command(root, ["fsck"])
+    expect bad_refs.ok to be no
+    expect contains(bad_refs.message, "not valid JSON") to be yes
+
+    files.write(repo.refs_path, "[]")
+    files.write(repo.index_path, "{")
+    set bad_index to AppGit.run_command(root, ["fsck"])
+    expect bad_index.ok to be no
+    expect contains(bad_index.message, "Index") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "CLI rejects extra and invalid arguments for critical commands"
+    import AppGit
+    set root to "tests/.app_git_cli_edge"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["hash-object", "-w", "--text", "a", "b"]).ok to be no
+    expect AppGit.run_command(root, ["hash-object", "--text"]).ok to be no
+    expect AppGit.run_command(root, ["ls-tree"]).ok to be no
+    expect AppGit.run_command(root, ["ls-tree", "-x", "nope"]).ok to be no
+    expect AppGit.run_command(root, ["commit-tree", "treeid"]).ok to be no
+    expect AppGit.run_command(root, ["commit", "--author"]).ok to be no
+    expect AppGit.run_command(root, ["branch", "one"]).ok to be no
+    expect AppGit.run_command(root, ["rev-parse"]).ok to be no
+    expect AppGit.run_command(root, ["checkout", "a", "b", "c"]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "checkout and commit handle missing targets and empty repos safely"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    if files.exists("tests/fixtures/work/a.txt") then
+        files.delete("tests/fixtures/work/a.txt")
+    end
+    if files.exists("tests/fixtures/work/nested/b.txt") then
+        files.delete("tests/fixtures/work/nested/b.txt")
+    end
+    set repo to AppGit.init(root).repo
+    set status to AppGit.status(repo)
+    expect status.ok to be yes
+    expect status.clean to be yes
+    expect status.head to be nothing
+
+    set log_empty to AppGit.run_command(root, ["log"])
+    expect log_empty.ok to be yes
+    expect log_empty.output to be "No commits."
+
+    set bad_checkout to AppGit.checkout(repo, "missing", root)
+    expect bad_checkout.ok to be no
+
+    set detached to AppGit.set_head(repo, "deadbeefdeadbeefdeadbeefdeadbeef")
+    expect detached.ok to be yes
+    set bad_head to AppGit.head_commit(repo)
+    expect bad_head.ok to be yes
+    expect bad_head.id to be nothing
+    AppGit.remove_repo(root)
+end
+
+test "mutating CLI commands refuse when repository lock exists"
+    import AppGit
+    set root to "tests/.app_git_lock"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(repo.lock_path, "locked")
+    set blocked to AppGit.run_command(root, ["hash-object", "-w", "--text", "x"])
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    files.delete(repo.lock_path)
+    set ok to AppGit.run_command(root, ["hash-object", "-w", "--text", "x"])
+    expect ok.ok to be yes
+    AppGit.remove_repo(root)
+end

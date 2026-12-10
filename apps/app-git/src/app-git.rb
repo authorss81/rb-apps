@@ -55,7 +55,7 @@ module AppGit
         if is_directory(sps_root) then
             set sps_base to join_path(sps_root, ".app-git")
         end
-        give back {root: sps_root, work_tree: sps_root, base: sps_base, objects_path: sps_base + "-objects", refs_path: sps_base + "-refs", head_path: sps_base + "-head", index_path: sps_base + "-index"}
+        give back {root: sps_root, work_tree: sps_root, base: sps_base, objects_path: sps_base + "-objects", refs_path: sps_base + "-refs", head_path: sps_base + "-head", index_path: sps_base + "-index", lock_path: sps_base + "-lock"}
     end
 
     to remove_if_exists(rie_path)
@@ -75,7 +75,30 @@ module AppGit
         remove_if_exists(rrp_paths.refs_path)
         remove_if_exists(rrp_paths.head_path)
         remove_if_exists(rrp_paths.index_path)
+        remove_if_exists(rrp_paths.lock_path)
         give back {ok: yes, root: rrp_root, message: ""}
+    end
+
+    to acquire_lock(acl_repo)
+        set acl_attempts to 0
+        while acl_attempts < 200
+            if not files.exists(acl_repo.lock_path) then
+                try
+                    files.write(acl_repo.lock_path, to_text(time_now().seconds))
+                    give back {ok: yes, message: ""}
+                catch error of Error acl_problem
+                    set acl_attempts to acl_attempts + 1
+                end
+            else
+                set acl_attempts to acl_attempts + 1
+            end
+        end
+        give back {ok: no, message: "Repository is locked: " + acl_repo.lock_path}
+    end
+
+    to release_lock(rll_repo)
+        remove_if_exists(rll_repo.lock_path)
+        give back {ok: yes, message: ""}
     end
 
     // ---- repository lifecycle ----------------------------------------------
@@ -863,13 +886,33 @@ module AppGit
         give back {ok: yes, refs: lrf_parsed, message: ""}
     end
 
-    to save_refs(srf_repo, srf_refs)
+    to atomic_write_text(awt_path, awt_text)
+        set awt_tmp to awt_path + ".tmp"
         try
-            files.write(srf_repo.refs_path, json.stringify(srf_refs))
-            give back {ok: yes, refs: srf_refs, message: ""}
-        catch error of Error srf_problem
-            give back {ok: no, refs: srf_refs, message: "Cannot write refs: " + srf_problem.message}
+            files.write(awt_tmp, awt_text)
+            if files.exists(awt_path) then
+                files.delete(awt_path)
+            end
+            files.rename(awt_tmp, awt_path)
+            give back {ok: yes, message: ""}
+        catch error of Error awt_problem
+            if files.exists(awt_tmp) then
+                try
+                    files.delete(awt_tmp)
+                catch error
+                    set awt_tmp to awt_tmp
+                end
+            end
+            give back {ok: no, message: "Cannot write " + awt_path + ": " + awt_problem.message}
         end
+    end
+
+    to save_refs(srf_repo, srf_refs)
+        set srf_written to atomic_write_text(srf_repo.refs_path, json.stringify(srf_refs))
+        if srf_written.ok is no then
+            give back {ok: no, refs: srf_refs, message: "Cannot write refs: " + srf_written.message}
+        end
+        give back {ok: yes, refs: srf_refs, message: ""}
     end
 
     to ref_get(rfg_repo, rfg_name)
@@ -950,12 +993,11 @@ module AppGit
         if not is_text(sth_target) or trim(sth_target) is "" then
             give back {ok: no, head: "", message: "HEAD target must be non-empty text."}
         end
-        try
-            files.write(sth_repo.head_path, trim(sth_target))
-            give back {ok: yes, head: trim(sth_target), message: ""}
-        catch error of Error sth_problem
-            give back {ok: no, head: "", message: "Cannot write HEAD: " + sth_problem.message}
+        set sth_written to atomic_write_text(sth_repo.head_path, trim(sth_target))
+        if sth_written.ok is no then
+            give back {ok: no, head: "", message: "Cannot write HEAD: " + sth_written.message}
         end
+        give back {ok: yes, head: trim(sth_target), message: ""}
     end
 
     to resolve_ref(rrf_repo, rrf_name)
@@ -1046,12 +1088,11 @@ module AppGit
     end
 
     to write_index(wid_repo, wid_entries)
-        try
-            files.write(wid_repo.index_path, json.stringify(wid_entries))
-            give back {ok: yes, entries: wid_entries, message: ""}
-        catch error of Error wid_problem
-            give back {ok: no, entries: wid_entries, message: "Cannot write index: " + wid_problem.message}
+        set wid_written to atomic_write_text(wid_repo.index_path, json.stringify(wid_entries))
+        if wid_written.ok is no then
+            give back {ok: no, entries: wid_entries, message: "Cannot write index: " + wid_written.message}
         end
+        give back {ok: yes, entries: wid_entries, message: ""}
     end
 
     // ---- work tree scanning and checkout ------------------------------------
@@ -1382,7 +1423,7 @@ module AppGit
     end
 
     to usage(usg_placeholder)
-        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p] ID           Show an object type, size or content\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID]                         Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status                           Compare HEAD with the work tree\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  rev-parse NAME                   Resolve a ref, HEAD or object id\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
+        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p] ID           Show an object type, size or content\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID]                         Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status                           Compare HEAD with the work tree\n  stats                            Show object database counts\n  fsck                             Verify object database integrity\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  rev-parse NAME                   Resolve a ref, HEAD or object id\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
     end
 
     to cli_hash_object(cho_repo, cho_args)
@@ -1714,6 +1755,80 @@ module AppGit
         give back command_success(format_status(cst_result), no)
     end
 
+    to cli_stats(css_repo, css_args)
+        set css_stats to object_stats(css_repo)
+        if css_stats.ok is no then
+            give back command_error(css_stats.message)
+        end
+        set css_lines to []
+        set css_lines to push(css_lines, "objects: " + to_text(css_stats.total))
+        set css_lines to push(css_lines, "blobs: " + to_text(css_stats.blobs))
+        set css_lines to push(css_lines, "trees: " + to_text(css_stats.trees))
+        set css_lines to push(css_lines, "commits: " + to_text(css_stats.commits))
+        set css_lines to push(css_lines, "db: " + css_stats.path)
+        give back command_success(join(css_lines, "\n"), no)
+    end
+
+    to verify_repo(vfr_repo)
+        set vfr_list to list_objects(vfr_repo)
+        if vfr_list.ok is no then
+            give back {ok: no, errors: [vfr_list.message], checked: 0, message: vfr_list.message}
+        end
+        set vfr_errors to []
+        set vfr_checked to 0
+        for each vfr_id in vfr_list.ids
+            set vfr_read to read_object(vfr_repo, vfr_id)
+            if vfr_read.ok is no then
+                set vfr_errors to push(vfr_errors, vfr_read.message)
+            else
+                set vfr_checked to vfr_checked + 1
+            end
+        end
+        set vfr_refs to list_refs(vfr_repo)
+        if vfr_refs.ok is no then
+            set vfr_errors to push(vfr_errors, vfr_refs.message)
+        else
+            for each vfr_ref in vfr_refs.refs
+                if not object_exists(vfr_repo, vfr_ref.id) then
+                    set vfr_errors to push(vfr_errors, "Ref points to missing object: " + vfr_ref.name + " -> " + vfr_ref.id)
+                end
+            end
+        end
+        set vfr_head to head_ref(vfr_repo)
+        if starts_with(vfr_head, "refs/") then
+            set vfr_head_ref to ref_get(vfr_repo, vfr_head)
+            if vfr_head_ref.ok is yes and vfr_head_ref.id is not nothing then
+                if not object_exists(vfr_repo, vfr_head_ref.id) then
+                    set vfr_errors to push(vfr_errors, "HEAD ref points to missing object: " + vfr_head + " -> " + vfr_head_ref.id)
+                end
+            end
+        else
+            if trim(vfr_head) is not "" and not object_exists(vfr_repo, vfr_head) then
+                set vfr_errors to push(vfr_errors, "Detached HEAD points to missing object: " + vfr_head)
+            end
+        end
+        set vfr_index to read_index(vfr_repo)
+        if vfr_index.ok is no then
+            set vfr_errors to push(vfr_errors, vfr_index.message)
+        end
+        if length(vfr_errors) is 0 then
+            give back {ok: yes, errors: [], checked: vfr_checked, message: ""}
+        end
+        give back {ok: no, errors: vfr_errors, checked: vfr_checked, message: join(vfr_errors, "; ")}
+    end
+
+    to cli_verify(cvf_repo, cvf_args)
+        set cvf_result to verify_repo(cvf_repo)
+        if cvf_result.ok is no then
+            set cvf_lines to ["Repository has integrity errors:"]
+            for each cvf_error in cvf_result.errors
+                set cvf_lines to push(cvf_lines, "- " + cvf_error)
+            end
+            give back command_error(join(cvf_lines, "\n"))
+        end
+        give back command_success("ok " + to_text(cvf_result.checked) + " objects verified", no)
+    end
+
     to cli_refs(crf_repo, crf_args)
         set crf_list to list_refs(crf_repo)
         if crf_list.ok is no then
@@ -1809,43 +1924,73 @@ module AppGit
             give back command_error(rcm_opened.message)
         end
         set rcm_repo to rcm_opened.repo
+        set rcm_mutating to no
         if rcm_command is "hash-object" then
-            give back cli_hash_object(rcm_repo, rcm_rest)
+            if contains(rcm_rest, "-w") then
+                set rcm_mutating to yes
+            end
         end
-        if rcm_command is "cat-file" or rcm_command is "show" then
-            give back cli_cat_file(rcm_repo, rcm_rest)
+        if rcm_command is "write-tree" or rcm_command is "commit-tree" or rcm_command is "commit" or rcm_command is "checkout" or rcm_command is "branch" then
+            if rcm_command is "branch" then
+                if length(rcm_rest) > 0 then
+                    set rcm_mutating to yes
+                end
+            else
+                set rcm_mutating to yes
+            end
         end
-        if rcm_command is "write-tree" then
-            give back cli_write_tree(rcm_repo, rcm_rest)
+        if rcm_command is "unlock" then
+            set rcm_mutating to no
         end
-        if rcm_command is "ls-tree" then
-            give back cli_ls_tree(rcm_repo, rcm_rest)
+        if rcm_mutating is yes then
+            set rcm_lock to acquire_lock(rcm_repo)
+            if rcm_lock.ok is no then
+                give back command_error(rcm_lock.message)
+            end
         end
-        if rcm_command is "commit-tree" then
-            give back cli_commit_tree(rcm_repo, rcm_rest)
+        set rcm_result to nothing
+        if rcm_command is "hash-object" then
+            set rcm_result to cli_hash_object(rcm_repo, rcm_rest)
+        else if rcm_command is "cat-file" or rcm_command is "show" then
+            set rcm_result to cli_cat_file(rcm_repo, rcm_rest)
+        else if rcm_command is "write-tree" then
+            set rcm_result to cli_write_tree(rcm_repo, rcm_rest)
+        else if rcm_command is "ls-tree" then
+            set rcm_result to cli_ls_tree(rcm_repo, rcm_rest)
+        else if rcm_command is "commit-tree" then
+            set rcm_result to cli_commit_tree(rcm_repo, rcm_rest)
+        else if rcm_command is "commit" then
+            set rcm_result to cli_commit(rcm_repo, rcm_rest)
+        else if rcm_command is "log" then
+            set rcm_result to cli_log(rcm_repo, rcm_rest)
+        else if rcm_command is "checkout" then
+            set rcm_result to cli_checkout(rcm_repo, rcm_rest)
+        else if rcm_command is "status" then
+            set rcm_result to cli_status(rcm_repo, rcm_rest)
+        else if rcm_command is "stats" then
+            set rcm_result to cli_stats(rcm_repo, rcm_rest)
+        else if rcm_command is "fsck" or rcm_command is "verify" then
+            set rcm_result to cli_verify(rcm_repo, rcm_rest)
+        else if rcm_command is "unlock" then
+            if files.exists(rcm_repo.lock_path) then
+                remove_if_exists(rcm_repo.lock_path)
+                set rcm_result to command_success("Removed lock.", yes)
+            else
+                set rcm_result to command_success("No lock present.", no)
+            end
+        else if rcm_command is "refs" or rcm_command is "show-ref" then
+            set rcm_result to cli_refs(rcm_repo, rcm_rest)
+        else if rcm_command is "branch" then
+            set rcm_result to cli_branch(rcm_repo, rcm_rest)
+        else if rcm_command is "rev-parse" then
+            set rcm_result to cli_rev_parse(rcm_repo, rcm_rest)
+        else
+            set rcm_result to command_error("Unknown command '" + rcm_command + "'. Try 'help'.")
         end
-        if rcm_command is "commit" then
-            give back cli_commit(rcm_repo, rcm_rest)
+        if rcm_mutating is yes then
+            release_lock(rcm_repo)
         end
-        if rcm_command is "log" then
-            give back cli_log(rcm_repo, rcm_rest)
-        end
-        if rcm_command is "checkout" then
-            give back cli_checkout(rcm_repo, rcm_rest)
-        end
-        if rcm_command is "status" then
-            give back cli_status(rcm_repo, rcm_rest)
-        end
-        if rcm_command is "refs" or rcm_command is "show-ref" then
-            give back cli_refs(rcm_repo, rcm_rest)
-        end
-        if rcm_command is "branch" then
-            give back cli_branch(rcm_repo, rcm_rest)
-        end
-        if rcm_command is "rev-parse" then
-            give back cli_rev_parse(rcm_repo, rcm_rest)
-        end
-        give back command_error("Unknown command '" + rcm_command + "'. Try 'help'.")
+        give back rcm_result
     end
 
     to main(mna_arguments)
