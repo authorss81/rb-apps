@@ -73,8 +73,8 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
 - `--cycle` cursor wrapping at the top and bottom of the match list.
 - `--expect` keys that print the pressed key before the query and selection.
 - Persistent query history (`--history`, `--history-limit`) with consecutive
-  duplicate suppression, backup recovery, verification, repair, clear, export,
-  and import actions.
+  duplicate suppression, backup recovery, verification, repair, recover, clear,
+  export, and import actions.
 - `--ignore-missing` input skipping, `--max-input-bytes` resource guards, and
   `--limit`/`--max-results` output limits.
 - Safe output and history writes with atomic temp-file replacement, read-back
@@ -95,6 +95,8 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
   and zero-page navigation regression tests.
 - `tests/app-fzf_production_hardening_test.rbl` - unique input, cycling cursor,
   and bounded-input production-guard tests.
+- `tests/app-fzf_slice3_production_test.rbl` - large-input chunk/worker ranking
+  parity, recover CLI action, persistence, import, and degenerate batch tests.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Usage
@@ -167,6 +169,7 @@ rb run src/app-fzf.rb --history .fzf_history --history-import old_history.txt
 | `--history-export` | Print the history file, or write it with `--output`, then exit. |
 | `--history-import FILE` | Merge another plain-text history file into `--history FILE`, then exit. |
 | `--repair-history` | Drop invalid history lines and rewrite the file with a backup. |
+| `--recover-history` | Restore a missing or corrupt `--history FILE` from its `.bak` snapshot, then exit. |
 | `--ignore-missing` / `--no-ignore-missing` | Skip unreadable input files instead of failing the run. |
 | `--max-input-bytes N` | Reject or skip an input source larger than `N` bytes; `0` disables the guard. |
 | `--limit N` / `--max-results N` | Print at most `N` matches after ordering. |
@@ -279,14 +282,17 @@ preview is enabled. It supports:
 - `--chunk-size` filters bounded batches and then applies the same ranking or
   input-order sort, so chunked and whole results are identical. `--workers`
   derives deterministic balanced batches, and serial, chunked, and worker-derived
-  results match exactly.
+  results match exactly, including candidate sets above the lazy threshold where
+  the bounded fast scorer is selected once for the whole input instead of per
+  chunk.
 - Accepted queries are recorded in `--history` only when non-empty and
   single-line; embedded newlines, carriage returns, NUL bytes, and oversized
   entries are rejected without touching the file. Consecutive duplicates are
   skipped and the oldest entries are dropped past the limit.
 - History maintenance is plain-text and deterministic: `--history-verify` reports
   corrupt NUL or oversized lines, `--repair-history` drops them with a `.bak`,
-  and recovery restores a missing or unusable primary from `.bak` before append.
+  `--recover-history` restores a missing or unusable primary from `.bak`, and
+  recovery also runs before each append.
 - `--history-export` and `--history-import` round-trip plain query lines, while
   `--history-clear` empties the file and removes its snapshot.
 - Output and history writes use a temporary sibling followed by `files.rename`.
@@ -338,4 +344,7 @@ hardening suite adds unique-input ordering, cycling cursor wraps, and bounded
 input-byte rejection/skip behavior. The completion suite adds sorted walker
 discovery, depth/hidden/exclude/directory controls, automatic directory input,
 extended option validation, result-status mapping, debounce and alternate-screen
-helpers, preview cleanup, and lazy materialization.
+helpers, preview cleanup, and lazy materialization. The Slice 3 production suite
+adds chunk/worker ranking parity above the lazy threshold, the recover-history CLI
+action, empty-file persistence, invalid import recovery, and degenerate batch
+planning.

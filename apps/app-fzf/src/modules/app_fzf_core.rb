@@ -663,7 +663,8 @@ to fz_filter_core(fz_filter_core__ffc_candidates, fz_filter_core__ffc_query, fz_
             set fz_filter_core__ffc_has_positive to yes
         end
     end
-    if length(fz_filter_core__ffc_candidates) > FZ_LAZY_THRESHOLD then
+    set fz_filter_core__ffc_fast to fz_get_field(fz_filter_core__ffc_options, "fast", length(fz_filter_core__ffc_candidates) > FZ_LAZY_THRESHOLD)
+    if fz_filter_core__ffc_fast is yes then
         set fz_filter_core__ffc_entries to map(enumerate(fz_filter_core__ffc_candidates), to(fz_filter_core__ffc_pair) give back fz_score_candidate_fast(fz_filter_core__ffc_pair[0], fz_filter_core__ffc_pair[1], fz_filter_core__ffc_parsed, fz_filter_core__ffc_options, fz_filter_core__ffc_base_index) end)
     else
         set fz_filter_core__ffc_entries to map(enumerate(fz_filter_core__ffc_candidates), to(fz_filter_core__ffc_pair) give back fz_score_candidate(fz_filter_core__ffc_pair[0], fz_filter_core__ffc_pair[1], fz_filter_core__ffc_parsed, fz_filter_core__ffc_options, fz_filter_core__ffc_base_index) end)
@@ -730,6 +731,7 @@ end
 to fz_filter_with_options(fz_filter_with_options__fwo_candidates, fz_filter_with_options__fwo_query, fz_filter_with_options__fwo_options)
     set fz_filter_with_options__fwo_chunk to fz_get_field(fz_filter_with_options__fwo_options, "chunk_size", 0)
     set fz_filter_with_options__fwo_workers to fz_get_field(fz_filter_with_options__fwo_options, "workers", 1)
+    set fz_filter_with_options__fwo_core_options to {exact: fz_get_field(fz_filter_with_options__fwo_options, "exact", no), case_mode: fz_get_field(fz_filter_with_options__fwo_options, "case_mode", "smart"), no_sort: fz_get_field(fz_filter_with_options__fwo_options, "no_sort", no), fast: fz_get_field(fz_filter_with_options__fwo_options, "fast", length(fz_filter_with_options__fwo_candidates) > FZ_LAZY_THRESHOLD)}
     if fz_filter_with_options__fwo_chunk <= 0 and fz_filter_with_options__fwo_workers > 1 then
         set fz_filter_with_options__fwo_sizes to fz_batch_sizes(length(fz_filter_with_options__fwo_candidates), fz_filter_with_options__fwo_workers)
         if length(fz_filter_with_options__fwo_sizes) > 0 then
@@ -737,12 +739,12 @@ to fz_filter_with_options(fz_filter_with_options__fwo_candidates, fz_filter_with
         end
     end
     if fz_filter_with_options__fwo_chunk <= 0 or length(fz_filter_with_options__fwo_candidates) <= fz_filter_with_options__fwo_chunk then
-        set fz_filter_with_options__fwo_results to fz_filter_core(fz_filter_with_options__fwo_candidates, fz_filter_with_options__fwo_query, fz_filter_with_options__fwo_options, 0)
+        set fz_filter_with_options__fwo_results to fz_filter_core(fz_filter_with_options__fwo_candidates, fz_filter_with_options__fwo_query, fz_filter_with_options__fwo_core_options, 0)
     else
         set fz_filter_with_options__fwo_results to []
         set fz_filter_with_options__fwo_start to 0
         while fz_filter_with_options__fwo_start < length(fz_filter_with_options__fwo_candidates)
-            set fz_filter_with_options__fwo_part to fz_filter_core(fz_slice(fz_filter_with_options__fwo_candidates, fz_filter_with_options__fwo_start, fz_filter_with_options__fwo_chunk), fz_filter_with_options__fwo_query, fz_filter_with_options__fwo_options, fz_filter_with_options__fwo_start)
+            set fz_filter_with_options__fwo_part to fz_filter_core(fz_slice(fz_filter_with_options__fwo_candidates, fz_filter_with_options__fwo_start, fz_filter_with_options__fwo_chunk), fz_filter_with_options__fwo_query, fz_filter_with_options__fwo_core_options, fz_filter_with_options__fwo_start)
             if length(fz_filter_with_options__fwo_part) > 0 then
                 if length(fz_filter_with_options__fwo_results) is 0 then
                     set fz_filter_with_options__fwo_results to fz_filter_with_options__fwo_part
@@ -2127,7 +2129,7 @@ to fz_collect_raw_keys(fz_collect_raw_keys__crk_first)
 end
 // ---- Command line --------------------------------------------------------
 to fz_default_options(fz_default_options__fdo_value)
-    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, walk: [], walk_depth: FZ_WALK_DEFAULT_DEPTH, walk_hidden: no, walk_dirs: no, walk_exclude: [], debounce_ms: FZ_DEFAULT_DEBOUNCE_MS, tui_mode: "line", history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no}
+    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, walk: [], walk_depth: FZ_WALK_DEFAULT_DEPTH, walk_hidden: no, walk_dirs: no, walk_exclude: [], debounce_ms: FZ_DEFAULT_DEBOUNCE_MS, tui_mode: "line", history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no, history_recover: no}
 end
 to fz_parse_uint(fz_parse_uint__fpu_text)
     if regex.is_match(fz_parse_uint__fpu_text, "^[0-9]+$") is no then
@@ -2540,6 +2542,9 @@ to fz_parse_args(fz_parse_args__fpa_arguments)
             else if fz_parse_args__fpa_name is "--repair-history" then
                 set fz_parse_args__fpa_options.repair_history to yes
                 set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
+            else if fz_parse_args__fpa_name is "--recover-history" then
+                set fz_parse_args__fpa_options.history_recover to yes
+                set fz_parse_args__fpa_i to fz_parse_args__fpa_i + 1
             else if fz_parse_args__fpa_name is "--history-import" then
                 set fz_parse_args__fpa_take to fz_take_value(fz_parse_args__fpa_arguments, fz_parse_args__fpa_i, fz_parse_args__fpa_inline, fz_parse_args__fpa_name)
                 if fz_parse_args__fpa_take.error is not nothing then
@@ -2663,6 +2668,9 @@ to fz_parse_args(fz_parse_args__fpa_arguments)
         set fz_parse_args__fpa_actions to fz_parse_args__fpa_actions + 1
     end
     if fz_parse_args__fpa_options.repair_history is yes then
+        set fz_parse_args__fpa_actions to fz_parse_args__fpa_actions + 1
+    end
+    if fz_parse_args__fpa_options.history_recover is yes then
         set fz_parse_args__fpa_actions to fz_parse_args__fpa_actions + 1
     end
     if fz_parse_args__fpa_actions > 1 then
@@ -2834,7 +2842,7 @@ to fz_filter_output(fz_filter_output__ffo_candidates, fz_filter_output__ffo_quer
     give back fz_filter_output_with_options(fz_filter_output__ffo_candidates, fz_filter_output__ffo_query, fz_filter_output__ffo_print_query, fz_filter_output__ffo_print0, {})
 end
 to fz_usage()
-    set fz_usage__fzu_lines to [FZ_APP_NAME + " " + FZ_APP_VERSION + " - interactive fuzzy finder with preview, multi-select and shell key bindings", "", "Usage:", "  rb run src/app-fzf.rb [options] --input FILE", "  rb run src/app-fzf.rb --filter QUERY --input FILE", "  find . -type f | rb run src/app-fzf.rb --filter QUERY --input -", "", "Options:", "  -i, --input FILE       read candidates from FILE, or - for stdin in --filter mode; positional files also work", "  -q, --query TEXT       start with an initial query", "  -f, --filter TEXT      print matches without opening the TUI", "  -b, --bind SPEC        add a key binding (repeatable)", "  -m, --multi            allow multiple selections (default)", "      --no-multi         replace the selection on each toggle", "      --preview          show the preview pane (default)", "      --no-preview       hide the preview pane", "      --preview-lines N  number of preview lines (default 12)", "      --preview-offset N start the preview at line N", "      --header TEXT      header shown above the query", "      --prompt TEXT      prompt prefix (default \"> \")", "      --width N          fixed TUI width (minimum 20)", "      --height N         fixed TUI height (minimum 5)", "      --color            highlight matched characters with ANSI color", "      --print-query      print the query before the selection", "      --print0           separate output items with NUL", "      --select-all       start with every match selected", "      --read0            read NUL-separated input records", "      --unique           drop duplicate candidates, keeping the first", "  -e, --exact            require exact substring matches for fuzzy terms", "      --case-sensitive   never ignore case", "      --ignore-case      always ignore case", "      --smart-case       ignore case unless the query has uppercase (default)", "      --no-sort          keep input order instead of score order", "      --cycle            wrap cursor movement at the top and bottom", "      --tac              reverse the input order", "      --header-lines N   treat the first N input records as a header", "      --expect KEYS      keys that accept and print their name first", "      --history FILE     append accepted queries to FILE", "      --history-limit N  keep at most N history entries (default 1000)", "      --history-verify   verify the plain-text history file and exit", "      --history-clear    clear the history file and exit", "      --history-export   print the history file without opening the TUI", "      --history-import F merge another history file into --history FILE", "      --repair-history   drop invalid history lines and keep a backup", "      --ignore-missing   skip unreadable input files instead of failing", "      --max-input-bytes N reject input files larger than N bytes", "      --limit N          print at most N matches (alias --max-results)", "      --chunk-size N     filter in deterministic batches of N records", "  -j, --workers N        deterministic batch plan (1-64, execution stays serial)", "      --backup           write FILE.bak before replacing an output file", "  -o, --output FILE      write the result to FILE, or - for stdout", "  -h, --help             show this help", "  -v, -V, --version      show the version", "", "Keys:", "  enter accept, tab toggle, ctrl-a select all, ctrl-d clear", "  j/k or ctrl-n/ctrl-p move, ctrl-u clear query, ctrl-w delete word", "  ctrl-r cycle sort, ctrl-/ toggle preview, ctrl-e/y scroll preview", "  ? help, q quit", "", "Binding syntax:", "  --bind 'ctrl-y:execute(echo " + fz_ph("+") + ")'", "  placeholders: " + fz_ph("") + " " + fz_ph("r") + " " + fz_ph("+") + " " + fz_ph("+r") + " " + fz_ph("q") + " " + fz_ph("qr") + " " + fz_ph("n") + " " + fz_ph("index") + " " + fz_ph("0") + " " + fz_ph("1") + ".." + fz_ph("9"), "", "Examples:", "  rb run src/app-fzf.rb --input files.txt --preview-lines 20", "  rb run src/app-fzf.rb --filter 'error !debug' --input app.log", "  rb run src/app-fzf.rb --input files.txt --bind 'ctrl-o:execute(code " + fz_ph("") + ")'"]
+    set fz_usage__fzu_lines to [FZ_APP_NAME + " " + FZ_APP_VERSION + " - interactive fuzzy finder with preview, multi-select and shell key bindings", "", "Usage:", "  rb run src/app-fzf.rb [options] --input FILE", "  rb run src/app-fzf.rb --filter QUERY --input FILE", "  find . -type f | rb run src/app-fzf.rb --filter QUERY --input -", "", "Options:", "  -i, --input FILE       read candidates from FILE, or - for stdin in --filter mode; positional files also work", "  -q, --query TEXT       start with an initial query", "  -f, --filter TEXT      print matches without opening the TUI", "  -b, --bind SPEC        add a key binding (repeatable)", "  -m, --multi            allow multiple selections (default)", "      --no-multi         replace the selection on each toggle", "      --preview          show the preview pane (default)", "      --no-preview       hide the preview pane", "      --preview-lines N  number of preview lines (default 12)", "      --preview-offset N start the preview at line N", "      --header TEXT      header shown above the query", "      --prompt TEXT      prompt prefix (default \"> \")", "      --width N          fixed TUI width (minimum 20)", "      --height N         fixed TUI height (minimum 5)", "      --color            highlight matched characters with ANSI color", "      --print-query      print the query before the selection", "      --print0           separate output items with NUL", "      --select-all       start with every match selected", "      --read0            read NUL-separated input records", "      --unique           drop duplicate candidates, keeping the first", "  -e, --exact            require exact substring matches for fuzzy terms", "      --case-sensitive   never ignore case", "      --ignore-case      always ignore case", "      --smart-case       ignore case unless the query has uppercase (default)", "      --no-sort          keep input order instead of score order", "      --cycle            wrap cursor movement at the top and bottom", "      --tac              reverse the input order", "      --header-lines N   treat the first N input records as a header", "      --expect KEYS      keys that accept and print their name first", "      --history FILE     append accepted queries to FILE", "      --history-limit N  keep at most N history entries (default 1000)", "      --history-verify   verify the plain-text history file and exit", "      --history-clear    clear the history file and exit", "      --history-export   print the history file without opening the TUI", "      --history-import F merge another history file into --history FILE", "      --repair-history   drop invalid history lines and keep a backup", "      --recover-history  restore a missing or corrupt history file from .bak", "      --ignore-missing   skip unreadable input files instead of failing", "      --max-input-bytes N reject input files larger than N bytes", "      --limit N          print at most N matches (alias --max-results)", "      --chunk-size N     filter in deterministic batches of N records", "  -j, --workers N        deterministic batch plan (1-64, execution stays serial)", "      --backup           write FILE.bak before replacing an output file", "  -o, --output FILE      write the result to FILE, or - for stdout", "  -h, --help             show this help", "  -v, -V, --version      show the version", "", "Keys:", "  enter accept, tab toggle, ctrl-a select all, ctrl-d clear", "  j/k or ctrl-n/ctrl-p move, ctrl-u clear query, ctrl-w delete word", "  ctrl-r cycle sort, ctrl-/ toggle preview, ctrl-e/y scroll preview", "  ? help, q quit", "", "Binding syntax:", "  --bind 'ctrl-y:execute(echo " + fz_ph("+") + ")'", "  placeholders: " + fz_ph("") + " " + fz_ph("r") + " " + fz_ph("+") + " " + fz_ph("+r") + " " + fz_ph("q") + " " + fz_ph("qr") + " " + fz_ph("n") + " " + fz_ph("index") + " " + fz_ph("0") + " " + fz_ph("1") + ".." + fz_ph("9"), "", "Examples:", "  rb run src/app-fzf.rb --input files.txt --preview-lines 20", "  rb run src/app-fzf.rb --filter 'error !debug' --input app.log", "  rb run src/app-fzf.rb --input files.txt --bind 'ctrl-o:execute(code " + fz_ph("") + ")'"]
     set fz_usage__fzu_lines to chain(fz_usage__fzu_lines, ["      --walk DIR, -d     walk DIR recursively and use each file path as a candidate (repeatable)", "      --walk-depth N     stop descending after N directory levels (default 64)", "      --walk-hidden      include dot-files and dot-directories", "      --walk-dirs        include directory paths as candidates", "      --exclude GLOB     skip walked names or relative paths matching GLOB (repeatable)", "      --tui MODE         line (default), raw single-key input, or auto", "      --raw, --line      shorthand for --tui raw or --tui line", "      --debounce N       coalesce raw keystrokes for N milliseconds (default 30)"])
     give back text.join(fz_usage__fzu_lines, "\n")
 end
@@ -2986,7 +2994,14 @@ to fz_history_verify(fz_history_verify__fhv_path)
     end
     set fz_history_verify__fhv_problem to fz_history_verify__fhv_snapshot.invalid > 0 or fz_history_verify__fhv_too_many is yes
     if fz_history_verify__fhv_problem is yes then
-        give back {ok: no, valid: fz_history_verify__fhv_snapshot.valid, invalid: fz_history_verify__fhv_snapshot.invalid, oversized: fz_history_verify__fhv_snapshot.oversized, count: fz_history_verify__fhv_snapshot.count, too_many: fz_history_verify__fhv_too_many, fresh: fz_history_verify__fhv_snapshot.fresh, message: "History verification failed for " + fz_history_verify__fhv_path + ": " + to_text(fz_history_verify__fhv_snapshot.invalid) + " invalid line(s)."}
+        set fz_history_verify__fhv_reason to to_text(fz_history_verify__fhv_snapshot.invalid) + " invalid line(s)."
+        if fz_history_verify__fhv_too_many is yes then
+            set fz_history_verify__fhv_reason to "more than " + to_text(FZ_MAX_HISTORY_FILE_LINES) + " line(s)."
+            if fz_history_verify__fhv_snapshot.invalid > 0 then
+                set fz_history_verify__fhv_reason to to_text(fz_history_verify__fhv_snapshot.invalid) + " invalid line(s) and more than " + to_text(FZ_MAX_HISTORY_FILE_LINES) + " line(s)."
+            end
+        end
+        give back {ok: no, valid: fz_history_verify__fhv_snapshot.valid, invalid: fz_history_verify__fhv_snapshot.invalid, oversized: fz_history_verify__fhv_snapshot.oversized, count: fz_history_verify__fhv_snapshot.count, too_many: fz_history_verify__fhv_too_many, fresh: fz_history_verify__fhv_snapshot.fresh, message: "History verification failed for " + fz_history_verify__fhv_path + ": " + fz_history_verify__fhv_reason}
     end
     give back {ok: yes, valid: fz_history_verify__fhv_snapshot.valid, invalid: 0, oversized: 0, count: fz_history_verify__fhv_snapshot.count, too_many: no, fresh: fz_history_verify__fhv_snapshot.fresh, message: ""}
 end
@@ -3264,6 +3279,17 @@ to fz_run_history_action(fz_run_history_action__frha_options)
         set fz_run_history_action__frha_message to "History verification: OK (" + to_text(fz_run_history_action__frha_result.valid) + " entries)"
         give back {ok: yes, output: fz_run_history_action__frha_message, message: fz_run_history_action__frha_message}
     end
+    if fz_run_history_action__frha_options.history_recover is yes then
+        set fz_run_history_action__frha_result to fz_history_recover(fz_run_history_action__frha_path)
+        if fz_run_history_action__frha_result.ok is no then
+            give back {ok: no, output: "", message: fz_run_history_action__frha_result.message}
+        end
+        set fz_run_history_action__frha_message to "History recovered: " + to_text(fz_run_history_action__frha_result.valid) + " entries"
+        if fz_run_history_action__frha_result.backup_used is yes then
+            set fz_run_history_action__frha_message to fz_run_history_action__frha_message + " (from backup)"
+        end
+        give back {ok: yes, output: fz_run_history_action__frha_message, message: fz_run_history_action__frha_message}
+    end
     if fz_run_history_action__frha_options.repair_history is yes then
         set fz_run_history_action__frha_result to fz_history_repair(fz_run_history_action__frha_path)
         if fz_run_history_action__frha_result.ok is no then
@@ -3306,7 +3332,7 @@ to fz_run_value(fz_run__frn_arguments)
     if fz_run__frn_options.version is yes then
         give back {ok: yes, output: fz_version_text(""), message: ""}
     end
-    if fz_run__frn_options.history_clear is yes or fz_run__frn_options.history_verify is yes or fz_run__frn_options.history_export is yes or fz_run__frn_options.history_import_set is yes or fz_run__frn_options.repair_history is yes then
+    if fz_run__frn_options.history_clear is yes or fz_run__frn_options.history_verify is yes or fz_run__frn_options.history_export is yes or fz_run__frn_options.history_import_set is yes or fz_run__frn_options.repair_history is yes or fz_run__frn_options.history_recover is yes then
         give back fz_run_history_action(fz_run__frn_options)
     end
     set fz_run__frn_parsed_bindings to fz_parse_bindings(fz_run__frn_options.bind)
