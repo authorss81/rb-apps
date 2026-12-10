@@ -52,6 +52,17 @@ diagnostics against control characters, rejected maintenance modes combined
 with bookmark/session/hex-input flags, and added tests for CRLF/star/uppercase
 hex dumps and JSON row caps.
 
+A final slice-3 completion pass decoded compact `OFFSET:BYTES` hex dumps (with
+or without a space after the colon, including four-digit offsets) without
+mistaking the offset for data, rejected every `--list-bookmarks` combination
+with maintenance, view, bookmark, session and hex-input modes, allowed
+`--merge-store` to run without FILE as a store-only merge, and confirmed that
+compare-and-swap writes accept the digest of an equivalent non-compacted store
+before rewriting it compactly. Tests cover corrupt merge sources leaving the
+destination untouched, duplicate bookmark/view compaction keeping the newest
+entry, directory-shaped store paths failing cleanly, and compact dumps feeding
+search and statistics.
+
 These additions did not require new core features beyond HEXYL-006 to HEXYL-008:
 the hex formatter, byte classifier, ANSI styling, ASCII panel, offset/page
 navigation, text and hex-pattern search with forward/backward wrapping, relative

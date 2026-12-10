@@ -65,6 +65,7 @@ rb run src/app-hexyl.rb --from-hex dump.txt
 rb run src/app-hexyl.rb --check-store
 rb run src/app-hexyl.rb --repair-store --store state.json
 rb run src/app-hexyl.rb --merge-store teammate.json --store state.json FILE
+rb run src/app-hexyl.rb --merge-store teammate.json --store state.json
 
 # Drop bookmarks and sessions whose files no longer exist
 rb run src/app-hexyl.rb --prune-store --store state.json
@@ -96,7 +97,7 @@ cat FILE | rb run src/app-hexyl.rb -
 | `--goto-bookmark NAME` | Jump to a saved bookmark. |
 | `--list-bookmarks` | List saved bookmarks (FILE is optional). `--bookmarks` is an alias. |
 | `--save-session`, `--restore-session` | Save or restore the current view for FILE. |
-| `--merge-store PATH` | Union bookmarks and sessions from another store into `--store`. |
+| `--merge-store PATH` | Union bookmarks and sessions from another store into `--store`; FILE is optional for a store-only merge. |
 | `--check-store`, `--verify-store` | Validate the store and report recovery, skipped counts, and backup use (FILE optional). |
 | `--repair-store` | Validate and rewrite a compacted store, recovering from corrupt entries or backups (FILE optional). |
 | `--prune-store` | Drop bookmarks and sessions whose source files no longer exist (FILE optional). `--gc-store` is an alias. |
@@ -107,10 +108,12 @@ cat FILE | rb run src/app-hexyl.rb -
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the version. |
 
-`--from-hex` accepts `xxd` and `hexdump -C` offsets with or without a colon,
-traditional space-padded offsets, and GNU `od -A x` six-digit offsets. ASCII
-panels delimited by `|`, `>`, or `<` are ignored, and a dump that is a single
-continuous hex string is decoded as data rather than an offset.
+`--from-hex` accepts `xxd` and `hexdump -C` offsets with or without a colon
+(and with or without a space after the colon, including compact forms such as
+`00000000:41424344`), traditional space-padded offsets, and GNU `od -A x`
+six-digit offsets. ASCII panels delimited by `|`, `>`, or `<` are ignored, and
+a dump that is a single continuous hex string is decoded as data rather than
+an offset.
 
 ## Interactive keys
 
@@ -170,6 +173,8 @@ the digest of the recovered backup can repair a corrupt primary instead of being
 rejected.
 `hs_store_merge` is available for callers that want to union two stores, and
 `--merge-store PATH` applies it to the active store before the view is drawn.
+When FILE is omitted it performs a store-only merge, so it can be scripted
+without opening a data file.
 `--check-store` reports whether a store was read cleanly, whether it came from
 `PATH.bak`, and how many malformed entries were skipped; `--repair-store`
 rewrites the recovered, compacted document so later reads are clean.

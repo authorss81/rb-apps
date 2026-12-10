@@ -1,0 +1,148 @@
+// app-hexyl slice 3 extra hardening: CLI boundary validation, merge-store
+// edge cases, CAS recovery via backup digest, and command error paths.
+// Temp files are unique and cleaned up.
+
+test "hexyl extra: parse args rejects invalid numeric boundaries"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--offset=-1", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--length=0", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--width=0", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--rows=0", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--width=65", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--rows=201", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--group-size=-1", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--group-size=65", "f"]).errors) > 0 to be yes
+end
+
+test "hexyl extra: parse args accepts max boundaries and hex offsets"
+    import hexyl_core as hx
+    set a to hx.hx_parse_args(["--offset=0xff", "--width=64", "--rows=200", "--group-size=64", "--length=1", "f"])
+    expect length(a.errors) to be 0
+    expect a.offset to be 255
+    expect a.width to be 64
+    expect a.rows to be 200
+    expect a.group_size to be 64
+    expect a.length to be 1
+end
+
+test "hexyl extra: merge-store with file path merges then view uses merged state"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set leftPath to "/tmp/app-hexyl-extra-merge-left.json"
+    set rightPath to "/tmp/app-hexyl-extra-merge-right.json"
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+    set left to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "keep", 16, 1).store
+    expect store.hs_store_write(leftPath, left).ok to be yes
+    set right to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "new", 32, 2).store
+    expect store.hs_store_write(rightPath, right).ok to be yes
+    set options to hx.hx_parse_args(["--merge-store=" + rightPath, "--store=" + leftPath, "--goto-bookmark=new", "/tmp/a.bin"])
+    expect options.errors to be []
+    set state to hx.hx_initial_state(options, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    set merged to hx.hx_merge_store(state, rightPath)
+    expect merged.ok to be yes
+    expect store.hs_bookmark_get(merged.state.store, "/tmp/a.bin", "keep") to be 16
+    expect store.hs_bookmark_get(merged.state.store, "/tmp/a.bin", "new") to be 32
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+end
+
+test "hexyl extra: merge-store with same source and dest is idempotent"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-extra-merge-self.json"
+    store.hs_store_delete(path)
+    set s to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 7, 1).store
+    expect store.hs_store_write(path, s).ok to be yes
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set state to hx.hx_initial_state(options, [])
+    set merged to hx.hx_merge_store(state, path)
+    expect merged.ok to be yes
+    set again to hx.hx_merge_store(merged.state, path)
+    expect again.ok to be yes
+    set read to store.hs_store_read(path)
+    expect store.hs_store_counts(read.store).bookmarks to be 1
+    expect store.hs_bookmark_get(read.store, "/tmp/a", "x") to be 7
+    store.hs_store_delete(path)
+end
+
+test "hexyl extra: CAS can repair corrupt primary when digest matches backup"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-extra-cas-backup.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "first", 5, 1).store
+    expect store.hs_store_write(path, first).ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/f", "second", 6, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    files.write(path, "{broken")
+    set read to store.hs_store_read(path)
+    expect read.ok to be yes
+    expect read.backup to be yes
+    set digest to store.hs_store_digest(read.store)
+    set next to store.hs_bookmark_set(read.store, "/tmp/f", "third", 7, 3).store
+    set written to store.hs_store_write_cas(path, digest, next)
+    expect written.ok to be yes
+    expect written.conflict to be no
+    set after to store.hs_store_read(path)
+    expect after.ok to be yes
+    expect store.hs_bookmark_get(after.store, "/tmp/f", "first") to be 5
+    expect store.hs_bookmark_get(after.store, "/tmp/f", "third") to be 7
+    store.hs_store_delete(path)
+end
+
+test "hexyl extra: interactive commands report invalid inputs without crashing"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/cmd.bin"
+    set state to hx.hx_initial_state(options, [10, 20, 30, 40])
+    set s1 to hx.hx_apply_command(state, "width nope").state
+    expect text.contains(s1.message, "width must be") to be yes
+    expect s1.width to be state.width
+    set s2 to hx.hx_apply_command(state, "rows -1").state
+    expect text.contains(s2.message, "rows must be") to be yes
+    set s3 to hx.hx_apply_command(state, "group 999").state
+    expect text.contains(s3.message, "group size must be") to be yes
+    set s4 to hx.hx_apply_command(state, "goto-bookmark").state
+    expect text.contains(s4.message, "needs a name") to be yes
+    set s5 to hx.hx_apply_command(state, "merge-store").state
+    expect text.contains(s5.message, "needs a store path") to be yes
+    set s6 to hx.hx_apply_command(state, "color maybe").state
+    expect text.contains(s6.message, "on, off, or auto") to be yes
+end
+
+test "hexyl extra: load_file and hex dump missing paths return clean errors"
+    import hexyl_core as hx
+    set missing to hx.hx_load_file("/tmp/app-hexyl-extra-no-such-file.bin")
+    expect missing.ok to be no
+    expect text.contains(missing.message, "cannot read") to be yes
+    set missingDump to hx.hx_load_hex_dump("/tmp/app-hexyl-extra-no-such-dump.txt")
+    expect missingDump.ok to be no
+    expect text.contains(missingDump.message, "cannot read hex dump") to be yes
+end
+
+test "hexyl extra: reverse write to missing directory reports error"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [65, 66])
+    set out to hx.hx_write_bytes("/tmp/app-hexyl-extra-no-dir/out.hex", hx.hx_render_reverse(state))
+    expect out.ok to be no
+    expect text.contains(out.message, "cannot write") to be yes
+end
+
+test "hexyl extra: stats json mode and plain mode render safely"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "weird\npath"
+    set state to hx.hx_initial_state(options, [0, 1, 2, 65, 66, 127, 255])
+    set stats to hx.hx_stats(state)
+    expect stats.size to be 7
+    expect stats.classes.nul to be 1
+    expect stats.classes.control to be 3
+    expect stats.classes.printable to be 2
+    expect stats.classes.high to be 1
+    set rendered to hx.hx_render_stats(state)
+    expect text.contains(rendered, "path: weird?path") to be yes
+    set jsonText to hx.hx_json_escape_unsafe(json.stringify(stats))
+    set parsed to json.parse(jsonText)
+    expect parsed.path to be "weird\npath"
+end

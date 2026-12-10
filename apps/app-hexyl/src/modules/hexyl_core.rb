@@ -536,11 +536,22 @@ module Hexyl
                 if hx_parse_hex_dump__pd_bar is not nothing then
                     set hx_parse_hex_dump__pd_line to text.slice(hx_parse_hex_dump__pd_line, 0, hx_parse_hex_dump__pd_bar)
                 end
+                set hx_parse_hex_dump__pd_compact_colon to no
+                set hx_parse_hex_dump__pd_colon_at to text.index_of(hx_parse_hex_dump__pd_line, ":")
+                if hx_parse_hex_dump__pd_colon_at is not nothing then
+                    set hx_parse_hex_dump__pd_prefix to text.slice(hx_parse_hex_dump__pd_line, 0, hx_parse_hex_dump__pd_colon_at)
+                    if hx_is_hex_text(hx_parse_hex_dump__pd_prefix) is yes and length(hx_parse_hex_dump__pd_prefix) >= 4 then
+                        set hx_parse_hex_dump__pd_remainder to text.trim(text.slice(hx_parse_hex_dump__pd_line, hx_parse_hex_dump__pd_colon_at + 1, length(hx_parse_hex_dump__pd_line) - hx_parse_hex_dump__pd_colon_at - 1))
+                        set hx_parse_hex_dump__pd_line to hx_parse_hex_dump__pd_prefix + " " + hx_parse_hex_dump__pd_remainder
+                        set hx_parse_hex_dump__pd_line to text.trim(hx_parse_hex_dump__pd_line)
+                        set hx_parse_hex_dump__pd_compact_colon to yes
+                    end
+                end
                 set hx_parse_hex_dump__pd_tokens to hx_split_words(hx_parse_hex_dump__pd_line)
                 if length(hx_parse_hex_dump__pd_tokens) > 0 then
                     set hx_parse_hex_dump__pd_first to hx_parse_hex_dump__pd_tokens[0]
                     set hx_parse_hex_dump__pd_offset_text to hx_parse_hex_dump__pd_first
-                    set hx_parse_hex_dump__pd_colon to no
+                    set hx_parse_hex_dump__pd_colon to hx_parse_hex_dump__pd_compact_colon
                     if text.ends_with(hx_parse_hex_dump__pd_offset_text, ":") then
                         set hx_parse_hex_dump__pd_offset_text to text.slice(hx_parse_hex_dump__pd_offset_text, 0, length(hx_parse_hex_dump__pd_offset_text) - 1)
                         set hx_parse_hex_dump__pd_colon to yes
@@ -2358,11 +2369,22 @@ module Hexyl
         if hx_parse_args__pa_options.merge_store is not nothing and hx_parse_args__pa_options.list_bookmarks is yes then
             set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --merge-store or --list-bookmarks, not both")
         end
+        if hx_parse_args__pa_options.list_bookmarks is yes then
+            if hx_parse_args__pa_options.check_store is yes or hx_parse_args__pa_options.repair_store is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--list-bookmarks cannot be combined with store maintenance modes")
+            end
+            if hx_parse_args__pa_options.stats is yes or hx_parse_args__pa_options.json is yes or hx_parse_args__pa_options.reverse is yes or hx_parse_args__pa_options.interactive is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--list-bookmarks cannot be combined with view output modes")
+            end
+            if hx_parse_args__pa_options.bookmark is not nothing or hx_parse_args__pa_options.goto_bookmark is not nothing or hx_parse_args__pa_options.save_session is yes or hx_parse_args__pa_options.restore_session is yes or hx_parse_args__pa_options.hex_input is not nothing then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--list-bookmarks cannot be combined with bookmark, session, or hex-input options")
+            end
+        end
         if length(hx_parse_args__pa_positional) > 1 then
             set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "expected a single file path, got " + to_text(length(hx_parse_args__pa_positional)))
         end
         if length(hx_parse_args__pa_positional) is 0 then
-            if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no and hx_parse_args__pa_options.list_bookmarks is no and hx_parse_args__pa_options.check_store is no and hx_parse_args__pa_options.repair_store is no and hx_parse_args__pa_options.prune_store is no and hx_parse_args__pa_options.hex_input is nothing then
+            if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no and hx_parse_args__pa_options.list_bookmarks is no and hx_parse_args__pa_options.check_store is no and hx_parse_args__pa_options.repair_store is no and hx_parse_args__pa_options.prune_store is no and hx_parse_args__pa_options.merge_store is nothing and hx_parse_args__pa_options.hex_input is nothing then
                 set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "missing FILE argument")
             end
         else
@@ -2370,6 +2392,14 @@ module Hexyl
         end
         if hx_parse_args__pa_options.path is nothing and hx_parse_args__pa_options.hex_input is not nothing then
             set hx_parse_args__pa_options.path to hx_parse_args__pa_options.hex_input
+        end
+        if hx_parse_args__pa_options.merge_store is not nothing and hx_parse_args__pa_options.path is nothing then
+            if hx_parse_args__pa_options.stats is yes or hx_parse_args__pa_options.json is yes or hx_parse_args__pa_options.reverse is yes or hx_parse_args__pa_options.interactive is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--merge-store without FILE cannot be combined with view output modes")
+            end
+            if hx_parse_args__pa_options.bookmark is not nothing or hx_parse_args__pa_options.goto_bookmark is not nothing or hx_parse_args__pa_options.save_session is yes or hx_parse_args__pa_options.restore_session is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--merge-store without FILE cannot be combined with bookmark or session options")
+            end
         end
         set hx_parse_args__pa_options.errors to hx_parse_args__pa_errors
         give back hx_parse_args__pa_options
@@ -2497,6 +2527,16 @@ module Hexyl
         end
         if main_options.prune_store is yes then
             hx_prune_store(main_options)
+            give back nothing
+        end
+        if main_options.merge_store is not nothing and main_options.path is nothing then
+            set main_store_state to hx_initial_state(main_options, [])
+            set main_store_merged to hx_merge_store(main_store_state, main_options.merge_store)
+            if main_store_merged.ok is no then
+                console.error("Error: " + hx_sanitize(main_store_merged.message))
+                give back nothing
+            end
+            say hx_sanitize(main_store_merged.message)
             give back nothing
         end
         set main_loaded to hx_load_file(main_options.path)

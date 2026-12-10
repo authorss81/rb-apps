@@ -1,0 +1,150 @@
+// app-hexyl slice 3 completion tests: compact hex-dump offsets, full CLI
+// conflict coverage, store-only merges, normalized compare-and-swap writes,
+// duplicate compaction, and corrupt-source recovery. File-backed cases use
+// unique /tmp paths and remove every artifact afterwards.
+
+test "hexyl harden: compact colon offsets decode as offsets, not bytes"
+    import hexyl_core as hx
+    set compact to hx.hx_parse_hex_dump("00000000:41424344\n")
+    expect compact.ok to be yes
+    expect compact.data to be [65, 66, 67, 68]
+    expect compact.lines to be 1
+    expect compact.skipped to be 0
+    set short to hx.hx_parse_hex_dump("0000:AB CD\n")
+    expect short.ok to be yes
+    expect short.data to be [171, 205]
+    set upper to hx.hx_parse_hex_dump("0000000F:AB CD  |...|\n")
+    expect upper.ok to be yes
+    expect upper.data to be [171, 205]
+    set pattern to hx.hx_parse_hex_dump("41:42\n")
+    expect pattern.ok to be yes
+    expect pattern.data to be [65, 66]
+end
+test "hexyl harden: list-bookmarks rejects conflicting modes once"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--list-bookmarks"]).errors) to be 0
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--store=/tmp/l.json"]).errors) to be 0
+    expect length(hx.hx_parse_args(["--list-bookmarks", "f"]).errors) to be 0
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--check-store"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--repair-store"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--prune-store"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--stats", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--json", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--reverse", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--interactive", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--from-hex=/tmp/d"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--bookmark=x", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--restore-session", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--list-bookmarks", "--merge-store=/tmp/m.json"]).errors) to be 1
+end
+test "hexyl harden: merge-store without FILE is a valid store-only operation"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set leftPath to "/tmp/app-hexyl-harden-merge-left.json"
+    set rightPath to "/tmp/app-hexyl-harden-merge-right.json"
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+    set left to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 1, 1).store
+    expect store.hs_store_write(leftPath, left).ok to be yes
+    set right to store.hs_bookmark_set(store.hs_default(), "/tmp/b", "y", 2, 2).store
+    expect store.hs_store_write(rightPath, right).ok to be yes
+    set options to hx.hx_parse_args(["--merge-store=" + rightPath, "--store=" + leftPath])
+    expect options.errors to be []
+    expect options.path is nothing to be yes
+    set state to hx.hx_initial_state(options, [])
+    set merged to hx.hx_merge_store(state, options.merge_store)
+    expect merged.ok to be yes
+    expect text.contains(merged.message, "2 bookmark(s)") to be yes
+    set after to store.hs_store_read(leftPath)
+    expect store.hs_bookmark_get(after.store, "/tmp/a", "x") to be 1
+    expect store.hs_bookmark_get(after.store, "/tmp/b", "y") to be 2
+    expect length(hx.hx_parse_args(["--merge-store=" + rightPath, "--stats"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--merge-store=" + rightPath, "--json"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--merge-store=" + rightPath, "--reverse"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--merge-store=" + rightPath, "--interactive"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--merge-store=" + rightPath, "--bookmark=x"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--merge-store=" + rightPath, "--save-session"]).errors) to be 1
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+end
+test "hexyl harden: merge-store leaves the destination alone on a corrupt source"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set destPath to "/tmp/app-hexyl-harden-merge-dest.json"
+    set badPath to "/tmp/app-hexyl-harden-merge-bad.json"
+    store.hs_store_delete(destPath)
+    store.hs_store_delete(badPath)
+    set dest to store.hs_bookmark_set(store.hs_default(), "/tmp/keep", "keep", 4, 1).store
+    expect store.hs_store_write(destPath, dest).ok to be yes
+    files.write(badPath, "{not a store")
+    set options to hx.hx_default_options()
+    set options.store_file to destPath
+    set state to hx.hx_initial_state(options, [])
+    set out to hx.hx_merge_store(state, badPath)
+    expect out.ok to be no
+    expect text.contains(out.message, "cannot read") to be yes
+    set after to store.hs_store_read(destPath)
+    expect after.ok to be yes
+    expect store.hs_bookmark_get(after.store, "/tmp/keep", "keep") to be 4
+    store.hs_store_delete(destPath)
+    store.hs_store_delete(badPath)
+end
+test "hexyl harden: CAS accepts the digest of an equivalent non-compacted store"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-harden-cas-normalize.json"
+    store.hs_store_delete(path)
+    set raw to "{\"version\":1,\"bookmarks\":[{\"path\":\"/tmp/a\",\"name\":\"x\",\"offset\":5,\"updated\":1},{\"path\":\"/tmp/a\",\"name\":\"x\",\"offset\":9,\"updated\":9}],\"views\":[]}"
+    files.write(path, raw)
+    set read to store.hs_store_read(path)
+    expect read.ok to be yes
+    set digest to store.hs_store_digest(read.store)
+    set next to store.hs_bookmark_set(read.store, "/tmp/b", "y", 2, 2).store
+    set written to store.hs_store_write_cas(path, digest, next)
+    expect written.ok to be yes
+    expect written.conflict to be no
+    set after to store.hs_store_read(path)
+    expect after.ok to be yes
+    expect store.hs_bookmark_get(after.store, "/tmp/a", "x") to be 9
+    expect store.hs_bookmark_get(after.store, "/tmp/b", "y") to be 2
+    expect store.hs_store_counts(after.store).bookmarks to be 2
+    store.hs_store_delete(path)
+end
+test "hexyl harden: compacting duplicates keeps the newest bookmark and view"
+    import hexyl_store as store
+    set raw to {version: 1, bookmarks: [{path: "/tmp/a", name: "x", offset: 1, updated: 1}, {path: "/tmp/a", name: "x", offset: 8, updated: 10}], views: [{path: "/tmp/a", offset: 0, width: 8, rows: 2, color: "auto", updated: 1}, {path: "/tmp/a", offset: 16, width: 16, rows: 4, color: "always", updated: 12}]}
+    set compact to store.hs_store_compact(raw)
+    expect store.hs_store_counts(compact).bookmarks to be 1
+    expect store.hs_store_counts(compact).views to be 1
+    expect store.hs_bookmark_get(compact, "/tmp/a", "x") to be 8
+    set view to store.hs_view_get(compact, "/tmp/a")
+    expect view.offset to be 16
+    expect view.width to be 16
+    expect view.color to be "always"
+end
+test "hexyl harden: reading a directory store fails cleanly without a backup"
+    import hexyl_store as store
+    set read to store.hs_store_read("/tmp")
+    expect read.ok to be no
+    expect read.recovered to be yes
+    expect text.contains(read.message, "cannot read") to be yes
+    expect length(read.store.bookmarks) to be 0
+    set deleted to store.hs_store_delete("/tmp/app-hexyl-harden-missing-dir/state.json")
+    expect deleted.ok to be yes
+end
+test "hexyl harden: compact from-hex dumps feed search and statistics"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-harden-dump.txt"
+    files.write(path, "00000000:48656c6c6f\n00000005:21\n")
+    set loaded to hx.hx_load_hex_dump(path)
+    expect loaded.ok to be yes
+    expect loaded.data to be [72, 101, 108, 108, 111, 33]
+    set options to hx.hx_parse_args(["--from-hex=" + path, "--search=ell"])
+    expect options.errors to be []
+    set state to hx.hx_initial_state(options, loaded.data)
+    expect state.size to be 6
+    expect state.offset to be 1
+    expect text.contains(state.message, "found 3 byte(s)") to be yes
+    set stats to hx.hx_stats(state)
+    expect stats.classes.printable to be 6
+    files.delete(path)
+end
