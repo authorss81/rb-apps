@@ -1617,6 +1617,53 @@ module AppGit
         give back {ok: yes, commits: lg_commits, message: ""}
     end
 
+    to rev_list(rvl_repo, rvl_start, rvl_limit)
+        set rvl_start_id to nothing
+        if rvl_start is nothing then
+            set rvl_head to head_commit(rvl_repo)
+            if rvl_head.ok is no then
+                give back {ok: no, ids: [], message: rvl_head.message}
+            end
+            if rvl_head.id is not nothing then
+                set rvl_start_id to rvl_head.id
+            end
+        else
+            set rvl_resolved to resolve_ref(rvl_repo, rvl_start)
+            if rvl_resolved.ok is no then
+                give back {ok: no, ids: [], message: rvl_resolved.message}
+            end
+            set rvl_start_id to rvl_resolved.id
+        end
+        set rvl_ids to []
+        if rvl_start_id is nothing then
+            give back {ok: yes, ids: [], message: ""}
+        end
+        set rvl_stack to [rvl_start_id]
+        set rvl_seen to []
+        while length(rvl_stack) > 0
+            set rvl_id to rvl_stack[length(rvl_stack) - 1]
+            set rvl_stack to take(rvl_stack, length(rvl_stack) - 1)
+            if not (rvl_id is in rvl_seen) then
+                set rvl_seen to push(rvl_seen, rvl_id)
+                set rvl_read to read_commit(rvl_repo, rvl_id)
+                if rvl_read.ok is no then
+                    give back {ok: no, ids: rvl_ids, message: rvl_read.message}
+                end
+                set rvl_ids to push(rvl_ids, rvl_id)
+                if is_number(rvl_limit) and rvl_limit > 0 and length(rvl_ids) >= rvl_limit then
+                    give back {ok: yes, ids: rvl_ids, message: ""}
+                end
+                set rvl_parents to rvl_read.commit.parents
+                set rvl_parent_index to length(rvl_parents) - 1
+                while rvl_parent_index >= 0
+                    set rvl_stack to push(rvl_stack, rvl_parents[rvl_parent_index])
+                    set rvl_parent_index to rvl_parent_index - 1
+                end
+            end
+        end
+        give back {ok: yes, ids: rvl_ids, message: ""}
+    end
+
     to find_entry_by_path(feb_entries, feb_path)
         for each feb_entry in feb_entries
             if feb_entry.path is feb_path then
@@ -1680,6 +1727,112 @@ module AppGit
             set sts_clean to yes
         end
         give back {ok: yes, head: sts_head.id, changed: sort(sts_changed), missing: sort(sts_missing), untracked: sort(sts_untracked), clean: sts_clean, message: ""}
+    end
+
+    // ---- diffs --------------------------------------------------------------
+
+    to diff_tree_id(dti_repo, dti_id)
+        if not is_text(dti_id) or trim(dti_id) is "" then
+            give back {ok: no, id: "", message: "Tree or commit id must be non-empty text."}
+        end
+        set dti_read to read_object(dti_repo, dti_id)
+        if dti_read.ok is no then
+            give back {ok: no, id: "", message: dti_read.message}
+        end
+        if dti_read.obj.type is OBJECT_TREE then
+            give back {ok: yes, id: dti_id, message: ""}
+        end
+        if dti_read.obj.type is OBJECT_COMMIT then
+            give back {ok: yes, id: dti_read.obj.tree, message: ""}
+        end
+        give back {ok: no, id: "", message: "Diff needs a commit or tree: " + dti_id}
+    end
+
+    to diff_flat_entries(dfe_from, dfe_to)
+        set dfe_result to []
+        set dfe_added to 0
+        set dfe_deleted to 0
+        set dfe_modified to 0
+        for each dfe_entry in dfe_to
+            set dfe_old to find_entry_by_path(dfe_from, dfe_entry.path)
+            if dfe_old is nothing then
+                set dfe_result to push(dfe_result, {status: "A", path: dfe_entry.path, old_id: "", new_id: dfe_entry.id, old_mode: "", mode: dfe_entry.mode})
+                set dfe_added to dfe_added + 1
+            else if dfe_old.id is not dfe_entry.id or dfe_old.mode is not dfe_entry.mode then
+                set dfe_result to push(dfe_result, {status: "M", path: dfe_entry.path, old_id: dfe_old.id, new_id: dfe_entry.id, old_mode: dfe_old.mode, mode: dfe_entry.mode})
+                set dfe_modified to dfe_modified + 1
+            end
+        end
+        for each dfe_entry in dfe_from
+            if find_file_by_path(dfe_to, dfe_entry.path) is nothing then
+                set dfe_result to push(dfe_result, {status: "D", path: dfe_entry.path, old_id: dfe_entry.id, new_id: "", old_mode: dfe_entry.mode, mode: ""})
+                set dfe_deleted to dfe_deleted + 1
+            end
+        end
+        give back {ok: yes, entries: sort(dfe_result, "path"), added: dfe_added, deleted: dfe_deleted, modified: dfe_modified, message: ""}
+    end
+
+    to diff_tree_ids(dtt_repo, dtt_from, dtt_to)
+        set dtt_from_entries to []
+        set dtt_from_label to ""
+        if dtt_from is not nothing then
+            set dtt_from_tree to diff_tree_id(dtt_repo, dtt_from)
+            if dtt_from_tree.ok is no then
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: dtt_to, message: dtt_from_tree.message}
+            end
+            set dtt_from_flat to flatten_tree(dtt_repo, dtt_from_tree.id)
+            if dtt_from_flat.ok is no then
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: dtt_to, message: dtt_from_flat.message}
+            end
+            set dtt_from_entries to dtt_from_flat.entries
+            set dtt_from_label to dtt_from
+        end
+        set dtt_to_tree to diff_tree_id(dtt_repo, dtt_to)
+        if dtt_to_tree.ok is no then
+            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: dtt_from_label, to: dtt_to, message: dtt_to_tree.message}
+        end
+        set dtt_to_flat to flatten_tree(dtt_repo, dtt_to_tree.id)
+        if dtt_to_flat.ok is no then
+            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: dtt_from_label, to: dtt_to, message: dtt_to_flat.message}
+        end
+        set dtt_diff to diff_flat_entries(dtt_from_entries, dtt_to_flat.entries)
+        give back {ok: yes, entries: dtt_diff.entries, added: dtt_diff.added, deleted: dtt_diff.deleted, modified: dtt_diff.modified, from: dtt_from_label, to: dtt_to, message: ""}
+    end
+
+    to diff_work_tree(dwt_repo, dwt_base)
+        set dwt_from_entries to []
+        set dwt_from_label to ""
+        set dwt_base_id to dwt_base
+        if dwt_base_id is nothing then
+            set dwt_head to head_commit(dwt_repo)
+            if dwt_head.ok is no then
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: "worktree", message: dwt_head.message}
+            end
+            set dwt_base_id to dwt_head.id
+        end
+        if dwt_base_id is not nothing then
+            set dwt_tree to diff_tree_id(dwt_repo, dwt_base_id)
+            if dwt_tree.ok is no then
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: "worktree", message: dwt_tree.message}
+            end
+            set dwt_flat to flatten_tree(dwt_repo, dwt_tree.id)
+            if dwt_flat.ok is no then
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: "worktree", message: dwt_flat.message}
+            end
+            set dwt_from_entries to dwt_flat.entries
+            set dwt_from_label to dwt_base_id
+        end
+        set dwt_scan to scan_work_tree(dwt_repo.work_tree)
+        if dwt_scan.ok is no then
+            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: dwt_from_label, to: "worktree", message: dwt_scan.message}
+        end
+        set dwt_to_entries to []
+        for each dwt_file in dwt_scan.files
+            set dwt_blob_id to object_id({type: OBJECT_BLOB, content: dwt_file.content})
+            set dwt_to_entries to push(dwt_to_entries, {path: dwt_file.path, id: dwt_blob_id, mode: dwt_file.mode, type: OBJECT_BLOB})
+        end
+        set dwt_diff to diff_flat_entries(dwt_from_entries, dwt_to_entries)
+        give back {ok: yes, entries: dwt_diff.entries, added: dwt_diff.added, deleted: dwt_diff.deleted, modified: dwt_diff.modified, from: dwt_from_label, to: "worktree", message: ""}
     end
 
     // ---- formatting ---------------------------------------------------------
@@ -1766,6 +1919,27 @@ module AppGit
             give back "nothing to commit, working tree clean"
         end
         give back join(fst_lines, "\n")
+    end
+
+    to format_diff(fdf_result, fdf_mode)
+        set fdf_lines to []
+        for each fdf_entry in fdf_result.entries
+            if fdf_mode is "name-only" then
+                set fdf_lines to push(fdf_lines, fdf_entry.path)
+            else if fdf_mode is "name-status" then
+                set fdf_lines to push(fdf_lines, fdf_entry.status + "\t" + fdf_entry.path)
+            else if fdf_entry.status is "A" then
+                set fdf_lines to push(fdf_lines, "added:    " + fdf_entry.path)
+            else if fdf_entry.status is "D" then
+                set fdf_lines to push(fdf_lines, "deleted:  " + fdf_entry.path)
+            else
+                set fdf_lines to push(fdf_lines, "modified: " + fdf_entry.path)
+            end
+        end
+        if length(fdf_lines) is 0 then
+            give back "no differences"
+        end
+        give back join(fdf_lines, "\n")
     end
 
     // ---- portable repository bundles ---------------------------------------
@@ -2230,6 +2404,7 @@ module AppGit
         set ccm_author to DEFAULT_AUTHOR
         set ccm_timestamp to nothing
         set ccm_tree to ""
+        set ccm_staged to no
         set ccm_index to 0
         while ccm_index < length(ccm_args)
             set ccm_token to ccm_args[ccm_index]
@@ -2261,12 +2436,33 @@ module AppGit
                 end
                 set ccm_tree to ccm_args[ccm_index + 1]
                 set ccm_index to ccm_index + 2
+            else if ccm_token is "--staged" or ccm_token is "--index" then
+                set ccm_staged to yes
+                set ccm_index to ccm_index + 1
             else
                 give back command_error("Unknown commit option: " + ccm_token)
             end
         end
         if ccm_message_set is no then
             give back command_error("commit needs -m MESSAGE.")
+        end
+        if ccm_staged is yes and ccm_tree is not "" then
+            give back command_error("commit --staged cannot be combined with --tree.")
+        end
+        if ccm_staged is yes then
+            set ccm_saved_index to read_index(ccm_repo)
+            if ccm_saved_index.ok is no then
+                give back command_error(ccm_saved_index.message)
+            end
+            set ccm_path_entries to []
+            for each ccm_entry in ccm_saved_index.entries
+                set ccm_path_entries to push(ccm_path_entries, {path: ccm_entry.path, id: ccm_entry.id, mode: ccm_entry.mode})
+            end
+            set ccm_staged_tree to write_tree_from_paths(ccm_repo, ccm_path_entries)
+            if ccm_staged_tree.ok is no then
+                give back command_error(ccm_staged_tree.message)
+            end
+            set ccm_tree to ccm_staged_tree.id
         end
         if ccm_tree is "" then
             set ccm_result to commit(ccm_repo, ccm_message, ccm_author, ccm_timestamp)
@@ -2372,9 +2568,106 @@ module AppGit
         give back command_success(join(clg_texts, "\n\n"), no)
     end
 
+    to valid_branch_name(vbn_name)
+        if not is_text(vbn_name) or trim(vbn_name) is "" then
+            give back no
+        end
+        if starts_with(vbn_name, "-") or starts_with(vbn_name, ".") then
+            give back no
+        end
+        if contains(vbn_name, " ") or contains(vbn_name, "\n") or contains(vbn_name, "\t") or contains(vbn_name, "..") then
+            give back no
+        end
+        if ends_with(vbn_name, "/") or contains(vbn_name, "//") then
+            give back no
+        end
+        give back yes
+    end
+
+    to cli_diff(cdf_repo, cdf_args)
+        set cdf_mode to "summary"
+        set cdf_ids to []
+        for each cdf_token in cdf_args
+            if cdf_token is "--name-only" then
+                set cdf_mode to "name-only"
+            else if cdf_token is "--name-status" then
+                set cdf_mode to "name-status"
+            else if starts_with(cdf_token, "-") then
+                give back command_error("Unknown diff option: " + cdf_token)
+            else
+                set cdf_ids to push(cdf_ids, cdf_token)
+            end
+        end
+        if length(cdf_ids) > 2 then
+            give back command_error("diff accepts at most two ids.")
+        end
+        set cdf_result to nothing
+        if length(cdf_ids) is 0 then
+            set cdf_result to diff_work_tree(cdf_repo, nothing)
+        else if length(cdf_ids) is 1 then
+            set cdf_result to diff_work_tree(cdf_repo, cdf_ids[0])
+        else
+            set cdf_result to diff_tree_ids(cdf_repo, cdf_ids[0], cdf_ids[1])
+        end
+        if cdf_result.ok is no then
+            give back command_error(cdf_result.message)
+        end
+        give back command_success(format_diff(cdf_result, cdf_mode), no)
+    end
+
+    to cli_rev_list(crl_repo, crl_args)
+        set crl_count to no
+        set crl_limit to 0
+        set crl_start to nothing
+        set crl_index to 0
+        while crl_index < length(crl_args)
+            set crl_token to crl_args[crl_index]
+            if crl_token is "--count" then
+                set crl_count to yes
+                set crl_index to crl_index + 1
+            else if crl_token is "-n" or crl_token is "--max-count" then
+                if crl_index + 1 >= length(crl_args) then
+                    give back command_error(crl_token + " needs a count.")
+                end
+                set crl_parsed to number_or_nothing(crl_args[crl_index + 1])
+                if crl_parsed is nothing or crl_parsed < 0 or floor(crl_parsed) is not crl_parsed then
+                    give back command_error("rev-list count must be a non-negative whole number.")
+                end
+                set crl_limit to floor(crl_parsed)
+                set crl_index to crl_index + 2
+            else if starts_with(crl_token, "--max-count=") then
+                set crl_parsed to number_or_nothing(text.slice(crl_token, length("--max-count="), length(crl_token) - length("--max-count=")))
+                if crl_parsed is nothing or crl_parsed < 0 or floor(crl_parsed) is not crl_parsed then
+                    give back command_error("rev-list count must be a non-negative whole number.")
+                end
+                set crl_limit to floor(crl_parsed)
+                set crl_index to crl_index + 1
+            else if starts_with(crl_token, "-") then
+                give back command_error("Unknown rev-list option: " + crl_token)
+            else if crl_start is nothing then
+                set crl_start to crl_token
+                set crl_index to crl_index + 1
+            else
+                give back command_error("rev-list accepts one starting id.")
+            end
+        end
+        set crl_result to rev_list(crl_repo, crl_start, crl_limit)
+        if crl_result.ok is no then
+            give back command_error(crl_result.message)
+        end
+        if crl_count is yes then
+            give back command_success(to_text(length(crl_result.ids)), no)
+        end
+        if length(crl_result.ids) is 0 then
+            give back command_success("", no)
+        end
+        give back command_success(join(crl_result.ids, "\n"), no)
+    end
+
     to cli_checkout(cck_repo, cck_args)
         set cck_id to ""
         set cck_target to ""
+        set cck_new_branch to ""
         set cck_index to 0
         while cck_index < length(cck_args)
             set cck_token to cck_args[cck_index]
@@ -2383,6 +2676,12 @@ module AppGit
                     give back command_error(cck_token + " needs a directory.")
                 end
                 set cck_target to cck_args[cck_index + 1]
+                set cck_index to cck_index + 2
+            else if cck_token is "-b" or cck_token is "--branch" then
+                if cck_index + 1 >= length(cck_args) then
+                    give back command_error(cck_token + " needs a branch name.")
+                end
+                set cck_new_branch to cck_args[cck_index + 1]
                 set cck_index to cck_index + 2
             else if starts_with(cck_token, "-") then
                 give back command_error("Unknown checkout option: " + cck_token)
@@ -2393,14 +2692,78 @@ module AppGit
                 give back command_error("checkout accepts one commit or tree id.")
             end
         end
-        if cck_id is "" then
-            give back command_error("checkout needs a commit or tree id.")
+        if cck_new_branch is "" and cck_id is "" then
+            give back command_error("checkout needs a commit, tree or branch.")
         end
-        set cck_result to checkout(cck_repo, cck_id, cck_target)
+        set cck_attach to ""
+        set cck_resolved_id to cck_id
+        if cck_new_branch is not "" then
+            if valid_branch_name(cck_new_branch) is no then
+                give back command_error("Invalid branch name: " + cck_new_branch)
+            end
+            set cck_existing to ref_get(cck_repo, "refs/heads/" + cck_new_branch)
+            if cck_existing.ok is no then
+                give back command_error(cck_existing.message)
+            end
+            if cck_existing.id is not nothing then
+                give back command_error("Branch already exists: " + cck_new_branch)
+            end
+            set cck_start_id to nothing
+            if cck_id is "" then
+                set cck_head to head_commit(cck_repo)
+                if cck_head.ok is no then
+                    give back command_error(cck_head.message)
+                end
+                set cck_start_id to cck_head.id
+            else
+                set cck_start to resolve_ref(cck_repo, cck_id)
+                if cck_start.ok is no then
+                    give back command_error(cck_start.message)
+                end
+                set cck_start_id to cck_start.id
+            end
+            if cck_start_id is nothing then
+                give back command_error("Cannot create a branch before the first commit.")
+            end
+            set cck_created to ref_set(cck_repo, "refs/heads/" + cck_new_branch, cck_start_id)
+            if cck_created.ok is no then
+                give back command_error(cck_created.message)
+            end
+            set cck_attach to "refs/heads/" + cck_new_branch
+            set cck_resolved_id to cck_start_id
+        else
+            if not object_exists(cck_repo, cck_id) then
+                set cck_resolved to resolve_ref(cck_repo, cck_id)
+                if cck_resolved.ok is no then
+                    give back command_error(cck_resolved.message)
+                end
+                if cck_resolved.id is nothing then
+                    give back command_error("Ref has no commit: " + cck_id)
+                end
+                set cck_resolved_id to cck_resolved.id
+                if starts_with(cck_resolved.name, "refs/heads/") then
+                    set cck_attach to cck_resolved.name
+                end
+            end
+        end
+        set cck_previous_head to head_ref(cck_repo)
+        if cck_attach is not "" then
+            set cck_switched to set_head(cck_repo, cck_attach)
+            if cck_switched.ok is no then
+                give back command_error(cck_switched.message)
+            end
+        end
+        set cck_result to checkout(cck_repo, cck_resolved_id, cck_target)
         if cck_result.ok is no then
+            if cck_attach is not "" then
+                set_head(cck_repo, cck_previous_head)
+                if cck_new_branch is not "" then
+                    ref_delete(cck_repo, cck_attach)
+                end
+            end
             give back command_error(cck_result.message)
         end
-        give back command_success("Checked out " + short_id(cck_id) + " (" + to_text(cck_result.files) + " files) into " + cck_result.target + ".", yes)
+        give back command_success("Checked out " + short_id(cck_resolved_id) + " (" + to_text(cck_result.files) + " files) into " + cck_result.target + ".", yes)
     end
 
     to cli_status(cst_repo, cst_args)
@@ -3082,22 +3445,6 @@ module AppGit
             set crf_lines to push(crf_lines, crf_ref.id + " " + crf_ref.name)
         end
         give back command_success(join(crf_lines, "\n"), no)
-    end
-
-    to valid_branch_name(vbn_name)
-        if not is_text(vbn_name) or trim(vbn_name) is "" then
-            give back no
-        end
-        if starts_with(vbn_name, "-") or starts_with(vbn_name, ".") then
-            give back no
-        end
-        if contains(vbn_name, " ") or contains(vbn_name, "\n") or contains(vbn_name, "\t") or contains(vbn_name, "..") then
-            give back no
-        end
-        if ends_with(vbn_name, "/") or contains(vbn_name, "//") then
-            give back no
-        end
-        give back yes
     end
 
     to cli_branch(cbr_repo, cbr_args)
