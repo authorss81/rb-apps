@@ -42,8 +42,15 @@ given. Builds are incremental when caching is enabled.
   sources, or report an empty build as success (default).
 - `--safe` / `--unsafe`: escape raw HTML and block non-web URL schemes, or
   restore raw rendering (default).
-- `--dry-run`: report the work without writing outputs or the cache.
+- `--dry-run`: report the work without writing outputs or the cache, including
+  how many stale outputs `--prune` would remove.
 - `--report-json`: print the build result as JSON.
+
+The cache and lock files are part of the build's reserved path set. A build
+fails before writing anything when `--cache-file` or `--lock-file` would
+overwrite a Markdown source or a planned HTML output, and when the lock path is
+the cache path itself. A cache path that is a directory is also rejected up
+front.
 
 Builds map each source to one output path. If two sources would write the same
 output (for example `a.md` and `a.markdown`, or nested files under `--flat`),
@@ -64,8 +71,9 @@ failure and keeps processing the remaining sources.
 - `--ids` / `--no-ids`: add deterministic heading anchors (default on).
 - `--safe` / `--sanitize`: escape raw HTML blocks and inline HTML, and replace
   `javascript:`, `data:`, `vbscript:` and `file:` destinations with `#`.
-- `--max-bytes`: reject a rendered source larger than the given byte limit
-  (default 16 MiB).
+- `--max-bytes`: reject a rendered source or a saved document larger than the
+  given byte limit (default 16 MiB). `doc-save` also uses it to bound
+  `--text-file` before reading.
 - `--text`, `--text-file`: document content for `doc-save`.
 - `--expected`: compare-and-swap hash for `doc-save`.
 - `--backup`: keep a `*.bak` copy when saving a document.
@@ -116,7 +124,9 @@ alive or whose epoch has expired.
 Documents and caches are written through temporary files and atomic renames.
 Cache payloads are sealed with a checksum; corrupt caches can be backed up,
 recovered from `*.bak`, quarantined as `*.corrupt`, or repaired. Locks record a
-PID, session and epoch, and stale locks are reclaimed automatically.
+PID, session and epoch, and stale locks are reclaimed automatically. When a PID
+is reused, a lock with an expired epoch is reclaimed even if the session string
+differs; a fresh live session still blocks a competing acquire.
 `clean` removes the cache, its backup and quarantine files, temporary write
 siblings, and the derived lock, including timestamped `*.corrupt.*` and
 `*.tmp.*` artifacts left by earlier interrupted runs. `cache-status` and

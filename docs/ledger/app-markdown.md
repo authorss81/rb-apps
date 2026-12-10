@@ -97,3 +97,21 @@
   render byte limits, automatic rebuilding of deleted or tampered cached
   outputs, cache recovery from a corrupt primary, and tolerant cache loading
   that drops malformed records while rejecting tampered seals.
+
+## Slice 3 resilience additions
+
+- Builds now reserve their cache and lock paths. A build fails before any write
+  when `--cache-file` or `--lock-file` would overwrite a source or a planned
+  output, when the lock path equals the cache path, or when the cache path is a
+  directory.
+- Dry-run pruning now reports how many stale outputs `--prune` would remove
+  while leaving both outputs and the cache untouched.
+- Document saves enforce the configurable byte limit before writing or creating
+  a backup, and `doc-save --max-bytes` also bounds `--text-file` reads. Limited
+  checked and backup save helpers are available at the store level.
+- An expired lock owned by the current PID is reclaimed even when the recorded
+  session differs, while a fresh live same-PID session still blocks competing
+  acquisition.
+- Slice 3 resilience tests cover cache/lock path collisions, cache-directory
+  rejection, expired same-PID lock reclamation, document save byte limits, and
+  dry-run prune reporting.

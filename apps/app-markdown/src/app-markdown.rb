@@ -3016,7 +3016,15 @@ module AppMarkdown
                     end
                     if acm_include is yes then
                         set acm_full to to_text(path.join(acm_current.path, acm_name))
-                        if acm_skip is not "" and MarkdownStore.path_within(acm_full, acm_skip) is yes then
+                        set acm_skip_hit to no
+                        if acm_skip is not "" then
+                            if MarkdownStore.paths_equal(acm_skip, acm_root) is no then
+                                if MarkdownStore.path_within(acm_full, acm_skip) is yes then
+                                    set acm_skip_hit to yes
+                                end
+                            end
+                        end
+                        if acm_skip_hit is yes then
                             set acm_skipped to acm_skipped + 1
                         else if MarkdownStore.path_is_directory(acm_full) is yes then
                             if acm_current.depth < acm_max_depth then
@@ -3208,6 +3216,27 @@ module AppMarkdown
         if length(abe_collision_paths) > 0 and abe_lenient_on is no then
             give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Output collision: multiple sources map to " + abe_collision_paths[0] + ".", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
         end
+        if abe_cache_on is yes then
+            if MarkdownStore.path_is_directory(abe_cache_path) is yes then
+                give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Cache path is a directory: " + abe_cache_path + ". Choose a different --cache-file.", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
+            end
+            set abe_cache_conflict to ""
+            for each abe_plan in abe_planned
+                if MarkdownStore.paths_equal(abe_cache_path, abe_plan.output) is yes then
+                    set abe_cache_conflict to abe_plan.output
+                end
+            end
+            if abe_cache_conflict is "" then
+                for each abe_file in abe_files
+                    if MarkdownStore.paths_equal(abe_cache_path, abe_file) is yes then
+                        set abe_cache_conflict to abe_file
+                    end
+                end
+            end
+            if abe_cache_conflict is not "" then
+                give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Cache path collides with " + abe_cache_conflict + ". Choose a different --cache-file.", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
+            end
+        end
         set abe_missing_dirs to []
         if abe_lenient_on is no and abe_dry_run is no then
             for each abe_plan in abe_planned
@@ -3329,7 +3358,7 @@ module AppMarkdown
         if abe_abort is not "" then
             give back {ok: no, built: abe_built, skipped: abe_skipped, removed: 0, errors: abe_errors, message: abe_abort, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
         end
-        if abe_cache_on is yes and abe_prune_on is yes and abe_dry_run is no then
+        if abe_cache_on is yes and abe_prune_on is yes then
             set abe_output_root to abe_output
             if abe_source_is_dir is no then
                 set abe_output_root to to_text(path.parent(abe_output))
@@ -3342,7 +3371,7 @@ module AppMarkdown
                 else
                     set abe_entry_output to MarkdownStore.field_get(abe_entry, "output").value
                     if is_text(abe_entry_output) is yes and MarkdownStore.path_within(abe_entry_output, abe_output_root) is yes then
-                        if files.exists(abe_entry_output) is yes then
+                        if abe_dry_run is no and files.exists(abe_entry_output) is yes then
                             MarkdownStore.remove_quiet(abe_entry_output)
                         end
                     end
@@ -3364,7 +3393,7 @@ module AppMarkdown
         end
         set abe_message to "Built " + to_text(abe_built) + " file(s), skipped " + to_text(abe_skipped) + ", removed " + to_text(abe_removed) + "."
         if abe_dry_run is yes then
-            set abe_message to "Would build " + to_text(abe_built) + " file(s), skipped " + to_text(abe_skipped) + ", removed 0."
+            set abe_message to "Would build " + to_text(abe_built) + " file(s), skipped " + to_text(abe_skipped) + ", removed " + to_text(abe_removed) + "."
         end
         if length(abe_errors) > 0 then
             set abe_message to abe_message + " " + to_text(length(abe_errors)) + " error(s)."
@@ -3388,6 +3417,34 @@ module AppMarkdown
         set amb_lock_path to option_text(amb_options, ["lock_file"], "")
         if amb_lock_path is "" then
             set amb_lock_path to amb_cache_path + ".lock"
+        end
+        if MarkdownStore.paths_equal(amb_lock_path, amb_cache_path) is yes then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Lock path must differ from the cache path: " + amb_lock_path, cache_path: amb_cache_path, lock_path: amb_lock_path, cache_status: "invalid"}
+        end
+        if files.exists(amb_source) is yes then
+            set amb_guard_files to []
+            if amb_source_is_dir is yes then
+                set amb_guard_hidden to option_bool(amb_options, ["include_hidden", "hidden"], no)
+                set amb_guard_depth to option_number(amb_options, ["max_depth"], 64)
+                set amb_guard_files to collect_markdown(amb_source, amb_output, amb_guard_hidden, amb_guard_depth)
+            else
+                set amb_guard_files to [amb_source]
+            end
+            set amb_guard_flat to option_bool(amb_options, ["flat"], no)
+            for each amb_guard_file in amb_guard_files
+                if MarkdownStore.paths_equal(amb_lock_path, amb_guard_file) is yes then
+                    give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Lock path must differ from a source file: " + amb_guard_file, cache_path: amb_cache_path, lock_path: amb_lock_path, cache_status: "invalid"}
+                end
+                set amb_guard_rel to relative_to(amb_guard_file, amb_source)
+                set amb_guard_name to html_name(amb_guard_rel, amb_guard_flat)
+                set amb_guard_output to amb_output
+                if amb_source_is_dir is yes then
+                    set amb_guard_output to to_text(path.join(amb_output, amb_guard_name))
+                end
+                if MarkdownStore.paths_equal(amb_lock_path, amb_guard_output) is yes then
+                    give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Lock path must differ from a build output: " + amb_guard_output, cache_path: amb_cache_path, lock_path: amb_lock_path, cache_status: "invalid"}
+                end
+            end
         end
         set amb_pid to MarkdownStore.current_pid(0)
         set amb_session to to_text(amb_pid) + "-" + to_text(time.now().seconds) + "-" + to_text(time.now().nanoseconds)
@@ -3833,26 +3890,35 @@ module AppMarkdown
             end
             set arc_content to option_text(arc_parsed.options, ["content", "text"], "")
             set arc_text_file to option_text(arc_parsed.options, ["text_file"], "")
+            set arc_save_limit to option_number(arc_parsed.options, ["max_bytes"], MARKDOWN_MAX_BYTES)
+            set arc_content_set to option_bool(arc_parsed.options, ["content_set"], no)
+            if arc_text_file is not "" and arc_content_set is yes then
+                give back cli_error("doc-save accepts --text or --text-file, not both.")
+            end
             if arc_text_file is not "" then
-                set arc_source_read to MarkdownStore.read_regular(arc_text_file, MARKDOWN_MAX_BYTES)
+                set arc_read_limit to MARKDOWN_MAX_BYTES
+                if arc_save_limit > 0 then
+                    set arc_read_limit to arc_save_limit
+                end
+                set arc_source_read to MarkdownStore.read_regular(arc_text_file, arc_read_limit)
                 if arc_source_read.ok is no then
                     give back cli_error("doc-save cannot read --text-file: " + arc_source_read.error)
                 end
                 set arc_content to arc_source_read.text
             end
-            if arc_text_file is "" and option_bool(arc_parsed.options, ["content_set"], no) is no then
+            if arc_text_file is "" and arc_content_set is no then
                 give back cli_error("doc-save needs --text or --text-file.")
             end
             set arc_expected to option_text(arc_parsed.options, ["expected"], "")
             set arc_backup_on to option_bool(arc_parsed.options, ["backup"], no)
             if arc_expected is not "" and arc_backup_on is yes then
-                set arc_saved to MarkdownStore.save_document_checked_with_backup(arc_parsed.positionals[0], arc_content, arc_expected)
+                set arc_saved to MarkdownStore.save_document_checked_with_backup_limited(arc_parsed.positionals[0], arc_content, arc_expected, arc_save_limit)
             else if arc_expected is not "" then
-                set arc_saved to MarkdownStore.save_document_checked(arc_parsed.positionals[0], arc_content, arc_expected)
+                set arc_saved to MarkdownStore.save_document_checked_limited(arc_parsed.positionals[0], arc_content, arc_expected, arc_save_limit)
             else if arc_backup_on is yes then
-                set arc_saved to MarkdownStore.save_document_with_backup(arc_parsed.positionals[0], arc_content)
+                set arc_saved to MarkdownStore.save_document_with_backup_limited(arc_parsed.positionals[0], arc_content, arc_save_limit)
             else
-                set arc_saved to MarkdownStore.save_document(arc_parsed.positionals[0], arc_content)
+                set arc_saved to MarkdownStore.save_document_limited(arc_parsed.positionals[0], arc_content, arc_save_limit)
             end
             if arc_saved.ok is no then
                 give back cli_error(arc_saved.error)

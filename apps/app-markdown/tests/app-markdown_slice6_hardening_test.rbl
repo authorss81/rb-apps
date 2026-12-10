@@ -1,0 +1,146 @@
+// app-markdown Slice 6 hardening tests.
+//
+// Focused edge-case coverage for CLI ambiguity, path validation, and
+// machine-readable diagnostics. All artifacts are created under tests/fixtures
+// and removed so repeated runs stay deterministic.
+test "doc-save rejects ambiguous text sources and missing text-file"
+    import AppMarkdown
+    set s6a_doc to "tests/fixtures/.slice6-doc.md"
+    set s6a_text to "tests/fixtures/.slice6-text.md"
+    for each s6a_candidate in [s6a_doc, s6a_doc + ".bak", s6a_text]
+        if files.exists(s6a_candidate) then
+            files.delete(s6a_candidate)
+        end
+    end
+    files.write(s6a_doc, "original\n")
+    files.write(s6a_text, "from-file\n")
+
+    set s6a_both to AppMarkdown.run_command(["doc-save", s6a_doc, "--text=from-inline", "--text-file=" + s6a_text])
+    expect s6a_both.ok to be no
+    expect contains(s6a_both.message, "not both") to be yes
+    expect files.read(s6a_doc) to be "original\n"
+
+    set s6a_missing to AppMarkdown.run_command(["doc-save", s6a_doc, "--text-file=tests/fixtures/.slice6-nope.md"])
+    expect s6a_missing.ok to be no
+    expect contains(s6a_missing.message, "cannot read --text-file") to be yes
+    expect files.read(s6a_doc) to be "original\n"
+
+    set s6a_none to AppMarkdown.run_command(["doc-save", s6a_doc])
+    expect s6a_none.ok to be no
+    expect contains(s6a_none.message, "needs --text or --text-file") to be yes
+
+    for each s6a_candidate in [s6a_doc, s6a_doc + ".bak", s6a_text]
+        if files.exists(s6a_candidate) then
+            files.delete(s6a_candidate)
+        end
+    end
+end
+
+test "cache-status and cache-verify report JSON for missing caches"
+    import AppMarkdown
+    set s6b_cache to "tests/fixtures/.slice6-missing-cache.json"
+    for each s6b_candidate in [s6b_cache, s6b_cache + ".bak", s6b_cache + ".corrupt"]
+        if files.exists(s6b_candidate) then
+            files.delete(s6b_candidate)
+        end
+    end
+
+    set s6b_status to AppMarkdown.run_command(["cache-status", "--cache-file=" + s6b_cache, "--report-json"])
+    expect s6b_status.ok to be yes
+    set s6b_status_json to json.parse(s6b_status.output)
+    expect s6b_status_json.status to be "missing"
+    expect s6b_status_json.entries to be 0
+    expect s6b_status_json.backup_exists to be no
+
+    set s6b_verify to AppMarkdown.run_command(["cache-verify", "--cache-file=" + s6b_cache, "--report-json"])
+    expect s6b_verify.ok to be yes
+    set s6b_verify_json to json.parse(s6b_verify.output)
+    expect s6b_verify_json.ok to be no
+    expect s6b_verify_json.healthy to be no
+    expect s6b_verify_json.checked to be 0
+
+    set s6b_verify_plain to AppMarkdown.run_command(["cache-verify", "--cache-file=" + s6b_cache])
+    expect s6b_verify_plain.ok to be yes
+    expect contains(s6b_verify_plain.output, "No cache to verify") to be yes
+
+    for each s6b_candidate in [s6b_cache, s6b_cache + ".bak", s6b_cache + ".corrupt"]
+        if files.exists(s6b_candidate) then
+            files.delete(s6b_candidate)
+        end
+    end
+end
+
+test "render and build reject missing inputs and invalid limits cleanly"
+    import AppMarkdown
+    set s6c_source to "tests/fixtures/.slice6-missing.md"
+    set s6c_out to "tests/fixtures/slice5-output"
+    set s6c_doc to s6c_out + "/slice6-ok.md"
+    set s6c_html to s6c_out + "/slice6-ok.html"
+    set s6c_cache to s6c_out + "/.slice6.cache.json"
+    for each s6c_candidate in [s6c_source, s6c_doc, s6c_html, s6c_cache, s6c_cache + ".bak", s6c_cache + ".corrupt", s6c_cache + ".lock"]
+        if files.exists(s6c_candidate) then
+            files.delete(s6c_candidate)
+        end
+    end
+
+    set s6c_render_missing to AppMarkdown.run_command(["render", s6c_source])
+    expect s6c_render_missing.ok to be no
+    expect contains(s6c_render_missing.message, "document not found") to be yes
+
+    set s6c_build_missing to AppMarkdown.run_command(["build", "--source=" + s6c_source, "--output=" + s6c_out])
+    expect s6c_build_missing.ok to be no
+    expect contains(s6c_build_missing.message, "Source not found") to be yes
+
+    set s6c_bad_files to AppMarkdown.run_command(["build", "--source=" + s6c_out, "--output=" + s6c_out, "--max-files=0"])
+    expect s6c_bad_files.ok to be no
+    expect contains(s6c_bad_files.message, "positive number") to be yes
+
+    files.write(s6c_doc, "# ok\n")
+    set s6c_built to AppMarkdown.run_command(["build", "--source=" + s6c_out, "--output=" + s6c_out, "--cache-file=" + s6c_cache, "--no-cache"])
+    expect s6c_built.ok to be yes
+    expect files.exists(s6c_html) to be yes
+    expect files.read(s6c_html) to be "<h1>ok</h1>"
+
+    for each s6c_candidate in [s6c_source, s6c_doc, s6c_html, s6c_cache, s6c_cache + ".bak", s6c_cache + ".corrupt", s6c_cache + ".lock"]
+        if files.exists(s6c_candidate) then
+            files.delete(s6c_candidate)
+        end
+    end
+end
+
+test "lock and doc maintenance commands validate missing paths safely"
+    import AppMarkdown
+    set s6d_lock to "tests/fixtures/.slice6.lock"
+    set s6d_doc to "tests/fixtures/.slice6-missing-doc.md"
+    for each s6d_candidate in [s6d_lock, s6d_doc, s6d_doc + ".bak"]
+        if files.exists(s6d_candidate) then
+            files.delete(s6d_candidate)
+        end
+    end
+
+    set s6d_status to AppMarkdown.run_command(["lock-status", "--lock-file=" + s6d_lock])
+    expect s6d_status.ok to be yes
+    expect contains(s6d_status.output, "Lock free") to be yes
+
+    set s6d_refresh to AppMarkdown.run_command(["lock-refresh", "--lock-file=" + s6d_lock])
+    expect s6d_refresh.ok to be no
+    expect contains(s6d_refresh.message, "lock not found") to be yes
+
+    set s6d_release to AppMarkdown.run_command(["lock-release", "--lock-file=" + s6d_lock])
+    expect s6d_release.ok to be yes
+    expect contains(s6d_release.output, "No lock to release") to be yes
+
+    set s6d_restore to AppMarkdown.run_command(["doc-restore", s6d_doc])
+    expect s6d_restore.ok to be no
+    expect contains(s6d_restore.message, "no backup found") to be yes
+
+    set s6d_recover to AppMarkdown.run_command(["doc-recover", s6d_doc])
+    expect s6d_recover.ok to be no
+    expect contains(s6d_recover.message, "document not found") to be yes
+
+    for each s6d_candidate in [s6d_lock, s6d_doc, s6d_doc + ".bak"]
+        if files.exists(s6d_candidate) then
+            files.delete(s6d_candidate)
+        end
+    end
+end

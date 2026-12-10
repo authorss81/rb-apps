@@ -1,0 +1,170 @@
+test "build refuses cache and lock paths that collide with sources or outputs"
+    import AppMarkdown
+    import MarkdownStore
+    set rr_source to "tests/fixtures/slice5-cache-source"
+    set rr_output to "tests/fixtures/slice5-output"
+    set rr_doc to rr_source + "/resilience.md"
+    set rr_out to rr_output + "/resilience.html"
+    set rr_cache to rr_output + "/.resilience-cache.json"
+    set rr_cache_two to rr_output + "/.resilience-cache-two.json"
+    set rr_lock to rr_output + "/.resilience.lock"
+    set rr_doc_backup to rr_doc + ".bak"
+    set rr_doc_corrupt to rr_doc + ".corrupt"
+    set rr_artifacts to [rr_doc, rr_doc_backup, rr_doc_corrupt, rr_out, rr_cache, rr_cache + ".bak", rr_cache + ".corrupt", rr_cache_two, rr_cache_two + ".bak", rr_cache_two + ".corrupt", rr_lock]
+    for each rr_candidate in rr_artifacts
+        if files.exists(rr_candidate) then
+            files.delete(rr_candidate)
+        end
+    end
+    files.write(rr_doc, "# Resilience\n")
+    set rr_output_collision to AppMarkdown.build({source: rr_source, output: rr_output, cache: yes, cache_file: rr_out})
+    expect rr_output_collision.ok to be no
+    expect contains(rr_output_collision.message, "Cache path collides") to be yes
+    expect files.exists(rr_out) to be no
+    set rr_source_collision to AppMarkdown.build({source: rr_source, output: rr_output, cache: yes, cache_file: rr_doc})
+    expect rr_source_collision.ok to be no
+    expect contains(rr_source_collision.message, "Cache path collides") to be yes
+    expect files.read(rr_doc) to be "# Resilience\n"
+    set rr_directory_collision to AppMarkdown.build({source: rr_source, output: rr_output, cache: yes, cache_file: rr_output})
+    expect rr_directory_collision.ok to be no
+    expect contains(rr_directory_collision.message, "Cache path is a directory") to be yes
+    set rr_lock_source to AppMarkdown.build({source: rr_source, output: rr_output, cache: yes, cache_file: rr_cache, lock: yes, lock_file: rr_doc})
+    expect rr_lock_source.ok to be no
+    expect contains(rr_lock_source.message, "Lock path must differ from a source file") to be yes
+    expect files.read(rr_doc) to be "# Resilience\n"
+    set rr_lock_output to AppMarkdown.build({source: rr_source, output: rr_output, cache: yes, cache_file: rr_cache, lock: yes, lock_file: rr_out})
+    expect rr_lock_output.ok to be no
+    expect contains(rr_lock_output.message, "Lock path must differ from a build output") to be yes
+    expect files.exists(rr_out) to be no
+    set rr_lock_cache to AppMarkdown.build({source: rr_source, output: rr_output, cache: yes, cache_file: rr_cache_two, lock: yes, lock_file: rr_cache_two})
+    expect rr_lock_cache.ok to be no
+    expect contains(rr_lock_cache.message, "Lock path must differ from the cache path") to be yes
+    expect files.exists(rr_cache_two) to be no
+    set rr_built to AppMarkdown.build({source: rr_source, output: rr_output, cache: yes, cache_file: rr_cache, lock: yes, lock_file: rr_lock})
+    expect rr_built.ok to be yes
+    expect rr_built.built to be 1
+    expect rr_built.skipped to be 0
+    expect files.exists(rr_out) to be yes
+    expect files.read(rr_out) to be "<h1>Resilience</h1>"
+    expect files.exists(rr_doc) to be yes
+    expect files.exists(rr_lock) to be no
+    for each rr_candidate in rr_artifacts
+        if files.exists(rr_candidate) then
+            files.delete(rr_candidate)
+        end
+    end
+end
+
+test "expired same-pid locks are reclaimed but fresh sessions still block"
+    import AppMarkdown
+    import MarkdownStore
+    set rl_lock to "tests/fixtures/.slice3-resilience.lock"
+    if files.exists(rl_lock) then
+        files.delete(rl_lock)
+    end
+    set rl_pid to MarkdownStore.current_pid(0)
+    files.write(rl_lock, json.stringify({app: "app-markdown", pid: rl_pid, session: "expired", epoch: time.now().seconds - 3600}) + "\n")
+    expect MarkdownStore.lock_status(rl_lock).stale to be yes
+    set rl_reclaimed to MarkdownStore.acquire_lock(rl_lock, rl_pid, "fresh")
+    expect rl_reclaimed.ok to be yes
+    expect rl_reclaimed.stale to be yes
+    expect MarkdownStore.release_lock_token(rl_lock, rl_pid, "fresh").ok to be yes
+    files.write(rl_lock, json.stringify({app: "app-markdown", pid: rl_pid, session: "active", epoch: time.now().seconds}) + "\n")
+    set rl_blocked to MarkdownStore.acquire_lock(rl_lock, rl_pid, "other")
+    expect rl_blocked.ok to be no
+    expect contains(rl_blocked.error, "already") to be yes
+    expect MarkdownStore.release_lock_token(rl_lock, rl_pid, "active").ok to be yes
+    if files.exists(rl_lock) then
+        files.delete(rl_lock)
+    end
+end
+
+test "document saves enforce byte limits before writing or backing up"
+    import AppMarkdown
+    import MarkdownStore
+    set rs_doc to "tests/fixtures/.slice3-resilience-limit.md"
+    set rs_backup to rs_doc + ".bak"
+    set rs_source to "tests/fixtures/.slice3-resilience-source.md"
+    set rs_corrupt to rs_doc + ".corrupt"
+    for each rs_candidate in [rs_doc, rs_backup, rs_source, rs_corrupt]
+        if files.exists(rs_candidate) then
+            files.delete(rs_candidate)
+        end
+    end
+    expect MarkdownStore.save_document_limited(rs_doc, "abcd", 4).ok to be yes
+    expect files.read(rs_doc) to be "abcd"
+    set rs_too_big to MarkdownStore.save_document_limited(rs_doc, "abcde", 4)
+    expect rs_too_big.ok to be no
+    expect contains(rs_too_big.error, "too large") to be yes
+    expect files.read(rs_doc) to be "abcd"
+    set rs_hash to MarkdownStore.document_hash("abcd")
+    expect MarkdownStore.save_document_checked_limited(rs_doc, "abcde", rs_hash, 4).ok to be no
+    expect files.read(rs_doc) to be "abcd"
+    expect MarkdownStore.save_document_with_backup_limited(rs_doc, "abcde", 4).ok to be no
+    expect files.exists(rs_backup) to be no
+    expect MarkdownStore.save_document_checked_with_backup_limited(rs_doc, "abcde", "", 4).ok to be no
+    expect files.exists(rs_backup) to be no
+    set rs_cli_big to AppMarkdown.run_command(["doc-save", rs_doc, "--text=abcdef", "--max-bytes=4"])
+    expect rs_cli_big.ok to be no
+    expect contains(rs_cli_big.message, "too large") to be yes
+    expect files.read(rs_doc) to be "abcd"
+    set rs_cli_ok to AppMarkdown.run_command(["doc-save", rs_doc, "--text=wxyz", "--max-bytes=4"])
+    expect rs_cli_ok.ok to be yes
+    expect files.read(rs_doc) to be "wxyz"
+    files.write(rs_source, "abcdef")
+    set rs_cli_file_big to AppMarkdown.run_command(["doc-save", rs_doc, "--text-file=" + rs_source, "--max-bytes=4"])
+    expect rs_cli_file_big.ok to be no
+    expect contains(rs_cli_file_big.message, "too large") to be yes
+    expect files.read(rs_doc) to be "wxyz"
+    set rs_cli_file_ok to AppMarkdown.run_command(["doc-save", rs_doc, "--text-file=" + rs_source, "--max-bytes=16"])
+    expect rs_cli_file_ok.ok to be yes
+    expect files.read(rs_doc) to be "abcdef"
+    for each rs_candidate in [rs_doc, rs_backup, rs_source, rs_corrupt]
+        if files.exists(rs_candidate) then
+            files.delete(rs_candidate)
+        end
+    end
+end
+
+test "dry-run pruning reports removals without deleting outputs or cache"
+    import AppMarkdown
+    import MarkdownStore
+    set rd_source to "tests/fixtures/slice5-empty"
+    set rd_output to "tests/fixtures/slice5-output"
+    set rd_doc to rd_source + "/prune-live.md"
+    set rd_out to rd_output + "/prune-live.html"
+    set rd_stale to rd_output + "/prune-stale.html"
+    set rd_cache to rd_output + "/.slice3-prune-dry.json"
+    set rd_artifacts to [rd_doc, rd_out, rd_stale, rd_cache, rd_cache + ".bak", rd_cache + ".corrupt", rd_cache + ".lock"]
+    for each rd_candidate in rd_artifacts
+        if files.exists(rd_candidate) then
+            files.delete(rd_candidate)
+        end
+    end
+    files.write(rd_doc, "# Live\n")
+    files.write(rd_stale, "stale")
+    set rd_entries to [{source: rd_source + "/gone.md", fingerprint: "old", source_hash: "old", output: rd_stale, output_hash: MarkdownStore.hash_text("stale")}]
+    expect MarkdownStore.cache_save(rd_cache, MarkdownStore.cache_seal({version: 1, entries: rd_entries})).ok to be yes
+    set rd_dry to AppMarkdown.build({source: rd_source, output: rd_output, cache: yes, cache_file: rd_cache, prune: yes, dry_run: yes})
+    expect rd_dry.ok to be yes
+    expect rd_dry.built to be 1
+    expect rd_dry.removed to be 1
+    expect contains(rd_dry.message, "Would build 1") to be yes
+    expect contains(rd_dry.message, "removed 1") to be yes
+    expect files.exists(rd_out) to be no
+    expect files.exists(rd_stale) to be yes
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(rd_cache).cache, rd_source + "/gone.md") is not nothing to be yes
+    set rd_real to AppMarkdown.build({source: rd_source, output: rd_output, cache: yes, cache_file: rd_cache, prune: yes})
+    expect rd_real.ok to be yes
+    expect rd_real.built to be 1
+    expect rd_real.removed to be 1
+    expect files.exists(rd_out) to be yes
+    expect files.exists(rd_stale) to be no
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(rd_cache).cache, rd_source + "/gone.md") to be nothing
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(rd_cache).cache, rd_doc) is not nothing to be yes
+    for each rd_candidate in rd_artifacts
+        if files.exists(rd_candidate) then
+            files.delete(rd_candidate)
+        end
+    end
+end

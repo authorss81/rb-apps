@@ -322,33 +322,44 @@ module MarkdownStore
         give back {ok: yes, hash: msrdh_loaded.hash, error: ""}
     end
 
-    to save_document(mssd_path, mssd_content)
-        if is_text(mssd_content) is no then
+    to save_document_limited(mssdl_path, mssdl_content, mssdl_limit)
+        if is_text(mssdl_content) is no then
             give back {ok: no, path: "", error: "cannot save document: content is not text"}
         end
-        set mssd_written to MarkdownStore.write_atomic(mssd_path, mssd_content)
-        if mssd_written.ok is no then
-            give back {ok: no, path: "", error: "cannot save document: " + mssd_written.error}
+        if mssdl_limit > 0 and MarkdownStore.text_size(mssdl_content) > mssdl_limit then
+            give back {ok: no, path: "", error: "cannot save document: content is too large (limit " + to_text(mssdl_limit) + " bytes)"}
         end
-        give back {ok: yes, path: mssd_path, error: ""}
+        set mssdl_written to MarkdownStore.write_atomic(mssdl_path, mssdl_content)
+        if mssdl_written.ok is no then
+            give back {ok: no, path: "", error: "cannot save document: " + mssdl_written.error}
+        end
+        give back {ok: yes, path: mssdl_path, error: ""}
+    end
+
+    to save_document(mssd_path, mssd_content)
+        give back MarkdownStore.save_document_limited(mssd_path, mssd_content, MAX_DOCUMENT_BYTES)
+    end
+
+    to save_document_checked_limited(mssdcl_path, mssdcl_content, mssdcl_expected_hash, mssdcl_limit)
+        if mssdcl_expected_hash is nothing or MarkdownStore.blank(to_text(mssdcl_expected_hash)) then
+            give back MarkdownStore.save_document_limited(mssdcl_path, mssdcl_content, mssdcl_limit)
+        end
+        set mssdcl_current to MarkdownStore.read_document_hash(mssdcl_path)
+        if mssdcl_current.ok is no then
+            give back {ok: no, path: "", conflict: yes, error: "cannot save document: " + mssdcl_current.error}
+        end
+        if mssdcl_current.hash is not mssdcl_expected_hash then
+            give back {ok: no, path: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
+        end
+        set mssdcl_saved to MarkdownStore.save_document_limited(mssdcl_path, mssdcl_content, mssdcl_limit)
+        if mssdcl_saved.ok is no then
+            give back {ok: no, path: "", conflict: no, error: mssdcl_saved.error}
+        end
+        give back {ok: yes, path: mssdcl_saved.path, conflict: no, error: ""}
     end
 
     to save_document_checked(mssdc_path, mssdc_content, mssdc_expected_hash)
-        if mssdc_expected_hash is nothing or MarkdownStore.blank(to_text(mssdc_expected_hash)) then
-            give back MarkdownStore.save_document(mssdc_path, mssdc_content)
-        end
-        set mssdc_current to MarkdownStore.read_document_hash(mssdc_path)
-        if mssdc_current.ok is no then
-            give back {ok: no, path: "", conflict: yes, error: "cannot save document: " + mssdc_current.error}
-        end
-        if mssdc_current.hash is not mssdc_expected_hash then
-            give back {ok: no, path: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
-        end
-        set mssdc_saved to MarkdownStore.save_document(mssdc_path, mssdc_content)
-        if mssdc_saved.ok is no then
-            give back {ok: no, path: "", conflict: no, error: mssdc_saved.error}
-        end
-        give back {ok: yes, path: mssdc_saved.path, conflict: no, error: ""}
+        give back MarkdownStore.save_document_checked_limited(mssdc_path, mssdc_content, mssdc_expected_hash, MAX_DOCUMENT_BYTES)
     end
 
     to backup_document(msbd_path)
@@ -376,42 +387,56 @@ module MarkdownStore
         give back {ok: yes, path: msbd_destination, error: ""}
     end
 
+    to save_document_with_backup_limited(mssdbl_path, mssdbl_content, mssdbl_limit)
+        if is_text(mssdbl_content) is no then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content is not text"}
+        end
+        if mssdbl_limit > 0 and MarkdownStore.text_size(mssdbl_content) > mssdbl_limit then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content is too large (limit " + to_text(mssdbl_limit) + " bytes)"}
+        end
+        set mssdbl_backup to MarkdownStore.backup_document(mssdbl_path)
+        if mssdbl_backup.ok is no then
+            give back {ok: no, path: "", backup: "", error: mssdbl_backup.error}
+        end
+        set mssdbl_saved to MarkdownStore.save_document_limited(mssdbl_path, mssdbl_content, mssdbl_limit)
+        if mssdbl_saved.ok is no then
+            give back {ok: no, path: "", backup: mssdbl_backup.path, error: mssdbl_saved.error}
+        end
+        give back {ok: yes, path: mssdbl_path, backup: mssdbl_backup.path, error: ""}
+    end
+
     to save_document_with_backup(mssdb_path, mssdb_content)
-        set mssdb_backup to MarkdownStore.backup_document(mssdb_path)
-        if mssdb_backup.ok is no then
-            give back {ok: no, path: "", backup: "", error: mssdb_backup.error}
+        give back MarkdownStore.save_document_with_backup_limited(mssdb_path, mssdb_content, MAX_DOCUMENT_BYTES)
+    end
+
+    to save_document_checked_with_backup_limited(msdcbl_path, msdcbl_content, msdcbl_expected_hash, msdcbl_limit)
+        if msdcbl_expected_hash is nothing or MarkdownStore.blank(to_text(msdcbl_expected_hash)) then
+            set msdcbl_unchecked to MarkdownStore.save_document_with_backup_limited(msdcbl_path, msdcbl_content, msdcbl_limit)
+            if msdcbl_unchecked.ok is no then
+                give back {ok: no, path: "", backup: msdcbl_unchecked.backup, conflict: no, error: msdcbl_unchecked.error}
+            end
+            give back {ok: yes, path: msdcbl_unchecked.path, backup: msdcbl_unchecked.backup, conflict: no, error: ""}
         end
-        set mssdb_saved to MarkdownStore.save_document(mssdb_path, mssdb_content)
-        if mssdb_saved.ok is no then
-            give back {ok: no, path: "", backup: mssdb_backup.path, error: mssdb_saved.error}
+        set msdcbl_current to MarkdownStore.read_document_hash(msdcbl_path)
+        if msdcbl_current.ok is no then
+            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: " + msdcbl_current.error}
         end
-        give back {ok: yes, path: mssdb_path, backup: mssdb_backup.path, error: ""}
+        if msdcbl_current.hash is not msdcbl_expected_hash then
+            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
+        end
+        set msdcbl_backup to MarkdownStore.backup_document(msdcbl_path)
+        if msdcbl_backup.ok is no then
+            give back {ok: no, path: "", backup: "", conflict: no, error: msdcbl_backup.error}
+        end
+        set msdcbl_saved to MarkdownStore.save_document_limited(msdcbl_path, msdcbl_content, msdcbl_limit)
+        if msdcbl_saved.ok is no then
+            give back {ok: no, path: "", backup: msdcbl_backup.path, conflict: no, error: msdcbl_saved.error}
+        end
+        give back {ok: yes, path: msdcbl_saved.path, backup: msdcbl_backup.path, conflict: no, error: ""}
     end
 
     to save_document_checked_with_backup(msdcb_path, msdcb_content, msdcb_expected_hash)
-        if msdcb_expected_hash is nothing or MarkdownStore.blank(to_text(msdcb_expected_hash)) then
-            set msdcb_unchecked to MarkdownStore.save_document_with_backup(msdcb_path, msdcb_content)
-            if msdcb_unchecked.ok is no then
-                give back {ok: no, path: "", backup: msdcb_unchecked.backup, conflict: no, error: msdcb_unchecked.error}
-            end
-            give back {ok: yes, path: msdcb_unchecked.path, backup: msdcb_unchecked.backup, conflict: no, error: ""}
-        end
-        set msdcb_current to MarkdownStore.read_document_hash(msdcb_path)
-        if msdcb_current.ok is no then
-            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: " + msdcb_current.error}
-        end
-        if msdcb_current.hash is not msdcb_expected_hash then
-            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
-        end
-        set msdcb_backup to MarkdownStore.backup_document(msdcb_path)
-        if msdcb_backup.ok is no then
-            give back {ok: no, path: "", backup: "", conflict: no, error: msdcb_backup.error}
-        end
-        set msdcb_saved to MarkdownStore.save_document(msdcb_path, msdcb_content)
-        if msdcb_saved.ok is no then
-            give back {ok: no, path: "", backup: msdcb_backup.path, conflict: no, error: msdcb_saved.error}
-        end
-        give back {ok: yes, path: msdcb_saved.path, backup: msdcb_backup.path, conflict: no, error: ""}
+        give back MarkdownStore.save_document_checked_with_backup_limited(msdcb_path, msdcb_content, msdcb_expected_hash, MAX_DOCUMENT_BYTES)
     end
 
     to quarantine_file(msqf_path, msqf_suffix)
@@ -983,6 +1008,8 @@ module MarkdownStore
                     end
                     if msal_same_session is yes then
                         set msal_stale to no
+                    else if MarkdownStore.lock_owner_stale(msal_current.owner, time.now().seconds) is yes then
+                        set msal_stale to yes
                     else
                         give back {ok: no, acquired: no, stale: no, owner: msal_current.owner, error: "another app-markdown command is already using " + msal_path + " (pid " + to_text(msal_owner_pid) + ")"}
                     end
