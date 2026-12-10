@@ -35,10 +35,18 @@ without a network or a timer.
   and payload-size limits. Helpers build ping, pong, and close control frames.
 - Bidirectional tunnel buffers that enforce client-to-server masking and
   server-to-client non-masking, with input-buffer limits and byte accounting.
+- Bounded failover forwarding that retries alternate healthy upstreams with a
+  configurable retry limit and backoff, recording every failed attempt.
+- Checksummed JSON snapshots with atomic `.tmp` writes, `.bak` rotation,
+  recovery from a corrupt primary, and deterministic restore.
+- Append-only journals with checksummed records, replay of upstream/health/
+  request/activation events, and recovery from an incomplete final record.
+- Deterministic admission control with `max_inflight`, a FIFO `queue_limit`,
+  ticket tracking, promotion on completion, and explicit cancellation.
 - JSON/TOML configuration loading and deterministic event replay.
 - CLI helpers for routing a target, replaying a raw request, planning health
-  checks and rounds, printing statistics, computing an accept key, and
-  replaying event files.
+  checks and rounds, printing statistics, computing an accept key, replaying
+  event files, persisting state, inspecting journals, and validating configs.
 
 ## Layout
 
@@ -47,10 +55,13 @@ apps/rb-proxy/
   README.md
   rb.toml
   redblue.manifest
-  src/rb-proxy.rb            parser, health checks, forwarding, WebSocket tunnel, CLI
+  src/rb-proxy.rb            parser, health, forwarding, persistence, scheduler, CLI
+  src/rb-proxy.rbl           canonical new entry point
   modules/RbProxy.rb         import link for `rb test`
   src/modules/RbProxy.rb     import link for running from `src/`
   tests/rb-proxy_test.rb     deterministic unit and integration tests
+  tests/rb-proxy_slice2_hardening_test.rbl
+                             persistence, scheduler, failover, CLI edge cases
 ```
 
 ## Run
@@ -65,6 +76,11 @@ rb run src/rb-proxy.rb --upstream http://127.0.0.1:8081 --health-round
 rb run src/rb-proxy.rb --upstream http://127.0.0.1:8081 --stats
 rb run src/rb-proxy.rb --accept dGhlIHNhbXBsZSBub25jZQ==
 rb run src/rb-proxy.rb --config config.toml --events events.json
+rb run src/rb-proxy.rbl --version
+rb run src/rb-proxy.rbl --upstream http://127.0.0.1:8081 --save state.json
+rb run src/rb-proxy.rbl --load state.json --list-upstreams
+rb run src/rb-proxy.rbl --load state.json --journal state.journal
+rb run src/rb-proxy.rbl --config config.json --check-config
 ```
 
 Example route output:
@@ -150,6 +166,24 @@ Important functions:
 | `close_tunnel(proxy, id)` | remove a tunnel |
 | `apply_config(proxy, config)` | tune health policy and add upstreams |
 | `proxy_from_config(config)` | new configured proxy |
+| `prepare_forward_avoiding(proxy, request, failures)` | route while skipping failed upstreams |
+| `forward_with_failover(proxy, request, retry_limit)` | route with bounded retries |
+| `snapshot_encode(proxy)` | checksummed snapshot text |
+| `snapshot_decode(text)` | validated proxy state |
+| `save_snapshot(proxy, path)` | atomic save with `.bak` rotation |
+| `load_snapshot(proxy, path)` | load primary or backup snapshot |
+| `persist_state(proxy, path)` | save a snapshot and remember the path |
+| `restore_state(proxy, path)` | restore a snapshot and remember the path |
+| `journal_encode(event)` | checksummed journal line |
+| `journal_decode(line)` | validated journal event |
+| `journal_append(path, event)` | append one checksummed event |
+| `journal_replay(proxy, path)` | replay a journal, recovering a bad tail |
+| `recover_proxy(proxy, snapshot, journal)` | restore snapshot then journal |
+| `set_concurrency(proxy, max_inflight, queue_limit)` | tune admission limits |
+| `begin_request(proxy, client)` | admit or queue a request ticket |
+| `finish_request(proxy, id)` | complete a ticket and promote the queue |
+| `cancel_request(proxy, id)` | cancel an inflight or queued ticket |
+| `scheduler_status(proxy)` | inflight and waiting ticket snapshot |
 | `dispatch_event(proxy, event)` | apply one deterministic event |
 | `run_events(proxy, events)` | replay an event list |
 | `run_command(arguments)` | `{ok, output, message}` |
@@ -174,9 +208,22 @@ A proxy record tracks:
     next_tunnel: 1,
     max_frame: 16777216,
     max_input: 16777216,
+    max_inflight: 8,
+    queue_limit: 64,
+    next_ticket: 1,
+    inflight: [],
+    waiting: [],
+    retry_limit: 0,
+    retry_backoff: 0,
+    state_path: "",
+    journal_path: "",
     stats: {requests: 0, proxied: 0, rejected: 0, health_checks: 0,
             health_failures: 0, ws_upgrades: 0, ws_frames: 0,
-            bytes_relayed: 0, tunnels_closed: 0}
+            bytes_relayed: 0, tunnels_closed: 0, saves: 0, loads: 0,
+            save_failures: 0, load_failures: 0, load_recoveries: 0,
+            journal_appends: 0, journal_replayed: 0, journal_recovered: 0,
+            admitted: 0, queued: 0, queue_rejected: 0, completed: 0,
+            retries: 0, failovers: 0}
 }
 ```
 
@@ -203,6 +250,39 @@ terminal reason, and cause later feeds to be rejected. `encode_close_frame`
 truncates reasons on whole UTF-8 character boundaries, and `close_tunnel`
 removes the tunnel. Use `encode_ping_frame`, `encode_pong_frame`, and
 `encode_close_frame` to build control frames for either side.
+
+## Persistence and recovery
+
+Snapshots are JSON payloads prefixed with `rb-proxy-snapshot` and a SHA-256
+checksum line. `save_snapshot` writes a sibling `.tmp` file, rotates an existing
+file to `.bak`, and renames the temp file into place. `load_snapshot` validates
+the checksum and falls back to `.bak` when the primary is corrupt, incrementing
+`load_recoveries`. Journals use `rb-proxy-journal` records with one checksummed
+event per line; `journal_replay` applies upstream, health, request, activate,
+deactivate, and reset events and reports an incomplete final record through
+`recovery_errors` instead of failing the whole replay. `recover_proxy` combines
+a snapshot with a journal.
+
+Tunnel buffers are deliberately ephemeral: snapshots preserve tunnel counters
+and the next tunnel id but never serialise live frame buffers or queues.
+
+## Concurrency model
+
+Redblue has no threads, so `rb-proxy` implements a deterministic scheduler.
+`begin_request` admits a ticket while `length(inflight) < max_inflight`,
+otherwise it queues it until `queue_limit` is exhausted. `finish_request`
+removes an inflight ticket and promotes queued tickets in FIFO order.
+`--max-inflight`, `--queue-limit`, `--retry-limit`, and `--retry-backoff`
+configure the policy. This models admission control without real parallel
+execution.
+
+## Failover
+
+`forward_with_failover` retries a forward through healthy upstreams while
+avoiding attempt ids that already failed, up to `retry_limit` retries. Each
+failed attempt is recorded on its upstream and in the returned `failures` list;
+`stats.failovers` and `stats.retries` track the work. CLI routing uses the same
+path through `--retry-limit`.
 
 ## Events
 
@@ -257,7 +337,9 @@ round-robin selection and unhealthy skipping, activation and health reset,
 health thresholds, scheduling and configuration clamping, forwarded request
 rewriting with Connection-named header removal and appended forwarding, stats,
 WebSocket tunnel relay, masking enforcement and input limits, event replay, and
-the CLI.
+the CLI, plus snapshot/journal round trips, corruption and hostile-field
+clamping, backup recovery, scheduler admission and promotion, failover retries,
+and CLI persistence, method override, and usage edge cases.
 
 ## Core limitations
 
@@ -265,5 +347,7 @@ Redblue exposes no TCP listener, bind, accept, or raw socket API, so `rb-proxy`
 cannot bind a port and proxy live connections; it is driven by parsed requests
 and deterministic events. Redblue also has no bitwise operators and no native
 SHA-1, so the accept key is computed with a pure-Redblue SHA-1 implementation
-built from 4-bit lookup tables. These gaps are recorded as `PROXY-001` and
-`PROXY-002` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+built from 4-bit lookup tables. There are no threads, async tasks, blocking
+queues, or `fsync`/`fdatasync` APIs, so concurrency is a deterministic ticket
+scheduler and snapshot durability depends on OS writeback. These gaps are
+recorded as `PROXY-001` through `PROXY-004` in `docs/ledger/rb-proxy.md`.

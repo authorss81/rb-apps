@@ -1,0 +1,551 @@
+test "slice2: snapshot round trips configuration health and statistics"
+    import RbProxy
+    set config to {
+        health_path: "/ready",
+        health_method: "head",
+        healthy_after: 1,
+        unhealthy_after: 1,
+        check_interval: 5,
+        max_frame: 4096,
+        max_input: 8192,
+        max_inflight: 3,
+        queue_limit: 7,
+        retry_limit: 2,
+        retry_backoff: 1,
+        upstreams: ["http://a.test:1/api", "http://b.test:2"]
+    }
+    set proxy to RbProxy.proxy_from_config(config).proxy
+    set proxy to RbProxy.record_health(proxy, 1, {ok: yes, status: 200}).proxy
+    set proxy to RbProxy.record_health(proxy, 2, {ok: no, status: 500}).proxy
+    set proxy to RbProxy.tick(proxy, 5).proxy
+    set request to {method: "GET", path: "/users", query: "limit=2", version: "HTTP/1.1", headers: [], body: "", client: "10.0.0.1"}
+    set proxy to RbProxy.prepare_forward(proxy, request).proxy
+    set encoded to RbProxy.snapshot_encode(proxy)
+    expect encoded.ok to be yes
+    expect encoded.upstreams to be 2
+    expect length(encoded.text) > 65 to be yes
+    expect text.slice(encoded.text, 64, 1) to be " "
+    set decoded to RbProxy.snapshot_decode(encoded.text)
+    expect decoded.ok to be yes
+    expect decoded.upstreams to be 2
+    expect decoded.duplicates to be 0
+    expect decoded.skipped to be 0
+    set restored to decoded.proxy
+    expect restored.clock to be 5
+    expect restored.health_path to be "/ready"
+    expect restored.health_method to be "HEAD"
+    expect restored.healthy_after to be 1
+    expect restored.unhealthy_after to be 1
+    expect restored.check_interval to be 5
+    expect restored.max_frame to be 4096
+    expect restored.max_input to be 8192
+    expect restored.max_inflight to be 3
+    expect restored.queue_limit to be 7
+    expect restored.retry_limit to be 2
+    expect restored.retry_backoff to be 1
+    expect restored.stats.health_checks to be 2
+    expect restored.stats.health_failures to be 1
+    expect restored.stats.requests to be 1
+    expect restored.stats.proxied to be 1
+    expect length(restored.upstreams) to be 2
+    expect restored.upstreams[0].id to be 1
+    expect restored.upstreams[0].base_path to be "/api"
+    expect restored.upstreams[1].healthy to be no
+    expect restored.upstreams[1].failures to be 1
+    set again to RbProxy.snapshot_decode(encoded.text).proxy
+    expect again.next_upstream to be 3
+    expect RbProxy.snapshot_encode("nope").ok to be no
+end
+
+test "slice2: snapshot decoding rejects corruption and clamps hostile fields"
+    import RbProxy
+    set bad_text to RbProxy.snapshot_decode(42)
+    expect bad_text.ok to be no
+    set empty to RbProxy.snapshot_decode("   ")
+    expect empty.ok to be no
+    expect contains(empty.message, "empty") to be yes
+    set no_checksum to RbProxy.snapshot_decode("not-a-snapshot")
+    expect no_checksum.ok to be no
+    expect contains(no_checksum.message, "checksum") to be yes
+    set body to "{\"format\":\"rb-proxy-snapshot\"}"
+    set mismatch to RbProxy.snapshot_decode("0000000000000000000000000000000000000000000000000000000000000000 " + body)
+    expect mismatch.ok to be no
+    expect contains(mismatch.message, "mismatch") to be yes
+    set bad_json to hash.sha256("{not json") + " {not json"
+    set parsed_bad_json to RbProxy.snapshot_decode(bad_json)
+    expect parsed_bad_json.ok to be no
+    expect contains(parsed_bad_json.message, "JSON") to be yes
+    set wrong_format_body to json.stringify({format: "other", version: 1, upstreams: []})
+    set wrong_format to RbProxy.snapshot_decode(hash.sha256(wrong_format_body) + " " + wrong_format_body)
+    expect wrong_format.ok to be no
+    expect contains(wrong_format.message, "format") to be yes
+    set wrong_version_body to json.stringify({format: "rb-proxy-snapshot", version: 99, upstreams: []})
+    set wrong_version to RbProxy.snapshot_decode(hash.sha256(wrong_version_body) + " " + wrong_version_body)
+    expect wrong_version.ok to be no
+    expect contains(wrong_version.message, "version") to be yes
+    set no_list_body to json.stringify({format: "rb-proxy-snapshot", version: 1, upstreams: "nope"})
+    set no_list to RbProxy.snapshot_decode(hash.sha256(no_list_body) + " " + no_list_body)
+    expect no_list.ok to be no
+    expect contains(no_list.message, "list") to be yes
+
+    set payload to {
+        format: "rb-proxy-snapshot",
+        version: 1,
+        clock: -10,
+        health_path: "",
+        health_method: "",
+        healthy_after: 0,
+        unhealthy_after: -3,
+        check_interval: -1,
+        max_frame: 999,
+        max_input: 64,
+        max_inflight: 0,
+        queue_limit: -2,
+        retry_limit: -1,
+        retry_backoff: -1,
+        next_upstream: 1,
+        upstreams: [
+            {id: 7, url: "http://a.test:1", active: no, healthy: no, successes: -4, failures: 2},
+            {id: 7, url: "http://a.test:1/", active: yes, healthy: yes},
+            {id: 8, url: "ftp://bad.test", active: yes, healthy: yes},
+            "not-an-upstream",
+            {id: "x", url: "http://c.test:3", requests: 5, next_check: -9}
+        ]
+    }
+    set hostile_body to json.stringify(payload)
+    set hostile to RbProxy.snapshot_decode(hash.sha256(hostile_body) + " " + hostile_body)
+    expect hostile.ok to be yes
+    expect hostile.upstreams to be 2
+    expect hostile.duplicates to be 1
+    expect hostile.skipped to be 2
+    set hostile_proxy to hostile.proxy
+    expect hostile_proxy.clock to be 0
+    expect hostile_proxy.health_path to be "/health"
+    expect hostile_proxy.health_method to be "GET"
+    expect hostile_proxy.healthy_after to be 1
+    expect hostile_proxy.unhealthy_after to be 1
+    expect hostile_proxy.check_interval to be 0
+    expect hostile_proxy.max_input to be 64
+    expect hostile_proxy.max_frame to be 64
+    expect hostile_proxy.max_inflight to be 1
+    expect hostile_proxy.queue_limit to be 0
+    expect hostile_proxy.retry_limit to be 0
+    expect hostile_proxy.retry_backoff to be 0
+    expect hostile_proxy.upstreams[0].id to be 7
+    expect hostile_proxy.upstreams[0].active to be no
+    expect hostile_proxy.upstreams[0].successes to be 0
+    expect hostile_proxy.upstreams[0].failures to be 2
+    expect hostile_proxy.upstreams[1].id to be 8
+    expect hostile_proxy.upstreams[1].requests to be 5
+    expect hostile_proxy.upstreams[1].next_check to be 0
+end
+
+test "slice2: atomic snapshot saves rotate backups and recover corrupt primaries"
+    import RbProxy
+    set path to "tests/.rb_proxy_snapshot_state"
+    set backup to path + ".bak"
+    set temporary to path + ".tmp"
+    set backup_temporary to backup + ".tmp"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(backup) then
+        files.delete(backup)
+    end
+    if files.exists(temporary) then
+        files.delete(temporary)
+    end
+    if files.exists(backup_temporary) then
+        files.delete(backup_temporary)
+    end
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    set proxy to RbProxy.add_upstream(proxy, "http://b.test:2").proxy
+    set proxy to RbProxy.record_health(proxy, 2, {ok: no, status: 503}).proxy
+    set first_save to RbProxy.save_snapshot(proxy, path)
+    expect first_save.ok to be yes
+    expect first_save.upstreams to be 2
+    expect first_save.bytes > 0 to be yes
+    expect first_save.proxy.stats.saves to be 1
+    expect files.exists(path) to be yes
+    expect files.exists(temporary) to be no
+    set path_backup to path + ".bak"
+    expect files.exists(path_backup) to be no
+    set second_save to RbProxy.save_snapshot(first_save.proxy, path)
+    expect second_save.ok to be yes
+    expect second_save.proxy.stats.saves to be 2
+    expect files.exists(path_backup) to be yes
+    expect files.exists(temporary) to be no
+    expect files.exists(backup_temporary) to be no
+    set loaded to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be no
+    expect loaded.upstreams to be 2
+    expect loaded.proxy.stats.saves to be 1
+    expect loaded.proxy.last_load to be loaded.proxy.clock
+    files.write(path, "corrupt primary\n")
+    set recovered to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.upstreams to be 2
+    expect recovered.proxy.stats.load_recoveries to be 1
+    files.write(path, "corrupt primary\n")
+    files.write(path_backup, "corrupt backup\n")
+    set broken to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect broken.ok to be no
+    expect broken.message is not "" to be yes
+    expect broken.proxy.stats.load_failures to be 1
+    files.delete(path)
+    files.delete(path_backup)
+    set missing to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect missing.ok to be no
+    expect contains(missing.message, "not found") to be yes
+    expect RbProxy.save_snapshot(proxy, "").ok to be no
+    expect RbProxy.load_snapshot(proxy, "").ok to be no
+    set alias_saved to RbProxy.persist_state(proxy, path)
+    expect alias_saved.ok to be yes
+    set alias_loaded to RbProxy.restore_state(RbProxy.new_proxy(0), path)
+    expect alias_loaded.ok to be yes
+    files.delete(path)
+    if files.exists(path_backup) then
+        files.delete(path_backup)
+    end
+end
+
+test "slice2: append-only journal replays events and recovers truncated tails"
+    import RbProxy
+    set path to "tests/.rb_proxy_journal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set first to RbProxy.journal_append(path, {kind: "upstream", url: "http://a.test:1"})
+    expect first.ok to be yes
+    expect first.bytes > 0 to be yes
+    set second to RbProxy.journal_append(path, {kind: "upstream", url: "http://b.test:2"})
+    expect second.ok to be yes
+    set third to RbProxy.journal_append(path, {kind: "request", target: "/one"})
+    expect third.ok to be yes
+    set replayed to RbProxy.journal_replay(RbProxy.new_proxy(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 3
+    expect replayed.recovered to be no
+    expect length(replayed.errors) to be 0
+    expect length(replayed.proxy.upstreams) to be 2
+    expect replayed.proxy.stats.journal_replayed to be 3
+    expect replayed.proxy.stats.requests to be 1
+    expect replayed.proxy.journal_path to be path
+    files.append(path, "truncated tail")
+    set recovered to RbProxy.journal_replay(RbProxy.new_proxy(0), path)
+    expect recovered.ok to be yes
+    expect recovered.applied to be 3
+    expect recovered.recovered to be yes
+    expect length(recovered.errors) to be 0
+    expect length(recovered.recovery_errors) to be 1
+    expect recovered.proxy.stats.journal_recovered to be 1
+    expect RbProxy.journal_append("", {kind: "stats"}).ok to be no
+    expect RbProxy.journal_append(path, "not an event").ok to be no
+    expect RbProxy.journal_replay(RbProxy.new_proxy(0), "tests/.rb_proxy_missing_journal").ok to be no
+    set line to RbProxy.journal_encode({kind: "stats"})
+    expect ends_with(line, "\n") to be yes
+    expect length(text.split(trim(line), " ")[0]) to be 64
+    expect RbProxy.journal_decode("bad line").ok to be no
+    expect RbProxy.journal_decode("0").ok to be no
+    files.delete(path)
+end
+
+test "slice2: recovery combines snapshots with journals and reports failures"
+    import RbProxy
+    set state_path to "tests/.rb_proxy_recovery_state"
+    set journal_path to "tests/.rb_proxy_recovery_journal"
+    if files.exists(state_path) then
+        files.delete(state_path)
+    end
+    if files.exists(state_path + ".bak") then
+        files.delete(state_path + ".bak")
+    end
+    if files.exists(journal_path) then
+        files.delete(journal_path)
+    end
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    set saved to RbProxy.save_snapshot(proxy, state_path)
+    expect saved.ok to be yes
+    set appended to RbProxy.journal_append(journal_path, {kind: "upstream", url: "http://b.test:2"})
+    expect appended.ok to be yes
+    set appended to RbProxy.journal_append(journal_path, {kind: "health", id: 1, ok: no, status: 500})
+    expect appended.ok to be yes
+    set recovered to RbProxy.recover_proxy(RbProxy.new_proxy(0), state_path, journal_path)
+    expect recovered.ok to be yes
+    expect recovered.snapshot to be yes
+    expect recovered.journal to be yes
+    expect length(recovered.proxy.upstreams) to be 2
+    expect recovered.proxy.stats.journal_replayed to be 2
+    expect RbProxy.find_upstream(recovered.proxy, 1).failures to be 1
+    set journal_only to RbProxy.recover_proxy(RbProxy.new_proxy(0), nothing, journal_path)
+    expect journal_only.ok to be yes
+    expect journal_only.snapshot to be no
+    expect journal_only.journal to be yes
+    set missing to RbProxy.recover_proxy(RbProxy.new_proxy(0), "tests/.rb_proxy_no_state", nothing)
+    expect missing.ok to be no
+    expect missing.snapshot to be no
+    files.delete(state_path)
+    files.delete(journal_path)
+end
+
+test "slice2: bounded request scheduler admits queues promotes and rejects fairly"
+    import RbProxy
+    set tuned to RbProxy.apply_config(RbProxy.new_proxy(0), {
+        max_inflight: 1,
+        queue_limit: 2,
+        retry_limit: 3,
+        retry_backoff: 2
+    })
+    expect tuned.ok to be yes
+    expect tuned.proxy.max_inflight to be 1
+    expect tuned.proxy.queue_limit to be 2
+    expect tuned.proxy.retry_limit to be 3
+    expect tuned.proxy.retry_backoff to be 2
+    set scheduler to tuned.proxy
+    set one to RbProxy.begin_request(scheduler, "c1")
+    expect one.ok to be yes
+    expect one.state to be "inflight"
+    expect one.ticket.id to be 1
+    set two to RbProxy.begin_request(one.proxy, "c2")
+    expect two.state to be "waiting"
+    expect two.ticket.id to be 2
+    set three to RbProxy.begin_request(two.proxy, "c3")
+    expect three.state to be "waiting"
+    expect three.ticket.id to be 3
+    set four to RbProxy.begin_request(three.proxy, "c4")
+    expect four.ok to be no
+    expect four.state to be "rejected"
+    expect four.ticket to be nothing
+    expect four.proxy.stats.queue_rejected to be 1
+    set status to RbProxy.scheduler_status(four.proxy)
+    expect status.max_inflight to be 1
+    expect status.queue_limit to be 2
+    expect status.inflight to be 1
+    expect status.waiting to be 2
+    expect status.admitted to be 1
+    expect status.queued to be 2
+    expect status.queue_rejected to be 1
+    set finished to RbProxy.finish_request(four.proxy, one.ticket.id)
+    expect finished.ok to be yes
+    expect finished.completed to be 1
+    expect finished.promoted.client to be "c2"
+    expect finished.proxy.stats.completed to be 1
+    expect length(finished.proxy.inflight) to be 1
+    expect length(finished.proxy.waiting) to be 1
+    set cancelled to RbProxy.cancel_request(finished.proxy, three.ticket.id)
+    expect cancelled.ok to be yes
+    expect cancelled.cancelled to be 3
+    expect length(cancelled.proxy.waiting) to be 0
+    set unknown to RbProxy.cancel_request(cancelled.proxy, 99)
+    expect unknown.ok to be no
+    set unknown_finish to RbProxy.finish_request(cancelled.proxy, 99)
+    expect unknown_finish.ok to be no
+    set promoted to RbProxy.cancel_request(cancelled.proxy, two.ticket.id)
+    expect promoted.ok to be yes
+    expect length(promoted.proxy.inflight) to be 0
+    set clamped to RbProxy.set_concurrency(RbProxy.new_proxy(0), 0, -5)
+    expect clamped.ok to be yes
+    expect clamped.proxy.max_inflight to be 1
+    expect clamped.proxy.queue_limit to be 0
+    set blocked to RbProxy.begin_request(clamped.proxy, "c9")
+    expect blocked.state to be "inflight"
+    set rejected to RbProxy.begin_request(blocked.proxy, "c10")
+    expect rejected.ok to be no
+end
+
+test "slice2: failover retries skip failed upstreams and surface exhaustion"
+    import RbProxy
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    set proxy to RbProxy.add_upstream(proxy, "http://b.test:2").proxy
+    set proxy to RbProxy.add_upstream(proxy, "http://c.test:3").proxy
+    set request to {method: "GET", target: "/x", path: "/x", query: "", version: "HTTP/1.1", headers: [], body: "", client: "c1"}
+    set failed_over to RbProxy.forward_with_failover(proxy, request, [{status: 502}, {status: 503}])
+    expect failed_over.ok to be yes
+    expect failed_over.action to be "forward"
+    expect failed_over.upstream.id to be 3
+    expect failed_over.attempts to be 2
+    expect failed_over.failed to be [1, 2]
+    expect failed_over.proxy.stats.retries to be 2
+    expect failed_over.proxy.stats.failovers to be 2
+    expect failed_over.proxy.stats.requests to be 1
+    expect failed_over.proxy.stats.proxied to be 1
+    expect RbProxy.find_upstream(failed_over.proxy, 1).failures to be 1
+    expect RbProxy.find_upstream(failed_over.proxy, 2).failures to be 1
+    expect RbProxy.find_upstream(failed_over.proxy, 3).requests to be 1
+    set exhausted to RbProxy.forward_with_failover(proxy, request, [500, 500, 500])
+    expect exhausted.ok to be no
+    expect exhausted.action to be "reject"
+    expect exhausted.response.status to be 503
+    expect exhausted.attempts to be 3
+    expect exhausted.proxy.stats.rejected to be 1
+    set empty_failures to RbProxy.forward_with_failover(proxy, request, [])
+    expect empty_failures.ok to be yes
+    expect empty_failures.attempts to be 0
+    expect empty_failures.upstream.id to be 1
+    set avoided to RbProxy.select_upstream_avoiding(proxy, [1, 2, 3])
+    expect avoided.ok to be no
+    set one_left to RbProxy.select_upstream_avoiding(proxy, [1, 2])
+    expect one_left.upstream.id to be 3
+    set bad_request to RbProxy.prepare_forward_avoiding(proxy, "nope", [1])
+    expect bad_request.ok to be no
+    expect bad_request.response.status to be 400
+end
+
+test "slice2: CLI exposes persistence version validation and tuning options"
+    import RbProxy
+    set version to RbProxy.run_command(["--version"])
+    expect version.ok to be yes
+    expect version.output to be "rb-proxy 0.2.0"
+    set listed to RbProxy.run_command(["--upstream", "http://a.test:1", "--upstream", "http://b.test:2", "--list-upstreams"])
+    expect listed.ok to be yes
+    set listed_value to json.parse(listed.output)
+    expect length(listed_value.upstreams) to be 2
+    expect listed_value.upstreams[0].id to be 1
+    expect listed_value.upstreams[1].url to be "http://b.test:2"
+    set selected to RbProxy.run_command(["--upstream", "http://a.test:1", "--upstream", "http://b.test:2", "--select"])
+    expect selected.ok to be yes
+    set selected_value to json.parse(selected.output)
+    expect selected_value.id to be 1
+    expect selected_value.url to be "http://a.test:1"
+    set config_path to "tests/.rb_proxy_cli_config.json"
+    files.write(config_path, json.stringify({health_path: "/live", upstreams: ["http://a.test:9"]}))
+    set checked to RbProxy.run_command(["--check-config", config_path])
+    expect checked.ok to be yes
+    set checked_value to json.parse(checked.output)
+    expect checked_value.ok to be yes
+    expect checked_value.upstreams to be 1
+    expect checked_value.health_path to be "/live"
+    files.write(config_path, "{bad")
+    expect RbProxy.run_command(["--check-config", config_path]).ok to be no
+    files.delete(config_path)
+    expect RbProxy.run_command(["--check-config", "tests/.rb_proxy_absent_config"]).ok to be no
+    set state_path to "tests/.rb_proxy_cli_state"
+    if files.exists(state_path) then
+        files.delete(state_path)
+    end
+    if files.exists(state_path + ".bak") then
+        files.delete(state_path + ".bak")
+    end
+    set tuned to RbProxy.run_command([
+        "--upstream", "http://a.test:1",
+        "--max-inflight", "2",
+        "--queue-limit", "0",
+        "--retry-limit", "1",
+        "--healthy-after", "1",
+        "--unhealthy-after", "1",
+        "--check-interval", "2",
+        "--max-frame", "64",
+        "--max-input", "128",
+        "--health-path", "/ping",
+        "--health-method", "head",
+        "--save", state_path
+    ])
+    expect tuned.ok to be yes
+    set tuned_value to json.parse(tuned.output)
+    expect tuned_value.upstreams to be 1
+    set restored to RbProxy.load_snapshot(RbProxy.new_proxy(0), state_path)
+    expect restored.ok to be yes
+    expect restored.proxy.max_inflight to be 2
+    expect restored.proxy.queue_limit to be 0
+    expect restored.proxy.retry_limit to be 1
+    expect restored.proxy.healthy_after to be 1
+    expect restored.proxy.unhealthy_after to be 1
+    expect restored.proxy.check_interval to be 2
+    expect restored.proxy.max_frame to be 64
+    expect restored.proxy.max_input to be 128
+    expect restored.proxy.health_path to be "/ping"
+    expect restored.proxy.health_method to be "HEAD"
+    set health to RbProxy.run_command(["--upstream", "http://a.test:1", "--health-path", "/ping", "--health-method", "head", "--health"])
+    expect health.ok to be yes
+    set health_value to json.parse(health.output)
+    expect health_value.method to be "HEAD"
+    expect health_value.target to be "/ping"
+    set events_path to "tests/.rb_proxy_cli_events.json"
+    set journal_path to "tests/.rb_proxy_cli_journal"
+    if files.exists(journal_path) then
+        files.delete(journal_path)
+    end
+    files.write(events_path, json.stringify([
+        {kind: "upstream", url: "http://a.test:1"},
+        {kind: "request", target: "/work"}
+    ]))
+    set replayed to RbProxy.run_command(["--events", events_path, "--journal", journal_path, "--save", state_path])
+    expect replayed.ok to be yes
+    expect json.parse(replayed.output).processed to be 2
+    expect files.exists(journal_path) to be yes
+    set journal_loaded to RbProxy.journal_replay(RbProxy.new_proxy(0), journal_path)
+    expect journal_loaded.ok to be yes
+    expect journal_loaded.applied to be 2
+    expect length(journal_loaded.proxy.upstreams) to be 1
+    set state_loaded to RbProxy.load_snapshot(RbProxy.new_proxy(0), state_path)
+    expect state_loaded.ok to be yes
+    expect length(state_loaded.proxy.upstreams) to be 1
+    files.delete(events_path)
+    files.delete(journal_path)
+    files.delete(state_path)
+    if files.exists(state_path + ".bak") then
+        files.delete(state_path + ".bak")
+    end
+    expect RbProxy.run_command(["--save"]).ok to be no
+    expect RbProxy.run_command(["--max-inflight"]).ok to be no
+    expect RbProxy.run_command(["--max-inflight", "nope"]).ok to be no
+    expect RbProxy.run_command(["--load", "tests/.rb_proxy_absent_state"]).ok to be no
+    expect RbProxy.run_command(["--method"]).ok to be no
+end
+
+test "slice2: CLI method override and usage document hardening options"
+    import RbProxy
+    set routed to RbProxy.run_command(["--upstream", "http://a.test:1", "--method", "post", "--route", "/form?x=1"])
+    expect routed.ok to be yes
+    set summary to json.parse(routed.output)
+    expect summary.action to be "forward"
+    expect summary.target to be "/form?x=1"
+    set help to RbProxy.run_command(["--help"])
+    expect help.ok to be yes
+    expect contains(help.output, "--save FILE") to be yes
+    expect contains(help.output, "--journal FILE") to be yes
+    expect contains(help.output, "--check-config FILE") to be yes
+    expect contains(help.output, "--list-upstreams") to be yes
+    expect contains(help.output, "--select") to be yes
+    expect contains(help.output, "--max-inflight N") to be yes
+    expect contains(help.output, "--retry-limit N") to be yes
+    expect contains(help.output, "docs/ledger/rb-proxy.md") to be yes
+end
+
+test "slice2: persistence keeps tunnel state ephemeral and counters monotonic"
+    import RbProxy
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    set request to {
+        method: "GET",
+        path: "/chat",
+        query: "",
+        version: "HTTP/1.1",
+        headers: [
+            {name: "Connection", value: "Upgrade"},
+            {name: "Upgrade", value: "websocket"},
+            {name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ=="},
+            {name: "Sec-WebSocket-Version", value: "13"}
+        ],
+        body: ""
+    }
+    set upgraded to RbProxy.websocket_upgrade(proxy, 1, request)
+    expect upgraded.ok to be yes
+    expect length(upgraded.proxy.tunnels) to be 1
+    set encoded to RbProxy.snapshot_encode(upgraded.proxy)
+    set decoded to RbProxy.snapshot_decode(encoded.text)
+    expect decoded.ok to be yes
+    expect length(decoded.proxy.tunnels) to be 0
+    expect decoded.proxy.stats.ws_upgrades to be 1
+    expect decoded.proxy.next_tunnel to be 2
+    set encoded_again to RbProxy.snapshot_encode(decoded.proxy)
+    set decoded_again to RbProxy.snapshot_decode(encoded_again.text)
+    expect decoded_again.proxy.stats.ws_upgrades to be 1
+    expect decoded_again.proxy.stats.saves to be 0
+end
+

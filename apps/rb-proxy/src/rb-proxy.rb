@@ -18,6 +18,14 @@ module RbProxy
     constant DEFAULT_MAX_FRAME to 16777216
     constant DEFAULT_MAX_INPUT to 16777216
     constant WS_GUID to "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    constant SNAPSHOT_FORMAT to "rb-proxy-snapshot"
+    constant SNAPSHOT_VERSION to 1
+    constant JOURNAL_FORMAT to "rb-proxy-journal"
+    constant JOURNAL_VERSION to 1
+    constant BACKUP_SUFFIX to ".bak"
+    constant TEMP_SUFFIX to ".tmp"
+    constant DEFAULT_MAX_INFLIGHT to 8
+    constant DEFAULT_QUEUE_LIMIT to 64
 
     // ---- small text helpers -------------------------------------------------
 
@@ -129,6 +137,50 @@ module RbProxy
             end
         end
         give back pxlc_out
+    end
+
+    to number_in_list(pxnl_value, pxnl_values)
+        if not is_list(pxnl_values) then
+            give back no
+        end
+        for each pxnl_entry in pxnl_values
+            if pxnl_entry is pxnl_value then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to record_number(pxrn_record, pxrn_name, pxrn_fallback)
+        if not is_record(pxrn_record) then
+            give back pxrn_fallback
+        end
+        for each pxrn_key in keys(pxrn_record)
+            if pxrn_key is pxrn_name then
+                set pxrn_value to collections.field(pxrn_record, pxrn_key)
+                if is_number(pxrn_value) then
+                    give back pxrn_value
+                end
+                give back pxrn_fallback
+            end
+        end
+        give back pxrn_fallback
+    end
+
+    to record_text(pxrt_record, pxrt_name, pxrt_fallback)
+        if not is_record(pxrt_record) then
+            give back pxrt_fallback
+        end
+        for each pxrt_key in keys(pxrt_record)
+            if pxrt_key is pxrt_name then
+                set pxrt_value to collections.field(pxrt_record, pxrt_key)
+                if is_text(pxrt_value) then
+                    give back pxrt_value
+                end
+                give back pxrt_fallback
+            end
+        end
+        give back pxrt_fallback
     end
 
     to parse_int(pxpi_text)
@@ -1758,6 +1810,17 @@ module RbProxy
             next_tunnel: 1,
             max_frame: DEFAULT_MAX_FRAME,
             max_input: DEFAULT_MAX_INPUT,
+            max_inflight: DEFAULT_MAX_INFLIGHT,
+            queue_limit: DEFAULT_QUEUE_LIMIT,
+            next_ticket: 1,
+            inflight: [],
+            waiting: [],
+            retry_limit: 0,
+            retry_backoff: 0,
+            state_path: "",
+            journal_path: "",
+            last_saved: 0,
+            last_load: 0,
             stats: {
                 requests: 0,
                 proxied: 0,
@@ -1767,7 +1830,21 @@ module RbProxy
                 ws_upgrades: 0,
                 ws_frames: 0,
                 bytes_relayed: 0,
-                tunnels_closed: 0
+                tunnels_closed: 0,
+                saves: 0,
+                loads: 0,
+                save_failures: 0,
+                load_failures: 0,
+                load_recoveries: 0,
+                journal_appends: 0,
+                journal_replayed: 0,
+                journal_recovered: 0,
+                admitted: 0,
+                queued: 0,
+                queue_rejected: 0,
+                completed: 0,
+                retries: 0,
+                failovers: 0
             }
         }
     end
@@ -1792,6 +1869,34 @@ module RbProxy
             set pxbs_stats.bytes_relayed to pxbs_stats.bytes_relayed + pxbs_amount
         else if pxbs_name is "tunnels_closed" then
             set pxbs_stats.tunnels_closed to pxbs_stats.tunnels_closed + pxbs_amount
+        else if pxbs_name is "saves" then
+            set pxbs_stats.saves to pxbs_stats.saves + pxbs_amount
+        else if pxbs_name is "loads" then
+            set pxbs_stats.loads to pxbs_stats.loads + pxbs_amount
+        else if pxbs_name is "save_failures" then
+            set pxbs_stats.save_failures to pxbs_stats.save_failures + pxbs_amount
+        else if pxbs_name is "load_failures" then
+            set pxbs_stats.load_failures to pxbs_stats.load_failures + pxbs_amount
+        else if pxbs_name is "load_recoveries" then
+            set pxbs_stats.load_recoveries to pxbs_stats.load_recoveries + pxbs_amount
+        else if pxbs_name is "journal_appends" then
+            set pxbs_stats.journal_appends to pxbs_stats.journal_appends + pxbs_amount
+        else if pxbs_name is "journal_replayed" then
+            set pxbs_stats.journal_replayed to pxbs_stats.journal_replayed + pxbs_amount
+        else if pxbs_name is "journal_recovered" then
+            set pxbs_stats.journal_recovered to pxbs_stats.journal_recovered + pxbs_amount
+        else if pxbs_name is "admitted" then
+            set pxbs_stats.admitted to pxbs_stats.admitted + pxbs_amount
+        else if pxbs_name is "queued" then
+            set pxbs_stats.queued to pxbs_stats.queued + pxbs_amount
+        else if pxbs_name is "queue_rejected" then
+            set pxbs_stats.queue_rejected to pxbs_stats.queue_rejected + pxbs_amount
+        else if pxbs_name is "completed" then
+            set pxbs_stats.completed to pxbs_stats.completed + pxbs_amount
+        else if pxbs_name is "retries" then
+            set pxbs_stats.retries to pxbs_stats.retries + pxbs_amount
+        else if pxbs_name is "failovers" then
+            set pxbs_stats.failovers to pxbs_stats.failovers + pxbs_amount
         end
         set pxbs_proxy.stats to pxbs_stats
         give back pxbs_proxy
@@ -1964,6 +2069,34 @@ module RbProxy
             set pxsel_i to pxsel_i + 1
         end
         give back {ok: no, proxy: pxsel_proxy, upstream: nothing, message: "no healthy upstreams"}
+    end
+
+    to select_upstream_avoiding(pxsa_proxy, pxsa_excluded)
+        set pxsa_list to pxsa_proxy.upstreams
+        if not is_list(pxsa_list) then
+            give back {ok: no, proxy: pxsa_proxy, upstream: nothing, message: "no upstreams configured"}
+        end
+        if length(pxsa_list) is 0 then
+            give back {ok: no, proxy: pxsa_proxy, upstream: nothing, message: "no upstreams configured"}
+        end
+        set pxsa_count to length(pxsa_list)
+        set pxsa_start to pxsa_proxy.next_index mod pxsa_count
+        if pxsa_start < 0 then
+            set pxsa_start to 0
+        end
+        set pxsa_i to 0
+        while pxsa_i < pxsa_count
+            set pxsa_index to (pxsa_start + pxsa_i) mod pxsa_count
+            set pxsa_candidate to pxsa_list[pxsa_index]
+            if pxsa_candidate.active is yes and pxsa_candidate.healthy is yes then
+                if number_in_list(pxsa_candidate.id, pxsa_excluded) is no then
+                    set pxsa_proxy.next_index to (pxsa_index + 1) mod pxsa_count
+                    give back {ok: yes, proxy: pxsa_proxy, upstream: pxsa_candidate, message: ""}
+                end
+            end
+            set pxsa_i to pxsa_i + 1
+        end
+        give back {ok: no, proxy: pxsa_proxy, upstream: nothing, message: "no healthy upstreams"}
     end
 
     to record_health(pxrh_proxy, pxrh_id, pxrh_result)
@@ -2142,92 +2275,150 @@ module RbProxy
         give back no
     end
 
+    to build_forward(pxbf_proxy, pxbf_request, pxbf_upstream)
+        if not is_record(pxbf_request) then
+            give back {ok: no, proxy: pxbf_proxy, upstream: nothing, forwarded: nothing, action: "reject", response: text_response(400, "Bad Request\n", ""), message: "request is not an object"}
+        end
+        set pxbf_ws to is_websocket_upgrade(pxbf_request)
+        set pxbf_method to pxbf_request.method
+        if not is_text(pxbf_method) then
+            set pxbf_method to "GET"
+        end
+        set pxbf_path to pxbf_request.path
+        if not is_text(pxbf_path) or pxbf_path is "" then
+            set pxbf_path to "/"
+        end
+        set pxbf_query to pxbf_request.query
+        if not is_text(pxbf_query) then
+            set pxbf_query to ""
+        end
+        set pxbf_target to join_paths(pxbf_upstream.base_path, pxbf_path)
+        if pxbf_query is not "" then
+            set pxbf_target to pxbf_target + "?" + pxbf_query
+        end
+        set pxbf_headers to []
+        set pxbf_original_host to header_get(pxbf_request.headers, "host")
+        set pxbf_connection_tokens to header_tokens(pxbf_request.headers, "connection")
+        if is_list(pxbf_request.headers) then
+            for each pxbf_header in pxbf_request.headers
+                set pxbf_skip to is_hop_header(pxbf_header.name, pxbf_ws)
+                if pxbf_skip is no then
+                    if named_by_connection(pxbf_connection_tokens, pxbf_header.name) is yes then
+                        set pxbf_skip to yes
+                    end
+                end
+                if pxbf_skip is no then
+                    set pxbf_headers to push(pxbf_headers, {name: pxbf_header.name, value: pxbf_header.value})
+                end
+            end
+        end
+        set pxbf_headers to header_set(pxbf_headers, "Host", host_header(pxbf_upstream))
+        if pxbf_original_host is not nothing then
+            set pxbf_headers to header_set(pxbf_headers, "X-Forwarded-Host", pxbf_original_host)
+        end
+        if is_text(pxbf_request.client) then
+            if trim(pxbf_request.client) is not "" then
+                set pxbf_client to trim(pxbf_request.client)
+                set pxbf_existing_forwarded to header_get(pxbf_request.headers, "x-forwarded-for")
+                if is_text(pxbf_existing_forwarded) then
+                    if trim(pxbf_existing_forwarded) is not "" then
+                        set pxbf_client to trim(pxbf_existing_forwarded) + ", " + pxbf_client
+                    end
+                end
+                set pxbf_headers to header_set(pxbf_headers, "X-Forwarded-For", pxbf_client)
+            end
+        end
+        if pxbf_ws is yes then
+            set pxbf_headers to header_set(pxbf_headers, "Connection", "Upgrade")
+            set pxbf_headers to header_set(pxbf_headers, "Upgrade", "websocket")
+        else
+            set pxbf_headers to header_set(pxbf_headers, "Connection", "close")
+        end
+        set pxbf_headers to header_set(pxbf_headers, "Content-Length", to_text(byte_length(pxbf_request.body)))
+        set pxbf_forwarded to {
+            method: pxbf_method,
+            target: pxbf_target,
+            path: pxbf_path,
+            query: pxbf_query,
+            version: pxbf_request.version,
+            headers: pxbf_headers,
+            body: pxbf_request.body,
+            params: [],
+            client: pxbf_request.client
+        }
+        set pxbf_proxy to bump_stat(pxbf_proxy, "requests", 1)
+        if pxbf_ws is yes then
+            give back {ok: yes, proxy: pxbf_proxy, upstream: pxbf_upstream, forwarded: pxbf_forwarded, action: "websocket", response: nothing, message: ""}
+        end
+        set pxbf_upstream.requests to pxbf_upstream.requests + 1
+        set pxbf_proxy to replace_upstream(pxbf_proxy, pxbf_upstream)
+        set pxbf_proxy to bump_stat(pxbf_proxy, "proxied", 1)
+        give back {ok: yes, proxy: pxbf_proxy, upstream: pxbf_upstream, forwarded: pxbf_forwarded, action: "forward", response: nothing, message: ""}
+    end
+
     to prepare_forward(pxpf_proxy, pxpf_request)
         if not is_record(pxpf_request) then
             give back {ok: no, proxy: pxpf_proxy, upstream: nothing, forwarded: nothing, action: "reject", response: text_response(400, "Bad Request\n", ""), message: "request is not an object"}
         end
-        set pxpf_ws to is_websocket_upgrade(pxpf_request)
         set pxpf_selected to select_upstream(pxpf_proxy)
         set pxpf_proxy to pxpf_selected.proxy
         if pxpf_selected.ok is no then
             set pxpf_proxy to bump_stat(pxpf_proxy, "rejected", 1)
             give back {ok: no, proxy: pxpf_proxy, upstream: nothing, forwarded: nothing, action: "reject", response: text_response(503, "Service Unavailable\n", ""), message: pxpf_selected.message}
         end
-        set pxpf_upstream to pxpf_selected.upstream
-        set pxpf_method to pxpf_request.method
-        if not is_text(pxpf_method) then
-            set pxpf_method to "GET"
+        give back build_forward(pxpf_proxy, pxpf_request, pxpf_selected.upstream)
+    end
+
+    to prepare_forward_avoiding(pxpfa_proxy, pxpfa_request, pxpfa_excluded)
+        if not is_record(pxpfa_request) then
+            give back {ok: no, proxy: pxpfa_proxy, upstream: nothing, forwarded: nothing, action: "reject", response: text_response(400, "Bad Request\n", ""), message: "request is not an object"}
         end
-        set pxpf_path to pxpf_request.path
-        if not is_text(pxpf_path) or pxpf_path is "" then
-            set pxpf_path to "/"
+        set pxpfa_selected to select_upstream_avoiding(pxpfa_proxy, pxpfa_excluded)
+        set pxpfa_proxy to pxpfa_selected.proxy
+        if pxpfa_selected.ok is no then
+            set pxpfa_proxy to bump_stat(pxpfa_proxy, "rejected", 1)
+            give back {ok: no, proxy: pxpfa_proxy, upstream: nothing, forwarded: nothing, action: "reject", response: text_response(503, "Service Unavailable\n", ""), message: pxpfa_selected.message}
         end
-        set pxpf_query to pxpf_request.query
-        if not is_text(pxpf_query) then
-            set pxpf_query to ""
-        end
-        set pxpf_target to join_paths(pxpf_upstream.base_path, pxpf_path)
-        if pxpf_query is not "" then
-            set pxpf_target to pxpf_target + "?" + pxpf_query
-        end
-        set pxpf_headers to []
-        set pxpf_original_host to header_get(pxpf_request.headers, "host")
-        set pxpf_connection_tokens to header_tokens(pxpf_request.headers, "connection")
-        if is_list(pxpf_request.headers) then
-            for each pxpf_header in pxpf_request.headers
-                set pxpf_skip to is_hop_header(pxpf_header.name, pxpf_ws)
-                if pxpf_skip is no then
-                    if named_by_connection(pxpf_connection_tokens, pxpf_header.name) is yes then
-                        set pxpf_skip to yes
+        give back build_forward(pxpfa_proxy, pxpfa_request, pxpfa_selected.upstream)
+    end
+
+    to forward_with_failover(pxfw_proxy, pxfw_request, pxfw_failures)
+        set pxfw_excluded to []
+        set pxfw_attempts to 0
+        if is_list(pxfw_failures) then
+            for each pxfw_failure in pxfw_failures
+                set pxfw_selected to select_upstream_avoiding(pxfw_proxy, pxfw_excluded)
+                set pxfw_proxy to pxfw_selected.proxy
+                if pxfw_selected.ok is yes then
+                    set pxfw_id to pxfw_selected.upstream.id
+                    set pxfw_status to 0
+                    if is_number(pxfw_failure) then
+                        set pxfw_status to pxfw_failure
+                    else if is_record(pxfw_failure) then
+                        if is_number(pxfw_failure.status) then
+                            set pxfw_status to pxfw_failure.status
+                        end
                     end
-                end
-                if pxpf_skip is no then
-                    set pxpf_headers to push(pxpf_headers, {name: pxpf_header.name, value: pxpf_header.value})
+                    set pxfw_recorded to record_health(pxfw_proxy, pxfw_id, {ok: no, status: pxfw_status})
+                    set pxfw_proxy to pxfw_recorded.proxy
+                    set pxfw_excluded to push(pxfw_excluded, pxfw_id)
+                    set pxfw_proxy to bump_stat(pxfw_proxy, "retries", 1)
+                    set pxfw_attempts to pxfw_attempts + 1
                 end
             end
         end
-        set pxpf_headers to header_set(pxpf_headers, "Host", host_header(pxpf_upstream))
-        if pxpf_original_host is not nothing then
-            set pxpf_headers to header_set(pxpf_headers, "X-Forwarded-Host", pxpf_original_host)
-        end
-        if is_text(pxpf_request.client) then
-            if trim(pxpf_request.client) is not "" then
-                set pxpf_client to trim(pxpf_request.client)
-                set pxpf_existing_forwarded to header_get(pxpf_request.headers, "x-forwarded-for")
-                if is_text(pxpf_existing_forwarded) then
-                    if trim(pxpf_existing_forwarded) is not "" then
-                        set pxpf_client to trim(pxpf_existing_forwarded) + ", " + pxpf_client
-                    end
-                end
-                set pxpf_headers to header_set(pxpf_headers, "X-Forwarded-For", pxpf_client)
-            end
-        end
-        if pxpf_ws is yes then
-            set pxpf_headers to header_set(pxpf_headers, "Connection", "Upgrade")
-            set pxpf_headers to header_set(pxpf_headers, "Upgrade", "websocket")
+        set pxfw_handled to nothing
+        if length(pxfw_excluded) > 0 then
+            set pxfw_handled to prepare_forward_avoiding(pxfw_proxy, pxfw_request, pxfw_excluded)
         else
-            set pxpf_headers to header_set(pxpf_headers, "Connection", "close")
+            set pxfw_handled to prepare_forward(pxfw_proxy, pxfw_request)
         end
-        set pxpf_headers to header_set(pxpf_headers, "Content-Length", to_text(byte_length(pxpf_request.body)))
-        set pxpf_forwarded to {
-            method: pxpf_method,
-            target: pxpf_target,
-            path: pxpf_path,
-            query: pxpf_query,
-            version: pxpf_request.version,
-            headers: pxpf_headers,
-            body: pxpf_request.body,
-            params: [],
-            client: pxpf_request.client
-        }
-        set pxpf_proxy to bump_stat(pxpf_proxy, "requests", 1)
-        if pxpf_ws is yes then
-            give back {ok: yes, proxy: pxpf_proxy, upstream: pxpf_upstream, forwarded: pxpf_forwarded, action: "websocket", response: nothing, message: ""}
+        if pxfw_handled.ok is yes and length(pxfw_excluded) > 0 then
+            set pxfw_handled.proxy to bump_stat(pxfw_handled.proxy, "failovers", length(pxfw_excluded))
         end
-        set pxpf_upstream.requests to pxpf_upstream.requests + 1
-        set pxpf_proxy to replace_upstream(pxpf_proxy, pxpf_upstream)
-        set pxpf_proxy to bump_stat(pxpf_proxy, "proxied", 1)
-        give back {ok: yes, proxy: pxpf_proxy, upstream: pxpf_upstream, forwarded: pxpf_forwarded, action: "forward", response: nothing, message: ""}
+        set pxfw_handled.attempts to pxfw_attempts
+        set pxfw_handled.failed to pxfw_excluded
+        give back pxfw_handled
     end
 
     to handle_request(pxhrq_proxy, pxhrq_request)
@@ -2701,6 +2892,24 @@ module RbProxy
         if is_number(pxcf_config.max_input) then
             set pxcf_proxy_state.max_input to positive_count(pxcf_config.max_input, DEFAULT_MAX_INPUT)
         end
+        if is_number(pxcf_config.max_inflight) then
+            set pxcf_proxy_state.max_inflight to positive_count(pxcf_config.max_inflight, DEFAULT_MAX_INFLIGHT)
+        end
+        if is_number(pxcf_config.queue_limit) then
+            set pxcf_proxy_state.queue_limit to non_negative_number(pxcf_config.queue_limit, DEFAULT_QUEUE_LIMIT)
+        end
+        if is_number(pxcf_config.retry_limit) then
+            set pxcf_proxy_state.retry_limit to non_negative_number(pxcf_config.retry_limit, 0)
+        end
+        if is_number(pxcf_config.retry_backoff) then
+            set pxcf_proxy_state.retry_backoff to non_negative_number(pxcf_config.retry_backoff, 0)
+        end
+        if is_text(pxcf_config.state_path) then
+            set pxcf_proxy_state.state_path to pxcf_config.state_path
+        end
+        if is_text(pxcf_config.journal_path) then
+            set pxcf_proxy_state.journal_path to pxcf_config.journal_path
+        end
         if pxcf_proxy_state.max_frame > pxcf_proxy_state.max_input then
             set pxcf_proxy_state.max_frame to pxcf_proxy_state.max_input
         end
@@ -2725,6 +2934,628 @@ module RbProxy
         give back apply_config(pxpc_created, pxpc_config)
     end
 
+    // ---- persistence -------------------------------------------------------
+
+    to remove_quiet(pxrq_path)
+        if not is_text(pxrq_path) then
+            give back no
+        end
+        try
+            if files.exists(pxrq_path) is yes then
+                files.delete(pxrq_path)
+            end
+        catch error of Error pxrq_problem
+            give back no
+        end
+        give back yes
+    end
+
+    to snapshot_upstream(pxsu_upstream)
+        give back {
+            id: pxsu_upstream.id,
+            url: pxsu_upstream.url,
+            active: pxsu_upstream.active,
+            healthy: pxsu_upstream.healthy,
+            successes: pxsu_upstream.successes,
+            failures: pxsu_upstream.failures,
+            checks: pxsu_upstream.checks,
+            requests: pxsu_upstream.requests,
+            failures_total: pxsu_upstream.failures_total,
+            last_status: pxsu_upstream.last_status,
+            last_latency: pxsu_upstream.last_latency,
+            last_checked: pxsu_upstream.last_checked,
+            next_check: pxsu_upstream.next_check
+        }
+    end
+
+    to snapshot_encode(pxsne_proxy)
+        if not is_record(pxsne_proxy) then
+            give back {ok: no, text: "", upstreams: 0, message: "proxy is not an object"}
+        end
+        set pxsne_items to []
+        if is_list(pxsne_proxy.upstreams) then
+            for each pxsne_upstream in pxsne_proxy.upstreams
+                if is_record(pxsne_upstream) then
+                    set pxsne_items to push(pxsne_items, snapshot_upstream(pxsne_upstream))
+                end
+            end
+        end
+        set pxsne_payload to {
+            format: SNAPSHOT_FORMAT,
+            version: SNAPSHOT_VERSION,
+            server_version: SERVER_VERSION,
+            clock: pxsne_proxy.clock,
+            health_path: pxsne_proxy.health_path,
+            health_method: pxsne_proxy.health_method,
+            healthy_after: pxsne_proxy.healthy_after,
+            unhealthy_after: pxsne_proxy.unhealthy_after,
+            check_interval: pxsne_proxy.check_interval,
+            max_frame: pxsne_proxy.max_frame,
+            max_input: pxsne_proxy.max_input,
+            max_inflight: pxsne_proxy.max_inflight,
+            queue_limit: pxsne_proxy.queue_limit,
+            retry_limit: pxsne_proxy.retry_limit,
+            retry_backoff: pxsne_proxy.retry_backoff,
+            next_upstream: pxsne_proxy.next_upstream,
+            next_index: pxsne_proxy.next_index,
+            health_index: pxsne_proxy.health_index,
+            next_tunnel: pxsne_proxy.next_tunnel,
+            stats: pxsne_proxy.stats,
+            upstreams: pxsne_items
+        }
+        set pxsne_text to json.stringify(pxsne_payload)
+        give back {ok: yes, text: hash.sha256(pxsne_text) + " " + pxsne_text + "\n", upstreams: length(pxsne_items), message: ""}
+    end
+
+    to restore_stats(pxrst_base, pxrst_source)
+        set pxrst_stats to pxrst_base
+        set pxrst_stats.requests to non_negative_number(record_number(pxrst_source, "requests", pxrst_stats.requests), pxrst_stats.requests)
+        set pxrst_stats.proxied to non_negative_number(record_number(pxrst_source, "proxied", pxrst_stats.proxied), pxrst_stats.proxied)
+        set pxrst_stats.rejected to non_negative_number(record_number(pxrst_source, "rejected", pxrst_stats.rejected), pxrst_stats.rejected)
+        set pxrst_stats.health_checks to non_negative_number(record_number(pxrst_source, "health_checks", pxrst_stats.health_checks), pxrst_stats.health_checks)
+        set pxrst_stats.health_failures to non_negative_number(record_number(pxrst_source, "health_failures", pxrst_stats.health_failures), pxrst_stats.health_failures)
+        set pxrst_stats.ws_upgrades to non_negative_number(record_number(pxrst_source, "ws_upgrades", pxrst_stats.ws_upgrades), pxrst_stats.ws_upgrades)
+        set pxrst_stats.ws_frames to non_negative_number(record_number(pxrst_source, "ws_frames", pxrst_stats.ws_frames), pxrst_stats.ws_frames)
+        set pxrst_stats.bytes_relayed to non_negative_number(record_number(pxrst_source, "bytes_relayed", pxrst_stats.bytes_relayed), pxrst_stats.bytes_relayed)
+        set pxrst_stats.tunnels_closed to non_negative_number(record_number(pxrst_source, "tunnels_closed", pxrst_stats.tunnels_closed), pxrst_stats.tunnels_closed)
+        set pxrst_stats.saves to non_negative_number(record_number(pxrst_source, "saves", pxrst_stats.saves), pxrst_stats.saves)
+        set pxrst_stats.loads to non_negative_number(record_number(pxrst_source, "loads", pxrst_stats.loads), pxrst_stats.loads)
+        set pxrst_stats.save_failures to non_negative_number(record_number(pxrst_source, "save_failures", pxrst_stats.save_failures), pxrst_stats.save_failures)
+        set pxrst_stats.load_failures to non_negative_number(record_number(pxrst_source, "load_failures", pxrst_stats.load_failures), pxrst_stats.load_failures)
+        set pxrst_stats.load_recoveries to non_negative_number(record_number(pxrst_source, "load_recoveries", pxrst_stats.load_recoveries), pxrst_stats.load_recoveries)
+        set pxrst_stats.journal_appends to non_negative_number(record_number(pxrst_source, "journal_appends", pxrst_stats.journal_appends), pxrst_stats.journal_appends)
+        set pxrst_stats.journal_replayed to non_negative_number(record_number(pxrst_source, "journal_replayed", pxrst_stats.journal_replayed), pxrst_stats.journal_replayed)
+        set pxrst_stats.journal_recovered to non_negative_number(record_number(pxrst_source, "journal_recovered", pxrst_stats.journal_recovered), pxrst_stats.journal_recovered)
+        set pxrst_stats.admitted to non_negative_number(record_number(pxrst_source, "admitted", pxrst_stats.admitted), pxrst_stats.admitted)
+        set pxrst_stats.queued to non_negative_number(record_number(pxrst_source, "queued", pxrst_stats.queued), pxrst_stats.queued)
+        set pxrst_stats.queue_rejected to non_negative_number(record_number(pxrst_source, "queue_rejected", pxrst_stats.queue_rejected), pxrst_stats.queue_rejected)
+        set pxrst_stats.completed to non_negative_number(record_number(pxrst_source, "completed", pxrst_stats.completed), pxrst_stats.completed)
+        set pxrst_stats.retries to non_negative_number(record_number(pxrst_source, "retries", pxrst_stats.retries), pxrst_stats.retries)
+        set pxrst_stats.failovers to non_negative_number(record_number(pxrst_source, "failovers", pxrst_stats.failovers), pxrst_stats.failovers)
+        give back pxrst_stats
+    end
+
+    to snapshot_decode(pxsd_text)
+        set pxsd_empty to {ok: no, proxy: nothing, upstreams: 0, duplicates: 0, skipped: 0, message: "snapshot is not text"}
+        if not is_text(pxsd_text) then
+            give back pxsd_empty
+        end
+        set pxsd_clean to trim(pxsd_text)
+        if pxsd_clean is "" then
+            set pxsd_empty.message to "snapshot is empty"
+            give back pxsd_empty
+        end
+        set pxsd_separator to text.index_of(pxsd_clean, " ")
+        if pxsd_separator is nothing then
+            set pxsd_empty.message to "snapshot is missing its checksum"
+            give back pxsd_empty
+        end
+        if pxsd_separator is not 64 then
+            set pxsd_empty.message to "snapshot checksum must be 64 hexadecimal characters"
+            give back pxsd_empty
+        end
+        set pxsd_checksum to slice_safe(pxsd_clean, 0, 64)
+        set pxsd_body to slice_safe(pxsd_clean, 65, length(pxsd_clean) - 65)
+        if lowercase(hash.sha256(pxsd_body)) is not lowercase(pxsd_checksum) then
+            set pxsd_empty.message to "snapshot checksum mismatch"
+            give back pxsd_empty
+        end
+        set pxsd_payload to nothing
+        try
+            set pxsd_payload to json.parse(pxsd_body)
+        catch error of Error pxsd_problem
+            set pxsd_empty.message to "snapshot payload is not valid JSON: " + pxsd_problem.message
+            give back pxsd_empty
+        end
+        if not is_record(pxsd_payload) then
+            set pxsd_empty.message to "snapshot payload is not an object"
+            give back pxsd_empty
+        end
+        if pxsd_payload.format is not SNAPSHOT_FORMAT then
+            set pxsd_empty.message to "unknown snapshot format"
+            give back pxsd_empty
+        end
+        if pxsd_payload.version is not SNAPSHOT_VERSION then
+            set pxsd_empty.message to "unsupported snapshot version"
+            give back pxsd_empty
+        end
+        if not is_list(pxsd_payload.upstreams) then
+            set pxsd_empty.message to "snapshot upstreams are not a list"
+            give back pxsd_empty
+        end
+        set pxsd_proxy to new_proxy(0)
+        set pxsd_path to record_text(pxsd_payload, "health_path", DEFAULT_HEALTH_PATH)
+        if trim(pxsd_path) is "" then
+            set pxsd_path to DEFAULT_HEALTH_PATH
+        end
+        set pxsd_proxy.health_path to pxsd_path
+        set pxsd_method to uppercase(trim(record_text(pxsd_payload, "health_method", "GET")))
+        if pxsd_method is "" then
+            set pxsd_method to "GET"
+        end
+        set pxsd_proxy.health_method to pxsd_method
+        set pxsd_proxy.healthy_after to positive_count(record_number(pxsd_payload, "healthy_after", 2), 2)
+        set pxsd_proxy.unhealthy_after to positive_count(record_number(pxsd_payload, "unhealthy_after", 3), 3)
+        set pxsd_proxy.check_interval to non_negative_number(record_number(pxsd_payload, "check_interval", 30), 30)
+        set pxsd_proxy.max_frame to positive_count(record_number(pxsd_payload, "max_frame", DEFAULT_MAX_FRAME), DEFAULT_MAX_FRAME)
+        set pxsd_proxy.max_input to positive_count(record_number(pxsd_payload, "max_input", DEFAULT_MAX_INPUT), DEFAULT_MAX_INPUT)
+        if pxsd_proxy.max_frame > pxsd_proxy.max_input then
+            set pxsd_proxy.max_frame to pxsd_proxy.max_input
+        end
+        set pxsd_proxy.max_inflight to positive_count(record_number(pxsd_payload, "max_inflight", DEFAULT_MAX_INFLIGHT), DEFAULT_MAX_INFLIGHT)
+        set pxsd_proxy.queue_limit to non_negative_number(record_number(pxsd_payload, "queue_limit", DEFAULT_QUEUE_LIMIT), DEFAULT_QUEUE_LIMIT)
+        set pxsd_proxy.retry_limit to non_negative_number(record_number(pxsd_payload, "retry_limit", 0), 0)
+        set pxsd_proxy.retry_backoff to non_negative_number(record_number(pxsd_payload, "retry_backoff", 0), 0)
+        set pxsd_proxy.clock to non_negative_number(record_number(pxsd_payload, "clock", 0), 0)
+        set pxsd_proxy.next_index to non_negative_number(record_number(pxsd_payload, "next_index", 0), 0)
+        set pxsd_proxy.health_index to non_negative_number(record_number(pxsd_payload, "health_index", 0), 0)
+        set pxsd_proxy.next_tunnel to positive_count(record_number(pxsd_payload, "next_tunnel", 1), 1)
+        set pxsd_proxy.stats to restore_stats(pxsd_proxy.stats, pxsd_payload.stats)
+        set pxsd_items to []
+        set pxsd_used to []
+        set pxsd_next to positive_count(record_number(pxsd_payload, "next_upstream", 1), 1)
+        set pxsd_duplicates to 0
+        set pxsd_skipped to 0
+        for each pxsd_item in pxsd_payload.upstreams
+            set pxsd_item_ok to no
+            if is_record(pxsd_item) then
+                if is_text(pxsd_item.url) then
+                    set pxsd_item_ok to yes
+                end
+            end
+            if pxsd_item_ok is no then
+                set pxsd_skipped to pxsd_skipped + 1
+            else
+                set pxsd_created to new_upstream(pxsd_item.url)
+                if pxsd_created.ok is no then
+                    set pxsd_skipped to pxsd_skipped + 1
+                else
+                    set pxsd_upstream to pxsd_created.upstream
+                    set pxsd_key to canonical_upstream_key(pxsd_upstream)
+                    set pxsd_duplicate to no
+                    for each pxsd_existing in pxsd_items
+                        if canonical_upstream_key(pxsd_existing) is pxsd_key then
+                            set pxsd_duplicate to yes
+                        end
+                    end
+                    if pxsd_duplicate is yes then
+                        set pxsd_duplicates to pxsd_duplicates + 1
+                    else
+                        set pxsd_id to pxsd_next
+                        if is_number(pxsd_item.id) then
+                            if floor(pxsd_item.id) is pxsd_item.id and pxsd_item.id >= 1 then
+                                if number_in_list(pxsd_item.id, pxsd_used) is no then
+                                    set pxsd_id to pxsd_item.id
+                                end
+                            end
+                        end
+                        while number_in_list(pxsd_id, pxsd_used) is yes
+                            set pxsd_id to pxsd_id + 1
+                        end
+                        set pxsd_upstream.id to pxsd_id
+                        set pxsd_used to push(pxsd_used, pxsd_id)
+                        if pxsd_id >= pxsd_next then
+                            set pxsd_next to pxsd_id + 1
+                        end
+                        if pxsd_item.active is yes or pxsd_item.active is no then
+                            set pxsd_upstream.active to pxsd_item.active
+                        end
+                        if pxsd_item.healthy is yes or pxsd_item.healthy is no then
+                            set pxsd_upstream.healthy to pxsd_item.healthy
+                        end
+                        set pxsd_upstream.successes to non_negative_number(record_number(pxsd_item, "successes", 0), 0)
+                        set pxsd_upstream.failures to non_negative_number(record_number(pxsd_item, "failures", 0), 0)
+                        set pxsd_upstream.checks to non_negative_number(record_number(pxsd_item, "checks", 0), 0)
+                        set pxsd_upstream.requests to non_negative_number(record_number(pxsd_item, "requests", 0), 0)
+                        set pxsd_upstream.failures_total to non_negative_number(record_number(pxsd_item, "failures_total", 0), 0)
+                        set pxsd_upstream.last_status to non_negative_number(record_number(pxsd_item, "last_status", 0), 0)
+                        set pxsd_upstream.last_latency to non_negative_number(record_number(pxsd_item, "last_latency", 0), 0)
+                        set pxsd_upstream.last_checked to non_negative_number(record_number(pxsd_item, "last_checked", 0), 0)
+                        set pxsd_upstream.next_check to non_negative_number(record_number(pxsd_item, "next_check", 0), 0)
+                        set pxsd_items to push(pxsd_items, pxsd_upstream)
+                    end
+                end
+            end
+        end
+        set pxsd_proxy.upstreams to pxsd_items
+        set pxsd_proxy.next_upstream to pxsd_next
+        give back {ok: yes, proxy: pxsd_proxy, upstreams: length(pxsd_items), duplicates: pxsd_duplicates, skipped: pxsd_skipped, message: ""}
+    end
+
+    to save_snapshot(pxsav_proxy, pxsav_path)
+        set pxsav_fail to {ok: no, proxy: pxsav_proxy, path: pxsav_path, backup: "", bytes: 0, upstreams: 0, message: ""}
+        if not is_record(pxsav_proxy) then
+            set pxsav_fail.message to "proxy is not an object"
+            give back pxsav_fail
+        end
+        if not is_text(pxsav_path) then
+            set pxsav_fail.message to "snapshot path must not be empty"
+            give back pxsav_fail
+        end
+        if trim(pxsav_path) is "" then
+            set pxsav_fail.message to "snapshot path must not be empty"
+            give back pxsav_fail
+        end
+        set pxsav_encoded to snapshot_encode(pxsav_proxy)
+        if pxsav_encoded.ok is no then
+            set pxsav_fail.message to pxsav_encoded.message
+            give back pxsav_fail
+        end
+        set pxsav_temporary to pxsav_path + TEMP_SUFFIX
+        set pxsav_backup to pxsav_path + BACKUP_SUFFIX
+        set pxsav_backup_temporary to pxsav_backup + TEMP_SUFFIX
+        try
+            if files.exists(pxsav_path) is yes then
+                set pxsav_current to files.read(pxsav_path)
+                files.write(pxsav_backup_temporary, pxsav_current)
+                files.rename(pxsav_backup_temporary, pxsav_backup)
+            end
+            files.write(pxsav_temporary, pxsav_encoded.text)
+            files.rename(pxsav_temporary, pxsav_path)
+        catch error of Error pxsav_problem
+            remove_quiet(pxsav_temporary)
+            remove_quiet(pxsav_backup_temporary)
+            set pxsav_proxy to bump_stat(pxsav_proxy, "save_failures", 1)
+            set pxsav_fail.proxy to pxsav_proxy
+            set pxsav_fail.message to "cannot save snapshot: " + pxsav_problem.message
+            give back pxsav_fail
+        end
+        set pxsav_proxy.state_path to pxsav_path
+        set pxsav_proxy.last_saved to pxsav_proxy.clock
+        set pxsav_proxy to bump_stat(pxsav_proxy, "saves", 1)
+        give back {ok: yes, proxy: pxsav_proxy, path: pxsav_path, backup: pxsav_backup, bytes: byte_length(pxsav_encoded.text), upstreams: pxsav_encoded.upstreams, message: ""}
+    end
+
+    to load_snapshot(pxloa_proxy, pxloa_path)
+        set pxloa_fail to {ok: no, proxy: pxloa_proxy, path: pxloa_path, upstreams: 0, duplicates: 0, skipped: 0, recovered: no, message: ""}
+        if not is_record(pxloa_proxy) then
+            set pxloa_fail.message to "proxy is not an object"
+            give back pxloa_fail
+        end
+        if not is_text(pxloa_path) then
+            set pxloa_fail.message to "snapshot path must not be empty"
+            give back pxloa_fail
+        end
+        if trim(pxloa_path) is "" then
+            set pxloa_fail.message to "snapshot path must not be empty"
+            give back pxloa_fail
+        end
+        set pxloa_backup_path to pxloa_path + BACKUP_SUFFIX
+        set pxloa_candidates to []
+        if files.exists(pxloa_path) is yes then
+            set pxloa_candidates to push(pxloa_candidates, pxloa_path)
+        end
+        if files.exists(pxloa_backup_path) is yes then
+            set pxloa_candidates to push(pxloa_candidates, pxloa_backup_path)
+        end
+        if length(pxloa_candidates) is 0 then
+            set pxloa_proxy to bump_stat(pxloa_proxy, "load_failures", 1)
+            set pxloa_fail.proxy to pxloa_proxy
+            set pxloa_fail.message to "snapshot not found: " + pxloa_path
+            give back pxloa_fail
+        end
+        set pxloa_last_error to ""
+        set pxloa_recovered to no
+        for each pxloa_candidate in pxloa_candidates
+            set pxloa_text to ""
+            set pxloa_read_ok to yes
+            try
+                set pxloa_text to files.read(pxloa_candidate)
+            catch error of Error pxloa_problem
+                set pxloa_read_ok to no
+                set pxloa_last_error to "cannot read " + pxloa_candidate + ": " + pxloa_problem.message
+            end
+            if pxloa_read_ok is yes then
+                set pxloa_decoded to snapshot_decode(pxloa_text)
+                if pxloa_decoded.ok is yes then
+                    set pxloa_restored to pxloa_decoded.proxy
+                    set pxloa_restored.last_load to pxloa_restored.clock
+                    set pxloa_restored.state_path to pxloa_path
+                    if pxloa_candidate is not pxloa_path then
+                        set pxloa_recovered to yes
+                    end
+                    set pxloa_restored to bump_stat(pxloa_restored, "loads", 1)
+                    if pxloa_recovered is yes then
+                        set pxloa_restored to bump_stat(pxloa_restored, "load_recoveries", 1)
+                    end
+                    give back {ok: yes, proxy: pxloa_restored, path: pxloa_path, upstreams: pxloa_decoded.upstreams, duplicates: pxloa_decoded.duplicates, skipped: pxloa_decoded.skipped, recovered: pxloa_recovered, message: ""}
+                end
+                set pxloa_last_error to pxloa_decoded.message
+            end
+        end
+        set pxloa_proxy to bump_stat(pxloa_proxy, "load_failures", 1)
+        set pxloa_fail.proxy to pxloa_proxy
+        set pxloa_fail.message to pxloa_last_error
+        give back pxloa_fail
+    end
+
+    to persist_state(pxps_proxy, pxps_path)
+        give back save_snapshot(pxps_proxy, pxps_path)
+    end
+
+    to restore_state(pxrss_proxy, pxrss_path)
+        give back load_snapshot(pxrss_proxy, pxrss_path)
+    end
+
+    // ---- append-only journal ------------------------------------------------
+
+    to journal_encode(pxje_event)
+        set pxje_text to json.stringify(pxje_event)
+        give back hash.sha256(pxje_text) + " " + pxje_text + "\n"
+    end
+
+    to journal_decode(pxjd_line)
+        if not is_text(pxjd_line) then
+            give back {ok: no, event: nothing, message: "journal line is not text"}
+        end
+        set pxjd_clean to trim(pxjd_line)
+        if pxjd_clean is "" then
+            give back {ok: no, event: nothing, message: "journal line is empty"}
+        end
+        set pxjd_separator to text.index_of(pxjd_clean, " ")
+        if pxjd_separator is nothing then
+            give back {ok: no, event: nothing, message: "journal line is missing its checksum"}
+        end
+        if pxjd_separator is not 64 then
+            give back {ok: no, event: nothing, message: "journal checksum must be 64 hexadecimal characters"}
+        end
+        set pxjd_checksum to slice_safe(pxjd_clean, 0, 64)
+        set pxjd_body to slice_safe(pxjd_clean, 65, length(pxjd_clean) - 65)
+        if lowercase(hash.sha256(pxjd_body)) is not lowercase(pxjd_checksum) then
+            give back {ok: no, event: nothing, message: "journal checksum mismatch"}
+        end
+        set pxjd_event to nothing
+        try
+            set pxjd_event to json.parse(pxjd_body)
+        catch error of Error pxjd_problem
+            give back {ok: no, event: nothing, message: "journal payload is not valid JSON: " + pxjd_problem.message}
+        end
+        if not is_record(pxjd_event) then
+            give back {ok: no, event: nothing, message: "journal payload is not an object"}
+        end
+        give back {ok: yes, event: pxjd_event, message: ""}
+    end
+
+    to journal_append(pxja_path, pxja_event)
+        if not is_text(pxja_path) then
+            give back {ok: no, path: pxja_path, bytes: 0, message: "journal path must not be empty"}
+        end
+        if trim(pxja_path) is "" then
+            give back {ok: no, path: pxja_path, bytes: 0, message: "journal path must not be empty"}
+        end
+        if not is_record(pxja_event) then
+            give back {ok: no, path: pxja_path, bytes: 0, message: "journal event is not an object"}
+        end
+        set pxja_line to journal_encode(pxja_event)
+        try
+            files.append(pxja_path, pxja_line)
+        catch error of Error pxja_problem
+            give back {ok: no, path: pxja_path, bytes: 0, message: "cannot append to journal: " + pxja_problem.message}
+        end
+        give back {ok: yes, path: pxja_path, bytes: byte_length(pxja_line), message: ""}
+    end
+
+    to journal_replay(pxjrp_proxy, pxjrp_path)
+        set pxjrp_state to pxjrp_proxy
+        set pxjrp_applied to 0
+        set pxjrp_errors to []
+        set pxjrp_recoveries to []
+        set pxjrp_recovered to no
+        if not is_text(pxjrp_path) then
+            give back {ok: no, proxy: pxjrp_state, path: pxjrp_path, applied: 0, recovered: no, errors: ["journal path must not be empty"], message: "journal path must not be empty"}
+        end
+        if trim(pxjrp_path) is "" then
+            give back {ok: no, proxy: pxjrp_state, path: pxjrp_path, applied: 0, recovered: no, errors: ["journal path must not be empty"], message: "journal path must not be empty"}
+        end
+        if files.exists(pxjrp_path) is no then
+            give back {ok: no, proxy: pxjrp_state, path: pxjrp_path, applied: 0, recovered: no, errors: ["journal not found: " + pxjrp_path], message: "journal not found: " + pxjrp_path}
+        end
+        set pxjrp_text to ""
+        try
+            set pxjrp_text to files.read(pxjrp_path)
+        catch error of Error pxjrp_problem
+            give back {ok: no, proxy: pxjrp_state, path: pxjrp_path, applied: 0, recovered: no, errors: ["cannot read journal: " + pxjrp_problem.message], message: "cannot read journal: " + pxjrp_problem.message}
+        end
+        set pxjrp_lines to text.split(pxjrp_text, "\n")
+        for each pxjrp_line in pxjrp_lines
+            if trim(pxjrp_line) is not "" then
+                set pxjrp_decoded to journal_decode(pxjrp_line)
+                if pxjrp_decoded.ok is no then
+                    set pxjrp_recovered to yes
+                    set pxjrp_recoveries to push(pxjrp_recoveries, pxjrp_decoded.message)
+                    break
+                end
+                set pxjrp_result to dispatch_event(pxjrp_state, pxjrp_decoded.event)
+                set pxjrp_state to pxjrp_result.proxy
+                set pxjrp_applied to pxjrp_applied + 1
+                if pxjrp_result.ok is no then
+                    if length(pxjrp_result.errors) is 0 then
+                        set pxjrp_errors to push(pxjrp_errors, pxjrp_result.message)
+                    else
+                        for each pxjrp_problem in pxjrp_result.errors
+                            set pxjrp_errors to push(pxjrp_errors, pxjrp_problem)
+                        end
+                    end
+                end
+            end
+        end
+        set pxjrp_state to bump_stat(pxjrp_state, "journal_replayed", pxjrp_applied)
+        if pxjrp_recovered is yes then
+            set pxjrp_state to bump_stat(pxjrp_state, "journal_recovered", 1)
+        end
+        set pxjrp_state.journal_path to pxjrp_path
+        set pxjrp_message to ""
+        if pxjrp_recovered is yes then
+            set pxjrp_message to "recovered from an incomplete journal tail"
+        end
+        give back {ok: length(pxjrp_errors) is 0, proxy: pxjrp_state, path: pxjrp_path, applied: pxjrp_applied, recovered: pxjrp_recovered, errors: pxjrp_errors, recovery_errors: pxjrp_recoveries, message: pxjrp_message}
+    end
+
+    to recover_proxy(pxrcv_proxy, pxrcv_snapshot, pxrcv_journal)
+        set pxrcv_state to pxrcv_proxy
+        set pxrcv_loaded to no
+        set pxrcv_snapshot_ok to no
+        if is_text(pxrcv_snapshot) then
+            if trim(pxrcv_snapshot) is not "" then
+                set pxrcv_snapshot_ok to yes
+            end
+        end
+        if pxrcv_snapshot_ok is yes then
+            set pxrcv_loaded_result to load_snapshot(pxrcv_state, pxrcv_snapshot)
+            if pxrcv_loaded_result.ok is no then
+                give back {ok: no, proxy: pxrcv_state, snapshot: no, journal: no, message: pxrcv_loaded_result.message}
+            end
+            set pxrcv_state to pxrcv_loaded_result.proxy
+            set pxrcv_loaded to yes
+        end
+        set pxrcv_journal_result to nothing
+        set pxrcv_journal_ok to no
+        if is_text(pxrcv_journal) then
+            if trim(pxrcv_journal) is not "" then
+                set pxrcv_journal_ok to yes
+            end
+        end
+        if pxrcv_journal_ok is yes then
+            set pxrcv_journal_result to journal_replay(pxrcv_state, pxrcv_journal)
+            set pxrcv_state to pxrcv_journal_result.proxy
+            if pxrcv_journal_result.ok is no then
+                give back {ok: no, proxy: pxrcv_state, snapshot: pxrcv_loaded, journal: no, message: "cannot replay journal: " + pxrcv_journal_result.message}
+            end
+        end
+        give back {ok: yes, proxy: pxrcv_state, snapshot: pxrcv_loaded, journal: pxrcv_journal_result is not nothing, message: ""}
+    end
+
+    // ---- deterministic concurrency controls --------------------------------
+
+    to promote_waiting(pxpw_proxy)
+        set pxpw_promoted to []
+        set pxpw_state to pxpw_proxy
+        while length(pxpw_state.waiting) > 0 and length(pxpw_state.inflight) < pxpw_state.max_inflight
+            set pxpw_ticket to pxpw_state.waiting[0]
+            set pxpw_ticket.state to "inflight"
+            set pxpw_state.waiting to skip(pxpw_state.waiting, 1)
+            set pxpw_state.inflight to push(pxpw_state.inflight, pxpw_ticket)
+            set pxpw_promoted to push(pxpw_promoted, pxpw_ticket)
+        end
+        give back {ok: yes, proxy: pxpw_state, promoted: pxpw_promoted, message: ""}
+    end
+
+    to set_concurrency(pxsc_proxy, pxsc_max_inflight, pxsc_queue_limit)
+        set pxsc_proxy.max_inflight to positive_count(pxsc_max_inflight, pxsc_proxy.max_inflight)
+        set pxsc_proxy.queue_limit to non_negative_number(pxsc_queue_limit, pxsc_proxy.queue_limit)
+        set pxsc_promoted to promote_waiting(pxsc_proxy)
+        give back {ok: yes, proxy: pxsc_promoted.proxy, promoted: pxsc_promoted.promoted, message: ""}
+    end
+
+    to begin_request(pxbr_proxy, pxbr_client)
+        set pxbr_id to pxbr_proxy.next_ticket
+        set pxbr_ticket to {id: pxbr_id, client: pxbr_client, state: "inflight", started: pxbr_proxy.clock}
+        if length(pxbr_proxy.inflight) < pxbr_proxy.max_inflight then
+            set pxbr_ticket.state to "inflight"
+            set pxbr_proxy.inflight to push(pxbr_proxy.inflight, pxbr_ticket)
+            set pxbr_proxy.next_ticket to pxbr_id + 1
+            set pxbr_proxy to bump_stat(pxbr_proxy, "admitted", 1)
+            give back {ok: yes, proxy: pxbr_proxy, ticket: pxbr_ticket, state: "inflight", message: ""}
+        end
+        if length(pxbr_proxy.waiting) < pxbr_proxy.queue_limit then
+            set pxbr_ticket.state to "waiting"
+            set pxbr_proxy.waiting to push(pxbr_proxy.waiting, pxbr_ticket)
+            set pxbr_proxy.next_ticket to pxbr_id + 1
+            set pxbr_proxy to bump_stat(pxbr_proxy, "queued", 1)
+            give back {ok: yes, proxy: pxbr_proxy, ticket: pxbr_ticket, state: "waiting", message: ""}
+        end
+        set pxbr_proxy to bump_stat(pxbr_proxy, "queue_rejected", 1)
+        give back {ok: no, proxy: pxbr_proxy, ticket: nothing, state: "rejected", message: "request queue is full"}
+    end
+
+    to remove_inflight(pxri_list, pxri_id)
+        set pxri_out to []
+        for each pxri_ticket in pxri_list
+            if pxri_ticket.id is not pxri_id then
+                set pxri_out to push(pxri_out, pxri_ticket)
+            end
+        end
+        give back pxri_out
+    end
+
+    to remove_waiting(pxrw_list, pxrw_id)
+        set pxrw_out to []
+        for each pxrw_ticket in pxrw_list
+            if pxrw_ticket.id is not pxrw_id then
+                set pxrw_out to push(pxrw_out, pxrw_ticket)
+            end
+        end
+        give back pxrw_out
+    end
+
+    to finish_request(pxfr_proxy, pxfr_id)
+        set pxfr_found to no
+        for each pxfr_ticket in pxfr_proxy.inflight
+            if pxfr_ticket.id is pxfr_id then
+                set pxfr_found to yes
+            end
+        end
+        if pxfr_found is no then
+            give back {ok: no, proxy: pxfr_proxy, completed: nothing, promoted: nothing, message: "unknown inflight ticket: " + to_text(pxfr_id)}
+        end
+        set pxfr_proxy.inflight to remove_inflight(pxfr_proxy.inflight, pxfr_id)
+        set pxfr_proxy to bump_stat(pxfr_proxy, "completed", 1)
+        set pxfr_promote to promote_waiting(pxfr_proxy)
+        set pxfr_proxy to pxfr_promote.proxy
+        set pxfr_promoted to nothing
+        if length(pxfr_promote.promoted) > 0 then
+            set pxfr_promoted to pxfr_promote.promoted[0]
+        end
+        give back {ok: yes, proxy: pxfr_proxy, completed: pxfr_id, promoted: pxfr_promoted, message: ""}
+    end
+
+    to cancel_request(pxcr_proxy, pxcr_id)
+        set pxcr_inflight to length(pxcr_proxy.inflight)
+        set pxcr_waiting to length(pxcr_proxy.waiting)
+        set pxcr_proxy.inflight to remove_inflight(pxcr_proxy.inflight, pxcr_id)
+        set pxcr_proxy.waiting to remove_waiting(pxcr_proxy.waiting, pxcr_id)
+        if length(pxcr_proxy.inflight) is pxcr_inflight and length(pxcr_proxy.waiting) is pxcr_waiting then
+            give back {ok: no, proxy: pxcr_proxy, cancelled: nothing, message: "unknown ticket: " + to_text(pxcr_id)}
+        end
+        set pxcr_promote to promote_waiting(pxcr_proxy)
+        set pxcr_proxy to pxcr_promote.proxy
+        give back {ok: yes, proxy: pxcr_proxy, cancelled: pxcr_id, promoted: pxcr_promote.promoted, message: ""}
+    end
+
+    to scheduler_status(pxss_proxy)
+        give back {
+            max_inflight: pxss_proxy.max_inflight,
+            queue_limit: pxss_proxy.queue_limit,
+            inflight: length(pxss_proxy.inflight),
+            waiting: length(pxss_proxy.waiting),
+            next_ticket: pxss_proxy.next_ticket,
+            admitted: pxss_proxy.stats.admitted,
+            queued: pxss_proxy.stats.queued,
+            queue_rejected: pxss_proxy.stats.queue_rejected,
+            completed: pxss_proxy.stats.completed
+        }
+    end
+
     // ---- command line -------------------------------------------------------
 
     to usage(pxus_marker)
@@ -2740,23 +3571,46 @@ module RbProxy
             "  rb run src/rb-proxy.rb --upstream URL --health-round",
             "  rb run src/rb-proxy.rb --upstream URL --stats",
             "  rb run src/rb-proxy.rb --accept KEY",
+            "  rb run src/rb-proxy.rb --load STATE --events FILE --save STATE",
+            "  rb run src/rb-proxy.rb --version",
             "  rb run src/rb-proxy.rb --help",
             "",
             "Options:",
-            "  --upstream URL   add an upstream such as http://127.0.0.1:8081",
-            "  --config FILE    load a JSON or TOML configuration object",
-            "  --events FILE    replay a JSON list of proxy events",
-            "  --route TARGET   route one GET target through the pool",
-            "  --request FILE   parse and route one raw HTTP request",
-            "  --health         print the next round-robin health check",
-            "  --health-round   print one health check for every active upstream",
-            "  --stats          print the proxy statistics object",
-            "  --accept KEY     print Sec-WebSocket-Accept for a client key",
-            "  --help           show this help",
+            "  --upstream URL      add an upstream such as http://127.0.0.1:8081",
+            "  --config FILE       load a JSON or TOML configuration object",
+            "  --check-config FILE validate a configuration object and print a summary",
+            "  --events FILE       replay a JSON list of proxy events",
+            "  --journal FILE      replay a checksummed append-only journal first",
+            "  --load FILE         load a checksummed state snapshot before running",
+            "  --snapshot FILE     alias for --load",
+            "  --state FILE        alias for --load",
+            "  --save FILE         save a checksummed state snapshot after running",
+            "  --route TARGET      route one request through the pool",
+            "  --method METHOD     HTTP method used by --route (default GET)",
+            "  --request FILE      parse and route one raw HTTP request",
+            "  --health            print the next round-robin health check",
+            "  --health-round      print one health check for every active upstream",
+            "  --stats             print the proxy statistics object",
+            "  --list-upstreams    print every upstream and its health counters",
+            "  --select            print the next round-robin upstream selection",
+            "  --accept KEY        print Sec-WebSocket-Accept for a client key",
+            "  --max-inflight N    set the concurrent request admission limit",
+            "  --queue-limit N     set the waiting request queue limit",
+            "  --retry-limit N     record the failover retry budget",
+            "  --retry-backoff N   record the failover retry backoff",
+            "  --health-path PATH  override the health check path",
+            "  --health-method M   override the health check method",
+            "  --healthy-after N   successes needed to mark an upstream healthy",
+            "  --unhealthy-after N failures needed to mark an upstream unhealthy",
+            "  --check-interval N  seconds between scheduled health checks",
+            "  --max-frame N       maximum WebSocket frame payload",
+            "  --max-input N       maximum WebSocket input buffer",
+            "  --version           print the proxy name and version",
+            "  --help              show this help",
             "",
             "Redblue has no TCP listener API, so the proxy is driven by parsed",
             "requests and deterministic events.  See README.md and",
-            "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the core limitation."
+            "docs/ledger/rb-proxy.md for the core limitation."
         ]
         give back join(pxus_lines, "\n")
     end
@@ -2805,6 +3659,84 @@ module RbProxy
         give back {ok: pxrs_handled.ok, action: pxrs_handled.action, upstream: pxrs_upstream, target: pxrs_target, status: pxrs_status, message: pxrs_handled.message}
     end
 
+    to upstream_status(pxups_upstream)
+        give back {
+            id: pxups_upstream.id,
+            url: pxups_upstream.url,
+            active: pxups_upstream.active,
+            healthy: pxups_upstream.healthy,
+            requests: pxups_upstream.requests,
+            checks: pxups_upstream.checks,
+            failures: pxups_upstream.failures,
+            failures_total: pxups_upstream.failures_total,
+            last_status: pxups_upstream.last_status,
+            next_check: pxups_upstream.next_check
+        }
+    end
+
+    to upstream_statuses(pxuls_proxy)
+        set pxuls_items to []
+        if is_list(pxuls_proxy.upstreams) then
+            for each pxuls_upstream in pxuls_proxy.upstreams
+                set pxuls_items to push(pxuls_items, upstream_status(pxuls_upstream))
+            end
+        end
+        give back pxuls_items
+    end
+
+    to save_if_requested(pxsi_proxy, pxsi_path)
+        if pxsi_path is nothing then
+            give back {ok: yes, proxy: pxsi_proxy, saved: no, message: ""}
+        end
+        set pxsi_saved to save_snapshot(pxsi_proxy, pxsi_path)
+        if pxsi_saved.ok is no then
+            give back {ok: no, proxy: pxsi_saved.proxy, saved: no, message: pxsi_saved.message}
+        end
+        give back {ok: yes, proxy: pxsi_saved.proxy, saved: yes, message: ""}
+    end
+
+    to append_journal_events(pxaj_proxy, pxaj_path, pxaj_events)
+        set pxaj_path_ok to no
+        if is_text(pxaj_path) then
+            if trim(pxaj_path) is not "" then
+                set pxaj_path_ok to yes
+            end
+        end
+        if pxaj_path_ok is no or not is_list(pxaj_events) then
+            give back {ok: yes, proxy: pxaj_proxy, appended: 0, message: ""}
+        end
+        set pxaj_state to pxaj_proxy
+        set pxaj_count to 0
+        for each pxaj_event in pxaj_events
+            set pxaj_appended to journal_append(pxaj_path, pxaj_event)
+            if pxaj_appended.ok is no then
+                give back {ok: no, proxy: pxaj_state, appended: pxaj_count, message: pxaj_appended.message}
+            end
+            set pxaj_state to bump_stat(pxaj_state, "journal_appends", 1)
+            set pxaj_state.journal_path to pxaj_path
+            set pxaj_count to pxaj_count + 1
+        end
+        give back {ok: yes, proxy: pxaj_state, appended: pxaj_count, message: ""}
+    end
+
+    to command_number(pxcn_arguments, pxcn_index, pxcn_option)
+        if pxcn_index + 1 >= length(pxcn_arguments) then
+            give back {ok: no, value: nothing, message: pxcn_option + " needs a number"}
+        end
+        set pxcn_value to parse_int(pxcn_arguments[pxcn_index + 1])
+        if pxcn_value is nothing then
+            give back {ok: no, value: nothing, message: pxcn_option + " needs a number"}
+        end
+        give back {ok: yes, value: pxcn_value, message: ""}
+    end
+
+    to command_text(pxcxt_arguments, pxcxt_index, pxcxt_option)
+        if pxcxt_index + 1 >= length(pxcxt_arguments) then
+            give back {ok: no, value: nothing, message: pxcxt_option + " needs a value"}
+        end
+        give back {ok: yes, value: pxcxt_arguments[pxcxt_index + 1], message: ""}
+    end
+
     to run_command(pxrc_arguments)
         if not is_list(pxrc_arguments) then
             give back {ok: no, output: "", message: "arguments must be a list"}
@@ -2817,14 +3749,23 @@ module RbProxy
         set pxrc_request_path to nothing
         set pxrc_route to nothing
         set pxrc_accept to nothing
+        set pxrc_save_path to nothing
+        set pxrc_check_config to nothing
+        set pxrc_method to "GET"
         set pxrc_health to no
         set pxrc_health_round to no
         set pxrc_stats to no
+        set pxrc_list to no
+        set pxrc_select to no
+        set pxrc_version to no
         set pxrc_i to 0
         while pxrc_i < length(pxrc_arguments)
             set pxrc_option to pxrc_arguments[pxrc_i]
             if pxrc_option is "help" or pxrc_option is "--help" or pxrc_option is "-h" then
                 give back {ok: yes, output: usage(0), message: ""}
+            else if pxrc_option is "version" or pxrc_option is "--version" or pxrc_option is "-v" then
+                set pxrc_version to yes
+                set pxrc_i to pxrc_i + 1
             else if pxrc_option is "--upstream" then
                 if pxrc_i + 1 >= length(pxrc_arguments) then
                     give back {ok: no, output: "", message: "--upstream needs a URL"}
@@ -2857,6 +3798,46 @@ module RbProxy
                 end
                 set pxrc_proxy to pxrc_applied.proxy
                 set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--check-config" then
+                if pxrc_i + 1 >= length(pxrc_arguments) then
+                    give back {ok: no, output: "", message: "--check-config needs a file"}
+                end
+                set pxrc_check_config to pxrc_arguments[pxrc_i + 1]
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--load" or pxrc_option is "--snapshot" or pxrc_option is "--state" then
+                if pxrc_i + 1 >= length(pxrc_arguments) then
+                    give back {ok: no, output: "", message: pxrc_option + " needs a file"}
+                end
+                set pxrc_loaded to load_snapshot(pxrc_proxy, pxrc_arguments[pxrc_i + 1])
+                if pxrc_loaded.ok is no then
+                    give back {ok: no, output: "", message: pxrc_loaded.message}
+                end
+                set pxrc_proxy to pxrc_loaded.proxy
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--save" then
+                if pxrc_i + 1 >= length(pxrc_arguments) then
+                    give back {ok: no, output: "", message: "--save needs a file"}
+                end
+                set pxrc_save_path to pxrc_arguments[pxrc_i + 1]
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--journal" then
+                if pxrc_i + 1 >= length(pxrc_arguments) then
+                    give back {ok: no, output: "", message: "--journal needs a file"}
+                end
+                set pxrc_journal_path to pxrc_arguments[pxrc_i + 1]
+                set pxrc_journal_replayed to no
+                if files.exists(pxrc_journal_path) is yes then
+                    set pxrc_journal_run to journal_replay(pxrc_proxy, pxrc_journal_path)
+                    set pxrc_proxy to pxrc_journal_run.proxy
+                    if pxrc_journal_run.ok is no then
+                        give back {ok: no, output: "", message: pxrc_journal_run.message}
+                    end
+                    set pxrc_journal_replayed to yes
+                end
+                if pxrc_journal_replayed is no then
+                    set pxrc_proxy.journal_path to pxrc_journal_path
+                end
+                set pxrc_i to pxrc_i + 2
             else if pxrc_option is "--events" then
                 if pxrc_i + 1 >= length(pxrc_arguments) then
                     give back {ok: no, output: "", message: "--events needs a file"}
@@ -2875,6 +3856,13 @@ module RbProxy
                 end
                 set pxrc_route to pxrc_arguments[pxrc_i + 1]
                 set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--method" then
+                set pxrc_method_result to command_text(pxrc_arguments, pxrc_i, "--method")
+                if pxrc_method_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_method_result.message}
+                end
+                set pxrc_method to uppercase(trim(pxrc_method_result.value))
+                set pxrc_i to pxrc_i + 2
             else if pxrc_option is "--accept" then
                 if pxrc_i + 1 >= length(pxrc_arguments) then
                     give back {ok: no, output: "", message: "--accept needs a key"}
@@ -2890,9 +3878,105 @@ module RbProxy
             else if pxrc_option is "--stats" then
                 set pxrc_stats to yes
                 set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--list-upstreams" or pxrc_option is "--list" then
+                set pxrc_list to yes
+                set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--select" then
+                set pxrc_select to yes
+                set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--max-inflight" or pxrc_option is "--queue-limit" or pxrc_option is "--retry-limit" or pxrc_option is "--retry-backoff" or pxrc_option is "--healthy-after" or pxrc_option is "--unhealthy-after" or pxrc_option is "--check-interval" or pxrc_option is "--max-frame" or pxrc_option is "--max-input" then
+                set pxrc_number to command_number(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_number.ok is no then
+                    give back {ok: no, output: "", message: pxrc_number.message}
+                end
+                set pxrc_tuning to {}
+                if pxrc_option is "--max-inflight" then
+                    set pxrc_tuning to {max_inflight: pxrc_number.value}
+                else if pxrc_option is "--queue-limit" then
+                    set pxrc_tuning to {queue_limit: pxrc_number.value}
+                else if pxrc_option is "--retry-limit" then
+                    set pxrc_tuning to {retry_limit: pxrc_number.value}
+                else if pxrc_option is "--retry-backoff" then
+                    set pxrc_tuning to {retry_backoff: pxrc_number.value}
+                else if pxrc_option is "--healthy-after" then
+                    set pxrc_tuning to {healthy_after: pxrc_number.value}
+                else if pxrc_option is "--unhealthy-after" then
+                    set pxrc_tuning to {unhealthy_after: pxrc_number.value}
+                else if pxrc_option is "--check-interval" then
+                    set pxrc_tuning to {check_interval: pxrc_number.value}
+                else if pxrc_option is "--max-frame" then
+                    set pxrc_tuning to {max_frame: pxrc_number.value}
+                else if pxrc_option is "--max-input" then
+                    set pxrc_tuning to {max_input: pxrc_number.value}
+                end
+                set pxrc_tuned to apply_config(pxrc_proxy, pxrc_tuning)
+                if pxrc_tuned.ok is no then
+                    give back {ok: no, output: "", message: pxrc_tuned.message}
+                end
+                set pxrc_proxy to pxrc_tuned.proxy
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--health-path" or pxrc_option is "--health-method" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_tuning to {}
+                if pxrc_option is "--health-path" then
+                    set pxrc_tuning to {health_path: pxrc_text_result.value}
+                else
+                    set pxrc_tuning to {health_method: pxrc_text_result.value}
+                end
+                set pxrc_tuned to apply_config(pxrc_proxy, pxrc_tuning)
+                if pxrc_tuned.ok is no then
+                    give back {ok: no, output: "", message: pxrc_tuned.message}
+                end
+                set pxrc_proxy to pxrc_tuned.proxy
+                set pxrc_i to pxrc_i + 2
             else
                 give back {ok: no, output: "", message: "unknown option: " + pxrc_option + ". Try --help."}
             end
+        end
+        if pxrc_version is yes then
+            give back {ok: yes, output: SERVER_NAME + " " + SERVER_VERSION, message: ""}
+        end
+        if pxrc_check_config is not nothing then
+            if files.exists(pxrc_check_config) is no then
+                give back {ok: no, output: "", message: "config file not found: " + pxrc_check_config}
+            end
+            set pxrc_check_read to read_file_text(pxrc_check_config)
+            if pxrc_check_read.ok is no then
+                give back {ok: no, output: "", message: "cannot read " + pxrc_check_config + ": " + pxrc_check_read.message}
+            end
+            set pxrc_check_parsed to parse_config_text(pxrc_check_read.text)
+            if pxrc_check_parsed.ok is no then
+                give back {ok: no, output: "", message: pxrc_check_parsed.message}
+            end
+            set pxrc_check_applied to proxy_from_config(pxrc_check_parsed.value)
+            if pxrc_check_applied.ok is no then
+                give back {ok: no, output: "", message: pxrc_check_applied.message}
+            end
+            set pxrc_check_summary to {
+                ok: yes,
+                upstreams: length(pxrc_check_applied.proxy.upstreams),
+                health_path: pxrc_check_applied.proxy.health_path,
+                health_method: pxrc_check_applied.proxy.health_method,
+                healthy_after: pxrc_check_applied.proxy.healthy_after,
+                unhealthy_after: pxrc_check_applied.proxy.unhealthy_after
+            }
+            give back {ok: yes, output: json.stringify(pxrc_check_summary), message: ""}
+        end
+        if pxrc_list is yes then
+            give back {ok: yes, output: json.stringify({ok: yes, upstreams: upstream_statuses(pxrc_proxy)}), message: ""}
+        end
+        if pxrc_select is yes then
+            set pxrc_selected to select_upstream(pxrc_proxy)
+            set pxrc_selected_id to nothing
+            set pxrc_selected_url to nothing
+            if pxrc_selected.upstream is not nothing then
+                set pxrc_selected_id to pxrc_selected.upstream.id
+                set pxrc_selected_url to pxrc_selected.upstream.url
+            end
+            give back {ok: pxrc_selected.ok, output: json.stringify({ok: pxrc_selected.ok, id: pxrc_selected_id, url: pxrc_selected_url, message: pxrc_selected.message}), message: pxrc_selected.message}
         end
         if pxrc_accept is not nothing then
             give back {ok: yes, output: websocket_accept_key(pxrc_accept), message: ""}
@@ -2914,7 +3998,7 @@ module RbProxy
         if pxrc_route is not nothing then
             set pxrc_parsed_target to parse_target(pxrc_route)
             set pxrc_request to {
-                method: "GET",
+                method: pxrc_method,
                 target: pxrc_parsed_target.target,
                 path: pxrc_parsed_target.path,
                 query: pxrc_parsed_target.query,
@@ -2926,6 +4010,10 @@ module RbProxy
                 client: "cli"
             }
             set pxrc_handled to handle_request(pxrc_proxy, pxrc_request)
+            set pxrc_saved to save_if_requested(pxrc_handled.proxy, pxrc_save_path)
+            if pxrc_saved.ok is no then
+                give back {ok: no, output: "", message: pxrc_saved.message}
+            end
             give back {ok: pxrc_handled.ok, output: json.stringify(route_summary(pxrc_handled)), message: pxrc_handled.message}
         end
         if pxrc_request_path is not nothing then
@@ -2941,6 +4029,10 @@ module RbProxy
                 give back {ok: no, output: "", message: "cannot parse request: " + pxrc_parsed.message}
             end
             set pxrc_handled to handle_request(pxrc_proxy, pxrc_parsed.request)
+            set pxrc_saved to save_if_requested(pxrc_handled.proxy, pxrc_save_path)
+            if pxrc_saved.ok is no then
+                give back {ok: no, output: "", message: pxrc_saved.message}
+            end
             give back {ok: pxrc_handled.ok, output: json.stringify(route_summary(pxrc_handled)), message: pxrc_handled.message}
         end
         if pxrc_events_path is not nothing then
@@ -2961,8 +4053,23 @@ module RbProxy
                 give back {ok: no, output: "", message: "event file must contain a JSON list"}
             end
             set pxrc_run to run_events(pxrc_proxy, pxrc_events)
+            set pxrc_journalized to append_journal_events(pxrc_run.proxy, pxrc_proxy.journal_path, pxrc_events)
+            if pxrc_journalized.ok is no then
+                give back {ok: no, output: "", message: pxrc_journalized.message}
+            end
+            set pxrc_saved to save_if_requested(pxrc_journalized.proxy, pxrc_save_path)
+            if pxrc_saved.ok is no then
+                give back {ok: no, output: "", message: pxrc_saved.message}
+            end
             set pxrc_summary to {ok: pxrc_run.ok, processed: pxrc_run.processed, transcript: pxrc_run.transcript, errors: pxrc_run.errors}
             give back {ok: pxrc_run.ok, output: json.stringify(pxrc_summary), message: ""}
+        end
+        if pxrc_save_path is not nothing then
+            set pxrc_saved to save_if_requested(pxrc_proxy, pxrc_save_path)
+            if pxrc_saved.ok is no then
+                give back {ok: no, output: "", message: pxrc_saved.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, path: pxrc_save_path, upstreams: length(pxrc_saved.proxy.upstreams)}), message: ""}
         end
         give back {ok: yes, output: usage(0), message: ""}
     end

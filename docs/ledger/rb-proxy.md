@@ -1,0 +1,25 @@
+# rb-proxy findings ledger
+
+This file records rb-proxy-specific `[BLOCKED_BY_CORE]` items. The shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by the rb-proxy hardening slice.
+
+| ID | Status | Target | Summary |
+|---|---|---|---|
+| PROXY-001 | [BLOCKED_BY_CORE] | rb-proxy / stdlib network | No TCP listener, bind, accept, or raw socket API is exposed. `rb-proxy` implements request parsing, routing, health planning, forwarding, and a WebSocket tunnel state machine, but it cannot bind a port or proxy live connections; it is driven by parsed requests and deterministic events. |
+| PROXY-002 | [BLOCKED_BY_CORE] | rb-proxy / core operators and crypto | Redblue exposes no bitwise AND/OR/XOR/shift operators and no SHA-1 function. `rb-proxy` implements SHA-1 in pure Redblue with 4-bit lookup tables and 32-bit arithmetic so it can derive `Sec-WebSocket-Accept`; the implementation passes published vectors but cannot use native bitwise instructions. |
+| PROXY-003 | [BLOCKED_BY_CORE] | rb-proxy / core concurrency | No threads, async tasks, futures, mutexes, or blocking queues exist. `max_inflight`, `queue_limit`, FIFO promotion, and cancellation are therefore implemented as a deterministic ticket scheduler over request ids; real concurrent request execution and race handling remain impossible. |
+| PROXY-004 | [BLOCKED_BY_CORE] | rb-proxy / stdlib files | No `fsync`, `fdatasync`, or explicit flush API exists. Snapshots are checksummed, written to `.tmp`, rotated to `.bak`, and renamed into place, and journals append checksummed records, but the final write cannot be forced to stable storage before success. Power-loss durability still depends on OS writeback. |
+| PROXY-005 | [BLOCKED_BY_CORE] | rb-proxy / CLI exit status | No process-exit or status API exists. `run_command` returns `{ok: no, message: ...}` and `main` prints the failure, but the process still exits 0, so automation must inspect the returned record or stderr. |
+
+Slice 2 hardening added no blocked item for snapshot encoding, journal replay,
+scheduler promotion, or failover selection; those use existing text, record,
+JSON, hashing, and file APIs. Three core semantics shaped the code:
+functions in an imported module must be defined before they are called, every
+function keeps a unique `set` prefix because names share one module namespace,
+and `and`/`or` evaluate both operands, so record-property and `trim` guards are
+written as nested `if` blocks.
+
+The canonical new entry is `src/rb-proxy.rbl`; the implementation remains in
+the importable `src/rb-proxy.rb` module. Legacy `.rb` tests and the new `.rbl`
+hardening tests are both run by `ops-core/verify.sh`.
