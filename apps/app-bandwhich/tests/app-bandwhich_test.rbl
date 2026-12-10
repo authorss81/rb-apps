@@ -82,6 +82,27 @@ test "bandwhich protocol: malformed frames and raw IP frames fail safely"
     expect raw.protocol to be "udp"
 end
 
+test "bandwhich protocol: captured length clamps and IP fragmentation is reported"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set frame to BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 20, 24)
+    set truncated to []
+    set index to 0
+    while index < length(frame) - 5
+        set truncated to push(truncated, frame[index])
+        set index to index + 1
+    end
+    set packet to bp.bp_parse_packet(truncated)
+    expect packet.ok to be yes
+    expect packet.payload_length to be 15
+    expect packet.fragmented to be no
+    set fragmented to BwFixtures.replace_byte(frame, 20, 32)
+    set fragmented to BwFixtures.replace_byte(fragmented, 21, 0)
+    set marked to bp.bp_parse_packet(fragmented)
+    expect marked.fragmented to be yes
+    expect marked.more_fragments to be yes
+end
+
 // ---- flow aggregation and pcap -------------------------------------------
 test "bandwhich protocol: flows aggregate upload and download by canonical endpoints"
     import bandwhich_protocol as bp
@@ -160,6 +181,53 @@ test "bandwhich protocol: pcap packets carry timestamps and a duration"
     expect bp.bp_pcap_duration([]) to be 0
 end
 
+test "bandwhich protocol: pcap linktypes decode Linux SLL and SLL2 captures"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set tcp to BwFixtures.sll_ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5100, 443, 4)
+    set sll to bp.bp_parse_pcap(BwFixtures.pcap_with_linktype([tcp], 113), 10)
+    expect sll.ok to be yes
+    expect sll.linktype to be 113
+    set sll_packets to bp.bp_pcap_packets(sll)
+    expect sll_packets[0].ok to be yes
+    expect sll_packets[0].link_type to be "sll"
+    expect sll_packets[0].protocol to be "tcp"
+    expect sll_packets[0].src_ip to be "10.0.0.2"
+    expect sll_packets[0].dst_port to be 443
+    set udp to BwFixtures.sll2_ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 5353, 53, 3)
+    set sll2 to bp.bp_parse_pcap(BwFixtures.pcap_with_linktype([udp], 276), 10)
+    set sll2_packets to bp.bp_pcap_packets(sll2)
+    expect sll2_packets[0].link_type to be "sll2"
+    expect sll2_packets[0].protocol to be "udp"
+    expect sll2_packets[0].src_port to be 5353
+    set short to bp.bp_parse_packet_link([1, 2, 3], 113)
+    expect short.ok to be no
+    expect bp.bp_parse_packet_link([1, 2, 3], 276).ok to be no
+end
+test "bandwhich protocol: raw loopback and unknown pcap linktypes fail safely"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set raw_frame to BwFixtures.slice_from(BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 2, 24), 14)
+    set raw to bp.bp_parse_pcap(BwFixtures.pcap_with_linktype([raw_frame], 101), 10)
+    set raw_packets to bp.bp_pcap_packets(raw)
+    expect raw_packets[0].ok to be yes
+    expect raw_packets[0].link_type to be "raw"
+    expect raw_packets[0].dst_port to be 443
+    set raw_bsd to bp.bp_parse_pcap(BwFixtures.pcap_with_linktype([raw_frame], 12), 10)
+    expect bp.bp_pcap_packets(raw_bsd)[0].ok to be yes
+    set null_frame to [2, 0, 0, 0]
+    for each byte in raw_frame
+        set null_frame to push(null_frame, byte)
+    end
+    set null_capture to bp.bp_parse_pcap(BwFixtures.pcap_with_linktype([null_frame], 0), 10)
+    set null_packets to bp.bp_pcap_packets(null_capture)
+    expect null_packets[0].ok to be yes
+    expect null_packets[0].link_type to be "null"
+    set unknown to bp.bp_parse_packet_link(BwFixtures.ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 1, 2, 0), 999)
+    expect unknown.ok to be yes
+    expect unknown.link_type to be "ethernet"
+end
+
 // ---- hosts and asynchronous DNS queue ------------------------------------
 test "bandwhich protocol: hosts parsing ignores comments and keeps aliases"
     import bandwhich_protocol as bp
@@ -189,6 +257,25 @@ test "bandwhich protocol: DNS queue deduplicates and bounds pending requests"
     set dns to bp.bp_dns_request(dns, "0.0.0.0", 10)
     expect length(dns.pending) to be 2
 end
+test "bandwhich protocol: zero capacity queues drop work without looping"
+    import bandwhich_protocol as bp
+    set dns to bp.bp_empty_dns(0, 30, 5, 0)
+    set dns to bp.bp_dns_request(dns, "10.0.0.1", 1)
+    expect length(dns.pending) to be 0
+    expect dns.dropped to be 1
+    set negative_dns to bp.bp_empty_dns(-1, 30, 5, -1)
+    set negative_dns to bp.bp_dns_request(negative_dns, "10.0.0.2", 1)
+    expect length(negative_dns.pending) to be 0
+    expect length(bp.bp_dns_prune(negative_dns, 2).entries) to be 0
+    set history to bp.bp_empty_history(30, 0)
+    set connection to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "", pid: 10, inode: 1, state_text: "ESTABLISHED", rx_rate: 1, tx_rate: 1}
+    set history to bp.bp_track_connections(history, [connection], 1, 1)
+    expect length(history.entries) to be 0
+    expect history.seen to be 1
+    set negative_history to bp.bp_empty_history(30, -1)
+    set negative_history to bp.bp_track_connections(negative_history, [connection], 1, 1)
+    expect length(negative_history.entries) to be 0
+end
 test "bandwhich protocol: DNS resolve step resolves hosts and negative-caches misses"
     import bandwhich_protocol as bp
     import bandwhich_testkit as BwFixtures
@@ -213,10 +300,14 @@ test "bandwhich protocol: DNS cache expires and evicts beyond capacity"
     set dns to bp.bp_dns_complete(dns, "2.2.2.2", "two", 2, 10)
     set dns to bp.bp_dns_complete(dns, "3.3.3.3", "three", 3, 10)
     expect length(dns.entries) to be 2
+    expect dns.evicted to be 1
+    expect dns.expired to be 0
     expect bp.bp_dns_lookup(dns, "1.1.1.1", 4) to be ""
     expect bp.bp_dns_lookup(dns, "3.3.3.3", 4) to be "three"
     set pruned to bp.bp_dns_prune(dns, 100)
     expect length(pruned.entries) to be 0
+    expect pruned.expired to be 2
+    expect pruned.evicted to be 1
 end
 test "bandwhich protocol: DNS enrichment requests unknowns and resolves known hosts"
     import bandwhich_protocol as bp
@@ -314,6 +405,7 @@ test "bandwhich protocol: capture status summarizes healthy and denied sources"
     expect denied.platform to be "macos"
     expect denied.mode to be "pcap"
     expect denied.permission_denied to be yes
+    expect denied.healthy to be no
     expect text.contains(denied.summary, "permission denied") to be yes
     expect bp.bp_platform(yes, no) to be "linux"
     expect bp.bp_platform(no, yes) to be "macos"
@@ -351,6 +443,28 @@ test "bandwhich protocol: sort aliases normalize download upload host and proces
     expect bp.bp_normalize_sort("state", "rx_rate") to be "state_text"
     expect bp.bp_normalize_sort("", "rx_rate") to be "rx_rate"
     expect bp.bp_normalize_sort("custom", "rx_rate") to be "custom"
+end
+test "bandwhich core: sorting falls back when a panel lacks the requested field"
+    import bandwhich_core
+    set alpha to {pid: 10, name: "alpha", connections: 1, rx_rate: 30, tx_rate: 3, active: yes}
+    set beta to {pid: 20, name: "beta", connections: 2, rx_rate: 10, tx_rate: 1, active: yes}
+    set report to {processes: [alpha, beta], connections: []}
+    set state to bandwhich_core.initial_state(10)
+    set state.sort_field to "host"
+    set rows to bandwhich_core.rows_for(report, state)
+    expect length(rows) to be 2
+    expect rows[0].pid to be 10
+    set ordered to bandwhich_core.sort_records([{pid: 2, rx_rate: 5}, {pid: 1, rx_rate: 9}], "host", no)
+    expect ordered[0].pid to be 2
+    expect ordered[1].pid to be 1
+    set unknown to bandwhich_core.sort_records([{pid: 2}, {pid: 1}], "not_a_field", no)
+    expect length(unknown) to be 2
+    expect unknown[0].pid to be 1
+    expect bandwhich_core.panel_sort_field("process", "processes") to be "name"
+    expect bandwhich_core.panel_sort_field("name", "connections") to be "process"
+    expect bandwhich_core.panel_sort_field("upload", "processes") to be "tx_rate"
+    expect bandwhich_core.panel_sort_field("host", "processes") to be "rx_rate"
+    expect bandwhich_core.panel_sort_field("host", "connections") to be "host"
 end
 test "bandwhich protocol: record access tolerates missing fields"
     import bandwhich_protocol as bp
@@ -485,6 +599,23 @@ test "bandwhich core: build_report still drives DNS history and interface events
     expect length(live.history.entries) to be 1
     expect text.contains(live.report.capture.platform, "linux") or live.report.capture.platform is "macos" or live.report.capture.platform is "unknown" to be yes
 end
+test "bandwhich core: --no-dns suppresses lookups but keeps history current"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set before to {time_seconds: 1, time_text: "00:00:01", interfaces: [{name: "eth0", rx_bytes: 0, tx_bytes: 0}], connections: []}
+    set connection to {protocol: "tcp", family: "ipv4", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, state: "01", state_text: "ESTABLISHED", tx_queue: 0, rx_queue: 0, uid: 1, inode: 1, pid: 10, process: "alpha"}
+    set after to {time_seconds: 2, time_text: "00:00:02", interfaces: [{name: "eth0", rx_bytes: 100, tx_bytes: 200}], connections: [connection]}
+    set options to bandwhich_core.parse_args(["--no-dns"])
+    set hosts to [{ip: "8.8.8.8", names: ["dns.example"], primary: "dns.example"}]
+    set live to bandwhich_core.build_live_report(before, after, bandwhich_core.dns_new_state(), bandwhich_core.history_new_state(30, 8), hosts, options, 2)
+    expect live.report.connections[0].host to be ""
+    expect live.report.dns_pending to be 0
+    expect live.report.dns_resolved to be 0
+    expect length(live.dns.pending) to be 0
+    expect length(live.history.entries) to be 1
+    set state to bandwhich_core.apply_options_to_state(bandwhich_core.initial_state(8), options)
+    expect state.dns_enabled to be no
+end
 test "bandwhich core: pcap report exposes flows totals and capture metadata"
     import bandwhich_core
     import bandwhich_testkit as BwFixtures
@@ -504,6 +635,14 @@ test "bandwhich core: pcap report exposes flows totals and capture metadata"
     expect text.contains(missing.error, "cannot read") to be yes
     set bad to bandwhich_core.pcap_report_from_text([1, 2, 3, 4], [], 10, 0)
     expect bad.ok to be no
+    set sll_frame to BwFixtures.sll_ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 6)
+    set sll_capture to BwFixtures.pcap_with_linktype([sll_frame], 113)
+    set sll_result to bandwhich_core.pcap_report_from_text(sll_capture, ["10.0.0.2"], 100, 0)
+    expect sll_result.ok to be yes
+    expect sll_result.report.pcap.linktype to be 113
+    expect sll_result.report.pcap.packet_count to be 1
+    expect length(sll_result.report.connections) to be 1
+    expect sll_result.report.connections[0].remote_port to be 443
 end
 test "bandwhich core: render shows host filter capture errors events and history"
     import bandwhich_core

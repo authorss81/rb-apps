@@ -143,6 +143,64 @@ module bandwhich_testkit
         end
         give back b13_result
     end
+    to replace_byte(b13a_value, b13a_index, b13a_byte)
+        set b13a_result to []
+        set b13a_cursor to 0
+        while b13a_cursor < length(b13a_value)
+            if b13a_cursor is b13a_index then
+                set b13a_result to push(b13a_result, b13a_byte)
+            else
+                set b13a_result to push(b13a_result, b13a_value[b13a_cursor])
+            end
+            set b13a_cursor to b13a_cursor + 1
+        end
+        give back b13a_result
+    end
+    to slice_from(b13b_value, b13b_start)
+        set b13b_result to []
+        set b13b_index to b13b_start
+        while b13b_index < length(b13b_value)
+            set b13b_result to push(b13b_result, b13b_value[b13b_index])
+            set b13b_index to b13b_index + 1
+        end
+        give back b13b_result
+    end
+    to sll_ipv4_tcp(b13c_src, b13c_dst, b13c_src_port, b13c_dst_port, b13c_payload_len)
+        set b13c_header to [0, 0, 0, 1, 0, 6, 0, 17, 34, 51, 68, 85, 0, 0, 8, 0]
+        set b13c_frame to b13c_header
+        for each b13c_byte in slice_from(ipv4_tcp(b13c_src, b13c_dst, b13c_src_port, b13c_dst_port, b13c_payload_len, 24), 14)
+            set b13c_frame to push(b13c_frame, b13c_byte)
+        end
+        give back b13c_frame
+    end
+    to sll2_ipv4_udp(b13d_src, b13d_dst, b13d_src_port, b13d_dst_port, b13d_payload_len)
+        set b13d_header to [8, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 6, 0, 17, 34, 51, 68, 85, 0, 0]
+        set b13d_frame to b13d_header
+        for each b13d_byte in slice_from(ipv4_udp(b13d_src, b13d_dst, b13d_src_port, b13d_dst_port, b13d_payload_len), 14)
+            set b13d_frame to push(b13d_frame, b13d_byte)
+        end
+        give back b13d_frame
+    end
+    to pcap_with_linktype(b13e_records, b13e_linktype)
+        set b13e_header to [212, 195, 178, 161]
+        set b13e_header to append_bytes(b13e_header, le16(2))
+        set b13e_header to append_bytes(b13e_header, le16(4))
+        set b13e_header to append_bytes(b13e_header, le32(0))
+        set b13e_header to append_bytes(b13e_header, le32(0))
+        set b13e_header to append_bytes(b13e_header, le32(65535))
+        set b13e_header to append_bytes(b13e_header, le32(b13e_linktype))
+        set b13e_result to b13e_header
+        set b13e_index to 0
+        for each b13e_frame in b13e_records
+            set b13e_result to append_bytes(b13e_result, le32(1000 + b13e_index))
+            set b13e_result to append_bytes(b13e_result, le32(b13e_index))
+            set b13e_result to append_bytes(b13e_result, le32(length(b13e_frame)))
+            set b13e_result to append_bytes(b13e_result, le32(length(b13e_frame)))
+            set b13e_result to append_bytes(b13e_result, b13e_frame)
+            set b13e_index to b13e_index + 1
+        end
+        give back b13e_result
+    end
     to private_net()
         give back [10, 0, 0, 2]
     end

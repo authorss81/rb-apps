@@ -234,9 +234,59 @@ module bandwhich_protocol
         end
         give back {ok: yes, reason: "", dst_mac: bp_mac(b16_data, 0), src_mac: bp_mac(b16_data, 6), ethertype: b16_ethertype, offset: b16_offset + 2, length: length(b16_data)}
     end
+    to bp_link_address(b16b_data, b16b_offset, b16b_length)
+        set b16b_limit to b16b_length
+        if b16b_limit > 8 then
+            set b16b_limit to 8
+        end
+        if b16b_limit < 0 then
+            set b16b_limit to 0
+        end
+        set b16b_parts to []
+        set b16b_index to 0
+        while b16b_index < b16b_limit
+            set b16b_parts to push(b16b_parts, bp_hex_pair(bp_byte(b16b_data, b16b_offset + b16b_index, 0)))
+            set b16b_index to b16b_index + 1
+        end
+        give back text.join(b16b_parts, ":")
+    end
+    to bp_decode_linux_sll(b16c_value)
+        set b16c_data to bp_bytes(b16c_value)
+        if length(b16c_data) < 16 then
+            give back {ok: no, reason: "frame shorter than a Linux SLL header", offset: 0, ethertype: 0, length: length(b16c_data), src_mac: "", dst_mac: ""}
+        end
+        set b16c_address_length to bp_u16(b16c_data, 4)
+        give back {ok: yes, reason: "", dst_mac: "", src_mac: bp_link_address(b16c_data, 6, b16c_address_length), ethertype: bp_u16(b16c_data, 14), offset: 16, length: length(b16c_data), link_type: "sll"}
+    end
+    to bp_decode_linux_sll2(b16d_value)
+        set b16d_data to bp_bytes(b16d_value)
+        if length(b16d_data) < 20 then
+            give back {ok: no, reason: "frame shorter than a Linux SLL2 header", offset: 0, ethertype: 0, length: length(b16d_data), src_mac: "", dst_mac: ""}
+        end
+        set b16d_address_length to bp_byte(b16d_data, 11, 0)
+        give back {ok: yes, reason: "", dst_mac: "", src_mac: bp_link_address(b16d_data, 12, b16d_address_length), ethertype: bp_u16(b16d_data, 0), offset: 20, length: length(b16d_data), link_type: "sll2"}
+    end
+    to bp_decode_null(b16e_value)
+        set b16e_data to bp_bytes(b16e_value)
+        if length(b16e_data) < 4 then
+            give back {ok: no, reason: "frame shorter than a loopback header", offset: 0, ethertype: 0, length: length(b16e_data), src_mac: "", dst_mac: ""}
+        end
+        set b16e_family_le to bp_u32_le(b16e_data, 0)
+        set b16e_family_be to bp_u32(b16e_data, 0)
+        set b16e_ethertype to 0
+        if b16e_family_le is 2 or b16e_family_be is 2 then
+            set b16e_ethertype to ETHERTYPE_IPV4
+        end
+        if b16e_family_le is 24 or b16e_family_le is 28 or b16e_family_le is 30 or b16e_family_be is 24 or b16e_family_be is 28 or b16e_family_be is 30 then
+            set b16e_ethertype to ETHERTYPE_IPV6
+        end
+        give back {ok: yes, reason: "", dst_mac: "", src_mac: "", ethertype: b16e_ethertype, offset: 4, length: length(b16e_data), link_type: "null"}
+    end
     to bp_ipv6_transport(b17_data, b17_offset, b17_header)
         set b17_cursor to b17_offset + 40
         set b17_next_header to b17_header
+        set b17_fragmented to no
+        set b17_fragment_offset to 0
         set b17_guard to 0
         while b17_guard < 8
             if b17_next_header is PROTO_IPV6_HOPOPT or b17_next_header is PROTO_IPV6_ROUTING or b17_next_header is PROTO_IPV6_DSTOPTS then
@@ -252,6 +302,8 @@ module bandwhich_protocol
                 if b17_cursor + 8 > length(b17_data) then
                     set b17_guard to 8
                 else
+                    set b17_fragmented to yes
+                    set b17_fragment_offset to bp_u16(b17_data, b17_cursor + 2)
                     set b17_next_header to bp_byte(b17_data, b17_cursor, 0)
                     set b17_cursor to b17_cursor + 8
                     set b17_guard to b17_guard + 1
@@ -260,7 +312,7 @@ module bandwhich_protocol
                 set b17_guard to 8
             end
         end
-        give back {next_header: b17_next_header, payload_offset: b17_cursor}
+        give back {next_header: b17_next_header, payload_offset: b17_cursor, fragmented: b17_fragmented, fragment_offset: b17_fragment_offset}
     end
     to bp_decode_ipv4(b18_data, b18_offset)
         if b18_offset + 20 > length(b18_data) then
@@ -277,12 +329,23 @@ module bandwhich_protocol
         set b18_total_length to bp_u16(b18_data, b18_offset + 2)
         set b18_fragment_bits to bp_u16(b18_data, b18_offset + 6)
         set b18_fragment_offset to b18_fragment_bits % 8192
+        set b18_more_fragments to no
+        if math.floor(b18_fragment_bits / 8192) % 2 is 1 then
+            set b18_more_fragments to yes
+        end
         set b18_protocol to bp_byte(b18_data, b18_offset + 9, 0)
         set b18_payload_length to b18_total_length - b18_header_length
         if b18_payload_length < 0 then
             set b18_payload_length to 0
         end
-        give back {ok: yes, reason: "", family: "ipv4", protocol_number: b18_protocol, protocol: bp_protocol_name(b18_protocol), src_ip: bp_format_ipv4(b18_data, b18_offset + 12), dst_ip: bp_format_ipv4(b18_data, b18_offset + 16), ttl: bp_byte(b18_data, b18_offset + 8, 0), payload_offset: b18_offset + b18_header_length, payload_length: b18_payload_length, total_length: b18_total_length, fragmented: b18_fragment_offset > 0, fragment_offset: b18_fragment_offset, header_length: b18_header_length}
+        set b18_captured_length to length(b18_data) - (b18_offset + b18_header_length)
+        if b18_captured_length < 0 then
+            set b18_captured_length to 0
+        end
+        if b18_payload_length > b18_captured_length then
+            set b18_payload_length to b18_captured_length
+        end
+        give back {ok: yes, reason: "", family: "ipv4", protocol_number: b18_protocol, protocol: bp_protocol_name(b18_protocol), src_ip: bp_format_ipv4(b18_data, b18_offset + 12), dst_ip: bp_format_ipv4(b18_data, b18_offset + 16), ttl: bp_byte(b18_data, b18_offset + 8, 0), payload_offset: b18_offset + b18_header_length, payload_length: b18_payload_length, total_length: b18_total_length, fragmented: b18_fragment_offset > 0 or b18_more_fragments is yes, fragment_offset: b18_fragment_offset, more_fragments: b18_more_fragments, header_length: b18_header_length}
     end
     to bp_decode_ipv6(b19_data, b19_offset)
         if b19_offset + 40 > length(b19_data) then
@@ -299,7 +362,14 @@ module bandwhich_protocol
         if b19_transport_payload < 0 then
             set b19_transport_payload to 0
         end
-        give back {ok: yes, reason: "", family: "ipv6", protocol_number: b19_transport.next_header, protocol: bp_protocol_name(b19_transport.next_header), src_ip: bp_format_ipv6(b19_data, b19_offset + 8), dst_ip: bp_format_ipv6(b19_data, b19_offset + 24), ttl: bp_byte(b19_data, b19_offset + 7, 0), payload_offset: b19_transport.payload_offset, payload_length: b19_transport_payload, total_length: b19_payload_length + 40, fragmented: no, fragment_offset: 0, header_length: 40}
+        set b19_captured_length to length(b19_data) - b19_transport.payload_offset
+        if b19_captured_length < 0 then
+            set b19_captured_length to 0
+        end
+        if b19_transport_payload > b19_captured_length then
+            set b19_transport_payload to b19_captured_length
+        end
+        give back {ok: yes, reason: "", family: "ipv6", protocol_number: b19_transport.next_header, protocol: bp_protocol_name(b19_transport.next_header), src_ip: bp_format_ipv6(b19_data, b19_offset + 8), dst_ip: bp_format_ipv6(b19_data, b19_offset + 24), ttl: bp_byte(b19_data, b19_offset + 7, 0), payload_offset: b19_transport.payload_offset, payload_length: b19_transport_payload, total_length: b19_payload_length + 40, fragmented: b19_transport.fragmented, more_fragments: no, fragment_offset: b19_transport.fragment_offset, header_length: 40}
     end
     to bp_flag_text(b20_flags)
         set b20_parts to []
@@ -402,26 +472,7 @@ module bandwhich_protocol
     to link_get(b26_record, b26_field, b26_fallback)
         give back bp_record_get(b26_record, b26_field, b26_fallback)
     end
-    to bp_parse_packet(b27_value)
-        set b27_data to bp_bytes(b27_value)
-        set b27_link to bp_decode_ethernet(b27_data)
-        set b27_ip_offset to 0
-        set b27_link_type to "ethernet"
-        if b27_link.ok is yes then
-            if b27_link.ethertype is ETHERTYPE_IPV4 or b27_link.ethertype is ETHERTYPE_IPV6 then
-                set b27_ip_offset to b27_link.offset
-            else if length(b27_data) > 0 and bp_ip_version(b27_data, 0) is not 0 then
-                set b27_link_type to "raw"
-                set b27_ip_offset to 0
-            else
-                give back {ok: no, reason: "unsupported EtherType " + to_text(b27_link.ethertype), wire_length: length(b27_data)}
-            end
-        else if length(b27_data) > 0 and bp_ip_version(b27_data, 0) is not 0 then
-            set b27_link_type to "raw"
-            set b27_ip_offset to 0
-        else
-            give back {ok: no, reason: "not an Ethernet or raw IP frame", wire_length: length(b27_data)}
-        end
+    to bp_finish_packet(b27_data, b27_ip_offset, b27_link_type, b27_link)
         set b27_ip to bp_parse_ip(b27_data, b27_ip_offset)
         if b27_ip.ok is no then
             give back {ok: no, reason: b27_ip.reason, wire_length: length(b27_data)}
@@ -448,7 +499,85 @@ module bandwhich_protocol
                 set b27_flags_text to b27_transport.tcp_flags_text
             end
         end
-        give back {ok: yes, reason: "", link_type: b27_link_type, src_mac: link_get(b27_link, "src_mac", ""), dst_mac: link_get(b27_link, "dst_mac", ""), family: b27_ip.family, protocol: b27_ip.protocol, protocol_number: b27_ip.protocol_number, src_ip: b27_ip.src_ip, dst_ip: b27_ip.dst_ip, src_port: b27_src_port, dst_port: b27_dst_port, payload_length: b27_payload_length, wire_length: length(b27_data), ttl: b27_ip.ttl, fragmented: b27_ip.fragmented, tcp_flags: b27_flags_text, state_text: b27_state_text, transport_ok: b27_transport.ok}
+        give back {ok: yes, reason: "", link_type: b27_link_type, src_mac: link_get(b27_link, "src_mac", ""), dst_mac: link_get(b27_link, "dst_mac", ""), family: b27_ip.family, protocol: b27_ip.protocol, protocol_number: b27_ip.protocol_number, src_ip: b27_ip.src_ip, dst_ip: b27_ip.dst_ip, src_port: b27_src_port, dst_port: b27_dst_port, payload_length: b27_payload_length, wire_length: length(b27_data), ttl: b27_ip.ttl, fragmented: b27_ip.fragmented, more_fragments: link_get(b27_ip, "more_fragments", no), fragment_offset: link_get(b27_ip, "fragment_offset", 0), tcp_flags: b27_flags_text, state_text: b27_state_text, transport_ok: b27_transport.ok}
+    end
+    to bp_parse_packet(b27_value)
+        set b27_data to bp_bytes(b27_value)
+        set b27_link to bp_decode_ethernet(b27_data)
+        set b27_ip_offset to 0
+        set b27_link_type to "ethernet"
+        if b27_link.ok is yes then
+            if b27_link.ethertype is ETHERTYPE_IPV4 or b27_link.ethertype is ETHERTYPE_IPV6 then
+                set b27_ip_offset to b27_link.offset
+            else if length(b27_data) > 0 and bp_ip_version(b27_data, 0) is not 0 then
+                set b27_link_type to "raw"
+                set b27_ip_offset to 0
+            else
+                give back {ok: no, reason: "unsupported EtherType " + to_text(b27_link.ethertype), wire_length: length(b27_data)}
+            end
+        else if length(b27_data) > 0 and bp_ip_version(b27_data, 0) is not 0 then
+            set b27_link_type to "raw"
+            set b27_ip_offset to 0
+        else
+            give back {ok: no, reason: "not an Ethernet or raw IP frame", wire_length: length(b27_data)}
+        end
+        give back bp_finish_packet(b27_data, b27_ip_offset, b27_link_type, b27_link)
+    end
+    to bp_has_ip_ethertype(b27b_ethertype)
+        if b27b_ethertype is ETHERTYPE_IPV4 or b27b_ethertype is ETHERTYPE_IPV6 then
+            give back yes
+        end
+        give back no
+    end
+    to bp_parse_packet_link(b27c_value, b27c_linktype)
+        set b27c_data to bp_bytes(b27c_value)
+        if b27c_linktype is PCAP_LINKTYPE_ETHERNET then
+            set b27c_link to bp_decode_ethernet(b27c_data)
+            if b27c_link.ok is no then
+                give back {ok: no, reason: b27c_link.reason, wire_length: length(b27c_data)}
+            end
+            if bp_has_ip_ethertype(b27c_link.ethertype) is no then
+                give back {ok: no, reason: "unsupported EtherType " + to_text(b27c_link.ethertype), wire_length: length(b27c_data)}
+            end
+            give back bp_finish_packet(b27c_data, b27c_link.offset, "ethernet", b27c_link)
+        end
+        if b27c_linktype is PCAP_LINKTYPE_RAW or b27c_linktype is 12 then
+            if length(b27c_data) is 0 then
+                give back {ok: no, reason: "empty raw IP frame", wire_length: 0}
+            end
+            give back bp_finish_packet(b27c_data, 0, "raw", {ok: no})
+        end
+        if b27c_linktype is PCAP_LINKTYPE_LINUX_SLL then
+            set b27c_link to bp_decode_linux_sll(b27c_data)
+            if b27c_link.ok is no then
+                give back {ok: no, reason: b27c_link.reason, wire_length: length(b27c_data)}
+            end
+            if bp_has_ip_ethertype(b27c_link.ethertype) is no then
+                give back {ok: no, reason: "unsupported EtherType " + to_text(b27c_link.ethertype), wire_length: length(b27c_data)}
+            end
+            give back bp_finish_packet(b27c_data, b27c_link.offset, "sll", b27c_link)
+        end
+        if b27c_linktype is PCAP_LINKTYPE_LINUX_SLL2 then
+            set b27c_link to bp_decode_linux_sll2(b27c_data)
+            if b27c_link.ok is no then
+                give back {ok: no, reason: b27c_link.reason, wire_length: length(b27c_data)}
+            end
+            if bp_has_ip_ethertype(b27c_link.ethertype) is no then
+                give back {ok: no, reason: "unsupported EtherType " + to_text(b27c_link.ethertype), wire_length: length(b27c_data)}
+            end
+            give back bp_finish_packet(b27c_data, b27c_link.offset, "sll2", b27c_link)
+        end
+        if b27c_linktype is 0 then
+            set b27c_link to bp_decode_null(b27c_data)
+            if b27c_link.ok is no then
+                give back {ok: no, reason: b27c_link.reason, wire_length: length(b27c_data)}
+            end
+            if bp_has_ip_ethertype(b27c_link.ethertype) is no then
+                give back {ok: no, reason: "unsupported loopback family", wire_length: length(b27c_data)}
+            end
+            give back bp_finish_packet(b27c_data, b27c_link.offset, "null", b27c_link)
+        end
+        give back bp_parse_packet(b27c_data)
     end
     // ---- flow aggregation ------------------------------------------------
     to bp_ip_in(b28_ips, b28_ip)
@@ -632,7 +761,7 @@ module bandwhich_protocol
         set b38_packets to []
         if b38_parsed.ok is yes then
             for each b38_record in b38_parsed.records
-                set b38_packet to bp_parse_packet(b38_record.frame)
+                set b38_packet to bp_parse_packet_link(b38_record.frame, b38_parsed.linktype)
                 set b38_packet.timestamp to b38_record.ts_sec + b38_record.ts_fraction / 1000000000
                 if b38_parsed.nano is no then
                     set b38_packet.timestamp to b38_record.ts_sec + b38_record.ts_fraction / 1000000
@@ -762,7 +891,7 @@ module bandwhich_protocol
         give back ""
     end
     to bp_empty_dns(b43_capacity, b43_ttl, b43_negative_ttl, b43_max_pending)
-        give back {capacity: b43_capacity, ttl: b43_ttl, negative_ttl: b43_negative_ttl, max_pending: b43_max_pending, entries: [], pending: [], completed: 0, failed: 0, dropped: 0, evicted: 0, expire_hits: 0}
+        give back {capacity: b43_capacity, ttl: b43_ttl, negative_ttl: b43_negative_ttl, max_pending: b43_max_pending, entries: [], pending: [], completed: 0, failed: 0, dropped: 0, evicted: 0, expired: 0, expire_hits: 0}
     end
     to bp_dns_default()
         give back bp_empty_dns(DEFAULT_DNS_CAPACITY, DEFAULT_DNS_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_MAX_PENDING)
@@ -790,13 +919,17 @@ module bandwhich_protocol
         give back b46_entry.name
     end
     to bp_dns_prune(b47_state, b47_now)
+        if b47_state.capacity < 0 then
+            set b47_state.capacity to 0
+        end
         set b47_kept to []
         set b47_removed to 0
+        set b47_expired to 0
         for each b47_entry in b47_state.entries
             if b47_entry.expires > b47_now then
                 set b47_kept to push(b47_kept, b47_entry)
             else
-                set b47_removed to b47_removed + 1
+                set b47_expired to b47_expired + 1
             end
         end
         while length(b47_kept) > b47_state.capacity
@@ -820,17 +953,22 @@ module bandwhich_protocol
                 set b47_cursor to b47_cursor + 1
             end
             set b47_kept to b47_rebuilt
+            set b47_removed to b47_removed + 1
             if length(b47_kept) >= b47_before then
                 break
             end
         end
         set b47_state.entries to b47_kept
-        set b47_state.expired to b47_removed
+        set b47_state.expired to b47_expired
         set b47_state.evicted to b47_state.evicted + b47_removed
         give back b47_state
     end
     to bp_dns_request(b48_state, b48_ip, b48_now)
         if b48_ip is "" or b48_ip is "0.0.0.0" or b48_ip is "::" then
+            give back b48_state
+        end
+        if b48_state.max_pending <= 0 then
+            set b48_state.dropped to b48_state.dropped + 1
             give back b48_state
         end
         set b48_entry to bp_dns_find(b48_state.entries, b48_ip)
@@ -1005,6 +1143,9 @@ module bandwhich_protocol
         give back nothing
     end
     to bp_prune_history(b60_state, b60_now)
+        if b60_state.max < 0 then
+            set b60_state.max to 0
+        end
         set b60_kept to []
         set b60_removed to 0
         for each b60_entry in b60_state.entries
@@ -1215,6 +1356,9 @@ module bandwhich_protocol
             set b69_mode to "pcap"
         end
         if b69_healthy is no and length(b69_connections) is 0 then
+            set b69_healthy to no
+        end
+        if b69_permission_denied is yes then
             set b69_healthy to no
         end
         set b69_summary to "capturing via " + b69_mode

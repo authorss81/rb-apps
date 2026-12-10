@@ -138,11 +138,43 @@ module Bandwhich
         end
         give back nothing
     end
+    to record_has_field(rhf_record, rhf_field)
+        if is_record(rhf_record) is no then
+            give back no
+        end
+        for each rhf_key in keys(rhf_record)
+            if rhf_key is rhf_field then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to records_have_field(rcf_records, rcf_field)
+        for each rcf_record in rcf_records
+            if record_has_field(rcf_record, rcf_field) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
     to sort_records(srt_records, srt_field, srt_descending)
         if length(srt_records) is 0 then
             give back []
         end
-        set srt_ordered to sort(srt_records, srt_field)
+        set srt_effective to srt_field
+        if records_have_field(srt_records, srt_effective) is no then
+            set srt_effective to ""
+            set srt_candidates to ["rx_rate", "tx_rate", "name", "pid", "connections", "process", "host", "remote_ip", "local_port", "protocol", "state_text", "active"]
+            for each srt_candidate in srt_candidates
+                if srt_effective is "" and records_have_field(srt_records, srt_candidate) is yes then
+                    set srt_effective to srt_candidate
+                end
+            end
+            if srt_effective is "" then
+                give back srt_records
+            end
+        end
+        set srt_ordered to sort(srt_records, srt_effective)
         if srt_descending is yes then
             give back reverse(srt_ordered)
         end
@@ -675,7 +707,7 @@ module Bandwhich
                     end
                 end
             end
-            set brp_record to {protocol: brp_connection.protocol, family: brp_connection.family, local_ip: brp_connection.local_ip, local_port: brp_connection.local_port, remote_ip: brp_connection.remote_ip, remote_port: brp_connection.remote_port, state: brp_connection.state, state_text: brp_connection.state_text, tx_queue: brp_connection.tx_queue, rx_queue: brp_connection.rx_queue, uid: brp_connection.uid, inode: brp_connection.inode, pid: brp_connection.pid, process: brp_connection.process, active: brp_active, weight: brp_weight, rx_rate: brp_rx_rate, tx_rate: brp_tx_rate}
+            set brp_record to {protocol: brp_connection.protocol, family: brp_connection.family, local_ip: brp_connection.local_ip, local_port: brp_connection.local_port, remote_ip: brp_connection.remote_ip, remote_port: brp_connection.remote_port, state: brp_connection.state, state_text: brp_connection.state_text, tx_queue: brp_connection.tx_queue, rx_queue: brp_connection.rx_queue, uid: brp_connection.uid, inode: brp_connection.inode, pid: brp_connection.pid, process: brp_connection.process, host: "", active: brp_active, weight: brp_weight, rx_rate: brp_rx_rate, tx_rate: brp_tx_rate}
             set brp_connections to push(brp_connections, brp_record)
         end
         set brp_processes to process_entries(brp_connections)
@@ -1067,9 +1099,33 @@ module Bandwhich
         end
         give back keep_visible(apk_state, apk_count)
     end
+    to panel_sort_field(psf_field, psf_tab)
+        set psf_result to psf_field
+        if psf_result is "download" or psf_result is "download_rate" then
+            set psf_result to "rx_rate"
+        else if psf_result is "upload" or psf_result is "upload_rate" then
+            set psf_result to "tx_rate"
+        end
+        if psf_tab is "processes" then
+            if psf_result is "process" then
+                set psf_result to "name"
+            else if psf_result is "host" or psf_result is "remote_ip" or psf_result is "local_ip" or psf_result is "remote_port" or psf_result is "local_port" or psf_result is "protocol" or psf_result is "state_text" or psf_result is "state" or psf_result is "family" then
+                set psf_result to "rx_rate"
+            end
+        else
+            if psf_result is "name" then
+                set psf_result to "process"
+            else if psf_result is "connections" then
+                set psf_result to "rx_rate"
+            end
+        end
+        give back psf_result
+    end
     to rows_for(rwf_report, rwf_state)
         set rwf_rows to rwf_report.processes
+        set rwf_tab to "processes"
         if rwf_state.tab is "connections" then
+            set rwf_tab to "connections"
             set rwf_rows to rwf_report.connections
             set rwf_history to rwf_report.history_connections
             if rwf_state.show_history is yes and rwf_history is not nothing then
@@ -1083,7 +1139,7 @@ module Bandwhich
         else
             set rwf_rows to filter_rows(rwf_rows, rwf_state, "processes")
         end
-        give back sort_records(rwf_rows, rwf_state.sort_field, rwf_state.sort_desc)
+        give back sort_records(rwf_rows, panel_sort_field(rwf_state.sort_field, rwf_tab), rwf_state.sort_desc)
     end
     to process_row(pcr_process, pcr_selected)
         set pcr_marker to " "
@@ -1333,8 +1389,15 @@ module Bandwhich
         set bwl_report.interface_events to bwl_diff.diff
         set bwl_report.interface_message to bwl_diff.message
         set bwl_report.capture to capture_diagnostics()
-        set bwl_dns_result to dns_enrich_report(bwl_report, bwl_dns, bwl_now, bwl_options.dns_step, bwl_hosts)
+        set bwl_dns_result to {report: bwl_report, state: bwl_dns, requested: 0, resolved: 0}
+        if bwl_options.dns is yes then
+            set bwl_dns_result to dns_enrich_report(bwl_report, bwl_dns, bwl_now, bwl_options.dns_step, bwl_hosts)
+        end
         set bwl_report to bwl_dns_result.report
+        if bwl_options.dns is no then
+            set bwl_report.dns_pending to 0
+            set bwl_report.dns_resolved to 0
+        end
         set bwl_history_result to history_update_report(bwl_report, bwl_history, bwl_now, bwl_report.seconds)
         set bwl_report to bwl_history_result.report
         give back {report: bwl_report, dns: bwl_dns_result.state, history: bwl_history_result.state, event: bwl_diff.message}
@@ -1345,6 +1408,7 @@ module Bandwhich
         set aos_state.filter to aos_options.filter
         set aos_state.host_filter to aos_options.host_filter
         set aos_state.auto to aos_options.auto
+        set aos_state.dns_enabled to aos_options.dns
         if aos_options.sort_set is yes then
             set aos_state.sort_field to aos_options.sort_field
             if aos_options.sort_field is "rx_rate" or aos_options.sort_field is "tx_rate" or aos_options.sort_field is "connections" then
@@ -1477,6 +1541,7 @@ module Bandwhich
                     end
                     set rtu_count to length(rows_for(rtu_report, rtu_state))
                     set rtu_state to apply_key(rtu_state, rtu_key, rtu_count)
+                    set rtu_options.dns to rtu_state.dns_enabled
                     if rtu_state.running is yes and rtu_state.paused is no then
                         set rtu_previous to rtu_current
                         if rtu_options.interval > 0 then

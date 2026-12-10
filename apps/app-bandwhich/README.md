@@ -18,8 +18,16 @@ per-process, and per-connection usage with an ANSI terminal UI.
   the kernel socket queue depth.
 - IPv4, IPv6, and IPv4-mapped IPv6 endpoint formatting, including little-endian
   kernel address decoding and zero-run compression.
-- Keyboard-driven navigation, paging, sorting, pause, help, and an idle/all
-  connection toggle.
+- Keyboard-driven navigation, paging, sorting, live filtering, pause, help,
+  and an idle/all connection toggle.
+- Classic pcap replay for Ethernet, raw IP, Linux SLL/SLL2, and loopback
+  captures, including VLAN, IPv4, IPv6, TCP, UDP, and ICMP decoding.
+- A bounded, deduplicating DNS queue with positive and negative TTLs. Lookups
+  advance cooperatively between samples and never block capture.
+- Bounded short-lived connection history with TTL and entry caps so retired
+  sockets remain visible without unbounded memory growth.
+- Interface add/remove/counter-reset detection with automatic rate recovery.
+- Capture diagnostics that classify permission failures and suggest a recovery.
 - One-shot text and JSON reports for scripts, health checks, and tests.
 - No third-party dependencies and no network access.
 
@@ -33,19 +41,30 @@ per-process, and per-connection usage with an ANSI terminal UI.
 From `apps/app-bandwhich`:
 
 ```sh
-rb run src/app-bandwhich.rb
-rb run src/app-bandwhich.rb --once
-rb run src/app-bandwhich.rb --json
-rb run src/app-bandwhich.rb --connections
-rb run src/app-bandwhich.rb --all
-rb run src/app-bandwhich.rb --interval=2
-rb run src/app-bandwhich.rb --page-size=8
+rb run src/app-bandwhich.rbl
+rb run src/app-bandwhich.rbl --once
+rb run src/app-bandwhich.rbl --json
+rb run src/app-bandwhich.rbl --auto --frames=5
+rb run src/app-bandwhich.rbl --connections
+rb run src/app-bandwhich.rbl --all
+rb run src/app-bandwhich.rbl --interval=2
+rb run src/app-bandwhich.rbl --page-size=8
+rb run src/app-bandwhich.rbl --filter=ssh --sort=upload
+rb run src/app-bandwhich.rbl --host=example --no-dns
+rb run src/app-bandwhich.rbl --pcap=capture.pcap --local=10.0.0.2
+rb run src/app-bandwhich.rbl --diagnose
 ```
 
-`--once` prints one report. `--json` prints the same report as JSON.
-`--interval=N` sets the seconds between samples (fractions are allowed).
-`--connections` starts on the connection panel, and `--all` includes idle or
-unowned connections instead of filtering them out.
+`src/app-bandwhich.rbl` is the canonical entry point; `src/app-bandwhich.rb`
+remains as a compatible legacy entry. `--once` prints one report. `--json`
+prints the same report as JSON. `--auto --frames=N` renders a fixed number of
+fixed-interval live frames without waiting for input. `--interval=N` sets the
+seconds between samples (fractions are allowed). `--connections` starts on the
+connection panel, and `--all` includes idle or unowned connections instead of
+filtering them out. `--filter`, `--host`, and `--sort` set the initial view;
+`--history-ttl` and `--max-connections` bound retained short-lived rows.
+`--pcap` replays a capture and `--local` marks local addresses for direction.
+`--diagnose` prints capture source health and permission recovery steps.
 
 ## Keys
 
@@ -60,6 +79,12 @@ unowned connections instead of filtering them out.
 | `end` | select the last row |
 | `s` | cycle the sort field for the current panel |
 | `a` | show or hide idle connections |
+| `/TEXT` | filter the current panel as you type |
+| `:host HOST` | filter connections by resolved host or remote address |
+| `:sort FIELD` | jump to a sort field such as `rx_rate`, `tx_rate`, `host`, or `process` |
+| `:history` | show or hide retained short-lived connections |
+| `:dns` | toggle hostname resolution |
+| `:clear` / `x` | clear filters and host filters |
 | `p` | pause or resume sampling |
 | `h` / `?` | toggle the help panel |
 | `c` | clear the status message |
@@ -87,11 +112,17 @@ listed when `--all` is enabled but do not contribute to process totals.
 
 ## Layout
 
-- `src/app-bandwhich.rb` — entry point; imports the core and starts the CLI.
+- `src/app-bandwhich.rbl` — canonical entry point; imports the core and starts
+  the CLI. `src/app-bandwhich.rb` remains as a compatible legacy entry.
 - `src/modules/bandwhich_core.rb` — `/proc` parsers, socket ownership,
   rate estimation, report model, navigation state, renderer, and CLI.
-- `tests/app-bandwhich_test.rb` — fixed-fixture parser, address, rate, state,
-  rendering, and CLI tests plus live `/proc` integration tests.
+- `src/modules/bandwhich_protocol.rbl` — packet, pcap, DNS queue, connection
+  history, interface-change, permission, sorting, and filtering helpers.
+- `src/modules/bandwhich_testkit.rbl` — deterministic packet and pcap fixtures.
+- `tests/app-bandwhich_test.rbl` — canonical fixed-fixture parser, address,
+  pcap linktype, DNS, history, state, rendering, and CLI tests plus live
+  `/proc` integration tests. `tests/app-bandwhich_test.rb` keeps the original
+  compatibility suite.
 - `redblue.manifest` — project name, version, and language range used by `rb`.
 - `rb.toml` — package metadata for repository tooling.
 - `modules` and `tests/modules` — links to `src/modules` so the entry point and
@@ -109,14 +140,18 @@ The suite covers net-device and socket-table parsing, IPv4 and IPv6 address
 decoding, descriptor inode discovery, socket ownership helpers, active and
 loopback classification, interface delta math, weighted rate attribution,
 process aggregation, formatting, sorting, navigation, rendering, argument
-parsing, and live `/proc` collection. The live tests assert types and ranges
-rather than machine-specific traffic values.
+parsing, Ethernet/SLL/SLL2/raw pcap decoding, DNS queue bounds, history caps,
+permission classification, missing-field sorting fallbacks, and live `/proc`
+collection. The live tests assert types and ranges rather than machine-specific
+traffic values.
 
 ## Notes
 
 The collector intentionally reads `/proc` directly because the Redblue standard
 library does not expose a socket, packet-capture, process, or terminal-control
-API. This keeps the app dependency-free but makes it Linux-specific. Raw packet
-capture, readlink, single-key input, terminal size detection, and portable
-process enumeration are logged as upstream core gaps in
+API. This keeps the app dependency-free but makes live collection
+Linux-specific; the pcap replay path also accepts macOS-style captures. Raw
+packet capture, readlink, single-key input, terminal size detection, portable
+process enumeration, and true background DNS are logged as upstream core gaps
+in `docs/ledger/app-bandwhich.md` and the shared
 `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
