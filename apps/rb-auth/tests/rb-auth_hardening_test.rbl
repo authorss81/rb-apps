@@ -1,0 +1,244 @@
+test "cli parse handles inline options end-of-args and rejects bad values"
+    import RbAuthCli
+    set p to RbAuthCli.cli_parse(["--file=/tmp/a.json", "--now=42", "--json", "info"])
+    expect p.ok to be yes
+    expect p.options.file to be "/tmp/a.json"
+    expect p.options.now to be 42
+    expect p.options.json to be yes
+    expect p.args to be ["info"]
+    set e to RbAuthCli.cli_parse(["--", "--now", "x"])
+    expect e.ok to be yes
+    expect e.args to be ["--now", "x"]
+    set bad to RbAuthCli.cli_parse(["--now", "-1"])
+    expect bad.ok to be no
+    expect contains(bad.message, "--now") to be yes
+    set unk to RbAuthCli.cli_parse(["--bogus"])
+    expect unk.ok to be no
+    expect contains(unk.message, "unknown option") to be yes
+    set miss to RbAuthCli.cli_parse(["--file"])
+    expect miss.ok to be no
+    expect contains(miss.message, "missing value") to be yes
+end
+
+test "run_command honors explicit file now and version/help"
+    import RbAuthCli
+    set h to RbAuthCli.run_command(".rb-auth.store.json", ["--help"], 0)
+    expect h.ok to be yes
+    expect contains(h.output, "rb-auth") to be yes
+    set v to RbAuthCli.run_command(".rb-auth.store.json", ["--version"], 0)
+    expect v.ok to be yes
+    expect contains(v.output, "rb-auth") to be yes
+    set badts to RbAuthCli.run_command(".rb-auth.store.json", ["info"], "nope")
+    expect badts.ok to be no
+    expect contains(badts.message, "timestamp") to be yes
+end
+
+test "store load reports missing empty corrupt and wrong format"
+    import RbAuthStore
+    set base to "/tmp/rb_auth_hard_store_" + to_text(time.now().nanoseconds)
+    set missing to base + "_missing.json"
+    set lm to RbAuthStore.store_load(missing)
+    expect lm.ok to be no
+    expect lm.kind to be "missing"
+    set empty_path to base + "_empty.json"
+    files.write(empty_path, "")
+    set le to RbAuthStore.store_load(empty_path)
+    expect le.ok to be no
+    expect le.kind to be "empty"
+    set bad_path to base + "_bad.json"
+    files.write(bad_path, "{not json")
+    set lb to RbAuthStore.store_load(bad_path)
+    expect lb.ok to be no
+    expect lb.kind to be "parse"
+    set wrong_path to base + "_wrong.json"
+    files.write(wrong_path, json.stringify({format: "other", version: 1, app: "rb-auth", service: {}, integrity: "sha256:" + "0" * 64}))
+    set lw to RbAuthStore.store_load(wrong_path)
+    expect lw.ok to be no
+    expect lw.kind to be "schema"
+end
+
+test "store load rejects integrity mismatch and unsupported version"
+    import RbAuth
+    import RbAuthStore
+    set base to "/tmp/rb_auth_hard_integrity_" + to_text(time.now().nanoseconds)
+    set path to base + ".json"
+    set svc to RbAuth.new_service()
+    set saved to RbAuthStore.store_save(svc, path)
+    expect saved.ok to be yes
+    set raw to json.parse(files.read(path))
+    set tampered to {format: raw.format, version: raw.version, app: raw.app, service: raw.service, integrity: "sha256:" + "f" * 64}
+    files.write(path, json.stringify(tampered))
+    set li to RbAuthStore.store_load(path)
+    expect li.ok to be no
+    expect li.kind to be "integrity"
+    set v2 to {format: raw.format, version: 2, app: raw.app, service: raw.service, integrity: raw.integrity}
+    set v2_path to base + "_v2.json"
+    files.write(v2_path, json.stringify(v2))
+    set lv to RbAuthStore.store_load(v2_path)
+    expect lv.ok to be no
+    expect lv.kind to be "version"
+end
+
+test "store recovery quarantines corrupt primary and restores backup"
+    import RbAuth
+    import RbAuthStore
+    set base to "/tmp/rb_auth_hard_recover_" + to_text(time.now().nanoseconds)
+    set path to base + ".json"
+    set svc to RbAuth.new_service()
+    set ring to RbAuth.add_key(svc.keys, "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 100).ring
+    set svc to {version: svc.version, users: svc.users, keys: ring, refresh: svc.refresh, access_ttl: svc.access_ttl}
+    set saved to RbAuthStore.store_save(svc, path)
+    expect saved.ok to be yes
+    set bak to RbAuthStore.store_backup(path)
+    expect bak.ok to be yes
+    files.write(path, "{broken")
+    set rec to RbAuthStore.store_load_with_recovery(path)
+    expect rec.ok to be yes
+    expect rec.recovered to be yes
+    expect rec.source to be "backup"
+    expect files.exists(path) to be yes
+    expect rec.quarantine is not "" to be yes
+    expect files.exists(rec.quarantine) to be yes
+    set reloaded to RbAuthStore.store_load(path)
+    expect reloaded.ok to be yes
+    expect RbAuth.active_key_id(reloaded.service.keys) to be "k1"
+end
+
+test "store restore_backup requires force when primary is intact and works when corrupt"
+    import RbAuth
+    import RbAuthStore
+    set base to "/tmp/rb_auth_hard_restore_" + to_text(time.now().nanoseconds)
+    set path to base + ".json"
+    set svc to RbAuth.new_service()
+    set svc to {version: svc.version, users: svc.users, keys: RbAuth.add_key(svc.keys, "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 1).ring, refresh: svc.refresh, access_ttl: svc.access_ttl}
+    expect RbAuthStore.store_save(svc, path).ok to be yes
+    expect RbAuthStore.store_backup(path).ok to be yes
+    set refused to RbAuthStore.store_restore_backup(path, no)
+    expect refused.ok to be no
+    expect contains(refused.error, "intact") to be yes
+    set forced to RbAuthStore.store_restore_backup(path, yes)
+    expect forced.ok to be yes
+    files.write(path, "broken")
+    set restored to RbAuthStore.store_restore_backup(path, no)
+    expect restored.ok to be yes
+    expect RbAuthStore.store_load(path).ok to be yes
+end
+
+test "store save_locked detects concurrent integrity conflict"
+    import RbAuth
+    import RbAuthStore
+    set base to "/tmp/rb_auth_hard_conflict_" + to_text(time.now().nanoseconds)
+    set path to base + ".json"
+    set svc to RbAuth.new_service()
+    set svc to {version: svc.version, users: svc.users, keys: RbAuth.add_key(svc.keys, "k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 1).ring, refresh: svc.refresh, access_ttl: svc.access_ttl}
+    set first to RbAuthStore.store_save(svc, path)
+    expect first.ok to be yes
+    set svc2 to {version: svc.version, users: svc.users, keys: RbAuth.add_key(svc.keys, "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", 2, 30).ring, refresh: svc.refresh, access_ttl: svc.access_ttl}
+    expect RbAuthStore.store_save(svc2, path).ok to be yes
+    set stale to RbAuthStore.store_save_locked(svc, path, {lock: no, backup: no, expected_integrity: first.integrity})
+    expect stale.ok to be no
+    expect stale.conflict to be yes
+    expect contains(stale.error, "changed since it was loaded") to be yes
+end
+
+test "cli init register login verify refresh revoke and stats json flow"
+    import RbAuthCli
+    set path to "/tmp/rb_auth_hard_flow_" + to_text(time.now().nanoseconds) + ".json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set init to RbAuthCli.run_command(path, ["--json", "init", "--now", "1000", "--key-id", "k1", "--secret", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"], 1000)
+    expect init.ok to be yes
+    expect init.changed to be yes
+    set reg to RbAuthCli.run_command(path, ["--json", "register", "alice", "password1", "--now", "1001"], 1001)
+    expect reg.ok to be yes
+    set login to RbAuthCli.run_command(path, ["--json", "login", "alice", "password1", "--now", "1002", "--access-ttl", "300", "--refresh-ttl", "600"], 1002)
+    expect login.ok to be yes
+    expect login.access_token is not "" to be yes
+    expect login.refresh_token is not "" to be yes
+    set verify to RbAuthCli.run_command(path, ["--json", "verify", "alice", login.access_token, "--now", "1010"], 1010)
+    expect verify.ok to be yes
+    expect verify.valid to be yes
+    set refreshed to RbAuthCli.run_command(path, ["--json", "refresh", login.refresh_token, "--now", "1011", "--access-ttl", "300", "--refresh-ttl", "600"], 1011)
+    expect refreshed.ok to be yes
+    expect refreshed.refresh_token is not login.refresh_token to be yes
+    set stats to RbAuthCli.run_command(path, ["--json", "stats", "--now", "1012"], 1012)
+    expect stats.ok to be yes
+    expect contains(stats.output, "\"active\":1") to be yes
+    set revoked to RbAuthCli.run_command(path, ["--json", "revoke", refreshed.refresh_token, "--now", "1013"], 1013)
+    expect revoked.ok to be yes
+    expect revoked.changed to be yes
+end
+
+test "cli handles bad login missing args unknown command and dry-run"
+    import RbAuthCli
+    set path to "/tmp/rb_auth_hard_err_" + to_text(time.now().nanoseconds) + ".json"
+    expect RbAuthCli.run_command(path, ["login", "alice"], 1).ok to be no
+    expect RbAuthCli.run_command(path, ["nope"], 1).ok to be no
+    set init to RbAuthCli.run_command(path, ["init", "--now", "10", "--key-id", "k1", "--secret", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"], 10)
+    expect init.ok to be yes
+    set bad_login to RbAuthCli.run_command(path, ["login", "ghost", "pw", "--now", "11"], 11)
+    expect bad_login.ok to be no
+    set dry to RbAuthCli.run_command(path, ["--dry-run", "register", "alice", "password1", "--now", "12"], 12)
+    expect dry.ok to be yes
+    expect dry.changed to be no
+    expect contains(dry.output, "dry run") to be yes
+    set info to RbAuthCli.run_command(path, ["--json", "info"], 12)
+    expect info.ok to be yes
+    expect contains(info.output, "\"users\":0") to be yes
+end
+
+test "cli backup recover restore and token-hash commands work"
+    import RbAuthCli
+    import RbAuthStore
+    set path to "/tmp/rb_auth_hard_backup_" + to_text(time.now().nanoseconds) + ".json"
+    set init to RbAuthCli.run_command(path, ["init", "--now", "100", "--key-id", "k1", "--secret", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"], 100)
+    expect init.ok to be yes
+    set backup to RbAuthCli.run_command(path, ["backup"], 101)
+    expect backup.ok to be yes
+    expect files.exists(path + ".bak") to be yes
+    files.write(path, "{broken")
+    set recover to RbAuthCli.run_command(path, ["recover"], 102)
+    expect recover.ok to be yes
+    expect recover.changed to be yes
+    expect RbAuthStore.store_load(path).ok to be yes
+    set th to RbAuthCli.run_command(path, ["token-hash", "raw-token"], 103)
+    expect th.ok to be yes
+    expect length(th.output) to be 64
+    set restore_refused to RbAuthCli.run_command(path, ["restore"], 104)
+    expect restore_refused.ok to be no
+    set restore_forced to RbAuthCli.run_command(path, ["restore", "--force"], 105)
+    expect restore_forced.ok to be yes
+end
+
+test "cli key lifecycle and password/user management commands work"
+    import RbAuthCli
+    set path to "/tmp/rb_auth_hard_keys_" + to_text(time.now().nanoseconds) + ".json"
+    expect RbAuthCli.run_command(path, ["init", "--now", "10", "--key-id", "k1", "--secret", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"], 10).ok to be yes
+    expect RbAuthCli.run_command(path, ["register", "alice", "password1", "--now", "11"], 11).ok to be yes
+    set login to RbAuthCli.run_command(path, ["--json", "login", "alice", "password1", "--now", "12"], 12)
+    expect login.ok to be yes
+    set rotate to RbAuthCli.run_command(path, ["--json", "key-rotate", "k2", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", "--now", "13", "--overlap", "30"], 13)
+    expect rotate.ok to be yes
+    set keys to RbAuthCli.run_command(path, ["keys"], 14)
+    expect keys.ok to be yes
+    expect contains(keys.output, "k2") to be yes
+    expect contains(keys.output, "00112233445566778899aabbccddeeff") to be no
+    set disable to RbAuthCli.run_command(path, ["disable", "alice", "--now", "15"], 15)
+    expect disable.ok to be yes
+    set blocked to RbAuthCli.run_command(path, ["login", "alice", "password1", "--now", "16"], 16)
+    expect blocked.ok to be no
+    set enable to RbAuthCli.run_command(path, ["enable", "alice", "--now", "17"], 17)
+    expect enable.ok to be yes
+    set cp to RbAuthCli.run_command(path, ["change-password", "alice", "password1", "password2", "--now", "18"], 18)
+    expect cp.ok to be yes
+    set old_login to RbAuthCli.run_command(path, ["login", "alice", "password1", "--now", "19"], 19)
+    expect old_login.ok to be no
+    set fresh to RbAuthCli.run_command(path, ["--json", "login", "alice", "password2", "--now", "20"], 20)
+    expect fresh.ok to be yes
+    set hash_res to RbAuthCli.run_command(path, ["token-hash", fresh.refresh_token], 21)
+    set revoke_hash to RbAuthCli.run_command(path, ["--json", "revoke-hash", hash_res.output, "--now", "22"], 22)
+    expect revoke_hash.ok to be yes
+    set pruned to RbAuthCli.run_command(path, ["--json", "prune", "--now", "999999", "--grace", "0"], 999999)
+    expect pruned.ok to be yes
+end
