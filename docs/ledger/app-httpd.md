@@ -42,3 +42,14 @@ auto-discovers `*_test.rb`, so the canonical
 `tests/app-httpd_slice3_test.rbl` has a byte-identical `.rb` mirror; both files
 run under `rb test`, and `rb test tests/app-httpd_slice3_test.rbl` runs the
 canonical file directly.
+
+Slice 3 edge hardening adds `tests/app-httpd_slice3_edge_test.rbl` (with a
+byte-identical `.rb` mirror) and closes a class of wrong-type crashes: Redblue
+evaluates both operands of `and`/`or`, so guards such as
+`is_text(x) and trim(x) is not ""` still called `trim` on non-text values.
+Option records, journal paths, connection snapshots, and recovery results now
+use nested checks or the `guard_*` helpers, so `limit_bytes: "x"`,
+`clock: nothing`, malformed header/query records, and non-text connection state
+are ignored or reported instead of raising. Response serialization also floors
+and range-checks the status before emitting the wire line. No new core APIs
+were required and no new blockers were added.

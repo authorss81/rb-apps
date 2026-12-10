@@ -128,6 +128,41 @@ module AppHttpd
         give back trim(ib_value) is ""
     end
 
+    // Redblue evaluates both sides of `and`/`or`, so a guard such as
+    // `is_text(x) and trim(x) is not ""` still calls trim on a non-text value.
+    // These helpers keep the type check and the value check in separate
+    // branches so malformed option records and paths are rejected cleanly
+    // instead of raising.
+    to guard_nonblank_text(gnt_value)
+        if not is_text(gnt_value) then
+            give back no
+        end
+        if trim(gnt_value) is "" then
+            give back no
+        end
+        give back yes
+    end
+
+    to guard_number_at_least(gna_value, gna_min)
+        if not is_number(gna_value) then
+            give back no
+        end
+        if gna_value < gna_min then
+            give back no
+        end
+        give back yes
+    end
+
+    to guard_number_above(gab_value, gab_min)
+        if not is_number(gab_value) then
+            give back no
+        end
+        if gab_value <= gab_min then
+            give back no
+        end
+        give back yes
+    end
+
     to hex_value(hv_char)
         if length(hv_char) is not 1 then
             give back nothing
@@ -333,8 +368,10 @@ module AppHttpd
             give back nothing
         end
         for each qv_pair in qv_pairs
-            if qv_pair.name is qv_name then
-                give back qv_pair.value
+            if is_record(qv_pair) then
+                if qv_pair.name is qv_name then
+                    give back qv_pair.value
+                end
             end
         end
         give back nothing
@@ -346,8 +383,12 @@ module AppHttpd
         end
         set hg_want to lowercase(hg_name)
         for each hg_header in hg_headers
-            if lowercase(hg_header.name) is hg_want then
-                give back hg_header.value
+            if is_record(hg_header) then
+                if is_text(hg_header.name) then
+                    if lowercase(hg_header.name) is hg_want then
+                        give back hg_header.value
+                    end
+                end
             end
         end
         give back nothing
@@ -367,7 +408,15 @@ module AppHttpd
         set hs_done to no
         if is_list(hs_headers) then
             for each hs_header in hs_headers
-                if lowercase(hs_header.name) is hs_want then
+                set hs_matches to no
+                if is_record(hs_header) then
+                    if is_text(hs_header.name) then
+                        if lowercase(hs_header.name) is hs_want then
+                            set hs_matches to yes
+                        end
+                    end
+                end
+                if hs_matches is yes then
                     if hs_done is no then
                         set hs_result to push(hs_result, {name: hs_name, value: hs_value})
                         set hs_done to yes
@@ -390,7 +439,15 @@ module AppHttpd
         end
         set hr_want to lowercase(hr_name)
         for each hr_header in hr_headers
-            if lowercase(hr_header.name) is not hr_want then
+            set hr_keep to yes
+            if is_record(hr_header) then
+                if is_text(hr_header.name) then
+                    if lowercase(hr_header.name) is hr_want then
+                        set hr_keep to no
+                    end
+                end
+            end
+            if hr_keep is yes then
                 set hr_result to push(hr_result, hr_header)
             end
         end
@@ -1233,13 +1290,18 @@ module AppHttpd
         set sr_status to 200
         if is_record(sr_response) then
             if is_number(sr_response.status) then
-                set sr_status to sr_response.status
+                set sr_status to floor(sr_response.status)
             end
+        end
+        if sr_status < 100 or sr_status > 999 then
+            set sr_status to 500
         end
         set sr_reason to reason_phrase(sr_status)
         if is_record(sr_response) then
-            if is_text(sr_response.reason) and trim(sr_response.reason) is not "" then
-                set sr_reason to sr_response.reason
+            if is_text(sr_response.reason) then
+                if trim(sr_response.reason) is not "" then
+                    set sr_reason to sr_response.reason
+                end
             end
         end
         set sr_headers to []
@@ -2555,7 +2617,7 @@ module AppHttpd
         }
         if is_record(nal_options) then
             set nal_path to ah_record_get(nal_options, "path", "")
-            if is_text(nal_path) and trim(nal_path) is not "" then
+            if guard_nonblank_text(nal_path) is yes then
                 set nal_log.path to nal_path
                 set nal_log.enabled to yes
             end
@@ -2564,19 +2626,19 @@ module AppHttpd
                 set nal_log.format to lowercase(trim(nal_format))
             end
             set nal_limit to ah_record_get(nal_options, "limit_bytes", nal_log.limit_bytes)
-            if is_number(nal_limit) and nal_limit >= 0 then
+            if guard_number_at_least(nal_limit, 0) is yes then
                 set nal_log.limit_bytes to floor(nal_limit)
             end
             set nal_backups to ah_record_get(nal_options, "backups", nal_log.backups)
-            if is_number(nal_backups) and nal_backups >= 0 then
+            if guard_number_at_least(nal_backups, 0) is yes then
                 set nal_log.backups to floor(nal_backups)
             end
             set nal_max_line to ah_record_get(nal_options, "max_line", nal_log.max_line)
-            if is_number(nal_max_line) and nal_max_line > 0 then
+            if guard_number_above(nal_max_line, 0) is yes then
                 set nal_log.max_line to floor(nal_max_line)
             end
             set nal_max_memory to ah_record_get(nal_options, "max_memory", nal_log.max_memory)
-            if is_number(nal_max_memory) and nal_max_memory > 0 then
+            if guard_number_above(nal_max_memory, 0) is yes then
                 set nal_log.max_memory to floor(nal_max_memory)
             end
             set nal_enabled to ah_record_get(nal_options, "enabled", nothing)
@@ -2609,7 +2671,7 @@ module AppHttpd
         set alr_clock to time.now().seconds
         if is_record(alr_options) then
             set alr_clock_option to ah_record_get(alr_options, "clock", nothing)
-            if is_number(alr_clock_option) and alr_clock_option >= 0 then
+            if guard_number_at_least(alr_clock_option, 0) is yes then
                 set alr_clock to alr_clock_option
             end
         end
@@ -2621,11 +2683,19 @@ module AppHttpd
         if is_record(alr_request) then
             set alr_method to ah_record_get(alr_request, "method", "")
             set alr_target to ah_record_get(alr_request, "target", "")
-            if not is_text(alr_target) or alr_target is "" then
+            if not is_text(alr_target) then
+                set alr_target to ""
+            end
+            if alr_target is "" then
                 set alr_target to ah_record_get(alr_request, "path", "/")
+                if not is_text(alr_target) then
+                    set alr_target to "/"
+                end
                 set alr_query to ah_record_get(alr_request, "query", "")
-                if is_text(alr_query) and alr_query is not "" then
-                    set alr_target to alr_target + "?" + alr_query
+                if is_text(alr_query) then
+                    if alr_query is not "" then
+                        set alr_target to alr_target + "?" + alr_query
+                    end
                 end
             end
             set alr_version to ah_record_get(alr_request, "version", "")
@@ -2662,7 +2732,7 @@ module AppHttpd
             set alr_request_id to ah_record_get(alr_options, "request_id", "")
             set alr_referer to ah_record_get(alr_options, "referer", "")
             set alr_duration_value to ah_record_get(alr_options, "duration_ms", 0)
-            if is_number(alr_duration_value) and alr_duration_value >= 0 then
+            if guard_number_at_least(alr_duration_value, 0) is yes then
                 set alr_duration to floor(alr_duration_value)
             end
         end
@@ -2743,7 +2813,7 @@ module AppHttpd
 
     to access_log_rotate(alt_log)
         set alt_path to alt_log.path
-        if not is_text(alt_path) or trim(alt_path) is "" then
+        if not guard_nonblank_text(alt_path) then
             give back alt_log
         end
         if alt_log.backups <= 0 then
@@ -2789,7 +2859,13 @@ module AppHttpd
         end
         set ala_memory to push(ala_updated.entries, ala_entry)
         set ala_updated.entries to ah_tail_list(ala_memory, ala_updated.max_memory)
-        if ala_updated.enabled is no or not is_text(ala_updated.path) or trim(ala_updated.path) is "" then
+        set ala_active to ala_updated.enabled
+        if ala_active is yes then
+            if not guard_nonblank_text(ala_updated.path) then
+                set ala_active to no
+            end
+        end
+        if ala_active is no then
             set ala_updated.lines to ala_updated.lines + 1
             give back {ok: yes, log: ala_updated, message: ""}
         end
@@ -2829,7 +2905,7 @@ module AppHttpd
 
     to access_log_load(all_path, all_options)
         set all_log to new_access_log(all_options)
-        if not is_text(all_path) or trim(all_path) is "" then
+        if not guard_nonblank_text(all_path) then
             set all_log.enabled to no
             give back {ok: yes, log: all_log, recovered: no, message: ""}
         end
@@ -2894,7 +2970,7 @@ module AppHttpd
     end
 
     to access_log_verify(alv_path, alv_options)
-        if not is_text(alv_path) or trim(alv_path) is "" then
+        if not guard_nonblank_text(alv_path) then
             give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: "no access log path given"}
         end
         if files.exists(alv_path) is no then
@@ -2924,7 +3000,7 @@ module AppHttpd
     end
 
     to access_log_repair(alr_path, alr_options)
-        if not is_text(alr_path) or trim(alr_path) is "" then
+        if not guard_nonblank_text(alr_path) then
             give back {ok: no, valid: 0, dropped: 0, message: "no access log path given"}
         end
         set alr_source to alr_path
@@ -2991,12 +3067,16 @@ module AppHttpd
 
     to connection_snapshot(css_conn)
         set css_errors to []
-        if is_record(css_conn) and is_list(css_conn.errors) then
-            set css_errors to ah_tail_list(css_conn.errors, 32)
+        if is_record(css_conn) then
+            if is_list(css_conn.errors) then
+                set css_errors to ah_tail_list(css_conn.errors, 32)
+            end
         end
         set css_buffer to ""
-        if is_record(css_conn) and is_text(css_conn.buffer) then
-            set css_buffer to css_conn.buffer
+        if is_record(css_conn) then
+            if is_text(css_conn.buffer) then
+                set css_buffer to css_conn.buffer
+            end
         end
         give back {
             version: CONNECTION_STATE_VERSION,
@@ -3044,15 +3124,15 @@ module AppHttpd
         set crs_conn.closed to ah_record_get(crs_snapshot, "closed", no)
         set crs_conn.keep_alive to ah_record_get(crs_snapshot, "keep_alive", yes)
         set crs_requests to ah_record_get(crs_snapshot, "requests", 0)
-        if is_number(crs_requests) and crs_requests >= 0 then
+        if guard_number_at_least(crs_requests, 0) is yes then
             set crs_conn.requests to floor(crs_requests)
         end
         set crs_last to ah_record_get(crs_snapshot, "last_activity", crs_conn.clock)
-        if is_number(crs_last) and crs_last >= 0 then
+        if guard_number_at_least(crs_last, 0) is yes then
             set crs_conn.last_activity to crs_last
         end
         set crs_started to ah_record_get(crs_snapshot, "request_started", crs_conn.clock)
-        if is_number(crs_started) and crs_started >= 0 then
+        if guard_number_at_least(crs_started, 0) is yes then
             set crs_conn.request_started to crs_started
         end
         set crs_conn.timed_out to ah_record_get(crs_snapshot, "timed_out", no)
@@ -3079,6 +3159,9 @@ module AppHttpd
     end
 
     to parse_connection_state(pcs_text)
+        if not is_text(pcs_text) then
+            give back {ok: no, connection: new_connection({}), message: "connection state is not text"}
+        end
         set pcs_value to nothing
         try
             set pcs_value to json.parse(trim(pcs_text))
@@ -3113,7 +3196,7 @@ module AppHttpd
     end
 
     to load_connection_state(lcs_path)
-        if not is_text(lcs_path) or trim(lcs_path) is "" then
+        if not guard_nonblank_text(lcs_path) then
             give back {ok: no, connection: new_connection({}), recovered: no, message: "no connection state path given"}
         end
         if files.exists(lcs_path) is yes then
@@ -3145,7 +3228,7 @@ module AppHttpd
     end
 
     to save_connection_state(scs_path, scs_conn)
-        if not is_text(scs_path) or trim(scs_path) is "" then
+        if not guard_nonblank_text(scs_path) then
             give back {ok: no, message: "no connection state path given"}
         end
         set scs_text to json.stringify(connection_state_envelope(scs_conn)) + "\n"
@@ -3165,7 +3248,7 @@ module AppHttpd
     end
 
     to verify_connection_state(vcs_path)
-        if not is_text(vcs_path) or trim(vcs_path) is "" then
+        if not guard_nonblank_text(vcs_path) then
             give back {ok: no, valid: no, message: "no connection state path given"}
         end
         if files.exists(vcs_path) is no then
@@ -3197,15 +3280,15 @@ module AppHttpd
         }
         if is_record(nb_options) then
             set nb_threshold to ah_record_get(nb_options, "threshold", nb_breaker.threshold)
-            if is_number(nb_threshold) and nb_threshold > 0 then
+            if guard_number_above(nb_threshold, 0) is yes then
                 set nb_breaker.threshold to floor(nb_threshold)
             end
             set nb_reset to ah_record_get(nb_options, "reset_seconds", nb_breaker.reset_seconds)
-            if is_number(nb_reset) and nb_reset >= 0 then
+            if guard_number_at_least(nb_reset, 0) is yes then
                 set nb_breaker.reset_seconds to floor(nb_reset)
             end
             set nb_clock to ah_record_get(nb_options, "clock", 0)
-            if is_number(nb_clock) and nb_clock >= 0 then
+            if guard_number_at_least(nb_clock, 0) is yes then
                 set nb_breaker.clock to nb_clock
                 set nb_breaker.opened_at to nb_clock
             end
@@ -3216,7 +3299,7 @@ module AppHttpd
     to breaker_allow(ba_breaker, ba_clock)
         set ba_updated to ba_breaker
         set ba_now to ba_clock
-        if not is_number(ba_now) or ba_now < 0 then
+        if not guard_number_at_least(ba_now, 0) then
             set ba_now to ba_updated.clock
         end
         set ba_updated.clock to ba_now
@@ -3241,7 +3324,7 @@ module AppHttpd
     to breaker_record(brb_breaker, brb_success, brb_clock)
         set brb_updated to brb_breaker
         set brb_now to brb_clock
-        if not is_number(brb_now) or brb_now < 0 then
+        if not guard_number_at_least(brb_now, 0) then
             set brb_now to brb_updated.clock
         end
         set brb_updated.clock to brb_now
@@ -3298,25 +3381,25 @@ module AppHttpd
         }
         if is_record(nsc_options) then
             set nsc_concurrency to ah_record_get(nsc_options, "max_concurrency", nsc_scheduler.max_concurrency)
-            if is_number(nsc_concurrency) and nsc_concurrency > 0 then
+            if guard_number_above(nsc_concurrency, 0) is yes then
                 set nsc_scheduler.max_concurrency to floor(nsc_concurrency)
                 if nsc_scheduler.max_concurrency > 64 then
                     set nsc_scheduler.max_concurrency to 64
                 end
             end
             set nsc_queue to ah_record_get(nsc_options, "max_queue", nsc_scheduler.max_queue)
-            if is_number(nsc_queue) and nsc_queue > 0 then
+            if guard_number_above(nsc_queue, 0) is yes then
                 set nsc_scheduler.max_queue to floor(nsc_queue)
             end
             set nsc_attempts to ah_record_get(nsc_options, "max_attempts", nsc_scheduler.max_attempts)
-            if is_number(nsc_attempts) and nsc_attempts > 0 then
+            if guard_number_above(nsc_attempts, 0) is yes then
                 set nsc_scheduler.max_attempts to floor(nsc_attempts)
                 if nsc_scheduler.max_attempts > 10 then
                     set nsc_scheduler.max_attempts to 10
                 end
             end
             set nsc_clock to ah_record_get(nsc_options, "clock", 0)
-            if is_number(nsc_clock) and nsc_clock >= 0 then
+            if guard_number_at_least(nsc_clock, 0) is yes then
                 set nsc_scheduler.clock to nsc_clock
             end
         end
@@ -3495,7 +3578,7 @@ module AppHttpd
         set prw_attempts to DEFAULT_RECOVERY_ATTEMPTS
         if is_record(prw_options) then
             set prw_configured to ah_record_get(prw_options, "max_attempts", prw_attempts)
-            if is_number(prw_configured) and prw_configured >= 1 then
+            if guard_number_at_least(prw_configured, 1) is yes then
                 set prw_attempts to floor(prw_configured)
                 if prw_attempts > 10 then
                     set prw_attempts to 10
@@ -3519,8 +3602,10 @@ module AppHttpd
                 end
             end
             set prw_method to "GET"
-            if is_record(prw_result.request) and is_text(prw_result.request.method) then
-                set prw_method to prw_result.request.method
+            if is_record(prw_result.request) then
+                if is_text(prw_result.request.method) then
+                    set prw_method to prw_result.request.method
+                end
             end
             if prw_retryable is no or idempotent_method(prw_method) is no or prw_attempt >= prw_attempts then
                 break
@@ -3533,8 +3618,10 @@ module AppHttpd
                 set prw_response.headers to header_set(prw_response.headers, "X-Recovery-Attempts", to_text(prw_attempt))
                 set prw_result.response to prw_response
                 set prw_serialize_method to "GET"
-                if is_record(prw_result.request) and is_text(prw_result.request.method) then
-                    set prw_serialize_method to prw_result.request.method
+                if is_record(prw_result.request) then
+                    if is_text(prw_result.request.method) then
+                        set prw_serialize_method to prw_result.request.method
+                    end
                 end
                 set prw_result.output to serialize_response(prw_response, prw_serialize_method)
             end
@@ -3543,6 +3630,9 @@ module AppHttpd
     end
 
     to serve_text_recovering(str_raw, str_router, str_root, str_options)
+        if not is_text(str_raw) then
+            give back {output: "", count: 0, errors: ["request stream is not text"], attempts: 0}
+        end
         set str_output to ""
         set str_count to 0
         set str_offset to 0
@@ -3576,6 +3666,9 @@ module AppHttpd
     end
 
     to serve_text_collect(stc2_raw, stc2_router, stc2_root, stc2_options)
+        if not is_text(stc2_raw) then
+            give back {output: "", count: 0, errors: ["request stream is not text"], attempts: 0, results: []}
+        end
         set stc2_output to ""
         set stc2_count to 0
         set stc2_offset to 0
@@ -3623,7 +3716,7 @@ module AppHttpd
         end
         set ssh_log to new_access_log(ssh_log_options)
         set ssh_log_path to ssh_log_options.path
-        if is_text(ssh_log_path) and trim(ssh_log_path) is not "" then
+        if guard_nonblank_text(ssh_log_path) is yes then
             set ssh_loaded_log to access_log_load(ssh_log_path, ssh_log_options)
             set ssh_log to ssh_loaded_log.log
         end
@@ -3636,15 +3729,17 @@ module AppHttpd
             set ssh_max_requests to ah_record_get(ssh_options, "max_requests", DEFAULT_MAX_REQUESTS)
             set ssh_state_path to ah_record_get(ssh_options, "state", "")
         end
-        if not is_number(ssh_max_requests) or ssh_max_requests < 0 then
+        if not guard_number_at_least(ssh_max_requests, 0) then
             set ssh_max_requests to DEFAULT_MAX_REQUESTS
         end
-        if is_text(ssh_state_path) and trim(ssh_state_path) is not "" and files.exists(ssh_state_path) is yes then
-            set ssh_state_loaded to load_connection_state(ssh_state_path)
-            if ssh_state_loaded.ok is yes then
-                set ssh_buffer to ssh_state_loaded.connection.buffer
-                set ssh_requests to ssh_state_loaded.connection.requests
-                set ssh_clock to ssh_state_loaded.connection.clock
+        if guard_nonblank_text(ssh_state_path) is yes then
+            if files.exists(ssh_state_path) is yes then
+                set ssh_state_loaded to load_connection_state(ssh_state_path)
+                if ssh_state_loaded.ok is yes then
+                    set ssh_buffer to ssh_state_loaded.connection.buffer
+                    set ssh_requests to ssh_state_loaded.connection.requests
+                    set ssh_clock to ssh_state_loaded.connection.clock
+                end
             end
         end
         set ssh_running to yes
@@ -3706,19 +3801,19 @@ module AppHttpd
                 if ssh_final.output is not "" then
                     console.log(ssh_final.output)
                 end
-                if is_text(ssh_state_path) and trim(ssh_state_path) is not "" then
+                if guard_nonblank_text(ssh_state_path) is yes then
                     set ssh_final_conn to new_connection({max_requests: ssh_max_requests, clock: ssh_clock})
                     set ssh_final_conn.buffer to ""
                     set ssh_final_conn.requests to ssh_requests + 1
                     save_connection_state(ssh_state_path, ssh_final_conn)
                 end
-            else if is_text(ssh_state_path) and trim(ssh_state_path) is not "" then
+            else if guard_nonblank_text(ssh_state_path) is yes then
                 set ssh_tail_conn to new_connection({max_requests: ssh_max_requests, clock: ssh_clock})
                 set ssh_tail_conn.buffer to ssh_buffer
                 set ssh_tail_conn.requests to ssh_requests
                 save_connection_state(ssh_state_path, ssh_tail_conn)
             end
-        else if is_text(ssh_state_path) and trim(ssh_state_path) is not "" then
+        else if guard_nonblank_text(ssh_state_path) is yes then
             set ssh_done_conn to new_connection({max_requests: ssh_max_requests, clock: ssh_clock})
             set ssh_done_conn.requests to ssh_requests
             save_connection_state(ssh_state_path, ssh_done_conn)
@@ -4014,7 +4109,7 @@ module AppHttpd
                 set rc_output to rc_result.output
                 set rc_results to [rc_result]
             end
-            if is_text(rc_access_log) and trim(rc_access_log) is not "" then
+            if guard_nonblank_text(rc_access_log) is yes then
                 set rc_log_options to {path: rc_access_log, format: rc_log_format, limit_bytes: rc_log_limit, backups: rc_log_backups, max_line: rc_log_max_line}
                 set rc_log_loaded to access_log_load(rc_access_log, rc_log_options)
                 if rc_log_loaded.ok is no then
@@ -4178,10 +4273,10 @@ module AppHttpd
                 end
             end
             set rc_hardened to no
-            if is_text(rc_access_log) and trim(rc_access_log) is not "" then
+            if guard_nonblank_text(rc_access_log) is yes then
                 set rc_hardened to yes
             end
-            if is_text(rc_state_path) and trim(rc_state_path) is not "" then
+            if guard_nonblank_text(rc_state_path) is yes then
                 set rc_hardened to yes
             end
             if rc_recovery > 1 then

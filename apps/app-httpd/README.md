@@ -92,6 +92,8 @@ apps/app-httpd/
   tests/app-httpd_test.rb       deterministic unit and integration tests
   tests/app-httpd_slice3_test.rbl  Slice 3 hardening tests (canonical)
   tests/app-httpd_slice3_test.rb   `.rb` mirror for `rb test` discovery
+  tests/app-httpd_slice3_edge_test.rbl  Slice 3 edge-case tests (canonical)
+  tests/app-httpd_slice3_edge_test.rb   `.rb` mirror for `rb test` discovery
   tests/fixtures/public/        static assets used by the tests
 ```
 
@@ -493,6 +495,17 @@ round-trips, backup recovery without clobbering a good backup, FIFO scheduler
 batching and queue bounds, idempotent-only retries, recovery headers, breaker
 states, CLI version/config/verify/repair/pipeline behavior, log-max-line
 validation, and option rejection.
+
+`tests/app-httpd_slice3_edge_test.rbl` and its byte-identical `.rb` mirror add
+edge-case coverage for configuration introspection, the demo handlers,
+malformed header/query records, encoded and backslash traversal spellings,
+response status normalization and header filtering, disabled and empty
+journals, scheduler queue bounds, connection-state tampering and backup
+recovery, CLI missing/bad/conflicting option values, range parsing boundaries,
+and recovery of malformed or partial requests. Because Redblue evaluates both
+operands of `and`/`or`, option and path guards use nested checks so a value of
+the wrong type (for example `limit_bytes: "x"`, `clock: nothing`, or a
+non-record header entry) is ignored or reported instead of raising.
 
 ## Core limitations
 
