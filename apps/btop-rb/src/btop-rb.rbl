@@ -1,0 +1,7 @@
+// Btop-rb canonical-Redblue entry point.
+//
+// The production implementation stays in src/modules/btop_core.rb so the
+// existing .rb entry and both module import links keep working. New runs use
+// this .rbl entry, which delegates to the same implementation.
+import btop_core
+btop_core.main()

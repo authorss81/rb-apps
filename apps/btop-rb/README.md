@@ -10,7 +10,16 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
 - Per-core CPU rows with their own sparklines and paged scrolling.
 - Multi-panel layout for CPU, MEM, and SYS (load, tasks, uptime, CPU count).
 - Focus cycling, pause/resume, ASCII/block sparkline toggle, and help panel.
-- One-shot text and JSON output for scripts, tests, and health checks.
+- One-shot text, JSON, and CSV output for scripts, tests, and health checks,
+  with optional `--summary` history statistics.
+- Durable history checkpoints written through a temp-file rename with a SHA-256
+  checksum, a `FILE.bak` rollback copy, and automatic recovery when the primary
+  checkpoint is missing or corrupt. Damaged files are quarantined and pruned.
+- Stored baselines let a later run resume CPU-delta math instead of starting
+  every persisted sparkline from zero.
+- Cooperative single-instance PID locking with heartbeat tracking, session
+  checked release, stale-owner detection, and optional age-based takeover for a
+  live but frozen owner.
 - Configurable `--proc-root` so the monitor can read a mounted or fixture proc
   tree instead of hard-coding `/proc`.
 - Defensive `/proc` parsing: corrupt counters, malformed memory fields, missing
@@ -32,23 +41,47 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
 From `apps/btop-rb`:
 
 ```sh
-rb run src/btop-rb.rb
-rb run src/btop-rb.rb --once
-rb run src/btop-rb.rb --json
-rb run src/btop-rb.rb --ascii
-rb run src/btop-rb.rb --interval=2
-rb run src/btop-rb.rb --width=72 --page-size=8
-rb run src/btop-rb.rb --proc-root=/host/proc
-rb run src/btop-rb.rb --version
+rb run src/btop-rb.rbl
+rb run src/btop-rb.rbl --once
+rb run src/btop-rb.rbl --json
+rb run src/btop-rb.rbl --format=csv
+rb run src/btop-rb.rbl --ascii
+rb run src/btop-rb.rbl --interval=2
+rb run src/btop-rb.rbl --width=72 --page-size=8
+rb run src/btop-rb.rbl --history=/var/tmp/btop-rb.ckpt
+rb run src/btop-rb.rbl --persist --summary
+rb run src/btop-rb.rbl --proc-root=/host/proc
+rb run src/btop-rb.rbl --version
 ```
 
-`--once` prints one snapshot. `--json` prints one snapshot as JSON.
-`--interval=N` sets the seconds between samples (fractions are allowed).
-`--width=N` sets the panel width, `--page-size=N` sets the visible per-core
-rows, `--capacity=N` sets the sparkline history length, and `--proc-root=PATH`
-selects the proc filesystem mount. Every value option accepts both
-`--flag=value` and `--flag value` forms. Invalid values are reported before the
-TUI starts, and sizes are clamped to safe bounds.
+`src/btop-rb.rbl` is the canonical entry point; `src/btop-rb.rb` remains as a
+compatible entry for older tooling. `--once` prints one snapshot. `--json` and
+`--format=csv` print one snapshot in a machine-readable format. `--interval=N`
+sets the seconds between samples (fractions are allowed). `--width=N` sets the
+panel width, `--page-size=N` sets the visible per-core rows, `--capacity=N` sets
+the sparkline history length, and `--proc-root=PATH` selects the proc filesystem
+mount. Every value option accepts both `--flag=value` and `--flag value` forms.
+Invalid values are reported before the TUI starts, and sizes are clamped to safe
+bounds.
+
+Persistence and locking flags:
+
+| Flag | Effect |
+|---|---|
+| `--history=FILE`, `--checkpoint=FILE`, `-H FILE` | persist history in `FILE` |
+| `--persist` | use `.btop-rb.ckpt` in the current directory |
+| `--no-history` | disable persistence for this run |
+| `--reset-history` | delete the primary checkpoint and its backup |
+| `--repair` | restore a corrupt primary checkpoint from `FILE.bak` |
+| `--lock=FILE`, `-L FILE` | use an explicit instance lock path |
+| `--no-lock` | bypass the cooperative instance lock |
+| `--lock-stale-age=N` | reclaim a live lock whose heartbeat is older than N seconds |
+| `--max-refreshes=N` | stop the TUI after N refreshes |
+| `--summary` | append min/max/average history statistics |
+| `--dump-config` | print effective settings as JSON and exit |
+
+When history is enabled the default lock path is `FILE.lock`. Lock paths that
+resolve to the checkpoint or its backup are rejected.
 
 ## Keys
 
@@ -69,16 +102,27 @@ TUI starts, and sizes are clamped to safe bounds.
 The Redblue core exposes line-oriented `input()` rather than raw key events, so
 each key command is followed by `Enter`. An empty line is treated as end of
 input and quits, which prevents the TUI from spinning forever when stdin closes.
-The limitation is recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+The limitation is recorded in `docs/ledger/btop-rb.md`; the shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by this app slice.
 
 ## Layout
 
-- `src/btop-rb.rb` — entry point; imports the core and starts the CLI.
+- `src/btop-rb.rbl` — canonical entry point; imports the core and starts the
+  CLI.
+- `src/btop-rb.rb` — compatible legacy entry point.
 - `src/modules/btop_core.rb` — `/proc` parsers, rolling history, sparkline
-  scaling, navigation state, panel renderer, and CLI.
+  scaling, navigation state, panel renderer, persistence orchestration, and CLI.
+- `src/modules/btop_state.rbl` — checkpoint encoding/validation, atomic writes,
+  backup rotation, quarantine and recovery, history summaries, and cooperative
+  PID locks. `src/modules/BtopState.rb` links the module so `import BtopState`
+  resolves in both `.rb` and `.rbl` entry points.
 - `tests/btop-rb_test.rb` — fixed-fixture parser, history, sparkline, state,
   render, CLI-validation, degraded-mode, and fixture-proc tests plus live
   `/proc` integration tests.
+- `tests/btop-rb_slice2_test.rbl` — deterministic checkpoint round-trip,
+  corruption/backup recovery, quarantine, baseline resume, lock lifecycle, and
+  one-shot persistence tests.
 - `tests/fixtures/proc` — deterministic `/proc/stat`, `/proc/meminfo`,
   `/proc/loadavg`, and `/proc/uptime` snapshots used by the collector tests.
 - `tests/fixtures/proc-partial`, `proc-corrupt`, `proc-memtotal-only`,
@@ -87,10 +131,14 @@ The limitation is recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   `proc-aggregate-only`, `proc-negative-meminfo`, and `proc-negative-cpu` —
   partial, empty, truncated, aggregate-only, and negative-value proc trees used
   to assert `DEGRADED` handling.
+- `tests/fixtures/fake-proc` — numeric PID directories used by the lock tests
+  so live-owner, dead-owner, and aged-owner cases stay deterministic.
 - `redblue.manifest` — project name, version, and language range used by `rb`.
 - `rb.toml` — package metadata for repository tooling.
 - `modules` and `tests/modules` — links to `src/modules` so the entry point and
   the test harness import the same implementation.
+- `docs/ledger/btop-rb.md` — app-local `[BLOCKED_BY_CORE]` record for terminal,
+  metrics, filesystem-durability, and concurrency gaps.
 
 ## Test
 
@@ -104,11 +152,18 @@ The suite covers CPU, memory, load, and uptime parsing, malformed-input
 hardening, CPU-delta math, per-core history retention, sparkline level mapping
 and windowing, formatting, navigation bounds, scaling, argument validation,
 fixture-root collection, degraded-mode rendering, and live `/proc` collection.
-It does not sleep on live data or assert machine-specific values.
+Slice 2 tests add checkpoint round-trips, checksum and trailing-data rejection,
+BOM/CRLF tolerance, backup restore, double-corruption fallback, quarantine
+pruning, baseline resume, lock blocking/stale/aged/heartbeat/error paths,
+CSV/JSON/summary output, reset/repair, and unwritable-path handling. The tests
+use fixture proc trees and temporary files and do not sleep on live data or
+assert machine-specific values.
 
 ## Notes
 
 The collector reads `/proc` directly because Redblue has no portable process or
 resource API. Raw single-key input, terminal-size detection, a portable metrics
-API, and a process-exit status API remain upstream core gaps and are logged in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+API, and a process-exit status API remain upstream core gaps. `fsync` and
+advisory file locking are also unavailable, so durability depends on OS
+writeback and lock takeover is cooperative. These gaps are logged in
+`docs/ledger/btop-rb.md`.

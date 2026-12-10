@@ -1,0 +1,1218 @@
+// Btop-rb state: crash-safe history checkpoints, recovery, and instance locks.
+//
+// The monitor's /proc parser and renderer stay in btop_core. This module owns
+// the durable side of the program: a checksummed history file written through a
+// temporary sibling and an atomic rename, a rolling FILE.bak copy, quarantine
+// of corrupt state, and a cooperative single-instance PID lock.
+//
+// Redblue has no fsync, advisory file lock, thread, or process-exit API. The
+// checksum and rename protect against process crashes, the PID lock is
+// best-effort, and those gaps are recorded in docs/ledger/btop-rb.md.
+module BtopState
+
+    constant STATE_VERSION to 1
+    constant STATE_APP to "btop-rb"
+    constant BACKUP_SUFFIX to ".bak"
+    constant LOCK_SUFFIX to ".lock"
+    constant QUARANTINE_MARK to ".corrupt."
+    constant MAX_STATE_BYTES to 5000000
+    constant MIN_HISTORY_CAPACITY to 1
+    constant MAX_HISTORY_CAPACITY to 10000
+    constant MAX_PAGE_SIZE to 500
+    constant MAX_WIDTH to 400
+    constant MAX_INTERVAL to 3600
+    constant MAX_LOCK_STALE_AGE to 604800
+    constant QUARANTINE_KEEP to 5
+
+    // ---- Small defensive helpers -----------------------------------------
+
+    to field(field_record, field_name, field_fallback)
+        if is_record(field_record) is no then
+            give back field_fallback
+        end
+        for each field_key in keys(field_record)
+            if field_key is field_name then
+                set field_found to collections.field(field_record, field_key)
+                if field_found is not nothing then
+                    give back field_found
+                end
+                give back field_fallback
+            end
+        end
+        give back field_fallback
+    end
+
+    to text_field(text_field_record, text_field_name, text_field_fallback)
+        set text_field_value to field(text_field_record, text_field_name, text_field_fallback)
+        if is_text(text_field_value) is no then
+            give back text_field_fallback
+        end
+        give back text_field_value
+    end
+
+    to number_field(number_field_record, number_field_name, number_field_fallback)
+        set number_field_value to field(number_field_record, number_field_name, number_field_fallback)
+        if is_number(number_field_value) is no then
+            give back number_field_fallback
+        end
+        give back number_field_value
+    end
+
+    to number_or_value(number_or_value_value, number_or_value_fallback)
+        if is_number(number_or_value_value) then
+            give back number_or_value_value
+        end
+        if is_text(number_or_value_value) is no then
+            give back number_or_value_fallback
+        end
+        set number_or_value_text to text.trim(number_or_value_value)
+        if not regex.is_match(number_or_value_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
+            give back number_or_value_fallback
+        end
+        set number_or_value_parsed to nothing
+        try
+            set number_or_value_parsed to to_number(number_or_value_text)
+        catch number_or_value_error
+            set number_or_value_parsed to nothing
+        end
+        if number_or_value_parsed is nothing then
+            give back number_or_value_fallback
+        end
+        give back number_or_value_parsed
+    end
+
+    to clamp_value(clamp_value_value, clamp_value_low, clamp_value_high)
+        if clamp_value_value < clamp_value_low then
+            give back clamp_value_low
+        end
+        if clamp_value_value > clamp_value_high then
+            give back clamp_value_high
+        end
+        give back clamp_value_value
+    end
+
+    to split_lines(split_lines_value)
+        if is_text(split_lines_value) is no then
+            give back []
+        end
+        give back text.split(split_lines_value, "\n")
+    end
+
+    to strip_encoding_noise(strip_encoding_noise_value)
+        if is_text(strip_encoding_noise_value) is no then
+            give back strip_encoding_noise_value
+        end
+        set strip_encoding_noise_text to strip_encoding_noise_value
+        set strip_encoding_noise_bytes to bytes.from_text(strip_encoding_noise_text)
+        if length(strip_encoding_noise_bytes) >= 3 then
+            if strip_encoding_noise_bytes[0] is 239 and strip_encoding_noise_bytes[1] is 187 and strip_encoding_noise_bytes[2] is 191 then
+                set strip_encoding_noise_bom to bytes.text([239, 187, 191])
+                set strip_encoding_noise_text to text.replace(strip_encoding_noise_text, strip_encoding_noise_bom, "")
+            end
+        end
+        set strip_encoding_noise_done to no
+        while strip_encoding_noise_done is no and length(strip_encoding_noise_text) > 0
+            if text.ends_with(strip_encoding_noise_text, "\r") then
+                set strip_encoding_noise_text to text.slice(strip_encoding_noise_text, 0, length(strip_encoding_noise_text) - 1)
+            else if text.ends_with(strip_encoding_noise_text, "\n") then
+                set strip_encoding_noise_text to text.slice(strip_encoding_noise_text, 0, length(strip_encoding_noise_text) - 1)
+            else
+                set strip_encoding_noise_done to yes
+            end
+        end
+        give back strip_encoding_noise_text
+    end
+
+    to base_name(base_name_value)
+        set base_name_name to to_text(base_name_value)
+        while length(base_name_name) > 1 and text.ends_with(base_name_name, "/")
+            set base_name_name to text.slice(base_name_name, 0, length(base_name_name) - 1)
+        end
+        set base_name_slash to text.last_index_of(base_name_name, "/")
+        if base_name_slash is nothing then
+            give back base_name_name
+        end
+        give back text.slice(base_name_name, base_name_slash + 1, length(base_name_name) - base_name_slash - 1)
+    end
+
+    to parent_dir(parent_dir_value)
+        set parent_dir_dir to to_text(parent_dir_value)
+        while length(parent_dir_dir) > 1 and text.ends_with(parent_dir_dir, "/")
+            set parent_dir_dir to text.slice(parent_dir_dir, 0, length(parent_dir_dir) - 1)
+        end
+        set parent_dir_slash to text.last_index_of(parent_dir_dir, "/")
+        if parent_dir_slash is nothing then
+            give back "."
+        end
+        if parent_dir_slash is 0 then
+            give back "/"
+        end
+        give back text.slice(parent_dir_dir, 0, parent_dir_slash)
+    end
+
+    to normalized_path(normalized_path_value)
+        set normalized_path_result to to_text(normalized_path_value)
+        try
+            set normalized_path_result to to_text(path.resolve(normalized_path_value))
+        catch normalized_path_error
+            set normalized_path_result to to_text(normalized_path_value)
+        end
+        give back normalized_path_result
+    end
+
+    to paths_collide(paths_collide_left, paths_collide_right)
+        if is_text(paths_collide_left) is no or is_text(paths_collide_right) is no then
+            give back no
+        end
+        set paths_collide_left_text to text.trim(paths_collide_left)
+        set paths_collide_right_text to text.trim(paths_collide_right)
+        if paths_collide_left_text is paths_collide_right_text then
+            give back yes
+        end
+        give back normalized_path(paths_collide_left_text) is normalized_path(paths_collide_right_text)
+    end
+
+    to default_lock_path(default_lock_path_history)
+        if is_text(default_lock_path_history) is no then
+            give back nothing
+        end
+        if text.trim(default_lock_path_history) is "" then
+            give back nothing
+        end
+        give back default_lock_path_history + LOCK_SUFFIX
+    end
+
+    to backup_path(backup_path_history)
+        if is_text(backup_path_history) is no then
+            give back nothing
+        end
+        if text.trim(backup_path_history) is "" then
+            give back nothing
+        end
+        give back backup_path_history + BACKUP_SUFFIX
+    end
+
+    // ---- Files, processes, and sessions ----------------------------------
+
+    to read_text_status(read_text_status_path)
+        set read_text_status_result to {ok: no, text: "", message: ""}
+        if is_text(read_text_status_path) is no then
+            set read_text_status_result.message to "no path given"
+            give back read_text_status_result
+        end
+        try
+            set read_text_status_result.text to files.read(read_text_status_path)
+            set read_text_status_result.ok to yes
+        catch error of Error read_text_status_problem
+            set read_text_status_result.message to read_text_status_problem.message
+        end
+        give back read_text_status_result
+    end
+
+    to remove_file_quiet(remove_file_quiet_path)
+        if is_text(remove_file_quiet_path) is no then
+            give back nothing
+        end
+        if text.trim(remove_file_quiet_path) is "" then
+            give back nothing
+        end
+        if files.exists(remove_file_quiet_path) is no then
+            give back nothing
+        end
+        try
+            files.delete(remove_file_quiet_path)
+        catch remove_file_quiet_error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to current_pid(current_pid_root)
+        set current_pid_stat_path to "/proc/self/stat"
+        if is_text(current_pid_root) then
+            set current_pid_root_clean to text.trim(current_pid_root)
+            if current_pid_root_clean is not "" then
+                if current_pid_root_clean is "/" then
+                    set current_pid_stat_path to "/self/stat"
+                else
+                    set current_pid_stat_path to current_pid_root_clean + "/self/stat"
+                end
+            end
+        end
+        set current_pid_pid to 0
+        try
+            set current_pid_pid_text to files.read(current_pid_stat_path)
+            set current_pid_words to text.split(text.replace(current_pid_pid_text, "\t", " "), " ")
+            set current_pid_pid to to_number(text.trim(current_pid_words[0]))
+        catch current_pid_error
+            set current_pid_pid to 0
+        end
+        if current_pid_pid <= 0 then
+            try
+                set current_pid_pid_text to files.read("/proc/self/stat")
+                set current_pid_words to text.split(text.replace(current_pid_pid_text, "\t", " "), " ")
+                set current_pid_pid to to_number(text.trim(current_pid_words[0]))
+            catch current_pid_error
+                set current_pid_pid to 0
+            end
+        end
+        give back math.floor(current_pid_pid)
+    end
+
+    to pid_alive(pid_alive_pid, pid_alive_root)
+        set pid_alive_number to number_or_value(pid_alive_pid, 0)
+        if pid_alive_number <= 0 then
+            give back no
+        end
+        set pid_alive_path to "/proc/" + to_text(math.floor(pid_alive_number))
+        if is_text(pid_alive_root) then
+            set pid_alive_root_clean to text.trim(pid_alive_root)
+            if pid_alive_root_clean is not "" and pid_alive_root_clean is not "/proc" then
+                if pid_alive_root_clean is "/" then
+                    set pid_alive_path to "/" + to_text(math.floor(pid_alive_number))
+                else
+                    set pid_alive_path to pid_alive_root_clean + "/" + to_text(math.floor(pid_alive_number))
+                end
+            end
+        end
+        give back files.exists(pid_alive_path)
+    end
+
+    to new_session(new_session_pid)
+        set new_session_now to time.now()
+        give back "btop-rb-" + to_text(math.floor(new_session_pid)) + "-" + to_text(new_session_now.seconds)
+    end
+
+    to unique_temp_path(unique_temp_path_base, unique_temp_path_tag)
+        if is_text(unique_temp_path_base) is no then
+            give back ""
+        end
+        if text.trim(unique_temp_path_base) is "" then
+            give back ""
+        end
+        set unique_temp_path_now to time.now()
+        set unique_temp_path_pid to current_pid("/proc")
+        set unique_temp_path_counter to 0
+        set unique_temp_path_candidate to unique_temp_path_base + "." + to_text(unique_temp_path_tag) + "." + to_text(unique_temp_path_pid) + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds)
+        while files.exists(unique_temp_path_candidate) and unique_temp_path_counter < 100
+            set unique_temp_path_counter to unique_temp_path_counter + 1
+            set unique_temp_path_candidate to unique_temp_path_base + "." + to_text(unique_temp_path_tag) + "." + to_text(unique_temp_path_pid) + "." + to_text(unique_temp_path_now.seconds) + "." + to_text(unique_temp_path_now.nanoseconds) + "." + to_text(unique_temp_path_counter)
+        end
+        if files.exists(unique_temp_path_candidate) then
+            give back ""
+        end
+        give back unique_temp_path_candidate
+    end
+
+    // ---- History encoding and validation ---------------------------------
+
+    to values_valid(values_valid_values)
+        if is_list(values_valid_values) is no then
+            give back no
+        end
+        for each values_valid_value in values_valid_values
+            if is_number(values_valid_value) is no then
+                give back no
+            end
+            if values_valid_value < 0 or values_valid_value > 100 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to cores_valid(cores_valid_cores, cores_valid_capacity)
+        if is_list(cores_valid_cores) is no then
+            give back no
+        end
+        for each cores_valid_core in cores_valid_cores
+            if is_record(cores_valid_core) is no then
+                give back no
+            end
+            set cores_valid_name to text_field(cores_valid_core, "name", "")
+            if text.trim(cores_valid_name) is "" then
+                give back no
+            end
+            set cores_valid_values to field(cores_valid_core, "values", nothing)
+            if values_valid(cores_valid_values) is no then
+                give back no
+            end
+            if length(cores_valid_values) > cores_valid_capacity then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to baseline_valid(baseline_valid_baseline)
+        if baseline_valid_baseline is nothing then
+            give back yes
+        end
+        if is_record(baseline_valid_baseline) is no then
+            give back no
+        end
+        set baseline_valid_cpu to field(baseline_valid_baseline, "cpu", nothing)
+        if is_record(baseline_valid_cpu) is no then
+            give back no
+        end
+        if number_field(baseline_valid_cpu, "total", nothing) is nothing then
+            give back no
+        end
+        if number_field(baseline_valid_cpu, "idle", nothing) is nothing then
+            give back no
+        end
+        if number_field(baseline_valid_cpu, "iowait", nothing) is nothing then
+            give back no
+        end
+        set baseline_valid_cores to field(baseline_valid_baseline, "cores", nothing)
+        if is_list(baseline_valid_cores) is no then
+            give back no
+        end
+        for each baseline_valid_core in baseline_valid_cores
+            if is_record(baseline_valid_core) is no then
+                give back no
+            end
+            if number_field(baseline_valid_core, "total", nothing) is nothing then
+                give back no
+            end
+        end
+        if is_record(field(baseline_valid_baseline, "memory", nothing)) is no then
+            give back no
+        end
+        if is_record(field(baseline_valid_baseline, "load", nothing)) is no then
+            give back no
+        end
+        if is_record(field(baseline_valid_baseline, "uptime", nothing)) is no then
+            give back no
+        end
+        if number_field(baseline_valid_baseline, "cpu_count", nothing) is nothing then
+            give back no
+        end
+        if is_text(field(baseline_valid_baseline, "time_text", nothing)) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to stats_valid(stats_valid_stats)
+        if stats_valid_stats is nothing then
+            give back yes
+        end
+        if is_record(stats_valid_stats) is no then
+            give back no
+        end
+        for each stats_valid_name in ["saves", "errors", "loads", "corruptions"]
+            set stats_valid_value to field(stats_valid_stats, stats_valid_name, nothing)
+            if stats_valid_value is not nothing then
+                if is_number(stats_valid_value) is no then
+                    give back no
+                end
+                if stats_valid_value < 0 then
+                    give back no
+                end
+            end
+        end
+        give back yes
+    end
+
+    to config_valid(config_valid_config)
+        if config_valid_config is nothing then
+            give back yes
+        end
+        if is_record(config_valid_config) is no then
+            give back no
+        end
+        set config_valid_width to number_field(config_valid_config, "width", nothing)
+        if config_valid_width is not nothing then
+            if math.floor(config_valid_width) is not config_valid_width then
+                give back no
+            end
+            if config_valid_width < 20 or config_valid_width > MAX_WIDTH then
+                give back no
+            end
+        end
+        set config_valid_page_size to number_field(config_valid_config, "page_size", nothing)
+        if config_valid_page_size is not nothing then
+            if math.floor(config_valid_page_size) is not config_valid_page_size then
+                give back no
+            end
+            if config_valid_page_size < 1 or config_valid_page_size > MAX_PAGE_SIZE then
+                give back no
+            end
+        end
+        set config_valid_capacity to number_field(config_valid_config, "capacity", nothing)
+        if config_valid_capacity is not nothing then
+            if math.floor(config_valid_capacity) is not config_valid_capacity then
+                give back no
+            end
+            if config_valid_capacity < MIN_HISTORY_CAPACITY or config_valid_capacity > MAX_HISTORY_CAPACITY then
+                give back no
+            end
+        end
+        set config_valid_style to field(config_valid_config, "style", nothing)
+        if config_valid_style is not nothing then
+            if is_text(config_valid_style) is no then
+                give back no
+            end
+            if config_valid_style is not "block" and config_valid_style is not "ascii" then
+                give back no
+            end
+        end
+        set config_valid_interval to number_field(config_valid_config, "interval", nothing)
+        if config_valid_interval is not nothing then
+            if config_valid_interval < 0 or config_valid_interval > MAX_INTERVAL then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to history_payload(history_payload_history)
+        give back {capacity: number_field(history_payload_history, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_payload_history, "cpu", []), mem: field(history_payload_history, "mem", []), swap: field(history_payload_history, "swap", []), cores: field(history_payload_history, "cores", []), baseline: field(history_payload_history, "baseline", nothing), session: text_field(history_payload_history, "session", ""), started_at: text_field(history_payload_history, "started_at", ""), stats: {saves: number_field(history_payload_history, "saves", 0), errors: number_field(history_payload_history, "errors", 0), loads: number_field(history_payload_history, "loads", 0), corruptions: number_field(history_payload_history, "corruptions", 0)}}
+    end
+
+    to checkpoint_payload(checkpoint_payload_history, checkpoint_payload_options)
+        set checkpoint_payload_now to time.now()
+        give back {version: STATE_VERSION, app: STATE_APP, app_version: text_field(checkpoint_payload_options, "app_version", "0.2.0"), saved_at: time.format(checkpoint_payload_now.seconds, "%Y-%m-%d %H:%M:%S"), epoch: checkpoint_payload_now.seconds, interval: number_field(checkpoint_payload_options, "interval", 1), payload: history_payload(checkpoint_payload_history), config: {width: number_field(checkpoint_payload_options, "width", 52), page_size: number_field(checkpoint_payload_options, "page_size", 8), capacity: number_field(checkpoint_payload_options, "capacity", 60), style: text_field(checkpoint_payload_options, "style", "block"), interval: number_field(checkpoint_payload_options, "interval", 1)}}
+    end
+
+    to format_checkpoint(format_checkpoint_payload)
+        set format_checkpoint_body to json.stringify(format_checkpoint_payload)
+        give back hash.sha256(format_checkpoint_body) + " " + format_checkpoint_body + "\n"
+    end
+
+    to load_payload(load_payload_line)
+        if is_text(load_payload_line) is no then
+            give back {ok: no, payload: nothing, message: "checkpoint is empty"}
+        end
+        set load_payload_line_text to strip_encoding_noise(load_payload_line)
+        if text.trim(load_payload_line_text) is "" then
+            give back {ok: no, payload: nothing, message: "checkpoint is empty"}
+        end
+        if length(load_payload_line_text) > MAX_STATE_BYTES then
+            give back {ok: no, payload: nothing, message: "checkpoint is too large"}
+        end
+        set load_payload_separator to text.index_of(load_payload_line_text, " ")
+        if load_payload_separator is nothing or load_payload_separator is 0 then
+            give back {ok: no, payload: nothing, message: "checkpoint has no checksum"}
+        end
+        set load_payload_checksum to text.slice(load_payload_line_text, 0, load_payload_separator)
+        set load_payload_body to text.slice(load_payload_line_text, load_payload_separator + 1, length(load_payload_line_text) - load_payload_separator - 1)
+        if hash.sha256(load_payload_body) is not load_payload_checksum then
+            give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+        end
+        set load_payload_payload to nothing
+        try
+            set load_payload_payload to json.parse(load_payload_body)
+        catch load_payload_error
+            give back {ok: no, payload: nothing, message: "checkpoint is not valid JSON"}
+        end
+        if is_record(load_payload_payload) is no then
+            give back {ok: no, payload: nothing, message: "checkpoint payload is not an object"}
+        end
+        give back {ok: yes, payload: load_payload_payload, message: ""}
+    end
+
+    to checkpoint_valid(checkpoint_valid_payload)
+        if is_record(checkpoint_valid_payload) is no then
+            give back no
+        end
+        set checkpoint_valid_version to number_field(checkpoint_valid_payload, "version", nothing)
+        if checkpoint_valid_version is nothing then
+            give back no
+        end
+        if math.floor(checkpoint_valid_version) is not checkpoint_valid_version then
+            give back no
+        end
+        if checkpoint_valid_version is not STATE_VERSION then
+            give back no
+        end
+        if text_field(checkpoint_valid_payload, "app", "") is not STATE_APP then
+            give back no
+        end
+        if is_text(field(checkpoint_valid_payload, "app_version", nothing)) is no then
+            give back no
+        end
+        if is_text(field(checkpoint_valid_payload, "saved_at", nothing)) is no then
+            give back no
+        end
+        set checkpoint_valid_epoch to number_field(checkpoint_valid_payload, "epoch", nothing)
+        if checkpoint_valid_epoch is nothing then
+            give back no
+        end
+        set checkpoint_valid_interval to number_field(checkpoint_valid_payload, "interval", nothing)
+        if checkpoint_valid_interval is nothing then
+            give back no
+        end
+        if checkpoint_valid_interval < 0 or checkpoint_valid_interval > MAX_INTERVAL then
+            give back no
+        end
+        set checkpoint_valid_inner to field(checkpoint_valid_payload, "payload", nothing)
+        if is_record(checkpoint_valid_inner) is no then
+            give back no
+        end
+        set checkpoint_valid_capacity to number_field(checkpoint_valid_inner, "capacity", nothing)
+        if checkpoint_valid_capacity is nothing then
+            give back no
+        end
+        if math.floor(checkpoint_valid_capacity) is not checkpoint_valid_capacity then
+            give back no
+        end
+        if checkpoint_valid_capacity < MIN_HISTORY_CAPACITY or checkpoint_valid_capacity > MAX_HISTORY_CAPACITY then
+            give back no
+        end
+        set checkpoint_valid_cpu to field(checkpoint_valid_inner, "cpu", nothing)
+        set checkpoint_valid_mem to field(checkpoint_valid_inner, "mem", nothing)
+        set checkpoint_valid_swap to field(checkpoint_valid_inner, "swap", nothing)
+        if values_valid(checkpoint_valid_cpu) is no then
+            give back no
+        end
+        if values_valid(checkpoint_valid_mem) is no then
+            give back no
+        end
+        if values_valid(checkpoint_valid_swap) is no then
+            give back no
+        end
+        if length(checkpoint_valid_cpu) > checkpoint_valid_capacity then
+            give back no
+        end
+        if length(checkpoint_valid_mem) > checkpoint_valid_capacity then
+            give back no
+        end
+        if length(checkpoint_valid_swap) > checkpoint_valid_capacity then
+            give back no
+        end
+        if cores_valid(field(checkpoint_valid_inner, "cores", nothing), checkpoint_valid_capacity) is no then
+            give back no
+        end
+        if baseline_valid(field(checkpoint_valid_inner, "baseline", nothing)) is no then
+            give back no
+        end
+        if stats_valid(field(checkpoint_valid_inner, "stats", nothing)) is no then
+            give back no
+        end
+        if is_text(field(checkpoint_valid_inner, "session", nothing)) is no and field(checkpoint_valid_inner, "session", nothing) is not nothing then
+            give back no
+        end
+        if is_text(field(checkpoint_valid_inner, "started_at", nothing)) is no and field(checkpoint_valid_inner, "started_at", nothing) is not nothing then
+            give back no
+        end
+        if config_valid(field(checkpoint_valid_payload, "config", nothing)) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to history_from_payload(history_from_payload_payload)
+        set history_from_payload_inner to field(history_from_payload_payload, "payload", {})
+        set history_from_payload_stats to field(history_from_payload_inner, "stats", {})
+        give back {capacity: number_field(history_from_payload_inner, "capacity", MIN_HISTORY_CAPACITY), cpu: field(history_from_payload_inner, "cpu", []), mem: field(history_from_payload_inner, "mem", []), swap: field(history_from_payload_inner, "swap", []), cores: field(history_from_payload_inner, "cores", []), baseline: field(history_from_payload_inner, "baseline", nothing), session: text_field(history_from_payload_inner, "session", ""), started_at: text_field(history_from_payload_inner, "started_at", ""), saves: number_field(history_from_payload_stats, "saves", 0), errors: number_field(history_from_payload_stats, "errors", 0), loads: number_field(history_from_payload_stats, "loads", 0) + 1, corruptions: number_field(history_from_payload_stats, "corruptions", 0)}
+    end
+
+    to history_summary(history_summary_history)
+        set history_summary_summary to {samples: 0, cpu_min: 0, cpu_max: 0, cpu_avg: 0, mem_min: 0, mem_max: 0, mem_avg: 0, swap_min: 0, swap_max: 0, swap_avg: 0}
+        set history_summary_cpu to field(history_summary_history, "cpu", [])
+        set history_summary_mem to field(history_summary_history, "mem", [])
+        set history_summary_swap to field(history_summary_history, "swap", [])
+        if is_list(history_summary_cpu) is no then
+            set history_summary_cpu to []
+        end
+        if is_list(history_summary_mem) is no then
+            set history_summary_mem to []
+        end
+        if is_list(history_summary_swap) is no then
+            set history_summary_swap to []
+        end
+        set history_summary_count to length(history_summary_cpu)
+        if history_summary_count is 0 then
+            give back history_summary_summary
+        end
+        set history_summary_cpu_min to 0
+        set history_summary_cpu_max to 0
+        set history_summary_cpu_sum to 0
+        set history_summary_mem_min to 0
+        set history_summary_mem_max to 0
+        set history_summary_mem_sum to 0
+        set history_summary_swap_min to 0
+        set history_summary_swap_max to 0
+        set history_summary_swap_sum to 0
+        set history_summary_index to 0
+        while history_summary_index < history_summary_count
+            set history_summary_cpu_value to number_or_value(history_summary_cpu[history_summary_index], 0)
+            set history_summary_mem_value to 0
+            if history_summary_index < length(history_summary_mem) then
+                set history_summary_mem_value to number_or_value(history_summary_mem[history_summary_index], 0)
+            end
+            set history_summary_swap_value to 0
+            if history_summary_index < length(history_summary_swap) then
+                set history_summary_swap_value to number_or_value(history_summary_swap[history_summary_index], 0)
+            end
+            if history_summary_index is 0 then
+                set history_summary_cpu_min to history_summary_cpu_value
+                set history_summary_cpu_max to history_summary_cpu_value
+                set history_summary_mem_min to history_summary_mem_value
+                set history_summary_mem_max to history_summary_mem_value
+                set history_summary_swap_min to history_summary_swap_value
+                set history_summary_swap_max to history_summary_swap_value
+            else
+                if history_summary_cpu_value < history_summary_cpu_min then
+                    set history_summary_cpu_min to history_summary_cpu_value
+                end
+                if history_summary_cpu_value > history_summary_cpu_max then
+                    set history_summary_cpu_max to history_summary_cpu_value
+                end
+                if history_summary_mem_value < history_summary_mem_min then
+                    set history_summary_mem_min to history_summary_mem_value
+                end
+                if history_summary_mem_value > history_summary_mem_max then
+                    set history_summary_mem_max to history_summary_mem_value
+                end
+                if history_summary_swap_value < history_summary_swap_min then
+                    set history_summary_swap_min to history_summary_swap_value
+                end
+                if history_summary_swap_value > history_summary_swap_max then
+                    set history_summary_swap_max to history_summary_swap_value
+                end
+            end
+            set history_summary_cpu_sum to history_summary_cpu_sum + history_summary_cpu_value
+            set history_summary_mem_sum to history_summary_mem_sum + history_summary_mem_value
+            set history_summary_swap_sum to history_summary_swap_sum + history_summary_swap_value
+            set history_summary_index to history_summary_index + 1
+        end
+        give back {samples: history_summary_count, cpu_min: history_summary_cpu_min, cpu_max: history_summary_cpu_max, cpu_avg: history_summary_cpu_sum / history_summary_count, mem_min: history_summary_mem_min, mem_max: history_summary_mem_max, mem_avg: history_summary_mem_sum / history_summary_count, swap_min: history_summary_swap_min, swap_max: history_summary_swap_max, swap_avg: history_summary_swap_sum / history_summary_count}
+    end
+
+    // ---- Checkpoint IO and recovery --------------------------------------
+
+    to backup_checkpoint(backup_checkpoint_path)
+        if is_text(backup_checkpoint_path) is no or text.trim(backup_checkpoint_path) is "" then
+            give back {ok: no, message: "no checkpoint path given"}
+        end
+        if files.exists(backup_checkpoint_path) is no then
+            give back {ok: no, message: "checkpoint not found: " + backup_checkpoint_path}
+        end
+        set backup_checkpoint_read to read_text_status(backup_checkpoint_path)
+        if backup_checkpoint_read.ok is no then
+            give back {ok: no, message: "cannot read checkpoint for backup: " + backup_checkpoint_read.message}
+        end
+        set backup_checkpoint_lines to split_lines(backup_checkpoint_read.text)
+        if length(backup_checkpoint_lines) is 0 then
+            give back {ok: no, message: "existing checkpoint is empty; backup skipped"}
+        end
+        set backup_checkpoint_loaded to load_payload(backup_checkpoint_lines[0])
+        if backup_checkpoint_loaded.ok is no then
+            give back {ok: no, message: "existing checkpoint is not valid; backup skipped"}
+        end
+        if checkpoint_valid(backup_checkpoint_loaded.payload) is no then
+            give back {ok: no, message: "existing checkpoint is not valid; backup skipped"}
+        end
+        set backup_checkpoint_index to 1
+        while backup_checkpoint_index < length(backup_checkpoint_lines)
+            if text.trim(backup_checkpoint_lines[backup_checkpoint_index]) is not "" then
+                give back {ok: no, message: "existing checkpoint has trailing data; backup skipped"}
+            end
+            set backup_checkpoint_index to backup_checkpoint_index + 1
+        end
+        set backup_checkpoint_backup to backup_checkpoint_path + BACKUP_SUFFIX
+        set backup_checkpoint_temporary to unique_temp_path(backup_checkpoint_backup, "tmp")
+        if backup_checkpoint_temporary is "" then
+            give back {ok: no, message: "cannot choose a checkpoint backup temporary path for " + backup_checkpoint_backup}
+        end
+        try
+            files.write(backup_checkpoint_temporary, backup_checkpoint_read.text)
+            files.rename(backup_checkpoint_temporary, backup_checkpoint_backup)
+        catch error of Error backup_checkpoint_problem
+            remove_file_quiet(backup_checkpoint_temporary)
+            give back {ok: no, message: "cannot write checkpoint backup " + backup_checkpoint_backup + ": " + backup_checkpoint_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to write_checkpoint(write_checkpoint_path, write_checkpoint_payload)
+        if is_text(write_checkpoint_path) is no or text.trim(write_checkpoint_path) is "" then
+            give back {ok: no, message: "no checkpoint path given"}
+        end
+        set write_checkpoint_text to format_checkpoint(write_checkpoint_payload)
+        if length(write_checkpoint_text) > MAX_STATE_BYTES then
+            give back {ok: no, message: "checkpoint is too large to write"}
+        end
+        set write_checkpoint_backup to backup_checkpoint(write_checkpoint_path)
+        if write_checkpoint_backup.ok is no and files.exists(write_checkpoint_path) is yes then
+            set write_checkpoint_existing_valid to no
+            set write_checkpoint_read to read_text_status(write_checkpoint_path)
+            if write_checkpoint_read.ok is yes then
+                set write_checkpoint_lines to split_lines(write_checkpoint_read.text)
+                if length(write_checkpoint_lines) > 0 then
+                    set write_checkpoint_loaded to load_payload(write_checkpoint_lines[0])
+                    if write_checkpoint_loaded.ok is yes then
+                        if checkpoint_valid(write_checkpoint_loaded.payload) is yes then
+                            set write_checkpoint_existing_valid to yes
+                        end
+                    end
+                end
+            end
+            if write_checkpoint_existing_valid is yes then
+                give back {ok: no, message: "refusing to replace a valid checkpoint without a backup: " + write_checkpoint_backup.message}
+            end
+        end
+        set write_checkpoint_temporary to unique_temp_path(write_checkpoint_path, "tmp")
+        if write_checkpoint_temporary is "" then
+            give back {ok: no, message: "cannot choose a checkpoint temporary path for " + write_checkpoint_path}
+        end
+        try
+            files.write(write_checkpoint_temporary, write_checkpoint_text)
+            files.rename(write_checkpoint_temporary, write_checkpoint_path)
+        catch error of Error write_checkpoint_problem
+            remove_file_quiet(write_checkpoint_temporary)
+            give back {ok: no, message: "cannot write checkpoint " + write_checkpoint_path + ": " + write_checkpoint_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to save_checkpoint(save_checkpoint_path, save_checkpoint_history, save_checkpoint_options)
+        if is_text(save_checkpoint_path) is no or text.trim(save_checkpoint_path) is "" then
+            give back {ok: no, history: save_checkpoint_history, message: "no checkpoint path given"}
+        end
+        set save_checkpoint_payload to checkpoint_payload(save_checkpoint_history, save_checkpoint_options)
+        if checkpoint_valid(save_checkpoint_payload) is no then
+            set save_checkpoint_invalid to save_checkpoint_history
+            set save_checkpoint_invalid.errors to number_field(save_checkpoint_history, "errors", 0) + 1
+            give back {ok: no, history: save_checkpoint_invalid, message: "refusing to write an invalid checkpoint"}
+        end
+        set save_checkpoint_saved to write_checkpoint(save_checkpoint_path, save_checkpoint_payload)
+        if save_checkpoint_saved.ok is no then
+            set save_checkpoint_failed to save_checkpoint_history
+            set save_checkpoint_failed.errors to number_field(save_checkpoint_history, "errors", 0) + 1
+            give back {ok: no, history: save_checkpoint_failed, message: save_checkpoint_saved.message}
+        end
+        set save_checkpoint_next to save_checkpoint_history
+        set save_checkpoint_next.saves to number_field(save_checkpoint_history, "saves", 0) + 1
+        give back {ok: yes, history: save_checkpoint_next, message: ""}
+    end
+
+    to read_checkpoint(read_checkpoint_path)
+        if is_text(read_checkpoint_path) is no or text.trim(read_checkpoint_path) is "" then
+            give back {ok: no, payload: nothing, history: nothing, message: "no checkpoint path given"}
+        end
+        if files.exists(read_checkpoint_path) is no then
+            give back {ok: no, payload: nothing, history: nothing, message: "checkpoint not found: " + read_checkpoint_path}
+        end
+        set read_checkpoint_lines to []
+        try
+            set read_checkpoint_lines to files.lines(read_checkpoint_path)
+        catch error of Error read_checkpoint_problem
+            give back {ok: no, payload: nothing, history: nothing, message: "cannot read checkpoint: " + read_checkpoint_problem.message}
+        end
+        if length(read_checkpoint_lines) is 0 then
+            give back {ok: no, payload: nothing, history: nothing, message: "checkpoint is empty"}
+        end
+        set read_checkpoint_index to 1
+        while read_checkpoint_index < length(read_checkpoint_lines)
+            if text.trim(read_checkpoint_lines[read_checkpoint_index]) is not "" then
+                give back {ok: no, payload: nothing, history: nothing, message: "checkpoint has trailing data"}
+            end
+            set read_checkpoint_index to read_checkpoint_index + 1
+        end
+        set read_checkpoint_loaded to load_payload(read_checkpoint_lines[0])
+        if read_checkpoint_loaded.ok is no then
+            give back {ok: no, payload: nothing, history: nothing, message: read_checkpoint_loaded.message}
+        end
+        if checkpoint_valid(read_checkpoint_loaded.payload) is no then
+            give back {ok: no, payload: nothing, history: nothing, message: "checkpoint is not a valid btop-rb state"}
+        end
+        give back {ok: yes, payload: read_checkpoint_loaded.payload, history: history_from_payload(read_checkpoint_loaded.payload), message: ""}
+    end
+
+    to quarantine_target(quarantine_target_path)
+        set quarantine_target_base to quarantine_target_path + QUARANTINE_MARK + to_text(time.now().seconds)
+        set quarantine_target_candidate to quarantine_target_base
+        set quarantine_target_suffix to 0
+        while files.exists(quarantine_target_candidate) is yes
+            set quarantine_target_suffix to quarantine_target_suffix + 1
+            set quarantine_target_candidate to quarantine_target_base + "." + to_text(quarantine_target_suffix)
+        end
+        give back quarantine_target_candidate
+    end
+
+    to quarantine_checkpoint(quarantine_checkpoint_path)
+        if is_text(quarantine_checkpoint_path) is no or text.trim(quarantine_checkpoint_path) is "" then
+            give back ""
+        end
+        if files.exists(quarantine_checkpoint_path) is no then
+            give back ""
+        end
+        set quarantine_checkpoint_target to quarantine_target(quarantine_checkpoint_path)
+        try
+            files.rename(quarantine_checkpoint_path, quarantine_checkpoint_target)
+        catch quarantine_checkpoint_error
+            give back ""
+        end
+        give back quarantine_checkpoint_target
+    end
+
+    to quarantine_epoch(quarantine_epoch_name, quarantine_epoch_prefix)
+        if not text.starts_with(quarantine_epoch_name, quarantine_epoch_prefix) then
+            give back 0
+        end
+        set quarantine_epoch_rest to text.slice(quarantine_epoch_name, length(quarantine_epoch_prefix), length(quarantine_epoch_name) - length(quarantine_epoch_prefix))
+        set quarantine_epoch_dot to text.index_of(quarantine_epoch_rest, ".")
+        set quarantine_epoch_digits to quarantine_epoch_rest
+        if quarantine_epoch_dot is not nothing then
+            set quarantine_epoch_digits to text.slice(quarantine_epoch_rest, 0, quarantine_epoch_dot)
+        end
+        give back number_or_value(quarantine_epoch_digits, 0)
+    end
+
+    to prune_quarantine(prune_quarantine_path, prune_quarantine_keep)
+        if is_text(prune_quarantine_path) is no or text.trim(prune_quarantine_path) is "" then
+            give back {ok: no, removed: 0, message: "no checkpoint path given"}
+        end
+        set prune_quarantine_keep_count to math.floor(clamp_value(number_or_value(prune_quarantine_keep, 0), 0, MAX_HISTORY_CAPACITY))
+        set prune_quarantine_directory to parent_dir(prune_quarantine_path)
+        set prune_quarantine_prefix to base_name(prune_quarantine_path) + QUARANTINE_MARK
+        set prune_quarantine_names to []
+        try
+            set prune_quarantine_names to path.list(prune_quarantine_directory)
+        catch error of Error prune_quarantine_problem
+            give back {ok: no, removed: 0, message: "cannot list " + prune_quarantine_directory + ": " + prune_quarantine_problem.message}
+        end
+        set prune_quarantine_matches to []
+        for each prune_quarantine_name in prune_quarantine_names
+            if text.starts_with(prune_quarantine_name, prune_quarantine_prefix) then
+                set prune_quarantine_matches to push(prune_quarantine_matches, {name: prune_quarantine_name, epoch: quarantine_epoch(prune_quarantine_name, prune_quarantine_prefix), full: path.join(prune_quarantine_directory, prune_quarantine_name)})
+            end
+        end
+        set prune_quarantine_ordered to sort(prune_quarantine_matches, "epoch")
+        set prune_quarantine_removed to 0
+        set prune_quarantine_index to 0
+        set prune_quarantine_limit to length(prune_quarantine_ordered) - prune_quarantine_keep_count
+        while prune_quarantine_index < prune_quarantine_limit
+            try
+                files.delete(prune_quarantine_ordered[prune_quarantine_index].full)
+                set prune_quarantine_removed to prune_quarantine_removed + 1
+            catch prune_quarantine_error
+                set prune_quarantine_removed to prune_quarantine_removed
+            end
+            set prune_quarantine_index to prune_quarantine_index + 1
+        end
+        give back {ok: yes, removed: prune_quarantine_removed, message: ""}
+    end
+
+    to recover_missing_primary(recover_missing_primary_target, recover_missing_primary_backup_path)
+        set recover_missing_primary_content to read_text_status(recover_missing_primary_backup_path)
+        if recover_missing_primary_content.ok is no then
+            give back no
+        end
+        set recover_missing_primary_temporary to unique_temp_path(recover_missing_primary_target, "restore")
+        if recover_missing_primary_temporary is "" then
+            give back no
+        end
+        try
+            files.write(recover_missing_primary_temporary, recover_missing_primary_content.text)
+            files.rename(recover_missing_primary_temporary, recover_missing_primary_target)
+        catch recover_missing_primary_error
+            remove_file_quiet(recover_missing_primary_temporary)
+            give back no
+        end
+        give back yes
+    end
+
+    to restore_backup(restore_backup_path)
+        if is_text(restore_backup_path) is no or text.trim(restore_backup_path) is "" then
+            give back {ok: no, restored: no, quarantined: "", message: "no checkpoint path given"}
+        end
+        set restore_backup_backup_path to restore_backup_path + BACKUP_SUFFIX
+        if files.exists(restore_backup_backup_path) is no then
+            give back {ok: no, restored: no, quarantined: "", message: "backup not found: " + restore_backup_backup_path}
+        end
+        set restore_backup_primary to read_checkpoint(restore_backup_path)
+        if restore_backup_primary.ok is yes then
+            give back {ok: yes, restored: no, quarantined: "", message: "primary checkpoint is valid"}
+        end
+        set restore_backup_backup to read_checkpoint(restore_backup_backup_path)
+        if restore_backup_backup.ok is no then
+            give back {ok: no, restored: no, quarantined: "", message: "backup is not valid: " + restore_backup_backup.message}
+        end
+        set restore_backup_content to read_text_status(restore_backup_backup_path)
+        if restore_backup_content.ok is no then
+            give back {ok: no, restored: no, quarantined: "", message: "cannot read backup: " + restore_backup_content.message}
+        end
+        set restore_backup_temporary to unique_temp_path(restore_backup_path, "restore")
+        if restore_backup_temporary is "" then
+            give back {ok: no, restored: no, quarantined: "", message: "cannot choose a checkpoint restore temporary path for " + restore_backup_path}
+        end
+        try
+            files.write(restore_backup_temporary, restore_backup_content.text)
+        catch error of Error restore_backup_problem
+            remove_file_quiet(restore_backup_temporary)
+            give back {ok: no, restored: no, quarantined: "", message: "cannot stage checkpoint repair: " + restore_backup_problem.message}
+        end
+        set restore_backup_quarantined to quarantine_checkpoint(restore_backup_path)
+        try
+            files.rename(restore_backup_temporary, restore_backup_path)
+        catch error of Error restore_backup_problem
+            remove_file_quiet(restore_backup_temporary)
+            give back {ok: no, restored: no, quarantined: restore_backup_quarantined, message: "cannot repair checkpoint: " + restore_backup_problem.message}
+        end
+        prune_quarantine(restore_backup_path, QUARANTINE_KEEP)
+        give back {ok: yes, restored: yes, quarantined: restore_backup_quarantined, message: ""}
+    end
+
+    to load_or_recover_checkpoint(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity)
+        set load_or_recover_checkpoint_fresh_capacity to clamp_value(math.floor(number_or_value(load_or_recover_checkpoint_capacity, MIN_HISTORY_CAPACITY)), MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
+        set load_or_recover_checkpoint_fresh to {capacity: load_or_recover_checkpoint_fresh_capacity, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: "", saves: 0, errors: 0, loads: 0, corruptions: 0}
+        if is_text(load_or_recover_checkpoint_path) is no or text.trim(load_or_recover_checkpoint_path) is "" then
+            give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, message: "no checkpoint path given"}
+        end
+        if files.exists(load_or_recover_checkpoint_path) is no then
+            set load_or_recover_checkpoint_backup_path to load_or_recover_checkpoint_path + BACKUP_SUFFIX
+            if files.exists(load_or_recover_checkpoint_backup_path) is yes then
+                set load_or_recover_checkpoint_backup to read_checkpoint(load_or_recover_checkpoint_backup_path)
+                if load_or_recover_checkpoint_backup.ok is yes then
+                    recover_missing_primary(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path)
+                    give back {ok: yes, history: load_or_recover_checkpoint_backup.history, recovered: no, fresh: no, backup: "", backup_used: yes, message: ""}
+                end
+                set load_or_recover_checkpoint_quarantined to quarantine_checkpoint(load_or_recover_checkpoint_backup_path)
+                prune_quarantine(load_or_recover_checkpoint_backup_path, QUARANTINE_KEEP)
+                set load_or_recover_checkpoint_recovered to load_or_recover_checkpoint_fresh
+                set load_or_recover_checkpoint_recovered.corruptions to load_or_recover_checkpoint_recovered.corruptions + 1
+                give back {ok: yes, history: load_or_recover_checkpoint_recovered, recovered: yes, fresh: yes, backup: load_or_recover_checkpoint_quarantined, backup_used: no, message: load_or_recover_checkpoint_backup.message}
+            end
+            give back {ok: yes, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, message: ""}
+        end
+        set load_or_recover_checkpoint_loaded to read_checkpoint(load_or_recover_checkpoint_path)
+        if load_or_recover_checkpoint_loaded.ok is yes then
+            give back {ok: yes, history: load_or_recover_checkpoint_loaded.history, recovered: no, fresh: no, backup: "", backup_used: no, message: ""}
+        end
+        set load_or_recover_checkpoint_backup_path to load_or_recover_checkpoint_path + BACKUP_SUFFIX
+        set load_or_recover_checkpoint_backup_loaded to read_checkpoint(load_or_recover_checkpoint_backup_path)
+        set load_or_recover_checkpoint_backup to quarantine_checkpoint(load_or_recover_checkpoint_path)
+        prune_quarantine(load_or_recover_checkpoint_path, QUARANTINE_KEEP)
+        if load_or_recover_checkpoint_backup_loaded.ok is yes then
+            set load_or_recover_checkpoint_restored to load_or_recover_checkpoint_backup_loaded.history
+            set load_or_recover_checkpoint_restored.corruptions to load_or_recover_checkpoint_restored.corruptions + 1
+            give back {ok: yes, history: load_or_recover_checkpoint_restored, recovered: yes, fresh: no, backup: load_or_recover_checkpoint_backup, backup_used: yes, message: load_or_recover_checkpoint_loaded.message}
+        end
+        set load_or_recover_checkpoint_backup_quarantine to quarantine_checkpoint(load_or_recover_checkpoint_backup_path)
+        if load_or_recover_checkpoint_backup_quarantine is not "" then
+            set load_or_recover_checkpoint_backup to load_or_recover_checkpoint_backup_quarantine
+        end
+        prune_quarantine(load_or_recover_checkpoint_backup_path, QUARANTINE_KEEP)
+        set load_or_recover_checkpoint_recovered to load_or_recover_checkpoint_fresh
+        set load_or_recover_checkpoint_recovered.corruptions to load_or_recover_checkpoint_recovered.corruptions + 1
+        give back {ok: yes, history: load_or_recover_checkpoint_recovered, recovered: yes, fresh: yes, backup: load_or_recover_checkpoint_backup, backup_used: no, message: load_or_recover_checkpoint_loaded.message}
+    end
+
+    // ---- Cooperative single-instance lock --------------------------------
+
+    to lock_payload(lock_payload_pid, lock_payload_session)
+        set lock_payload_now to time.now().seconds
+        give back {pid: math.floor(lock_payload_pid), session: lock_payload_session, started_at: time.format(lock_payload_now, "%Y-%m-%d %H:%M:%S"), started_epoch: lock_payload_now, heartbeat: lock_payload_now, beats: 0, app: STATE_APP, version: "0.2.0"}
+    end
+
+    to lock_valid(lock_valid_owner)
+        if is_record(lock_valid_owner) is no then
+            give back no
+        end
+        set lock_valid_pid to number_field(lock_valid_owner, "pid", nothing)
+        if lock_valid_pid is nothing then
+            give back no
+        end
+        if lock_valid_pid <= 0 then
+            give back no
+        end
+        set lock_valid_session to field(lock_valid_owner, "session", nothing)
+        if is_text(lock_valid_session) is no then
+            give back no
+        end
+        if text.trim(lock_valid_session) is "" then
+            give back no
+        end
+        set lock_valid_app to text_field(lock_valid_owner, "app", STATE_APP)
+        if lock_valid_app is not "" and lock_valid_app is not STATE_APP then
+            give back no
+        end
+        set lock_valid_beats to number_field(lock_valid_owner, "beats", 0)
+        if lock_valid_beats < 0 then
+            give back no
+        end
+        set lock_valid_heartbeat to number_field(lock_valid_owner, "heartbeat", 0)
+        if lock_valid_heartbeat < 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to read_lock(read_lock_path)
+        set read_lock_read to read_text_status(read_lock_path)
+        if read_lock_read.ok is no then
+            give back {ok: no, owner: nothing, message: read_lock_read.message}
+        end
+        set read_lock_owner to nothing
+        try
+            set read_lock_owner to json.parse(text.trim(read_lock_read.text))
+        catch read_lock_error
+            give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
+        end
+        if is_record(read_lock_owner) is no then
+            give back {ok: no, owner: nothing, message: "lock payload is not an object"}
+        end
+        if lock_valid(read_lock_owner) is no then
+            give back {ok: no, owner: nothing, message: "lock payload is invalid"}
+        end
+        give back {ok: yes, owner: read_lock_owner, message: ""}
+    end
+
+    to lock_stale(lock_stale_path, lock_stale_root)
+        set lock_stale_current to read_lock(lock_stale_path)
+        if lock_stale_current.ok is no then
+            give back yes
+        end
+        set lock_stale_owner_pid to number_field(lock_stale_current.owner, "pid", 0)
+        if lock_stale_owner_pid <= 0 then
+            give back yes
+        end
+        give back not pid_alive(lock_stale_owner_pid, lock_stale_root)
+    end
+
+    to lock_stale_aged(lock_stale_aged_path, lock_stale_aged_root, lock_stale_aged_max_age)
+        if lock_stale(lock_stale_aged_path, lock_stale_aged_root) is yes then
+            give back yes
+        end
+        set lock_stale_aged_current to read_lock(lock_stale_aged_path)
+        if lock_stale_aged_current.ok is no then
+            give back yes
+        end
+        set lock_stale_aged_heartbeat to number_field(lock_stale_aged_current.owner, "heartbeat", nothing)
+        if lock_stale_aged_heartbeat is nothing then
+            give back no
+        end
+        set lock_stale_aged_age_limit to number_or_value(lock_stale_aged_max_age, 0)
+        if lock_stale_aged_age_limit <= 0 then
+            give back no
+        end
+        set lock_stale_aged_age to time.now().seconds - lock_stale_aged_heartbeat
+        give back lock_stale_aged_age > lock_stale_aged_age_limit
+    end
+
+    to acquire_lock_internal(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age)
+        if is_text(acquire_lock_internal_path) is no or text.trim(acquire_lock_internal_path) is "" then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        set acquire_lock_internal_stale to no
+        if files.exists(acquire_lock_internal_path) is yes then
+            set acquire_lock_internal_current to read_lock(acquire_lock_internal_path)
+            if acquire_lock_internal_current.ok is yes then
+                set acquire_lock_internal_owner_pid to number_field(acquire_lock_internal_current.owner, "pid", 0)
+                if acquire_lock_internal_owner_pid > 0 and acquire_lock_internal_owner_pid is not acquire_lock_internal_pid then
+                    if pid_alive(acquire_lock_internal_owner_pid, acquire_lock_internal_root) is yes then
+                        set acquire_lock_internal_reclaim to no
+                        if number_or_value(acquire_lock_internal_max_age, 0) > 0 then
+                            set acquire_lock_internal_reclaim to lock_stale_aged(acquire_lock_internal_path, acquire_lock_internal_root, acquire_lock_internal_max_age)
+                        end
+                        if acquire_lock_internal_reclaim is no then
+                            give back {ok: no, acquired: no, stale: no, owner: acquire_lock_internal_current.owner, message: "another btop-rb is already running (pid " + to_text(acquire_lock_internal_owner_pid) + ")"}
+                        end
+                        set acquire_lock_internal_stale to yes
+                    else
+                        set acquire_lock_internal_stale to yes
+                    end
+                else if acquire_lock_internal_owner_pid is not acquire_lock_internal_pid then
+                    set acquire_lock_internal_stale to yes
+                end
+            else
+                set acquire_lock_internal_stale to yes
+            end
+        end
+        set acquire_lock_internal_payload to lock_payload(acquire_lock_internal_pid, acquire_lock_internal_session)
+        set acquire_lock_internal_temporary to unique_temp_path(acquire_lock_internal_path, "lock")
+        if acquire_lock_internal_temporary is "" then
+            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: "cannot choose a lock temporary path for " + acquire_lock_internal_path}
+        end
+        try
+            files.write(acquire_lock_internal_temporary, json.stringify(acquire_lock_internal_payload) + "\n")
+            files.rename(acquire_lock_internal_temporary, acquire_lock_internal_path)
+        catch error of Error acquire_lock_internal_problem
+            remove_file_quiet(acquire_lock_internal_temporary)
+            give back {ok: no, acquired: no, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: "cannot write lock " + acquire_lock_internal_path + ": " + acquire_lock_internal_problem.message}
+        end
+        give back {ok: yes, acquired: yes, stale: acquire_lock_internal_stale, owner: acquire_lock_internal_payload, message: ""}
+    end
+
+    to acquire_lock(acquire_lock_path, acquire_lock_pid, acquire_lock_session, acquire_lock_root)
+        give back acquire_lock_internal(acquire_lock_path, acquire_lock_pid, acquire_lock_session, acquire_lock_root, 0)
+    end
+
+    to acquire_lock_aged(acquire_lock_aged_path, acquire_lock_aged_pid, acquire_lock_aged_session, acquire_lock_aged_root, acquire_lock_aged_max_age)
+        give back acquire_lock_internal(acquire_lock_aged_path, acquire_lock_aged_pid, acquire_lock_aged_session, acquire_lock_aged_root, acquire_lock_aged_max_age)
+    end
+
+    to heartbeat_lock(heartbeat_lock_path, heartbeat_lock_pid, heartbeat_lock_session)
+        set heartbeat_lock_current to read_lock(heartbeat_lock_path)
+        if heartbeat_lock_current.ok is no then
+            give back {ok: no, updated: no, beats: 0, owner: nothing, message: heartbeat_lock_current.message}
+        end
+        set heartbeat_lock_owner_pid to number_field(heartbeat_lock_current.owner, "pid", 0)
+        set heartbeat_lock_owner_session to text_field(heartbeat_lock_current.owner, "session", "")
+        if heartbeat_lock_owner_pid is not heartbeat_lock_pid or heartbeat_lock_owner_session is not heartbeat_lock_session then
+            give back {ok: no, updated: no, beats: number_field(heartbeat_lock_current.owner, "beats", 0), owner: heartbeat_lock_current.owner, message: "lock is owned by another session"}
+        end
+        set heartbeat_lock_now to time.now().seconds
+        set heartbeat_lock_previous_heartbeat to number_field(heartbeat_lock_current.owner, "heartbeat", heartbeat_lock_now)
+        set heartbeat_lock_next to heartbeat_lock_current.owner
+        if heartbeat_lock_now > heartbeat_lock_previous_heartbeat then
+            set heartbeat_lock_next.heartbeat to heartbeat_lock_now
+        else
+            set heartbeat_lock_next.heartbeat to heartbeat_lock_previous_heartbeat
+        end
+        set heartbeat_lock_next.beats to number_field(heartbeat_lock_current.owner, "beats", 0) + 1
+        set heartbeat_lock_temporary to unique_temp_path(heartbeat_lock_path, "lock")
+        if heartbeat_lock_temporary is "" then
+            give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: "cannot choose a lock temporary path for " + heartbeat_lock_path}
+        end
+        try
+            files.write(heartbeat_lock_temporary, json.stringify(heartbeat_lock_next) + "\n")
+            files.rename(heartbeat_lock_temporary, heartbeat_lock_path)
+        catch error of Error heartbeat_lock_problem
+            remove_file_quiet(heartbeat_lock_temporary)
+            give back {ok: no, updated: no, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: "cannot update lock " + heartbeat_lock_path + ": " + heartbeat_lock_problem.message}
+        end
+        give back {ok: yes, updated: yes, beats: heartbeat_lock_next.beats, owner: heartbeat_lock_next, message: ""}
+    end
+
+    to release_lock_session(release_lock_session_path, release_lock_session_pid, release_lock_session_session)
+        if is_text(release_lock_session_path) is no or text.trim(release_lock_session_path) is "" then
+            give back {ok: no, released: no, message: "no lock path given"}
+        end
+        if files.exists(release_lock_session_path) is no then
+            give back {ok: yes, released: no, message: ""}
+        end
+        set release_lock_session_current to read_lock(release_lock_session_path)
+        if release_lock_session_current.ok is no then
+            give back {ok: no, released: no, message: "lock is not valid: " + release_lock_session_current.message}
+        end
+        set release_lock_session_owner_pid to number_field(release_lock_session_current.owner, "pid", 0)
+        set release_lock_session_owner_session to text_field(release_lock_session_current.owner, "session", "")
+        if release_lock_session_owner_pid is not release_lock_session_pid or release_lock_session_owner_session is not release_lock_session_session then
+            give back {ok: no, released: no, message: "lock is owned by another session"}
+        end
+        try
+            files.delete(release_lock_session_path)
+        catch error of Error release_lock_session_problem
+            give back {ok: no, released: no, message: "cannot remove lock " + release_lock_session_path + ": " + release_lock_session_problem.message}
+        end
+        give back {ok: yes, released: yes, message: ""}
+    end
+
+    to pulse_lock(pulse_lock_path, pulse_lock_pid, pulse_lock_session)
+        if is_text(pulse_lock_path) is no or text.trim(pulse_lock_path) is "" then
+            give back nothing
+        end
+        if is_text(pulse_lock_session) is no or pulse_lock_session is "" then
+            give back nothing
+        end
+        heartbeat_lock(pulse_lock_path, pulse_lock_pid, pulse_lock_session)
+        give back nothing
+    end
+
+end

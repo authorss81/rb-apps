@@ -6,6 +6,7 @@
 //
 // Redblue functions share one global variable scope, so every function prefixes
 // its locals with a short name to avoid clobbering a caller across a call.
+import BtopState
 constant APP_NAME to "btop-rb"
 constant APP_VERSION to "0.2.0"
 constant SPARK_LEVELS to ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
@@ -18,6 +19,12 @@ to is_digits(idg_value)
     give back regex.is_match(idg_value, "^[0-9]+$")
 end
 to number_or(nor_value, nor_fallback)
+    if is_number(nor_value) then
+        give back nor_value
+    end
+    if is_text(nor_value) is no then
+        give back nor_fallback
+    end
     set nor_text to text.trim(nor_value)
     if regex.is_match(nor_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
         give back to_number(nor_text)
@@ -308,7 +315,7 @@ to parse_uptime(pup_value)
 end
 // ---- Rolling sparkline history ------------------------------------------
 to initial_history(ihs_capacity)
-    give back {capacity: larger(1, ihs_capacity), cpu: [], mem: [], swap: [], cores: []}
+    give back {capacity: larger(1, ihs_capacity), cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), saves: 0, errors: 0, loads: 0, corruptions: 0}
 end
 to append_sample(asp_values, asp_value, asp_capacity)
     set asp_capacity to larger(1, asp_capacity)
@@ -332,9 +339,14 @@ to update_core_history(uch_previous, uch_cores, uch_capacity)
     end
     give back uch_out
 end
+to update_history_with_baseline(uhb_history, uhb_cpu, uhb_mem, uhb_swap, uhb_cores, uhb_baseline)
+    import BtopState
+    set uhb_capacity to larger(1, BtopState.field(uhb_history, "capacity", 1))
+    give back {capacity: uhb_capacity, cpu: append_sample(BtopState.field(uhb_history, "cpu", []), uhb_cpu, uhb_capacity), mem: append_sample(BtopState.field(uhb_history, "mem", []), uhb_mem, uhb_capacity), swap: append_sample(BtopState.field(uhb_history, "swap", []), uhb_swap, uhb_capacity), cores: update_core_history(BtopState.field(uhb_history, "cores", []), uhb_cores, uhb_capacity), baseline: uhb_baseline, session: BtopState.field(uhb_history, "session", ""), started_at: BtopState.field(uhb_history, "started_at", ""), saves: BtopState.field(uhb_history, "saves", 0), errors: BtopState.field(uhb_history, "errors", 0), loads: BtopState.field(uhb_history, "loads", 0), corruptions: BtopState.field(uhb_history, "corruptions", 0)}
+end
 to update_history(uhs_history, uhs_cpu, uhs_mem, uhs_swap, uhs_cores)
-    set uhs_capacity to uhs_history.capacity
-    give back {capacity: uhs_capacity, cpu: append_sample(uhs_history.cpu, uhs_cpu, uhs_capacity), mem: append_sample(uhs_history.mem, uhs_mem, uhs_capacity), swap: append_sample(uhs_history.swap, uhs_swap, uhs_capacity), cores: update_core_history(uhs_history.cores, uhs_cores, uhs_capacity)}
+    import BtopState
+    give back update_history_with_baseline(uhs_history, uhs_cpu, uhs_mem, uhs_swap, uhs_cores, BtopState.field(uhs_history, "baseline", nothing))
 end
 to core_values(cvl_histories, cvl_name)
     for each cvl_entry in cvl_histories
@@ -346,12 +358,12 @@ to core_values(cvl_histories, cvl_name)
 end
 // ---- Snapshots and views -------------------------------------------------
 to read_text_status(rts_path)
-    set rts_result to {ok: no, text: ""}
+    set rts_result to {ok: no, text: "", message: ""}
     try
         set rts_text to files.read(rts_path)
-        set rts_result to {ok: yes, text: rts_text}
-    catch rts_error
-        set rts_result to {ok: no, text: ""}
+        set rts_result to {ok: yes, text: rts_text, message: ""}
+    catch error of Error problem
+        set rts_result to {ok: no, text: "", message: problem.message}
     end
     give back rts_result
 end
@@ -432,15 +444,32 @@ to collect_snapshot_from(csf_root)
     else if number_or(csf_uptime_words[0], nothing) is nothing then
         set csf_degraded to yes
     end
-    give back {cpu: csf_parsed.aggregate, cores: csf_parsed.cores, cpu_count: csf_cpu_count, memory: csf_memory, load: csf_load, uptime: csf_uptime, time_text: time.format(csf_now.seconds, "%H:%M:%S"), epoch: csf_now.seconds, proc_root: csf_root_path, degraded: csf_degraded}
+    set csf_errors to []
+    if csf_stat_file.ok is no then
+        set csf_errors to push(csf_errors, "stat unavailable: " + csf_stat_file.message)
+    end
+    if csf_meminfo_file.ok is no then
+        set csf_errors to push(csf_errors, "meminfo unavailable: " + csf_meminfo_file.message)
+    end
+    if csf_load_file.ok is no then
+        set csf_errors to push(csf_errors, "loadavg unavailable: " + csf_load_file.message)
+    end
+    if csf_uptime_file.ok is no then
+        set csf_errors to push(csf_errors, "uptime unavailable: " + csf_uptime_file.message)
+    end
+    if csf_degraded is yes and length(csf_errors) is 0 then
+        set csf_errors to push(csf_errors, "proc data is incomplete or malformed")
+    end
+    give back {cpu: csf_parsed.aggregate, cores: csf_parsed.cores, cpu_count: csf_cpu_count, memory: csf_memory, load: csf_load, uptime: csf_uptime, time_text: time.format(csf_now.seconds, "%H:%M:%S"), epoch: csf_now.seconds, proc_root: csf_root_path, degraded: csf_degraded, errors: csf_errors}
 end
 to collect_snapshot()
     give back collect_snapshot_from("/proc")
 end
 to build_view(bvw_previous, bvw_current, bvw_history)
+    import BtopState
     set bvw_usage to cpu_usage(bvw_previous.cpu, bvw_current.cpu)
     set bvw_cores to core_usages(bvw_previous.cores, bvw_current.cores)
-    set bvw_next_history to update_history(bvw_history, bvw_usage, bvw_current.memory.used_percent, bvw_current.memory.swap_percent, bvw_cores)
+    set bvw_next_history to update_history_with_baseline(bvw_history, bvw_usage, bvw_current.memory.used_percent, bvw_current.memory.swap_percent, bvw_cores, bvw_current)
     set bvw_proc_root to bvw_current.proc_root
     if bvw_proc_root is nothing then
         set bvw_proc_root to "/proc"
@@ -449,10 +478,25 @@ to build_view(bvw_previous, bvw_current, bvw_history)
     if bvw_degraded is nothing then
         set bvw_degraded to no
     end
-    give back {cpu_usage: bvw_usage, cores: bvw_cores, memory: bvw_current.memory, load: bvw_current.load, uptime: bvw_current.uptime, cpu_count: bvw_current.cpu_count, time_text: bvw_current.time_text, history: bvw_next_history, total_cores: length(bvw_cores), proc_root: bvw_proc_root, degraded: bvw_degraded}
+    set bvw_errors to BtopState.field(bvw_current, "errors", [])
+    give back {cpu_usage: bvw_usage, cores: bvw_cores, memory: bvw_current.memory, load: bvw_current.load, uptime: bvw_current.uptime, cpu_count: bvw_current.cpu_count, time_text: bvw_current.time_text, history: bvw_next_history, total_cores: length(bvw_cores), proc_root: bvw_proc_root, degraded: bvw_degraded, errors: bvw_errors}
+end
+to baseline_for_history(bfh_history, bfh_root)
+    import BtopState
+    set bfh_baseline to BtopState.field(bfh_history, "baseline", nothing)
+    if BtopState.field(bfh_baseline, "cpu", nothing) is not nothing then
+        set bfh_saved_root to BtopState.field(bfh_baseline, "proc_root", "")
+        if bfh_saved_root is "" then
+            set bfh_saved_root to "/proc"
+        end
+        if bfh_saved_root is proc_root_path(bfh_root) then
+            give back bfh_baseline
+        end
+    end
+    give back collect_snapshot_from(bfh_root)
 end
 to collect_view_from(cvf_history, cvf_interval, cvf_root)
-    set cvf_previous to collect_snapshot_from(cvf_root)
+    set cvf_previous to baseline_for_history(cvf_history, cvf_root)
     if cvf_interval > 0 then
         time.sleep(cvf_interval)
     end
@@ -738,8 +782,37 @@ to parse_numeric_option(pno_options, pno_name, pno_value)
         set pno_options.page_size to pno_number
     else if pno_name is "capacity" then
         set pno_options.capacity to pno_number
+        set pno_options.capacity_explicit to yes
+    else if pno_name is "lock-stale-age" then
+        set pno_options.lock_stale_age to pno_number
+    else if pno_name is "max-refreshes" then
+        set pno_options.max_refreshes to pno_number
     end
     give back pno_options
+end
+to note_output_format(nof_options, nof_name)
+    import BtopState
+    set nof_choice to text.lowercase(text.trim(to_text(nof_name)))
+    if nof_choice is "" then
+        give back nof_options
+    end
+    set nof_previous to BtopState.field(nof_options, "format_choice", "")
+    if is_text(nof_previous) is no then
+        set nof_previous to ""
+    end
+    if nof_previous is "" then
+        set nof_options.format_choice to nof_choice
+    else if nof_previous is not nof_choice then
+        set nof_options.format_conflict to yes
+    end
+    give back nof_options
+end
+to set_output_format(sof_options, sof_name)
+    set sof_format to text.lowercase(text.trim(to_text(sof_name)))
+    set sof_options.format to sof_format
+    set sof_options.format_explicit to yes
+    set sof_options to note_output_format(sof_options, sof_format)
+    give back sof_options
 end
 to parse_proc_root_option(ppr_options, ppr_value)
     set ppr_clean to text.trim(ppr_value)
@@ -751,15 +824,66 @@ to parse_proc_root_option(ppr_options, ppr_value)
     give back ppr_options
 end
 to sanitize_options(sop_options)
+    import BtopState
     set sop_options.width to clamp(math.floor(sop_options.width), 20, 400)
     set sop_options.page_size to clamp(math.floor(sop_options.page_size), 1, 500)
     set sop_options.capacity to clamp(math.floor(sop_options.capacity), 1, 10000)
     set sop_options.interval to clamp(sop_options.interval, 0, 3600)
     set sop_options.proc_root to proc_root_path(sop_options.proc_root)
+    if sop_options.ascii then
+        set sop_options.style to "ascii"
+    else
+        set sop_options.style to "block"
+    end
+    set sop_options.lock_stale_age to clamp(math.floor(number_or(sop_options.lock_stale_age, 0)), 0, 604800)
+    set sop_options.max_refreshes to larger(0, math.floor(number_or(sop_options.max_refreshes, 0)))
+    if is_text(sop_options.history) then
+        set sop_options.history to text.trim(sop_options.history)
+        if sop_options.history is "" then
+            set sop_options.errors to push(sop_options.errors, "--history must not be empty")
+            set sop_options.history to nothing
+        end
+    end
+    if sop_options.no_history is yes then
+        set sop_options.history to nothing
+    end
+    if is_text(sop_options.lock_path) then
+        set sop_options.lock_path to text.trim(sop_options.lock_path)
+        if sop_options.lock_path is "" then
+            set sop_options.errors to push(sop_options.errors, "--lock must not be empty")
+            set sop_options.lock_path to nothing
+        end
+    end
+    if sop_options.use_lock is yes and sop_options.lock_explicit is no and is_text(sop_options.history) and sop_options.lock_path is nothing then
+        set sop_options.lock_path to BtopState.default_lock_path(sop_options.history)
+    end
+    set sop_options.format to text.lowercase(text.trim(to_text(sop_options.format)))
+    if sop_options.format_conflict is yes then
+        set sop_options.errors to push(sop_options.errors, "conflicting output formats requested; choose one of text, json, or csv")
+    end
+    if sop_options.format is "json" then
+        set sop_options.json to yes
+        set sop_options.once to yes
+    else if sop_options.format is "csv" then
+        set sop_options.once to yes
+    else if sop_options.format is not "text" then
+        set sop_options.errors to push(sop_options.errors, "invalid --format: " + sop_options.format + " (expected text, json, or csv)")
+        set sop_options.format to "text"
+    else if sop_options.format_explicit is yes then
+        set sop_options.once to yes
+    end
+    if sop_options.use_lock is yes and is_text(sop_options.history) and is_text(sop_options.lock_path) then
+        if BtopState.paths_collide(sop_options.history, sop_options.lock_path) is yes then
+            set sop_options.errors to push(sop_options.errors, "--lock must differ from --history")
+        end
+        if BtopState.paths_collide(BtopState.backup_path(sop_options.history), sop_options.lock_path) is yes then
+            set sop_options.errors to push(sop_options.errors, "--lock must differ from the checkpoint backup")
+        end
+    end
     give back sop_options
 end
 to parse_args(par_arg)
-    set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, ascii: no, proc_root: "/proc", errors: []}
+    set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, errors: []}
     set par_index to 0
     while par_index < length(par_arg)
         set par_argument to par_arg[par_index]
@@ -776,12 +900,81 @@ to parse_args(par_arg)
         else if par_argument is "--json" then
             set par_options.json to yes
             set par_options.once to yes
+            set par_options to set_output_format(par_options, "json")
+        else if par_argument is "--csv" then
+            set par_options.once to yes
+            set par_options to set_output_format(par_options, "csv")
+        else if text.starts_with(par_argument, "--format=") then
+            set par_options to set_output_format(par_options, equals_value(par_argument, "--format="))
+        else if par_argument is "--format" or par_argument is "-f" then
+            if par_has_next then
+                set par_options to set_output_format(par_options, par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
         else if par_argument is "--help" or par_argument is "-h" then
             set par_options.help to yes
         else if par_argument is "--version" or par_argument is "-v" then
             set par_options.version to yes
         else if par_argument is "--ascii" then
             set par_options.ascii to yes
+        else if par_argument is "--summary" then
+            set par_options.summary to yes
+        else if par_argument is "--dump-config" then
+            set par_options.dump_config to yes
+            set par_options.once to yes
+        else if par_argument is "--repair" then
+            set par_options.repair to yes
+        else if par_argument is "--no-history" then
+            set par_options.no_history to yes
+            set par_options.history to nothing
+        else if par_argument is "--reset-history" then
+            set par_options.reset_history to yes
+        else if par_argument is "--persist" then
+            set par_options.history to ".btop-rb.ckpt"
+        else if text.starts_with(par_argument, "--history=") then
+            set par_options.history to equals_value(par_argument, "--history=")
+        else if text.starts_with(par_argument, "--checkpoint=") then
+            set par_options.history to equals_value(par_argument, "--checkpoint=")
+        else if par_argument is "--history" or par_argument is "--checkpoint" or par_argument is "-H" then
+            if par_has_next then
+                set par_options.history to par_next
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
+        else if par_argument is "--no-lock" then
+            set par_options.use_lock to no
+        else if text.starts_with(par_argument, "--lock=") then
+            set par_options.lock_path to equals_value(par_argument, "--lock=")
+            set par_options.lock_explicit to yes
+        else if par_argument is "--lock" or par_argument is "-L" then
+            set par_options.lock_explicit to yes
+            if par_has_next then
+                set par_options.lock_path to par_next
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
+        else if text.starts_with(par_argument, "--lock-stale-age=") then
+            set par_options to parse_numeric_option(par_options, "lock-stale-age", equals_value(par_argument, "--lock-stale-age="))
+        else if par_argument is "--lock-stale-age" then
+            if par_has_next then
+                set par_options to parse_numeric_option(par_options, "lock-stale-age", par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
+        else if text.starts_with(par_argument, "--max-refreshes=") then
+            set par_options to parse_numeric_option(par_options, "max-refreshes", equals_value(par_argument, "--max-refreshes="))
+        else if par_argument is "--max-refreshes" then
+            if par_has_next then
+                set par_options to parse_numeric_option(par_options, "max-refreshes", par_next)
+                set par_index to par_index + 1
+            else
+                set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+            end
         else if text.starts_with(par_argument, "--interval=") then
             set par_options to parse_numeric_option(par_options, "interval", equals_value(par_argument, "--interval="))
         else if par_argument is "--interval" or par_argument is "-i" then
@@ -835,33 +1028,233 @@ to parse_args(par_arg)
     give back sanitize_options(par_options)
 end
 to help_text()
-    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rb              interactive monitor\n  rb run src/btop-rb.rb --once       print one snapshot\n  rb run src/btop-rb.rb --json       print one snapshot as JSON\n  rb run src/btop-rb.rb --ascii      use ASCII sparklines\n  rb run src/btop-rb.rb --interval=2 seconds between samples\n  rb run src/btop-rb.rb --width=60   panel width\n  rb run src/btop-rb.rb --page-size=8 visible core rows\n  rb run src/btop-rb.rb --capacity=60 sparkline history length\n  rb run src/btop-rb.rb --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rb --version    print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)"
+    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rbl                 interactive monitor\n  rb run src/btop-rb.rbl --once          print one snapshot\n  rb run src/btop-rb.rbl --json          print one snapshot as JSON\n  rb run src/btop-rb.rbl --format=csv    print one snapshot as CSV\n  rb run src/btop-rb.rbl --ascii         use ASCII sparklines\n  rb run src/btop-rb.rbl --interval=2    seconds between samples\n  rb run src/btop-rb.rbl --width=60      panel width\n  rb run src/btop-rb.rbl --page-size=8   visible core rows\n  rb run src/btop-rb.rbl --capacity=60   sparkline history length\n  rb run src/btop-rb.rbl --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rbl --history FILE  persist history across runs\n  rb run src/btop-rb.rbl --persist       use .btop-rb.ckpt\n  rb run src/btop-rb.rbl --reset-history discard saved history\n  rb run src/btop-rb.rbl --repair        restore a corrupt history from backup\n  rb run src/btop-rb.rbl --no-history    disable persistence\n  rb run src/btop-rb.rbl --lock FILE     single-instance lock path\n  rb run src/btop-rb.rbl --lock-stale-age=N reclaim an old live lock\n  rb run src/btop-rb.rbl --no-lock       bypass the instance lock\n  rb run src/btop-rb.rbl --max-refreshes=N stop after N refreshes\n  rb run src/btop-rb.rbl --summary       append history summary\n  rb run src/btop-rb.rbl --dump-config   print the effective configuration\n  rb run src/btop-rb.rbl --version       print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)\n\nHistory files are checksummed and written through a temp-file rename. The\nprevious good file is kept as FILE.bak, and a corrupt primary is quarantined\nand restored from the backup when possible."
 end
 to version_text()
     give back APP_NAME + " " + APP_VERSION
 end
 to state_for(stf_options)
+    import BtopState
     set stf_state to initial_state(stf_options.width, stf_options.page_size)
     if stf_options.ascii then
         set stf_state.style to "ascii"
     end
+    if is_text(BtopState.field(stf_options, "style", nothing)) then
+        set stf_state.style to stf_options.style
+    end
     give back stf_state
 end
+to trim_history_capacity(thc_history, thc_capacity)
+    import BtopState
+    set thc_cap to larger(1, math.floor(thc_capacity))
+    set thc_history.capacity to thc_cap
+    set thc_cpu to BtopState.field(thc_history, "cpu", [])
+    set thc_mem to BtopState.field(thc_history, "mem", [])
+    set thc_swap to BtopState.field(thc_history, "swap", [])
+    while length(thc_cpu) > thc_cap
+        set thc_cpu to drop_first(thc_cpu)
+    end
+    while length(thc_mem) > thc_cap
+        set thc_mem to drop_first(thc_mem)
+    end
+    while length(thc_swap) > thc_cap
+        set thc_swap to drop_first(thc_swap)
+    end
+    set thc_history.cpu to thc_cpu
+    set thc_history.mem to thc_mem
+    set thc_history.swap to thc_swap
+    set thc_cores to []
+    for each thc_core in BtopState.field(thc_history, "cores", [])
+        set thc_values to BtopState.field(thc_core, "values", [])
+        while length(thc_values) > thc_cap
+            set thc_values to drop_first(thc_values)
+        end
+        set thc_cores to push(thc_cores, {name: BtopState.field(thc_core, "name", "cpu"), values: thc_values})
+    end
+    set thc_history.cores to thc_cores
+    give back thc_history
+end
+to open_history(oh_options)
+    import BtopState
+    set oh_history to initial_history(oh_options.capacity)
+    set oh_loaded to {ok: yes, history: oh_history, recovered: no, fresh: yes, backup: "", backup_used: no, message: ""}
+    if is_text(oh_options.history) then
+        set oh_loaded to BtopState.load_or_recover_checkpoint(oh_options.history, oh_options.capacity)
+        if oh_loaded.history is not nothing then
+            set oh_history to oh_loaded.history
+        end
+    end
+    if oh_options.capacity_explicit is yes then
+        set oh_history to trim_history_capacity(oh_history, oh_options.capacity)
+    end
+    set oh_history.session to BtopState.new_session(BtopState.current_pid(oh_options.proc_root))
+    set oh_loaded.history to oh_history
+    give back {history: oh_history, loaded: oh_loaded}
+end
+to apply_recovery_errors(are_view, are_loaded)
+    import BtopState
+    set are_errors to BtopState.field(are_view, "errors", [])
+    if is_list(are_errors) is no then
+        set are_errors to []
+    end
+    if are_loaded.recovered is yes then
+        set are_view.degraded to yes
+        if BtopState.field(are_loaded, "backup_used", no) is yes then
+            set are_errors to push(are_errors, "restored checkpoint backup after: " + are_loaded.message)
+        else
+            set are_errors to push(are_errors, "recovered corrupt checkpoint: " + are_loaded.message)
+        end
+    end
+    if BtopState.field(are_loaded, "backup_used", no) is yes and are_loaded.recovered is no then
+        set are_errors to push(are_errors, "restored a missing checkpoint from its backup")
+    end
+    set are_view.errors to are_errors
+    give back are_view
+end
+to persist_view(pv_options, pv_view)
+    import BtopState
+    if is_text(pv_options.history) is no then
+        set pv_view.save_ok to yes
+        set pv_view.save_message to ""
+        give back pv_view
+    end
+    set pv_saved to BtopState.save_checkpoint(pv_options.history, pv_view.history, pv_options)
+    set pv_view.history to pv_saved.history
+    if pv_saved.ok is no then
+        set pv_view.degraded to yes
+        set pv_errors to BtopState.field(pv_view, "errors", [])
+        if is_list(pv_errors) is no then
+            set pv_errors to []
+        end
+        set pv_view.errors to push(pv_errors, pv_saved.message)
+        set pv_view.save_ok to no
+        set pv_view.save_message to pv_saved.message
+    else
+        set pv_view.save_ok to yes
+        set pv_view.save_message to ""
+    end
+    give back pv_view
+end
+to persist_warning(pw_view)
+    import BtopState
+    if BtopState.field(pw_view, "save_ok", yes) is no then
+        set pw_message to BtopState.field(pw_view, "save_message", "")
+        if pw_message is "" then
+            give back "Warning: history was not saved."
+        end
+        give back "Warning: " + pw_message
+    end
+    give back ""
+end
+to csv_escape(csv_value)
+    set csv_text to to_text(csv_value)
+    set csv_text to text.replace(csv_text, "\"", "\"\"")
+    if text.contains(csv_text, ",") or text.contains(csv_text, "\"") or text.contains(csv_text, "\n") then
+        give back "\"" + csv_text + "\""
+    end
+    give back csv_text
+end
+to render_csv(rcsv_view)
+    set rcsv_lines to ["name,cpu_percent,mem_percent,swap_percent,degraded"]
+    set rcsv_mem to rcsv_view.memory
+    set rcsv_degraded to "no"
+    if rcsv_view.degraded is yes then
+        set rcsv_degraded to "yes"
+    end
+    set rcsv_lines to push(rcsv_lines, "total," + format_decimal(rcsv_view.cpu_usage, 1) + "," + format_decimal(rcsv_mem.used_percent, 1) + "," + format_decimal(rcsv_mem.swap_percent, 1) + "," + rcsv_degraded)
+    for each rcsv_core in rcsv_view.cores
+        set rcsv_lines to push(rcsv_lines, csv_escape(rcsv_core.name) + "," + format_decimal(rcsv_core.usage, 1) + "," + format_decimal(rcsv_mem.used_percent, 1) + "," + format_decimal(rcsv_mem.swap_percent, 1) + "," + rcsv_degraded)
+    end
+    give back text.join(rcsv_lines, "\n")
+end
+to config_payload(cfp_options)
+    set cfp_style to "block"
+    if cfp_options.ascii then
+        set cfp_style to "ascii"
+    end
+    give back {app: APP_NAME, version: APP_VERSION, interval: cfp_options.interval, width: cfp_options.width, page_size: cfp_options.page_size, capacity: cfp_options.capacity, ascii: cfp_options.ascii, style: cfp_style, proc_root: cfp_options.proc_root, history: cfp_options.history, no_history: cfp_options.no_history, use_lock: cfp_options.use_lock, lock_path: cfp_options.lock_path, lock_stale_age: cfp_options.lock_stale_age, max_refreshes: cfp_options.max_refreshes, format: cfp_options.format}
+end
+to dump_config(dcf_options)
+    give back json.stringify(config_payload(dcf_options))
+end
+to reset_history(rsh_options)
+    import BtopState
+    if rsh_options.reset_history is no then
+        give back {ok: yes, deleted: no, message: ""}
+    end
+    if is_text(rsh_options.history) is no then
+        give back {ok: yes, deleted: no, message: ""}
+    end
+    if files.exists(rsh_options.history) is no then
+        BtopState.remove_file_quiet(BtopState.backup_path(rsh_options.history))
+        give back {ok: yes, deleted: no, message: ""}
+    end
+    try
+        files.delete(rsh_options.history)
+    catch rsh_error of Error rsh_problem
+        give back {ok: no, deleted: no, message: "cannot reset history " + rsh_options.history + ": " + rsh_problem.message}
+    end
+    BtopState.remove_file_quiet(BtopState.backup_path(rsh_options.history))
+    give back {ok: yes, deleted: yes, message: ""}
+end
+to repair_history(rph_options, rph_loaded)
+    import BtopState
+    if rph_options.repair is no then
+        give back {ok: yes, restored: no, message: ""}
+    end
+    if is_text(rph_options.history) is no then
+        give back {ok: no, restored: no, message: "--repair requires --history FILE"}
+    end
+    if rph_loaded.recovered is no then
+        give back {ok: yes, restored: no, message: "primary checkpoint is valid"}
+    end
+    give back BtopState.restore_backup(rph_options.history)
+end
 to once_output(oco_options)
-    set oco_history to initial_history(oco_options.capacity)
-    set oco_view to collect_view_from(oco_history, oco_options.interval, oco_options.proc_root)
+    import BtopState
+    set oco_opened to open_history(oco_options)
+    set oco_view to collect_view_from(oco_opened.history, oco_options.interval, oco_options.proc_root)
+    set oco_view to apply_recovery_errors(oco_view, oco_opened.loaded)
+    set oco_view to persist_view(oco_options, oco_view)
+    set oco_warning to persist_warning(oco_view)
+    if oco_warning is not "" then
+        console.error(oco_warning)
+    end
+    if oco_options.summary then
+        set oco_summary to BtopState.history_summary(oco_view.history)
+        if oco_options.json then
+            set oco_view.summary to oco_summary
+        else if oco_options.format is "csv" then
+            set oco_view.csv_summary to oco_summary
+        end
+    end
     if oco_options.json then
         give back json.stringify(oco_view)
     end
-    give back render_screen(oco_view, state_for(oco_options))
+    if oco_options.format is "csv" then
+        set oco_csv to render_csv(oco_view)
+        if oco_options.summary then
+            set oco_json_summary to json.stringify(BtopState.history_summary(oco_view.history))
+            set oco_csv to oco_csv + "\n# summary " + oco_json_summary
+        end
+        give back oco_csv
+    end
+    set oco_text to render_screen(oco_view, state_for(oco_options))
+    if oco_options.summary then
+        set oco_text to oco_text + "\nsummary " + json.stringify(BtopState.history_summary(oco_view.history))
+    end
+    give back oco_text
 end
 to run_once(ron_options)
     say once_output(ron_options)
 end
 to run_tui(rtu_options)
-    set rtu_history to initial_history(rtu_options.capacity)
-    set rtu_view to collect_view_from(rtu_history, rtu_options.interval, rtu_options.proc_root)
+    import BtopState
+    set rtu_opened to open_history(rtu_options)
+    set rtu_view to collect_view_from(rtu_opened.history, rtu_options.interval, rtu_options.proc_root)
+    set rtu_view to apply_recovery_errors(rtu_view, rtu_opened.loaded)
     set rtu_state to state_for(rtu_options)
+    set rtu_refreshes to 0
     while rtu_state.running is yes
         say ansi_clear()
         say render_screen(rtu_view, rtu_state)
@@ -872,16 +1265,32 @@ to run_tui(rtu_options)
         catch rtu_error
             set rtu_key to "q"
         end
+        set rtu_command to text.lowercase(text.trim(rtu_key))
         set rtu_state to apply_key(rtu_state, rtu_key, length(rtu_view.cores))
         if rtu_state.running is yes then
             if rtu_state.paused is no then
                 set rtu_view to collect_view_from(rtu_view.history, rtu_options.interval, rtu_options.proc_root)
+                if rtu_command is "r" or rtu_command is "refresh" then
+                    set rtu_refreshes to rtu_refreshes + 1
+                    BtopState.pulse_lock(rtu_options.lock_path, rtu_options.pid, rtu_options.session)
+                    if rtu_options.max_refreshes > 0 and rtu_refreshes >= rtu_options.max_refreshes then
+                        set rtu_state.running to no
+                        set rtu_state.message to "Reached refresh limit"
+                    end
+                end
             end
         end
     end
+    set rtu_view to persist_view(rtu_options, rtu_view)
+    set rtu_warning to persist_warning(rtu_view)
+    if rtu_warning is not "" then
+        console.error(rtu_warning)
+    end
     say "Goodbye."
+    give back {ok: yes, history: rtu_view.history, refreshes: rtu_refreshes}
 end
 to main()
+    import BtopState
     set mnt_options to parse_args(sys.argv())
     if mnt_options.help then
         say help_text()
@@ -896,9 +1305,50 @@ to main()
         say "Run with --help for usage."
         give back nothing
     end
-    if mnt_options.once then
-        run_once(mnt_options)
+    if mnt_options.dump_config then
+        say dump_config(mnt_options)
         give back nothing
     end
-    run_tui(mnt_options)
+    set mnt_pid to BtopState.current_pid(mnt_options.proc_root)
+    set mnt_session to BtopState.new_session(mnt_pid)
+    set mnt_options.pid to mnt_pid
+    set mnt_options.session to mnt_session
+    set mnt_acquired to nothing
+    if mnt_options.use_lock is yes and is_text(mnt_options.lock_path) then
+        if text.trim(mnt_options.lock_path) is not "" then
+            if mnt_options.lock_stale_age > 0 then
+                set mnt_acquired to BtopState.acquire_lock_aged(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root, mnt_options.lock_stale_age)
+            else
+                set mnt_acquired to BtopState.acquire_lock(mnt_options.lock_path, mnt_pid, mnt_session, mnt_options.proc_root)
+            end
+            if mnt_acquired.ok is no then
+                say "Error: " + mnt_acquired.message
+                give back nothing
+            end
+        end
+    end
+    set mnt_reset to reset_history(mnt_options)
+    if mnt_reset.ok is no then
+        say "Error: " + mnt_reset.message
+        if mnt_acquired is not nothing then
+            if mnt_acquired.acquired is yes then
+                BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
+            end
+        end
+        give back nothing
+    end
+    try
+        if mnt_options.once then
+            run_once(mnt_options)
+        else
+            run_tui(mnt_options)
+        end
+    catch mnt_error of Error mnt_problem
+        say "Error: " + mnt_problem.message
+    end
+    if mnt_acquired is not nothing then
+        if mnt_acquired.acquired is yes then
+            BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
+        end
+    end
 end
