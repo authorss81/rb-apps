@@ -44,6 +44,10 @@ backup can be taken while writes continue.
   and backup CLI tests.
 - `tests/app-kv_slice3_test.rbl` (mirrored as `.rb`) - BOM/CRLF recovery,
   integrity checks, CLI completeness, lease behavior, and edge-case tests.
+- `tests/app-kv_slice3_hardening_test.rbl` (mirrored as `.rb`) - strict
+  compaction-epoch validation, internal temp-path alias protection,
+  snapshot/version bounds, WAL integrity edge cases, CLI argument coverage,
+  lease validation, and transaction write-set conflicts.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -234,10 +238,11 @@ record is one of:
 
 A batch is one WAL line, so a transaction is either completely present and valid
 or completely absent. Sequence numbers are contiguous from `1` in the current
-file. The optional `gen` field records the compaction epoch; replay keeps the
-largest value it sees, which lets a transaction detect that the WAL was
-compacted after it began. Compaction resets the sequence because it rewrites a
-self-contained snapshot as one batch record.
+file. The optional `gen` field records the compaction epoch; when present it
+must be a non-negative whole number, and replay keeps the largest value it sees,
+which lets a transaction detect that the WAL was compacted after it began.
+Compaction resets the sequence because it rewrites a self-contained snapshot as
+one batch record.
 
 ## MVCC and snapshots
 
@@ -286,8 +291,10 @@ store keeps the original version history, so historical snapshots and
 Both `backup` and `restore` compare lexically normalized paths and reject a
 backup path that aliases the live WAL, or a restore source that aliases the
 target, including `.`/`..` segments, duplicate separators, and trailing slashes.
-Canonical symlink and hardlink identity requires a core API (see ledger
-KV-004), so only lexical aliases are detected.
+They also reject paths that collide with the internal `.tmp`/`.compact` working
+files used by repair, compaction, backup, and restore, so a backup can never
+overwrite a pending store temp file. Canonical symlink and hardlink identity
+requires a core API (see ledger KV-004), so only lexical aliases are detected.
 
 ## Recovery and compaction
 
@@ -369,3 +376,12 @@ WAL reset conflict detection, cooperative lease acquisition/reentrancy/stale
 reclamation/session release, lease-protected CLI commands, BOM-tolerant backup
 reads, stricter manifest validation, and directory/missing-parent path failures
 without partial files.
+
+The Slice 3 hardening suite adds rejection of malformed compaction epochs
+(non-numeric, negative, fractional) while still accepting absent/null epochs,
+backup/restore collisions with internal `.tmp`/`.compact` working files, delete
+of missing keys, empty append suffixes, Unicode and spaced keys, snapshot and
+version clamping at zero and past the end, BOM-only and duplicate-sequence WALs,
+unsupported versions and zero sequences, read-only command argument coverage,
+malformed writer-lease payloads and paths, and write-set conflicts for delete
+and rename transactions.

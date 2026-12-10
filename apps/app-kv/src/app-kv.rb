@@ -329,6 +329,18 @@ module AppKv
         if floor(rv_record.seq) is not rv_record.seq then
             give back {ok: no, message: "record sequence must be a whole number"}
         end
+        set rv_gen to field_or(rv_record, "gen", nothing)
+        if rv_gen is not nothing then
+            if not is_number(rv_gen) then
+                give back {ok: no, message: "record compaction epoch must be a number"}
+            end
+            if rv_gen < 0 then
+                give back {ok: no, message: "record compaction epoch must not be negative"}
+            end
+            if floor(rv_gen) is not rv_gen then
+                give back {ok: no, message: "record compaction epoch must be a whole number"}
+            end
+        end
         if not is_text(rv_record.op) then
             give back {ok: no, message: "record has no operation"}
         end
@@ -1214,7 +1226,7 @@ module AppKv
         if trim(bk_path) is "" then
             give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Backup path must not be empty."}
         end
-        if paths_alias(bk_path, bk_state.path) or paths_alias(bk_path + ".tmp", bk_state.path) then
+        if paths_alias(bk_path, bk_state.path) or paths_alias(bk_path, bk_state.path + ".tmp") or paths_alias(bk_path, bk_state.path + ".compact") or paths_alias(bk_path + ".tmp", bk_state.path) or paths_alias(bk_path + ".tmp", bk_state.path + ".compact") then
             give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Backup path must differ from the live store path."}
         end
         set bk_body to ""
@@ -1350,7 +1362,7 @@ module AppKv
         if trim(rs_target) is "" then
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Restore target must not be empty."}
         end
-        if paths_alias(rs_path, rs_target) or paths_alias(rs_path, rs_target + ".tmp") then
+        if paths_alias(rs_path, rs_target) or paths_alias(rs_path, rs_target + ".tmp") or paths_alias(rs_path, rs_target + ".compact") or paths_alias(rs_target, rs_path + ".tmp") or paths_alias(rs_target, rs_path + ".compact") then
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Restore target must differ from the backup path."}
         end
         set rs_read to read_backup(rs_path)
@@ -1848,6 +1860,12 @@ module AppKv
         end
         if paths_alias(rcl_lock, rcl_path) then
             give back command_error("Lock path must differ from the store path.")
+        end
+        if length(rcl_arguments) > 0 then
+            set rcl_command to lowercase(rcl_arguments[0])
+            if rcl_command is "help" or rcl_command is "--help" or rcl_command is "-h" or rcl_command is "version" or rcl_command is "--version" or rcl_command is "-v" or rcl_command is "check" or rcl_command is "verify" or rcl_command is "lock-info" or rcl_command is "lock" or rcl_command is "backup-info" or rcl_command is "inspect-backup" then
+                give back run_command(rcl_path, rcl_arguments)
+            end
         end
         set rcl_pid to current_pid("/proc")
         if rcl_pid <= 0 then
