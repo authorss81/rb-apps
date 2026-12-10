@@ -1,0 +1,179 @@
+// app-lsp production-hardening regression tests.
+//
+// These cover the persistence of cooperative scheduler state (pending queue
+// entries and cancellation keys), request-form cancellation acknowledgements,
+// snapshot sanitisation, framing header edge cases, whole-word reference
+// boundaries, and CRLF-safe incremental edits.  Every temporary path lives
+// under tests/ and is removed so the suite stays deterministic.
+
+test "production snapshot preserves pending requests and cancellations"
+    import AppLsp
+    set p1_path to "tests/.app_lsp_production_pending.json"
+    set p1_backup to p1_path + ".bak"
+    for each p1_cleanup in [p1_path, p1_backup]
+        if files.exists(p1_cleanup) then
+            files.delete(p1_cleanup)
+        end
+    end
+    set p1_state to AppLsp.new_state(0)
+    set p1_first to AppLsp.queue_request(p1_state, {jsonrpc: "2.0", id: "queued", method: "workspace/symbol", params: {query: ""}})
+    expect p1_first.ok to be yes
+    set p1_second to AppLsp.queue_request(p1_first.state, {jsonrpc: "2.0", id: 42, method: "textDocument/documentSymbol", params: {textDocument: {uri: "file:///absent.rb"}}})
+    expect p1_second.ok to be yes
+    set p1_cancelled to AppLsp.cancel_request(p1_second.state, "queued")
+    expect p1_cancelled.ok to be yes
+    set p1_saved to AppLsp.save_state(p1_path, p1_cancelled.state)
+    expect p1_saved.ok to be yes
+    set p1_loaded to AppLsp.load_state(p1_path)
+    expect p1_loaded.ok to be yes
+    expect p1_loaded.recovered to be no
+    expect length(p1_loaded.state.pending) to be 2
+    expect p1_loaded.state.pending[0].id to be "queued"
+    expect p1_loaded.state.pending[0].id_key to be "string:queued"
+    expect p1_loaded.state.pending[0].seq to be 0
+    expect p1_loaded.state.pending[1].id to be 42
+    expect p1_loaded.state.pending[1].id_key to be "number:42"
+    expect p1_loaded.state.pending[1].seq to be 1
+    expect length(p1_loaded.state.cancelled) to be 1
+    expect p1_loaded.state.cancelled[0] to be "string:queued"
+    set p1_drained to AppLsp.drain_queue(p1_loaded.state, 0)
+    expect p1_drained.processed to be 2
+    expect length(p1_drained.messages) to be 2
+    expect p1_drained.messages[0].id to be "queued"
+    expect p1_drained.messages[0].error.code to be -32800
+    expect p1_drained.messages[1].id to be 42
+    expect p1_drained.state.pending to be []
+    expect p1_drained.state.cancelled to be []
+    for each p1_cleanup in [p1_path, p1_backup]
+        if files.exists(p1_cleanup) then
+            files.delete(p1_cleanup)
+        end
+    end
+end
+
+test "production state_info reports queue and cancellation counts"
+    import AppLsp
+    set p2_path to "tests/.app_lsp_production_info.json"
+    set p2_backup to p2_path + ".bak"
+    for each p2_cleanup in [p2_path, p2_backup]
+        if files.exists(p2_cleanup) then
+            files.delete(p2_cleanup)
+        end
+    end
+    set p2_state to AppLsp.new_state(0)
+    set p2_queued to AppLsp.queue_request(p2_state, {jsonrpc: "2.0", id: 7, method: "workspace/symbol", params: {query: ""}})
+    set p2_cancelled to AppLsp.cancel_request(p2_queued.state, 7)
+    set p2_saved to AppLsp.save_state(p2_path, p2_cancelled.state)
+    expect p2_saved.ok to be yes
+    set p2_info to AppLsp.state_info(p2_path)
+    expect p2_info.ok to be yes
+    expect p2_info.documents to be 0
+    expect p2_info.pending to be 1
+    expect p2_info.cancelled to be 1
+    set p2_cli to AppLsp.run_command(["--state-info", "--state", p2_path])
+    expect p2_cli.ok to be yes
+    set p2_summary to json.parse(p2_cli.output)
+    expect p2_summary.pending to be 1
+    expect p2_summary.cancelled to be 1
+    for each p2_cleanup in [p2_path, p2_backup]
+        if files.exists(p2_cleanup) then
+            files.delete(p2_cleanup)
+        end
+    end
+end
+
+test "production cancel request id receives a jsonrpc response"
+    import AppLsp
+    set p3_state to AppLsp.new_state(0)
+    set p3_request to {jsonrpc: "2.0", id: 77, method: "$/cancelRequest", params: {id: 5}}
+    set p3_result to AppLsp.serve_stream(p3_state, AppLsp.frame_message(p3_request))
+    expect length(p3_result.messages) to be 1
+    expect p3_result.messages[0].id to be 77
+    expect p3_result.messages[0].result to be nothing
+    expect AppLsp.hrecord_get(p3_result.messages[0], "error", nothing) to be nothing
+    expect length(p3_result.state.cancelled) to be 1
+    expect p3_result.state.cancelled[0] to be "number:5"
+    expect p3_result.state.stats.cancellations to be 1
+    expect p3_result.state.stats.requests to be 1
+    expect p3_result.state.received to be 1
+end
+
+test "production persisted queue entries are sanitized"
+    import AppLsp
+    set p4_path to "tests/.app_lsp_production_sanitize.json"
+    set p4_backup to p4_path + ".bak"
+    for each p4_cleanup in [p4_path, p4_backup]
+        if files.exists(p4_cleanup) then
+            files.delete(p4_cleanup)
+        end
+    end
+    set p4_pending to [{id: "keep", id_key: "number:999", method: "workspace/symbol", params: {query: ""}, seq: 88}, {id: "keep", method: "workspace/symbol"}, {id: yes, method: "workspace/symbol"}, "not a record", {method: "workspace/symbol"}]
+    set p4_body_record to {documents: [], initialized: no, shutdown: no, received: 0, pending: p4_pending, cancelled: ["number:1", 5, "number:1", "string:abc"], stats: {requests: 0, notifications: 0, errors: 0, cancellations: 0, persisted: 0, recovered: 0, rejected: 0, restarted: 0}}
+    set p4_body to json.stringify(p4_body_record)
+    set p4_envelope to {format: "app-lsp-state", version: 1, server: "app-lsp", server_version: "0.1.0", saved_at: 0, checksum: hash_sha256(p4_body), body: p4_body}
+    files.write(p4_path, json.stringify(p4_envelope))
+    set p4_loaded to AppLsp.load_state(p4_path)
+    expect p4_loaded.ok to be yes
+    expect length(p4_loaded.state.pending) to be 1
+    expect p4_loaded.state.pending[0].id to be "keep"
+    expect p4_loaded.state.pending[0].id_key to be "string:keep"
+    expect p4_loaded.state.pending[0].seq to be 0
+    expect length(p4_loaded.state.cancelled) to be 2
+    expect p4_loaded.state.cancelled[0] to be "number:1"
+    expect p4_loaded.state.cancelled[1] to be "string:abc"
+    for each p4_cleanup in [p4_path, p4_backup]
+        if files.exists(p4_cleanup) then
+            files.delete(p4_cleanup)
+        end
+    end
+end
+
+test "production framing accepts header case spacing and separators"
+    import AppLsp
+    set p5_lower to "content-length: 2\r\n\r\n{}"
+    expect AppLsp.parse_frames(p5_lower) to be ["{}"]
+    set p5_spaced to "Content-Length : 2\n\n{}"
+    expect AppLsp.parse_frames(p5_spaced) to be ["{}"]
+    expect AppLsp.parse_content_length(["Content-Length: 2", "content-length: 2"]) to be 2
+    expect AppLsp.parse_content_length(["Content-Length: 2", "Content-Length: 3"]) to be nothing
+    expect AppLsp.parse_content_length(["Content-Length: -1"]) to be nothing
+    expect AppLsp.parse_content_length(["Content-Length: +2"]) to be nothing
+    expect AppLsp.parse_content_length(["Content-Length: 2.5"]) to be nothing
+    set p5_mixed to AppLsp.frame_message({id: 1}) + "\n\n" + AppLsp.frame_message({id: 2})
+    set p5_parsed to AppLsp.parse_frames(p5_mixed)
+    expect length(p5_parsed) to be 2
+    expect json.parse(p5_parsed[0]).id to be 1
+    expect json.parse(p5_parsed[1]).id to be 2
+    set p5_report to AppLsp.parse_frames_report(p5_mixed, 8388608)
+    expect length(p5_report.bodies) to be 2
+    expect length(p5_report.errors) to be 0
+    set p5_dup_ok to "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+    expect AppLsp.parse_frames(p5_dup_ok) to be ["{}"]
+    set p5_dup_bad to "Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}"
+    expect AppLsp.parse_frames(p5_dup_bad) to be []
+end
+
+test "production references ignore substrings strings and comments"
+    import AppLsp
+    set p6_source to "module Demo\n    to greet()\n    end\n    to greet_all()\n        give back greet_all\n    end\n    to run()\n        say \"greet\" // greet\n        give back greet()\n    end\nend\n"
+    set p6_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///production-refs.rb", version: 1, text: p6_source}}}
+    set p6_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(p6_open))
+    set p6_all to AppLsp.references_result(p6_opened.state, {textDocument: {uri: "file:///production-refs.rb"}, position: {line: 1, character: 8}})
+    expect length(p6_all) to be 2
+    expect p6_all[0].range.start.line to be 1
+    expect p6_all[1].range.start.line to be 8
+    set p6_uses to AppLsp.references_result(p6_opened.state, {textDocument: {uri: "file:///production-refs.rb"}, position: {line: 1, character: 8}, context: {includeDeclaration: no}})
+    expect length(p6_uses) to be 1
+    expect p6_uses[0].range.start.line to be 8
+end
+
+test "production apply_edit preserves crlf line endings"
+    import AppLsp
+    set p7_text to "a\r\nb\r\nc\r\n"
+    set p7_replace to json.parse("{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}}")
+    expect AppLsp.apply_edit(p7_text, p7_replace, "X") to be "a\r\nX\r\nc\r\n"
+    set p7_insert to json.parse("{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":0}}")
+    expect AppLsp.apply_edit(p7_text, p7_insert, "!") to be "a\r\nb\r\n!c\r\n"
+    expect AppLsp.offset_for_position(p7_text, 1, 0) to be 3
+    expect AppLsp.offset_for_position(p7_text, 2, 0) to be 6
+end

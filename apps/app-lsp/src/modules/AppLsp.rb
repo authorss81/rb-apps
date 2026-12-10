@@ -759,6 +759,16 @@ module AppLsp
         give back hstate_ensure(hsc_state)
     end
 
+    // Record that a persisted snapshot has been adopted by a fresh process.
+    // Daemon and replay restore paths call this so the `restarted` counter is
+    // accurate even though ordinary loads (for example `--state-info`) do not
+    // imply a restart.
+    to mark_restarted(rst_state)
+        set rst_next to hstate_clone(rst_state)
+        set rst_next.stats to hstats_bump(rst_next.stats, "restarted", 1)
+        give back rst_next
+    end
+
     to hid_key(hik_id)
         if hik_id is nothing then
             give back "nothing"
@@ -972,7 +982,6 @@ module AppLsp
         set opd_entry to {uri: opd_document.uri, text: opd_text, version: opd_version, language_id: opd_language}
         set opd_next to hstate_clone(opd_state)
         set opd_next.documents to put_document(opd_next.documents, opd_entry)
-        set opd_next.received to opd_next.received + 1
         give back {ok: yes, state: opd_next, notification: publish_notification(opd_document.uri, diagnostics_for(opd_text), opd_version)}
     end
 
@@ -996,7 +1005,6 @@ module AppLsp
         if is_number(chd_incoming_version) and is_number(chd_existing_version) then
             if chd_incoming_version < chd_existing_version then
                 set chd_stale_next to hstate_clone(chd_state)
-                set chd_stale_next.received to chd_stale_next.received + 1
                 give back {ok: yes, state: chd_stale_next, notification: publish_notification(chd_document.uri, diagnostics_for(chd_existing.text), chd_existing_version), stale: yes}
             end
         end
@@ -1021,7 +1029,6 @@ module AppLsp
         set chd_entry to {uri: chd_document.uri, text: chd_text, version: chd_version, language_id: chd_existing.language_id}
         set chd_next to hstate_clone(chd_state)
         set chd_next.documents to put_document(chd_next.documents, chd_entry)
-        set chd_next.received to chd_next.received + 1
         give back {ok: yes, state: chd_next, notification: publish_notification(chd_document.uri, diagnostics_for(chd_text), chd_version)}
     end
 
@@ -1051,7 +1058,6 @@ module AppLsp
         set svd_entry to {uri: svd_document.uri, text: svd_text, version: svd_version, language_id: svd_existing.language_id}
         set svd_next to hstate_clone(svd_state)
         set svd_next.documents to put_document(svd_next.documents, svd_entry)
-        set svd_next.received to svd_next.received + 1
         give back {ok: yes, state: svd_next, notification: publish_notification(svd_document.uri, diagnostics_for(svd_text), svd_version)}
     end
 
@@ -1068,7 +1074,6 @@ module AppLsp
         end
         set cld_next to hstate_clone(cld_state)
         set cld_next.documents to remove_document(cld_next.documents, cld_document.uri)
-        set cld_next.received to cld_next.received + 1
         give back {ok: yes, state: cld_next, notification: publish_notification(cld_document.uri, [], nothing)}
     end
 
@@ -1194,7 +1199,7 @@ module AppLsp
 
     to hstate_payload(hsp_state)
         set hsp_next to hstate_ensure(hsp_state)
-        give back {documents: hsp_next.documents, initialized: hsp_next.initialized, shutdown: hsp_next.shutdown, received: hsp_next.received, stats: hsp_next.stats}
+        give back {documents: hsp_next.documents, initialized: hsp_next.initialized, shutdown: hsp_next.shutdown, received: hsp_next.received, pending: hsp_next.pending, cancelled: hsp_next.cancelled, stats: hsp_next.stats}
     end
 
     to hstate_payload_text(hpt_state)
@@ -1213,6 +1218,62 @@ module AppLsp
 
     to hstate_text(hst_state)
         give back json.stringify(hstate_snapshot(hst_state)) + "\n"
+    end
+
+    // Persisted cancellation keys are plain strings such as "number:7" or
+    // "string:abc".  Only text entries are meaningful; duplicates and foreign
+    // value types are dropped so a hand-edited snapshot cannot poison dispatch.
+    to hstate_restore_cancelled(hrc_items)
+        set hrc_result to []
+        if not is_list(hrc_items) then
+            give back hrc_result
+        end
+        for each hrc_item in hrc_items
+            if is_text(hrc_item) then
+                set hrc_found to no
+                for each hrc_existing in hrc_result
+                    if hrc_existing is hrc_item then
+                        set hrc_found to yes
+                    end
+                end
+                if hrc_found is no then
+                    set hrc_result to push(hrc_result, hrc_item)
+                end
+            end
+        end
+        give back hrc_result
+    end
+
+    // Rebuild queued requests from a snapshot.  The id key and sequence number
+    // are recomputed instead of trusted, invalid entries are ignored, duplicate
+    // ids are collapsed, and the existing queue bound is enforced.
+    to hstate_restore_pending(hpx_items)
+        set hpx_result to []
+        if not is_list(hpx_items) then
+            give back hpx_result
+        end
+        for each hpx_item in hpx_items
+            if length(hpx_result) >= MAX_PENDING_REQUESTS then
+                break
+            end
+            if is_record(hpx_item) then
+                set hpx_id to hrecord_get(hpx_item, "id", nothing)
+                set hpx_method to hrecord_get(hpx_item, "method", nothing)
+                if hvalid_id(hpx_id) is yes and is_text(hpx_method) then
+                    set hpx_key to hid_key(hpx_id)
+                    set hpx_duplicate to no
+                    for each hpx_existing in hpx_result
+                        if hrecord_get(hpx_existing, "id_key", "") is hpx_key then
+                            set hpx_duplicate to yes
+                        end
+                    end
+                    if hpx_duplicate is no then
+                        set hpx_result to push(hpx_result, {id: hpx_id, id_key: hpx_key, method: hpx_method, params: hrecord_get(hpx_item, "params", nothing), seq: length(hpx_result)})
+                    end
+                end
+            end
+        end
+        give back hpx_result
     end
 
     to hstate_restore_payload(hrp_payload)
@@ -1247,6 +1308,8 @@ module AppLsp
             set hrp_state.received to hrp_received
         end
         set hrp_state.stats to hstats_ensure(hrecord_get(hrp_payload, "stats", nothing))
+        set hrp_state.pending to hstate_restore_pending(hrecord_get(hrp_payload, "pending", []))
+        set hrp_state.cancelled to hstate_restore_cancelled(hrecord_get(hrp_payload, "cancelled", []))
         give back hrp_state
     end
 
@@ -1372,9 +1435,9 @@ module AppLsp
     to state_info(sta_path)
         set sta_loaded to hstate_load(sta_path)
         if sta_loaded.ok is no then
-            give back {ok: no, path: sta_path, documents: 0, received: 0, initialized: no, shutdown: no, recovered: no, stats: hstats_ensure(nothing), message: sta_loaded.message}
+            give back {ok: no, path: sta_path, documents: 0, pending: 0, cancelled: 0, received: 0, initialized: no, shutdown: no, recovered: no, stats: hstats_ensure(nothing), message: sta_loaded.message}
         end
-        give back {ok: yes, path: sta_path, documents: length(sta_loaded.state.documents), received: sta_loaded.state.received, initialized: sta_loaded.state.initialized, shutdown: sta_loaded.state.shutdown, recovered: sta_loaded.recovered, checksum: sta_loaded.checksum, stats: sta_loaded.state.stats, message: sta_loaded.message}
+        give back {ok: yes, path: sta_path, documents: length(sta_loaded.state.documents), pending: length(sta_loaded.state.pending), cancelled: length(sta_loaded.state.cancelled), received: sta_loaded.state.received, initialized: sta_loaded.state.initialized, shutdown: sta_loaded.state.shutdown, recovered: sta_loaded.recovered, checksum: sta_loaded.checksum, stats: sta_loaded.state.stats, message: sta_loaded.message}
     end
 
     // Optimistic concurrency for snapshots: a caller reads a checksum, then
@@ -1926,6 +1989,9 @@ module AppLsp
             if hrq_cancel_id is not nothing and hvalid_id(hrq_cancel_id) is yes then
                 set hrq_next to hcancelled_add(hrq_next, hrq_cancel_id)
             end
+            if hrq_is_request then
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, nothing))
+            end
         else if hrq_method is "workspace/didChangeConfiguration" then
             set hrq_next.initialized to hrq_state.initialized
         else if hrq_method is "workspace/didChangeWatchedFiles" then
@@ -1943,6 +2009,9 @@ module AppLsp
             end
         end
 
+        // `received` counts each dispatched message exactly once.  Document
+        // helpers intentionally avoid bumping it so open/change/save/close do
+        // not double-count a single notification.
         set hrq_next.received to hrq_next.received + 1
         if hrq_is_request then
             set hrq_next.stats to hstats_bump(hrq_next.stats, "requests", 1)
@@ -2039,6 +2108,7 @@ module AppLsp
         end
         set ssh_exit to no
         set ssh_persisted to 0
+        set ssh_processed to 0
         set ssh_persist_error to ""
         set ssh_path to hrecord_get(ssh_options, "state_path", nothing)
         set ssh_persist to no
@@ -2050,6 +2120,7 @@ module AppLsp
         for each ssh_body in ssh_report.bodies
             set ssh_result to handle_body(ssh_next, ssh_body)
             set ssh_next to ssh_result.state
+            set ssh_processed to ssh_processed + 1
             for each ssh_message in ssh_result.messages
                 set ssh_messages to push(ssh_messages, ssh_message)
             end
@@ -2067,7 +2138,7 @@ module AppLsp
                 set ssh_exit to yes
             end
         end
-        give back {state: ssh_next, messages: ssh_messages, errors: ssh_errors, exit: ssh_exit, output: render_messages(ssh_messages), persisted: ssh_persisted, persist_error: ssh_persist_error}
+        give back {state: ssh_next, messages: ssh_messages, errors: ssh_errors, exit: ssh_exit, output: render_messages(ssh_messages), persisted: ssh_persisted, processed: ssh_processed, persist_error: ssh_persist_error}
     end
 
     to serve_stream_scheduled(sss_state, sss_text, sss_options)
@@ -2244,7 +2315,7 @@ module AppLsp
     // ---- command line -------------------------------------------------------
 
     to help_text(hlt_placeholder)
-        give back "app-lsp - stdio JSON-RPC language server for Redblue\n\nUsage:\n  rb run src/app-lsp.rbl                 run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rbl --stdio         run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rbl --check FILE    print diagnostics for a file as JSON\n  rb run src/app-lsp.rbl --outline FILE  print the document outline as JSON\n  rb run src/app-lsp.rbl --serve FILE    replay framed messages from FILE\n  rb run src/app-lsp.rbl --state FILE    persist server state to FILE\n  rb run src/app-lsp.rbl --restore       restore --state before serving\n  rb run src/app-lsp.rbl --state-info    print persisted state metadata\n  rb run src/app-lsp.rbl --recover       restore state from its backup copy\n  rb run src/app-lsp.rbl --schedule      drain requests with cancellation\n  rb run src/app-lsp.rbl --max-frame-bytes N\n                                         reject frames larger than N bytes\n  rb run src/app-lsp.rbl --no-persist    disable state writes for this run\n  rb run src/app-lsp.rbl --verbose       print extra diagnostics to stderr\n  rb run src/app-lsp.rbl --quiet         suppress non-error output\n  rb run src/app-lsp.rbl --help          show this help\n  rb run src/app-lsp.rbl --version       show the server version\n\nEach frame is a Content-Length header, a blank line, and a JSON body.  The\nRedblue standard library reads stdin by line, so the live daemon expects a\nnewline after every frame body."
+        give back "app-lsp - stdio JSON-RPC language server for Redblue\n\nUsage:\n  rb run src/app-lsp.rbl                 run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rbl --stdio         run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rbl --check FILE    print diagnostics for a file as JSON\n  rb run src/app-lsp.rbl --outline FILE  print the document outline as JSON\n  rb run src/app-lsp.rbl --serve FILE    replay framed messages from FILE\n  rb run src/app-lsp.rbl --frame-report FILE\n                                         report decoded frame count and framing faults\n  rb run src/app-lsp.rbl --state FILE    persist server state to FILE\n  rb run src/app-lsp.rbl --restore       restore --state before serving\n  rb run src/app-lsp.rbl --state-info    print persisted state metadata\n  rb run src/app-lsp.rbl --recover       restore state from its backup copy\n  rb run src/app-lsp.rbl --schedule      drain requests with cancellation\n  rb run src/app-lsp.rbl --max-frame-bytes N\n                                         reject frames larger than N bytes\n  rb run src/app-lsp.rbl --no-persist    disable state writes for this run\n  rb run src/app-lsp.rbl --verbose       print extra diagnostics to stderr\n  rb run src/app-lsp.rbl --quiet         suppress non-error output\n  rb run src/app-lsp.rbl --help          show this help\n  rb run src/app-lsp.rbl --version       show the server version\n\nEach frame is a Content-Length header, a blank line, and a JSON body.  The\nRedblue standard library reads stdin by line, so the live daemon expects a\nnewline after every frame body."
     end
 
     to hparse_cli_number(hcn_raw)
@@ -2317,7 +2388,7 @@ module AppLsp
                 set par_options.command to "recover"
             else if par_literal is no and par_arg is "--state-info" then
                 set par_options.command to "state-info"
-            else if par_literal is no and (par_arg is "--check" or par_arg is "--outline" or par_arg is "--serve") then
+            else if par_literal is no and (par_arg is "--check" or par_arg is "--outline" or par_arg is "--serve" or par_arg is "--frame-report") then
                 set par_options.command to text.slice(par_arg, 2, length(par_arg) - 2)
                 if par_index + 1 < length(par_args) then
                     if par_args[par_index + 1] is "--" then
@@ -2353,6 +2424,19 @@ module AppLsp
                     set par_options.errors to push(par_options.errors, "--state needs a file path.")
                 else
                     set par_options.state_path to par_state_value
+                end
+            else if par_literal is no and (starts_with(par_arg, "--check=") or starts_with(par_arg, "--outline=") or starts_with(par_arg, "--serve=") or starts_with(par_arg, "--frame-report=")) then
+                // Inline form: --check=FILE, --outline=FILE, --serve=FILE,
+                // --frame-report=FILE.  The value after '=' is treated as a
+                // literal path even when it begins with a dash.
+                set par_equals to text.index_of(par_arg, "=")
+                set par_command_name to text.slice(par_arg, 2, par_equals - 2)
+                set par_command_value to text.slice(par_arg, par_equals + 1, length(par_arg) - par_equals - 1)
+                if trim(par_command_value) is "" then
+                    set par_options.errors to push(par_options.errors, "--" + par_command_name + " needs a file path.")
+                else
+                    set par_options.command to par_command_name
+                    set par_options.file to par_command_value
                 end
             else if par_literal is no and par_arg is "--max-frame-bytes" then
                 if par_index + 1 < length(par_args) then
@@ -2434,6 +2518,18 @@ module AppLsp
             end
             give back hrun_result(yes, json.stringify(outline_for(rcm_read.text)), "", rcm_parsed, nothing)
         end
+        if rcm_parsed.command is "frame-report" then
+            if rcm_parsed.file is nothing then
+                give back hrun_result(no, "", "--frame-report needs a file path.", rcm_parsed, nothing)
+            end
+            set rcm_read to hread_text(rcm_parsed.file)
+            if rcm_read.ok is no then
+                give back hrun_result(no, "", "cannot read " + rcm_parsed.file + ": " + rcm_read.message, rcm_parsed, nothing)
+            end
+            set rcm_report to parse_frames_report(rcm_read.text, rcm_parsed.max_frame_bytes)
+            set rcm_summary to {ok: yes, frames: length(rcm_report.bodies), errors: rcm_report.errors}
+            give back hrun_result(yes, json.stringify(rcm_summary), "", rcm_parsed, nothing)
+        end
         if rcm_parsed.command is "state-info" then
             if rcm_parsed.state_path is nothing then
                 give back hrun_result(no, "", "--state-info needs --state FILE.", rcm_parsed, nothing)
@@ -2476,7 +2572,7 @@ module AppLsp
                 if rcm_loaded.ok is no then
                     give back hrun_result(no, "", rcm_loaded.message, rcm_parsed, nothing)
                 end
-                set rcm_state to rcm_loaded.state
+                set rcm_state to mark_restarted(rcm_loaded.state)
             end
             set rcm_state_path to rcm_parsed.state_path
             if rcm_parsed.no_persist is yes then
@@ -2511,7 +2607,7 @@ module AppLsp
         if hrecord_get(rso_options, "restore", no) is yes and is_text(rso_state_path) then
             set rso_loaded to load_state(rso_state_path)
             if rso_loaded.ok is yes then
-                set rso_state to rso_loaded.state
+                set rso_state to mark_restarted(rso_loaded.state)
             else
                 console.error("Error: " + rso_loaded.message)
             end

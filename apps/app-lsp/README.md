@@ -41,10 +41,15 @@ request queue, definition/completion navigation, and a complete CLI.
   invalid `Content-Length`, oversized frames, and truncated bodies, and that
   resynchronizes to the next frame when a header is malformed.
 - A bounded, duplicate-rejecting request queue, `$/cancelRequest` tracking, and
-  deterministic cancellation-aware scheduled streaming.
+  deterministic cancellation-aware scheduled streaming. Pending queue entries
+  and cancellation keys are persisted in state snapshots and sanitized on
+  load, so a restarted server can resume or cancel queued requests.
 - Incremental counters for requests, notifications, errors, cancellations,
   persisted snapshots, recovered snapshots, rejected queue entries, and
-  restarts.
+  restarts. Every dispatched message increments `received` exactly once, and
+  adopting a persisted snapshot on `--restore` bumps the `restarted` counter.
+- A `--frame-report FILE` diagnostic command and inline `--option=value` forms
+  (`--check=`, `--outline=`, `--serve=`, `--frame-report=`) for scripting.
 - Strict JSON-RPC envelope checks: non-`2.0` versions, invalid ids, and
   non-object/non-array params are rejected with standard error codes before
   they reach a handler.
@@ -64,6 +69,11 @@ request queue, definition/completion navigation, and a complete CLI.
 - `tests/app-lsp_test.rbl` - Slice 2 hardening and edge-case tests.
 - `tests/app-lsp_edge_test.rbl` - UTF-8, lifecycle, highlight, concurrency, and
   CLI regression tests.
+- `tests/app-lsp_hardening_test.rbl` - receipt/restart accounting, inline CLI
+  forms, frame-report faults, processed counts, and recovery counter tests.
+- `tests/app-lsp_production_test.rbl` - persisted queue/cancellation state,
+  request-form cancel acknowledgements, snapshot sanitisation, framing header
+  edge cases, reference word boundaries, and CRLF-safe edits.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -75,6 +85,7 @@ rb run src/app-lsp.rbl --stdio
 rb run src/app-lsp.rbl --check path/to/file.rb
 rb run src/app-lsp.rbl --outline path/to/file.rb
 rb run src/app-lsp.rbl --serve path/to/frames.txt --state .app-lsp.state
+rb run src/app-lsp.rbl --frame-report path/to/frames.txt
 rb run src/app-lsp.rbl --state .app-lsp.state --restore
 rb run src/app-lsp.rbl --state-info --state .app-lsp.state
 rb run src/app-lsp.rbl --recover --state .app-lsp.state
@@ -85,7 +96,11 @@ rb run src/app-lsp.rbl --version
 `--stdio` starts the language server. With no arguments the program also starts
 the stdio daemon. `--check` prints a JSON array of diagnostics. `--outline`
 prints a JSON array of document symbols. `--serve FILE` replays a file of
-framed messages without reading stdin. `--state FILE` persists an atomic,
+framed messages without reading stdin. `--frame-report FILE` prints a JSON
+summary of the decoded frame count and any framing faults without executing any
+message, and
+the `--check=FILE`, `--outline=FILE`, `--serve=FILE`, `--frame-report=FILE`
+inline forms accept a literal path after `=`. `--state FILE` persists an atomic,
 checksummed snapshot after each processed message, and `--restore` loads it
 before serving. `--state-info` prints snapshot metadata and `--recover`
 restores a corrupt primary from its `.bak` copy. `--schedule` enables the
@@ -193,6 +208,7 @@ Important functions:
 | `save_state(path, state)` | atomic checksummed snapshot |
 | `load_state(path)` | load a snapshot, recovering from `.bak` |
 | `state_info(path)` | compact snapshot metadata |
+| `mark_restarted(state)` | increment the `restarted` counter for a fresh process |
 | `definition_result(state, params)` | LSP definition locations |
 | `references_result(state, params)` | LSP reference locations across open documents |
 | `document_highlight_result(state, params)` | whole-word highlights in one document |
@@ -241,7 +257,10 @@ errors, shutdown/exit, CLI help text, state round-trips, backup recovery,
 checksum rejection, frame fault classification, cancellation scheduling,
 request queueing, definition/references/completion, document highlights,
 workspace symbol locations, stale-version edit protection,
-optimistic-concurrency saves, and CLI replay. It
+optimistic-concurrency saves, CLI replay, exactly-once receipt accounting,
+persisted restart counters, persisted queue/cancellation state, inline
+`--option=value` parsing, `--frame-report` fault summaries, and
+hardened-stream processed counts. It
 also checks missing primary recovery, malformed persisted documents and counter
 types, malformed-value guards across every public helper, strict JSON-RPC
 version/id/params validation, and CLI option containers with wrong types.

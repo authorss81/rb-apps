@@ -91,3 +91,53 @@ cap as state loads before replacing the primary or backup snapshot.
 - No new core APIs were required and no new `[BLOCKED_BY_CORE]` items were
   added. Verification: `rb test` passes 56 tests across both test files;
   `ops-core/verify.sh app-lsp target-repo` exits 0 (2 test files).
+
+## Slice 2 hardening follow-up (auto-remediated run)
+
+- Verified the existing server, persistence, scheduler, and CLI with
+  `ops-core/verify.sh app-lsp`; all previously shipped files and tests were
+  preserved and continued to pass.
+- Fixed a double-counting defect in the `received` counter: `open_document`,
+  `change_document`, `save_document`, and `close_document` each incremented it
+  and then `handle_request` incremented it again, so one `didOpen`/`didChange`/
+  `didSave`/`didClose` notification counted as two receipts. Dispatch now owns
+  the counter and every handled message increments it exactly once, including
+  stale edits and ignored notifications.
+- Implemented the previously documented-but-dead `restarted` counter. The new
+  `mark_restarted(state)` helper bumps it, and the daemon `--restore` and CLI
+  `--serve --restore` paths adopt a snapshot through it. Diagnostics such as
+  `--state-info` still load snapshots without pretending a restart occurred.
+- Completed the CLI surface with inline `--option=value` forms for
+  `--check=`, `--outline=`, `--serve=`, and `--frame-report=`, and added the
+  `--frame-report FILE` command, which prints a JSON summary of decoded frame
+  counts and framing faults (missing headers, oversized frames, truncated
+  bodies) without executing any message.
+- Added `processed` to the hardened stream result so callers can distinguish
+  successfully decoded/handled frames from rejected ones.
+- Added `tests/app-lsp_hardening_test.rbl` covering exactly-once receipt
+  accounting, restart counter persistence, CLI restore counter bumps, inline
+  CLI values, frame-report fault classification/resynchronization, hardened
+  stream processed counts, and recovery counter semantics.
+- No new core APIs were required and no new `[BLOCKED_BY_CORE]` items were
+  added; this slice inherits LSP-001 through LSP-010. Verification:
+  `ops-core/verify.sh app-lsp` exits 0 (4 test files).
+
+## Persistence and concurrency completion (this run)
+
+- Extended state snapshots to include the cooperative scheduler's `pending`
+  queue and `cancelled` id keys. Loading recomputes id keys and sequence
+  numbers, drops non-record entries, invalid ids, duplicates, and the existing
+  256-entry bound is enforced, so hand-edited or stale snapshots cannot poison
+  dispatch. Cancellation keys are filtered to unique text values.
+- `state_info` and `--state-info` now report persisted `pending` and
+  `cancelled` counts so operators can inspect recovered scheduler state.
+- A request-form `$/cancelRequest` (with an id) now receives a standard JSON-RPC
+  `null` result instead of silently producing no response.
+- Added `tests/app-lsp_production_test.rbl` covering queue/cancellation
+  round-trips and drain after restart, `--state-info` queue counts, cancel
+  request acknowledgements, persisted-entry sanitisation, framing header case
+  and separator edge cases, whole-word reference boundaries, and CRLF-safe
+  incremental edits.
+- No new core APIs were required; the new snapshot fields inherit LSP-003,
+  LSP-004, and LSP-008. Verification: `rb test` passes 93 tests across five
+  test files and `ops-core/verify.sh app-lsp target-repo` exits 0.

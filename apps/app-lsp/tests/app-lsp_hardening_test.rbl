@@ -1,0 +1,232 @@
+// app-lsp Slice 2 hardening regression tests (this run).
+//
+// These tests lock down behaviour added on top of the existing suites:
+// exactly-once receipt accounting, the persisted `restarted` counter, inline
+// `--option=value` CLI forms, a `--frame-report` diagnostic command, hardened
+// stream processed counts, and recovery counter semantics.  Every temporary
+// path lives under tests/ and is removed so the suite is deterministic.
+
+test "hardening dispatches each received message exactly once"
+    import AppLsp
+    set h1_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///h1.rb", version: 1, text: "module H1\nend\n"}}}
+    set h1_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(h1_open))
+    expect h1_opened.state.received to be 1
+    expect h1_opened.state.stats.notifications to be 1
+
+    set h1_change to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: "file:///h1.rb", version: 2}, contentChanges: [{text: "module H1x\nend\n"}]}}
+    set h1_changed to AppLsp.serve_stream(h1_opened.state, AppLsp.frame_message(h1_change))
+    expect h1_changed.state.received to be 2
+    expect h1_changed.state.stats.notifications to be 2
+
+    set h1_stale to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: "file:///h1.rb", version: 1}, contentChanges: [{text: "module Stale\nend\n"}]}}
+    set h1_stale_result to AppLsp.serve_stream(h1_changed.state, AppLsp.frame_message(h1_stale))
+    expect h1_stale_result.state.received to be 3
+    expect h1_stale_result.state.documents[0].text to be "module H1x\nend\n"
+
+    set h1_save to {jsonrpc: "2.0", method: "textDocument/didSave", params: {textDocument: {uri: "file:///h1.rb", version: 2}, text: "module H1save\nend\n"}}
+    set h1_saved to AppLsp.serve_stream(h1_stale_result.state, AppLsp.frame_message(h1_save))
+    expect h1_saved.state.received to be 4
+    expect h1_saved.state.stats.notifications to be 4
+
+    set h1_close to {jsonrpc: "2.0", method: "textDocument/didClose", params: {textDocument: {uri: "file:///h1.rb"}}}
+    set h1_closed to AppLsp.serve_stream(h1_saved.state, AppLsp.frame_message(h1_close))
+    expect h1_closed.state.received to be 5
+    expect h1_closed.state.stats.notifications to be 5
+    expect length(h1_closed.state.documents) to be 0
+
+    set h1_init to {jsonrpc: "2.0", id: 1, method: "initialize", params: {}}
+    set h1_initialized to AppLsp.serve_stream(h1_closed.state, AppLsp.frame_message(h1_init))
+    expect h1_initialized.state.received to be 6
+    expect h1_initialized.state.stats.requests to be 1
+
+    set h1_unknown_change to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: "file:///absent.rb", version: 1}, contentChanges: [{text: "x"}]}}
+    set h1_unknown_result to AppLsp.serve_stream(h1_initialized.state, AppLsp.frame_message(h1_unknown_change))
+    expect h1_unknown_result.state.received to be 7
+end
+
+test "hardening mark_restarted tracks restarts across save and load"
+    import AppLsp
+    set h2_path to "tests/.app_lsp_h2_restart.json"
+    set h2_backup to h2_path + ".bak"
+    for each h2_cleanup in [h2_path, h2_backup]
+        if files.exists(h2_cleanup) then
+            files.delete(h2_cleanup)
+        end
+    end
+    set h2_state to AppLsp.new_state(0)
+    expect h2_state.stats.restarted to be 0
+    set h2_once to AppLsp.mark_restarted(h2_state)
+    expect h2_once.stats.restarted to be 1
+    expect h2_state.stats.restarted to be 0
+    set h2_twice to AppLsp.mark_restarted(h2_once)
+    expect h2_twice.stats.restarted to be 2
+
+    set h2_saved to AppLsp.save_state(h2_path, h2_twice)
+    expect h2_saved.ok to be yes
+    set h2_loaded to AppLsp.load_state(h2_path)
+    expect h2_loaded.ok to be yes
+    expect h2_loaded.state.stats.restarted to be 2
+
+    // Loading for inspection must not itself count as a restart.
+    set h2_info to AppLsp.state_info(h2_path)
+    expect h2_info.ok to be yes
+    expect h2_info.stats.restarted to be 2
+    for each h2_cleanup in [h2_path, h2_backup]
+        if files.exists(h2_cleanup) then
+            files.delete(h2_cleanup)
+        end
+    end
+end
+
+test "hardening CLI restore increments the persisted restart counter"
+    import AppLsp
+    set h3_replay to "tests/.app_lsp_h3_replay.frames"
+    set h3_state to "tests/.app_lsp_h3_state.json"
+    for each h3_cleanup in [h3_replay, h3_state, h3_state + ".bak"]
+        if files.exists(h3_cleanup) then
+            files.delete(h3_cleanup)
+        end
+    end
+    set h3_base to AppLsp.new_state(0)
+    set h3_base.received to 7
+    set h3_saved to AppLsp.save_state(h3_state, h3_base)
+    expect h3_saved.ok to be yes
+    set h3_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///h3.rb", version: 1, text: "module H3\nend\n"}}}
+    files.write(h3_replay, AppLsp.frame_message(h3_open))
+    set h3_run to AppLsp.run_command(["--serve", h3_replay, "--state", h3_state, "--restore"])
+    expect h3_run.ok to be yes
+    expect h3_run.state.stats.restarted to be 1
+    expect h3_run.state.received to be 8
+    set h3_persisted to AppLsp.load_state(h3_state)
+    expect h3_persisted.ok to be yes
+    expect h3_persisted.state.stats.restarted to be 1
+    for each h3_cleanup in [h3_replay, h3_state, h3_state + ".bak"]
+        if files.exists(h3_cleanup) then
+            files.delete(h3_cleanup)
+        end
+    end
+end
+
+test "hardening CLI accepts inline option values"
+    import AppLsp
+    set h4_source_path to "tests/.app_lsp_h4_source.rbl"
+    set h4_replay_path to "tests/.app_lsp_h4_replay.frames"
+    for each h4_cleanup in [h4_source_path, h4_replay_path]
+        if files.exists(h4_cleanup) then
+            files.delete(h4_cleanup)
+        end
+    end
+    files.write(h4_source_path, "module H4\n    to run()\n    end\nend\n")
+    set h4_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///h4.rb", version: 1, text: "module H4\nend\n"}}}
+    files.write(h4_replay_path, AppLsp.frame_message(h4_open))
+
+    set h4_check to AppLsp.run_command(["--check=" + h4_source_path])
+    expect h4_check.ok to be yes
+    expect json.parse(h4_check.output) to be []
+
+    set h4_outline to AppLsp.run_command(["--outline=" + h4_source_path])
+    expect h4_outline.ok to be yes
+    expect length(json.parse(h4_outline.output)) to be 2
+
+    set h4_serve to AppLsp.run_command(["--serve=" + h4_replay_path, "--no-persist"])
+    expect h4_serve.ok to be yes
+    expect length(h4_serve.result.messages) to be 1
+
+    set h4_report to AppLsp.run_command(["--frame-report=" + h4_replay_path])
+    expect h4_report.ok to be yes
+    expect json.parse(h4_report.output).frames to be 1
+
+    set h4_empty_check to AppLsp.run_command(["--check="])
+    expect h4_empty_check.ok to be no
+    expect contains(h4_empty_check.error, "needs a file path") to be yes
+    set h4_empty_report to AppLsp.run_command(["--frame-report="])
+    expect h4_empty_report.ok to be no
+    expect contains(h4_empty_report.error, "needs a file path") to be yes
+    set h4_empty_state to AppLsp.run_command(["--state="])
+    expect h4_empty_state.ok to be no
+    expect contains(h4_empty_state.error, "needs a file path") to be yes
+
+    for each h4_cleanup in [h4_source_path, h4_replay_path]
+        if files.exists(h4_cleanup) then
+            files.delete(h4_cleanup)
+        end
+    end
+end
+
+test "hardening frame report classifies truncated bodies and resynchronizes"
+    import AppLsp
+    set h5_path to "tests/.app_lsp_h5_frames.frames"
+    if files.exists(h5_path) then
+        files.delete(h5_path)
+    end
+    set h5_open to {jsonrpc: "2.0", id: 1, method: "initialize", params: {}}
+    set h5_valid to AppLsp.frame_message(h5_open)
+    // A malformed header is followed by a good frame, so the report must skip
+    // forward instead of abandoning the rest of the stream.
+    set h5_resync_text to "Content-Length: nope\r\n\r\n" + h5_valid
+    set h5_resync to AppLsp.parse_frames_report(h5_resync_text, 8388608)
+    expect length(h5_resync.bodies) to be 1
+    expect length(h5_resync.errors) to be 1
+    expect h5_resync.errors[0].kind to be "missing-content-length"
+
+    files.write(h5_path, h5_valid + "Content-Length: 999\r\n\r\n{}")
+    set h5_report to AppLsp.run_command(["--frame-report=" + h5_path])
+    expect h5_report.ok to be yes
+    set h5_summary to json.parse(h5_report.output)
+    expect h5_summary.frames to be 1
+    expect length(h5_summary.errors) to be 1
+    expect h5_summary.errors[0].kind to be "truncated-body"
+
+    set h5_limited to AppLsp.run_command(["--frame-report=" + h5_path, "--max-frame-bytes", "5"])
+    expect h5_limited.ok to be yes
+    set h5_limited_summary to json.parse(h5_limited.output)
+    expect h5_limited_summary.frames to be 0
+    expect length(h5_limited_summary.errors) to be 2
+    expect h5_limited_summary.errors[0].kind to be "frame-too-large"
+    if files.exists(h5_path) then
+        files.delete(h5_path)
+    end
+end
+
+test "hardening hardened stream reports processed count"
+    import AppLsp
+    set h6_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///h6.rb", version: 1, text: "module H6\nend\n"}}}
+    set h6_symbols to {jsonrpc: "2.0", id: 9, method: "textDocument/documentSymbol", params: {textDocument: {uri: "file:///h6.rb"}}}
+    set h6_stream to AppLsp.frame_message(h6_open) + AppLsp.frame_message(h6_symbols)
+    set h6_result to AppLsp.serve_stream_hardened(AppLsp.new_state(0), h6_stream, {max_frame_bytes: 8388608})
+    expect length(h6_result.errors) to be 0
+    expect h6_result.processed to be 2
+    expect h6_result.persisted to be 0
+    expect length(h6_result.messages) to be 2
+    expect h6_result.state.received to be 2
+end
+
+test "hardening recovery increments adopted and recovered counters"
+    import AppLsp
+    set h7_path to "tests/.app_lsp_h7_recover.json"
+    set h7_backup to h7_path + ".bak"
+    for each h7_cleanup in [h7_path, h7_backup]
+        if files.exists(h7_cleanup) then
+            files.delete(h7_cleanup)
+        end
+    end
+    set h7_first to AppLsp.save_state(h7_path, AppLsp.new_state(0))
+    expect h7_first.ok to be yes
+    set h7_second to AppLsp.save_state(h7_path, AppLsp.new_state(0))
+    expect h7_second.backed_up to be yes
+    files.write(h7_path, "not json at all")
+    set h7_loaded to AppLsp.load_state(h7_path)
+    expect h7_loaded.ok to be yes
+    expect h7_loaded.recovered to be yes
+    expect h7_loaded.state.stats.recovered to be 1
+    // Loading a recovered snapshot is still not a restart until adopted.
+    expect h7_loaded.state.stats.restarted to be 0
+    set h7_adopted to AppLsp.mark_restarted(h7_loaded.state)
+    expect h7_adopted.stats.restarted to be 1
+    expect h7_adopted.stats.recovered to be 1
+    for each h7_cleanup in [h7_path, h7_backup]
+        if files.exists(h7_cleanup) then
+            files.delete(h7_cleanup)
+        end
+    end
+end
