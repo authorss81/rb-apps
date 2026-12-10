@@ -1,0 +1,108 @@
+test "walker returns sorted files with hidden, depth, glob, and directory controls"
+    import app_fzf_core
+    set root to "tests/fixtures/walk_v1"
+    set expected to [root + "/a.txt", root + "/logs/x.log", root + "/root.rb", root + "/src/b.rb", root + "/src/deep/c.rb"]
+    set expected_output to text.join(expected, "\n")
+    set walked to app_fzf_core.fz_run(["--filter", "", "--walk", root])
+    expect walked.ok to be yes
+    expect walked.status to be "match"
+    expect walked.count to be 5
+    expect walked.output to be expected_output
+    expect app_fzf_core.fz_run(["--filter", "", root]).output to be expected_output
+    expect app_fzf_core.fz_run(["--filter", "", "--walk", root, "--walk", root]).output to be expected_output
+
+    set shallow to app_fzf_core.fz_run(["--filter", "", "--walk", root, "--walk-depth", "1"])
+    expect shallow.output to be text.join([root + "/a.txt", root + "/root.rb"], "\n")
+
+    set filtered to app_fzf_core.fz_run(["--filter", "", "--walk", root, "--exclude", "*.log", "--exclude", "src/deep"])
+    expect filtered.output to be text.join([root + "/a.txt", root + "/root.rb", root + "/src/b.rb"], "\n")
+
+    set hidden to app_fzf_core.fz_run(["--filter", "", "--walk", root, "--walk-hidden"])
+    expect hidden.output to be text.join([root + "/.hidden/h.txt", root + "/a.txt", root + "/logs/x.log", root + "/root.rb", root + "/src/b.rb", root + "/src/deep/c.rb"], "\n")
+
+    set dirs to app_fzf_core.fz_run(["--filter", "", "--walk", root, "--walk-dirs"])
+    expect dirs.output to be text.join([root + "/a.txt", root + "/logs", root + "/logs/x.log", root + "/root.rb", root + "/src", root + "/src/b.rb", root + "/src/deep", root + "/src/deep/c.rb"], "\n")
+end
+
+test "walker reports unreadable roots and missing option values"
+    import app_fzf_core
+    set missing to app_fzf_core.fz_walk_directory("tests/fixtures/does_not_exist_v1", {})
+    expect missing.ok to be no
+    expect text.contains(missing.message, "not a readable directory") to be yes
+    expect app_fzf_core.fz_run(["--walk"]).status to be "error"
+    expect app_fzf_core.fz_run(["--walk"]).exit_code to be 2
+    expect text.contains(app_fzf_core.fz_run(["--walk"]).message, "--walk needs a value") to be yes
+end
+
+test "extended option aliases and validation"
+    import app_fzf_core
+    set opts to app_fzf_core.fz_parse_args(["--input-dir", "one", "--walk-dir", "two", "--max-depth", "3", "--hidden", "--dirs", "--walk-exclude", "*.log", "--debounce-ms", "75", "--tui", "raw"])
+    expect opts.walk to be ["one", "two"]
+    expect opts.walk_depth to be 3
+    expect opts.walk_hidden to be yes
+    expect opts.walk_dirs to be yes
+    expect opts.walk_exclude to be ["*.log"]
+    expect opts.debounce_ms to be 75
+    expect opts.tui_mode to be "raw"
+    expect app_fzf_core.fz_parse_args(["--raw"]).tui_mode to be "raw"
+    expect app_fzf_core.fz_parse_args(["--line"]).tui_mode to be "line"
+    expect app_fzf_core.fz_parse_args(["--tui", "bogus"]).error to be "--tui needs line, raw, or auto."
+    expect text.contains(app_fzf_core.fz_parse_args(["--walk-depth", "-1"]).error, "non-negative") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--debounce", "soon"]).error, "non-negative") to be yes
+    expect app_fzf_core.fz_parse_args(["--exclude"]).error to be "--exclude needs a value."
+end
+
+test "result exit status distinguishes match no-match and error"
+    import app_fzf_core
+    set root to "tests/fixtures/walk_v1"
+    set hit to app_fzf_core.fz_run(["--filter", "", "--walk", root])
+    expect hit.status to be "match"
+    expect hit.exit_code to be 0
+    expect hit.ok to be yes
+    set miss to app_fzf_core.fz_run(["--filter", "no-such-candidate-zz", "--walk", root])
+    expect miss.status to be "no-match"
+    expect miss.exit_code to be 1
+    expect miss.count to be 0
+    expect miss.ok to be yes
+    set bad to app_fzf_core.fz_run(["--walk"])
+    expect bad.status to be "error"
+    expect bad.exit_code to be 2
+    expect bad.ok to be no
+end
+
+test "debounce alternate screen and preview cleanup helpers"
+    import app_fzf_core
+    expect app_fzf_core.fz_debounce_ready(100, 130, 30) to be yes
+    expect app_fzf_core.fz_debounce_ready(100, 129, 30) to be no
+    expect app_fzf_core.fz_debounce_ready(0, 0, 30) to be yes
+    set batch to app_fzf_core.fz_debounce_batch(["a", "b"], 40)
+    expect batch.keys to be ["a", "b"]
+    expect batch.wait_ms to be 40
+    expect text.contains(app_fzf_core.fz_alternate_screen_enter(), "[?1049h") to be yes
+    expect text.contains(app_fzf_core.fz_alternate_screen_leave(), "[?1049l") to be yes
+
+    set state to app_fzf_core.fz_initial_state(["alpha"], {}, [])
+    expect state.preview_generation to be 0
+    set began to app_fzf_core.fz_preview_begin(state)
+    expect began.preview_generation to be 1
+    set cleaned to app_fzf_core.fz_preview_cleanup(began)
+    expect cleaned.cleaned to be yes
+    expect cleaned.killed to be 1
+    expect cleaned.generation to be 1
+    set again to app_fzf_core.fz_preview_cleanup(cleaned.state)
+    expect again.killed to be 0
+end
+
+test "large candidate sets materialize lazily"
+    import app_fzf_core
+    set items to []
+    set i to 0
+    while i < 2500
+        set items to push(items, "src/module/file_" + to_text(i) + ".txt")
+        set i to i + 1
+    end
+    set state to app_fzf_core.fz_initial_state(items, {height: 24}, [])
+    expect app_fzf_core.fz_lazy_state(state) to be yes
+    expect length(state.filtered) < 100 to be yes
+    expect state.matched to be 2500
+end

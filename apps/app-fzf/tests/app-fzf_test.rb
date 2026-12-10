@@ -80,7 +80,7 @@ test "preview reads files with line numbers and a start line"
 end
 test "preview lists directories and supports text previews"
     import app_fzf_core
-    set options to {preview: yes, preview_lines: 5, preview_width: 40, preview_offset: 0, preview_numbers: yes}
+    set options to {preview: yes, preview_lines: 20, preview_width: 40, preview_offset: 0, preview_numbers: yes}
     set listing to app_fzf_core.fz_render_preview("tests", options)
     expect text.contains(listing, "app-fzf_test.rb") to be yes
     set textual to app_fzf_core.fz_render_preview("one\ntwo\nthree", options)

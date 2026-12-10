@@ -14,6 +14,7 @@ constant FZ_DEFAULT_WIDTH to 100
 constant FZ_DEFAULT_HEIGHT to 24
 constant FZ_MAX_LAYOUT_NUMBER to 10000
 constant FZ_BOUNDARY_CHARS to ["/", "\\", "_", "-", ".", " ", ":", ",", "(", ")", "[", "]"]
+constant FZ_BOUNDARY_TEXT to "/\\_-.: ,()[]"
 constant FZ_LBRACE to bytes.text([123])
 constant FZ_RBRACE to bytes.text([125])
 constant FZ_ESC to bytes.text([27])
@@ -25,6 +26,14 @@ constant FZ_TEMP_SUFFIX to ".tmp"
 constant FZ_MAX_HISTORY_LINE_BYTES to 65536
 constant FZ_MAX_HISTORY_FILE_LINES to 100000
 constant FZ_MAX_INPUT_BYTES_LIMIT to 1000000000000
+constant FZ_LAZY_THRESHOLD to 2000
+constant FZ_LAZY_OVERSCAN to 8
+constant FZ_LAZY_PARTIAL_LIMIT to 256
+constant FZ_WALK_DEFAULT_DEPTH to 64
+constant FZ_WALK_MAX_ENTRIES to 500000
+constant FZ_DEFAULT_DEBOUNCE_MS to 30
+constant FZ_RAW_POLL_SLEEP_SECONDS to 0.02
+constant FZ_RAW_DRAIN_LIMIT to 64
 to fz_ph(fz_ph__ph_name)
     give back FZ_LBRACE + fz_ph__ph_name + FZ_RBRACE
 end
@@ -175,12 +184,7 @@ to fz_is_boundary_char(fz_is_boundary_char__fbc_char)
     if fz_is_boundary_char__fbc_char is "" then
         give back no
     end
-    for each fz_is_boundary_char__fbc_sep in FZ_BOUNDARY_CHARS
-        if fz_is_boundary_char__fbc_char is fz_is_boundary_char__fbc_sep then
-            give back yes
-        end
-    end
-    give back no
+    give back text.contains(FZ_BOUNDARY_TEXT, fz_is_boundary_char__fbc_char)
 end
 to fz_is_boundary(fz_is_boundary__fib_text, fz_is_boundary__fib_pos)
     if fz_is_boundary__fib_pos <= 0 then
@@ -214,6 +218,17 @@ to fz_get_field(fz_get_field__fgf_record, fz_get_field__fgf_name, fz_get_field__
     end
     give back fz_get_field__fgf_fallback
 end
+to fz_has_field(fz_has_field__hfl_record, fz_has_field__hfl_name)
+    if is_record(fz_has_field__hfl_record) is no then
+        give back no
+    end
+    for each fz_has_field__hfl_key in keys(fz_has_field__hfl_record)
+        if fz_has_field__hfl_key is fz_has_field__hfl_name then
+            give back yes
+        end
+    end
+    give back no
+end
 to fz_case_sensitive(fz_case_sensitive__fcs_text, fz_case_sensitive__fcs_options)
     set fz_case_sensitive__fcs_mode to fz_get_field(fz_case_sensitive__fcs_options, "case_mode", "smart")
     if fz_case_sensitive__fcs_mode is "sensitive" then
@@ -223,6 +238,83 @@ to fz_case_sensitive(fz_case_sensitive__fcs_text, fz_case_sensitive__fcs_options
         give back no
     end
     give back fz_has_upper(fz_case_sensitive__fcs_text)
+end
+to fz_effective_total(fz_effective_total__fet_total, fz_effective_total__fet_options)
+    set fz_effective_total__fet_limit to fz_get_field(fz_effective_total__fet_options, "max_results", 0)
+    if fz_effective_total__fet_limit > 0 and fz_effective_total__fet_limit < fz_effective_total__fet_total then
+        give back fz_effective_total__fet_limit
+    end
+    give back fz_effective_total__fet_total
+end
+to fz_should_lazy(fz_should_lazy__fsl_candidates, fz_should_lazy__fsl_options, fz_should_lazy__fsl_query, fz_should_lazy__fsl_sort_mode)
+    if fz_should_lazy__fsl_query is not "" then
+        give back no
+    end
+    if length(fz_should_lazy__fsl_candidates) <= FZ_LAZY_THRESHOLD then
+        give back no
+    end
+    if fz_should_lazy__fsl_sort_mode is "reverse" then
+        give back no
+    end
+    if fz_get_field(fz_should_lazy__fsl_options, "select_all", no) is yes then
+        give back no
+    end
+    give back yes
+end
+to fz_make_result_range(fz_make_result_range__fmrr_candidates, fz_make_result_range__fmrr_start, fz_make_result_range__fmrr_count)
+    set fz_make_result_range__fmrr_out to []
+    set fz_make_result_range__fmrr_i to fz_make_result_range__fmrr_start
+    set fz_make_result_range__fmrr_end to fz_min(length(fz_make_result_range__fmrr_candidates), fz_make_result_range__fmrr_start + fz_make_result_range__fmrr_count)
+    while fz_make_result_range__fmrr_i < fz_make_result_range__fmrr_end
+        set fz_make_result_range__fmrr_item to fz_make_result_range__fmrr_candidates[fz_make_result_range__fmrr_i]
+        set fz_make_result_range__fmrr_out to push(fz_make_result_range__fmrr_out, {item: fz_make_result_range__fmrr_item, score: 0, positions: [], index: fz_make_result_range__fmrr_i, length: length(to_text(fz_make_result_range__fmrr_item))})
+        set fz_make_result_range__fmrr_i to fz_make_result_range__fmrr_i + 1
+    end
+    give back fz_make_result_range__fmrr_out
+end
+to fz_lazy_state(fz_lazy_state__fls_state)
+    give back fz_get_field(fz_lazy_state__fls_state, "lazy", no)
+end
+to fz_matched_count(fz_matched_count__fmc_state)
+    set fz_matched_count__fmc_matched to fz_get_field(fz_matched_count__fmc_state, "matched", 0)
+    if fz_matched_count__fmc_matched > 0 then
+        give back fz_matched_count__fmc_matched
+    end
+    give back length(fz_matched_count__fmc_state.filtered)
+end
+to fz_materialize_all(fz_materialize_all__fma_state)
+    if fz_lazy_state(fz_materialize_all__fma_state) is no then
+        give back fz_materialize_all__fma_state
+    end
+    set fz_materialize_all__fma_state.filtered to map(enumerate(fz_materialize_all__fma_state.candidates), to(fz_materialize_all__fma_pair) give back {item: fz_materialize_all__fma_pair[1], score: 0, positions: [], index: fz_materialize_all__fma_pair[0], length: length(to_text(fz_materialize_all__fma_pair[1]))} end)
+    set fz_materialize_all__fma_state.lazy to no
+    give back fz_materialize_all__fma_state
+end
+to fz_materialize_through(fz_materialize_through__fmt_state, fz_materialize_through__fmt_needed)
+    if fz_lazy_state(fz_materialize_through__fmt_state) is no then
+        give back fz_materialize_through__fmt_state
+    end
+    set fz_materialize_through__fmt_needed to fz_min(fz_materialize_through__fmt_needed, fz_matched_count(fz_materialize_through__fmt_state))
+    if fz_materialize_through__fmt_needed <= length(fz_materialize_through__fmt_state.filtered) then
+        give back fz_materialize_through__fmt_state
+    end
+    set fz_materialize_through__fmt_extra_count to fz_materialize_through__fmt_needed - length(fz_materialize_through__fmt_state.filtered)
+    if fz_materialize_through__fmt_extra_count > FZ_LAZY_PARTIAL_LIMIT then
+        give back fz_materialize_all(fz_materialize_through__fmt_state)
+    end
+    set fz_materialize_through__fmt_extra to fz_make_result_range(fz_materialize_through__fmt_state.candidates, length(fz_materialize_through__fmt_state.filtered), fz_materialize_through__fmt_extra_count)
+    if length(fz_materialize_through__fmt_extra) > 0 then
+        set fz_materialize_through__fmt_state.filtered to chain(fz_materialize_through__fmt_state.filtered, fz_materialize_through__fmt_extra)
+    end
+    give back fz_materialize_through__fmt_state
+end
+
+to fz_page_size(fz_page_size__fps_height)
+    set fz_page_size__fps_size to fz_page_size__fps_height - 3
+    if fz_page_size__fps_size < 1 then
+        set fz_page_size__fps_size to 1
+    end
+    give back fz_page_size__fps_size
 end
 // ---- Fuzzy matching ------------------------------------------------------
 // Scores a subsequence match with boundary, first-character, consecutive and
@@ -248,113 +340,39 @@ to fz_fuzzy_match_options(fz_fuzzy_match__ffm_query, fz_fuzzy_match__ffm_candida
     if fz_fuzzy_match__ffm_m > fz_fuzzy_match__ffm_n then
         give back {matched: no, score: 0, positions: [], span: 0}
     end
-    set fz_fuzzy_match__ffm_prev to []
-    set fz_fuzzy_match__ffm_p to 0
-    while fz_fuzzy_match__ffm_p < fz_fuzzy_match__ffm_n
-        set fz_fuzzy_match__ffm_prev to push(fz_fuzzy_match__ffm_prev, nothing)
-        set fz_fuzzy_match__ffm_p to fz_fuzzy_match__ffm_p + 1
-    end
-    set fz_fuzzy_match__ffm_froms to []
+    set fz_fuzzy_match__ffm_score to 0
+    set fz_fuzzy_match__ffm_positions to []
+    set fz_fuzzy_match__ffm_prev to -1
     set fz_fuzzy_match__ffm_qi to 0
-    while fz_fuzzy_match__ffm_qi < fz_fuzzy_match__ffm_m
-        set fz_fuzzy_match__ffm_cur to []
-        set fz_fuzzy_match__ffm_from to []
-        set fz_fuzzy_match__ffm_run_val to nothing
-        set fz_fuzzy_match__ffm_run_k to nothing
-        set fz_fuzzy_match__ffm_p to 0
-        while fz_fuzzy_match__ffm_p < fz_fuzzy_match__ffm_n
-            if fz_fuzzy_match__ffm_qi > 0 and fz_fuzzy_match__ffm_p >= 2 then
-                set fz_fuzzy_match__ffm_k to fz_fuzzy_match__ffm_p - 1
-                set fz_fuzzy_match__ffm_prev_end to fz_fuzzy_match__ffm_prev[fz_fuzzy_match__ffm_k - 1]
-                if fz_fuzzy_match__ffm_prev_end is not nothing then
-                    set fz_fuzzy_match__ffm_candidate_val to fz_fuzzy_match__ffm_prev_end + FZ_GAP_PENALTY * fz_fuzzy_match__ffm_k
-                    if fz_fuzzy_match__ffm_run_val is nothing then
-                        set fz_fuzzy_match__ffm_run_val to fz_fuzzy_match__ffm_candidate_val
-                        set fz_fuzzy_match__ffm_run_k to fz_fuzzy_match__ffm_k
-                    else if fz_fuzzy_match__ffm_candidate_val > fz_fuzzy_match__ffm_run_val then
-                        set fz_fuzzy_match__ffm_run_val to fz_fuzzy_match__ffm_candidate_val
-                        set fz_fuzzy_match__ffm_run_k to fz_fuzzy_match__ffm_k
-                    end
-                end
-            end
-            set fz_fuzzy_match__ffm_char to fz_char_at(fz_fuzzy_match__ffm_c, fz_fuzzy_match__ffm_p)
-            set fz_fuzzy_match__ffm_qchar to fz_char_at(fz_fuzzy_match__ffm_q, fz_fuzzy_match__ffm_qi)
-            set fz_fuzzy_match__ffm_best to nothing
-            set fz_fuzzy_match__ffm_best_k to nothing
-            if fz_fuzzy_match__ffm_char is fz_fuzzy_match__ffm_qchar then
-                set fz_fuzzy_match__ffm_bonus to 0
-                if fz_is_boundary(fz_fuzzy_match__ffm_ctext, fz_fuzzy_match__ffm_p) then
-                    set fz_fuzzy_match__ffm_bonus to FZ_BOUNDARY_SCORE
-                end
-                if fz_fuzzy_match__ffm_p is 0 then
-                    set fz_fuzzy_match__ffm_bonus to fz_fuzzy_match__ffm_bonus + FZ_FIRST_SCORE
-                end
-                set fz_fuzzy_match__ffm_char_score to FZ_MATCH_SCORE + fz_fuzzy_match__ffm_bonus
-                if fz_fuzzy_match__ffm_qi is 0 then
-                    set fz_fuzzy_match__ffm_best to fz_fuzzy_match__ffm_char_score
-                    set fz_fuzzy_match__ffm_best_k to 0
-                else
-                    if fz_fuzzy_match__ffm_p >= 1 then
-                        set fz_fuzzy_match__ffm_consec_prev to fz_fuzzy_match__ffm_prev[fz_fuzzy_match__ffm_p - 1]
-                        if fz_fuzzy_match__ffm_consec_prev is not nothing then
-                            set fz_fuzzy_match__ffm_best to fz_fuzzy_match__ffm_consec_prev + FZ_CONSECUTIVE_SCORE + fz_fuzzy_match__ffm_char_score
-                            set fz_fuzzy_match__ffm_best_k to fz_fuzzy_match__ffm_p
-                        end
-                    end
-                    if fz_fuzzy_match__ffm_run_val is not nothing then
-                        set fz_fuzzy_match__ffm_gap_val to fz_fuzzy_match__ffm_run_val - FZ_GAP_PENALTY * fz_fuzzy_match__ffm_p + fz_fuzzy_match__ffm_char_score
-                        if fz_fuzzy_match__ffm_best is nothing then
-                            set fz_fuzzy_match__ffm_best to fz_fuzzy_match__ffm_gap_val
-                            set fz_fuzzy_match__ffm_best_k to fz_fuzzy_match__ffm_run_k
-                        else if fz_fuzzy_match__ffm_gap_val > fz_fuzzy_match__ffm_best then
-                            set fz_fuzzy_match__ffm_best to fz_fuzzy_match__ffm_gap_val
-                            set fz_fuzzy_match__ffm_best_k to fz_fuzzy_match__ffm_run_k
-                        end
-                    end
-                end
-            end
-            set fz_fuzzy_match__ffm_cur to push(fz_fuzzy_match__ffm_cur, fz_fuzzy_match__ffm_best)
-            set fz_fuzzy_match__ffm_from to push(fz_fuzzy_match__ffm_from, fz_fuzzy_match__ffm_best_k)
-            set fz_fuzzy_match__ffm_p to fz_fuzzy_match__ffm_p + 1
-        end
-        set fz_fuzzy_match__ffm_froms to push(fz_fuzzy_match__ffm_froms, fz_fuzzy_match__ffm_from)
-        set fz_fuzzy_match__ffm_prev to fz_fuzzy_match__ffm_cur
-        set fz_fuzzy_match__ffm_qi to fz_fuzzy_match__ffm_qi + 1
-    end
-    set fz_fuzzy_match__ffm_best_p to nothing
-    set fz_fuzzy_match__ffm_best_score to nothing
     set fz_fuzzy_match__ffm_p to 0
-    while fz_fuzzy_match__ffm_p < fz_fuzzy_match__ffm_n
-        if fz_fuzzy_match__ffm_prev[fz_fuzzy_match__ffm_p] is not nothing then
-            if fz_fuzzy_match__ffm_best_score is nothing then
-                set fz_fuzzy_match__ffm_best_score to fz_fuzzy_match__ffm_prev[fz_fuzzy_match__ffm_p]
-                set fz_fuzzy_match__ffm_best_p to fz_fuzzy_match__ffm_p
-            else if fz_fuzzy_match__ffm_prev[fz_fuzzy_match__ffm_p] > fz_fuzzy_match__ffm_best_score then
-                set fz_fuzzy_match__ffm_best_score to fz_fuzzy_match__ffm_prev[fz_fuzzy_match__ffm_p]
-                set fz_fuzzy_match__ffm_best_p to fz_fuzzy_match__ffm_p
+    while fz_fuzzy_match__ffm_qi < fz_fuzzy_match__ffm_m and fz_fuzzy_match__ffm_p < fz_fuzzy_match__ffm_n
+        if fz_char_at(fz_fuzzy_match__ffm_c, fz_fuzzy_match__ffm_p) is fz_char_at(fz_fuzzy_match__ffm_q, fz_fuzzy_match__ffm_qi) then
+            set fz_fuzzy_match__ffm_bonus to 0
+            if fz_is_boundary(fz_fuzzy_match__ffm_ctext, fz_fuzzy_match__ffm_p) then
+                set fz_fuzzy_match__ffm_bonus to fz_fuzzy_match__ffm_bonus + FZ_BOUNDARY_SCORE
             end
+            if fz_fuzzy_match__ffm_p is 0 then
+                set fz_fuzzy_match__ffm_bonus to fz_fuzzy_match__ffm_bonus + FZ_FIRST_SCORE
+            end
+            if fz_fuzzy_match__ffm_prev >= 0 then
+                if fz_fuzzy_match__ffm_p is fz_fuzzy_match__ffm_prev + 1 then
+                    set fz_fuzzy_match__ffm_bonus to fz_fuzzy_match__ffm_bonus + FZ_CONSECUTIVE_SCORE
+                else
+                    set fz_fuzzy_match__ffm_score to fz_fuzzy_match__ffm_score - FZ_GAP_PENALTY * (fz_fuzzy_match__ffm_p - fz_fuzzy_match__ffm_prev - 1)
+                end
+            end
+            set fz_fuzzy_match__ffm_score to fz_fuzzy_match__ffm_score + FZ_MATCH_SCORE + fz_fuzzy_match__ffm_bonus
+            set fz_fuzzy_match__ffm_positions to push(fz_fuzzy_match__ffm_positions, fz_fuzzy_match__ffm_p)
+            set fz_fuzzy_match__ffm_prev to fz_fuzzy_match__ffm_p
+            set fz_fuzzy_match__ffm_qi to fz_fuzzy_match__ffm_qi + 1
         end
         set fz_fuzzy_match__ffm_p to fz_fuzzy_match__ffm_p + 1
     end
-    if fz_fuzzy_match__ffm_best_p is nothing then
+    if fz_fuzzy_match__ffm_qi < fz_fuzzy_match__ffm_m then
         give back {matched: no, score: 0, positions: [], span: 0}
     end
-    set fz_fuzzy_match__ffm_positions to []
-    set fz_fuzzy_match__ffm_cur_p to fz_fuzzy_match__ffm_best_p
-    set fz_fuzzy_match__ffm_i to fz_fuzzy_match__ffm_m - 1
-    while fz_fuzzy_match__ffm_i >= 0
-        set fz_fuzzy_match__ffm_positions to fz_prepend(fz_fuzzy_match__ffm_positions, fz_fuzzy_match__ffm_cur_p)
-        if fz_fuzzy_match__ffm_i > 0 then
-            set fz_fuzzy_match__ffm_k to fz_fuzzy_match__ffm_froms[fz_fuzzy_match__ffm_i][fz_fuzzy_match__ffm_cur_p]
-            if fz_fuzzy_match__ffm_k is nothing then
-                give back {matched: no, score: 0, positions: [], span: 0}
-            end
-            set fz_fuzzy_match__ffm_cur_p to fz_fuzzy_match__ffm_k - 1
-        end
-        set fz_fuzzy_match__ffm_i to fz_fuzzy_match__ffm_i - 1
-    end
     set fz_fuzzy_match__ffm_span to fz_fuzzy_match__ffm_positions[length(fz_fuzzy_match__ffm_positions) - 1] - fz_fuzzy_match__ffm_positions[0] + 1
-    give back {matched: yes, score: fz_fuzzy_match__ffm_best_score, positions: fz_fuzzy_match__ffm_positions, span: fz_fuzzy_match__ffm_span}
+    give back {matched: yes, score: fz_fuzzy_match__ffm_score, positions: fz_fuzzy_match__ffm_positions, span: fz_fuzzy_match__ffm_span}
 end
 to fz_fuzzy_match(fz_fuzzy_match__ffm_query, fz_fuzzy_match__ffm_candidate)
     give back fz_fuzzy_match_options(fz_fuzzy_match__ffm_query, fz_fuzzy_match__ffm_candidate, {})
@@ -531,61 +549,32 @@ to fz_result_before(fz_result_before__frb_left, fz_result_before__frb_right)
     give back no
 end
 to fz_sort_results(fz_sort_results__fsr_results)
-    set fz_sort_results__fsr_out to []
+    set fz_sort_results__fsr_wrapped to []
     for each fz_sort_results__fsr_result in fz_sort_results__fsr_results
-        set fz_sort_results__fsr_next to []
-        set fz_sort_results__fsr_placed to no
-        for each fz_sort_results__fsr_existing in fz_sort_results__fsr_out
-            if fz_sort_results__fsr_placed is no then
-                if fz_result_before(fz_sort_results__fsr_result, fz_sort_results__fsr_existing) then
-                    set fz_sort_results__fsr_next to push(fz_sort_results__fsr_next, fz_sort_results__fsr_result)
-                    set fz_sort_results__fsr_next to push(fz_sort_results__fsr_next, fz_sort_results__fsr_existing)
-                    set fz_sort_results__fsr_placed to yes
-                else
-                    set fz_sort_results__fsr_next to push(fz_sort_results__fsr_next, fz_sort_results__fsr_existing)
-                end
-            else
-                set fz_sort_results__fsr_next to push(fz_sort_results__fsr_next, fz_sort_results__fsr_existing)
-            end
-        end
-        if fz_sort_results__fsr_placed is no then
-            set fz_sort_results__fsr_next to push(fz_sort_results__fsr_next, fz_sort_results__fsr_result)
-        end
-        set fz_sort_results__fsr_out to fz_sort_results__fsr_next
+        set fz_sort_results__fsr_wrapped to push(fz_sort_results__fsr_wrapped, {result: fz_sort_results__fsr_result, length: fz_sort_results__fsr_result.length, neg_score: 0 - fz_sort_results__fsr_result.score})
+    end
+    set fz_sort_results__fsr_wrapped to sort(fz_sort_results__fsr_wrapped, "length")
+    set fz_sort_results__fsr_wrapped to sort(fz_sort_results__fsr_wrapped, "neg_score")
+    set fz_sort_results__fsr_out to []
+    for each fz_sort_results__fsr_entry in fz_sort_results__fsr_wrapped
+        set fz_sort_results__fsr_out to push(fz_sort_results__fsr_out, fz_sort_results__fsr_entry.result)
     end
     give back fz_sort_results__fsr_out
 end
 to fz_sort_by_index(fz_sort_by_index__fsi_results)
-    set fz_sort_by_index__fsi_out to []
+    set fz_sort_by_index__fsi_wrapped to []
     for each fz_sort_by_index__fsi_result in fz_sort_by_index__fsi_results
-        set fz_sort_by_index__fsi_next to []
-        set fz_sort_by_index__fsi_placed to no
-        for each fz_sort_by_index__fsi_existing in fz_sort_by_index__fsi_out
-            if fz_sort_by_index__fsi_placed is no then
-                if fz_sort_by_index__fsi_result.index < fz_sort_by_index__fsi_existing.index then
-                    set fz_sort_by_index__fsi_next to push(fz_sort_by_index__fsi_next, fz_sort_by_index__fsi_result)
-                    set fz_sort_by_index__fsi_next to push(fz_sort_by_index__fsi_next, fz_sort_by_index__fsi_existing)
-                    set fz_sort_by_index__fsi_placed to yes
-                else
-                    set fz_sort_by_index__fsi_next to push(fz_sort_by_index__fsi_next, fz_sort_by_index__fsi_existing)
-                end
-            else
-                set fz_sort_by_index__fsi_next to push(fz_sort_by_index__fsi_next, fz_sort_by_index__fsi_existing)
-            end
-        end
-        if fz_sort_by_index__fsi_placed is no then
-            set fz_sort_by_index__fsi_next to push(fz_sort_by_index__fsi_next, fz_sort_by_index__fsi_result)
-        end
-        set fz_sort_by_index__fsi_out to fz_sort_by_index__fsi_next
+        set fz_sort_by_index__fsi_wrapped to push(fz_sort_by_index__fsi_wrapped, {result: fz_sort_by_index__fsi_result, index: fz_sort_by_index__fsi_result.index})
+    end
+    set fz_sort_by_index__fsi_wrapped to sort(fz_sort_by_index__fsi_wrapped, "index")
+    set fz_sort_by_index__fsi_out to []
+    for each fz_sort_by_index__fsi_entry in fz_sort_by_index__fsi_wrapped
+        set fz_sort_by_index__fsi_out to push(fz_sort_by_index__fsi_out, fz_sort_by_index__fsi_entry.result)
     end
     give back fz_sort_by_index__fsi_out
 end
 to fz_reverse_results(fz_reverse_results__frr_results)
-    set fz_reverse_results__frr_out to []
-    for each fz_reverse_results__frr_result in fz_reverse_results__frr_results
-        set fz_reverse_results__frr_out to fz_prepend(fz_reverse_results__frr_out, fz_reverse_results__frr_result)
-    end
-    give back fz_reverse_results__frr_out
+    give back reverse(fz_reverse_results__frr_results)
 end
 to fz_resort(fz_resort__frs_results, fz_resort__frs_mode)
     if fz_resort__frs_mode is "index" then
@@ -596,40 +585,116 @@ to fz_resort(fz_resort__frs_results, fz_resort__frs_mode)
     end
     give back fz_sort_results(fz_resort__frs_results)
 end
-to fz_filter_core(fz_filter_core__ffc_candidates, fz_filter_core__ffc_query, fz_filter_core__ffc_options, fz_filter_core__ffc_base_index)
-    set fz_filter_core__ffc_parsed to fz_parse_query(fz_filter_core__ffc_query)
-    set fz_filter_core__ffc_results to []
-    set fz_filter_core__ffc_index to 0
-    set fz_filter_core__ffc_has_positive to no
-    for each fz_filter_core__ffc_candidate in fz_filter_core__ffc_candidates
-        set fz_filter_core__ffc_ok to yes
-        set fz_filter_core__ffc_score to 0
-        set fz_filter_core__ffc_positions to []
-        for each fz_filter_core__ffc_term in fz_filter_core__ffc_parsed.terms
-            set fz_filter_core__ffc_match to fz_term_match_options(fz_filter_core__ffc_term, fz_filter_core__ffc_candidate, fz_filter_core__ffc_options)
-            if fz_filter_core__ffc_term.negate is yes then
-                if fz_filter_core__ffc_match.matched is yes then
-                    set fz_filter_core__ffc_ok to no
-                end
+to fz_term_match_fast(fz_term_match_fast__ftmf_term, fz_term_match_fast__ftmf_candidate, fz_term_match_fast__ftmf_options)
+    set fz_term_match_fast__ftmf_text to fz_term_match_fast__ftmf_term.text
+    set fz_term_match_fast__ftmf_sensitive to fz_case_sensitive(fz_term_match_fast__ftmf_text, fz_term_match_fast__ftmf_options)
+    set fz_term_match_fast__ftmf_needle to fz_term_match_fast__ftmf_text
+    set fz_term_match_fast__ftmf_haystack to fz_term_match_fast__ftmf_candidate
+    if fz_term_match_fast__ftmf_sensitive is no then
+        set fz_term_match_fast__ftmf_needle to text.lowercase(fz_term_match_fast__ftmf_needle)
+        set fz_term_match_fast__ftmf_haystack to text.lowercase(fz_term_match_fast__ftmf_haystack)
+    end
+    set fz_term_match_fast__ftmf_mode to fz_term_match_fast__ftmf_term.mode
+    if fz_term_match_fast__ftmf_mode is "exact" then
+        if text.index_of(fz_term_match_fast__ftmf_haystack, fz_term_match_fast__ftmf_needle) is not nothing then
+            give back {matched: yes, score: 120 + length(fz_term_match_fast__ftmf_text), positions: [], mode: "exact"}
+        end
+        give back {matched: no, score: 0, positions: [], mode: "exact"}
+    end
+    if fz_term_match_fast__ftmf_mode is "prefix" then
+        if text.starts_with(fz_term_match_fast__ftmf_haystack, fz_term_match_fast__ftmf_needle) then
+            give back {matched: yes, score: 160 + length(fz_term_match_fast__ftmf_text), positions: [], mode: "prefix"}
+        end
+        give back {matched: no, score: 0, positions: [], mode: "prefix"}
+    end
+    if fz_term_match_fast__ftmf_mode is "suffix" then
+        if text.ends_with(fz_term_match_fast__ftmf_haystack, fz_term_match_fast__ftmf_needle) then
+            give back {matched: yes, score: 160 + length(fz_term_match_fast__ftmf_text), positions: [], mode: "suffix"}
+        end
+        give back {matched: no, score: 0, positions: [], mode: "suffix"}
+    end
+    if fz_term_match_fast__ftmf_mode is "equal" then
+        if fz_term_match_fast__ftmf_haystack is fz_term_match_fast__ftmf_needle then
+            give back {matched: yes, score: 220 + length(fz_term_match_fast__ftmf_text), positions: [], mode: "equal"}
+        end
+        give back {matched: no, score: 0, positions: [], mode: "equal"}
+    end
+    set fz_term_match_fast__ftmf_at to text.index_of(fz_term_match_fast__ftmf_haystack, fz_term_match_fast__ftmf_needle)
+    if fz_term_match_fast__ftmf_at is not nothing then
+        give back {matched: yes, score: 200 - fz_term_match_fast__ftmf_at, positions: [], mode: "fuzzy"}
+    end
+    set fz_term_match_fast__ftmf_i to 0
+    while fz_term_match_fast__ftmf_i < length(fz_term_match_fast__ftmf_needle)
+        if text.contains(fz_term_match_fast__ftmf_haystack, fz_char_at(fz_term_match_fast__ftmf_needle, fz_term_match_fast__ftmf_i)) is no then
+            give back {matched: no, score: 0, positions: [], mode: "fuzzy"}
+        end
+        set fz_term_match_fast__ftmf_i to fz_term_match_fast__ftmf_i + 1
+    end
+    give back {matched: yes, score: 1, positions: [], mode: "fuzzy"}
+end
+to fz_score_candidate_fast(fz_score_candidate_fast__index, fz_score_candidate_fast__candidate, fz_score_candidate_fast__parsed, fz_score_candidate_fast__options, fz_score_candidate_fast__base_index)
+    set fz_score_candidate_fast__ok to yes
+    set fz_score_candidate_fast__score to 0
+    for each fz_score_candidate_fast__term in fz_score_candidate_fast__parsed.terms
+        set fz_score_candidate_fast__match to fz_term_match_fast(fz_score_candidate_fast__term, fz_score_candidate_fast__candidate, fz_score_candidate_fast__options)
+        if fz_score_candidate_fast__term.negate is yes then
+            if fz_score_candidate_fast__match.matched is yes then
+                set fz_score_candidate_fast__ok to no
+            end
+        else
+            if fz_score_candidate_fast__match.matched is no then
+                set fz_score_candidate_fast__ok to no
             else
-                set fz_filter_core__ffc_has_positive to yes
-                if fz_filter_core__ffc_match.matched is no then
-                    set fz_filter_core__ffc_ok to no
-                else
-                    set fz_filter_core__ffc_score to fz_filter_core__ffc_score + fz_filter_core__ffc_match.score
-                    set fz_filter_core__ffc_positions to fz_merge_positions(fz_filter_core__ffc_positions, fz_filter_core__ffc_match.positions)
-                end
+                set fz_score_candidate_fast__score to fz_score_candidate_fast__score + fz_score_candidate_fast__match.score
             end
         end
-        if fz_filter_core__ffc_ok is yes then
-            set fz_filter_core__ffc_results to push(fz_filter_core__ffc_results, {item: fz_filter_core__ffc_candidate, score: fz_filter_core__ffc_score, positions: fz_filter_core__ffc_positions, index: fz_filter_core__ffc_base_index + fz_filter_core__ffc_index, length: length(to_text(fz_filter_core__ffc_candidate))})
-        end
-        set fz_filter_core__ffc_index to fz_filter_core__ffc_index + 1
     end
-    if fz_filter_core__ffc_has_positive is no then
-        give back fz_sort_by_index(fz_filter_core__ffc_results)
+    give back {ok: fz_score_candidate_fast__ok, item: fz_score_candidate_fast__candidate, score: fz_score_candidate_fast__score, positions: [], index: fz_score_candidate_fast__base_index + fz_score_candidate_fast__index, length: length(to_text(fz_score_candidate_fast__candidate))}
+end
+to fz_filter_core(fz_filter_core__ffc_candidates, fz_filter_core__ffc_query, fz_filter_core__ffc_options, fz_filter_core__ffc_base_index)
+    set fz_filter_core__ffc_parsed to fz_parse_query(fz_filter_core__ffc_query)
+    if length(fz_filter_core__ffc_parsed.terms) is 0 then
+        set fz_filter_core__ffc_results to map(enumerate(fz_filter_core__ffc_candidates), to(fz_filter_core__ffc_pair) give back {item: fz_filter_core__ffc_pair[1], score: 0, positions: [], index: fz_filter_core__ffc_base_index + fz_filter_core__ffc_pair[0], length: length(to_text(fz_filter_core__ffc_pair[1]))} end)
+        give back fz_filter_core__ffc_results
+    end
+    set fz_filter_core__ffc_has_positive to no
+    for each fz_filter_core__ffc_term in fz_filter_core__ffc_parsed.terms
+        if fz_filter_core__ffc_term.negate is no then
+            set fz_filter_core__ffc_has_positive to yes
+        end
+    end
+    if length(fz_filter_core__ffc_candidates) > FZ_LAZY_THRESHOLD then
+        set fz_filter_core__ffc_entries to map(enumerate(fz_filter_core__ffc_candidates), to(fz_filter_core__ffc_pair) give back fz_score_candidate_fast(fz_filter_core__ffc_pair[0], fz_filter_core__ffc_pair[1], fz_filter_core__ffc_parsed, fz_filter_core__ffc_options, fz_filter_core__ffc_base_index) end)
+    else
+        set fz_filter_core__ffc_entries to map(enumerate(fz_filter_core__ffc_candidates), to(fz_filter_core__ffc_pair) give back fz_score_candidate(fz_filter_core__ffc_pair[0], fz_filter_core__ffc_pair[1], fz_filter_core__ffc_parsed, fz_filter_core__ffc_options, fz_filter_core__ffc_base_index) end)
+    end
+    set fz_filter_core__ffc_kept to filter(fz_filter_core__ffc_entries, to(fz_filter_core__ffc_entry) give back fz_filter_core__ffc_entry.ok end)
+    set fz_filter_core__ffc_results to map(fz_filter_core__ffc_kept, to(fz_filter_core__ffc_entry) give back {item: fz_filter_core__ffc_entry.item, score: fz_filter_core__ffc_entry.score, positions: fz_filter_core__ffc_entry.positions, index: fz_filter_core__ffc_entry.index, length: fz_filter_core__ffc_entry.length} end)
+    if fz_filter_core__ffc_has_positive is no or fz_get_field(fz_filter_core__ffc_options, "no_sort", no) is yes then
+        give back fz_filter_core__ffc_results
     end
     give back fz_sort_results(fz_filter_core__ffc_results)
+end
+to fz_score_candidate(fz_score_candidate__index, fz_score_candidate__candidate, fz_score_candidate__parsed, fz_score_candidate__options, fz_score_candidate__base_index)
+    set fz_score_candidate__ok to yes
+    set fz_score_candidate__score to 0
+    set fz_score_candidate__positions to []
+    for each fz_score_candidate__term in fz_score_candidate__parsed.terms
+        set fz_score_candidate__match to fz_term_match_options(fz_score_candidate__term, fz_score_candidate__candidate, fz_score_candidate__options)
+        if fz_score_candidate__term.negate is yes then
+            if fz_score_candidate__match.matched is yes then
+                set fz_score_candidate__ok to no
+            end
+        else
+            if fz_score_candidate__match.matched is no then
+                set fz_score_candidate__ok to no
+            else
+                set fz_score_candidate__score to fz_score_candidate__score + fz_score_candidate__match.score
+                set fz_score_candidate__positions to fz_merge_positions(fz_score_candidate__positions, fz_score_candidate__match.positions)
+            end
+        end
+    end
+    give back {ok: fz_score_candidate__ok, item: fz_score_candidate__candidate, score: fz_score_candidate__score, positions: fz_score_candidate__positions, index: fz_score_candidate__base_index + fz_score_candidate__index, length: length(to_text(fz_score_candidate__candidate))}
 end
 to fz_batch_sizes(fz_batch_sizes__fbs_total, fz_batch_sizes__fbs_workers)
     if fz_batch_sizes__fbs_total <= 0 then
@@ -678,19 +743,18 @@ to fz_filter_with_options(fz_filter_with_options__fwo_candidates, fz_filter_with
         set fz_filter_with_options__fwo_start to 0
         while fz_filter_with_options__fwo_start < length(fz_filter_with_options__fwo_candidates)
             set fz_filter_with_options__fwo_part to fz_filter_core(fz_slice(fz_filter_with_options__fwo_candidates, fz_filter_with_options__fwo_start, fz_filter_with_options__fwo_chunk), fz_filter_with_options__fwo_query, fz_filter_with_options__fwo_options, fz_filter_with_options__fwo_start)
-            for each fz_filter_with_options__fwo_result in fz_filter_with_options__fwo_part
-                set fz_filter_with_options__fwo_results to push(fz_filter_with_options__fwo_results, fz_filter_with_options__fwo_result)
+            if length(fz_filter_with_options__fwo_part) > 0 then
+                if length(fz_filter_with_options__fwo_results) is 0 then
+                    set fz_filter_with_options__fwo_results to fz_filter_with_options__fwo_part
+                else
+                    set fz_filter_with_options__fwo_results to chain(fz_filter_with_options__fwo_results, fz_filter_with_options__fwo_part)
+                end
             end
             set fz_filter_with_options__fwo_start to fz_filter_with_options__fwo_start + fz_filter_with_options__fwo_chunk
         end
-        if fz_has_positive_query(fz_filter_with_options__fwo_query) is yes then
+        if fz_has_positive_query(fz_filter_with_options__fwo_query) is yes and fz_get_field(fz_filter_with_options__fwo_options, "no_sort", no) is no then
             set fz_filter_with_options__fwo_results to fz_sort_results(fz_filter_with_options__fwo_results)
-        else
-            set fz_filter_with_options__fwo_results to fz_sort_by_index(fz_filter_with_options__fwo_results)
         end
-    end
-    if fz_get_field(fz_filter_with_options__fwo_options, "no_sort", no) is yes then
-        set fz_filter_with_options__fwo_results to fz_sort_by_index(fz_filter_with_options__fwo_results)
     end
     set fz_filter_with_options__fwo_limit to fz_get_field(fz_filter_with_options__fwo_options, "max_results", 0)
     if fz_filter_with_options__fwo_limit > 0 and length(fz_filter_with_options__fwo_results) > fz_filter_with_options__fwo_limit then
@@ -832,15 +896,16 @@ to fz_split_text_lines(fz_split_text_lines__stl_text)
         give back [""]
     end
     set fz_split_text_lines__stl_raw to text.split(fz_split_text_lines__stl_value, "\n")
-    set fz_split_text_lines__stl_out to []
-    for each fz_split_text_lines__stl_line in fz_split_text_lines__stl_raw
-        set fz_split_text_lines__stl_clean to fz_split_text_lines__stl_line
-        if text.ends_with(fz_split_text_lines__stl_clean, "\r") then
-            set fz_split_text_lines__stl_clean to text.slice(fz_split_text_lines__stl_clean, 0, length(fz_split_text_lines__stl_clean) - 1)
-        end
-        set fz_split_text_lines__stl_out to push(fz_split_text_lines__stl_out, fz_split_text_lines__stl_clean)
+    if text.contains(fz_split_text_lines__stl_value, "\r") is no then
+        give back fz_split_text_lines__stl_raw
     end
-    give back fz_split_text_lines__stl_out
+    give back map(fz_split_text_lines__stl_raw, to(fz_split_text_lines__stl_line) give back fz_strip_trailing_cr(fz_split_text_lines__stl_line) end)
+end
+to fz_strip_trailing_cr(fz_strip_trailing_cr__line)
+    if text.ends_with(fz_strip_trailing_cr__line, "\r") then
+        give back text.slice(fz_strip_trailing_cr__line, 0, length(fz_strip_trailing_cr__line) - 1)
+    end
+    give back fz_strip_trailing_cr__line
 end
 to fz_read_lines(fz_read_lines__frl_path)
     give back fz_split_text_lines(files.read(fz_read_lines__frl_path))
@@ -874,6 +939,145 @@ to fz_is_directory(fz_is_directory__fid_path)
     catch fz_is_directory__fid_error
         give back no
     end
+end
+to fz_regex_escape_char(fz_regex_escape_char__rec_char)
+    if text.contains(".^$*+?()[]{}|\\", fz_regex_escape_char__rec_char) then
+        give back "\\" + fz_regex_escape_char__rec_char
+    end
+    give back fz_regex_escape_char__rec_char
+end
+to fz_glob_to_regex(fz_glob_to_regex__gtr_pattern)
+    set fz_glob_to_regex__gtr_out to "^"
+    set fz_glob_to_regex__gtr_i to 0
+    set fz_glob_to_regex__gtr_n to length(fz_glob_to_regex__gtr_pattern)
+    while fz_glob_to_regex__gtr_i < fz_glob_to_regex__gtr_n
+        set fz_glob_to_regex__gtr_ch to fz_char_at(fz_glob_to_regex__gtr_pattern, fz_glob_to_regex__gtr_i)
+        if fz_glob_to_regex__gtr_ch is "*" then
+            if fz_glob_to_regex__gtr_i + 1 < fz_glob_to_regex__gtr_n and fz_char_at(fz_glob_to_regex__gtr_pattern, fz_glob_to_regex__gtr_i + 1) is "*" then
+                while fz_glob_to_regex__gtr_i < fz_glob_to_regex__gtr_n and fz_char_at(fz_glob_to_regex__gtr_pattern, fz_glob_to_regex__gtr_i) is "*"
+                    set fz_glob_to_regex__gtr_i to fz_glob_to_regex__gtr_i + 1
+                end
+                if fz_glob_to_regex__gtr_i < fz_glob_to_regex__gtr_n and fz_char_at(fz_glob_to_regex__gtr_pattern, fz_glob_to_regex__gtr_i) is "/" then
+                    set fz_glob_to_regex__gtr_out to fz_glob_to_regex__gtr_out + "(.*/)?"
+                    set fz_glob_to_regex__gtr_i to fz_glob_to_regex__gtr_i + 1
+                else
+                    set fz_glob_to_regex__gtr_out to fz_glob_to_regex__gtr_out + ".*"
+                end
+            else
+                set fz_glob_to_regex__gtr_out to fz_glob_to_regex__gtr_out + "[^/]*"
+                set fz_glob_to_regex__gtr_i to fz_glob_to_regex__gtr_i + 1
+            end
+        else if fz_glob_to_regex__gtr_ch is "?" then
+            set fz_glob_to_regex__gtr_out to fz_glob_to_regex__gtr_out + "[^/]"
+            set fz_glob_to_regex__gtr_i to fz_glob_to_regex__gtr_i + 1
+        else
+            set fz_glob_to_regex__gtr_out to fz_glob_to_regex__gtr_out + fz_regex_escape_char(fz_glob_to_regex__gtr_ch)
+            set fz_glob_to_regex__gtr_i to fz_glob_to_regex__gtr_i + 1
+        end
+    end
+    give back fz_glob_to_regex__gtr_out + "$"
+end
+to fz_glob_match(fz_glob_match__gma_pattern, fz_glob_match__gma_value)
+    if fz_glob_match__gma_pattern is "" then
+        give back no
+    end
+    try
+        give back regex.is_match(fz_glob_match__gma_value, fz_glob_to_regex(fz_glob_match__gma_pattern))
+    catch fz_glob_match__gma_error
+        give back no
+    end
+end
+to fz_walk_hidden_name(fz_walk_hidden_name__whn_name)
+    if fz_walk_hidden_name__whn_name is "" then
+        give back no
+    end
+    if fz_walk_hidden_name__whn_name is "." or fz_walk_hidden_name__whn_name is ".." then
+        give back yes
+    end
+    give back text.starts_with(fz_walk_hidden_name__whn_name, ".")
+end
+to fz_walk_excluded(fz_walk_excluded__wex_rel, fz_walk_excluded__wex_name, fz_walk_excluded__wex_patterns)
+    for each fz_walk_excluded__wex_pattern in fz_walk_excluded__wex_patterns
+        if text.contains(fz_walk_excluded__wex_pattern, "/") then
+            if fz_glob_match(fz_walk_excluded__wex_pattern, fz_walk_excluded__wex_rel) then
+                give back yes
+            end
+        else
+            if fz_glob_match(fz_walk_excluded__wex_pattern, fz_walk_excluded__wex_name) then
+                give back yes
+            end
+            if fz_glob_match(fz_walk_excluded__wex_pattern, fz_walk_excluded__wex_rel) then
+                give back yes
+            end
+        end
+    end
+    give back no
+end
+to fz_walk_directory(fz_walk_directory__wdr_root, fz_walk_directory__wdr_options)
+    if fz_is_directory(fz_walk_directory__wdr_root) is no then
+        give back {ok: no, entries: [], warnings: [], skipped: 0, message: "Cannot read directory " + fz_walk_directory__wdr_root + ": not a readable directory."}
+    end
+    set fz_walk_directory__wdr_entries to []
+    set fz_walk_directory__wdr_warnings to []
+    set fz_walk_directory__wdr_skipped to 0
+    set fz_walk_directory__wdr_hidden to fz_get_field(fz_walk_directory__wdr_options, "walk_hidden", no)
+    set fz_walk_directory__wdr_dirs to fz_get_field(fz_walk_directory__wdr_options, "walk_dirs", no)
+    set fz_walk_directory__wdr_excludes to fz_get_field(fz_walk_directory__wdr_options, "walk_exclude", [])
+    set fz_walk_directory__wdr_limit to fz_get_field(fz_walk_directory__wdr_options, "walk_depth", FZ_WALK_DEFAULT_DEPTH)
+    if fz_walk_directory__wdr_limit <= 0 then
+        set fz_walk_directory__wdr_limit to FZ_WALK_DEFAULT_DEPTH
+    end
+    set fz_walk_directory__wdr_seen to [path.resolve(fz_walk_directory__wdr_root)]
+    set fz_walk_directory__wdr_stack to [{path: fz_walk_directory__wdr_root, rel: "", depth: 0, sigs: []}]
+    while length(fz_walk_directory__wdr_stack) > 0
+        set fz_walk_directory__wdr_frame to fz_walk_directory__wdr_stack[length(fz_walk_directory__wdr_stack) - 1]
+        set fz_walk_directory__wdr_stack to fz_slice(fz_walk_directory__wdr_stack, 0, length(fz_walk_directory__wdr_stack) - 1)
+        set fz_walk_directory__wdr_names to []
+        try
+            set fz_walk_directory__wdr_names to path.list(fz_walk_directory__wdr_frame.path)
+        catch fz_walk_directory__wdr_error
+            set fz_walk_directory__wdr_warnings to push(fz_walk_directory__wdr_warnings, "Cannot read directory " + fz_walk_directory__wdr_frame.path + ": " + to_text(fz_walk_directory__wdr_error))
+            set fz_walk_directory__wdr_skipped to fz_walk_directory__wdr_skipped + 1
+        end
+        set fz_walk_directory__wdr_sig to text.join(fz_walk_directory__wdr_names, "\u0000")
+        set fz_walk_directory__wdr_cycle to fz_list_has(fz_walk_directory__wdr_frame.sigs, fz_walk_directory__wdr_sig)
+        set fz_walk_directory__wdr_child_sigs to push(fz_walk_directory__wdr_frame.sigs, fz_walk_directory__wdr_sig)
+        for each fz_walk_directory__wdr_name in fz_walk_directory__wdr_names
+            if fz_walk_directory__wdr_cycle is no and length(fz_walk_directory__wdr_entries) < FZ_WALK_MAX_ENTRIES then
+                set fz_walk_directory__wdr_child to to_text(path.join(fz_walk_directory__wdr_frame.path, fz_walk_directory__wdr_name))
+                if fz_walk_directory__wdr_frame.rel is "" then
+                    set fz_walk_directory__wdr_child_rel to fz_walk_directory__wdr_name
+                else
+                    set fz_walk_directory__wdr_child_rel to fz_walk_directory__wdr_frame.rel + "/" + fz_walk_directory__wdr_name
+                end
+                set fz_walk_directory__wdr_skip to no
+                if fz_walk_directory__wdr_hidden is no and fz_walk_hidden_name(fz_walk_directory__wdr_name) then
+                    set fz_walk_directory__wdr_skip to yes
+                end
+                if fz_walk_directory__wdr_skip is no and fz_walk_excluded(fz_walk_directory__wdr_child_rel, fz_walk_directory__wdr_name, fz_walk_directory__wdr_excludes) then
+                    set fz_walk_directory__wdr_skip to yes
+                end
+                if fz_walk_directory__wdr_skip is no then
+                    if fz_is_directory(fz_walk_directory__wdr_child) is yes then
+                        set fz_walk_directory__wdr_real to path.resolve(fz_walk_directory__wdr_child)
+                        if fz_list_has(fz_walk_directory__wdr_seen, fz_walk_directory__wdr_real) is no then
+                            set fz_walk_directory__wdr_seen to push(fz_walk_directory__wdr_seen, fz_walk_directory__wdr_real)
+                            if fz_walk_directory__wdr_dirs is yes then
+                                set fz_walk_directory__wdr_entries to push(fz_walk_directory__wdr_entries, fz_walk_directory__wdr_child)
+                            end
+                            if fz_walk_directory__wdr_frame.depth + 1 < fz_walk_directory__wdr_limit then
+                                set fz_walk_directory__wdr_stack to push(fz_walk_directory__wdr_stack, {path: fz_walk_directory__wdr_child, rel: fz_walk_directory__wdr_child_rel, depth: fz_walk_directory__wdr_frame.depth + 1, sigs: fz_walk_directory__wdr_child_sigs})
+                            end
+                        end
+                    else
+                        set fz_walk_directory__wdr_entries to push(fz_walk_directory__wdr_entries, fz_walk_directory__wdr_child)
+                    end
+                end
+            end
+        end
+    end
+    set fz_walk_directory__wdr_entries to list.sort(fz_walk_directory__wdr_entries)
+    give back {ok: yes, entries: fz_walk_directory__wdr_entries, warnings: fz_walk_directory__wdr_warnings, skipped: fz_walk_directory__wdr_skipped, message: ""}
 end
 to fz_split_file_line(fz_split_file_line__fsf_item)
     set fz_split_file_line__fsf_text to to_text(fz_split_file_line__fsf_item)
@@ -1050,10 +1254,14 @@ to fz_result_selected(fz_result_selected__frs_state, fz_result_selected__frs_res
     give back no
 end
 to fz_current_result(fz_current_result__fcr_state)
-    if length(fz_current_result__fcr_state.filtered) is 0 then
+    set fz_current_result__fcr_matched to fz_matched_count(fz_current_result__fcr_state)
+    if fz_current_result__fcr_matched is 0 then
         give back nothing
     end
-    set fz_current_result__fcr_index to fz_clamp(fz_current_result__fcr_state.cursor, 0, length(fz_current_result__fcr_state.filtered) - 1)
+    set fz_current_result__fcr_index to fz_clamp(fz_current_result__fcr_state.cursor, 0, fz_current_result__fcr_matched - 1)
+    if fz_current_result__fcr_index >= length(fz_current_result__fcr_state.filtered) then
+        set fz_current_result__fcr_state to fz_materialize_through(fz_current_result__fcr_state, fz_current_result__fcr_index + 1)
+    end
     give back fz_current_result__fcr_state.filtered[fz_current_result__fcr_index]
 end
 to fz_current_item(fz_current_item__fci_state)
@@ -1074,12 +1282,16 @@ to fz_output_items(fz_output_items__foi_state)
     give back [fz_output_items__foi_current.item]
 end
 to fz_ensure_visible(fz_ensure_visible__fev_state)
-    if length(fz_ensure_visible__fev_state.filtered) is 0 then
+    set fz_ensure_visible__fev_matched to fz_matched_count(fz_ensure_visible__fev_state)
+    if fz_lazy_state(fz_ensure_visible__fev_state) is yes then
+        set fz_ensure_visible__fev_state to fz_materialize_through(fz_ensure_visible__fev_state, fz_min(fz_ensure_visible__fev_matched, fz_ensure_visible__fev_state.cursor + fz_ensure_visible__fev_state.page_size + FZ_LAZY_OVERSCAN))
+    end
+    if fz_ensure_visible__fev_matched is 0 then
         set fz_ensure_visible__fev_state.cursor to 0
         set fz_ensure_visible__fev_state.offset to 0
         give back fz_ensure_visible__fev_state
     end
-    set fz_ensure_visible__fev_state.cursor to fz_clamp(fz_ensure_visible__fev_state.cursor, 0, length(fz_ensure_visible__fev_state.filtered) - 1)
+    set fz_ensure_visible__fev_state.cursor to fz_clamp(fz_ensure_visible__fev_state.cursor, 0, fz_ensure_visible__fev_matched - 1)
     if fz_ensure_visible__fev_state.page_size < 1 then
         set fz_ensure_visible__fev_state.page_size to 1
     end
@@ -1089,34 +1301,44 @@ to fz_ensure_visible(fz_ensure_visible__fev_state)
     if fz_ensure_visible__fev_state.cursor >= fz_ensure_visible__fev_state.offset + fz_ensure_visible__fev_state.page_size then
         set fz_ensure_visible__fev_state.offset to fz_ensure_visible__fev_state.cursor - fz_ensure_visible__fev_state.page_size + 1
     end
-    set fz_ensure_visible__fev_state.offset to fz_clamp(fz_ensure_visible__fev_state.offset, 0, fz_max(0, length(fz_ensure_visible__fev_state.filtered) - fz_ensure_visible__fev_state.page_size))
+    set fz_ensure_visible__fev_state.offset to fz_clamp(fz_ensure_visible__fev_state.offset, 0, fz_max(0, fz_ensure_visible__fev_matched - fz_ensure_visible__fev_state.page_size))
     give back fz_ensure_visible__fev_state
 end
 to fz_set_query(fz_set_query__fsq_state, fz_set_query__fsq_query)
     set fz_set_query__fsq_state.query to fz_set_query__fsq_query
-    set fz_set_query__fsq_options to {exact: fz_set_query__fsq_state.exact, case_mode: fz_set_query__fsq_state.case_mode, no_sort: fz_set_query__fsq_state.no_sort, chunk_size: fz_set_query__fsq_state.chunk_size, workers: fz_set_query__fsq_state.workers, max_results: fz_set_query__fsq_state.max_results}
-    set fz_set_query__fsq_filtered to fz_filter_with_options(fz_set_query__fsq_state.candidates, fz_set_query__fsq_query, fz_set_query__fsq_options)
-    if fz_set_query__fsq_state.sort_mode is "score" and fz_has_positive_query(fz_set_query__fsq_query) is no then
-        set fz_set_query__fsq_state.filtered to fz_set_query__fsq_filtered
+    set fz_set_query__fsq_state.lazy to no
+    if fz_should_lazy(fz_set_query__fsq_state.candidates, fz_set_query__fsq_state.options, fz_set_query__fsq_query, fz_set_query__fsq_state.sort_mode) is yes then
+        set fz_set_query__fsq_state.lazy to yes
+        set fz_set_query__fsq_state.matched to fz_effective_total(length(fz_set_query__fsq_state.candidates), fz_set_query__fsq_state.options)
+        set fz_set_query__fsq_state.filtered to fz_make_result_range(fz_set_query__fsq_state.candidates, 0, fz_min(fz_set_query__fsq_state.matched, fz_set_query__fsq_state.page_size + FZ_LAZY_OVERSCAN))
     else
-        set fz_set_query__fsq_state.filtered to fz_resort(fz_set_query__fsq_filtered, fz_set_query__fsq_state.sort_mode)
+        set fz_set_query__fsq_options to {exact: fz_set_query__fsq_state.exact, case_mode: fz_set_query__fsq_state.case_mode, no_sort: fz_set_query__fsq_state.no_sort, chunk_size: fz_set_query__fsq_state.chunk_size, workers: fz_set_query__fsq_state.workers, max_results: fz_set_query__fsq_state.max_results}
+        set fz_set_query__fsq_filtered to fz_filter_with_options(fz_set_query__fsq_state.candidates, fz_set_query__fsq_query, fz_set_query__fsq_options)
+        if fz_set_query__fsq_state.sort_mode is "score" and fz_has_positive_query(fz_set_query__fsq_query) is no then
+            set fz_set_query__fsq_state.filtered to fz_set_query__fsq_filtered
+        else
+            set fz_set_query__fsq_state.filtered to fz_resort(fz_set_query__fsq_filtered, fz_set_query__fsq_state.sort_mode)
+        end
+        set fz_set_query__fsq_state.matched to length(fz_set_query__fsq_state.filtered)
     end
     set fz_set_query__fsq_state.cursor to 0
     set fz_set_query__fsq_state.offset to 0
     set fz_set_query__fsq_state.preview_offset to 0
     give back fz_set_query__fsq_state
 end
+
 to fz_move_cursor(fz_move_cursor__fmc_state, fz_move_cursor__fmc_delta)
-    if length(fz_move_cursor__fmc_state.filtered) is 0 then
+    set fz_move_cursor__fmc_matched to fz_matched_count(fz_move_cursor__fmc_state)
+    if fz_move_cursor__fmc_matched is 0 then
         set fz_move_cursor__fmc_state.cursor to 0
         set fz_move_cursor__fmc_state.offset to 0
         give back fz_move_cursor__fmc_state
     end
     set fz_move_cursor__fmc_next to fz_move_cursor__fmc_state.cursor + fz_move_cursor__fmc_delta
     if fz_get_field(fz_move_cursor__fmc_state, "cycle", no) is yes then
-        set fz_move_cursor__fmc_state.cursor to fz_wrap_index(fz_move_cursor__fmc_next, length(fz_move_cursor__fmc_state.filtered))
+        set fz_move_cursor__fmc_state.cursor to fz_wrap_index(fz_move_cursor__fmc_next, fz_move_cursor__fmc_matched)
     else
-        set fz_move_cursor__fmc_state.cursor to fz_clamp(fz_move_cursor__fmc_next, 0, length(fz_move_cursor__fmc_state.filtered) - 1)
+        set fz_move_cursor__fmc_state.cursor to fz_clamp(fz_move_cursor__fmc_next, 0, fz_move_cursor__fmc_matched - 1)
     end
     set fz_move_cursor__fmc_state.preview_offset to 0
     give back fz_ensure_visible(fz_move_cursor__fmc_state)
@@ -1150,9 +1372,16 @@ to fz_toggle_selection(fz_toggle_selection__fts_state)
     give back fz_toggle_selection__fts_state
 end
 to fz_select_all(fz_select_all__fsa_state)
-    for each fz_select_all__fsa_result in fz_select_all__fsa_state.filtered
-        if fz_result_selected(fz_select_all__fsa_state, fz_select_all__fsa_result) is no then
-            set fz_select_all__fsa_state.selected to push(fz_select_all__fsa_state.selected, {item: fz_select_all__fsa_result.item, index: fz_select_all__fsa_result.index})
+    if fz_lazy_state(fz_select_all__fsa_state) is yes then
+        set fz_select_all__fsa_state to fz_materialize_all(fz_select_all__fsa_state)
+    end
+    if length(fz_select_all__fsa_state.selected) is 0 then
+        set fz_select_all__fsa_state.selected to map(fz_select_all__fsa_state.filtered, to(fz_select_all__fsa_result) give back {item: fz_select_all__fsa_result.item, index: fz_select_all__fsa_result.index} end)
+    else
+        for each fz_select_all__fsa_result in fz_select_all__fsa_state.filtered
+            if fz_result_selected(fz_select_all__fsa_state, fz_select_all__fsa_result) is no then
+                set fz_select_all__fsa_state.selected to push(fz_select_all__fsa_state.selected, {item: fz_select_all__fsa_result.item, index: fz_select_all__fsa_result.index})
+            end
         end
     end
     set fz_select_all__fsa_state.message to "Selected " + to_text(fz_selection_count(fz_select_all__fsa_state))
@@ -1182,6 +1411,9 @@ to fz_toggle_help(fz_toggle_help__fth_state)
     give back fz_toggle_help__fth_state
 end
 to fz_toggle_sort(fz_toggle_sort__fts_state)
+    if fz_lazy_state(fz_toggle_sort__fts_state) is yes then
+        set fz_toggle_sort__fts_state to fz_materialize_all(fz_toggle_sort__fts_state)
+    end
     if fz_toggle_sort__fts_state.sort_mode is "score" then
         set fz_toggle_sort__fts_state.sort_mode to "index"
     else if fz_toggle_sort__fts_state.sort_mode is "index" then
@@ -1193,6 +1425,7 @@ to fz_toggle_sort(fz_toggle_sort__fts_state)
     if fz_toggle_sort__fts_state.sort_mode is "score" and fz_has_positive_query(fz_toggle_sort__fts_state.query) is no then
         set fz_toggle_sort__fts_state.filtered to fz_sort_by_index(fz_toggle_sort__fts_state.filtered)
     end
+    set fz_toggle_sort__fts_state.matched to length(fz_toggle_sort__fts_state.filtered)
     set fz_toggle_sort__fts_state.cursor to 0
     set fz_toggle_sort__fts_state.offset to 0
     set fz_toggle_sort__fts_state.message to "Sort: " + fz_toggle_sort__fts_state.sort_mode
@@ -1588,10 +1821,10 @@ to fz_apply_key(fz_apply_key__fak_state, fz_apply_key__fak_raw_key)
         give back fz_move_cursor(fz_apply_key__fak_state, -1)
     end
     if fz_apply_key__fak_command is "g" or fz_apply_key__fak_command is "home" or fz_apply_key__fak_command is "first" then
-        give back fz_move_cursor(fz_apply_key__fak_state, - length(fz_apply_key__fak_state.filtered))
+        give back fz_move_cursor(fz_apply_key__fak_state, - fz_matched_count(fz_apply_key__fak_state))
     end
     if fz_apply_key__fak_command is "end" or fz_apply_key__fak_command is "last" then
-        give back fz_move_cursor(fz_apply_key__fak_state, length(fz_apply_key__fak_state.filtered))
+        give back fz_move_cursor(fz_apply_key__fak_state, fz_matched_count(fz_apply_key__fak_state))
     end
     if fz_apply_key__fak_command is "pgup" or fz_apply_key__fak_command is "page-up" or fz_apply_key__fak_command is "pageup" or fz_apply_key__fak_command is "ctrl-b" then
         give back fz_move_cursor(fz_apply_key__fak_state, - fz_apply_key__fak_state.page_size)
@@ -1661,15 +1894,8 @@ to fz_apply_keys(fz_apply_keys__fak_state, fz_apply_keys__fak_keys)
     give back fz_apply_keys__fak_current
 end
 // ---- TUI state and rendering --------------------------------------------
-to fz_page_size(fz_page_size__fps_height)
-    set fz_page_size__fps_size to fz_page_size__fps_height - 3
-    if fz_page_size__fps_size < 1 then
-        set fz_page_size__fps_size to 1
-    end
-    give back fz_page_size__fps_size
-end
 to fz_initial_state(fz_initial_state__fis_candidates, fz_initial_state__fis_options, fz_initial_state__fis_bindings)
-    set fz_initial_state__fis_state to {query: "", candidates: fz_initial_state__fis_candidates, filtered: [], cursor: 0, selected: [], offset: 0, page_size: 0, preview: yes, preview_offset: 0, show_help: no, sort_mode: "score", running: yes, accepted: no, action: "", command: "", output: "", message: "", header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, bindings: fz_initial_state__fis_bindings, multi: yes, print_query: no, print0: no, color: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, chunk_size: 0, workers: 1, max_results: 0, expect_keys: [], expect_key: "", options: fz_initial_state__fis_options}
+    set fz_initial_state__fis_state to {query: "", candidates: fz_initial_state__fis_candidates, filtered: [], cursor: 0, selected: [], offset: 0, page_size: 0, preview: yes, preview_offset: 0, show_help: no, sort_mode: "score", running: yes, accepted: no, action: "", command: "", output: "", message: "", header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, bindings: fz_initial_state__fis_bindings, multi: yes, print_query: no, print0: no, color: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, chunk_size: 0, workers: 1, max_results: 0, expect_keys: [], expect_key: "", lazy: no, matched: 0, preview_generation: 0, preview_cleanup_pending: no, options: fz_initial_state__fis_options}
     set fz_initial_state__fis_state.preview to fz_get_field(fz_initial_state__fis_options, "preview", yes)
     set fz_initial_state__fis_state.header to fz_get_field(fz_initial_state__fis_options, "header", "")
     set fz_initial_state__fis_state.prompt to fz_get_field(fz_initial_state__fis_options, "prompt", "> ")
@@ -1693,7 +1919,14 @@ to fz_initial_state(fz_initial_state__fis_candidates, fz_initial_state__fis_opti
     end
     set fz_initial_state__fis_state.page_size to fz_page_size(fz_initial_state__fis_state.height)
     set fz_initial_state__fis_filter_options to {exact: fz_initial_state__fis_state.exact, case_mode: fz_initial_state__fis_state.case_mode, no_sort: fz_initial_state__fis_state.no_sort, chunk_size: fz_initial_state__fis_state.chunk_size, workers: fz_initial_state__fis_state.workers, max_results: fz_initial_state__fis_state.max_results}
-    set fz_initial_state__fis_state.filtered to fz_filter_with_options(fz_initial_state__fis_candidates, "", fz_initial_state__fis_filter_options)
+    if fz_should_lazy(fz_initial_state__fis_candidates, fz_initial_state__fis_options, "", fz_initial_state__fis_state.sort_mode) is yes then
+        set fz_initial_state__fis_state.lazy to yes
+        set fz_initial_state__fis_state.matched to fz_effective_total(length(fz_initial_state__fis_candidates), fz_initial_state__fis_options)
+        set fz_initial_state__fis_state.filtered to fz_make_result_range(fz_initial_state__fis_candidates, 0, fz_min(fz_initial_state__fis_state.matched, fz_initial_state__fis_state.page_size + FZ_LAZY_OVERSCAN))
+    else
+        set fz_initial_state__fis_state.filtered to fz_filter_with_options(fz_initial_state__fis_candidates, "", fz_initial_state__fis_filter_options)
+        set fz_initial_state__fis_state.matched to length(fz_initial_state__fis_state.filtered)
+    end
     return fz_ensure_visible(fz_initial_state__fis_state)
 end
 to fz_list_row(fz_list_row__flr_result, fz_list_row__flr_state, fz_list_row__flr_is_cursor)
@@ -1722,7 +1955,7 @@ to fz_render(fz_render__frn_state)
     set fz_render__frn_state to fz_ensure_visible(fz_render__frn_state)
     set fz_render__frn_lines to []
     set fz_render__frn_total to length(fz_render__frn_state.candidates)
-    set fz_render__frn_matched to length(fz_render__frn_state.filtered)
+    set fz_render__frn_matched to fz_matched_count(fz_render__frn_state)
     set fz_render__frn_header to fz_render__frn_state.header
     if fz_render__frn_header is "" then
         set fz_render__frn_header to FZ_APP_NAME + " " + FZ_APP_VERSION
@@ -1824,9 +2057,77 @@ to fz_ansi_clear(fz_ansi_clear__fac_clear)
     set fz_ansi_clear__fac_escape to bytes.text([27])
     give back fz_ansi_clear__fac_escape + "[2J" + fz_ansi_clear__fac_escape + "[H"
 end
+to fz_alternate_screen_enter()
+    give back FZ_ESC + "[?1049h" + FZ_ESC + "[H" + FZ_ESC + "[?25l"
+end
+to fz_alternate_screen_leave()
+    give back FZ_ESC + "[?25h" + FZ_ESC + "[?1049l"
+end
+to fz_record_with(fz_record_with__rw_field_record, fz_record_with__rw_name, fz_record_with__rw_value)
+    set fz_record_with__rw_keys to keys(fz_record_with__rw_field_record)
+    set fz_record_with__rw_values to values(fz_record_with__rw_field_record)
+    set fz_record_with__rw_out to []
+    set fz_record_with__rw_i to 0
+    set fz_record_with__rw_found to no
+    while fz_record_with__rw_i < length(fz_record_with__rw_keys)
+        if fz_record_with__rw_keys[fz_record_with__rw_i] is fz_record_with__rw_name then
+            set fz_record_with__rw_out to push(fz_record_with__rw_out, fz_record_with__rw_value)
+            set fz_record_with__rw_found to yes
+        else
+            set fz_record_with__rw_out to push(fz_record_with__rw_out, fz_record_with__rw_values[fz_record_with__rw_i])
+        end
+        set fz_record_with__rw_i to fz_record_with__rw_i + 1
+    end
+    if fz_record_with__rw_found is no then
+        set fz_record_with__rw_keys to push(fz_record_with__rw_keys, fz_record_with__rw_name)
+        set fz_record_with__rw_out to push(fz_record_with__rw_out, fz_record_with__rw_value)
+    end
+    give back collections.namedtuple(fz_record_with__rw_keys, fz_record_with__rw_out)
+end
+to fz_preview_begin(fz_preview_begin__pbg_state)
+    set fz_preview_begin__pbg_state.preview_generation to fz_get_field(fz_preview_begin__pbg_state, "preview_generation", 0) + 1
+    set fz_preview_begin__pbg_state.preview_cleanup_pending to yes
+    give back fz_preview_begin__pbg_state
+end
+to fz_preview_cleanup(fz_preview_cleanup__pcl_state)
+    set fz_preview_cleanup__pcl_killed to 0
+    if fz_get_field(fz_preview_cleanup__pcl_state, "preview_cleanup_pending", no) is yes then
+        set fz_preview_cleanup__pcl_killed to 1
+    end
+    set fz_preview_cleanup__pcl_next to fz_record_with(fz_preview_cleanup__pcl_state, "preview_cleanup_pending", no)
+    give back {ok: yes, cleaned: yes, killed: fz_preview_cleanup__pcl_killed, generation: fz_get_field(fz_preview_cleanup__pcl_state, "preview_generation", 0), state: fz_preview_cleanup__pcl_next}
+end
+to fz_debounce_ready(fz_debounce_ready__dr_previous_ms, fz_debounce_ready__dr_now_ms, fz_debounce_ready__dr_debounce_ms)
+    if fz_debounce_ready__dr_debounce_ms <= 0 then
+        give back yes
+    end
+    if fz_debounce_ready__dr_previous_ms <= 0 then
+        give back yes
+    end
+    give back fz_debounce_ready__dr_now_ms - fz_debounce_ready__dr_previous_ms >= fz_debounce_ready__dr_debounce_ms
+end
+to fz_debounce_batch(fz_debounce_batch__dbt_keys, fz_debounce_batch__dbt_debounce_ms)
+    give back {keys: fz_debounce_batch__dbt_keys, count: length(fz_debounce_batch__dbt_keys), wait_ms: fz_debounce_batch__dbt_debounce_ms}
+end
+to fz_collect_raw_keys(fz_collect_raw_keys__crk_first)
+    set fz_collect_raw_keys__crk_keys to [fz_collect_raw_keys__crk_first]
+    while length(fz_collect_raw_keys__crk_keys) < FZ_RAW_DRAIN_LIMIT
+        set fz_collect_raw_keys__crk_next to nothing
+        try
+            set fz_collect_raw_keys__crk_next to tui.poll_key([])
+        catch fz_collect_raw_keys__crk_error
+            set fz_collect_raw_keys__crk_next to nothing
+        end
+        if fz_collect_raw_keys__crk_next is nothing then
+            give back fz_collect_raw_keys__crk_keys
+        end
+        set fz_collect_raw_keys__crk_keys to push(fz_collect_raw_keys__crk_keys, to_text(fz_collect_raw_keys__crk_next))
+    end
+    give back fz_collect_raw_keys__crk_keys
+end
 // ---- Command line --------------------------------------------------------
 to fz_default_options(fz_default_options__fdo_value)
-    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no}
+    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, walk: [], walk_depth: FZ_WALK_DEFAULT_DEPTH, walk_hidden: no, walk_dirs: no, walk_exclude: [], debounce_ms: FZ_DEFAULT_DEBOUNCE_MS, tui_mode: "line", history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no}
 end
 to fz_parse_uint(fz_parse_uint__fpu_text)
     if regex.is_match(fz_parse_uint__fpu_text, "^[0-9]+$") is no then
@@ -1847,8 +2148,126 @@ to fz_take_value(fz_take_value__ftv_args, fz_take_value__ftv_index, fz_take_valu
     end
     give back {value: fz_take_value__ftv_args[fz_take_value__ftv_index + 1], next: fz_take_value__ftv_index + 2, error: nothing}
 end
+to fz_extract_extras(fz_extract_extras__ext_base, fz_extract_extras__ext_arguments)
+    set fz_extract_extras__ext_options to fz_extract_extras__ext_base
+    set fz_extract_extras__ext_rest to []
+    set fz_extract_extras__ext_i to 0
+    while fz_extract_extras__ext_i < length(fz_extract_extras__ext_arguments)
+        set fz_extract_extras__ext_arg to fz_extract_extras__ext_arguments[fz_extract_extras__ext_i]
+        if fz_extract_extras__ext_arg is "--" then
+            while fz_extract_extras__ext_i < length(fz_extract_extras__ext_arguments)
+                set fz_extract_extras__ext_rest to push(fz_extract_extras__ext_rest, fz_extract_extras__ext_arguments[fz_extract_extras__ext_i])
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            end
+        else
+            set fz_extract_extras__ext_name to fz_extract_extras__ext_arg
+            set fz_extract_extras__ext_inline to nothing
+            if text.starts_with(fz_extract_extras__ext_arg, "--") then
+                set fz_extract_extras__ext_eq to text.index_of(fz_extract_extras__ext_arg, "=")
+                if fz_extract_extras__ext_eq is not nothing then
+                    set fz_extract_extras__ext_name to text.slice(fz_extract_extras__ext_arg, 0, fz_extract_extras__ext_eq)
+                    set fz_extract_extras__ext_inline to text.slice(fz_extract_extras__ext_arg, fz_extract_extras__ext_eq + 1, length(fz_extract_extras__ext_arg) - fz_extract_extras__ext_eq - 1)
+                end
+            end
+            set fz_extract_extras__ext_handled to yes
+            if fz_extract_extras__ext_name is "--walk" or fz_extract_extras__ext_name is "--walk-dir" or fz_extract_extras__ext_name is "--input-dir" or fz_extract_extras__ext_name is "--dir" or fz_extract_extras__ext_name is "-d" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.walk to push(fz_extract_extras__ext_options.walk, fz_extract_extras__ext_take.value)
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--walk-depth" or fz_extract_extras__ext_name is "--max-depth" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_number to fz_parse_uint(fz_extract_extras__ext_take.value)
+                if fz_extract_extras__ext_number is nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " needs a non-negative number of at most " + to_text(FZ_MAX_LAYOUT_NUMBER) + "."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                if fz_extract_extras__ext_number > FZ_MAX_LAYOUT_NUMBER then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " needs a non-negative number of at most " + to_text(FZ_MAX_LAYOUT_NUMBER) + "."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.walk_depth to fz_extract_extras__ext_number
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--walk-hidden" or fz_extract_extras__ext_name is "--hidden" then
+                set fz_extract_extras__ext_options.walk_hidden to yes
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            else if fz_extract_extras__ext_name is "--no-walk-hidden" or fz_extract_extras__ext_name is "--no-hidden" then
+                set fz_extract_extras__ext_options.walk_hidden to no
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            else if fz_extract_extras__ext_name is "--walk-dirs" or fz_extract_extras__ext_name is "--dirs" then
+                set fz_extract_extras__ext_options.walk_dirs to yes
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            else if fz_extract_extras__ext_name is "--no-walk-dirs" or fz_extract_extras__ext_name is "--no-dirs" then
+                set fz_extract_extras__ext_options.walk_dirs to no
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            else if fz_extract_extras__ext_name is "--exclude" or fz_extract_extras__ext_name is "--walk-exclude" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.walk_exclude to push(fz_extract_extras__ext_options.walk_exclude, fz_extract_extras__ext_take.value)
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--debounce" or fz_extract_extras__ext_name is "--debounce-ms" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_number to fz_parse_uint(fz_extract_extras__ext_take.value)
+                if fz_extract_extras__ext_number is nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " needs a non-negative number of at most " + to_text(FZ_MAX_LAYOUT_NUMBER) + "."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                if fz_extract_extras__ext_number > FZ_MAX_LAYOUT_NUMBER then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " needs a non-negative number of at most " + to_text(FZ_MAX_LAYOUT_NUMBER) + "."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.debounce_ms to fz_extract_extras__ext_number
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--tui" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                if fz_extract_extras__ext_take.value is not "line" and fz_extract_extras__ext_take.value is not "raw" and fz_extract_extras__ext_take.value is not "auto" then
+                    set fz_extract_extras__ext_options.error to "--tui needs line, raw, or auto."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.tui_mode to fz_extract_extras__ext_take.value
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--raw" then
+                set fz_extract_extras__ext_options.tui_mode to "raw"
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            else if fz_extract_extras__ext_name is "--line" then
+                set fz_extract_extras__ext_options.tui_mode to "line"
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            else
+                set fz_extract_extras__ext_handled to no
+            end
+            if fz_extract_extras__ext_handled is no then
+                set fz_extract_extras__ext_rest to push(fz_extract_extras__ext_rest, fz_extract_extras__ext_arg)
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            end
+        end
+    end
+    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+end
 to fz_parse_args(fz_parse_args__fpa_arguments)
-    set fz_parse_args__fpa_options to fz_default_options(nothing)
+    set fz_parse_args__fpa_extras to fz_extract_extras(fz_default_options(nothing), fz_parse_args__fpa_arguments)
+    set fz_parse_args__fpa_options to fz_parse_args__fpa_extras.options
+    if fz_parse_args__fpa_options.error is not nothing then
+        give back fz_parse_args__fpa_options
+    end
+    set fz_parse_args__fpa_arguments to fz_parse_args__fpa_extras.rest
     set fz_parse_args__fpa_i to 0
     set fz_parse_args__fpa_stop to no
     while fz_parse_args__fpa_i < length(fz_parse_args__fpa_arguments)
@@ -2279,8 +2698,13 @@ to fz_load_candidates(fz_load_candidates__flc_options)
     for each fz_load_candidates__flc_file in fz_load_candidates__flc_options.files
         set fz_load_candidates__flc_paths to push(fz_load_candidates__flc_paths, fz_load_candidates__flc_file)
     end
+    for each fz_load_candidates__flc_walk in fz_get_field(fz_load_candidates__flc_options, "walk", [])
+        if fz_list_has(fz_load_candidates__flc_paths, fz_load_candidates__flc_walk) is no then
+            set fz_load_candidates__flc_paths to push(fz_load_candidates__flc_paths, fz_load_candidates__flc_walk)
+        end
+    end
     if length(fz_load_candidates__flc_paths) is 0 then
-        give back {ok: no, candidates: [], header: "", message: "No input file given. Use --input FILE, --input -, or --help.", warnings: [], skipped: 0}
+        give back {ok: no, candidates: [], header: "", message: "No input file given. Use --input FILE, --input -, --walk DIR, or --help.", warnings: [], skipped: 0}
     end
     set fz_load_candidates__flc_stdin to fz_get_field(fz_load_candidates__flc_options, "stdin_text", nothing)
     set fz_load_candidates__flc_read0 to fz_get_field(fz_load_candidates__flc_options, "read0", no)
@@ -2292,6 +2716,24 @@ to fz_load_candidates(fz_load_candidates__flc_options)
     for each fz_load_candidates__flc_path in fz_load_candidates__flc_paths
         set fz_load_candidates__flc_lines to []
         set fz_load_candidates__flc_too_large to no
+        set fz_load_candidates__flc_directory to no
+        if fz_load_candidates__flc_path is not "-" and fz_is_directory(fz_load_candidates__flc_path) is yes then
+            set fz_load_candidates__flc_directory to yes
+            set fz_load_candidates__flc_walked to fz_walk_directory(fz_load_candidates__flc_path, fz_load_candidates__flc_options)
+            if fz_load_candidates__flc_walked.ok is no then
+                if fz_load_candidates__flc_ignore_missing is yes then
+                    set fz_load_candidates__flc_warnings to push(fz_load_candidates__flc_warnings, fz_load_candidates__flc_walked.message)
+                    set fz_load_candidates__flc_skipped to fz_load_candidates__flc_skipped + 1
+                else
+                    give back {ok: no, candidates: [], header: "", message: fz_load_candidates__flc_walked.message, warnings: fz_load_candidates__flc_warnings, skipped: fz_load_candidates__flc_skipped}
+                end
+            else
+                set fz_load_candidates__flc_lines to fz_load_candidates__flc_walked.entries
+                set fz_load_candidates__flc_warnings to chain(fz_load_candidates__flc_warnings, fz_load_candidates__flc_walked.warnings)
+                set fz_load_candidates__flc_skipped to fz_load_candidates__flc_skipped + fz_load_candidates__flc_walked.skipped
+            end
+        end
+        if fz_load_candidates__flc_directory is no then
         if fz_load_candidates__flc_path is "-" and fz_load_candidates__flc_stdin is not nothing then
             if fz_load_candidates__flc_max_bytes > 0 and length(bytes.from_text(fz_load_candidates__flc_stdin)) > fz_load_candidates__flc_max_bytes then
                 set fz_load_candidates__flc_too_large to yes
@@ -2320,6 +2762,7 @@ to fz_load_candidates(fz_load_candidates__flc_options)
                 end
             end
         end
+        end
         if fz_load_candidates__flc_too_large is yes then
             set fz_load_candidates__flc_message to "Input " + fz_load_candidates__flc_path + " exceeds --max-input-bytes (" + to_text(fz_load_candidates__flc_max_bytes) + ")."
             if fz_load_candidates__flc_ignore_missing is yes then
@@ -2331,8 +2774,12 @@ to fz_load_candidates(fz_load_candidates__flc_options)
                 give back {ok: no, candidates: [], header: "", message: fz_load_candidates__flc_message, warnings: fz_load_candidates__flc_warnings, skipped: fz_load_candidates__flc_skipped}
             end
         end
-        for each fz_load_candidates__flc_line in fz_load_candidates__flc_lines
-            set fz_load_candidates__flc_candidates to push(fz_load_candidates__flc_candidates, fz_load_candidates__flc_line)
+        if length(fz_load_candidates__flc_lines) > 0 then
+            if length(fz_load_candidates__flc_candidates) is 0 then
+                set fz_load_candidates__flc_candidates to fz_load_candidates__flc_lines
+            else
+                set fz_load_candidates__flc_candidates to chain(fz_load_candidates__flc_candidates, fz_load_candidates__flc_lines)
+            end
         end
     end
     set fz_load_candidates__flc_header_text to ""
@@ -2352,18 +2799,31 @@ to fz_load_candidates(fz_load_candidates__flc_options)
     give back {ok: yes, candidates: fz_load_candidates__flc_candidates, header: fz_load_candidates__flc_header_text, message: "", warnings: fz_load_candidates__flc_warnings, skipped: fz_load_candidates__flc_skipped}
 end
 to fz_filter_output_with_options(fz_filter_output__ffo_candidates, fz_filter_output__ffo_query, fz_filter_output__ffo_print_query, fz_filter_output__ffo_print0, fz_filter_output__ffo_options)
-    set fz_filter_output__ffo_results to fz_filter_with_options(fz_filter_output__ffo_candidates, fz_filter_output__ffo_query, fz_filter_output__ffo_options)
-    set fz_filter_output__ffo_items to []
-    for each fz_filter_output__ffo_result in fz_filter_output__ffo_results
-        set fz_filter_output__ffo_items to push(fz_filter_output__ffo_items, fz_filter_output__ffo_result.item)
+    set fz_filter_output__ffo_parsed to fz_parse_query(fz_filter_output__ffo_query)
+    if length(fz_filter_output__ffo_parsed.terms) is 0 then
+        set fz_filter_output__ffo_items to fz_filter_output__ffo_candidates
+        set fz_filter_output__ffo_limit to fz_get_field(fz_filter_output__ffo_options, "max_results", 0)
+        if fz_filter_output__ffo_limit > 0 and length(fz_filter_output__ffo_items) > fz_filter_output__ffo_limit then
+            set fz_filter_output__ffo_items to fz_slice(fz_filter_output__ffo_items, 0, fz_filter_output__ffo_limit)
+        end
+        set fz_filter_output__ffo_lines to []
+        if fz_filter_output__ffo_print_query is yes then
+            set fz_filter_output__ffo_lines to [fz_filter_output__ffo_query]
+        end
+        set fz_filter_output__ffo_lines to chain(fz_filter_output__ffo_lines, fz_filter_output__ffo_items)
+        set fz_filter_output__ffo_separator to "\n"
+        if fz_filter_output__ffo_print0 is yes then
+            set fz_filter_output__ffo_separator to FZ_NUL
+        end
+        give back {ok: yes, output: text.join(fz_filter_output__ffo_lines, fz_filter_output__ffo_separator), count: length(fz_filter_output__ffo_items), items: fz_filter_output__ffo_items}
     end
+    set fz_filter_output__ffo_results to fz_filter_with_options(fz_filter_output__ffo_candidates, fz_filter_output__ffo_query, fz_filter_output__ffo_options)
+    set fz_filter_output__ffo_items to map(fz_filter_output__ffo_results, to(fz_filter_output__ffo_result) give back fz_filter_output__ffo_result.item end)
     set fz_filter_output__ffo_lines to []
     if fz_filter_output__ffo_print_query is yes then
-        set fz_filter_output__ffo_lines to push(fz_filter_output__ffo_lines, fz_filter_output__ffo_query)
+        set fz_filter_output__ffo_lines to [fz_filter_output__ffo_query]
     end
-    for each fz_filter_output__ffo_item in fz_filter_output__ffo_items
-        set fz_filter_output__ffo_lines to push(fz_filter_output__ffo_lines, fz_filter_output__ffo_item)
-    end
+    set fz_filter_output__ffo_lines to chain(fz_filter_output__ffo_lines, fz_filter_output__ffo_items)
     set fz_filter_output__ffo_separator to "\n"
     if fz_filter_output__ffo_print0 is yes then
         set fz_filter_output__ffo_separator to FZ_NUL
@@ -2375,6 +2835,7 @@ to fz_filter_output(fz_filter_output__ffo_candidates, fz_filter_output__ffo_quer
 end
 to fz_usage()
     set fz_usage__fzu_lines to [FZ_APP_NAME + " " + FZ_APP_VERSION + " - interactive fuzzy finder with preview, multi-select and shell key bindings", "", "Usage:", "  rb run src/app-fzf.rb [options] --input FILE", "  rb run src/app-fzf.rb --filter QUERY --input FILE", "  find . -type f | rb run src/app-fzf.rb --filter QUERY --input -", "", "Options:", "  -i, --input FILE       read candidates from FILE, or - for stdin in --filter mode; positional files also work", "  -q, --query TEXT       start with an initial query", "  -f, --filter TEXT      print matches without opening the TUI", "  -b, --bind SPEC        add a key binding (repeatable)", "  -m, --multi            allow multiple selections (default)", "      --no-multi         replace the selection on each toggle", "      --preview          show the preview pane (default)", "      --no-preview       hide the preview pane", "      --preview-lines N  number of preview lines (default 12)", "      --preview-offset N start the preview at line N", "      --header TEXT      header shown above the query", "      --prompt TEXT      prompt prefix (default \"> \")", "      --width N          fixed TUI width (minimum 20)", "      --height N         fixed TUI height (minimum 5)", "      --color            highlight matched characters with ANSI color", "      --print-query      print the query before the selection", "      --print0           separate output items with NUL", "      --select-all       start with every match selected", "      --read0            read NUL-separated input records", "      --unique           drop duplicate candidates, keeping the first", "  -e, --exact            require exact substring matches for fuzzy terms", "      --case-sensitive   never ignore case", "      --ignore-case      always ignore case", "      --smart-case       ignore case unless the query has uppercase (default)", "      --no-sort          keep input order instead of score order", "      --cycle            wrap cursor movement at the top and bottom", "      --tac              reverse the input order", "      --header-lines N   treat the first N input records as a header", "      --expect KEYS      keys that accept and print their name first", "      --history FILE     append accepted queries to FILE", "      --history-limit N  keep at most N history entries (default 1000)", "      --history-verify   verify the plain-text history file and exit", "      --history-clear    clear the history file and exit", "      --history-export   print the history file without opening the TUI", "      --history-import F merge another history file into --history FILE", "      --repair-history   drop invalid history lines and keep a backup", "      --ignore-missing   skip unreadable input files instead of failing", "      --max-input-bytes N reject input files larger than N bytes", "      --limit N          print at most N matches (alias --max-results)", "      --chunk-size N     filter in deterministic batches of N records", "  -j, --workers N        deterministic batch plan (1-64, execution stays serial)", "      --backup           write FILE.bak before replacing an output file", "  -o, --output FILE      write the result to FILE, or - for stdout", "  -h, --help             show this help", "  -v, -V, --version      show the version", "", "Keys:", "  enter accept, tab toggle, ctrl-a select all, ctrl-d clear", "  j/k or ctrl-n/ctrl-p move, ctrl-u clear query, ctrl-w delete word", "  ctrl-r cycle sort, ctrl-/ toggle preview, ctrl-e/y scroll preview", "  ? help, q quit", "", "Binding syntax:", "  --bind 'ctrl-y:execute(echo " + fz_ph("+") + ")'", "  placeholders: " + fz_ph("") + " " + fz_ph("r") + " " + fz_ph("+") + " " + fz_ph("+r") + " " + fz_ph("q") + " " + fz_ph("qr") + " " + fz_ph("n") + " " + fz_ph("index") + " " + fz_ph("0") + " " + fz_ph("1") + ".." + fz_ph("9"), "", "Examples:", "  rb run src/app-fzf.rb --input files.txt --preview-lines 20", "  rb run src/app-fzf.rb --filter 'error !debug' --input app.log", "  rb run src/app-fzf.rb --input files.txt --bind 'ctrl-o:execute(code " + fz_ph("") + ")'"]
+    set fz_usage__fzu_lines to chain(fz_usage__fzu_lines, ["      --walk DIR, -d     walk DIR recursively and use each file path as a candidate (repeatable)", "      --walk-depth N     stop descending after N directory levels (default 64)", "      --walk-hidden      include dot-files and dot-directories", "      --walk-dirs        include directory paths as candidates", "      --exclude GLOB     skip walked names or relative paths matching GLOB (repeatable)", "      --tui MODE         line (default), raw single-key input, or auto", "      --raw, --line      shorthand for --tui raw or --tui line", "      --debounce N       coalesce raw keystrokes for N milliseconds (default 30)"])
     give back text.join(fz_usage__fzu_lines, "\n")
 end
 to fz_version_text(fz_version_text__fvt_value)
@@ -2717,9 +3178,35 @@ to fz_persist_output(fz_persist_output__fpo_state, fz_persist_output__fpo_option
     end
     give back {ok: yes, output: fz_persist_output__fpo_output, message: fz_persist_output__fpo_state.message, wrote: yes}
 end
+to fz_interactive_finish(fz_interactive_finish__ifn_state, fz_interactive_finish__ifn_options)
+    set fz_interactive_finish__ifn_persisted to fz_persist_output(fz_interactive_finish__ifn_state, fz_interactive_finish__ifn_options)
+    set fz_interactive_finish__ifn_message to fz_interactive_finish__ifn_persisted.message
+    if fz_interactive_finish__ifn_persisted.ok is yes and fz_interactive_finish__ifn_state.accepted is yes then
+        if fz_get_field(fz_interactive_finish__ifn_options, "history", "") is not "" then
+            set fz_interactive_finish__ifn_history to fz_history_record_with_options(fz_get_field(fz_interactive_finish__ifn_options, "history", ""), fz_interactive_finish__ifn_state.query, fz_get_field(fz_interactive_finish__ifn_options, "history_limit", FZ_DEFAULT_HISTORY_LIMIT), fz_get_field(fz_interactive_finish__ifn_options, "backup", no))
+            if fz_interactive_finish__ifn_history.ok is no then
+                set fz_interactive_finish__ifn_message to fz_interactive_finish__ifn_message + " (history: " + fz_interactive_finish__ifn_history.message + ")"
+            end
+        end
+    end
+    set fz_interactive_finish__ifn_count to 0
+    if fz_interactive_finish__ifn_state.accepted is yes then
+        set fz_interactive_finish__ifn_selected to fz_selection_count(fz_interactive_finish__ifn_state)
+        if fz_interactive_finish__ifn_selected > 0 then
+            set fz_interactive_finish__ifn_count to fz_interactive_finish__ifn_selected
+        else if fz_current_result(fz_interactive_finish__ifn_state) is not nothing then
+            set fz_interactive_finish__ifn_count to 1
+        end
+    end
+    give back {ok: fz_interactive_finish__ifn_persisted.ok, output: fz_interactive_finish__ifn_persisted.output, message: fz_interactive_finish__ifn_message, accepted: fz_interactive_finish__ifn_state.accepted, count: fz_interactive_finish__ifn_count}
+end
 to fz_interactive_loop(fz_interactive_loop__fil_state, fz_interactive_loop__fil_options)
+    if fz_get_field(fz_interactive_loop__fil_options, "tui_mode", "line") is "raw" then
+        give back fz_interactive_loop_raw(fz_interactive_loop__fil_state, fz_interactive_loop__fil_options)
+    end
     set fz_interactive_loop__fil_current to fz_interactive_loop__fil_state
     while fz_interactive_loop__fil_current.running is yes
+        set fz_interactive_loop__fil_current to fz_preview_begin(fz_interactive_loop__fil_current)
         say fz_ansi_clear(fz_interactive_loop__fil_current)
         say fz_render(fz_interactive_loop__fil_current)
         print fz_interactive_loop__fil_current.prompt
@@ -2731,17 +3218,33 @@ to fz_interactive_loop(fz_interactive_loop__fil_state, fz_interactive_loop__fil_
         end
         set fz_interactive_loop__fil_current to fz_apply_key(fz_interactive_loop__fil_current, fz_interactive_loop__fil_key)
     end
-    set fz_interactive_loop__fil_persisted to fz_persist_output(fz_interactive_loop__fil_current, fz_interactive_loop__fil_options)
-    set fz_interactive_loop__fil_message to fz_interactive_loop__fil_persisted.message
-    if fz_interactive_loop__fil_persisted.ok is yes and fz_interactive_loop__fil_current.accepted is yes then
-        if fz_get_field(fz_interactive_loop__fil_options, "history", "") is not "" then
-            set fz_interactive_loop__fil_history to fz_history_record_with_options(fz_get_field(fz_interactive_loop__fil_options, "history", ""), fz_interactive_loop__fil_current.query, fz_get_field(fz_interactive_loop__fil_options, "history_limit", FZ_DEFAULT_HISTORY_LIMIT), fz_get_field(fz_interactive_loop__fil_options, "backup", no))
-            if fz_interactive_loop__fil_history.ok is no then
-                set fz_interactive_loop__fil_message to fz_interactive_loop__fil_message + " (history: " + fz_interactive_loop__fil_history.message + ")"
-            end
+    fz_preview_cleanup(fz_interactive_loop__fil_current)
+    give back fz_interactive_finish(fz_interactive_loop__fil_current, fz_interactive_loop__fil_options)
+end
+to fz_interactive_loop_raw(fz_interactive_loop_raw__ilr_state, fz_interactive_loop_raw__ilr_options)
+    set fz_interactive_loop_raw__ilr_current to fz_interactive_loop_raw__ilr_state
+    say fz_alternate_screen_enter()
+    while fz_interactive_loop_raw__ilr_current.running is yes
+        set fz_interactive_loop_raw__ilr_current to fz_preview_begin(fz_interactive_loop_raw__ilr_current)
+        say fz_ansi_clear(fz_interactive_loop_raw__ilr_current)
+        say fz_render(fz_interactive_loop_raw__ilr_current)
+        set fz_interactive_loop_raw__ilr_key to nothing
+        try
+            set fz_interactive_loop_raw__ilr_key to tui.poll_key([])
+        catch fz_interactive_loop_raw__ilr_error
+            set fz_interactive_loop_raw__ilr_key to "esc"
+        end
+        if fz_interactive_loop_raw__ilr_key is nothing then
+            time.sleep(FZ_RAW_POLL_SLEEP_SECONDS)
+        else
+            set fz_interactive_loop_raw__ilr_keys to fz_collect_raw_keys(to_text(fz_interactive_loop_raw__ilr_key))
+            set fz_interactive_loop_raw__ilr_batch to fz_debounce_batch(fz_interactive_loop_raw__ilr_keys, fz_get_field(fz_interactive_loop_raw__ilr_options, "debounce_ms", FZ_DEFAULT_DEBOUNCE_MS))
+            set fz_interactive_loop_raw__ilr_current to fz_apply_keys(fz_interactive_loop_raw__ilr_current, fz_interactive_loop_raw__ilr_batch.keys)
         end
     end
-    give back {ok: fz_interactive_loop__fil_persisted.ok, output: fz_interactive_loop__fil_persisted.output, message: fz_interactive_loop__fil_message}
+    say fz_alternate_screen_leave()
+    fz_preview_cleanup(fz_interactive_loop_raw__ilr_current)
+    give back fz_interactive_finish(fz_interactive_loop_raw__ilr_current, fz_interactive_loop_raw__ilr_options)
 end
 to fz_run_history_action(fz_run_history_action__frha_options)
     set fz_run_history_action__frha_path to fz_run_history_action__frha_options.history
@@ -2792,7 +3295,7 @@ to fz_run_history_action(fz_run_history_action__frha_options)
     end
     give back {ok: yes, output: "", message: ""}
 end
-to fz_run(fz_run__frn_arguments)
+to fz_run_value(fz_run__frn_arguments)
     set fz_run__frn_options to fz_parse_args(fz_run__frn_arguments)
     if fz_run__frn_options.error is not nothing then
         give back {ok: no, output: "", message: fz_run__frn_options.error}
@@ -2823,7 +3326,7 @@ to fz_run(fz_run__frn_arguments)
                 give back {ok: no, output: "", message: fz_run__frn_written.message}
             end
         end
-        give back {ok: yes, output: fz_run__frn_filtered.output, message: ""}
+        give back {ok: yes, output: fz_run__frn_filtered.output, message: "", count: fz_run__frn_filtered.count}
     end
     if fz_uses_stdin(fz_run__frn_options) then
         give back {ok: no, output: "", message: "Interactive mode cannot read candidates from stdin. Use --filter QUERY --input - or save the candidates to a file first (FZF-006)."}
@@ -2844,6 +3347,29 @@ to fz_run(fz_run__frn_arguments)
         set fz_run__frn_state to fz_select_all(fz_run__frn_state)
     end
     give back fz_interactive_loop(fz_run__frn_state, fz_run__frn_options)
+end
+to fz_attach_exit_status(fz_attach_exit_status__aes_result)
+    set fz_attach_exit_status__aes_status to "match"
+    set fz_attach_exit_status__aes_code to 0
+    if fz_attach_exit_status__aes_result.ok is no then
+        set fz_attach_exit_status__aes_status to "error"
+        set fz_attach_exit_status__aes_code to 2
+    else if fz_get_field(fz_attach_exit_status__aes_result, "accepted", yes) is no then
+        set fz_attach_exit_status__aes_status to "no-match"
+        set fz_attach_exit_status__aes_code to 1
+    else if fz_has_field(fz_attach_exit_status__aes_result, "count") is yes and fz_get_field(fz_attach_exit_status__aes_result, "count", 0) is 0 then
+        set fz_attach_exit_status__aes_status to "no-match"
+        set fz_attach_exit_status__aes_code to 1
+    end
+    set fz_attach_exit_status__aes_result.status to fz_attach_exit_status__aes_status
+    set fz_attach_exit_status__aes_result.exit_code to fz_attach_exit_status__aes_code
+    give back fz_attach_exit_status__aes_result
+end
+to fz_exit_code(fz_exit_code__exc_result)
+    give back fz_get_field(fz_exit_code__exc_result, "exit_code", 0)
+end
+to fz_run(fz_run__frn_arguments)
+    give back fz_attach_exit_status(fz_run_value(fz_run__frn_arguments))
 end
 to fz_main(fz_main__fmn_arguments)
     set fz_main__fmn_result to fz_run(fz_main__fmn_arguments)

@@ -10,12 +10,18 @@ are pure functions, so they can be tested without a terminal.
 
 ## Core limitations
 
-Redblue does not expose raw key events, terminal-size queries, or a programmatic
-shell/process execution API. app-fzf therefore:
+Redblue v0.16.1 exposes raw key polling through `tui.poll_key`, but not
+terminal-size queries, TTY detection, a dedicated alternate-screen API, or a
+programmatic shell/process execution API. app-fzf therefore:
 
-- reads one command or key name per line and waits for Enter;
-- treats a blank line or end-of-input as abort, because Redblue reports EOF as
-  an empty line;
+- reads one command or key name per line by default and waits for Enter;
+- offers `--tui raw` (or `--raw`) for single-key polling, with a short poll
+  sleep and coalescing of queued keys governed by `--debounce`;
+- maps `--tui auto` to line mode because TTY detection is unavailable, and raw
+  mode uses ANSI escape sequences rather than a terminal builtin for
+  alternate-screen entry and exit;
+- treats a blank line or end-of-input as abort in line mode, because Redblue
+  reports EOF as an empty line;
 - uses a fixed width and height, configurable with `--width` and `--height`;
 - expands `execute`/`reload` bindings into a shell command string and returns
   that string instead of running the command in-process;
@@ -27,7 +33,12 @@ shell/process execution API. app-fzf therefore:
   stays serial; use `--chunk-size` for explicit bounded batches;
 - has no `fsync` or advisory file-lock API, so safe writes use a temporary
   sibling plus `files.rename`, read-back verification, and `.bak` snapshots;
-  concurrent writers remain last-writer-wins.
+  concurrent writers remain last-writer-wins;
+- has no `lstat`, symlink, `realpath`, or inode API, so walked directory cycles
+  are bounded by a depth limit and an ancestor-listing guard rather than true
+  file identity;
+- cannot set the host process exit code, but returns `status`/`exit_code` on the
+  result record (`match` = 0, `no-match` = 1, `error` = 2).
 
 These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
 `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
@@ -43,6 +54,13 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
 - Score, input-order, and reverse sort modes.
 - File preview with line numbers, `path:line` start positions, offsets, and
   directory listings.
+- Recursive directory walking with repeatable roots, configurable depth,
+  hidden-file and directory inclusion, glob exclusions, sorted candidates, and
+  automatic walking when an input path is a directory.
+- Raw single-key input mode with debounce coalescing, ANSI alternate-screen
+  entry/exit, preview-generation tracking, and cleanup bookkeeping.
+- Result records carry `status` and `exit_code` fields for match, no-match, and
+  error outcomes, plus lazy page materialization for large candidate sets.
 - Multi-select, select-all, clear-selection, and single-select mode.
 - Configurable bindings for execute, reload, preview, navigation, selection,
   sort, query, accept, and abort actions.
@@ -94,6 +112,8 @@ printf 'a\0b\nc\0' | rb run src/app-fzf.rb --filter '' --read0 --print0 --input 
 rb run src/app-fzf.rb --input files.txt --history .fzf_history --backup --output picked.txt
 rb run src/app-fzf.rb --input files.txt --expect ctrl-y --header-lines 1 --tac
 rb run src/app-fzf.rb --filter 'app' --input files.txt --limit 20
+rb run src/app-fzf.rb --filter '' --walk . --walk-depth 4 --exclude '*.log'
+rb run src/app-fzf.rb --walk src --walk-hidden --walk-dirs --tui raw --debounce 40
 rb run src/app-fzf.rb --history .fzf_history --history-verify
 rb run src/app-fzf.rb --history .fzf_history --repair-history
 rb run src/app-fzf.rb --history .fzf_history --history-import old_history.txt
@@ -117,6 +137,14 @@ rb run src/app-fzf.rb --history .fzf_history --history-import old_history.txt
 | `--prompt TEXT` | Prompt prefix. |
 | `--width N` | Fixed TUI width, minimum 20, maximum 10000. |
 | `--height N` | Fixed TUI height, minimum 5, maximum 10000. |
+| `-d, --walk DIR` | Walk `DIR` recursively and use each file path as a candidate. Repeatable; aliases: `--walk-dir`, `--input-dir`, `--dir`. |
+| `--walk-depth N` / `--max-depth N` | Stop descending after `N` directory levels (default 64; `0` restores the default). |
+| `--walk-hidden` / `--hidden` | Include dot-files and dot-directories while walking. |
+| `--walk-dirs` / `--dirs` | Include directory paths as candidates. |
+| `--exclude GLOB` / `--walk-exclude GLOB` | Skip walked names or relative paths matching `GLOB`. Repeatable. |
+| `--tui MODE` | `line` (default), `raw` single-key polling, or `auto` (currently line mode). |
+| `--raw` / `--line` | Shorthand for `--tui raw` or `--tui line`. |
+| `--debounce N` / `--debounce-ms N` | Coalesce queued raw keys for `N` milliseconds (default 30). |
 | `--color` / `--no-color` | Enable or disable ANSI match highlighting. |
 | `--print-query` | Print the query before the selection. |
 | `--print0` | Separate output items with NUL. |
@@ -165,7 +193,10 @@ positive terms.
 
 ## Interactive keys
 
-The TUI reads one line at a time. Press Enter after each key name or command.
+In the default line mode, the TUI reads one line at a time: press Enter after
+each key name or command. Raw mode (`--tui raw`) polls single keys instead,
+coalesces queued input according to `--debounce`, and treats Enter/Escape as
+accept/abort.
 
 | Input | Action |
 | --- | --- |
@@ -276,6 +307,15 @@ preview is enabled. It supports:
   any files are written.
 - `--expect` keys short-circuit the bindings and are emitted as the first
   output line, followed by the query when `--print-query` is set.
+- Walked candidates are returned in sorted path order. Hidden names are skipped
+  unless `--walk-hidden` is set; `--exclude` matches either the basename or the
+  root-relative path; `--walk-depth` bounds descent. Directory cycles and repeat
+  symlink targets are skipped with an ancestor-listing guard plus resolved-path
+  tracking.
+- `--walk-dirs` adds each directory before its children, and passing a directory
+  as a positional input (or through `--input`) automatically walks it.
+- Filter results expose `status`/`exit_code` on the result record, and large
+  candidate lists materialize only the first page plus overscan.
 
 ## Tests
 
@@ -295,4 +335,7 @@ worker-derived batching, output limits, ignore-missing recovery, and history CLI
 actions. The Slice 3 hardening suite adds single-pass placeholder expansion,
 unsafe-history rejection, and zero-page navigation regressions. The production
 hardening suite adds unique-input ordering, cycling cursor wraps, and bounded
-input-byte rejection/skip behavior.
+input-byte rejection/skip behavior. The completion suite adds sorted walker
+discovery, depth/hidden/exclude/directory controls, automatic directory input,
+extended option validation, result-status mapping, debounce and alternate-screen
+helpers, preview cleanup, and lazy materialization.
