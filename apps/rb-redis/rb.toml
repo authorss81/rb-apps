@@ -1,4 +1,4 @@
 [package]
 name = "rb_redis"
 version = "0.2.0"
-description = "RESP2 key-value server with concurrent clients, checksummed snapshots, append-only persistence, and optimistic transactions"
+description = "RESP2 key-value server with concurrent clients, checksummed snapshots, automatic append-only logging, AOF verify/repair, runtime CONFIG, and optimistic transactions"

@@ -1,0 +1,525 @@
+test "slice3: automatic append-only logging records accepted writes only"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_auto.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set named to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n")
+    expect named.response to be "+OK\r\n"
+    set server to named.server
+    set enabled to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n")
+    expect enabled.response to be "+OK\r\n"
+    set server to enabled.server
+    expect server.aof_auto to be yes
+    set server to RbRedis.execute_text(server, 1, "SET greeting hello\r\nGET greeting\r\nINCR counter\r\nMSET a 1 b 2\r\n").server
+    set missing_incr to RbRedis.execute_text(server, 1, "SET text notanumber\r\nINCR text\r\n")
+    expect contains(missing_incr.response, "not an integer") to be yes
+    set server to missing_incr.server
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 4
+    expect verified.invalid to be no
+    expect verified.truncated to be no
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 4
+    expect RbRedis.store_get(replayed.server.store, "greeting").value to be "hello"
+    expect RbRedis.store_get(replayed.server.store, "counter").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "a").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "b").value to be "2"
+    expect RbRedis.store_get(replayed.server.store, "text").value to be "notanumber"
+    set disabled to RbRedis.execute_text(server, 1, "CONFIG SET appendonly no\r\n")
+    expect disabled.response to be "+OK\r\n"
+    set server to RbRedis.execute_text(disabled.server, 1, "SET quiet value\r\n").server
+    set after_disable to RbRedis.aof_verify(path)
+    expect after_disable.frames to be 4
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: automatic append-only logging covers transactions and aborts"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_transactions.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\nSET tx one\r\nINCR txcount\r\nGET tx\r\nEXEC\r\n").server
+    set transactional to RbRedis.aof_verify(path)
+    expect transactional.ok to be yes
+    expect transactional.frames to be 2
+    set server to RbRedis.execute_text(server, 1, "SET watched one\r\n").server
+    set before_conflict to RbRedis.aof_verify(path).frames
+    set server to RbRedis.execute_text(server, 1, "WATCH watched\r\n").server
+    set server to RbRedis.execute_text(server, 2, "SET watched two\r\n").server
+    set conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET never written\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    set server to conflict.server
+    expect RbRedis.aof_verify(path).frames to be before_conflict + 1
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect RbRedis.store_get(replayed.server.store, "tx").value to be "one"
+    expect RbRedis.store_get(replayed.server.store, "txcount").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "never").found to be no
+    expect RbRedis.store_get(replayed.server.store, "watched").value to be "two"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: append-only verification and repair recover truncated tails"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_repair.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbRedis.aof_verify("tests/.rb_redis_slice3_missing.aof").ok to be no
+    expect RbRedis.aof_repair("tests/.rb_redis_slice3_missing.aof").ok to be no
+    files.write(path, "")
+    set empty to RbRedis.aof_verify(path)
+    expect empty.ok to be yes
+    expect empty.frames to be 0
+    expect empty.truncated to be no
+    expect RbRedis.aof_repair(path).repaired to be no
+    expect RbRedis.aof_append(path, ["SET", "a", "1"]).ok to be yes
+    expect RbRedis.aof_append(path, ["SET", "b", "2"]).ok to be yes
+    expect RbRedis.aof_append(path, ["SET", "c", "3"]).ok to be yes
+    set clean to RbRedis.aof_verify(path)
+    expect clean.ok to be yes
+    expect clean.frames to be 3
+    expect clean.valid_bytes to be clean.bytes
+    files.append(path, "*3\r\n$3\r\nSET\r\n$1\r\nd\r\n$5\r\nshort")
+    set truncated to RbRedis.aof_verify(path)
+    expect truncated.ok to be yes
+    expect truncated.frames to be 3
+    expect truncated.truncated to be yes
+    expect truncated.valid_bytes < truncated.bytes to be yes
+    set repaired to RbRedis.aof_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.frames to be 3
+    expect repaired.dropped > 0 to be yes
+    expect files.exists(repaired.backup) to be yes
+    expect contains(files.read(repaired.backup), "short") to be yes
+    set after_repair to RbRedis.aof_verify(path)
+    expect after_repair.ok to be yes
+    expect after_repair.frames to be 3
+    expect after_repair.truncated to be no
+    expect after_repair.bytes to be after_repair.valid_bytes
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 3
+    expect replayed.recovered to be no
+    expect RbRedis.store_get(replayed.server.store, "c").value to be "3"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: append-only repair preserves corrupt files and drops invalid data"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_corrupt.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbRedis.aof_append(path, ["SET", "keep", "yes"]).ok to be yes
+    files.append(path, "*1\r\n$x\r\n")
+    set broken to RbRedis.aof_verify(path)
+    expect broken.ok to be no
+    expect broken.invalid to be yes
+    expect broken.frames to be 1
+    expect contains(broken.message, "invalid append-only command") to be yes
+    set repaired to RbRedis.aof_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.frames to be 1
+    expect repaired.dropped > 0 to be yes
+    expect contains(files.read(repaired.backup), "$x") to be yes
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 1
+    expect RbRedis.store_get(replayed.server.store, "keep").value to be "yes"
+    files.write(path, "*1\r\n$x\r\n")
+    set leading_corrupt to RbRedis.aof_repair(path)
+    expect leading_corrupt.ok to be yes
+    expect leading_corrupt.repaired to be yes
+    expect leading_corrupt.frames to be 0
+    expect files.read(path) to be ""
+    expect contains(files.read(leading_corrupt.backup), "$x") to be yes
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: snapshot verification validates checksums and payloads"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_verify.snapshot"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbRedis.snapshot_verify(path).ok to be no
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MSET a 1 b 2\r\n").server
+    set saved to RbRedis.save_snapshot(server, path)
+    expect saved.ok to be yes
+    set verified to RbRedis.snapshot_verify(path)
+    expect verified.ok to be yes
+    expect verified.entries to be 2
+    expect verified.duplicates to be 0
+    expect verified.skipped to be 0
+    files.write(path, "corrupt snapshot")
+    set corrupt to RbRedis.snapshot_verify(path)
+    expect corrupt.ok to be no
+    expect contains(corrupt.message, "checksum") to be yes
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: CONFIG GET SET and RESETSTAT expose live server settings"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set all to RbRedis.execute_text(server, 1, "CONFIG GET *\r\n")
+    expect starts_with(all.response, "*") to be yes
+    expect contains(all.response, "timeout") to be yes
+    expect contains(all.response, "maxclients") to be yes
+    expect contains(all.response, "appendonly") to be yes
+    set server to all.server
+    set maxed to RbRedis.execute_text(server, 1, "CONFIG GET max*\r\n")
+    expect starts_with(maxed.response, "*6\r\n") to be yes
+    expect contains(maxed.response, "max-input-bytes") to be yes
+    expect contains(maxed.response, "max-output-bytes") to be yes
+    expect contains(maxed.response, "maxclients") to be yes
+    set server to maxed.server
+    set applied to RbRedis.execute_text(server, 1, "CONFIG SET maxclients 2 timeout 5 max-input-bytes 128 max-output-bytes 256\r\n")
+    expect applied.response to be "+OK\r\n"
+    set server to applied.server
+    expect server.max_clients to be 2
+    expect server.idle_timeout to be 5
+    expect server.max_input to be 128
+    expect server.max_output to be 256
+    set read_back to RbRedis.execute_text(server, 1, "CONFIG GET maxclients timeout\r\n")
+    expect contains(read_back.response, "maxclients") to be yes
+    expect contains(read_back.response, "$1\r\n2\r\n") to be yes
+    expect contains(read_back.response, "$1\r\n5\r\n") to be yes
+    set server to read_back.server
+    set paths to RbRedis.execute_text(server, 1, "CONFIG SET dbfilename tests/.rb_redis_slice3_config.snapshot appendfilename tests/.rb_redis_slice3_config.aof\r\n")
+    expect paths.response to be "+OK\r\n"
+    set server to paths.server
+    expect server.persistence_path to be "tests/.rb_redis_slice3_config.snapshot"
+    expect server.aof_path to be "tests/.rb_redis_slice3_config.aof"
+    set enabled to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n")
+    expect enabled.response to be "+OK\r\n"
+    set server to enabled.server
+    expect server.aof_auto to be yes
+    expect contains(RbRedis.execute_text(server, 1, "CONFIG GET appendonly\r\n").response, "yes") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "CONFIG SET appendonly maybe\r\n").response, "yes or no") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "CONFIG SET maxclients -1\r\n").response, "non-negative") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "CONFIG SET timeout nope\r\n").response, "non-negative") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "CONFIG SET no-such-key 1\r\n").response, "unknown configuration") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "CONFIG GET\r\n").response, "-ERR ") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "CONFIG SET onlykey\r\n").response, "-ERR ") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "CONFIG NOPE\r\n").response, "-ERR ") to be yes
+    set server to RbRedis.execute_text(server, 1, "PING\r\n").server
+    expect server.stats.commands > 0 to be yes
+    set reset to RbRedis.execute_text(server, 1, "CONFIG RESETSTAT\r\n")
+    expect reset.response to be "+OK\r\n"
+    expect reset.server.stats.commands to be 1
+    expect reset.server.stats.aof_appends to be 0
+    expect starts_with(RbRedis.execute_text(reset.server, 1, "CONFIG RESETSTAT extra\r\n").response, "-ERR ") to be yes
+    for each stale in ["tests/.rb_redis_slice3_config.aof", "tests/.rb_redis_slice3_config.aof.bak", "tests/.rb_redis_slice3_config.aof.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: repeated command family names keep CONFIG deterministic"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set specs to RbRedis.execute_text(server, 1, "COMMAND INFO CONFIG CONFIG INFO\r\n")
+    expect starts_with(specs.response, "*3\r\n") to be yes
+    expect contains(specs.response, "config") to be yes
+    set server to specs.server
+    set count to RbRedis.execute_text(server, 1, "COMMAND COUNT\r\n")
+    expect starts_with(count.response, ":") to be yes
+    expect count.response is ":0\r\n" to be no
+    expect RbRedis.command_spec_find("CONFIG").name to be "config"
+end
+test "slice3: CLIENT SETINFO stores driver metadata without line injection"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set name_info to RbRedis.execute_text(server, 1, "CLIENT SETINFO LIB-NAME redblue-driver\r\n")
+    expect name_info.response to be "+OK\r\n"
+    set server to name_info.server
+    set ver_info to RbRedis.execute_text(server, 1, "CLIENT SETINFO LIB-VER 1.2.3\r\n")
+    expect ver_info.response to be "+OK\r\n"
+    set server to ver_info.server
+    expect RbRedis.client_find(server, 1).lib_name to be "redblue-driver"
+    expect RbRedis.client_find(server, 1).lib_ver to be "1.2.3"
+    set listed to RbRedis.execute_text(server, 1, "CLIENT LIST\r\n")
+    expect contains(listed.response, "lib-name=redblue-driver") to be yes
+    expect contains(listed.response, "lib-ver=1.2.3") to be yes
+    set server to listed.server
+    set info to RbRedis.execute_text(server, 1, "CLIENT INFO\r\n")
+    expect contains(info.response, "lib-name=redblue-driver") to be yes
+    set server to info.server
+    expect contains(RbRedis.execute_text(server, 1, "CLIENT SETINFO LIB-NAME \"a b\"\r\n").response, "special characters") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "*4\r\n$6\r\nCLIENT\r\n$7\r\nSETINFO\r\n$8\r\nLIB-NAME\r\n$4\r\nx\r\ny\r\n").response, "special characters") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "CLIENT SETINFO BOGUS value\r\n").response, "unknown subcommand") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "CLIENT SETINFO LIB-VER\r\n").response, "-ERR ") to be yes
+end
+test "slice3: COMMAND GETKEYS extracts keys for single multi and renamed commands"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS SET k v\r\n").response to be "*1\r\n$1\r\nk\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS MSET a 1 b 2\r\n").response to be "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS DEL a b c\r\n").response to be "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS RENAME old new\r\n").response to be "*2\r\n$3\r\nold\r\n$3\r\nnew\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS COPY old new REPLACE\r\n").response to be "*2\r\n$3\r\nold\r\n$3\r\nnew\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS EXPIRE k 5\r\n").response to be "*1\r\n$1\r\nk\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS PING\r\n").response to be "*0\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS KEYS *\r\n").response to be "*0\r\n"
+    expect starts_with(RbRedis.execute_text(server, 1, "COMMAND GETKEYS NOPE k\r\n").response, "-ERR ") to be yes
+    expect starts_with(RbRedis.execute_text(server, 1, "COMMAND GETKEYS\r\n").response, "-ERR ") to be yes
+end
+test "slice3: CLI print config verify and repair modes report structured output"
+    import RbRedis
+    set snapshot_path to "tests/.rb_redis_slice3_cli.snapshot"
+    set aof_path to "tests/.rb_redis_slice3_cli.aof"
+    set events_path to "tests/.rb_redis_slice3_cli_events.json"
+    for each stale in [snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp", events_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set config to RbRedis.run_command(["--max-clients", "3", "--idle-timeout", "7", "--now", "9", "--aof", aof_path, "--appendonly", "yes", "--print-config"])
+    expect config.ok to be yes
+    expect contains(config.output, "maxclients=3") to be yes
+    expect contains(config.output, "timeout=7") to be yes
+    expect contains(config.output, "appendonly=yes") to be yes
+    expect contains(config.output, "appendfilename=" + aof_path) to be yes
+    expect RbRedis.run_command(["--appendonly", "yes", "--command", "PING"]).ok to be no
+    set automated to RbRedis.run_command(["--aof", aof_path, "--appendonly", "yes", "--command", "SET", "cli", "value", "--command", "GET", "cli"])
+    expect automated.ok to be yes
+    expect automated.output to be "+OK\r\n$5\r\nvalue\r\n"
+    expect automated.aof_appended to be 1
+    set verified to RbRedis.run_command(["--verify-aof", aof_path])
+    expect verified.ok to be yes
+    expect contains(verified.output, "frames=1") to be yes
+    expect contains(verified.output, "truncated=no") to be yes
+    files.append(aof_path, "*3\r\n$3\r\nSET\r\n$1\r\nz\r\n$5\r\nshort")
+    set detected to RbRedis.run_command(["--verify-aof", aof_path])
+    expect detected.ok to be yes
+    expect contains(detected.output, "truncated=yes") to be yes
+    set repaired to RbRedis.run_command(["--repair-aof", aof_path])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "repaired=yes") to be yes
+    expect contains(repaired.output, "backup=" + aof_path + ".bak") to be yes
+    expect files.exists(aof_path + ".bak") to be yes
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET saved yes\r\n").server
+    expect RbRedis.save_snapshot(server, snapshot_path).ok to be yes
+    set snapshot_ok to RbRedis.run_command(["--verify-snapshot", snapshot_path])
+    expect snapshot_ok.ok to be yes
+    expect contains(snapshot_ok.output, "entries=1") to be yes
+    files.write(snapshot_path, "corrupt")
+    set snapshot_bad to RbRedis.run_command(["--verify-snapshot", snapshot_path])
+    expect snapshot_bad.ok to be no
+    expect contains(snapshot_bad.output, "checksum") to be yes
+    expect RbRedis.run_command(["--verify-aof"]).ok to be no
+    expect RbRedis.run_command(["--repair-aof"]).ok to be no
+    expect RbRedis.run_command(["--verify-snapshot"]).ok to be no
+    files.write(events_path, json.stringify([{kind: "accept", client: 1}, {kind: "data", client: 1, data: "SET event value\r\nGET event\r\n"}]))
+    set event_run to RbRedis.run_command(["--events", events_path, "--aof", aof_path, "--appendonly", "yes"])
+    expect event_run.ok to be yes
+    expect event_run.aof_appended to be 1
+    set event_verified to RbRedis.aof_verify(aof_path)
+    expect event_verified.frames to be 2
+    for each stale in [snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp", events_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: CLI command files enable automatic durable logging"
+    import RbRedis
+    set command_path to "tests/.rb_redis_slice3_commands.txt"
+    set aof_path to "tests/.rb_redis_slice3_commands.aof"
+    for each stale in [command_path, aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(command_path, "SET file value\nINCR counter\nINCR counter\nGET file\n")
+    set ran to RbRedis.run_command(["--command-file", command_path, "--aof", aof_path, "--appendonly", "yes"])
+    expect ran.ok to be yes
+    expect ran.output to be "+OK\r\n:1\r\n:2\r\n$5\r\nvalue\r\n"
+    expect ran.aof_appended to be 3
+    set replayed to RbRedis.run_command(["--aof", aof_path, "--appendonly", "yes", "--command", "GET", "counter"])
+    expect replayed.ok to be yes
+    expect replayed.output to be "$1\r\n2\r\n"
+    expect replayed.aof_appended to be 0
+    set verified to RbRedis.aof_verify(aof_path)
+    expect verified.ok to be yes
+    expect verified.frames to be 3
+    for each stale in [command_path, aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: concurrent writers keep one deterministic durable AOF tail"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_concurrent.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET alpha 1\r\n").server
+    set server to RbRedis.execute_text(server, 2, "SET beta 2\r\n").server
+    set server to RbRedis.execute_text(server, 1, "INCR alpha\r\n").server
+    set server to RbRedis.execute_text(server, 2, "INCR beta\r\nGET alpha\r\n").server
+    set healthy to RbRedis.aof_verify(path)
+    expect healthy.ok to be yes
+    expect healthy.frames to be 4
+    expect healthy.invalid to be no
+    set broken to RbRedis.feed_client(server, 1, "*1\r\n$x\r\n")
+    expect length(broken.errors) to be 1
+    set server to broken.server
+    expect RbRedis.aof_verify(path).frames to be 4
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 4
+    expect RbRedis.store_get(replayed.server.store, "alpha").value to be "2"
+    expect RbRedis.store_get(replayed.server.store, "beta").value to be "3"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: runtime CONFIG maxclients applies to later admissions"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set limited to RbRedis.execute_text(server, 1, "CONFIG SET maxclients 1\r\n")
+    expect limited.response to be "+OK\r\n"
+    set rejected to RbRedis.accept_client(limited.server, 2)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "maximum number of clients") to be yes
+    set server to rejected.server
+    set relaxed to RbRedis.execute_text(server, 1, "CONFIG SET maxclients 2\r\n")
+    expect relaxed.response to be "+OK\r\n"
+    set admitted to RbRedis.accept_client(relaxed.server, 2)
+    expect admitted.ok to be yes
+    expect length(admitted.server.clients) to be 2
+    expect admitted.server.stats.rejected to be 1
+end
+test "slice3: automatic append-only logging skips failed writes and needs a path"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_failed.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set no_path to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n")
+    expect starts_with(no_path.response, "-ERR ") to be yes
+    expect contains(no_path.response, "requires an append-only file path") to be yes
+    expect no_path.server.aof_auto to be no
+    set server to no_path.server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    expect server.aof_auto to be yes
+    set server to RbRedis.execute_text(server, 1, "SET stable one\r\n").server
+    set failed to RbRedis.execute_text(server, 1, "SET\r\nINCR stable\r\nAPPEND stable\r\nNOSUCH key\r\n")
+    expect contains(failed.response, "wrong number of arguments") to be yes
+    expect contains(failed.response, "not an integer") to be yes
+    expect contains(failed.response, "unknown command") to be yes
+    set server to failed.server
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 1
+    expect verified.truncated to be no
+    expect verified.invalid to be no
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 1
+    expect RbRedis.store_get(replayed.server.store, "stable").value to be "one"
+    expect RbRedis.store_get(replayed.server.store, "stable").found to be yes
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3: CONFIG RESETSTAT preserves durable logging settings and keeps appending"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_reset.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    expect RbRedis.execute_text(server, 1, "SET first 1\r\n").server.stats.aof_appends to be 1
+    set reset to RbRedis.execute_text(server, 1, "CONFIG RESETSTAT\r\n")
+    expect reset.response to be "+OK\r\n"
+    expect reset.server.aof_auto to be yes
+    expect reset.server.aof_path to be path
+    expect reset.server.stats.commands to be 1
+    expect reset.server.stats.aof_appends to be 0
+    set server to RbRedis.execute_text(reset.server, 1, "SET second 2\r\n").server
+    expect server.stats.aof_appends to be 1
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 2
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.applied to be 2
+    expect RbRedis.store_get(replayed.server.store, "first").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "second").value to be "2"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

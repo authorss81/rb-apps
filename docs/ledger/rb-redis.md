@@ -45,3 +45,24 @@ append-only writes use temporary files plus `rename` to avoid torn files, and
 keep a `.bak` snapshot for corrupt-primary recovery, but the process cannot
 force the operating system or storage device to persist the rename before the
 reply is sent. Full crash-durability guarantees require a core flush API.
+
+## REDIS-005 - Advisory file locking for multi-process append-only writers
+
+Status: `[BLOCKED_BY_CORE]`
+
+Redblue's files API has no `flock`, `fcntl`, lockfile, or compare-and-swap
+primitive. Automatic append-only logging is therefore safe only while a single
+server process owns a given log. Two processes appending to the same file can
+interleave RESP frames, and `aof_repair` cannot coordinate with a live writer.
+Cross-process AOF safety needs a core advisory lock or atomic append contract.
+
+## REDIS-006 - Real socket transport for listener events
+
+Status: `[BLOCKED_BY_CORE]`
+
+The virtual listener, pending-accept queue, readiness planner, and fair service
+loop are complete, but Redblue still has no TCP bind, listen, accept, select, or
+poll primitive. Slice 3 therefore hardens the deterministic event loop and
+append-only durability rather than connecting `service_once` to kernel sockets.
+This is the same blocker as REDIS-001, recorded again for the Slice 3
+transport boundary.

@@ -49,13 +49,24 @@ timing-dependent sleeps.
 - Append-only persistence: RESP command logs replay deterministically and
   recover from truncated tails, while `aof_rewrite` produces a compact log
   from the current keyspace.
+- Automatic append-only mode (`CONFIG SET appendonly yes`) logs every
+  successful write command, including writes committed by `EXEC`, while
+  skipping reads, failed writes, and aborted transactions.
+- AOF verification and repair (`aof_verify`, `aof_repair`) detect truncated or
+  corrupt frames, preserve the original file as `FILE.bak`, and retain the
+  valid prefix for recovery.
+- Runtime configuration with `CONFIG GET`, `CONFIG SET`, and
+  `CONFIG RESETSTAT`, key introspection with `COMMAND GETKEYS`, and Redis
+  client metadata through `CLIENT SETINFO LIB-NAME`/`LIB-VER`.
 - Persistence commands `SAVE`, `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF`, plus
   `INFO` persistence counters. Snapshots also carry the logical clock.
 - Optimistic concurrency with `WATCH`/`UNWATCH`, per-key version tracking, and
   `MULTI`/`EXEC`/`DISCARD` transactions that abort atomically on conflict.
 - CLI event replay from JSON for reproducible multi-client scripts, plus
-  `--load`, `--save`, `--aof`, `--max-input`, `--max-output`, `--max-clients`,
-  `--idle-timeout`, `--now`, and `--version`.
+  `--load`, `--save`, `--aof`, `--appendonly`, `--print-config`,
+  `--verify-aof`, `--repair-aof`, `--verify-snapshot`, `--max-input`,
+  `--max-output`, `--max-clients`, `--idle-timeout`, `--now`, and
+  `--version`.
 
 ## Layout
 
@@ -79,6 +90,9 @@ apps/rb-redis/
                                and restored-server client admission edges
   tests/rb-redis_edge_test.rbl additional atomic-write, recovery, metadata,
                                and CLI boundary edge cases
+  tests/rb-redis_slice3_hardening_test.rbl
+                               automatic AOF, verify/repair, CONFIG,
+                               CLIENT SETINFO, COMMAND GETKEYS, and CLI modes
 ```
 
 ## Run
@@ -152,13 +166,26 @@ logical clock, so replay after a restart keeps idle-time accounting stable.
 ```sh
 rb run src/rb-redis.rbl --command SET greeting hello --save data.snapshot
 rb run src/rb-redis.rbl --load data.snapshot --command GET greeting
-rb run src/rb-redis.rbl --aof data.aof --command SET counter 1
+rb run src/rb-redis.rbl --aof data.aof --appendonly yes --command SET counter 1
+rb run src/rb-redis.rbl --verify-aof data.aof
+rb run src/rb-redis.rbl --repair-aof data.aof
+rb run src/rb-redis.rbl --verify-snapshot data.snapshot
+rb run src/rb-redis.rbl --print-config --max-clients 64 --idle-timeout 30
 ```
 
 Append-only files are raw RESP command frames. `aof_replay` applies every
 complete frame and tolerates a truncated final frame (reporting `recovered`),
 while a malformed frame stops replay and returns `ok` as `no`. `aof_rewrite`
 writes one `SET` per live key through a temporary file and rename.
+
+`--appendonly yes` enables server-level write logging. Every accepted write is
+appended after it succeeds, so failed commands and aborted `EXEC` blocks never
+pollute the log. `aof_verify` reports frame counts, the valid byte prefix, and
+whether the tail is truncated or corrupt. `aof_repair` writes the valid prefix
+back through a temporary file and keeps the original as `FILE.bak`, making a
+damaged log safe to recover without losing the evidence. `CONFIG SET
+appendfilename PATH` and `CONFIG SET appendonly yes` expose the same controls
+to RESP clients at runtime.
 
 Transactions use per-key version numbers. `WATCH` records the current version,
 `MULTI` queues commands with `+QUEUED`, and `EXEC` returns `*-1` without
@@ -220,6 +247,13 @@ Important functions:
 | `aof_append(path, command)` | append one RESP command frame to an append-only file |
 | `aof_rewrite(server, path)` | atomically replace an append-only file with the current keyspace |
 | `aof_replay(server, path)` | replay complete frames and recover a truncated tail |
+| `snapshot_verify(path)` | validate a snapshot checksum and payload without loading it |
+| `aof_verify(path)` | report frame count, valid byte prefix, truncation, and corruption |
+| `aof_repair(path)` | keep the valid prefix and preserve the original as `PATH.bak` |
+| `aof_log_command(server, command)` | append a successful write when automatic AOF is enabled |
+| `command_is_write(name)` | whether a command mutates the keyspace |
+| `config_get(server, name)` / `config_set(server, name, value)` | read and validate runtime configuration |
+| `command_keys(command)` | key arguments for `COMMAND GETKEYS` |
 | `parse_command(raw)` | `{ok, need_more, consumed, command, message}` |
 | `encode_simple(text)` | RESP simple string |
 | `encode_error(text)` | RESP error |
@@ -329,6 +363,13 @@ names, snapshot fallback when both copies are corrupt, uppercase checksums,
 empty-store AOF rewrite, corrupt-prefix AOF replay, explicit persistence paths,
 and CLI `--snapshot`/numeric option boundaries.
 
+Slice 3 adds automatic append-only logging, transaction-aware AOF durability,
+failed-write filtering, AOF verification and repair with backups, snapshot
+verification, live `CONFIG GET/SET/RESETSTAT` coverage that preserves durable
+settings across a stats reset, `COMMAND GETKEYS`, `CLIENT SETINFO` metadata
+validation, and the `--appendonly`, `--print-config`, `--verify-aof`,
+`--repair-aof`, and `--verify-snapshot` CLI modes.
+
 ## Core limitations
 
 Redblue v0.8.0 exposes HTTP client calls such as `network.get` and
@@ -341,5 +382,8 @@ to feed real socket events into `dispatch_event`.
 Redblue also exposes no thread, async task, timer, or readiness-wait primitive,
 so the event loop is driven by scripted events rather than a live kernel event
 source. `BGSAVE` and `BGREWRITEAOF` therefore complete the durable write before
-replying instead of running on a background thread. All core gaps are recorded
-in `docs/ledger/rb-redis.md` (`REDIS-001`, `REDIS-002`, and `REDIS-003`).
+replying instead of running on a background thread. Redblue exposes no advisory
+file-locking or `fsync` primitive, so automatic append-only logging is
+single-process and cannot force the append to stable storage before replying.
+All core gaps are recorded in `docs/ledger/rb-redis.md` (`REDIS-001`,
+`REDIS-002`, `REDIS-003`, `REDIS-004`, and `REDIS-005`).
