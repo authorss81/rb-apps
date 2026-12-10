@@ -75,3 +75,24 @@ instead of silently ignoring them, and adds deterministic coverage for
 BOM-prefixed workbook loads, multiline quoted CSV round trips, and invalid-save
 no-overwrite behavior. The existing `SS-001`..`SS-007` core blockers remain
 unchanged.
+
+Slice 2 CLI-completeness follow-up also did not require new core features. It
+makes `acquire_workbook_lock_wait` retry only errors that another owner can
+actually resolve, so directory, special-file, and temporary-path failures fail
+fast instead of spinning until the timeout. Locked-save session tokens now
+include nanoseconds as well as the pid and epoch, so two saves in the same
+second cannot share an identity. The TUI gains read-only `verify FILE`
+summaries and `save FILE [backup] [expect HASH]` optimistic concurrency with
+malformed-hash rejection, conflict reporting, and lock release on refusal. The
+existing `SS-001`..`SS-007` core blockers remain unchanged.
+
+Slice 2 CLI-completeness hardening did not require new core features. It rejects
+blank `--load`, `--save`, `--export`, and positional CSV paths during argument
+parsing so configuration errors surface before any file I/O. TUI `save` now
+accepts the same bounded `timeout N` wait as `--lock-timeout`, and unknown
+`save`, `import`, or `export` option words are reported instead of being silently
+ignored, which prevents a typo such as `save book.json expected HASH` from
+bypassing optimistic concurrency. Atomic writes also read back and verify the
+temporary file before renaming it into place, so a short or corrupted temporary
+write cannot replace an existing good workbook or CSV export. The existing
+`SS-001`..`SS-007` core blockers remain unchanged.

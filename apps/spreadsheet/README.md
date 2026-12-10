@@ -33,15 +33,21 @@ workbook format.
   begin with `-` remain usable, and `--width`/`--height` reject non-integer,
   non-positive, blank, or out-of-range values instead of silently falling back.
   `--delimiter` must be exactly one safe character, is rejected for quotes and
-  line breaks, and requires a CSV input or `--export`.
+  line breaks, and requires a CSV input or `--export`. Blank paths supplied to
+  `--load`, `--save`, or `--export` (including `--option=` forms) are rejected
+  during argument parsing instead of failing later during I/O.
   `--verify` is read-only, so it is rejected when combined with mutating options
   such as `--save`, `--export`, `--backup`, `--recover`, `--set`,
   `--sheet-name`, `--interactive`, or `--expect-integrity`.
 - `--verify` validates a workbook or CSV, prints dimensions, used range, cell
-  count, and (for workbooks) the integrity hash, then exits without writing.
+  count, and (for workbooks) the integrity hash, then exits without writing. The
+  same summary is available inside the TUI through `verify FILE`.
 - Optimistic concurrency: `--expect-integrity HASH` refuses to save when the
   target workbook changed since it was loaded, and the same check is available
-  through `save_workbook_checked` and `save_workbook_locked`.
+  through `save_workbook_checked`, `save_workbook_locked`, and the TUI
+  `save FILE [backup] [expect HASH] [timeout N]` form. The TUI save timeout uses
+  the same 0–60 second bound as `--lock-timeout`, and unknown save, import, or
+  export options are rejected instead of being silently ignored.
 - Numeric literals and arithmetic that overflow the core numeric range become
   `#NUM!` instead of crashing evaluation; division or modulo by zero becomes
   `#DIV/0!`, and absurd `ROUND` digit counts are clamped.
@@ -64,12 +70,16 @@ workbook format.
   overwrite each other and a process cannot delete a lock it no longer owns.
   Release fails closed for unreadable locks or payloads without a valid owner
   pid, while acquisitions still reclaim provably stale locks. `--lock-timeout`
-  optionally waits for a live owner to release instead of failing immediately.
+  optionally waits for a live owner to release instead of failing immediately;
+  non-retryable lock errors such as a directory or special-file lock path fail
+  fast instead of spinning until the timeout. Session tokens include the
+  process id, epoch seconds, and nanoseconds, so successive saves in the same
+  second cannot collide.
 - CSV export can emit formula text with `--export-formulas` (or the TUI
   `export FILE formulas` form) while still neutralizing formula-injection
   prefixes.
 - Line-oriented TUI for navigation, editing, naming, workbook
-  save/load/recover, CSV import/export, and rendering.
+  save/load/recover/verify, CSV import/export, and rendering.
 
 ## Layout
 
@@ -110,6 +120,12 @@ workbook format.
   for configurable CSV delimiters: delimiter validation, quoted/CRLF/BOM
   parsing, tab and semicolon round trips, atomic file exports, CLI parsing
   conflicts, and TUI import/export with a delimiter argument.
+- `tests/spreadsheet_slice2_hardening_cli_test.rbl` — Slice 2 follow-up coverage
+  for non-retryable lock waits, unique nanosecond session tokens, the TUI
+  `verify` command, and TUI `save ... expect HASH` optimistic concurrency.
+- `tests/spreadsheet_slice2_cli_completeness_test.rbl` — Slice 2 CLI-completeness
+  coverage for blank option paths, strict TUI save/import/export option parsing,
+  and TUI save timeouts.
 - `redblue.manifest` / `rb.toml` — project metadata.
 
 ## Run
@@ -219,7 +235,8 @@ clear                       clear the selected cell
 name TEXT                   rename the worksheet
 load FILE                   load a native workbook
 recover FILE                quarantine a corrupt workbook and restore its backup
-save FILE [backup]          save a native workbook atomically
+verify FILE                 validate a workbook and report its summary
+save FILE [backup] [expect HASH] [timeout N] save a native workbook atomically
 import FILE [delimiter CHAR]                 replace the sheet from CSV
 export FILE [formulas] [delimiter CHAR]      write the sheet to CSV
 render                      show the current grid
@@ -228,7 +245,8 @@ quit / exit / q             leave the TUI
 ```
 
 The Redblue core exposes line-oriented `input()`, so each TUI command is
-followed by `Enter`. `goto` clamps references outside the sheet to the nearest
+followed by `Enter`. Save, import, and export option words are validated
+strictly; an unrecognized option reports an error instead of being ignored. `goto` clamps references outside the sheet to the nearest
 valid cell, and negative move counts are rejected instead of reversing
 direction.
 

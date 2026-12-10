@@ -2861,10 +2861,24 @@ module Spreadsheet
         end
         try
             files.write(wta_temporary, wta_content)
-            files.rename(wta_temporary, wta_file_path)
         catch error of Error wta_problem
             workbook_remove_quiet(wta_temporary)
             give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": " + to_text(wta_problem.message)}
+        end
+        set wta_temp_check to read_text_quiet(wta_temporary)
+        if wta_temp_check.ok is no then
+            workbook_remove_quiet(wta_temporary)
+            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": temporary write verification failed (" + wta_temp_check.error + ")"}
+        end
+        if wta_temp_check.text is not wta_content then
+            workbook_remove_quiet(wta_temporary)
+            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": temporary write verification failed (content mismatch)"}
+        end
+        try
+            files.rename(wta_temporary, wta_file_path)
+        catch error of Error wta_rename_problem
+            workbook_remove_quiet(wta_temporary)
+            give back {ok: no, path: "", error: "cannot write " + wta_file_path + ": " + to_text(wta_rename_problem.message)}
         end
         set wta_verify to read_text_quiet(wta_file_path)
         if wta_verify.ok is no then
@@ -3490,6 +3504,19 @@ module Spreadsheet
         give back {ok: yes, acquired: yes, stale: awl_stale, owner: awl_payload, error: ""}
     end
 
+    to workbook_lock_wait_retryable(wlw_error)
+        if is_text(wlw_error) is no then
+            give back no
+        end
+        if contains(wlw_error, "already using") then
+            give back yes
+        end
+        if contains(wlw_error, "held by an unknown process") then
+            give back yes
+        end
+        give back no
+    end
+
     to acquire_workbook_lock_wait(aww_file_path, aww_pid, aww_session, aww_timeout)
         set aww_wait to number_or_nothing(aww_timeout)
         if aww_wait is nothing or aww_wait <= 0 then
@@ -3497,7 +3524,7 @@ module Spreadsheet
         end
         set aww_deadline to time.now().seconds + aww_wait
         set aww_result to acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
-        while aww_result.ok is no and time.now().seconds < aww_deadline
+        while aww_result.ok is no and workbook_lock_wait_retryable(aww_result.error) is yes and time.now().seconds < aww_deadline
             time.sleep(0.05)
             set aww_result to acquire_workbook_lock(aww_file_path, aww_pid, aww_session)
         end
@@ -3568,7 +3595,8 @@ module Spreadsheet
         end
         set swl_lock_path to default_workbook_lock_path(swl_file_path)
         set swl_pid to workbook_pid()
-        set swl_session to to_text(swl_pid) + "-" + to_text(time.now().seconds)
+        set swl_now to time.now()
+        set swl_session to to_text(swl_pid) + "-" + to_text(swl_now.seconds) + "-" + to_text(swl_now.nanoseconds)
         set swl_timeout to 0
         if swl_opts.lock_timeout is not nothing then
             set swl_timeout_number to number_or_nothing(swl_opts.lock_timeout)
@@ -4019,7 +4047,7 @@ module Spreadsheet
             give back v93_state
         end
         if v93_command is "help" or v93_command is "?" then
-            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas] [delimiter <char>], import <file> [delimiter <char>], render, quit"
+            set v93_state.message to "Commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, verify <file>, save <file> [backup] [expect <hash>] [timeout N], export <file> [formulas] [delimiter <char>], import <file> [delimiter <char>], render, quit"
             give back v93_state
         end
         if v93_command is "name" then
@@ -4107,13 +4135,56 @@ module Spreadsheet
                 give back v93_state
             end
             set v93_backup to no
-            if length(v93_words) >= 3 then
-                set v93_backup_word to lowercase(v93_words[2])
-                if v93_backup_word is "backup" or v93_backup_word is "bak" then
+            set v93_expected to nothing
+            set v93_save_timeout to 0
+            set v93_save_index to 2
+            while v93_save_index < length(v93_words)
+                set v93_save_word to lowercase(v93_words[v93_save_index])
+                if v93_save_word is "backup" or v93_save_word is "bak" then
                     set v93_backup to yes
+                    set v93_save_index to v93_save_index + 1
+                else if v93_save_word is "expect" then
+                    if v93_save_index + 1 >= length(v93_words) then
+                        set v93_state.message to "save expect needs a hash."
+                        give back v93_state
+                    end
+                    set v93_expected to trim(v93_words[v93_save_index + 1])
+                    if v93_expected is "" then
+                        set v93_state.message to "save expect needs a hash."
+                        give back v93_state
+                    end
+                    set v93_expected_error to workbook_expected_integrity_error(v93_expected)
+                    if v93_expected_error is not "" then
+                        set v93_state.message to "Save failed: " + v93_expected_error
+                        give back v93_state
+                    end
+                    set v93_save_index to v93_save_index + 2
+                else if v93_save_word is "timeout" then
+                    if v93_save_index + 1 >= length(v93_words) then
+                        set v93_state.message to "save timeout needs a number of seconds."
+                        give back v93_state
+                    end
+                    set v93_save_timeout_number to number_or_nothing(v93_words[v93_save_index + 1])
+                    if v93_save_timeout_number is nothing then
+                        set v93_state.message to "save timeout must be a non-negative integer."
+                        give back v93_state
+                    end
+                    if math.floor(v93_save_timeout_number) is not v93_save_timeout_number or v93_save_timeout_number < 0 then
+                        set v93_state.message to "save timeout must be a non-negative integer."
+                        give back v93_state
+                    end
+                    if v93_save_timeout_number > MAX_LOCK_TIMEOUT then
+                        set v93_state.message to "save timeout exceeds the maximum wait (" + to_text(MAX_LOCK_TIMEOUT) + " seconds)."
+                        give back v93_state
+                    end
+                    set v93_save_timeout to v93_save_timeout_number
+                    set v93_save_index to v93_save_index + 2
+                else
+                    set v93_state.message to "save option is unknown: " + v93_save_word
+                    give back v93_state
                 end
             end
-            set v93_saved to save_workbook_locked(v93_state.sheet, v93_words[1], {backup: v93_backup})
+            set v93_saved to save_workbook_locked(v93_state.sheet, v93_words[1], {backup: v93_backup, expected_integrity: v93_expected, lock_timeout: v93_save_timeout})
             if v93_saved.ok is no then
                 set v93_state.message to "Save failed: " + v93_saved.error
                 give back v93_state
@@ -4122,6 +4193,23 @@ module Spreadsheet
             if v93_saved.backup is not "" then
                 set v93_state.message to v93_state.message + " (backup " + v93_saved.backup + ")"
             end
+            give back v93_state
+        end
+        if v93_command is "verify" then
+            if length(v93_words) < 2 then
+                set v93_state.message to "verify needs a file path."
+                give back v93_state
+            end
+            set v93_verified to verify_workbook_file(v93_words[1])
+            if v93_verified.ok is no then
+                set v93_state.message to "Verify failed: " + v93_verified.error
+                give back v93_state
+            end
+            set v93_verify_message to "Verified " + v93_words[1] + " rows=" + to_text(v93_verified.rows) + " cols=" + to_text(v93_verified.cols) + " cells=" + to_text(v93_verified.cells) + " used=" + to_text(v93_verified.used_rows) + "x" + to_text(v93_verified.used_cols)
+            if v93_verified.integrity is not "" then
+                set v93_verify_message to v93_verify_message + " integrity=" + v93_verified.integrity
+            end
+            set v93_state.message to v93_verify_message
             give back v93_state
         end
         if v93_command is "load" or v93_command is "recover" then
@@ -4173,7 +4261,8 @@ module Spreadsheet
                     end
                     set v93_export_index to v93_export_index + 2
                 else
-                    set v93_export_index to v93_export_index + 1
+                    set v93_state.message to "export option is unknown: " + v93_export_word
+                    give back v93_state
                 end
             end
             set v93_exported to write_csv_options_atomic(v93_state.sheet, v93_words[1], {formulas: v93_export_formulas, delimiter: v93_export_delimiter})
@@ -4190,14 +4279,24 @@ module Spreadsheet
                 give back v93_state
             end
             set v93_import_delimiter to nothing
-            if length(v93_words) >= 4 then
-                if lowercase(v93_words[2]) is "delimiter" then
-                    set v93_import_delimiter to v93_words[3]
+            set v93_import_index to 2
+            while v93_import_index < length(v93_words)
+                set v93_import_word to lowercase(v93_words[v93_import_index])
+                if v93_import_word is "delimiter" then
+                    if v93_import_index + 1 >= length(v93_words) then
+                        set v93_state.message to "import delimiter needs a character."
+                        give back v93_state
+                    end
+                    set v93_import_delimiter to v93_words[v93_import_index + 1]
                     set v93_import_delimiter_error to csv_delimiter_error(v93_import_delimiter)
                     if v93_import_delimiter_error is not "" then
                         set v93_state.message to "Import failed: " + v93_import_delimiter_error
                         give back v93_state
                     end
+                    set v93_import_index to v93_import_index + 2
+                else
+                    set v93_state.message to "import option is unknown: " + v93_import_word
+                    give back v93_state
                 end
             end
             set v93_imported to read_csv_status_with_delimiter(v93_words[1], v93_import_delimiter)
@@ -4318,10 +4417,19 @@ module Spreadsheet
                     set v96_options.error to "--export needs a file path."
                     give back v96_options
                 end
+                if trim(v96_arguments[v96_i + 1]) is "" then
+                    set v96_options.error to "--export path must not be blank."
+                    give back v96_options
+                end
                 set v96_options.export_path to v96_arguments[v96_i + 1]
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--export=") then
-                set v96_options.export_path to text.slice(v96_argument, 9, length(v96_argument) - 9)
+                set v96_export_text to text.slice(v96_argument, 9, length(v96_argument) - 9)
+                if trim(v96_export_text) is "" then
+                    set v96_options.error to "--export path must not be blank."
+                    give back v96_options
+                end
+                set v96_options.export_path to v96_export_text
                 set v96_i to v96_i + 1
             else if v96_argument is "--export-formulas" then
                 set v96_options.export_formulas to yes
@@ -4408,20 +4516,38 @@ module Spreadsheet
                     set v96_options.error to "--load needs a file path."
                     give back v96_options
                 end
+                if trim(v96_arguments[v96_i + 1]) is "" then
+                    set v96_options.error to "--load path must not be blank."
+                    give back v96_options
+                end
                 set v96_options.load_path to v96_arguments[v96_i + 1]
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--load=") then
-                set v96_options.load_path to text.slice(v96_argument, 7, length(v96_argument) - 7)
+                set v96_load_text to text.slice(v96_argument, 7, length(v96_argument) - 7)
+                if trim(v96_load_text) is "" then
+                    set v96_options.error to "--load path must not be blank."
+                    give back v96_options
+                end
+                set v96_options.load_path to v96_load_text
                 set v96_i to v96_i + 1
             else if v96_argument is "--save" then
                 if v96_i + 1 >= length(v96_arguments) then
                     set v96_options.error to "--save needs a file path."
                     give back v96_options
                 end
+                if trim(v96_arguments[v96_i + 1]) is "" then
+                    set v96_options.error to "--save path must not be blank."
+                    give back v96_options
+                end
                 set v96_options.save_path to v96_arguments[v96_i + 1]
                 set v96_i to v96_i + 2
             else if text.starts_with(v96_argument, "--save=") then
-                set v96_options.save_path to text.slice(v96_argument, 7, length(v96_argument) - 7)
+                set v96_save_text to text.slice(v96_argument, 7, length(v96_argument) - 7)
+                if trim(v96_save_text) is "" then
+                    set v96_options.error to "--save path must not be blank."
+                    give back v96_options
+                end
+                set v96_options.save_path to v96_save_text
                 set v96_i to v96_i + 1
             else if v96_argument is "--expect-integrity" then
                 if v96_i + 1 >= length(v96_arguments) then
@@ -4528,6 +4654,12 @@ module Spreadsheet
                 set v96_i to v96_i + 1
             else
                 set v96_options.error to "Unexpected argument: " + v96_argument
+                give back v96_options
+            end
+        end
+        if v96_options.path is not nothing then
+            if trim(v96_options.path) is "" then
+                set v96_options.error to "CSV path must not be blank."
                 give back v96_options
             end
         end
@@ -4651,7 +4783,7 @@ module Spreadsheet
             "  --help, -h          show this help",
             "",
             "Formula examples: =A1+B1, =SUM(A1:A10), =IF(A1>0,1,0), =AVERAGE(B1:B4)",
-            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, save <file> [backup], export <file> [formulas] [delimiter <char>], import <file> [delimiter <char>], render, quit"
+            "TUI commands: move up/down/left/right [n], goto A1, set <value>, clear, name <text>, load <file>, recover <file>, verify <file>, save <file> [backup] [expect <hash>] [timeout N], export <file> [formulas] [delimiter <char>], import <file> [delimiter <char>], render, quit"
         ]
         give back text.join(v97_lines, "\n")
     end

@@ -1,0 +1,112 @@
+test "concurrency: lock waits classify retryable errors and fail fast on directories"
+    import Spreadsheet
+    expect Spreadsheet.workbook_lock_wait_retryable("another spreadsheet command is already using x (pid 1)") to be yes
+    expect Spreadsheet.workbook_lock_wait_retryable("workbook lock x is held by an unknown process") to be yes
+    expect Spreadsheet.workbook_lock_wait_retryable("workbook lock x is not a regular file") to be no
+    expect Spreadsheet.workbook_lock_wait_retryable("workbook lock x exists but cannot be read safely") to be no
+    expect Spreadsheet.workbook_lock_wait_retryable("cannot write lock x: no unique temporary path available") to be no
+    expect Spreadsheet.workbook_lock_wait_retryable("no lock path given") to be no
+    expect Spreadsheet.workbook_lock_wait_retryable(nothing) to be no
+
+    set directory_lock to "tests"
+    set blocked to Spreadsheet.acquire_workbook_lock_wait(directory_lock, Spreadsheet.workbook_pid(), "session", 1)
+    expect blocked.ok to be no
+    expect contains(blocked.error, "cannot be read safely") to be yes
+    expect files.exists(directory_lock) to be yes
+end
+
+test "persistence: successive locked saves use distinct nanosecond session tokens"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_sessions.json"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set sheet to Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1")
+    set first to Spreadsheet.save_workbook_locked(sheet, path, {})
+    set second to Spreadsheet.save_workbook_locked(sheet, path, {})
+    expect first.ok to be yes
+    expect second.ok to be yes
+    expect contains(first.owner.session, "-") to be yes
+    expect first.owner.session is not second.owner.session to be yes
+    expect files.exists(lock_path) to be no
+    files.delete(path)
+end
+
+test "tui: verify reports a workbook summary without replacing the current sheet"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_tui_verify.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set book to Spreadsheet.create_sheet(4, 3)
+    set book to Spreadsheet.set_cell(book, "A1", "10")
+    set book to Spreadsheet.set_cell(book, "B2", "=A1*2")
+    expect Spreadsheet.save_workbook(book, path).ok to be yes
+
+    set state to Spreadsheet.initial_state(Spreadsheet.empty_sheet())
+    set verified to Spreadsheet.apply_command(state, "verify " + path)
+    expect contains(verified.message, "Verified") to be yes
+    expect contains(verified.message, "rows=4") to be yes
+    expect contains(verified.message, "cols=3") to be yes
+    expect contains(verified.message, "cells=2") to be yes
+    expect contains(verified.message, "used=2x2") to be yes
+    expect contains(verified.message, "integrity=sha256:") to be yes
+    expect length(verified.sheet.cells) to be 0
+
+    set missing to Spreadsheet.apply_command(state, "verify tests/.spreadsheet_slice2_tui_missing.json")
+    expect contains(missing.message, "Verify failed") to be yes
+    expect contains(missing.message, "not found") to be yes
+
+    set no_argument to Spreadsheet.apply_command(state, "verify")
+    expect no_argument.message to be "verify needs a file path."
+    files.delete(path)
+end
+
+test "tui: save honours expected integrity and refuses stale writes"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_tui_expect.json"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to Spreadsheet.initial_state(Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1"))
+    set saved to Spreadsheet.apply_command(state, "save " + path)
+    expect contains(saved.message, "Saved") to be yes
+    set original_integrity to Spreadsheet.load_workbook(path).integrity
+
+    set second to Spreadsheet.apply_command(saved, "set 2")
+    set accepted to Spreadsheet.apply_command(second, "save " + path + " expect " + original_integrity)
+    expect contains(accepted.message, "Saved") to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 2
+
+    set third to Spreadsheet.apply_command(second, "set 3")
+    set refused to Spreadsheet.apply_command(third, "save " + path + " expect " + original_integrity)
+    expect contains(refused.message, "Save failed") to be yes
+    expect contains(refused.message, "changed since it was loaded") to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 2
+    expect files.exists(lock_path) to be no
+
+    set missing_argument to Spreadsheet.apply_command(third, "save " + path + " expect")
+    expect missing_argument.message to be "save expect needs a hash."
+    set malformed to Spreadsheet.apply_command(third, "save " + path + " expect sha256:deadbeef")
+    expect contains(malformed.message, "malformed") to be yes
+
+    set current_integrity to Spreadsheet.load_workbook(path).integrity
+    set backup_saved to Spreadsheet.apply_command(third, "save " + path + " backup expect " + current_integrity)
+    expect contains(backup_saved.message, "Saved") to be yes
+    expect contains(backup_saved.message, "backup") to be yes
+    expect files.exists(backup) to be yes
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(backup).sheet, "A1") to be 2
+    expect Spreadsheet.get_value(Spreadsheet.load_workbook(path).sheet, "A1") to be 3
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

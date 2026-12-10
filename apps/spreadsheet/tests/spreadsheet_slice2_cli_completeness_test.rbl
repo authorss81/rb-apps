@@ -1,0 +1,93 @@
+test "cli: blank workbook and export paths are rejected before any I/O"
+    import Spreadsheet
+    expect Spreadsheet.parse_arguments(["--load", "   "]).error to be "--load path must not be blank."
+    expect Spreadsheet.parse_arguments(["--load="]).error to be "--load path must not be blank."
+    expect Spreadsheet.parse_arguments(["--load=   "]).error to be "--load path must not be blank."
+    expect Spreadsheet.parse_arguments(["--save", ""]).error to be "--save path must not be blank."
+    expect Spreadsheet.parse_arguments(["--save="]).error to be "--save path must not be blank."
+    expect Spreadsheet.parse_arguments(["--export", "  "]).error to be "--export path must not be blank."
+    expect Spreadsheet.parse_arguments(["--export="]).error to be "--export path must not be blank."
+    expect Spreadsheet.parse_arguments([""]).error to be "CSV path must not be blank."
+    expect Spreadsheet.parse_arguments(["--", "   "]).error to be "CSV path must not be blank."
+    expect Spreadsheet.parse_arguments(["--load", "book.json", "--save", "next.json"]).error is nothing to be yes
+end
+
+test "tui: save accepts a bounded timeout and releases the lock"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_cli_timeout.json"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to Spreadsheet.initial_state(Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "7"))
+    set saved to Spreadsheet.apply_command(state, "save " + path + " timeout 1")
+    expect contains(saved.message, "Saved") to be yes
+    expect files.exists(path) to be yes
+    expect files.exists(lock_path) to be no
+
+    set missing to Spreadsheet.apply_command(state, "save " + path + " timeout")
+    expect missing.message to be "save timeout needs a number of seconds."
+    set negative to Spreadsheet.apply_command(state, "save " + path + " timeout -1")
+    expect negative.message to be "save timeout must be a non-negative integer."
+    set fractional to Spreadsheet.apply_command(state, "save " + path + " timeout 1.5")
+    expect fractional.message to be "save timeout must be a non-negative integer."
+    set excessive to Spreadsheet.apply_command(state, "save " + path + " timeout 61")
+    expect excessive.message to be "save timeout exceeds the maximum wait (60 seconds)."
+    files.delete(path)
+end
+
+test "tui: unknown save options fail closed instead of bypassing concurrency checks"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_cli_unknown_save.json"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to Spreadsheet.initial_state(Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1"))
+    set typo to Spreadsheet.apply_command(state, "save " + path + " expected sha256:deadbeef")
+    expect contains(typo.message, "save option is unknown: expected") to be yes
+    expect files.exists(path) to be no
+    expect files.exists(lock_path) to be no
+
+    set nonsense to Spreadsheet.apply_command(state, "save " + path + " garbage")
+    expect contains(nonsense.message, "save option is unknown: garbage") to be yes
+    expect files.exists(path) to be no
+
+    set saved to Spreadsheet.apply_command(state, "save " + path + " backup timeout 0")
+    expect contains(saved.message, "Saved") to be yes
+    expect files.exists(path) to be yes
+    expect files.exists(lock_path) to be no
+    files.delete(path)
+end
+
+test "tui: export and import reject unknown options and incomplete delimiters"
+    import Spreadsheet
+    set path to "tests/.spreadsheet_slice2_cli_options.csv"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to Spreadsheet.initial_state(Spreadsheet.set_cell(Spreadsheet.empty_sheet(), "A1", "1"))
+    set bad_export to Spreadsheet.apply_command(state, "export " + path + " formulas extra")
+    expect contains(bad_export.message, "export option is unknown: extra") to be yes
+    expect files.exists(path) to be no
+
+    set missing_export_delimiter to Spreadsheet.apply_command(state, "export " + path + " delimiter")
+    expect missing_export_delimiter.message to be "export delimiter needs a character."
+
+    set bad_import to Spreadsheet.apply_command(state, "import " + path + " separator ;")
+    expect contains(bad_import.message, "import option is unknown: separator") to be yes
+
+    set missing_import_delimiter to Spreadsheet.apply_command(state, "import " + path + " delimiter")
+    expect missing_import_delimiter.message to be "import delimiter needs a character."
+
+    set exported to Spreadsheet.apply_command(state, "export " + path + " formulas delimiter ;")
+    expect contains(exported.message, "Exported") to be yes
+    set imported to Spreadsheet.apply_command(Spreadsheet.initial_state(Spreadsheet.empty_sheet()), "import " + path + " delimiter ;")
+    expect contains(imported.message, "Imported") to be yes
+    expect Spreadsheet.get_value(imported.sheet, "A1") to be 1
+    files.delete(path)
+end
