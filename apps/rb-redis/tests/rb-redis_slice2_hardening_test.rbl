@@ -1,0 +1,385 @@
+test "slice2: checksummed snapshots round trip the keyspace and clock"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET greeting hello\r\nSET empty \"\"\r\nMSET a 1 b 2\r\n").server
+    set server.clock to 42
+    set encoded to RbRedis.snapshot_encode(server)
+    expect encoded.ok to be yes
+    expect encoded.entries to be 4
+    expect length(encoded.text) > 100 to be yes
+    expect ends_with(encoded.text, "\n") to be yes
+    set decoded to RbRedis.snapshot_decode(encoded.text)
+    expect decoded.ok to be yes
+    expect decoded.entries to be 4
+    expect decoded.clock to be 42
+    expect decoded.duplicates to be 0
+    expect decoded.skipped to be 0
+    expect RbRedis.store_get(decoded.store, "greeting").value to be "hello"
+    expect RbRedis.store_get(decoded.store, "empty").value to be ""
+    expect RbRedis.store_get(decoded.store, "a").value to be "1"
+    expect RbRedis.store_get(decoded.store, "b").value to be "2"
+end
+test "slice2: snapshot decoding rejects corruption and repairs duplicate entries"
+    import RbRedis
+    expect RbRedis.snapshot_decode("").ok to be no
+    expect RbRedis.snapshot_decode(42).ok to be no
+    expect RbRedis.snapshot_decode("no checksum here").ok to be no
+    expect contains(RbRedis.snapshot_decode("abc payload").message, "64") to be yes
+    set valid_payload to {format: "rb-redis-snapshot", version: 1, clock: 7, entries: [{key: "a", value: "1"}]}
+    set valid_body to json.stringify(valid_payload)
+    set valid to hash_sha256(valid_body) + " " + valid_body
+    expect RbRedis.snapshot_decode(valid).ok to be yes
+    set bad_checksum to "0000000000000000000000000000000000000000000000000000000000000000 " + valid_body
+    expect contains(RbRedis.snapshot_decode(bad_checksum).message, "checksum") to be yes
+    set bad_json to hash_sha256("{not json") + " {not json"
+    expect contains(RbRedis.snapshot_decode(bad_json).message, "JSON") to be yes
+    set wrong_format to {format: "other", version: 1, entries: []}
+    set wrong_format_body to json.stringify(wrong_format)
+    expect contains(RbRedis.snapshot_decode(hash_sha256(wrong_format_body) + " " + wrong_format_body).message, "format") to be yes
+    set wrong_version to {format: "rb-redis-snapshot", version: 99, entries: []}
+    set wrong_version_body to json.stringify(wrong_version)
+    expect contains(RbRedis.snapshot_decode(hash_sha256(wrong_version_body) + " " + wrong_version_body).message, "version") to be yes
+    set duplicate_payload to {format: "rb-redis-snapshot", version: 1, clock: 3, entries: [{key: "a", value: "1"}, {key: "a", value: "2"}, {key: "b", value: "3"}, {key: 4, value: "x"}]}
+    set duplicate_body to json.stringify(duplicate_payload)
+    set repaired to RbRedis.snapshot_decode(hash_sha256(duplicate_body) + " " + duplicate_body)
+    expect repaired.ok to be yes
+    expect repaired.entries to be 2
+    expect repaired.duplicates to be 1
+    expect repaired.skipped to be 1
+    expect RbRedis.store_get(repaired.store, "a").value to be "2"
+end
+test "slice2: save and load use atomic backups and recover corrupt primaries"
+    import RbRedis
+    set path to "tests/.rb_redis_slice2_snapshot.snapshot"
+    set backup to path + ".bak"
+    set temporary to path + ".tmp"
+    for each stale in [path, backup, temporary, backup + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET generation first\r\n").server
+    set first to RbRedis.save_snapshot(server, path)
+    expect first.ok to be yes
+    expect files.exists(path) to be yes
+    expect files.exists(temporary) to be no
+    expect first.entries to be 1
+    expect contains(first.message, "") to be yes
+    set server to RbRedis.execute_text(first.server, 1, "SET generation second\r\n").server
+    set second to RbRedis.save_snapshot(server, path)
+    expect second.ok to be yes
+    expect files.exists(backup) to be yes
+    expect second.server.last_saved to be second.server.clock
+    expect second.server.dirty to be 0
+    set loaded to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be no
+    expect loaded.entries to be 1
+    expect RbRedis.store_get(loaded.server.store, "generation").value to be "second"
+    expect loaded.server.stats.loads to be 1
+    files.write(path, "corrupt snapshot")
+    set recovered to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect RbRedis.store_get(recovered.server.store, "generation").value to be "first"
+    files.delete(path)
+    set missing_primary to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect missing_primary.ok to be yes
+    expect missing_primary.recovered to be yes
+    expect RbRedis.store_get(missing_primary.server.store, "generation").value to be "first"
+    expect RbRedis.load_snapshot(RbRedis.new_server(0), "tests/.rb_redis_missing.snapshot").ok to be no
+    expect RbRedis.save_snapshot(RbRedis.new_server(0), "").ok to be no
+    for each stale in [path, backup, temporary, backup + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice2: save bgsave lastsave and info expose persistence state"
+    import RbRedis
+    set path to "tests/.rb_redis_slice2_commands.snapshot"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set missing to RbRedis.execute_text(server, 1, "SAVE\r\n")
+    expect starts_with(missing.response, "-ERR ") to be yes
+    expect contains(missing.response, "not configured") to be yes
+    set server to RbRedis.save_snapshot(server, path).server
+    set server to RbRedis.execute_text(server, 1, "SET k v\r\n").server
+    expect server.dirty > 0 to be yes
+    set saved to RbRedis.execute_text(server, 1, "SAVE\r\n")
+    expect saved.response to be "+OK\r\n"
+    expect saved.server.dirty to be 0
+    expect saved.server.last_saved to be saved.server.clock
+    expect saved.server.stats.saves >= 2 to be yes
+    set server to saved.server
+    set last to RbRedis.execute_text(server, 1, "LASTSAVE\r\n")
+    expect last.response to be ":0\r\n"
+    set bg to RbRedis.execute_text(last.server, 1, "BGSAVE\r\n")
+    expect bg.response to be "+Background saving started\r\n"
+    set info to RbRedis.execute_text(bg.server, 1, "INFO\r\n")
+    expect contains(info.response, "rdb_saves:") to be yes
+    expect contains(info.response, "rdb_changes_since_last_save:0") to be yes
+    expect contains(info.response, "aof_replayed:0") to be yes
+    set listed to RbRedis.execute_text(info.server, 1, "COMMAND INFO SAVE\r\n")
+    expect contains(listed.response, "save") to be yes
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+end
+test "slice2: append-only files replay complete commands and recover truncated tails"
+    import RbRedis
+    set path to "tests/.rb_redis_slice2.aof"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect RbRedis.aof_append(path, ["SET", "k", "v"]).ok to be yes
+    expect RbRedis.aof_append(path, ["MSET", "a", "1", "b", "2"]).ok to be yes
+    expect RbRedis.aof_append(path, []).ok to be no
+    expect RbRedis.aof_append("", ["PING"]).ok to be no
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 2
+    expect replayed.recovered to be no
+    expect RbRedis.store_get(replayed.server.store, "k").value to be "v"
+    expect RbRedis.store_get(replayed.server.store, "a").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "b").value to be "2"
+    expect replayed.server.stats.aof_replayed to be 2
+    set rewritten to RbRedis.aof_rewrite(replayed.server, path)
+    expect rewritten.ok to be yes
+    expect rewritten.commands to be 3
+    set restored to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect restored.ok to be yes
+    expect restored.applied to be 3
+    expect RbRedis.store_get(restored.server.store, "k").value to be "v"
+    files.append(path, "*3\r\n$3\r\nSET\r\n$1\r\nz\r\n$5\r\nshort")
+    set truncated to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect truncated.ok to be yes
+    expect truncated.recovered to be yes
+    expect contains(truncated.message, "truncated") to be yes
+    expect truncated.applied to be 3
+    files.write(path, "*1\r\n$x\r\n")
+    set corrupt to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect corrupt.ok to be no
+    expect corrupt.recovered to be yes
+    expect contains(corrupt.message, "invalid append-only command") to be yes
+    files.write(path, "")
+    set empty to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect empty.ok to be yes
+    expect empty.applied to be 0
+    expect RbRedis.aof_replay(RbRedis.new_server(0), "tests/.rb_redis_missing.aof").ok to be yes
+    files.delete(path)
+end
+test "slice2: CLI loads snapshots replays aof and saves after commands"
+    import RbRedis
+    set snapshot_path to "tests/.rb_redis_slice2_cli.snapshot"
+    set aof_path to "tests/.rb_redis_slice2_cli.aof"
+    for each stale in [snapshot_path, snapshot_path + ".bak", aof_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set version to RbRedis.run_command(["--version"])
+    expect version.ok to be yes
+    expect version.output to be "rb-redis 0.2.0"
+    set written to RbRedis.run_command(["--aof", aof_path, "--save", snapshot_path, "--command", "SET", "k", "v"])
+    expect written.ok to be yes
+    expect written.output to be "+OK\r\n"
+    expect written.aof_appended to be 1
+    expect files.exists(aof_path) to be yes
+    expect files.exists(snapshot_path) to be yes
+    set read_back to RbRedis.run_command(["--aof", aof_path, "--load", snapshot_path, "--command", "GET", "k"])
+    expect read_back.ok to be yes
+    expect read_back.output to be "$1\r\nv\r\n"
+    set inline to RbRedis.run_command(["--command", "PING\nPING\n", "--save", snapshot_path])
+    expect inline.ok to be yes
+    expect inline.output to be "+PONG\r\n+PONG\r\n"
+    set loaded to RbRedis.run_command(["--load", snapshot_path, "--command", "DBSIZE"])
+    expect loaded.ok to be yes
+    expect loaded.output to be ":0\r\n"
+    set events to [{kind: "accept", client: 1}, {kind: "data", client: 1, data: "SET event persisted\r\n"}]
+    set events_path to "tests/.rb_redis_slice2_cli_events.json"
+    files.write(events_path, json.stringify(events))
+    set replayed to RbRedis.run_command(["--events", events_path, "--save", snapshot_path])
+    expect replayed.ok to be yes
+    set event_loaded to RbRedis.run_command(["--load", snapshot_path, "--command", "GET", "event"])
+    expect event_loaded.output to be "$9\r\npersisted\r\n"
+    expect RbRedis.run_command(["--load", "tests/.rb_redis_missing.snapshot", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--max-clients", "nope", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--max-clients", "-1", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--max-input"]).ok to be no
+    expect RbRedis.run_command(["--save"]).ok to be no
+    for each stale in [snapshot_path, snapshot_path + ".bak", aof_path, events_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice2: CLI limit options configure the server used for a command"
+    import RbRedis
+    set configured to RbRedis.run_command(["--max-input", "16", "--max-output", "32", "--max-clients", "1", "--idle-timeout", "5", "--now", "99", "--command", "PING"])
+    expect configured.ok to be yes
+    expect configured.output to be "+PONG\r\n"
+    expect configured.server.max_input to be 16
+    expect configured.server.max_output to be 32
+    expect configured.server.max_clients to be 1
+    expect configured.server.idle_timeout to be 5
+    expect configured.server.clock to be 99
+    set trailing to RbRedis.run_command(["--command", "PING", "--max-output", "12"])
+    expect trailing.ok to be yes
+    expect trailing.server.max_output to be 12
+end
+test "slice2: MULTI queues commands and EXEC applies them atomically in order"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set multi to RbRedis.execute_text(server, 1, "MULTI\r\n")
+    expect multi.response to be "+OK\r\n"
+    set server to multi.server
+    set queued_set to RbRedis.execute_text(server, 1, "SET k v\r\n")
+    expect queued_set.response to be "+QUEUED\r\n"
+    expect RbRedis.store_get(queued_set.server.store, "k").found to be no
+    set server to queued_set.server
+    set queued_get to RbRedis.execute_text(server, 1, "GET k\r\n")
+    expect queued_get.response to be "+QUEUED\r\n"
+    set server to queued_get.server
+    expect length(RbRedis.client_find(server, 1).queued) to be 2
+    set executed to RbRedis.execute_text(server, 1, "EXEC\r\n")
+    expect executed.response to be "*2\r\n+OK\r\n$1\r\nv\r\n"
+    expect executed.server.stats.transactions to be 1
+    expect RbRedis.client_find(executed.server, 1).multi to be no
+    expect length(RbRedis.client_find(executed.server, 1).queued) to be 0
+    expect RbRedis.store_get(executed.server.store, "k").value to be "v"
+end
+test "slice2: transactions reject nesting stray exec discard and watch inside multi"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set stray_exec to RbRedis.execute_text(server, 1, "EXEC\r\n")
+    expect contains(stray_exec.response, "EXEC without MULTI") to be yes
+    set server to stray_exec.server
+    set stray_discard to RbRedis.execute_text(server, 1, "DISCARD\r\n")
+    expect contains(stray_discard.response, "DISCARD without MULTI") to be yes
+    set server to stray_discard.server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\n").server
+    set nested to RbRedis.execute_text(server, 1, "MULTI\r\n")
+    expect contains(nested.response, "nested") to be yes
+    set server to nested.server
+    set watch_inside to RbRedis.execute_text(server, 1, "WATCH k\r\n")
+    expect contains(watch_inside.response, "WATCH inside MULTI") to be yes
+    set server to watch_inside.server
+    set discarded to RbRedis.execute_text(server, 1, "DISCARD\r\n")
+    expect discarded.response to be "+OK\r\n"
+    set server to discarded.server
+    expect RbRedis.client_find(server, 1).multi to be no
+    set empty_exec to RbRedis.execute_text(server, 1, "MULTI\r\nEXEC\r\n")
+    expect empty_exec.response to be "+OK\r\n*0\r\n"
+end
+test "slice2: WATCH aborts EXEC after a conflicting write and clears watches"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "SET k one\r\n").server
+    set watched to RbRedis.execute_text(server, 1, "WATCH k\r\n")
+    expect watched.response to be "+OK\r\n"
+    set server to watched.server
+    set server to RbRedis.execute_text(server, 2, "SET k two\r\n").server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\nSET k three\r\nEXEC\r\n").server
+    expect RbRedis.store_get(server.store, "k").value to be "two"
+    expect server.stats.watch_conflicts to be 1
+    expect length(RbRedis.client_find(server, 1).watched) to be 0
+    set retry to RbRedis.execute_text(server, 1, "MULTI\r\nSET k three\r\nEXEC\r\n")
+    expect retry.response to be "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n"
+    expect RbRedis.store_get(retry.server.store, "k").value to be "three"
+end
+test "slice2: WATCH succeeds without conflicts and sees keys created or cleared"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set watched to RbRedis.execute_text(server, 1, "WATCH missing\r\n")
+    expect watched.response to be "+OK\r\n"
+    set server to watched.server
+    set server to RbRedis.execute_text(server, 2, "SET missing now\r\n").server
+    set conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET other 1\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(conflict.server.store, "other").found to be no
+    set server to conflict.server
+    set watched_again to RbRedis.execute_text(server, 1, "WATCH missing\r\n")
+    set server to RbRedis.execute_text(watched_again.server, 2, "DEL absent\r\n").server
+    set no_conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET other 1\r\nEXEC\r\n")
+    expect no_conflict.response to be "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n"
+    set server to no_conflict.server
+    set watched_flush to RbRedis.execute_text(server, 1, "WATCH missing\r\n")
+    set server to RbRedis.execute_text(watched_flush.server, 2, "FLUSHDB\r\n").server
+    set flushed to RbRedis.execute_text(server, 1, "MULTI\r\nDBSIZE\r\nEXEC\r\n")
+    expect flushed.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    set server to flushed.server
+    set unwatched to RbRedis.execute_text(server, 1, "UNWATCH\r\n")
+    expect unwatched.response to be "+OK\r\n"
+    expect length(RbRedis.client_find(unwatched.server, 1).watched) to be 0
+end
+test "slice2: transactions stay isolated per client and survive disconnects"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\n").server
+    set server to RbRedis.execute_text(server, 1, "GET shared\r\n").server
+    set server to RbRedis.execute_text(server, 2, "SET shared visible\r\n").server
+    set executed to RbRedis.execute_text(server, 1, "EXEC\r\n")
+    expect executed.response to be "*1\r\n$7\r\nvisible\r\n"
+    set server to executed.server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\nSET lost yes\r\n").server
+    set closed to RbRedis.close_client(server, 1)
+    expect closed.ok to be yes
+    set server to closed.server
+    set other to RbRedis.execute_text(server, 2, "GET lost\r\n")
+    expect other.response to be "$-1\r\n"
+    set accepted to RbRedis.accept_client(server, 3)
+    expect accepted.ok to be yes
+    expect accepted.client.multi to be no
+    expect length(accepted.client.queued) to be 0
+end
+test "slice2: transaction errors are returned inside EXEC without corrupting state"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\n").server
+    set queued_bad to RbRedis.execute_text(server, 1, "SET onlykey\r\n")
+    expect queued_bad.response to be "+QUEUED\r\n"
+    set server to queued_bad.server
+    set server to RbRedis.execute_text(server, 1, "SET good value\r\n").server
+    set executed to RbRedis.execute_text(server, 1, "EXEC\r\n")
+    expect starts_with(executed.response, "*2\r\n-ERR ") to be yes
+    expect contains(executed.response, "wrong number of arguments") to be yes
+    expect contains(executed.response, "+OK\r\n") to be yes
+    expect RbRedis.store_get(executed.server.store, "good").value to be "value"
+    expect RbRedis.client_find(executed.server, 1).multi to be no
+end
+test "slice2: multi-client transaction interleaving stays deterministic"
+    import RbRedis
+    set events to [{kind: "accept", client: 1}, {kind: "accept", client: 2}, {kind: "data", client: 1, data: "WATCH counter\r\nMULTI\r\nINCR counter\r\n"}, {kind: "data", client: 2, data: "INCR counter\r\n"}, {kind: "data", client: 1, data: "EXEC\r\n"}, {kind: "data", client: 2, data: "GET counter\r\n"}]
+    set result to RbRedis.run_events(RbRedis.new_server(0), events)
+    expect result.ok to be yes
+    expect length(result.transcript) to be 4
+    expect result.transcript[0].data to be "+OK\r\n+OK\r\n+QUEUED\r\n"
+    expect result.transcript[1].data to be ":1\r\n"
+    expect result.transcript[2].client to be 1
+    expect result.transcript[2].data to be "*-1\r\n"
+    expect result.transcript[3].data to be "$1\r\n1\r\n"
+    expect result.server.stats.watch_conflicts to be 1
+    expect result.server.stats.transactions to be 0
+end

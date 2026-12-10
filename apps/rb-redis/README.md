@@ -5,9 +5,11 @@ multi-client event loop. It parses the Redis wire protocol, keeps an in-memory
 keyspace, and multiplexes independent connection buffers through `accept`,
 `data`, `close`, `eof`, `tick`, and `shutdown` events.
 
-Slice 2 focuses on concurrent client handling. The event loop is pure user-space
-state, so tests can interleave commands from many clients without a real network
-and without timing-dependent sleeps.
+Slice 2 focuses on concurrent client handling and production hardening:
+checksummed snapshot persistence, append-only replay, optimistic transactions,
+and a complete CLI. The event loop is pure user-space state, so tests can
+interleave commands from many clients without a real network and without
+timing-dependent sleeps.
 
 ## Features
 
@@ -31,8 +33,9 @@ and without timing-dependent sleeps.
   pending-accept descriptors, mirroring what `select`/`poll` would expose.
 - Fair service loop with per-client command budgets and partial output writes,
   so a busy client cannot starve its peers or hold an unbounded write buffer.
-- String commands: `SET`, `GET`, `APPEND`, `STRLEN`, `MGET`, `MSET`, `DEL`,
-  `EXISTS`, `TYPE`, `KEYS`, `DBSIZE`, and `FLUSHDB`.
+- String commands: `SET`, `GET`, `GETSET`, `GETDEL`, `SETNX`, `APPEND`,
+  `STRLEN`, `MGET`, `MSET`, `DEL`, `EXISTS`, `TYPE`, `KEYS`, `DBSIZE`, and
+  `FLUSHDB`.
 - Counter commands: `INCR`, `DECR`, `INCRBY`, and `DECRBY`, including integer
   validation errors.
 - Connection commands: `PING`, `ECHO`, `CLIENT ID`, `CLIENT GETNAME`,
@@ -40,7 +43,19 @@ and without timing-dependent sleeps.
   (`COUNT`, `INFO`, `DOCS`), `INFO`, `SELECT`, and `QUIT`.
 - Redis-compatible globbing in `KEYS` with `*`, `?`, bracket classes
   (`[abc]`, `[^abc]`, `[a-z]`), and backslash escaping.
-- CLI event replay from JSON for reproducible multi-client scripts.
+- Checksummed snapshots (`SNAPSHOT_FORMAT`) with atomic temporary-file
+  replacement, `.bak` rotation, corrupt-primary recovery, duplicate-key
+  warnings, and safe empty-store round trips.
+- Append-only persistence: RESP command logs replay deterministically and
+  recover from truncated tails, while `aof_rewrite` produces a compact log
+  from the current keyspace.
+- Persistence commands `SAVE`, `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF`, plus
+  `INFO` persistence counters. Snapshots also carry the logical clock.
+- Optimistic concurrency with `WATCH`/`UNWATCH`, per-key version tracking, and
+  `MULTI`/`EXEC`/`DISCARD` transactions that abort atomically on conflict.
+- CLI event replay from JSON for reproducible multi-client scripts, plus
+  `--load`, `--save`, `--aof`, `--max-input`, `--max-output`, `--max-clients`,
+  `--idle-timeout`, `--now`, and `--version`.
 
 ## Layout
 
@@ -49,10 +64,15 @@ apps/rb-redis/
   README.md
   rb.toml
   redblue.manifest
-  src/rb-redis.rb              protocol, store, event loop, listener guard, CLI
+  src/rb-redis.rbl             canonical entry point for new runs
+  src/rb-redis.rb              protocol, store, persistence, transactions, event loop, CLI
   modules/RbRedis.rb           mirror of src/rb-redis.rb for `rb test` (keep in sync)
   src/modules/RbRedis.rb       mirror of src/rb-redis.rb for `src/` imports (keep in sync)
   tests/rb-redis_test.rb       deterministic unit and integration tests
+  tests/rb-redis_slice2_hardening_test.rbl
+                               persistence, transaction, and CLI edge cases
+  tests/rb-redis_edge_test.rbl additional atomic-write, recovery, metadata,
+                               and CLI boundary edge cases
 ```
 
 ## Run
@@ -114,6 +134,32 @@ Each error names the failing event step, and the CLI still prints the partial
 RESP output produced before the failure. Redblue has no process-exit API, so the
 CLI prints a diagnostic but cannot return a non-zero exit code (see `REDIS-003`).
 
+## Persistence
+
+Snapshots are checksummed text records: a SHA-256 digest, one space, the JSON
+payload, and a trailing newline. `save_snapshot` writes a temporary file and
+renames it into place, rotating the previous snapshot to `PATH.bak`. If the
+primary file is corrupt, `load_snapshot` transparently falls back to the backup
+and reports `recovered` as `yes`. A snapshot stores the full keyspace and the
+logical clock, so replay after a restart keeps idle-time accounting stable.
+
+```sh
+rb run src/rb-redis.rbl --command SET greeting hello --save data.snapshot
+rb run src/rb-redis.rbl --load data.snapshot --command GET greeting
+rb run src/rb-redis.rbl --aof data.aof --command SET counter 1
+```
+
+Append-only files are raw RESP command frames. `aof_replay` applies every
+complete frame and tolerates a truncated final frame (reporting `recovered`),
+while a malformed frame stops replay and returns `ok` as `no`. `aof_rewrite`
+writes one `SET` per live key through a temporary file and rename.
+
+Transactions use per-key version numbers. `WATCH` records the current version,
+`MULTI` queues commands with `+QUEUED`, and `EXEC` returns `*-1` without
+applying anything if any watched key changed. Commands queued inside a
+transaction return their individual replies inside the `EXEC` array, so an
+error in one queued command does not corrupt the others.
+
 ## Module API
 
 ```redblue
@@ -160,6 +206,14 @@ Important functions:
 | `service_once(server, options)` | one fair accept/read/write round with budgets |
 | `run_loop(server, options)` | repeat `service_once` until the server is idle or a round makes no progress |
 | `reap_idle_clients(server)` | close clients idle past `idle_timeout` at the current clock |
+| `version_get(server, key)` | current optimistic version of one key |
+| `snapshot_encode(server)` | checksummed snapshot text and entry count |
+| `snapshot_decode(text)` | validate a snapshot and return `{ok, store, clock, duplicates, skipped, message}` |
+| `save_snapshot(server, path)` | atomic snapshot write with `.bak` rotation |
+| `load_snapshot(server, path)` | restore a snapshot, falling back to `.bak` when the primary is corrupt |
+| `aof_append(path, command)` | append one RESP command frame to an append-only file |
+| `aof_rewrite(server, path)` | atomically replace an append-only file with the current keyspace |
+| `aof_replay(server, path)` | replay complete frames and recover a truncated tail |
 | `parse_command(raw)` | `{ok, need_more, consumed, command, message}` |
 | `encode_simple(text)` | RESP simple string |
 | `encode_error(text)` | RESP error |
@@ -255,6 +309,20 @@ lifecycle, FIFO accept queues, backlog and per-listener connection limits,
 readiness descriptor sets, budgeted draining, partial output writes, fair
 `service_once` rounds, and `run_loop` progress and stall handling.
 
+The hardening suite additionally covers checksummed snapshot round trips,
+checksum and JSON corruption, atomic save rotation, corrupt-primary backup
+recovery, empty and missing snapshots, post-save dirty accounting,
+`SAVE`/`BGSAVE`/`LASTSAVE`/`BGREWRITEAOF`, append-only replay, truncated AOF
+recovery, AOF rewrite, CLI load/save/AOF/limit options, queued transactions,
+nested and stray transaction errors, transaction error elements, per-client
+isolation across disconnects, and `WATCH` conflicts for creation, deletion,
+flush, and multi-client interleaving. The edge suite adds atomic
+`GETSET`/`GETDEL`/`SETNX` behavior, WATCH version consistency after AOF replay,
+well-formed `EXEC` arrays when `QUIT` is queued, command metadata for unknown
+names, snapshot fallback when both copies are corrupt, uppercase checksums,
+empty-store AOF rewrite, corrupt-prefix AOF replay, explicit persistence paths,
+and CLI `--snapshot`/numeric option boundaries.
+
 ## Core limitations
 
 Redblue v0.8.0 exposes HTTP client calls such as `network.get` and
@@ -266,5 +334,6 @@ to feed real socket events into `dispatch_event`.
 
 Redblue also exposes no thread, async task, timer, or readiness-wait primitive,
 so the event loop is driven by scripted events rather than a live kernel event
-source. Both gaps are recorded as `REDIS-001` and `REDIS-002` in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+source. `BGSAVE` and `BGREWRITEAOF` therefore complete the durable write before
+replying instead of running on a background thread. All core gaps are recorded
+in `docs/ledger/rb-redis.md` (`REDIS-001`, `REDIS-002`, and `REDIS-003`).

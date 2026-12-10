@@ -8,6 +8,10 @@ module RbRedis
     constant DEFAULT_MAX_OUTPUT to 67108864
     constant INT64_MAX_DIGITS to "9223372036854775807"
     constant INT64_MIN_MAG to "9223372036854775808"
+    constant SNAPSHOT_FORMAT to "rb-redis-snapshot"
+    constant SNAPSHOT_VERSION to 1
+    constant BACKUP_SUFFIX to ".bak"
+    constant TEMP_SUFFIX to ".tmp"
     to char_code(chc_value)
         if not is_text(chc_value) then
             give back -1
@@ -499,7 +503,7 @@ module RbRedis
         give back enc_output
     end
     to command_specs()
-        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "quit", arity: 1, flags: ["fast"]}]
+        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
     end
     to command_spec_find(csf_name)
         set csf_lower to lowercase(csf_name)
@@ -822,6 +826,52 @@ module RbRedis
         end
         give back no
     end
+    to version_get(vgt_server, vgt_key)
+        if not is_record(vgt_server) or not is_list(vgt_server.versions) then
+            give back 0
+        end
+        for each vgt_entry in vgt_server.versions
+            if vgt_entry.key is vgt_key then
+                if is_number(vgt_entry.version) then
+                    give back vgt_entry.version
+                end
+                give back 0
+            end
+        end
+        give back 0
+    end
+    to version_set(vst_server, vst_key, vst_version)
+        set vst_versions to []
+        set vst_done to no
+        if is_list(vst_server.versions) then
+            for each vst_entry in vst_server.versions
+                if vst_entry.key is vst_key then
+                    if vst_done is no then
+                        set vst_versions to push(vst_versions, {key: vst_key, version: vst_version})
+                        set vst_done to yes
+                    end
+                else
+                    set vst_versions to push(vst_versions, vst_entry)
+                end
+            end
+        end
+        if vst_done is no then
+            set vst_versions to push(vst_versions, {key: vst_key, version: vst_version})
+        end
+        set vst_server.versions to vst_versions
+        give back vst_server
+    end
+    to touch_key(tch_server, tch_key)
+        set tch_version to version_get(tch_server, tch_key) + 1
+        set tch_server to version_set(tch_server, tch_key, tch_version)
+        set tch_server.dirty to tch_server.dirty + 1
+        give back tch_server
+    end
+    to store_write(stw_server, stw_key, stw_value)
+        set stw_server.store to store_set(stw_server.store, stw_key, stw_value)
+        set stw_server to touch_key(stw_server, stw_key)
+        give back stw_server
+    end
     to bump_stat(bst_server, bst_name, bst_amount)
         set bst_stats to bst_server.stats
         if bst_name is "accepted" then
@@ -858,12 +908,26 @@ module RbRedis
             set bst_stats.listener_rejects to bst_stats.listener_rejects + bst_amount
         else if bst_name is "rounds" then
             set bst_stats.rounds to bst_stats.rounds + bst_amount
+        else if bst_name is "saves" then
+            set bst_stats.saves to bst_stats.saves + bst_amount
+        else if bst_name is "loads" then
+            set bst_stats.loads to bst_stats.loads + bst_amount
+        else if bst_name is "aof_appends" then
+            set bst_stats.aof_appends to bst_stats.aof_appends + bst_amount
+        else if bst_name is "aof_replayed" then
+            set bst_stats.aof_replayed to bst_stats.aof_replayed + bst_amount
+        else if bst_name is "aof_recovered" then
+            set bst_stats.aof_recovered to bst_stats.aof_recovered + bst_amount
+        else if bst_name is "transactions" then
+            set bst_stats.transactions to bst_stats.transactions + bst_amount
+        else if bst_name is "watch_conflicts" then
+            set bst_stats.watch_conflicts to bst_stats.watch_conflicts + bst_amount
         end
         set bst_server.stats to bst_stats
         give back bst_server
     end
     to new_server(nsv_marker)
-        give back {store: [], clients: [], listeners: [], next_client: 1, next_listener: 1, max_input: DEFAULT_MAX_INPUT, max_output: DEFAULT_MAX_OUTPUT, max_clients: DEFAULT_MAX_CLIENTS, idle_timeout: 0, clock: 0, shutting_down: no, version: SERVER_VERSION, stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0, rejected: 0, events: 0, ticks: 0, idle_closed: 0, shutdowns: 0, reads: 0, writes: 0, partial_writes: 0, listener_accepts: 0, listener_rejects: 0, rounds: 0}}
+        give back {store: [], clients: [], listeners: [], versions: [], next_client: 1, next_listener: 1, max_input: DEFAULT_MAX_INPUT, max_output: DEFAULT_MAX_OUTPUT, max_clients: DEFAULT_MAX_CLIENTS, idle_timeout: 0, clock: 0, shutting_down: no, version: SERVER_VERSION, persistence_path: nothing, aof_path: nothing, last_saved: 0, last_load: 0, dirty: 0, stats: {accepted: 0, closed: 0, commands: 0, errors: 0, bytes_in: 0, bytes_out: 0, rejected: 0, events: 0, ticks: 0, idle_closed: 0, shutdowns: 0, reads: 0, writes: 0, partial_writes: 0, listener_accepts: 0, listener_rejects: 0, rounds: 0, saves: 0, loads: 0, aof_appends: 0, aof_replayed: 0, aof_recovered: 0, transactions: 0, watch_conflicts: 0}}
     end
     to configure_server(cfs_server, cfs_options)
         if not is_record(cfs_server) then
@@ -980,7 +1044,7 @@ module RbRedis
                 end
             end
         end
-        set acc_client to {id: acc_client_id, input: "", output: "", requests: 0, bytes_in: 0, bytes_out: 0, name: "", peer: "", listener: nothing, created: acc_server.clock, last_active: acc_server.clock, closing: no}
+        set acc_client to {id: acc_client_id, input: "", output: "", requests: 0, bytes_in: 0, bytes_out: 0, name: "", peer: "", listener: nothing, created: acc_server.clock, last_active: acc_server.clock, closing: no, multi: no, queued: [], watched: []}
         set acc_clients to acc_server.clients
         set acc_clients to push(acc_clients, acc_client)
         set acc_server.clients to acc_clients
@@ -1178,10 +1242,369 @@ module RbRedis
         if apd_sum.overflow is yes then
             give back {server: apd_server, response: encode_error("increment or decrement would overflow")}
         end
-        set apd_server.store to store_set(apd_server.store, apd_key, apd_sum.text)
+        set apd_server to store_write(apd_server, apd_key, apd_sum.text)
         give back {server: apd_server, response: encode_integer(apd_sum.text)}
     end
+    to watched_conflicts(wcf_server, wcf_watched)
+        if not is_list(wcf_watched) then
+            give back no
+        end
+        for each wcf_entry in wcf_watched
+            if version_get(wcf_server, wcf_entry.key) is not wcf_entry.version then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to clear_transaction(ctr_server, ctr_id)
+        set ctr_client to client_find(ctr_server, ctr_id)
+        if ctr_client is nothing then
+            give back ctr_server
+        end
+        set ctr_client.multi to no
+        set ctr_client.queued to []
+        set ctr_client.watched to []
+        give back replace_client(ctr_server, ctr_id, ctr_client)
+    end
+    to remove_quiet(rqm_path)
+        if not is_text(rqm_path) then
+            give back no
+        end
+        try
+            if files.exists(rqm_path) is yes then
+                files.delete(rqm_path)
+            end
+        catch error of Error rqm_problem
+            give back no
+        end
+        give back yes
+    end
+    to snapshot_encode(sne_server)
+        if not is_record(sne_server) then
+            give back {ok: no, text: "", entries: 0, message: "server is not an object"}
+        end
+        set sne_entries to []
+        if is_list(sne_server.store) then
+            for each sne_entry in sne_server.store
+                set sne_entries to push(sne_entries, {key: arg_text(sne_entry.key), value: arg_text(sne_entry.value)})
+            end
+        end
+        set sne_payload to {format: SNAPSHOT_FORMAT, version: SNAPSHOT_VERSION, server_version: SERVER_VERSION, clock: sne_server.clock, saved_at: sne_server.clock, entries: sne_entries}
+        set sne_text to json.stringify(sne_payload)
+        give back {ok: yes, text: hash_sha256(sne_text) + " " + sne_text + "\n", entries: length(sne_entries), payload: sne_payload, message: ""}
+    end
+    to snapshot_decode(snd_text)
+        if not is_text(snd_text) then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot is not text"}
+        end
+        set snd_clean to trim(snd_text)
+        if snd_clean is "" then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot is empty"}
+        end
+        set snd_separator to text.index_of(snd_clean, " ")
+        if snd_separator is nothing then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot is missing its checksum"}
+        end
+        if snd_separator is not 64 then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot checksum must be 64 hexadecimal characters"}
+        end
+        set snd_checksum to slice_safe(snd_clean, 0, 64)
+        set snd_body to slice_safe(snd_clean, 65, length(snd_clean) - 65)
+        if lowercase(hash_sha256(snd_body)) is not lowercase(snd_checksum) then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot checksum mismatch"}
+        end
+        set snd_payload to nothing
+        try
+            set snd_payload to json.parse(snd_body)
+        catch error of Error snd_problem
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot payload is not valid JSON: " + snd_problem.message}
+        end
+        if not is_record(snd_payload) then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot payload is not an object"}
+        end
+        if snd_payload.format is not SNAPSHOT_FORMAT then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "unknown snapshot format"}
+        end
+        if snd_payload.version is not SNAPSHOT_VERSION then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "unsupported snapshot version"}
+        end
+        if not is_list(snd_payload.entries) then
+            give back {ok: no, store: [], clock: 0, entries: 0, duplicates: 0, skipped: 0, message: "snapshot entries are not a list"}
+        end
+        set snd_store to []
+        set snd_duplicates to 0
+        set snd_skipped to 0
+        for each snd_entry in snd_payload.entries
+            if not is_record(snd_entry) then
+                set snd_skipped to snd_skipped + 1
+            else if not is_text(snd_entry.key) or not is_text(snd_entry.value) then
+                set snd_skipped to snd_skipped + 1
+            else
+                if store_get(snd_store, snd_entry.key).found is yes then
+                    set snd_duplicates to snd_duplicates + 1
+                end
+                set snd_store to store_set(snd_store, snd_entry.key, snd_entry.value)
+            end
+        end
+        set snd_clock to 0
+        if is_number(snd_payload.clock) then
+            set snd_clock to snd_payload.clock
+            if snd_clock < 0 then
+                set snd_clock to 0
+            end
+        end
+        give back {ok: yes, store: snd_store, clock: snd_clock, entries: length(snd_store), duplicates: snd_duplicates, skipped: snd_skipped, message: ""}
+    end
+    to save_snapshot(sav_server, sav_path)
+        if not is_record(sav_server) then
+            give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "server is not an object"}
+        end
+        if not is_text(sav_path) then
+            give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "snapshot path must not be empty"}
+        end
+        if trim(sav_path) is "" then
+            give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "snapshot path must not be empty"}
+        end
+        set sav_encoded to snapshot_encode(sav_server)
+        if sav_encoded.ok is no then
+            give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: sav_encoded.message}
+        end
+        set sav_temporary to sav_path + TEMP_SUFFIX
+        set sav_backup to sav_path + BACKUP_SUFFIX
+        set sav_backup_temporary to sav_backup + TEMP_SUFFIX
+        try
+            if files.exists(sav_path) is yes then
+                set sav_current to files.read(sav_path)
+                files.write(sav_backup_temporary, sav_current)
+                files.rename(sav_backup_temporary, sav_backup)
+            end
+            files.write(sav_temporary, sav_encoded.text)
+            files.rename(sav_temporary, sav_path)
+        catch error of Error sav_problem
+            remove_quiet(sav_temporary)
+            remove_quiet(sav_backup_temporary)
+            give back {ok: no, server: sav_server, path: sav_path, backup: "", bytes: 0, entries: 0, message: "cannot save snapshot: " + sav_problem.message}
+        end
+        set sav_server.persistence_path to sav_path
+        set sav_server.last_saved to sav_server.clock
+        set sav_server.dirty to 0
+        set sav_server to bump_stat(sav_server, "saves", 1)
+        give back {ok: yes, server: sav_server, path: sav_path, backup: sav_backup, bytes: byte_length(sav_encoded.text), entries: sav_encoded.entries, message: ""}
+    end
+    to load_snapshot(loa_server, loa_path)
+        if not is_record(loa_server) then
+            give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: "server is not an object"}
+        end
+        if not is_text(loa_path) then
+            give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: "snapshot path must not be empty"}
+        end
+        if trim(loa_path) is "" then
+            give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: "snapshot path must not be empty"}
+        end
+        set loa_backup_path to loa_path + BACKUP_SUFFIX
+        set loa_candidates to []
+        if files.exists(loa_path) is yes then
+            set loa_candidates to push(loa_candidates, loa_path)
+        end
+        if files.exists(loa_backup_path) is yes then
+            set loa_candidates to push(loa_candidates, loa_backup_path)
+        end
+        if length(loa_candidates) is 0 then
+            give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: "snapshot not found: " + loa_path}
+        end
+        set loa_last_error to ""
+        set loa_recovered to no
+        for each loa_candidate in loa_candidates
+            set loa_text to ""
+            set loa_read_ok to yes
+            try
+                set loa_text to files.read(loa_candidate)
+            catch error of Error loa_read_problem
+                set loa_read_ok to no
+                set loa_last_error to "cannot read " + loa_candidate + ": " + loa_read_problem.message
+            end
+            if loa_read_ok is yes then
+                set loa_decoded to snapshot_decode(loa_text)
+                if loa_decoded.ok is yes then
+                    set loa_server.store to loa_decoded.store
+                    set loa_versions to []
+                    for each loa_entry in loa_decoded.store
+                        set loa_versions to push(loa_versions, {key: loa_entry.key, version: 1})
+                    end
+                    set loa_server.versions to loa_versions
+                    if loa_decoded.clock > loa_server.clock then
+                        set loa_server.clock to loa_decoded.clock
+                    end
+                    set loa_server.persistence_path to loa_path
+                    set loa_server.last_saved to loa_decoded.clock
+                    set loa_server.last_load to loa_server.clock
+                    set loa_server.dirty to 0
+                    if loa_candidate is not loa_path then
+                        set loa_recovered to yes
+                    end
+                    set loa_server to bump_stat(loa_server, "loads", 1)
+                    give back {ok: yes, server: loa_server, path: loa_path, entries: loa_decoded.entries, duplicates: loa_decoded.duplicates, skipped: loa_decoded.skipped, recovered: loa_recovered, message: ""}
+                end
+                set loa_last_error to loa_decoded.message
+            end
+        end
+        give back {ok: no, server: loa_server, path: loa_path, entries: 0, recovered: no, message: loa_last_error}
+    end
+    to aof_append(aof_path, aof_command)
+        if not is_text(aof_path) then
+            give back {ok: no, path: aof_path, bytes: 0, message: "append-only file path must not be empty"}
+        end
+        if trim(aof_path) is "" then
+            give back {ok: no, path: aof_path, bytes: 0, message: "append-only file path must not be empty"}
+        end
+        if not is_list(aof_command) or length(aof_command) is 0 then
+            give back {ok: no, path: aof_path, bytes: 0, message: "append-only command must be a non-empty list"}
+        end
+        set aof_encoded to encode_command(aof_command)
+        if aof_encoded is "" then
+            give back {ok: no, path: aof_path, bytes: 0, message: "cannot encode append-only command"}
+        end
+        try
+            files.append(aof_path, aof_encoded)
+        catch error of Error aof_problem
+            give back {ok: no, path: aof_path, bytes: 0, message: "cannot append to append-only file: " + aof_problem.message}
+        end
+        give back {ok: yes, path: aof_path, bytes: byte_length(aof_encoded), message: ""}
+    end
+    to aof_rewrite(aof_server, aof_path)
+        if not is_record(aof_server) then
+            give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "server is not an object"}
+        end
+        if not is_text(aof_path) then
+            give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "append-only file path must not be empty"}
+        end
+        if trim(aof_path) is "" then
+            give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "append-only file path must not be empty"}
+        end
+        set aof_content to ""
+        set aof_count to 0
+        if is_list(aof_server.store) then
+            for each aof_entry in aof_server.store
+                set aof_content to aof_content + encode_command(["SET", arg_text(aof_entry.key), arg_text(aof_entry.value)])
+                set aof_count to aof_count + 1
+            end
+        end
+        set aof_temporary to aof_path + TEMP_SUFFIX
+        try
+            files.write(aof_temporary, aof_content)
+            files.rename(aof_temporary, aof_path)
+        catch error of Error aof_problem
+            remove_quiet(aof_temporary)
+            give back {ok: no, server: aof_server, path: aof_path, commands: 0, bytes: 0, message: "cannot rewrite append-only file: " + aof_problem.message}
+        end
+        set aof_server.aof_path to aof_path
+        set aof_server to bump_stat(aof_server, "aof_appends", aof_count)
+        give back {ok: yes, server: aof_server, path: aof_path, commands: aof_count, bytes: byte_length(aof_content), message: ""}
+    end
     to execute_command(exc_server, exc_id, exc_command)
+        set exc_no to {server: exc_server, response: "", close: no}
+        if not is_list(exc_command) or length(exc_command) is 0 then
+            give back exc_no
+        end
+        set exc_name to uppercase(arg_text(exc_command[0]))
+        set exc_client to client_find(exc_server, exc_id)
+        if exc_name is "MULTI" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'multi' command"), close: no}
+            end
+            if exc_client is nothing then
+                give back {server: exc_server, response: encode_error("client is not connected"), close: no}
+            end
+            if exc_client.multi is yes then
+                give back {server: exc_server, response: encode_error("MULTI calls can not be nested"), close: no}
+            end
+            set exc_client.multi to yes
+            set exc_client.queued to []
+            set exc_server to replace_client(exc_server, exc_id, exc_client)
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "EXEC" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'exec' command"), close: no}
+            end
+            if exc_client is nothing then
+                give back {server: exc_server, response: encode_error("client is not connected"), close: no}
+            end
+            if exc_client.multi is no then
+                give back {server: exc_server, response: encode_error("EXEC without MULTI"), close: no}
+            end
+            set exc_queued to exc_client.queued
+            set exc_watched to exc_client.watched
+            set exc_server to clear_transaction(exc_server, exc_id)
+            if watched_conflicts(exc_server, exc_watched) is yes then
+                set exc_server to bump_stat(exc_server, "watch_conflicts", 1)
+                give back {server: exc_server, response: "*-1" + CRLF, close: no}
+            end
+            set exc_out to "*" + to_text(length(exc_queued)) + CRLF
+            set exc_close to no
+            for each exc_queued_command in exc_queued
+                set exc_inner to execute_command_direct(exc_server, exc_id, exc_queued_command)
+                set exc_server to exc_inner.server
+                set exc_out to exc_out + exc_inner.response
+                if exc_inner.close is yes then
+                    set exc_close to yes
+                end
+            end
+            set exc_server to bump_stat(exc_server, "transactions", 1)
+            give back {server: exc_server, response: exc_out, close: exc_close}
+        end
+        if exc_name is "DISCARD" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'discard' command"), close: no}
+            end
+            if exc_client is nothing then
+                give back {server: exc_server, response: encode_error("client is not connected"), close: no}
+            end
+            if exc_client.multi is no then
+                give back {server: exc_server, response: encode_error("DISCARD without MULTI"), close: no}
+            end
+            set exc_server to clear_transaction(exc_server, exc_id)
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "WATCH" then
+            if length(exc_command) < 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'watch' command"), close: no}
+            end
+            if exc_client is nothing then
+                give back {server: exc_server, response: encode_error("client is not connected"), close: no}
+            end
+            if exc_client.multi is yes then
+                give back {server: exc_server, response: encode_error("WATCH inside MULTI is not allowed"), close: no}
+            end
+            set exc_watched to exc_client.watched
+            set exc_watch_i to 1
+            while exc_watch_i < length(exc_command)
+                set exc_watch_key to arg_text(exc_command[exc_watch_i])
+                set exc_watched to push(exc_watched, {key: exc_watch_key, version: version_get(exc_server, exc_watch_key)})
+                set exc_watch_i to exc_watch_i + 1
+            end
+            set exc_client.watched to exc_watched
+            set exc_server to replace_client(exc_server, exc_id, exc_client)
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "UNWATCH" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'unwatch' command"), close: no}
+            end
+            if exc_client is not nothing then
+                set exc_client.watched to []
+                set exc_server to replace_client(exc_server, exc_id, exc_client)
+            end
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_client is not nothing and exc_client.multi is yes then
+            set exc_client.queued to push(exc_client.queued, exc_command)
+            set exc_server to replace_client(exc_server, exc_id, exc_client)
+            give back {server: exc_server, response: encode_simple("QUEUED"), close: no}
+        end
+        give back execute_command_direct(exc_server, exc_id, exc_command)
+    end
+    to execute_command_direct(exc_server, exc_id, exc_command)
         set exc_no to {server: exc_server, response: "", close: no}
         if not is_list(exc_command) or length(exc_command) is 0 then
             give back exc_no
@@ -1206,7 +1629,7 @@ module RbRedis
             if length(exc_command) is not 3 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'set' command"), close: no}
             end
-            set exc_server.store to store_set(exc_server.store, arg_text(exc_command[1]), arg_text(exc_command[2]))
+            set exc_server to store_write(exc_server, arg_text(exc_command[1]), arg_text(exc_command[2]))
             give back {server: exc_server, response: encode_simple("OK"), close: no}
         end
         if exc_name is "GET" then
@@ -1219,6 +1642,41 @@ module RbRedis
             end
             give back {server: exc_server, response: encode_bulk(exc_found.value), close: no}
         end
+        if exc_name is "GETSET" then
+            if length(exc_command) is not 3 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'getset' command"), close: no}
+            end
+            set exc_getset_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            set exc_server to store_write(exc_server, arg_text(exc_command[1]), arg_text(exc_command[2]))
+            if exc_getset_found.found is no then
+                give back {server: exc_server, response: encode_bulk(nothing), close: no}
+            end
+            give back {server: exc_server, response: encode_bulk(exc_getset_found.value), close: no}
+        end
+        if exc_name is "GETDEL" then
+            if length(exc_command) is not 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'getdel' command"), close: no}
+            end
+            set exc_getdel_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            if exc_getdel_found.found is no then
+                give back {server: exc_server, response: encode_bulk(nothing), close: no}
+            end
+            set exc_getdel_deleted to store_delete(exc_server.store, arg_text(exc_command[1]))
+            set exc_server.store to exc_getdel_deleted.entries
+            set exc_server to touch_key(exc_server, arg_text(exc_command[1]))
+            give back {server: exc_server, response: encode_bulk(exc_getdel_found.value), close: no}
+        end
+        if exc_name is "SETNX" then
+            if length(exc_command) is not 3 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'setnx' command"), close: no}
+            end
+            set exc_setnx_found to store_get(exc_server.store, arg_text(exc_command[1]))
+            if exc_setnx_found.found is yes then
+                give back {server: exc_server, response: encode_integer(0), close: no}
+            end
+            set exc_server to store_write(exc_server, arg_text(exc_command[1]), arg_text(exc_command[2]))
+            give back {server: exc_server, response: encode_integer(1), close: no}
+        end
         if exc_name is "DEL" then
             if length(exc_command) < 2 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'del' command"), close: no}
@@ -1230,6 +1688,7 @@ module RbRedis
                 set exc_server.store to exc_deleted.entries
                 if exc_deleted.existed is yes then
                     set exc_removed to exc_removed + 1
+                    set exc_server to touch_key(exc_server, arg_text(exc_command[exc_i]))
                 end
                 set exc_i to exc_i + 1
             end
@@ -1291,7 +1750,7 @@ module RbRedis
                 set exc_append_value to arg_text(exc_append_found.value)
             end
             set exc_append_value to exc_append_value + arg_text(exc_command[2])
-            set exc_server.store to store_set(exc_server.store, arg_text(exc_command[1]), exc_append_value)
+            set exc_server to store_write(exc_server, arg_text(exc_command[1]), exc_append_value)
             give back {server: exc_server, response: encode_integer(byte_length(exc_append_value)), close: no}
         end
         if exc_name is "STRLEN" then
@@ -1341,7 +1800,7 @@ module RbRedis
             end
             set exc_msi to 1
             while exc_msi < length(exc_command)
-                set exc_server.store to store_set(exc_server.store, arg_text(exc_command[exc_msi]), arg_text(exc_command[exc_msi + 1]))
+                set exc_server to store_write(exc_server, arg_text(exc_command[exc_msi]), arg_text(exc_command[exc_msi + 1]))
                 set exc_msi to exc_msi + 2
             end
             give back {server: exc_server, response: encode_simple("OK"), close: no}
@@ -1355,6 +1814,9 @@ module RbRedis
         if exc_name is "FLUSHDB" then
             if length(exc_command) is not 1 then
                 give back {server: exc_server, response: encode_error("wrong number of arguments for 'flushdb' command"), close: no}
+            end
+            for each exc_flush_entry in exc_server.store
+                set exc_server to touch_key(exc_server, exc_flush_entry.key)
             end
             set exc_server.store to []
             give back {server: exc_server, response: encode_simple("OK"), close: no}
@@ -1519,8 +1981,57 @@ module RbRedis
             give back {server: exc_server, response: encode_error("unknown subcommand for 'command' command"), close: no}
         end
         if exc_name is "INFO" then
-            set exc_info_lines to ["# Server", "redis_version:7.0.0", "rb_redis_version:" + SERVER_VERSION, "# Clients", "connected_clients:" + to_text(length(exc_server.clients)), "maxclients:" + to_text(exc_server.max_clients), "# Stats", "total_connections_received:" + to_text(exc_server.stats.accepted), "rejected_connections:" + to_text(exc_server.stats.rejected), "total_commands_processed:" + to_text(exc_server.stats.commands), "total_events_processed:" + to_text(exc_server.stats.events), "total_ticks_processed:" + to_text(exc_server.stats.ticks), "idle_clients_closed:" + to_text(exc_server.stats.idle_closed), "server_shutdowns:" + to_text(exc_server.stats.shutdowns), "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in), "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out), "listener_accepts:" + to_text(exc_server.stats.listener_accepts), "listener_rejects:" + to_text(exc_server.stats.listener_rejects), "read_events:" + to_text(exc_server.stats.reads), "write_events:" + to_text(exc_server.stats.writes), "partial_writes:" + to_text(exc_server.stats.partial_writes), "loop_rounds:" + to_text(exc_server.stats.rounds), "# Listeners", "registered_listeners:" + to_text(length(exc_server.listeners)), "# Keyspace", "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"]
+            set exc_info_lines to ["# Server", "redis_version:7.0.0", "rb_redis_version:" + SERVER_VERSION, "# Clients", "connected_clients:" + to_text(length(exc_server.clients)), "maxclients:" + to_text(exc_server.max_clients), "# Stats", "total_connections_received:" + to_text(exc_server.stats.accepted), "rejected_connections:" + to_text(exc_server.stats.rejected), "total_commands_processed:" + to_text(exc_server.stats.commands), "total_events_processed:" + to_text(exc_server.stats.events), "total_ticks_processed:" + to_text(exc_server.stats.ticks), "idle_clients_closed:" + to_text(exc_server.stats.idle_closed), "server_shutdowns:" + to_text(exc_server.stats.shutdowns), "total_net_input_bytes:" + to_text(exc_server.stats.bytes_in), "total_net_output_bytes:" + to_text(exc_server.stats.bytes_out), "listener_accepts:" + to_text(exc_server.stats.listener_accepts), "listener_rejects:" + to_text(exc_server.stats.listener_rejects), "read_events:" + to_text(exc_server.stats.reads), "write_events:" + to_text(exc_server.stats.writes), "partial_writes:" + to_text(exc_server.stats.partial_writes), "loop_rounds:" + to_text(exc_server.stats.rounds), "# Persistence", "loading:0", "rdb_last_save_time:" + to_text(exc_server.last_saved), "rdb_changes_since_last_save:" + to_text(exc_server.dirty), "rdb_saves:" + to_text(exc_server.stats.saves), "rdb_loads:" + to_text(exc_server.stats.loads), "aof_appends:" + to_text(exc_server.stats.aof_appends), "aof_replayed:" + to_text(exc_server.stats.aof_replayed), "aof_recovered:" + to_text(exc_server.stats.aof_recovered), "# Transactions", "executed_transactions:" + to_text(exc_server.stats.transactions), "watch_conflicts:" + to_text(exc_server.stats.watch_conflicts), "# Listeners", "registered_listeners:" + to_text(length(exc_server.listeners)), "# Keyspace", "db0:keys=" + to_text(length(exc_server.store)) + ",expires=0,avg_ttl=0"]
             give back {server: exc_server, response: encode_bulk(join(exc_info_lines, CRLF) + CRLF), close: no}
+        end
+        if exc_name is "SAVE" or exc_name is "BGSAVE" then
+            if length(exc_command) > 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_save_path to exc_server.persistence_path
+            if length(exc_command) is 2 then
+                set exc_save_path to arg_text(exc_command[1])
+            end
+            if not is_text(exc_save_path) then
+                give back {server: exc_server, response: encode_error("persistence path is not configured"), close: no}
+            end
+            if trim(exc_save_path) is "" then
+                give back {server: exc_server, response: encode_error("persistence path is not configured"), close: no}
+            end
+            set exc_saved to save_snapshot(exc_server, exc_save_path)
+            if exc_saved.ok is no then
+                give back {server: exc_saved.server, response: encode_error("snapshot save failed: " + exc_saved.message), close: no}
+            end
+            if exc_name is "BGSAVE" then
+                give back {server: exc_saved.server, response: encode_simple("Background saving started"), close: no}
+            end
+            give back {server: exc_saved.server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "LASTSAVE" then
+            if length(exc_command) is not 1 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'lastsave' command"), close: no}
+            end
+            give back {server: exc_server, response: encode_integer(exc_server.last_saved), close: no}
+        end
+        if exc_name is "BGREWRITEAOF" then
+            if length(exc_command) > 2 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for 'bgrewriteaof' command"), close: no}
+            end
+            set exc_aof_path to exc_server.aof_path
+            if length(exc_command) is 2 then
+                set exc_aof_path to arg_text(exc_command[1])
+            end
+            if not is_text(exc_aof_path) then
+                give back {server: exc_server, response: encode_error("append-only file path is not configured"), close: no}
+            end
+            if trim(exc_aof_path) is "" then
+                give back {server: exc_server, response: encode_error("append-only file path is not configured"), close: no}
+            end
+            set exc_aof_rewritten to aof_rewrite(exc_server, exc_aof_path)
+            if exc_aof_rewritten.ok is no then
+                give back {server: exc_aof_rewritten.server, response: encode_error("append-only rewrite failed: " + exc_aof_rewritten.message), close: no}
+            end
+            give back {server: exc_aof_rewritten.server, response: encode_simple("Background append only file rewriting started"), close: no}
         end
         if exc_name is "QUIT" then
             give back {server: exc_server, response: encode_simple("OK"), close: yes}
@@ -1704,6 +2215,66 @@ module RbRedis
             give back {ok: no, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: join(ext_fed.errors, "; ")}
         end
         give back {ok: yes, server: ext_taken.server, response: ext_taken.data, executed: ext_fed.executed, errors: ext_fed.errors, message: ""}
+    end
+    to aof_replay(aof_server, aof_path)
+        if not is_record(aof_server) then
+            give back {ok: no, server: aof_server, path: aof_path, applied: 0, errors: ["server is not an object"], recovered: no, message: "server is not an object"}
+        end
+        if not is_text(aof_path) then
+            give back {ok: no, server: aof_server, path: aof_path, applied: 0, errors: ["append-only file path must not be empty"], recovered: no, message: "append-only file path must not be empty"}
+        end
+        if trim(aof_path) is "" then
+            give back {ok: no, server: aof_server, path: aof_path, applied: 0, errors: ["append-only file path must not be empty"], recovered: no, message: "append-only file path must not be empty"}
+        end
+        if files.exists(aof_path) is no then
+            give back {ok: yes, server: aof_server, path: aof_path, applied: 0, errors: [], recovered: no, message: ""}
+        end
+        set aof_text to ""
+        try
+            set aof_text to files.read(aof_path)
+        catch error of Error aof_problem
+            give back {ok: no, server: aof_server, path: aof_path, applied: 0, errors: [aof_problem.message], recovered: no, message: "cannot read append-only file: " + aof_problem.message}
+        end
+        set aof_buffer to aof_text
+        set aof_applied to 0
+        set aof_errors to []
+        set aof_recovered to no
+        set aof_hard_error to no
+        while length(aof_buffer) > 0
+            set aof_parsed to parse_command(aof_buffer)
+            if aof_parsed.need_more is yes then
+                if trim(aof_buffer) is not "" then
+                    set aof_recovered to yes
+                    set aof_errors to push(aof_errors, "truncated append-only command ignored")
+                end
+                break
+            end
+            if aof_parsed.ok is no then
+                set aof_recovered to yes
+                set aof_hard_error to yes
+                set aof_errors to push(aof_errors, "invalid append-only command: " + aof_parsed.message)
+                break
+            end
+            if aof_parsed.consumed <= 0 then
+                break
+            end
+            set aof_buffer to slice_safe(aof_buffer, aof_parsed.consumed, length(aof_buffer) - aof_parsed.consumed)
+            if length(aof_parsed.command) > 0 then
+                set aof_result to execute_command_direct(aof_server, 0, aof_parsed.command)
+                set aof_server to aof_result.server
+                set aof_applied to aof_applied + 1
+            end
+        end
+        set aof_server.aof_path to aof_path
+        set aof_server to bump_stat(aof_server, "aof_replayed", aof_applied)
+        if aof_recovered is yes then
+            set aof_server to bump_stat(aof_server, "aof_recovered", 1)
+        end
+        set aof_message to ""
+        if length(aof_errors) > 0 then
+            set aof_message to join(aof_errors, "; ")
+        end
+        give back {ok: aof_hard_error is no, server: aof_server, path: aof_path, applied: aof_applied, errors: aof_errors, recovered: aof_recovered, message: aof_message}
     end
     to new_listener(nwl_port, nwl_options)
         set nwl_host to "127.0.0.1"
@@ -2247,7 +2818,7 @@ module RbRedis
         give back {ok: no, supported: no, blocked_by_core: yes, listener: nothing, port: lst_port, message: "TCP listener API is unavailable in Redblue v0.8.0; drive the event loop with accept/data/close events recorded as REDIS-001"}
     end
     to usage(usg_marker)
-        set usg_lines to [SERVER_NAME + " - RESP2 key-value server with a deterministic multi-client event loop", "", "Usage:", "  rb run src/rb-redis.rb --events FILE", "  rb run src/rb-redis.rb --command TEXT", "  rb run src/rb-redis.rb --listen PORT", "  rb run src/rb-redis.rb --help", "", "Options:", "  --events FILE    run a JSON list of accept/data/close events", "  --command TEXT   run one command for client 1 and print the RESP reply", "  --listen PORT    report the core TCP listener limitation", "  --help           show this help", "", "Events are objects such as {\"kind\":\"accept\",\"client\":1},", "{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"}, and", "{\"kind\":\"close\",\"client\":1}. See README.md for the wire format."]
+        set usg_lines to [SERVER_NAME + " - RESP2 key-value server with a deterministic multi-client event loop", "", "Usage:", "  rb run src/rb-redis.rbl --events FILE [--save FILE]", "  rb run src/rb-redis.rbl --command TEXT [--save FILE]", "  rb run src/rb-redis.rbl --listen PORT", "  rb run src/rb-redis.rbl --version", "  rb run src/rb-redis.rbl --help", "", "Modes:", "  --events FILE    run a JSON list of accept/data/close events", "  --command TEXT   run one command for client 1 and print the RESP reply", "  --listen PORT    report the core TCP listener limitation", "  --version        print the server name and version", "  --help           show this help", "", "Persistence and limits (may appear before the mode or after its arguments):", "  --load FILE      load a checksummed snapshot before running", "  --snapshot FILE  alias for --load", "  --save FILE      save a checksummed snapshot after running", "  --aof FILE       replay FILE first, then append command mode writes to it", "  --max-input N    set the per-client input buffer limit", "  --max-output N   set the per-client output buffer limit", "  --max-clients N  set the connection admission limit", "  --idle-timeout N reap clients idle for N logical clock units", "  --now N          set the initial logical clock", "", "Events are objects such as {\"kind\":\"accept\",\"client\":1},", "{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"}, and", "{\"kind\":\"close\",\"client\":1}. See README.md for the wire format."]
         give back join(usg_lines, "\n")
     end
     to read_file_text(rft_path)
@@ -2259,6 +2830,143 @@ module RbRedis
         end
         give back {ok: yes, text: rft_text, message: ""}
     end
+    to cli_option_kind(cok_argument)
+        if not is_text(cok_argument) then
+            give back ""
+        end
+        if cok_argument is "--load" or cok_argument is "--snapshot" then
+            give back "load"
+        end
+        if cok_argument is "--save" then
+            give back "save"
+        end
+        if cok_argument is "--aof" then
+            give back "aof"
+        end
+        if cok_argument is "--max-input" then
+            give back "max_input"
+        end
+        if cok_argument is "--max-output" then
+            give back "max_output"
+        end
+        if cok_argument is "--max-clients" then
+            give back "max_clients"
+        end
+        if cok_argument is "--idle-timeout" then
+            give back "idle_timeout"
+        end
+        if cok_argument is "--now" then
+            give back "now"
+        end
+        give back ""
+    end
+    to cli_option_apply(coa_state, coa_kind, coa_value)
+        if coa_kind is "load" then
+            set coa_state.load_path to coa_value
+            give back {ok: yes, state: coa_state, message: ""}
+        end
+        if coa_kind is "save" then
+            set coa_state.save_path to coa_value
+            give back {ok: yes, state: coa_state, message: ""}
+        end
+        if coa_kind is "aof" then
+            set coa_state.aof_path to coa_value
+            give back {ok: yes, state: coa_state, message: ""}
+        end
+        set coa_number to parse_int(coa_value)
+        if coa_number is nothing then
+            give back {ok: no, state: coa_state, message: "--" + coa_kind + " needs a non-negative integer"}
+        end
+        if coa_number < 0 then
+            give back {ok: no, state: coa_state, message: "--" + coa_kind + " needs a non-negative integer"}
+        end
+        if coa_kind is "now" then
+            set coa_state.now to coa_number
+            give back {ok: yes, state: coa_state, message: ""}
+        end
+        set coa_options to coa_state.options
+        if coa_kind is "max_input" then
+            set coa_options.max_input to coa_number
+        else if coa_kind is "max_output" then
+            set coa_options.max_output to coa_number
+        else if coa_kind is "max_clients" then
+            set coa_options.max_clients to coa_number
+        else if coa_kind is "idle_timeout" then
+            set coa_options.idle_timeout to coa_number
+        end
+        set coa_state.options to coa_options
+        give back {ok: yes, state: coa_state, message: ""}
+    end
+    to cli_consume_options(cco_arguments, cco_index, cco_state)
+        set cco_i to cco_index
+        while cco_i < length(cco_arguments)
+            set cco_kind to cli_option_kind(cco_arguments[cco_i])
+            if cco_kind is "" then
+                break
+            end
+            if cco_i + 1 >= length(cco_arguments) then
+                give back {ok: no, index: cco_i, state: cco_state, message: cco_arguments[cco_i] + " needs a value"}
+            end
+            set cco_applied to cli_option_apply(cco_state, cco_kind, cco_arguments[cco_i + 1])
+            if cco_applied.ok is no then
+                give back {ok: no, index: cco_i, state: cco_state, message: cco_applied.message}
+            end
+            set cco_state to cco_applied.state
+            set cco_i to cco_i + 2
+        end
+        give back {ok: yes, index: cco_i, state: cco_state, message: ""}
+    end
+    to cli_build_server(clb_state)
+        set clb_server to new_server(0)
+        set clb_configured to configure_server(clb_server, clb_state.options)
+        if clb_configured.ok is no then
+            give back {ok: no, server: clb_server, message: clb_configured.message}
+        end
+        set clb_server to clb_configured.server
+        if clb_state.now is not nothing then
+            set clb_server.clock to clb_state.now
+        end
+        if clb_state.load_path is not nothing then
+            set clb_loaded to load_snapshot(clb_server, clb_state.load_path)
+            if clb_loaded.ok is no then
+                give back {ok: no, server: clb_server, message: "cannot load snapshot: " + clb_loaded.message}
+            end
+            set clb_server to clb_loaded.server
+        end
+        if clb_state.aof_path is not nothing then
+            set clb_replayed to aof_replay(clb_server, clb_state.aof_path)
+            if clb_replayed.ok is no then
+                give back {ok: no, server: clb_server, message: "cannot replay append-only file: " + clb_replayed.message}
+            end
+            set clb_server to clb_replayed.server
+        end
+        give back {ok: yes, server: clb_server, message: ""}
+    end
+    to aof_commands_from_chunk(acf_chunk)
+        set acf_commands to []
+        if not is_list(acf_chunk) or length(acf_chunk) is 0 then
+            give back acf_commands
+        end
+        if length(acf_chunk) > 1 then
+            give back [acf_chunk]
+        end
+        set acf_text to arg_text(acf_chunk[0]) + "\n"
+        set acf_buffer to acf_text
+        while length(acf_buffer) > 0
+            set acf_parsed to parse_command(acf_buffer)
+            if acf_parsed.ok is no or acf_parsed.need_more is yes then
+                break
+            end
+            if acf_parsed.consumed <= 0 then
+                break
+            end
+            set acf_buffer to slice_safe(acf_buffer, acf_parsed.consumed, length(acf_buffer) - acf_parsed.consumed)
+            if length(acf_parsed.command) > 0 then
+                set acf_commands to push(acf_commands, acf_parsed.command)
+            end
+        end
+        give back acf_commands
+    end
     to run_command(rmc_arguments)
         if not is_list(rmc_arguments) then
             give back {ok: no, output: "", message: "arguments must be a list", server: nothing, transcript: []}
@@ -2266,17 +2974,37 @@ module RbRedis
         if length(rmc_arguments) is 0 then
             give back {ok: yes, output: usage(0), message: "", server: nothing, transcript: []}
         end
-        set rmc_first to rmc_arguments[0]
+        set rmc_first_raw to rmc_arguments[0]
+        if rmc_first_raw is "help" or rmc_first_raw is "--help" or rmc_first_raw is "-h" then
+            give back {ok: yes, output: usage(0), message: "", server: nothing, transcript: []}
+        end
+        if rmc_first_raw is "version" or rmc_first_raw is "--version" or rmc_first_raw is "-v" then
+            give back {ok: yes, output: SERVER_NAME + " " + SERVER_VERSION, message: "", server: nothing, transcript: []}
+        end
+        set rmc_state to {options: {max_input: nothing, max_output: nothing, max_clients: nothing, idle_timeout: nothing}, load_path: nothing, save_path: nothing, aof_path: nothing, now: nothing}
+        set rmc_prefix to cli_consume_options(rmc_arguments, 0, rmc_state)
+        if rmc_prefix.ok is no then
+            give back {ok: no, output: "", message: rmc_prefix.message, server: nothing, transcript: []}
+        end
+        set rmc_state to rmc_prefix.state
+        set rmc_i to rmc_prefix.index
+        if rmc_i >= length(rmc_arguments) then
+            give back {ok: no, output: "", message: "missing mode: use --command, --events, or --listen", server: nothing, transcript: []}
+        end
+        set rmc_first to rmc_arguments[rmc_i]
         if rmc_first is "help" or rmc_first is "--help" or rmc_first is "-h" then
             give back {ok: yes, output: usage(0), message: "", server: nothing, transcript: []}
         end
+        if rmc_first is "version" or rmc_first is "--version" or rmc_first is "-v" then
+            give back {ok: yes, output: SERVER_NAME + " " + SERVER_VERSION, message: "", server: nothing, transcript: []}
+        end
         if rmc_first is "--listen" or rmc_first is "listen" then
-            if length(rmc_arguments) < 2 then
+            if rmc_i + 1 >= length(rmc_arguments) then
                 give back {ok: no, output: "", message: "--listen needs a port", server: nothing, transcript: []}
             end
-            set rmc_port to parse_int(rmc_arguments[1])
+            set rmc_port to parse_int(rmc_arguments[rmc_i + 1])
             if rmc_port is nothing then
-                give back {ok: no, output: "", message: "invalid port: " + rmc_arguments[1], server: nothing, transcript: []}
+                give back {ok: no, output: "", message: "invalid port: " + rmc_arguments[rmc_i + 1], server: nothing, transcript: []}
             end
             if rmc_port < 0 or rmc_port > 65535 then
                 give back {ok: no, output: "", message: "port must be between 0 and 65535", server: nothing, transcript: []}
@@ -2285,23 +3013,32 @@ module RbRedis
             give back {ok: no, output: "", message: rmc_listen.message, server: nothing, transcript: [], blocked_by_core: yes}
         end
         if rmc_first is "--command" or rmc_first is "command" then
-            if length(rmc_arguments) < 2 then
-                give back {ok: no, output: "", message: "--command needs command text", server: nothing, transcript: []}
-            end
             set rmc_chunks to []
             set rmc_current to []
-            set rmc_i to 1
-            while rmc_i < length(rmc_arguments)
-                set rmc_argument to rmc_arguments[rmc_i]
+            set rmc_j to rmc_i + 1
+            while rmc_j < length(rmc_arguments)
+                set rmc_argument to rmc_arguments[rmc_j]
+                set rmc_kind to cli_option_kind(rmc_argument)
                 if rmc_argument is "--command" then
                     if length(rmc_current) > 0 then
                         set rmc_chunks to push(rmc_chunks, rmc_current)
                     end
                     set rmc_current to []
+                    set rmc_j to rmc_j + 1
+                else if rmc_kind is not "" then
+                    if rmc_j + 1 >= length(rmc_arguments) then
+                        give back {ok: no, output: "", message: rmc_argument + " needs a value", server: nothing, transcript: []}
+                    end
+                    set rmc_applied to cli_option_apply(rmc_state, rmc_kind, rmc_arguments[rmc_j + 1])
+                    if rmc_applied.ok is no then
+                        give back {ok: no, output: "", message: rmc_applied.message, server: nothing, transcript: []}
+                    end
+                    set rmc_state to rmc_applied.state
+                    set rmc_j to rmc_j + 2
                 else
                     set rmc_current to push(rmc_current, rmc_argument)
+                    set rmc_j to rmc_j + 1
                 end
-                set rmc_i to rmc_i + 1
             end
             if length(rmc_current) > 0 then
                 set rmc_chunks to push(rmc_chunks, rmc_current)
@@ -2309,8 +3046,15 @@ module RbRedis
             if length(rmc_chunks) is 0 then
                 give back {ok: no, output: "", message: "--command needs command text", server: nothing, transcript: []}
             end
-            set rmc_server to new_server(0)
+            set rmc_built to cli_build_server(rmc_state)
+            if rmc_built.ok is no then
+                give back {ok: no, output: "", message: rmc_built.message, server: rmc_built.server, transcript: []}
+            end
+            set rmc_server to rmc_built.server
             set rmc_accepted to accept_client(rmc_server, 1)
+            if rmc_accepted.ok is no then
+                give back {ok: no, output: "", message: rmc_accepted.message, server: rmc_accepted.server, transcript: []}
+            end
             set rmc_server to rmc_accepted.server
             set rmc_payload to ""
             for each rmc_chunk in rmc_chunks
@@ -2321,13 +3065,43 @@ module RbRedis
                 end
             end
             set rmc_ran to execute_text(rmc_server, 1, rmc_payload)
-            give back {ok: rmc_ran.ok, output: rmc_ran.response, message: rmc_ran.message, server: rmc_ran.server, transcript: []}
+            set rmc_aof_written to 0
+            if rmc_ran.ok is yes and rmc_state.aof_path is not nothing then
+                for each rmc_chunk in rmc_chunks
+                    for each rmc_command in aof_commands_from_chunk(rmc_chunk)
+                        set rmc_aof_step to aof_append(rmc_state.aof_path, rmc_command)
+                        if rmc_aof_step.ok is no then
+                            give back {ok: no, output: rmc_ran.response, message: rmc_aof_step.message, server: rmc_ran.server, transcript: []}
+                        end
+                        set rmc_aof_written to rmc_aof_written + 1
+                    end
+                end
+                set rmc_aof_server to rmc_ran.server
+                set rmc_aof_server.aof_path to rmc_state.aof_path
+                set rmc_ran.server to rmc_aof_server
+            end
+            if rmc_ran.ok is yes and rmc_state.save_path is not nothing then
+                set rmc_saved to save_snapshot(rmc_ran.server, rmc_state.save_path)
+                if rmc_saved.ok is no then
+                    give back {ok: no, output: rmc_ran.response, message: rmc_saved.message, server: rmc_saved.server, transcript: []}
+                end
+                set rmc_ran.server to rmc_saved.server
+            end
+            give back {ok: rmc_ran.ok, output: rmc_ran.response, message: rmc_ran.message, server: rmc_ran.server, transcript: [], aof_appended: rmc_aof_written}
         end
         if rmc_first is "--events" or rmc_first is "events" or rmc_first is "--script" or rmc_first is "script" then
-            if length(rmc_arguments) < 2 then
+            if rmc_i + 1 >= length(rmc_arguments) then
                 give back {ok: no, output: "", message: rmc_first + " needs a file", server: nothing, transcript: []}
             end
-            set rmc_path to rmc_arguments[1]
+            set rmc_path to rmc_arguments[rmc_i + 1]
+            set rmc_trailing to cli_consume_options(rmc_arguments, rmc_i + 2, rmc_state)
+            if rmc_trailing.ok is no then
+                give back {ok: no, output: "", message: rmc_trailing.message, server: nothing, transcript: []}
+            end
+            set rmc_state to rmc_trailing.state
+            if rmc_trailing.index < length(rmc_arguments) then
+                give back {ok: no, output: "", message: "unexpected argument: " + rmc_arguments[rmc_trailing.index], server: nothing, transcript: []}
+            end
             if files.exists(rmc_path) is no then
                 give back {ok: no, output: "", message: "event file not found: " + rmc_path, server: nothing, transcript: []}
             end
@@ -2344,12 +3118,24 @@ module RbRedis
             if not is_list(rmc_events) then
                 give back {ok: no, output: "", message: "event file must contain a JSON list", server: nothing, transcript: []}
             end
-            set rmc_run to run_events(new_server(0), rmc_events)
+            set rmc_built to cli_build_server(rmc_state)
+            if rmc_built.ok is no then
+                give back {ok: no, output: "", message: rmc_built.message, server: rmc_built.server, transcript: []}
+            end
+            set rmc_run to run_events(rmc_built.server, rmc_events)
             set rmc_output to ""
             for each rmc_chunk in rmc_run.transcript
                 set rmc_output to rmc_output + rmc_chunk.data
             end
-            give back {ok: rmc_run.ok, output: rmc_output, message: rmc_run.message, server: rmc_run.server, transcript: rmc_run.transcript, errors: rmc_run.errors}
+            set rmc_run_server to rmc_run.server
+            if rmc_state.save_path is not nothing then
+                set rmc_saved to save_snapshot(rmc_run_server, rmc_state.save_path)
+                if rmc_saved.ok is no then
+                    give back {ok: no, output: rmc_output, message: rmc_saved.message, server: rmc_saved.server, transcript: rmc_run.transcript, errors: rmc_run.errors}
+                end
+                set rmc_run_server to rmc_saved.server
+            end
+            give back {ok: rmc_run.ok, output: rmc_output, message: rmc_run.message, server: rmc_run_server, transcript: rmc_run.transcript, errors: rmc_run.errors}
         end
         give back {ok: no, output: "", message: "unknown option: " + rmc_first + ". Try --help.", server: nothing, transcript: []}
     end

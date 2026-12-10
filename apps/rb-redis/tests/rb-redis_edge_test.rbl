@@ -1,0 +1,242 @@
+test "edge: GETSET GETDEL and SETNX provide atomic string helpers"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set missing to RbRedis.execute_text(server, 1, "GETSET k first\r\n")
+    expect missing.response to be "$-1\r\n"
+    set server to missing.server
+    set replaced to RbRedis.execute_text(server, 1, "GETSET k second\r\n")
+    expect replaced.response to be "$5\r\nfirst\r\n"
+    set server to replaced.server
+    expect RbRedis.store_get(server.store, "k").value to be "second"
+    set deleted to RbRedis.execute_text(server, 1, "GETDEL k\r\n")
+    expect deleted.response to be "$6\r\nsecond\r\n"
+    set server to deleted.server
+    expect RbRedis.store_get(server.store, "k").found to be no
+    set missing_delete to RbRedis.execute_text(server, 1, "GETDEL k\r\n")
+    expect missing_delete.response to be "$-1\r\n"
+    set server to missing_delete.server
+    set created to RbRedis.execute_text(server, 1, "SETNX fresh yes\r\n")
+    expect created.response to be ":1\r\n"
+    set server to created.server
+    set kept to RbRedis.execute_text(server, 1, "SETNX fresh no\r\n")
+    expect kept.response to be ":0\r\n"
+    set server to kept.server
+    expect RbRedis.store_get(server.store, "fresh").value to be "yes"
+    set bad_getset to RbRedis.execute_text(server, 1, "GETSET onlykey\r\n")
+    expect starts_with(bad_getset.response, "-ERR ") to be yes
+    set server to bad_getset.server
+    set bad_getdel to RbRedis.execute_text(server, 1, "GETDEL a b\r\n")
+    expect starts_with(bad_getdel.response, "-ERR ") to be yes
+    set server to bad_getdel.server
+    set bad_setnx to RbRedis.execute_text(server, 1, "SETNX onlykey\r\n")
+    expect starts_with(bad_setnx.response, "-ERR ") to be yes
+end
+test "edge: watched SETNX only conflicts when it actually writes"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "WATCH absent\r\n").server
+    set server to RbRedis.execute_text(server, 2, "SETNX absent now\r\n").server
+    set conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET other 1\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(conflict.server.store, "other").found to be no
+    set server to conflict.server
+    set server to RbRedis.execute_text(server, 1, "WATCH absent\r\n").server
+    set server to RbRedis.execute_text(server, 2, "SETNX absent other\r\n").server
+    expect RbRedis.store_get(server.store, "absent").value to be "now"
+    set no_conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET other 1\r\nEXEC\r\n")
+    expect no_conflict.response to be "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n"
+    expect no_conflict.server.stats.watch_conflicts to be 1
+end
+test "edge: EXEC keeps the response array well formed after QUIT"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MULTI\r\n").server
+    set server to RbRedis.execute_text(server, 1, "PING\r\n").server
+    set server to RbRedis.execute_text(server, 1, "QUIT\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET after yes\r\n").server
+    set executed to RbRedis.execute_text(server, 1, "EXEC\r\n")
+    expect executed.response to be "*3\r\n+PONG\r\n+OK\r\n+OK\r\n"
+    expect executed.server.stats.transactions to be 1
+    expect length(executed.server.clients) to be 0
+    expect RbRedis.store_get(executed.server.store, "after").value to be "yes"
+end
+test "edge: command metadata lists the new helpers and reports unknown names"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set info to RbRedis.execute_text(server, 1, "COMMAND INFO GETSET SETNX GETDEL\r\n")
+    expect starts_with(info.response, "*3\r\n") to be yes
+    expect contains(info.response, "getset") to be yes
+    expect contains(info.response, "setnx") to be yes
+    expect contains(info.response, "getdel") to be yes
+    set server to info.server
+    set mixed to RbRedis.execute_text(server, 1, "COMMAND INFO GET NOPE\r\n")
+    expect starts_with(mixed.response, "*2\r\n") to be yes
+    expect contains(mixed.response, "*-1\r\n") to be yes
+    set server to mixed.server
+    set docs to RbRedis.execute_text(server, 1, "COMMAND DOCS NOPE\r\n")
+    expect starts_with(docs.response, "*2\r\n") to be yes
+    expect contains(docs.response, "*-1\r\n") to be yes
+    set server to docs.server
+    set bad to RbRedis.execute_text(server, 1, "COMMAND NOPE\r\n")
+    expect starts_with(bad.response, "-ERR ") to be yes
+end
+test "edge: snapshot recovery falls back only when a healthy copy exists"
+    import RbRedis
+    set path to "tests/.rb_redis_edge_both.snapshot"
+    set backup to path + ".bak"
+    for each stale in [path, backup, path + ".tmp", backup + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET key value\r\n").server
+    set valid to RbRedis.snapshot_encode(server)
+    files.write(path, valid.text)
+    files.write(backup, "corrupt snapshot")
+    set primary_wins to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect primary_wins.ok to be yes
+    expect primary_wins.recovered to be no
+    expect RbRedis.store_get(primary_wins.server.store, "key").value to be "value"
+    files.write(path, "corrupt snapshot")
+    set both_bad to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect both_bad.ok to be no
+    expect both_bad.recovered to be no
+    expect contains(both_bad.message, "checksum") to be yes
+    files.write(backup, valid.text)
+    set recovered to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect RbRedis.store_get(recovered.server.store, "key").value to be "value"
+    set uppercase_checksum to uppercase(RbRedis.slice_safe(valid.text, 0, 64)) + RbRedis.slice_safe(valid.text, 64, length(valid.text) - 64)
+    set uppercase_decoded to RbRedis.snapshot_decode(uppercase_checksum)
+    expect uppercase_decoded.ok to be yes
+    expect uppercase_decoded.entries to be 1
+    for each stale in [path, backup, path + ".tmp", backup + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "edge: append-only rewrite of an empty store and corrupt-prefix replay"
+    import RbRedis
+    set path to "tests/.rb_redis_edge_prefix.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set rewritten to RbRedis.aof_rewrite(RbRedis.new_server(0), path)
+    expect rewritten.ok to be yes
+    expect rewritten.commands to be 0
+    expect rewritten.bytes to be 0
+    expect files.exists(path) to be yes
+    set empty_replay to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect empty_replay.ok to be yes
+    expect empty_replay.applied to be 0
+    expect RbRedis.aof_append(path, ["SET", "a", "1"]).ok to be yes
+    expect RbRedis.aof_append(path, ["SET", "b", "2"]).ok to be yes
+    files.append(path, "*1\r\n$x\r\n")
+    set corrupt to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect corrupt.ok to be no
+    expect corrupt.recovered to be yes
+    expect corrupt.applied to be 2
+    expect contains(corrupt.message, "invalid append-only command") to be yes
+    expect RbRedis.store_get(corrupt.server.store, "a").value to be "1"
+    expect RbRedis.store_get(corrupt.server.store, "b").value to be "2"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "edge: append-only replay leaves WATCH versions consistent"
+    import RbRedis
+    set path to "tests/.rb_redis_edge_watch.aof"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect RbRedis.aof_append(path, ["SET", "counter", "1"]).ok to be yes
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect RbRedis.version_get(replayed.server, "counter") > 0 to be yes
+    set server to RbRedis.accept_client(replayed.server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "WATCH counter\r\n").server
+    set server to RbRedis.execute_text(server, 2, "SET counter 2\r\n").server
+    set conflict to RbRedis.execute_text(server, 1, "MULTI\r\nINCR counter\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(conflict.server.store, "counter").value to be "2"
+    files.delete(path)
+end
+test "edge: explicit SAVE and BGREWRITEAOF paths update persistence state"
+    import RbRedis
+    set snapshot_path to "tests/.rb_redis_edge_paths.snapshot"
+    set aof_path to "tests/.rb_redis_edge_paths.aof"
+    for each stale in [snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET durable snapshot\r\n").server
+    set saved to RbRedis.execute_text(server, 1, "SAVE " + snapshot_path + "\r\n")
+    expect saved.response to be "+OK\r\n"
+    expect saved.server.persistence_path to be snapshot_path
+    expect saved.server.dirty to be 0
+    expect files.exists(snapshot_path) to be yes
+    set server to saved.server
+    set rewritten to RbRedis.execute_text(server, 1, "BGREWRITEAOF " + aof_path + "\r\n")
+    expect rewritten.response to be "+Background append only file rewriting started\r\n"
+    expect rewritten.server.aof_path to be aof_path
+    expect files.exists(aof_path) to be yes
+    set restored to RbRedis.aof_replay(RbRedis.new_server(0), aof_path)
+    expect restored.ok to be yes
+    expect RbRedis.store_get(restored.server.store, "durable").value to be "snapshot"
+    for each stale in [snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", aof_path, aof_path + ".bak", aof_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "edge: CLI snapshot alias and numeric option validation"
+    import RbRedis
+    set path to "tests/.rb_redis_edge_cli.snapshot"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET alias yes\r\n").server
+    expect RbRedis.save_snapshot(server, path).ok to be yes
+    set aliased to RbRedis.run_command(["--snapshot", path, "--command", "GET", "alias"])
+    expect aliased.ok to be yes
+    expect aliased.output to be "$3\r\nyes\r\n"
+    expect RbRedis.run_command(["--max-output", "nope", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--max-output", "-1", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--max-clients", "nope", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--idle-timeout", "-2", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--now", "nope", "--command", "PING"]).ok to be no
+    set zeroed to RbRedis.run_command(["--max-input", "0", "--max-output", "0", "--max-clients", "0", "--idle-timeout", "0", "--now", "12", "--command", "PING"])
+    expect zeroed.ok to be yes
+    expect zeroed.output to be "+PONG\r\n"
+    expect zeroed.server.max_input to be 0
+    expect zeroed.server.max_output to be 0
+    expect zeroed.server.max_clients to be 0
+    expect zeroed.server.idle_timeout to be 0
+    expect zeroed.server.clock to be 12
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

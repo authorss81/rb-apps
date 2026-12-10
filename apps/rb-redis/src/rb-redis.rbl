@@ -1,0 +1,7 @@
+// rb-redis canonical-Redblue entry point.
+//
+// The production implementation lives in src/rb-redis.rb, which remains the
+// importable module used by the CLI entry, the compatibility .rb entry, and the
+// deterministic test suite. This .rbl entry is the canonical path for new runs.
+import RbRedis
+RbRedis.main(sys.argv())
