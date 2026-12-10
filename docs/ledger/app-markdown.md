@@ -84,3 +84,16 @@
   Nested non-flat builds therefore cannot create missing output subdirectories;
   a strict build reports the missing directory up front and suggests `--flat`
   or a pre-created directory instead of producing a partial tree.
+
+## Slice 5 additions
+
+- Build discovery now accepts `--max-depth` (default 64; `0` scans only the
+  source root), `--include-hidden`/`--no-hidden` to opt into or exclude dotfiles
+  and dot-directories, and `--fail-empty`/`--allow-empty` to turn an empty
+  source tree into an actionable error.
+- `render` accepts `--max-bytes`, enforcing the same byte limit for stdout,
+  `--output`, and `--standalone` rendering before any file is written.
+- Slice 5 tests cover traversal depth, hidden-source opt-in, empty-build guards,
+  render byte limits, automatic rebuilding of deleted or tampered cached
+  outputs, cache recovery from a corrupt primary, and tolerant cache loading
+  that drops malformed records while rejecting tampered seals.

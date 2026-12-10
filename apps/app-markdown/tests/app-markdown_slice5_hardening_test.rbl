@@ -1,0 +1,220 @@
+// app-markdown Slice 5 hardening tests.
+//
+// These tests cover source-discovery controls, empty-build guards, render byte
+// limits, automatic rebuilding of tampered cached outputs and tolerant cache
+// loading. Every generated artifact lives under tests/fixtures/slice5-* and is
+// removed again so repeated runs stay deterministic.
+test "build traversal honours max-depth and hidden-file controls"
+    import AppMarkdown
+    set s5a_source to "tests/fixtures/slice5-source"
+    set s5a_output to "tests/fixtures/slice5-output"
+    set s5a_root to s5a_source + "/root.md"
+    set s5a_nested to s5a_source + "/nested/n.md"
+    set s5a_deep to s5a_source + "/nested/deep/d.md"
+    set s5a_secret to s5a_source + "/.hidden/secret.md"
+    set s5a_root_out to s5a_output + "/root.html"
+    set s5a_nested_out to s5a_output + "/nested-n.html"
+    set s5a_deep_out to s5a_output + "/nested-deep-d.html"
+    set s5a_secret_out to s5a_output + "/.hidden-secret.html"
+    set s5a_files to [s5a_root, s5a_nested, s5a_deep, s5a_secret]
+    set s5a_outputs to [s5a_root_out, s5a_nested_out, s5a_deep_out, s5a_secret_out]
+    for each s5a_candidate in s5a_files
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+    for each s5a_candidate in s5a_outputs
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+    files.write(s5a_root, "# Root\n")
+    files.write(s5a_nested, "# Nested\n")
+    files.write(s5a_deep, "# Deep\n")
+    files.write(s5a_secret, "# Secret\n")
+    set s5a_all to AppMarkdown.build({source: s5a_source, output: s5a_output, cache: no, flat: yes})
+    expect s5a_all.ok to be yes
+    expect s5a_all.built to be 3
+    expect files.exists(s5a_root_out) to be yes
+    expect files.exists(s5a_nested_out) to be yes
+    expect files.exists(s5a_deep_out) to be yes
+    expect files.exists(s5a_secret_out) to be no
+    for each s5a_candidate in s5a_outputs
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+    set s5a_depth_one to AppMarkdown.build({source: s5a_source, output: s5a_output, cache: no, flat: yes, max_depth: 1})
+    expect s5a_depth_one.ok to be yes
+    expect s5a_depth_one.built to be 2
+    expect files.exists(s5a_deep_out) to be no
+    for each s5a_candidate in s5a_outputs
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+    set s5a_depth_zero to AppMarkdown.build({source: s5a_source, output: s5a_output, cache: no, flat: yes, max_depth: 0})
+    expect s5a_depth_zero.ok to be yes
+    expect s5a_depth_zero.built to be 1
+    expect files.exists(s5a_nested_out) to be no
+    for each s5a_candidate in s5a_outputs
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+    set s5a_hidden to AppMarkdown.build({source: s5a_source, output: s5a_output, cache: no, flat: yes, include_hidden: yes})
+    expect s5a_hidden.ok to be yes
+    expect s5a_hidden.built to be 4
+    expect files.exists(s5a_secret_out) to be yes
+    expect files.read(s5a_secret_out) to be "<h1>Secret</h1>"
+    expect AppMarkdown.run_command(["build", "--source=" + s5a_source, "--output=" + s5a_output, "--max-depth=abc"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source=" + s5a_source, "--output=" + s5a_output, "--max-depth=abc"]).message, "non-negative") to be yes
+    expect AppMarkdown.run_command(["build", "--source=" + s5a_source, "--output=" + s5a_output, "--max-depth=-1"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source=" + s5a_source, "--output=" + s5a_output, "--max-depth=-1"]).message, "non-negative") to be yes
+    for each s5a_candidate in s5a_outputs
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+    set s5a_cli_hidden to AppMarkdown.run_command(["build", "--source=" + s5a_source, "--output=" + s5a_output, "--flat", "--no-cache", "--max-depth=1", "--include-hidden", "--no-hidden"])
+    expect s5a_cli_hidden.ok to be yes
+    expect contains(s5a_cli_hidden.output, "Built 2") to be yes
+    expect contains(AppMarkdown.run_command(["build", "--help"]).output, "--max-depth") to be yes
+    expect contains(AppMarkdown.run_command(["build", "--help"]).output, "--include-hidden") to be yes
+    expect contains(AppMarkdown.run_command(["build", "--help"]).output, "--fail-empty") to be yes
+    for each s5a_candidate in s5a_files
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+    for each s5a_candidate in s5a_outputs
+        if files.exists(s5a_candidate) then
+            files.delete(s5a_candidate)
+        end
+    end
+end
+
+test "build fail-empty guard reports an empty source tree"
+    import AppMarkdown
+    set s5b_source to "tests/fixtures/slice5-empty"
+    set s5b_output to "tests/fixtures/slice5-output"
+    set s5b_empty to AppMarkdown.build({source: s5b_source, output: s5b_output, cache: no})
+    expect s5b_empty.ok to be yes
+    expect s5b_empty.built to be 0
+    set s5b_blocked to AppMarkdown.build({source: s5b_source, output: s5b_output, cache: no, fail_empty: yes})
+    expect s5b_blocked.ok to be no
+    expect contains(s5b_blocked.message, "no Markdown sources") to be yes
+    set s5b_cli_blocked to AppMarkdown.run_command(["build", "--source=" + s5b_source, "--output=" + s5b_output, "--no-cache", "--fail-empty"])
+    expect s5b_cli_blocked.ok to be no
+    set s5b_require to AppMarkdown.run_command(["build", "--source=" + s5b_source, "--output=" + s5b_output, "--no-cache", "--require-sources"])
+    expect s5b_require.ok to be no
+    set s5b_allowed to AppMarkdown.run_command(["build", "--source=" + s5b_source, "--output=" + s5b_output, "--no-cache", "--fail-empty", "--allow-empty"])
+    expect s5b_allowed.ok to be yes
+    expect contains(s5b_allowed.output, "Built 0") to be yes
+end
+
+test "render enforces a configurable byte limit before writing output"
+    import AppMarkdown
+    set s5c_doc to "tests/fixtures/slice5-cache-source/render.md"
+    set s5c_out to "tests/fixtures/slice5-output/render.html"
+    for each s5c_candidate in [s5c_doc, s5c_out]
+        if files.exists(s5c_candidate) then
+            files.delete(s5c_candidate)
+        end
+    end
+    files.write(s5c_doc, "# Title\n\nThis body is well over ten bytes.\n")
+    set s5c_stdout_blocked to AppMarkdown.run_command(["render", s5c_doc, "--max-bytes=5"])
+    expect s5c_stdout_blocked.ok to be no
+    expect contains(s5c_stdout_blocked.message, "too large") to be yes
+    set s5c_output_blocked to AppMarkdown.run_command(["render", s5c_doc, "--max-bytes=5", "--output=" + s5c_out])
+    expect s5c_output_blocked.ok to be no
+    expect files.exists(s5c_out) to be no
+    set s5c_doc_blocked to AppMarkdown.run_command(["render", s5c_doc, "--max-bytes=5", "--standalone", "--output=" + s5c_out])
+    expect s5c_doc_blocked.ok to be no
+    expect files.exists(s5c_out) to be no
+    set s5c_stdout_ok to AppMarkdown.run_command(["render", s5c_doc, "--max-bytes=100"])
+    expect s5c_stdout_ok.ok to be yes
+    expect s5c_stdout_ok.output to be "<h1>Title</h1>\n<p>This body is well over ten bytes.</p>"
+    set s5c_output_ok to AppMarkdown.run_command(["render", s5c_doc, "--max-bytes=100", "--output=" + s5c_out])
+    expect s5c_output_ok.ok to be yes
+    expect files.exists(s5c_out) to be yes
+    expect files.read(s5c_out) to be s5c_stdout_ok.output
+    files.delete(s5c_doc)
+    files.delete(s5c_out)
+end
+
+test "incremental builds rebuild deleted or tampered cached outputs"
+    import AppMarkdown
+    import MarkdownStore
+    set s5d_source to "tests/fixtures/slice5-cache-source"
+    set s5d_output to "tests/fixtures/slice5-cache-output"
+    set s5d_doc to s5d_source + "/cache.md"
+    set s5d_out to s5d_output + "/cache.html"
+    set s5d_cache to s5d_output + "/.slice5-cache.json"
+    set s5d_artifacts to [s5d_doc, s5d_out, s5d_cache, s5d_cache + ".bak", s5d_cache + ".corrupt", s5d_cache + ".lock"]
+    for each s5d_candidate in s5d_artifacts
+        if files.exists(s5d_candidate) then
+            files.delete(s5d_candidate)
+        end
+    end
+    files.write(s5d_doc, "# Cache\n\nbody\n")
+    set s5d_first to AppMarkdown.build({source: s5d_source, output: s5d_output, cache: yes, cache_file: s5d_cache, max_depth: 0})
+    expect s5d_first.ok to be yes
+    expect s5d_first.built to be 1
+    set s5d_skip to AppMarkdown.build({source: s5d_source, output: s5d_output, cache: yes, cache_file: s5d_cache, max_depth: 0})
+    expect s5d_skip.ok to be yes
+    expect s5d_skip.built to be 0
+    expect s5d_skip.skipped to be 1
+    files.write(s5d_out, "tampered output")
+    set s5d_rebuilt to AppMarkdown.build({source: s5d_source, output: s5d_output, cache: yes, cache_file: s5d_cache, max_depth: 0})
+    expect s5d_rebuilt.ok to be yes
+    expect s5d_rebuilt.built to be 1
+    expect files.read(s5d_out) to be "<h1>Cache</h1>\n<p>body</p>"
+    files.delete(s5d_out)
+    set s5d_restored to AppMarkdown.build({source: s5d_source, output: s5d_output, cache: yes, cache_file: s5d_cache, max_depth: 0})
+    expect s5d_restored.ok to be yes
+    expect s5d_restored.built to be 1
+    expect files.exists(s5d_out) to be yes
+    files.write(s5d_cache, "{broken cache")
+    set s5d_recovered to AppMarkdown.build({source: s5d_source, output: s5d_output, cache: yes, cache_file: s5d_cache, max_depth: 0})
+    expect s5d_recovered.ok to be yes
+    expect s5d_recovered.cache_status to be "recovered"
+    expect files.read(s5d_out) to be "<h1>Cache</h1>\n<p>body</p>"
+    expect MarkdownStore.cache_load(s5d_cache).status to be "ok"
+    for each s5d_candidate in s5d_artifacts
+        if files.exists(s5d_candidate) then
+            files.delete(s5d_candidate)
+        end
+    end
+end
+
+test "cache loading ignores malformed records and rejects tampered seals"
+    import AppMarkdown
+    import MarkdownStore
+    set s5e_cache to "tests/fixtures/slice5-cache-output/.slice5-malformed.json"
+    for each s5e_candidate in [s5e_cache, s5e_cache + ".bak", s5e_cache + ".corrupt"]
+        if files.exists(s5e_candidate) then
+            files.delete(s5e_candidate)
+        end
+    end
+    set s5e_valid to {source: "good.md", fingerprint: "fp", source_hash: "sh", output: "good.html", output_hash: "oh"}
+    set s5e_invalid to {source: "bad.md"}
+    set s5e_sealed to MarkdownStore.cache_seal({version: 1, entries: [s5e_valid, s5e_invalid]})
+    expect MarkdownStore.cache_save(s5e_cache, s5e_sealed).ok to be yes
+    set s5e_loaded to MarkdownStore.cache_load(s5e_cache)
+    expect s5e_loaded.status to be "ok"
+    expect length(s5e_loaded.cache.entries) to be 1
+    expect contains(s5e_loaded.message, "Ignored 1") to be yes
+    set s5e_checksum_bad to MarkdownStore.cache_seal({version: 1, entries: [s5e_valid]})
+    set s5e_checksum_bad.checksum to "not-a-real-checksum"
+    files.write(s5e_cache, json.stringify(s5e_checksum_bad))
+    expect MarkdownStore.cache_load(s5e_cache).status to be "checksum"
+    expect MarkdownStore.cache_validate(s5e_checksum_bad).status to be "checksum"
+    files.write(s5e_cache, "")
+    expect MarkdownStore.cache_load(s5e_cache).status to be "empty"
+    for each s5e_candidate in [s5e_cache, s5e_cache + ".bak", s5e_cache + ".corrupt"]
+        if files.exists(s5e_candidate) then
+            files.delete(s5e_candidate)
+        end
+    end
+end

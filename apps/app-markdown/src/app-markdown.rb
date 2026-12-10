@@ -2539,6 +2539,10 @@ module AppMarkdown
         if adt_doc.ok is no then
             give back {ok: no, output: "", message: adt_doc.error}
         end
+        set adt_max_bytes to option_number(adt_options, ["max_bytes"], MARKDOWN_MAX_BYTES)
+        if adt_max_bytes > 0 and length(bytes.from_text(adt_doc.text)) > adt_max_bytes then
+            give back {ok: no, output: "", message: "document is too large (limit " + to_text(adt_max_bytes) + " bytes): " + adt_source}
+        end
         set adt_html to render_document(adt_doc.text, adt_options)
         set adt_written to MarkdownStore.write_atomic(adt_output, adt_html)
         if adt_written.ok is no then
@@ -2611,7 +2615,7 @@ module AppMarkdown
     end
 
     to build_defaults(abd_ignored)
-        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, max_files: MARKDOWN_MAX_FILES, standalone: no, title: "", lang: "en", css: "", style: "", toc: no, anchor_ids: yes, safe: no, dry_run: no, report_json: no, content: "", content_set: no, text_file: "", expected: "", backup: no, recover: no, session: "", json: no, help: no}
+        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, max_files: MARKDOWN_MAX_FILES, max_depth: 64, include_hidden: no, fail_empty: no, standalone: no, title: "", lang: "en", css: "", style: "", toc: no, anchor_ids: yes, safe: no, dry_run: no, report_json: no, content: "", content_set: no, text_file: "", expected: "", backup: no, recover: no, session: "", json: no, help: no}
     end
 
     to parse_build_options(apb_arguments, apb_start)
@@ -2881,6 +2885,44 @@ module AppMarkdown
                     end
                     set apb_options.max_files to floor(apb_number)
                     set apb_i to apb_value.next
+                else if apb_arg is "--max-depth" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_number to MarkdownStore.number_or_nothing(apb_value.value)
+                    if apb_number is nothing then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Option --max-depth needs a non-negative number."}
+                    end
+                    if apb_number < 0 then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Option --max-depth needs a non-negative number."}
+                    end
+                    set apb_options.max_depth to floor(apb_number)
+                    set apb_i to apb_value.next
+                else if apb_arg is "--include-hidden" or apb_arg is "--hidden" or apb_arg is "--all" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.include_hidden to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-include-hidden" or apb_arg is "--no-hidden" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.include_hidden to no
+                    else
+                        set apb_options.include_hidden to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--fail-empty" or apb_arg is "--require-sources" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.fail_empty to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--allow-empty" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.fail_empty to no
+                    else
+                        set apb_options.fail_empty to yes
+                    end
+                    set apb_i to apb_flag.next
                 else
                     give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Unknown option: " + apb_arg}
                 end
@@ -2948,14 +2990,14 @@ module AppMarkdown
         give back ahn_text + ".html"
     end
 
-    to collect_markdown(acm_root, acm_skip)
+    to collect_markdown(acm_root, acm_skip, acm_hidden, acm_max_depth)
         set acm_out to []
         set acm_stack to [{path: acm_root, depth: 0}]
         set acm_skipped to 0
         while length(acm_stack) > 0
             set acm_current to acm_stack[length(acm_stack) - 1]
             set acm_stack to list_drop_last(acm_stack)
-            if acm_current.depth <= 64 then
+            if acm_current.depth <= acm_max_depth then
                 set acm_names_raw to []
                 try
                     set acm_names_raw to path.list(acm_current.path)
@@ -2968,12 +3010,18 @@ module AppMarkdown
                 end
                 set acm_names to sort(acm_names)
                 for each acm_name in acm_names
-                    if starts_with(acm_name, ".") is no then
+                    set acm_include to yes
+                    if starts_with(acm_name, ".") is yes and acm_hidden is no then
+                        set acm_include to no
+                    end
+                    if acm_include is yes then
                         set acm_full to to_text(path.join(acm_current.path, acm_name))
                         if acm_skip is not "" and MarkdownStore.path_within(acm_full, acm_skip) is yes then
                             set acm_skipped to acm_skipped + 1
                         else if MarkdownStore.path_is_directory(acm_full) is yes then
-                            set acm_stack to push(acm_stack, {path: acm_full, depth: acm_current.depth + 1})
+                            if acm_current.depth < acm_max_depth then
+                                set acm_stack to push(acm_stack, {path: acm_full, depth: acm_current.depth + 1})
+                            end
                         else if is_markdown_name(acm_name) is yes then
                             set acm_out to push(acm_out, acm_full)
                         end
@@ -3051,6 +3099,10 @@ module AppMarkdown
         if amrtm_doc.ok is no then
             give back {ok: no, output: "", message: amrtm_doc.error, source_hash: "", output_hash: "", path: ""}
         end
+        set amrtm_max_bytes to option_number(amrtm_options, ["max_bytes"], MARKDOWN_MAX_BYTES)
+        if amrtm_max_bytes > 0 and length(bytes.from_text(amrtm_doc.text)) > amrtm_max_bytes then
+            give back {ok: no, output: "", message: "document is too large (limit " + to_text(amrtm_max_bytes) + " bytes): " + amrtm_source, source_hash: amrtm_doc.hash, output_hash: "", path: ""}
+        end
         set amrtm_safe to option_bool(amrtm_options, ["safe", "sanitize", "no_html"], no)
         set amrtm_html to render_mode(amrtm_doc.text, amrtm_safe)
         set amrtm_written to MarkdownStore.write_atomic(amrtm_output, amrtm_html)
@@ -3075,6 +3127,12 @@ module AppMarkdown
         if abe_max_files < 1 then
             set abe_max_files to MARKDOWN_MAX_FILES
         end
+        set abe_max_depth to option_number(abe_options, ["max_depth"], 64)
+        if abe_max_depth < 0 then
+            set abe_max_depth to 64
+        end
+        set abe_include_hidden to option_bool(abe_options, ["include_hidden", "hidden"], no)
+        set abe_fail_empty to option_bool(abe_options, ["fail_empty", "require_sources"], no)
         set abe_standalone_on to option_bool(abe_options, ["standalone", "document", "html"], no)
         set abe_title to option_text(abe_options, ["title"], "")
         set abe_lang to option_text(abe_options, ["lang", "language"], "en")
@@ -3113,12 +3171,15 @@ module AppMarkdown
             set abe_entries to abe_loaded_cache.cache.entries
         end
         if abe_source_is_dir is yes then
-            set abe_files to collect_markdown(abe_source, abe_output)
+            set abe_files to collect_markdown(abe_source, abe_output, abe_include_hidden, abe_max_depth)
         else
             set abe_files to [abe_source]
         end
         if length(abe_files) > abe_max_files then
             give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Build contains " + to_text(length(abe_files)) + " source(s), which exceeds the limit of " + to_text(abe_max_files) + ". Raise it with --max-files.", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
+        end
+        if length(abe_files) is 0 and abe_fail_empty is yes then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Build found no Markdown sources in " + abe_source + ".", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
         end
         set abe_planned to []
         set abe_collision_paths to []
@@ -3361,7 +3422,7 @@ module AppMarkdown
     end
 
     to usage()
-        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb outline|toc <file.md>", "  rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>", "  rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]", "  rb run src/main.rb doc-restore|doc-quarantine <file.md>", "  rb run src/main.rb cache-status|backup|restore|clean [options]", "  rb run src/main.rb cache-repair|cache-verify|cache-quarantine [options]", "  rb run src/main.rb lock-status|lock-acquire|lock-refresh|lock-release [options]", "  rb run src/main.rb lock-remove-stale [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes, --max-files", "  --standalone, --title, --lang, --css, --style, --toc, --no-ids", "  --safe, --unsafe, --dry-run, --report-json, --text, --text-file", "  --expected, --backup, --session", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
+        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb outline|toc <file.md>", "  rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>", "  rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]", "  rb run src/main.rb doc-restore|doc-quarantine <file.md>", "  rb run src/main.rb cache-status|backup|restore|clean [options]", "  rb run src/main.rb cache-repair|cache-verify|cache-quarantine [options]", "  rb run src/main.rb lock-status|lock-acquire|lock-refresh|lock-release [options]", "  rb run src/main.rb lock-remove-stale [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes, --max-files", "  --max-depth, --include-hidden, --fail-empty, --allow-empty", "  --standalone, --title, --lang, --css, --style, --toc, --no-ids", "  --safe, --unsafe, --dry-run, --report-json, --text, --text-file", "  --expected, --backup, --session", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
         give back join(md73_lines, "\n")
     end
 
@@ -3396,7 +3457,7 @@ module AppMarkdown
             set arc_output to option_text(arc_parsed.options, ["output", "output_dir", "out"], "")
             set arc_standalone_on to option_bool(arc_parsed.options, ["standalone", "document", "html"], no)
             set arc_safe_on to option_bool(arc_parsed.options, ["safe", "sanitize", "no_html"], no)
-            set arc_doc_options to {title: option_text(arc_parsed.options, ["title"], ""), lang: option_text(arc_parsed.options, ["lang", "language"], "en"), css: option_text(arc_parsed.options, ["css", "stylesheet"], ""), style: option_text(arc_parsed.options, ["style", "inline_css"], ""), toc: option_bool(arc_parsed.options, ["toc"], no), anchor_ids: option_bool(arc_parsed.options, ["anchor_ids", "anchors", "ids"], yes), safe: arc_safe_on}
+            set arc_doc_options to {title: option_text(arc_parsed.options, ["title"], ""), lang: option_text(arc_parsed.options, ["lang", "language"], "en"), css: option_text(arc_parsed.options, ["css", "stylesheet"], ""), style: option_text(arc_parsed.options, ["style", "inline_css"], ""), toc: option_bool(arc_parsed.options, ["toc"], no), anchor_ids: option_bool(arc_parsed.options, ["anchor_ids", "anchors", "ids"], yes), safe: arc_safe_on, max_bytes: option_number(arc_parsed.options, ["max_bytes"], MARKDOWN_MAX_BYTES)}
             if arc_output is not "" then
                 if arc_standalone_on is yes then
                     set arc_rendered to render_document_to(arc_source, arc_output, arc_doc_options)
@@ -3411,6 +3472,10 @@ module AppMarkdown
             set arc_doc to MarkdownStore.load_document(arc_source)
             if arc_doc.ok is no then
                 give back cli_error(arc_doc.error)
+            end
+            set arc_max_bytes to option_number(arc_parsed.options, ["max_bytes"], MARKDOWN_MAX_BYTES)
+            if arc_max_bytes > 0 and length(bytes.from_text(arc_doc.text)) > arc_max_bytes then
+                give back cli_error("document is too large (limit " + to_text(arc_max_bytes) + " bytes): " + arc_source)
             end
             if arc_standalone_on is yes then
                 give back cli_success(render_document(arc_doc.text, arc_doc_options))

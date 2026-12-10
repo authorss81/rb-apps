@@ -34,6 +34,12 @@ given. Builds are incremental when caching is enabled.
 - `--max-files`: reject a build whose discovered source count exceeds the limit
   (default 10000). This guards against pointing `--source` at a huge tree by
   mistake.
+- `--max-depth`: limit directory traversal depth below the source root
+  (default 64; `0` scans only the root). Deeper subtrees are ignored.
+- `--include-hidden` / `--no-hidden`: include dotfiles and dot-directories in
+  discovery, or ignore them (default).
+- `--fail-empty` / `--allow-empty`: fail when discovery finds no Markdown
+  sources, or report an empty build as success (default).
 - `--safe` / `--unsafe`: escape raw HTML and block non-web URL schemes, or
   restore raw rendering (default).
 - `--dry-run`: report the work without writing outputs or the cache.
@@ -58,6 +64,8 @@ failure and keeps processing the remaining sources.
 - `--ids` / `--no-ids`: add deterministic heading anchors (default on).
 - `--safe` / `--sanitize`: escape raw HTML blocks and inline HTML, and replace
   `javascript:`, `data:`, `vbscript:` and `file:` destinations with `#`.
+- `--max-bytes`: reject a rendered source larger than the given byte limit
+  (default 16 MiB).
 - `--text`, `--text-file`: document content for `doc-save`.
 - `--expected`: compare-and-swap hash for `doc-save`.
 - `--backup`: keep a `*.bak` copy when saving a document.
