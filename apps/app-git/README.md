@@ -19,18 +19,26 @@ Redblue does not expose SHA-1 or zlib compression.
 - Named refs under `refs/heads/*`, detached HEAD support, branch creation, and
   first-parent history.
 - Work-tree commits that build a tree from the filesystem and update HEAD.
-- `status` reporting modified, missing, and untracked paths.
+- `status` reporting modified, missing, and untracked paths, with a
+  `--porcelain` machine-readable mode.
 - Checkout of a commit or tree into an existing directory.
+- Crash recovery: `repair` and `fsck --repair` drop torn or corrupt object
+  records, remove duplicate records, and keep every valid object.
+- A repository lock with a JSON owner record, stale-lease detection, and
+  `--stale-lock-age` automatic reclaim.
 - A line-oriented CLI for scripting and manual inspection.
 
 ## Layout
 
+- `src/app-git.rbl` - canonical Redblue entry point.
 - `src/app-git.rb` - object store, trees, commits, refs, HEAD, checkout, status,
-  history, and CLI.
-- `modules/AppGit.rb` and `src/modules/AppGit.rb` - import links so
+  history, repair, locking, and CLI. This file is the importable module.
+- `modules/AppGit.rb` and `src/modules/AppGit.rb` - import copies so
   `import AppGit` resolves from the project root and from `src/`.
 - `tests/app-git_test.rb` - deterministic unit and integration tests.
-- `tests/fixtures/` - work-tree, checkout, and repository fixtures.
+- `tests/app-git_hardening_test.rbl` - persistence, repair, locking, CLI
+  completeness, and edge-case tests.
+- `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -38,18 +46,21 @@ Redblue does not expose SHA-1 or zlib compression.
 From `apps/app-git`:
 
 ```sh
-rb run src/app-git.rb init .
-rb run src/app-git.rb hash-object -w README.md
-rb run src/app-git.rb cat-file -p <blob-id>
-rb run src/app-git.rb write-tree --entry 100644 README.md <blob-id>
-rb run src/app-git.rb ls-tree -r <tree-id>
-rb run src/app-git.rb commit -m "Initial commit" --author "Ada <ada@example.test>"
-rb run src/app-git.rb log
-rb run src/app-git.rb status
-rb run src/app-git.rb checkout <commit-id> --target /tmp/checkout
+rb run src/app-git.rbl init .
+rb run src/app-git.rbl hash-object -w README.md
+rb run src/app-git.rbl cat-file -p <blob-id>
+rb run src/app-git.rbl write-tree --entry 100644 README.md <blob-id>
+rb run src/app-git.rbl ls-tree -r <tree-id>
+rb run src/app-git.rbl commit -m "Initial commit" --author "Ada <ada@example.test>"
+rb run src/app-git.rbl log -n 5
+rb run src/app-git.rbl status --porcelain
+rb run src/app-git.rbl repair
+rb run src/app-git.rbl checkout <commit-id> --target /tmp/checkout
 ```
 
-Use `--repo DIR` or `-C DIR` before the command to choose the repository root.
+Use `--repo DIR` (or `--repo=DIR`) or `-C DIR` before the command to choose the
+repository root. Use `--stale-lock-age SECONDS` with a mutating command to
+reclaim a lock whose recorded time is older than that many seconds.
 When the root is an existing directory, metadata is stored inside it as
 `.app-git-objects`, `.app-git-refs`, `.app-git-head`, and `.app-git-index`. When
 the root does not exist yet, the same names are used as a path prefix.
@@ -63,20 +74,26 @@ has no directory-creation API.
 | --- | --- |
 | `init [DIR]` | Create the repository metadata files. |
 | `hash-object [-w] [--text TEXT] FILE` | Hash a file or literal text as a blob, optionally storing it. |
-| `cat-file [-t\|-s\|-p] ID` | Show an object's type, size, or formatted content. |
+| `cat-file [-t\|-s\|-p\|-e] ID` | Show an object's type, size, or formatted content, or check that it exists. |
 | `write-tree [--entry MODE NAME ID]...` | Build and store a tree from entries. |
 | `ls-tree [-r] ID` | List a tree, recursively with `-r`. |
+| `ls-files` | List the saved index. |
 | `commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]` | Create a commit without moving HEAD. |
 | `commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]` | Commit the work tree and move HEAD. |
-| `log [ID]` | Show first-parent history from HEAD or `ID`. |
+| `log [ID] [-n COUNT]` | Show first-parent history from HEAD or `ID`, optionally limited. |
 | `checkout ID [--target DIR]` | Write a commit or tree into an existing directory. |
-| `status` | Compare HEAD with the work tree. |
+| `status [--porcelain]` | Compare HEAD with the work tree. |
 | `stats` | Show object database counts. |
-| `fsck` | Verify object database and metadata integrity. |
+| `fsck [--repair]` | Verify integrity, or repair torn/duplicate object records first. |
+| `repair` | Drop corrupt and duplicate object records while keeping valid objects. |
+| `lock` | Show the lock path, owner pid, age, validity, and staleness. |
 | `unlock` | Remove a stale repository lock file. |
 | `refs` | List refs and HEAD. |
 | `branch [NAME]` | List branches or create one at HEAD. |
-| `rev-parse NAME` | Resolve a ref, branch, HEAD, or object id. |
+| `branch -d NAME` | Delete a branch (the current branch is protected). |
+| `branch -m OLD NEW` | Rename a branch and retarget HEAD when it named the old branch. |
+| `rev-parse [--short] [--verify] NAME` | Resolve a ref, branch, HEAD, or object id. |
+| `version` | Print the app-git version. |
 | `help` | Show usage. |
 
 ## Module API
@@ -125,8 +142,12 @@ Important functions:
 | `status(repo)` | `{ok, head, changed, missing, untracked, clean, message}` |
 | `ref_get`, `ref_set`, `ref_delete`, `list_refs` | Read and mutate named refs. |
 | `resolve_ref`, `head_ref`, `head_commit`, `set_head`, `update_head` | Resolve and move HEAD. |
-| `read_index`, `write_index` | Read or replace the index file. |
+| `read_index`, `write_index` | Read or replace the index file with validated entries. |
+| `repair_repo(repo)`, `recover_repo(repo)` | Drop corrupt/duplicate object records and rewrite the database atomically. |
+| `lock_status(repo, stale_age)`, `lock_info(repo)` | Inspect the lock owner, age, validity, and staleness. |
+| `acquire_lock(repo)`, `acquire_lock_aged(repo, stale_age)` | Acquire the cooperative lock, optionally reclaiming an aged lease. |
 | `run_command(root, arguments)` | Run a CLI command and return `{ok, output, message, changed}`. |
+| `run_command_ex(root, arguments, stale_age)` | Run a CLI command with an explicit stale-lock reclaim age. |
 
 `repo` values are records containing `root`, `work_tree`, `base`,
 `objects_path`, `refs_path`, `head_path`, and `index_path`.
@@ -152,7 +173,16 @@ the object if the stored id does not match its content.
 - Standard Git interoperability is not possible without SHA-1 and zlib support.
 - Directory creation is not available; `init` and `checkout` require their target
   directories to exist.
-- The store is intended for a single process. Redblue has no file-locking API.
+- The lock is cooperative and uses an existence check plus an atomic rename; it
+  cannot provide a true exclusive-create primitive, so concurrent writers are
+  detected and stale leases can be reclaimed but a narrow create race remains.
+- Object appends and atomic metadata rewrites cannot call `fsync`, so recovery
+  handles torn records after a process crash but power-loss durability depends on
+  the operating system writeback policy.
+- Work-tree scanning reads UTF-8 text; binary or invalid-UTF-8 files are reported
+  as errors rather than stored byte-for-byte.
+- Redblue exposes no process-exit API, so CLI failures are reported through the
+  result record and stderr instead of a non-zero process status.
 
-These core limitations are recorded in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` as `GIT-001` and `GIT-002`.
+These core limitations are recorded in `docs/ledger/app-git.md`; the shared
+ledger retains the original `GIT-001` and `GIT-002` entries.

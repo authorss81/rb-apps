@@ -23,6 +23,10 @@ module AppGit
     constant MODE_TREE_ALT to "040000"
     constant MODE_SUBMODULE to "160000"
 
+    constant APP_VERSION to "0.2.0"
+    constant MAX_TREE_DEPTH to 256
+    constant LOCK_STALE_AGE to 300
+
     // ---- path helpers -------------------------------------------------------
 
     to join_path(jp_left, jp_right)
@@ -33,6 +37,57 @@ module AppGit
             give back jp_left + jp_right
         end
         give back jp_left + "/" + jp_right
+    end
+
+    to current_pid(cp_root)
+        set cp_text to ""
+        try
+            set cp_text to files.read(cp_root + "/self/stat")
+        catch error of Error cp_problem
+            give back 0
+        end
+        set cp_space to text.index_of(cp_text, " ")
+        if cp_space is nothing then
+            give back 0
+        end
+        set cp_value to 0
+        try
+            set cp_value to to_number(text.slice(cp_text, 0, cp_space))
+        catch error of Error cp_error
+            give back 0
+        end
+        if floor(cp_value) is not cp_value then
+            give back 0
+        end
+        if cp_value <= 0 then
+            give back 0
+        end
+        give back cp_value
+    end
+
+    to unique_temp_path(utp_base, utp_tag)
+        if not is_text(utp_base) or trim(utp_base) is "" then
+            give back ""
+        end
+        set utp_now to time_now()
+        set utp_seed to to_text(current_pid("/proc")) + "." + to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds)
+        set utp_counter to 0
+        set utp_candidate to utp_base + "." + to_text(utp_tag) + "." + utp_seed
+        while files.exists(utp_candidate) and utp_counter < 100
+            set utp_counter to utp_counter + 1
+            set utp_candidate to utp_base + "." + to_text(utp_tag) + "." + utp_seed + "." + to_text(utp_counter)
+        end
+        if files.exists(utp_candidate) then
+            give back ""
+        end
+        give back utp_candidate
+    end
+
+    to value_or(vo_value, vo_fallback)
+        if vo_value is nothing then
+            give back vo_fallback
+        end
+        give back vo_value
     end
 
     to is_directory(isd_path)
@@ -79,21 +134,114 @@ module AppGit
         give back {ok: yes, root: rrp_root, message: ""}
     end
 
-    to acquire_lock(acl_repo)
-        set acl_attempts to 0
-        while acl_attempts < 200
-            if not files.exists(acl_repo.lock_path) then
-                try
-                    files.write(acl_repo.lock_path, to_text(time_now().seconds))
-                    give back {ok: yes, message: ""}
-                catch error of Error acl_problem
-                    set acl_attempts to acl_attempts + 1
-                end
-            else
-                set acl_attempts to acl_attempts + 1
+    to lock_payload(lp_pid)
+        set lp_now to floor(time_now().seconds)
+        give back {pid: lp_pid, time: lp_now, app: "app-git", version: APP_VERSION}
+    end
+
+    to lock_status(ls_repo, ls_stale_age)
+        set ls_base to {ok: yes, path: ls_repo.lock_path, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, owner: nothing, message: ""}
+        if not files.exists(ls_repo.lock_path) then
+            give back ls_base
+        end
+        set ls_text to ""
+        try
+            set ls_text to trim(files.read(ls_repo.lock_path))
+        catch error of Error ls_problem
+            set ls_base.exists to yes
+            set ls_base.message to "Cannot read lock: " + ls_problem.message
+            give back ls_base
+        end
+        set ls_owner to nothing
+        try
+            set ls_owner to json.parse(ls_text)
+        catch error
+            set ls_owner to nothing
+        end
+        if not is_record(ls_owner) then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload is not valid JSON."
+            give back ls_base
+        end
+        if not is_number(ls_owner.pid) or not is_number(ls_owner.time) then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload is missing pid or time."
+            give back ls_base
+        end
+        set ls_pid to floor(ls_owner.pid)
+        if ls_pid <= 0 then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload has an invalid pid."
+            give back ls_base
+        end
+        set ls_time to floor(ls_owner.time)
+        if ls_time < 0 then
+            set ls_base.exists to yes
+            set ls_base.message to "Lock payload has an invalid time."
+            give back ls_base
+        end
+        set ls_now to floor(time_now().seconds)
+        set ls_age to ls_now - ls_time
+        if ls_age < 0 then
+            set ls_age to 0
+        end
+        set ls_alive to no
+        if files.exists("/proc/" + to_text(ls_pid)) then
+            set ls_alive to yes
+        end
+        set ls_stale to no
+        if is_number(ls_stale_age) then
+            if ls_stale_age > 0 and ls_age > ls_stale_age then
+                set ls_stale to yes
             end
         end
-        give back {ok: no, message: "Repository is locked: " + acl_repo.lock_path}
+        give back {ok: yes, path: ls_repo.lock_path, exists: yes, valid: yes, stale: ls_stale, pid: ls_pid, time: ls_time, age: ls_age, alive: ls_alive, owner: ls_owner, message: ""}
+    end
+
+    to lock_info(ls_repo)
+        give back lock_status(ls_repo, LOCK_STALE_AGE)
+    end
+
+    to acquire_lock_aged(acl_repo, acl_stale_age)
+        set acl_status to lock_status(acl_repo, acl_stale_age)
+        if acl_status.exists is yes then
+            if acl_status.valid is yes and acl_status.stale is yes then
+                remove_if_exists(acl_repo.lock_path)
+            else
+                set acl_attempts to 0
+                while acl_attempts < 200
+                    if not files.exists(acl_repo.lock_path) then
+                        set acl_attempts to 200
+                    else
+                        set acl_attempts to acl_attempts + 1
+                    end
+                end
+                if files.exists(acl_repo.lock_path) then
+                    set acl_reason to "Repository is locked: " + acl_repo.lock_path
+                    if acl_status.valid is no then
+                        set acl_reason to acl_reason + " (unreadable lock; use 'unlock' to remove it)"
+                    end
+                    give back {ok: no, stale: no, message: acl_reason}
+                end
+            end
+        end
+        set acl_payload to lock_payload(current_pid("/proc"))
+        set acl_temporary to unique_temp_path(acl_repo.lock_path, "lock")
+        if acl_temporary is "" then
+            give back {ok: no, stale: no, message: "Cannot choose a lock temporary path: " + acl_repo.lock_path}
+        end
+        try
+            files.write(acl_temporary, json.stringify(acl_payload) + "\n")
+            files.rename(acl_temporary, acl_repo.lock_path)
+        catch error of Error acl_problem
+            remove_if_exists(acl_temporary)
+            give back {ok: no, stale: no, message: "Cannot write lock: " + acl_problem.message}
+        end
+        give back {ok: yes, stale: (acl_status.valid is yes and acl_status.stale is yes), message: ""}
+    end
+
+    to acquire_lock(acl_repo)
+        give back acquire_lock_aged(acl_repo, 0)
     end
 
     to release_lock(rll_repo)
@@ -355,6 +503,9 @@ module AppGit
         if contains(tev_entry.name, "/") then
             give back {ok: no, message: "Tree entry name must not contain a slash."}
         end
+        if contains(tev_entry.name, "\n") or contains(tev_entry.name, "\r") or contains(tev_entry.name, "\t") then
+            give back {ok: no, message: "Tree entry name must not contain control characters."}
+        end
         if not is_text(tev_entry.id) or trim(tev_entry.id) is "" then
             give back {ok: no, message: "Tree entry has no object id."}
         end
@@ -494,7 +645,9 @@ module AppGit
                 if lob_parsed.ok is no then
                     give back {ok: no, ids: [], message: "Corrupt object database: " + lob_parsed.message}
                 end
-                set lob_ids to push(lob_ids, lob_parsed.id)
+                if not (lob_parsed.id is in lob_ids) then
+                    set lob_ids to push(lob_ids, lob_parsed.id)
+                end
             end
         end
         give back {ok: yes, ids: sort(lob_ids), message: ""}
@@ -596,25 +749,6 @@ module AppGit
         give back {ok: yes, parts: pps_parts, message: ""}
     end
 
-    to write_tree_from_paths(wtp_repo, wtp_entries)
-        if not is_list(wtp_entries) then
-            give back {ok: no, id: "", entries: [], message: "Path entries must be a list."}
-        end
-        for each wtp_entry in wtp_entries
-            if not is_record(wtp_entry) then
-                give back {ok: no, id: "", entries: [], message: "Path entry must be an object."}
-            end
-            set wtp_parts to path_parts(wtp_entry.path)
-            if wtp_parts.ok is no then
-                give back {ok: no, id: "", entries: [], message: wtp_parts.message}
-            end
-            if tree_kind(wtp_entry.mode) is OBJECT_TREE then
-                give back {ok: no, id: "", entries: [], message: "File path cannot use a tree mode: " + wtp_entry.path}
-            end
-        end
-        give back build_tree(wtp_repo, wtp_entries)
-    end
-
     to lookup_built(lkb_built, lkb_prefix)
         for each lkb_item in lkb_built
             if lkb_item.prefix is lkb_prefix then
@@ -708,6 +842,25 @@ module AppGit
         give back {ok: yes, id: btr_final, entries: btr_final_entries, message: ""}
     end
 
+    to write_tree_from_paths(wtp_repo, wtp_entries)
+        if not is_list(wtp_entries) then
+            give back {ok: no, id: "", entries: [], message: "Path entries must be a list."}
+        end
+        for each wtp_entry in wtp_entries
+            if not is_record(wtp_entry) then
+                give back {ok: no, id: "", entries: [], message: "Path entry must be an object."}
+            end
+            set wtp_parts to path_parts(wtp_entry.path)
+            if wtp_parts.ok is no then
+                give back {ok: no, id: "", entries: [], message: wtp_parts.message}
+            end
+            if tree_kind(wtp_entry.mode) is OBJECT_TREE then
+                give back {ok: no, id: "", entries: [], message: "File path cannot use a tree mode: " + wtp_entry.path}
+            end
+        end
+        give back build_tree(wtp_repo, wtp_entries)
+    end
+
     to write_tree_from_files(wtf_repo, wtf_files)
         if not is_list(wtf_files) then
             give back {ok: no, id: "", entries: [], blobs: [], message: "Files must be a list."}
@@ -737,11 +890,14 @@ module AppGit
     end
 
     to flatten_tree(flt_repo, flt_id)
-        set flt_stack to [{id: flt_id, prefix: ""}]
+        set flt_stack to [{id: flt_id, prefix: "", depth: 0}]
         set flt_result to []
         while length(flt_stack) > 0
             set flt_item to flt_stack[length(flt_stack) - 1]
             set flt_stack to take(flt_stack, length(flt_stack) - 1)
+            if flt_item.depth > MAX_TREE_DEPTH then
+                give back {ok: no, id: flt_id, entries: [], message: "Tree nesting exceeds the maximum depth of " + to_text(MAX_TREE_DEPTH) + "."}
+            end
             set flt_read to read_tree(flt_repo, flt_item.id)
             if flt_read.ok is no then
                 give back {ok: no, id: flt_id, entries: [], message: flt_read.message}
@@ -749,7 +905,7 @@ module AppGit
             for each flt_entry in flt_read.entries
                 set flt_kind to tree_kind(flt_entry.mode)
                 if flt_kind is OBJECT_TREE then
-                    set flt_stack to push(flt_stack, {id: flt_entry.id, prefix: flt_item.prefix + flt_entry.name + "/"})
+                    set flt_stack to push(flt_stack, {id: flt_entry.id, prefix: flt_item.prefix + flt_entry.name + "/", depth: flt_item.depth + 1})
                 else
                     set flt_result to push(flt_result, {path: flt_item.prefix + flt_entry.name, id: flt_entry.id, mode: flt_entry.mode, type: flt_kind})
                 end
@@ -887,12 +1043,12 @@ module AppGit
     end
 
     to atomic_write_text(awt_path, awt_text)
-        set awt_tmp to awt_path + ".tmp"
+        set awt_tmp to unique_temp_path(awt_path, "tmp")
+        if awt_tmp is "" then
+            give back {ok: no, message: "Cannot choose a temporary path for " + awt_path}
+        end
         try
             files.write(awt_tmp, awt_text)
-            if files.exists(awt_path) then
-                files.delete(awt_path)
-            end
             files.rename(awt_tmp, awt_path)
             give back {ok: yes, message: ""}
         catch error of Error awt_problem
@@ -905,6 +1061,54 @@ module AppGit
             end
             give back {ok: no, message: "Cannot write " + awt_path + ": " + awt_problem.message}
         end
+    end
+
+    to repair_repo(rep_repo)
+        if not files.exists(rep_repo.objects_path) then
+            give back {ok: yes, before: 0, after: 0, dropped: 0, duplicates: 0, repaired: no, message: ""}
+        end
+        set rep_raw to ""
+        try
+            set rep_raw to files.read(rep_repo.objects_path)
+        catch error of Error rep_problem
+            give back {ok: no, before: 0, after: 0, dropped: 0, duplicates: 0, repaired: no, message: "Cannot read object database: " + rep_problem.message}
+        end
+        set rep_before to 0
+        set rep_dropped to 0
+        set rep_duplicates to 0
+        set rep_ids to []
+        set rep_lines to []
+        for each rep_line in text.split(rep_raw, "\n")
+            if trim(rep_line) is not "" then
+                set rep_before to rep_before + 1
+                set rep_parsed to parse_object_line(rep_line)
+                if rep_parsed.ok is no then
+                    set rep_dropped to rep_dropped + 1
+                else if rep_parsed.id is in rep_ids then
+                    set rep_duplicates to rep_duplicates + 1
+                else
+                    set rep_ids to push(rep_ids, rep_parsed.id)
+                    set rep_lines to push(rep_lines, rep_parsed.id + " " + json.stringify(rep_parsed.obj))
+                end
+            end
+        end
+        set rep_text to ""
+        if length(rep_lines) > 0 then
+            set rep_text to join(rep_lines, "\n") + "\n"
+        end
+        set rep_written to atomic_write_text(rep_repo.objects_path, rep_text)
+        if rep_written.ok is no then
+            give back {ok: no, before: rep_before, after: length(rep_ids), dropped: rep_dropped, duplicates: rep_duplicates, repaired: no, message: rep_written.message}
+        end
+        set rep_repaired to no
+        if rep_dropped > 0 or rep_duplicates > 0 then
+            set rep_repaired to yes
+        end
+        give back {ok: yes, before: rep_before, after: length(rep_ids), dropped: rep_dropped, duplicates: rep_duplicates, repaired: rep_repaired, message: ""}
+    end
+
+    to recover_repo(rcv_repo)
+        give back repair_repo(rcv_repo)
     end
 
     to save_refs(srf_repo, srf_refs)
@@ -1062,6 +1266,25 @@ module AppGit
 
     // ---- index --------------------------------------------------------------
 
+    to index_entry_valid(iev_entry)
+        if not is_record(iev_entry) then
+            give back {ok: no, message: "entry must be an object."}
+        end
+        if not is_text(iev_entry.path) or trim(iev_entry.path) is "" then
+            give back {ok: no, message: "entry has no path."}
+        end
+        if starts_with(iev_entry.path, "/") or contains(iev_entry.path, "..") then
+            give back {ok: no, message: "entry path must be relative and must not contain '..'."}
+        end
+        if not is_text(iev_entry.id) or trim(iev_entry.id) is "" then
+            give back {ok: no, message: "entry has no object id."}
+        end
+        if not valid_mode(iev_entry.mode) then
+            give back {ok: no, message: "entry has an invalid mode: " + to_text(iev_entry.mode)}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to read_index(rid_repo)
         if not files.exists(rid_repo.index_path) then
             give back {ok: yes, entries: [], message: ""}
@@ -1084,10 +1307,25 @@ module AppGit
         if not is_list(rid_parsed) then
             give back {ok: no, entries: [], message: "Index must hold a list."}
         end
+        for each rid_entry in rid_parsed
+            set rid_checked to index_entry_valid(rid_entry)
+            if rid_checked.ok is no then
+                give back {ok: no, entries: [], message: "Index has an invalid entry: " + rid_checked.message}
+            end
+        end
         give back {ok: yes, entries: rid_parsed, message: ""}
     end
 
     to write_index(wid_repo, wid_entries)
+        if not is_list(wid_entries) then
+            give back {ok: no, entries: [], message: "Index entries must be a list."}
+        end
+        for each wid_entry in wid_entries
+            set wid_checked to index_entry_valid(wid_entry)
+            if wid_checked.ok is no then
+                give back {ok: no, entries: wid_entries, message: "Cannot write index: " + wid_checked.message}
+            end
+        end
         set wid_written to atomic_write_text(wid_repo.index_path, json.stringify(wid_entries))
         if wid_written.ok is no then
             give back {ok: no, entries: wid_entries, message: "Cannot write index: " + wid_written.message}
@@ -1422,8 +1660,12 @@ module AppGit
         give back {ok: yes, output: csu_output, message: "", changed: csu_changed}
     end
 
+    to version()
+        give back "app-git " + APP_VERSION
+    end
+
     to usage(usg_placeholder)
-        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p] ID           Show an object type, size or content\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID]                         Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status                           Compare HEAD with the work tree\n  stats                            Show object database counts\n  fsck                             Verify object database integrity\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  rev-parse NAME                   Resolve a ref, HEAD or object id\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
+        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rbl [--repo DIR] [--stale-lock-age SECONDS] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p|-e] ID        Show type, size, content, or check existence\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  ls-files                         List the saved index\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID] [-n COUNT]              Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status [--porcelain]             Compare HEAD with the work tree\n  stats                            Show object database counts\n  fsck [--repair]                  Verify or repair object database integrity\n  repair                           Drop corrupt or duplicate object records\n  lock                             Show the repository lock state\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  branch -d NAME                   Delete a branch\n  branch -m OLD NEW                Rename a branch\n  rev-parse [--short] [--verify] NAME\n                                   Resolve a ref, HEAD or object id\n  version                          Print the app-git version\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
     end
 
     to cli_hash_object(cho_repo, cho_args)
@@ -1483,16 +1725,22 @@ module AppGit
         end
         set ccf_mode to "pretty"
         set ccf_id to ccf_args[0]
-        if ccf_args[0] is "-t" or ccf_args[0] is "-s" or ccf_args[0] is "-p" then
+        if ccf_args[0] is "-t" or ccf_args[0] is "-s" or ccf_args[0] is "-p" or ccf_args[0] is "-e" then
             if length(ccf_args) < 2 then
                 give back command_error("cat-file " + ccf_args[0] + " needs an object id.")
             end
             set ccf_mode to ccf_args[0]
             set ccf_id to ccf_args[1]
         end
+        if length(ccf_args) > 2 then
+            give back command_error("cat-file accepts one object id.")
+        end
         set ccf_read to read_object(ccf_repo, ccf_id)
         if ccf_read.ok is no then
             give back command_error(ccf_read.message)
+        end
+        if ccf_mode is "-e" then
+            give back command_success("", no)
         end
         if ccf_mode is "-t" then
             give back command_success(ccf_read.obj.type, no)
@@ -1699,18 +1947,48 @@ module AppGit
 
     to cli_log(clg_repo, clg_args)
         set clg_start to nothing
-        if length(clg_args) > 0 then
-            set clg_start to clg_args[0]
+        set clg_limit to 0
+        set clg_index to 0
+        while clg_index < length(clg_args)
+            set clg_token to clg_args[clg_index]
+            if clg_token is "-n" or clg_token is "--max-count" then
+                if clg_index + 1 >= length(clg_args) then
+                    give back command_error(clg_token + " needs a count.")
+                end
+                set clg_parsed to number_or_nothing(clg_args[clg_index + 1])
+                if clg_parsed is nothing then
+                    give back command_error("log count must be a non-negative whole number.")
+                end
+                if clg_parsed < 0 then
+                    give back command_error("log count must be a non-negative whole number.")
+                end
+                if floor(clg_parsed) is not clg_parsed then
+                    give back command_error("log count must be a non-negative whole number.")
+                end
+                set clg_limit to floor(clg_parsed)
+                set clg_index to clg_index + 2
+            else if starts_with(clg_token, "-") then
+                give back command_error("Unknown log option: " + clg_token)
+            else if clg_start is nothing then
+                set clg_start to clg_token
+                set clg_index to clg_index + 1
+            else
+                give back command_error("log accepts one starting id.")
+            end
         end
         set clg_history to history(clg_repo, clg_start)
         if clg_history.ok is no then
             give back command_error(clg_history.message)
         end
-        if length(clg_history.commits) is 0 then
+        set clg_commits to clg_history.commits
+        if clg_limit > 0 and length(clg_commits) > clg_limit then
+            set clg_commits to take(clg_commits, clg_limit)
+        end
+        if length(clg_commits) is 0 then
             give back command_success("No commits.", no)
         end
         set clg_texts to []
-        for each clg_commit in clg_history.commits
+        for each clg_commit in clg_commits
             set clg_texts to push(clg_texts, format_commit(clg_commit.id, clg_commit))
         end
         give back command_success(join(clg_texts, "\n\n"), no)
@@ -1748,11 +2026,54 @@ module AppGit
     end
 
     to cli_status(cst_repo, cst_args)
+        set cst_porcelain to no
+        for each cst_token in cst_args
+            if cst_token is "--porcelain" or cst_token is "-s" or cst_token is "--short" then
+                set cst_porcelain to yes
+            else
+                give back command_error("Unknown status option: " + cst_token)
+            end
+        end
         set cst_result to status(cst_repo)
         if cst_result.ok is no then
             give back command_error(cst_result.message)
         end
-        give back command_success(format_status(cst_result), no)
+        if cst_porcelain is no then
+            give back command_success(format_status(cst_result), no)
+        end
+        set cst_lines to []
+        for each cst_path in cst_result.changed
+            set cst_lines to push(cst_lines, " M " + cst_path)
+        end
+        for each cst_path in cst_result.missing
+            set cst_lines to push(cst_lines, " D " + cst_path)
+        end
+        for each cst_path in cst_result.untracked
+            set cst_lines to push(cst_lines, "?? " + cst_path)
+        end
+        give back command_success(join(cst_lines, "\n"), no)
+    end
+
+    to cli_ls_files(lsf_repo, lsf_args)
+        for each lsf_token in lsf_args
+            if starts_with(lsf_token, "-") then
+                give back command_error("Unknown ls-files option: " + lsf_token)
+            else
+                give back command_error("ls-files accepts no arguments.")
+            end
+        end
+        set lsf_index to read_index(lsf_repo)
+        if lsf_index.ok is no then
+            give back command_error(lsf_index.message)
+        end
+        if length(lsf_index.entries) is 0 then
+            give back command_success("", no)
+        end
+        set lsf_lines to []
+        for each lsf_entry in sort(lsf_index.entries, "path")
+            set lsf_lines to push(lsf_lines, lsf_entry.mode + " " + lsf_entry.id + "\t" + lsf_entry.path)
+        end
+        give back command_success(join(lsf_lines, "\n"), no)
     end
 
     to cli_stats(css_repo, css_args)
@@ -1818,6 +2139,21 @@ module AppGit
     end
 
     to cli_verify(cvf_repo, cvf_args)
+        set cvf_repair to no
+        for each cvf_token in cvf_args
+            if cvf_token is "--repair" then
+                set cvf_repair to yes
+            else
+                give back command_error("Unknown fsck option: " + cvf_token)
+            end
+        end
+        set cvf_repaired to nothing
+        if cvf_repair is yes then
+            set cvf_repaired to repair_repo(cvf_repo)
+            if cvf_repaired.ok is no then
+                give back command_error("Cannot repair object database: " + cvf_repaired.message)
+            end
+        end
         set cvf_result to verify_repo(cvf_repo)
         if cvf_result.ok is no then
             set cvf_lines to ["Repository has integrity errors:"]
@@ -1826,7 +2162,49 @@ module AppGit
             end
             give back command_error(join(cvf_lines, "\n"))
         end
+        if cvf_repaired is not nothing then
+            set cvf_summary to "repaired " + to_text(cvf_repaired.before) + " record(s): dropped " + to_text(cvf_repaired.dropped) + ", duplicates " + to_text(cvf_repaired.duplicates) + "; ok " + to_text(cvf_result.checked) + " objects verified"
+            give back command_success(cvf_summary, cvf_repaired.repaired)
+        end
         give back command_success("ok " + to_text(cvf_result.checked) + " objects verified", no)
+    end
+
+    to cli_repair(cre_repo, cre_args)
+        for each cre_token in cre_args
+            if starts_with(cre_token, "-") then
+                give back command_error("Unknown repair option: " + cre_token)
+            else
+                give back command_error("repair accepts no arguments.")
+            end
+        end
+        set cre_result to repair_repo(cre_repo)
+        if cre_result.ok is no then
+            give back command_error(cre_result.message)
+        end
+        set cre_message to "Scanned " + to_text(cre_result.before) + " record(s); dropped " + to_text(cre_result.dropped) + ", duplicates " + to_text(cre_result.duplicates) + ", kept " + to_text(cre_result.after) + "."
+        give back command_success(cre_message, cre_result.repaired)
+    end
+
+    to cli_lock(clk_repo, clk_args)
+        for each clk_token in clk_args
+            if starts_with(clk_token, "-") then
+                give back command_error("Unknown lock option: " + clk_token)
+            else
+                give back command_error("lock accepts no arguments.")
+            end
+        end
+        set clk_status to lock_info(clk_repo)
+        set clk_lines to []
+        set clk_lines to push(clk_lines, "path: " + clk_status.path)
+        set clk_lines to push(clk_lines, "locked: " + to_text(clk_status.exists))
+        if clk_status.exists is yes then
+            set clk_lines to push(clk_lines, "valid: " + to_text(clk_status.valid))
+            set clk_lines to push(clk_lines, "stale: " + to_text(clk_status.stale))
+            set clk_lines to push(clk_lines, "pid: " + to_text(clk_status.pid))
+            set clk_lines to push(clk_lines, "age: " + to_text(clk_status.age))
+            set clk_lines to push(clk_lines, "alive: " + to_text(clk_status.alive))
+        end
+        give back command_success(join(clk_lines, "\n"), no)
     end
 
     to cli_refs(crf_repo, crf_args)
@@ -1843,6 +2221,22 @@ module AppGit
             set crf_lines to push(crf_lines, crf_ref.id + " " + crf_ref.name)
         end
         give back command_success(join(crf_lines, "\n"), no)
+    end
+
+    to valid_branch_name(vbn_name)
+        if not is_text(vbn_name) or trim(vbn_name) is "" then
+            give back no
+        end
+        if starts_with(vbn_name, "-") or starts_with(vbn_name, ".") then
+            give back no
+        end
+        if contains(vbn_name, " ") or contains(vbn_name, "\n") or contains(vbn_name, "\t") or contains(vbn_name, "..") then
+            give back no
+        end
+        if ends_with(vbn_name, "/") or contains(vbn_name, "//") then
+            give back no
+        end
+        give back yes
     end
 
     to cli_branch(cbr_repo, cbr_args)
@@ -1865,7 +2259,94 @@ module AppGit
             end
             give back command_success(join(cbr_lines, "\n"), no)
         end
-        set cbr_name to cbr_args[0]
+        set cbr_mode to "create"
+        set cbr_offset to 0
+        if cbr_args[0] is "-d" or cbr_args[0] is "--delete" or cbr_args[0] is "-D" then
+            set cbr_mode to "delete"
+            set cbr_offset to 1
+        else if cbr_args[0] is "-m" or cbr_args[0] is "--move" then
+            set cbr_mode to "move"
+            set cbr_offset to 1
+        else if cbr_args[0] is "--list" or cbr_args[0] is "-l" then
+            set cbr_mode to "list"
+            set cbr_offset to 1
+        end
+        if cbr_mode is "list" then
+            if length(cbr_args) is not 1 then
+                give back command_error("branch --list accepts no names.")
+            end
+            set cbr_list to list_refs(cbr_repo)
+            if cbr_list.ok is no then
+                give back command_error(cbr_list.message)
+            end
+            set cbr_lines to []
+            set cbr_current to head_ref(cbr_repo)
+            for each cbr_ref in cbr_list.refs
+                if starts_with(cbr_ref.name, "refs/heads/") then
+                    set cbr_name to text.slice(cbr_ref.name, length("refs/heads/"), length(cbr_ref.name) - length("refs/heads/"))
+                    set cbr_prefix to "  "
+                    if cbr_ref.name is cbr_current then
+                        set cbr_prefix to "* "
+                    end
+                    set cbr_lines to push(cbr_lines, cbr_prefix + cbr_name)
+                end
+            end
+            give back command_success(join(cbr_lines, "\n"), no)
+        end
+        if cbr_mode is "delete" then
+            if length(cbr_args) - cbr_offset < 1 then
+                give back command_error("branch -d needs a branch name.")
+            end
+            if length(cbr_args) - cbr_offset > 1 then
+                give back command_error("branch -d accepts one branch name.")
+            end
+            set cbr_name to cbr_args[cbr_offset]
+            set cbr_current to head_ref(cbr_repo)
+            if cbr_current is "refs/heads/" + cbr_name then
+                give back command_error("Cannot delete the current branch: " + cbr_name)
+            end
+            set cbr_removed to ref_delete(cbr_repo, "refs/heads/" + cbr_name)
+            if cbr_removed.ok is no then
+                give back command_error(cbr_removed.message)
+            end
+            if cbr_removed.found is no then
+                give back command_error("Branch not found: " + cbr_name)
+            end
+            give back command_success("Deleted branch " + cbr_name + ".", yes)
+        end
+        if cbr_mode is "move" then
+            if length(cbr_args) - cbr_offset is not 2 then
+                give back command_error("branch -m needs an old and a new name.")
+            end
+            set cbr_old to cbr_args[cbr_offset]
+            set cbr_new to cbr_args[cbr_offset + 1]
+            if valid_branch_name(cbr_new) is no then
+                give back command_error("Invalid branch name: " + cbr_new)
+            end
+            set cbr_found to ref_get(cbr_repo, "refs/heads/" + cbr_old)
+            if cbr_found.ok is no then
+                give back command_error(cbr_found.message)
+            end
+            if cbr_found.id is nothing then
+                give back command_error("Branch not found: " + cbr_old)
+            end
+            set cbr_saved to ref_set(cbr_repo, "refs/heads/" + cbr_new, cbr_found.id)
+            if cbr_saved.ok is no then
+                give back command_error(cbr_saved.message)
+            end
+            ref_delete(cbr_repo, "refs/heads/" + cbr_old)
+            if head_ref(cbr_repo) is "refs/heads/" + cbr_old then
+                set_head(cbr_repo, "refs/heads/" + cbr_new)
+            end
+            give back command_success("Renamed branch " + cbr_old + " to " + cbr_new + ".", yes)
+        end
+        if length(cbr_args) - cbr_offset > 1 then
+            give back command_error("branch accepts one name.")
+        end
+        set cbr_name to cbr_args[cbr_offset]
+        if valid_branch_name(cbr_name) is no then
+            give back command_error("Invalid branch name: " + cbr_name)
+        end
         set cbr_head to head_commit(cbr_repo)
         if cbr_head.ok is no then
             give back command_error(cbr_head.message)
@@ -1881,22 +2362,46 @@ module AppGit
     end
 
     to cli_rev_parse(crp_repo, crp_args)
-        if length(crp_args) is 0 then
+        set crp_name to ""
+        set crp_short to no
+        set crp_verify to no
+        for each crp_token in crp_args
+            if crp_token is "--short" then
+                set crp_short to yes
+            else if crp_token is "--verify" then
+                set crp_verify to yes
+            else if starts_with(crp_token, "-") then
+                give back command_error("Unknown rev-parse option: " + crp_token)
+            else if crp_name is "" then
+                set crp_name to crp_token
+            else
+                give back command_error("rev-parse accepts one name.")
+            end
+        end
+        if crp_name is "" then
             give back command_error("rev-parse needs a ref, HEAD or object id.")
         end
-        set crp_resolved to resolve_ref(crp_repo, crp_args[0])
+        set crp_resolved to resolve_ref(crp_repo, crp_name)
         if crp_resolved.ok is no then
             give back command_error(crp_resolved.message)
         end
         if crp_resolved.id is nothing then
-            give back command_error("Ref has no commit: " + crp_args[0])
+            give back command_error("Ref has no commit: " + crp_name)
+        end
+        if crp_verify is yes then
+            if not object_exists(crp_repo, crp_resolved.id) then
+                give back command_error("Object not found: " + crp_resolved.id)
+            end
+        end
+        if crp_short is yes then
+            give back command_success(short_id(crp_resolved.id), no)
         end
         give back command_success(crp_resolved.id, no)
     end
 
     // ---- command dispatch ---------------------------------------------------
 
-    to run_command(rcm_root, rcm_arguments)
+    to run_command_ex(rcm_root, rcm_arguments, rcm_stale_age)
         if length(rcm_arguments) is 0 then
             give back command_error("No command. Try 'help'.")
         end
@@ -1904,6 +2409,9 @@ module AppGit
         set rcm_rest to skip(rcm_arguments, 1)
         if rcm_command is "help" or rcm_command is "--help" or rcm_command is "-h" then
             give back command_success(usage(0), no)
+        end
+        if rcm_command is "version" or rcm_command is "--version" or rcm_command is "-v" then
+            give back command_success(version(), no)
         end
         if rcm_command is "init" then
             set rcm_target to rcm_root
@@ -1943,7 +2451,7 @@ module AppGit
             set rcm_mutating to no
         end
         if rcm_mutating is yes then
-            set rcm_lock to acquire_lock(rcm_repo)
+            set rcm_lock to acquire_lock_aged(rcm_repo, rcm_stale_age)
             if rcm_lock.ok is no then
                 give back command_error(rcm_lock.message)
             end
@@ -1957,6 +2465,8 @@ module AppGit
             set rcm_result to cli_write_tree(rcm_repo, rcm_rest)
         else if rcm_command is "ls-tree" then
             set rcm_result to cli_ls_tree(rcm_repo, rcm_rest)
+        else if rcm_command is "ls-files" or rcm_command is "index" then
+            set rcm_result to cli_ls_files(rcm_repo, rcm_rest)
         else if rcm_command is "commit-tree" then
             set rcm_result to cli_commit_tree(rcm_repo, rcm_rest)
         else if rcm_command is "commit" then
@@ -1971,6 +2481,10 @@ module AppGit
             set rcm_result to cli_stats(rcm_repo, rcm_rest)
         else if rcm_command is "fsck" or rcm_command is "verify" then
             set rcm_result to cli_verify(rcm_repo, rcm_rest)
+        else if rcm_command is "repair" or rcm_command is "recover" then
+            set rcm_result to cli_repair(rcm_repo, rcm_rest)
+        else if rcm_command is "lock" or rcm_command is "lock-info" or rcm_command is "lock_info" then
+            set rcm_result to cli_lock(rcm_repo, rcm_rest)
         else if rcm_command is "unlock" then
             if files.exists(rcm_repo.lock_path) then
                 remove_if_exists(rcm_repo.lock_path)
@@ -1993,16 +2507,69 @@ module AppGit
         give back rcm_result
     end
 
+    to run_command(rcm_root, rcm_arguments)
+        give back run_command_ex(rcm_root, rcm_arguments, 0)
+    end
+
     to main(mna_arguments)
         set mna_root to "."
-        set mna_args to mna_arguments
-        if length(mna_args) >= 2 then
-            if mna_args[0] is "--repo" or mna_args[0] is "-C" then
-                set mna_root to mna_args[1]
-                set mna_args to skip(mna_args, 2)
+        set mna_stale_age to 0
+        set mna_index to 0
+        set mna_more to yes
+        while mna_index < length(mna_arguments) and mna_more is yes
+            set mna_token to mna_arguments[mna_index]
+            if mna_token is "--repo" or mna_token is "-C" then
+                if mna_index + 1 >= length(mna_arguments) then
+                    console.error("Error: " + mna_token + " needs a directory.")
+                    give back nothing
+                end
+                set mna_root to mna_arguments[mna_index + 1]
+                set mna_index to mna_index + 2
+            else if starts_with(mna_token, "--repo=") then
+                set mna_root to text.slice(mna_token, length("--repo="), length(mna_token) - length("--repo="))
+                set mna_index to mna_index + 1
+            else if mna_token is "--stale-lock-age" then
+                if mna_index + 1 >= length(mna_arguments) then
+                    console.error("Error: --stale-lock-age needs a number.")
+                    give back nothing
+                end
+                set mna_parsed to number_or_nothing(mna_arguments[mna_index + 1])
+                if mna_parsed is nothing then
+                    console.error("Error: --stale-lock-age must be a non-negative whole number.")
+                    give back nothing
+                end
+                if mna_parsed < 0 then
+                    console.error("Error: --stale-lock-age must be a non-negative whole number.")
+                    give back nothing
+                end
+                if floor(mna_parsed) is not mna_parsed then
+                    console.error("Error: --stale-lock-age must be a non-negative whole number.")
+                    give back nothing
+                end
+                set mna_stale_age to floor(mna_parsed)
+                set mna_index to mna_index + 2
+            else if starts_with(mna_token, "--stale-lock-age=") then
+                set mna_parsed to number_or_nothing(text.slice(mna_token, length("--stale-lock-age="), length(mna_token) - length("--stale-lock-age=")))
+                if mna_parsed is nothing then
+                    console.error("Error: --stale-lock-age must be a non-negative whole number.")
+                    give back nothing
+                end
+                if mna_parsed < 0 then
+                    console.error("Error: --stale-lock-age must be a non-negative whole number.")
+                    give back nothing
+                end
+                if floor(mna_parsed) is not mna_parsed then
+                    console.error("Error: --stale-lock-age must be a non-negative whole number.")
+                    give back nothing
+                end
+                set mna_stale_age to floor(mna_parsed)
+                set mna_index to mna_index + 1
+            else
+                set mna_more to no
             end
         end
-        set mna_result to run_command(mna_root, mna_args)
+        set mna_args to skip(mna_arguments, mna_index)
+        set mna_result to run_command_ex(mna_root, mna_args, mna_stale_age)
         if mna_result.ok is yes then
             if mna_result.output is not "" then
                 say mna_result.output

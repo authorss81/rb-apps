@@ -1,0 +1,318 @@
+test "repair drops corrupt records and duplicate objects while keeping valid data"
+    import AppGit
+    set root to "tests/.app_git_hard_repair"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.write_blob(repo, "one")
+    set second to AppGit.write_blob(repo, "two")
+    expect AppGit.repair_repo(repo).repaired to be no
+    set raw to files.read(repo.objects_path)
+    set first_line to text.split(raw, "\n")[0]
+    files.append(repo.objects_path, first_line + "\n" + "bogus-torn-record\n")
+    set repaired to AppGit.repair_repo(repo)
+    expect repaired.ok to be yes
+    expect repaired.before to be 4
+    expect repaired.after to be 2
+    expect repaired.dropped to be 1
+    expect repaired.duplicates to be 1
+    expect repaired.repaired to be yes
+    expect AppGit.read_blob(repo, first.id).content to be "one"
+    expect AppGit.read_blob(repo, second.id).content to be "two"
+    set stats to AppGit.object_stats(repo)
+    expect stats.total to be 2
+    expect AppGit.run_command(root, ["fsck"]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "recover_repo is an alias for repair_repo"
+    import AppGit
+    set root to "tests/.app_git_hard_recover_alias"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    AppGit.write_blob(repo, "alias")
+    files.append(repo.objects_path, "not a valid record\n")
+    set recovered to AppGit.recover_repo(repo)
+    expect recovered.ok to be yes
+    expect recovered.dropped to be 1
+    expect recovered.after to be 1
+    AppGit.remove_repo(root)
+end
+
+test "flatten_tree refuses nesting deeper than the maximum depth"
+    import AppGit
+    set root to "tests/.app_git_hard_depth"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "deep").id
+    set parts to []
+    set index to 0
+    while index < 300
+        set parts to push(parts, "d" + to_text(index))
+        set index to index + 1
+    end
+    set deep_path to join(parts, "/")
+    set built to AppGit.write_tree_from_paths(repo, [{path: deep_path, id: blob, mode: "100644"}])
+    expect built.ok to be yes
+    set flat to AppGit.flatten_tree(repo, built.id)
+    expect flat.ok to be no
+    expect contains(flat.message, "maximum depth") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "tree entries reject control characters in names"
+    import AppGit
+    set root to "tests/.app_git_hard_names"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "x").id
+    set newline_name to AppGit.write_tree(repo, [{mode: "100644", name: "bad\nname", id: blob}])
+    expect newline_name.ok to be no
+    expect contains(newline_name.message, "control") to be yes
+    set tab_name to AppGit.write_tree(repo, [{mode: "100644", name: "bad\tname", id: blob}])
+    expect tab_name.ok to be no
+    expect contains(tab_name.message, "control") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "atomic metadata writes leave no temporary files behind"
+    import AppGit
+    set root to "tests/.app_git_hard_atomic"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set tree to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "a"}]).id
+    set commit to AppGit.write_commit(repo, tree, [], "Ada", "atomic", 10).id
+    set index to 0
+    while index < 5
+        expect AppGit.ref_set(repo, "refs/heads/main", commit).ok to be yes
+        set index to index + 1
+    end
+    expect AppGit.ref_get(repo, "refs/heads/main").id to be commit
+    expect files.exists(repo.refs_path + ".tmp") to be no
+    set leftovers to []
+    for each name in path.list("tests")
+        if starts_with(name, ".app_git_hard_atomic-refs.tmp") then
+            set leftovers to push(leftovers, name)
+        end
+    end
+    expect length(leftovers) to be 0
+    AppGit.remove_repo(root)
+end
+
+test "lock status detects stale leases and acquire reclaims them"
+    import AppGit
+    set root to "tests/.app_git_hard_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set old_time to floor(time_now().seconds) - 1000
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test"}) + "\n")
+    set stale to AppGit.lock_status(repo, 60)
+    expect stale.ok to be yes
+    expect stale.exists to be yes
+    expect stale.valid to be yes
+    expect stale.stale to be yes
+    expect stale.age >= 1000 to be yes
+    set reclaimed to AppGit.acquire_lock_aged(repo, 60)
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect AppGit.lock_info(repo).stale to be no
+    AppGit.release_lock(repo)
+    files.write(repo.lock_path, "plain text lock")
+    set invalid to AppGit.lock_status(repo, 3600)
+    expect invalid.exists to be yes
+    expect invalid.valid to be no
+    set blocked to AppGit.acquire_lock_aged(repo, 3600)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "unreadable lock") to be yes
+    expect AppGit.run_command(root, ["unlock"]).ok to be yes
+    set unblocked to AppGit.acquire_lock(repo)
+    expect unblocked.ok to be yes
+    AppGit.release_lock(repo)
+    AppGit.remove_repo(root)
+end
+
+test "stale leases are reclaimed by the aged CLI runner"
+    import AppGit
+    set root to "tests/.app_git_hard_lock_cli"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set old_time to floor(time_now().seconds) - 500
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: old_time, app: "app-git", version: "test"}) + "\n")
+    set result to AppGit.run_command_ex(root, ["hash-object", "-w", "--text", "aged"], 60)
+    expect result.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    AppGit.remove_repo(root)
+end
+
+test "CLI version lock ls-files and cat-file existence checks"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists("tests/fixtures/hardening/misc.txt") then
+        files.delete("tests/fixtures/hardening/misc.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set version to AppGit.run_command(root, ["version"])
+    expect version.ok to be yes
+    expect contains(version.output, "app-git") to be yes
+    files.write("tests/fixtures/hardening/misc.txt", "misc\n")
+    set committed to AppGit.run_command(root, ["commit", "-m", "misc commit", "--author", "Ada <ada@example.test>", "--time", "100"])
+    expect committed.ok to be yes
+    set commit_id to AppGit.run_command(root, ["rev-parse", "HEAD"]).output
+    set short to AppGit.run_command(root, ["rev-parse", "--short", "HEAD"])
+    expect short.ok to be yes
+    expect length(short.output) to be 7
+    expect AppGit.run_command(root, ["rev-parse", "--verify", "HEAD"]).ok to be yes
+    expect AppGit.run_command(root, ["cat-file", "-e", commit_id]).ok to be yes
+    expect AppGit.run_command(root, ["cat-file", "-e", "missing"]).ok to be no
+    expect AppGit.run_command(root, ["cat-file", "-e", commit_id, "extra"]).ok to be no
+    set files_list to AppGit.run_command(root, ["ls-files"])
+    expect files_list.ok to be yes
+    expect contains(files_list.output, "misc.txt") to be yes
+    set lock to AppGit.run_command(root, ["lock"])
+    expect lock.ok to be yes
+    expect contains(lock.output, "locked: no") to be yes
+    if files.exists("tests/fixtures/hardening/misc.txt") then
+        files.delete("tests/fixtures/hardening/misc.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "CLI branch delete rename and current-branch guard"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists("tests/fixtures/hardening/branch.txt") then
+        files.delete("tests/fixtures/hardening/branch.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write("tests/fixtures/hardening/branch.txt", "branch\n")
+    expect AppGit.run_command(root, ["commit", "-m", "branch base", "--time", "1"]).ok to be yes
+    expect AppGit.run_command(root, ["branch", "feature"]).ok to be yes
+    set deleted to AppGit.run_command(root, ["branch", "-d", "feature"])
+    expect deleted.ok to be yes
+    expect contains(deleted.output, "Deleted") to be yes
+    expect AppGit.run_command(root, ["branch", "feature"]).ok to be yes
+    set renamed to AppGit.run_command(root, ["branch", "-m", "feature", "renamed"])
+    expect renamed.ok to be yes
+    set branches to AppGit.run_command(root, ["branch", "--list"])
+    expect contains(branches.output, "renamed") to be yes
+    expect contains(branches.output, "feature") to be no
+    expect AppGit.run_command(root, ["branch", "-d", "main"]).ok to be no
+    expect AppGit.run_command(root, ["branch", "-d", "missing"]).ok to be no
+    expect AppGit.run_command(root, ["branch", "bad..name"]).ok to be no
+    if files.exists("tests/fixtures/hardening/branch.txt") then
+        files.delete("tests/fixtures/hardening/branch.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "CLI log max-count limits history and validates its argument"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists("tests/fixtures/hardening/log.txt") then
+        files.delete("tests/fixtures/hardening/log.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write("tests/fixtures/hardening/log.txt", "alpha\n")
+    expect AppGit.run_command(root, ["commit", "-m", "alpha", "--time", "1"]).ok to be yes
+    files.write("tests/fixtures/hardening/log.txt", "beta\n")
+    expect AppGit.run_command(root, ["commit", "-m", "beta", "--time", "2"]).ok to be yes
+    files.write("tests/fixtures/hardening/log.txt", "gamma\n")
+    expect AppGit.run_command(root, ["commit", "-m", "gamma", "--time", "3"]).ok to be yes
+    set limited to AppGit.run_command(root, ["log", "-n", "2"])
+    expect limited.ok to be yes
+    expect contains(limited.output, "gamma") to be yes
+    expect contains(limited.output, "beta") to be yes
+    expect contains(limited.output, "alpha") to be no
+    set unlimited to AppGit.run_command(root, ["log", "--max-count", "0"])
+    expect contains(unlimited.output, "alpha") to be yes
+    expect AppGit.run_command(root, ["log", "-n", "-1"]).ok to be no
+    expect AppGit.run_command(root, ["log", "-n", "nope"]).ok to be no
+    expect AppGit.run_command(root, ["log", "--bad"]).ok to be no
+    if files.exists("tests/fixtures/hardening/log.txt") then
+        files.delete("tests/fixtures/hardening/log.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "CLI status porcelain reports modified deleted and untracked paths"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each name in ["a.txt", "b.txt", "c.txt"]
+        if files.exists("tests/fixtures/hardening/" + name) then
+            files.delete("tests/fixtures/hardening/" + name)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write("tests/fixtures/hardening/a.txt", "a\n")
+    files.write("tests/fixtures/hardening/b.txt", "b\n")
+    expect AppGit.run_command(root, ["commit", "-m", "porcelain base", "--time", "1"]).ok to be yes
+    files.write("tests/fixtures/hardening/a.txt", "changed\n")
+    files.delete("tests/fixtures/hardening/b.txt")
+    files.write("tests/fixtures/hardening/c.txt", "new\n")
+    set porcelain to AppGit.run_command(root, ["status", "--porcelain"])
+    expect porcelain.ok to be yes
+    expect contains(porcelain.output, " M a.txt") to be yes
+    expect contains(porcelain.output, " D b.txt") to be yes
+    expect contains(porcelain.output, "?? c.txt") to be yes
+    expect AppGit.run_command(root, ["status", "--bad"]).ok to be no
+    for each name in ["a.txt", "b.txt", "c.txt"]
+        if files.exists("tests/fixtures/hardening/" + name) then
+            files.delete("tests/fixtures/hardening/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "CLI repair and fsck repair recover torn object databases"
+    import AppGit
+    set root to "tests/.app_git_hard_cli_repair"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set first to AppGit.run_command(root, ["hash-object", "-w", "--text", "one"])
+    set second to AppGit.run_command(root, ["hash-object", "-w", "--text", "two"])
+    expect first.ok to be yes
+    expect second.ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set raw to files.read(repo.objects_path)
+    set first_line to text.split(raw, "\n")[0]
+    files.append(repo.objects_path, first_line + "\n" + "torn\n")
+    expect AppGit.run_command(root, ["fsck"]).ok to be no
+    set repaired to AppGit.run_command(root, ["repair"])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "kept 2") to be yes
+    expect AppGit.run_command(root, ["fsck"]).ok to be yes
+    files.append(repo.objects_path, "broken record\n")
+    set fsck_repair to AppGit.run_command(root, ["fsck", "--repair"])
+    expect fsck_repair.ok to be yes
+    expect contains(fsck_repair.output, "repaired") to be yes
+    expect contains(fsck_repair.output, "ok 2 objects verified") to be yes
+    expect AppGit.run_command(root, ["fsck", "--bad"]).ok to be no
+    expect AppGit.run_command(root, ["repair", "extra"]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "index validation rejects traversal and malformed records"
+    import AppGit
+    set root to "tests/.app_git_hard_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(repo.index_path, "[{\"path\":\"../escape\",\"id\":\"abc\",\"mode\":\"100644\"}]")
+    set bad_read to AppGit.read_index(repo)
+    expect bad_read.ok to be no
+    expect contains(bad_read.message, "invalid entry") to be yes
+    files.write(repo.index_path, "[{\"path\":\"ok.txt\",\"id\":\"abc\",\"mode\":\"100644\"}]")
+    set good_read to AppGit.read_index(repo)
+    expect good_read.ok to be yes
+    expect length(good_read.entries) to be 1
+    set bad_write to AppGit.write_index(repo, [{path: "../escape", id: "abc", mode: "100644"}])
+    expect bad_write.ok to be no
+    set string_write to AppGit.write_index(repo, "not a list")
+    expect string_write.ok to be no
+    set bad_mode to AppGit.write_index(repo, [{path: "ok.txt", id: "abc", mode: "wat"}])
+    expect bad_mode.ok to be no
+    AppGit.remove_repo(root)
+end

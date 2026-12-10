@@ -1,0 +1,25 @@
+# app-git findings ledger
+
+This file records app-git-specific `[BLOCKED_BY_CORE]` items. The shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by the app-git slice.
+
+| ID | Status | Target | Summary |
+|---|---|---|---|
+| GIT-001 | [BLOCKED_BY_CORE] | app-git / stdlib files | No `files.mkdir` or recursive directory-creation API exists. `init` and `checkout` require the repository root and checkout target directory to exist, and tests create only files inside existing fixtures. |
+| GIT-002 | [BLOCKED_BY_CORE] | app-git / stdlib crypto | No SHA-1 or zlib deflate/inflate API exists. app-git uses SHA-256 content ids and an uncompressed JSON-lines object database, so repositories are not byte-compatible with standard Git. |
+| GIT-003 | [BLOCKED_BY_CORE] | app-git / stdlib files | No `fsync`, `fdatasync`, or explicit flush API exists. Object appends and atomic metadata rewrites recover from torn records after a process crash, but a successful call cannot force data to stable storage, so power-loss durability depends on OS writeback policy. |
+| GIT-004 | [BLOCKED_BY_CORE] | app-git / core concurrency | No atomic exclusive-create, file-locking, thread, or async API exists. The cooperative lock records a JSON owner with pid and time, detects stale and unreadable locks, and can reclaim aged leases, but a check-then-rename race remains between two processes. |
+| GIT-005 | [BLOCKED_BY_CORE] | app-git / stdlib files | No binary-safe reader or `stat`/size API exists. Work-tree scanning calls `files.read` and therefore supports UTF-8 text blobs only; binary or invalid-UTF-8 files are reported as errors instead of being preserved byte-for-byte. |
+| GIT-006 | [BLOCKED_BY_CORE] | app-git / CLI exit status | No process-exit or status-code API exists. `run_command` returns `{ok: no, message: ...}` and `main` prints a descriptive `Error: ...`, but the process still exits 0, so automation must inspect stderr or the result record. |
+
+Slice 2 hardening added no new core-language blockers beyond these existing
+file, crypto, concurrency, and exit-status gaps. Repair, durable rewrite
+ordering, validated indexes, tree-depth limits, control-character rejection,
+stale-lock reclamation, and the expanded CLI use only existing Redblue text,
+record, JSON, hashing, time, and file APIs.
+
+One core semantic shaped the implementation: a function in an imported module
+must be defined before it is called directly, so `build_tree`, `atomic_write_text`,
+`index_entry_valid`, the CLI helpers, and `run_command_ex` are ordered before
+their callers.
