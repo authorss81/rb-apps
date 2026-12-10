@@ -6,10 +6,47 @@ Render Markdown files to HTML fragments with a pure-Redblue CommonMark-style par
 
 ```sh
 rb run src/main.rb <file.md>
+rb run src/main.rb render <file.md> [--output <file.html>]
+rb run src/main.rb build --source <dir> --output <dir> [options]
 rb run src/main.rb --help
 ```
 
-The rendered HTML fragment is written to standard output.
+The rendered HTML fragment is written to standard output unless `--output` is
+given. Builds are incremental when caching is enabled.
+
+### Build options
+
+- `--source`, `--input`, `--source-dir`: directory of Markdown files.
+- `--output`, `--out`, `--output-dir`: directory for generated HTML.
+- `--cache` / `--no-cache`: enable or disable the build cache (default on).
+- `--cache-file`: explicit cache path.
+- `--cache-backup` / `--no-cache-backup`: keep a sealed backup (default on).
+- `--lock` / `--no-lock`: hold an advisory build lock.
+- `--lock-file`: explicit lock path.
+- `--prune`: remove outputs whose sources disappeared from the cache.
+- `--flat`: write every output directly into the output directory.
+- `--lenient` / `--strict`: continue past bad sources or abort on them.
+- `--max-bytes`: reject sources larger than the given byte limit.
+
+Options accept both `--name value` and `--name=value`. `--` ends option
+parsing, and a bare positional path still renders a file for compatibility.
+
+### Maintenance commands
+
+```sh
+rb run src/main.rb version
+rb run src/main.rb cache-status|--cache-file <path>
+rb run src/main.rb cache-health|--cache-file <path>
+rb run src/main.rb cache-repair|--cache-file <path>
+rb run src/main.rb cache-quarantine|--cache-file <path>
+rb run src/main.rb clean|--cache-file <path> [--lock-file <path>]
+rb run src/main.rb lock-status|--lock-file <path>
+```
+
+Documents and caches are written through temporary files and atomic renames.
+Cache payloads are sealed with a checksum; corrupt caches can be backed up,
+recovered from `*.bak`, quarantined as `*.corrupt`, or repaired. Locks record a
+PID, session and epoch, and stale locks are reclaimed automatically.
 
 ## Supported syntax
 
@@ -54,5 +91,5 @@ Output:
 Run from this directory:
 
 ```sh
-rb test tests/app-markdown_test.rb
+rb test
 ```

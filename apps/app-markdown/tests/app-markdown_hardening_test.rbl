@@ -1,0 +1,339 @@
+// app-markdown Slice 2 hardening tests.
+//
+// These tests exercise the persistence, cache integrity, recovery, lock and
+// incremental build features added on top of the original renderer. Every
+// filesystem artifact uses a fixed fixture directory and is removed again.
+test "document persistence saves atomically and recovers a missing primary"
+    import AppMarkdown
+    import MarkdownStore
+    set hp_doc to "tests/fixtures/.doc-persist.md"
+    set hp_backup to hp_doc + ".bak"
+    for each hp_candidate in [hp_doc, hp_backup, hp_doc + ".corrupt"]
+        if files.exists(hp_candidate) then
+            files.delete(hp_candidate)
+        end
+    end
+    expect MarkdownStore.load_document(hp_doc).kind to be "missing"
+    expect MarkdownStore.load_document("tests/fixtures").kind to be "io"
+    expect MarkdownStore.save_document(hp_doc, "# Original\n").ok to be yes
+    set hp_loaded to MarkdownStore.load_document(hp_doc)
+    expect hp_loaded.ok to be yes
+    expect hp_loaded.text to be "# Original\n"
+    expect MarkdownStore.hash_format_ok(hp_loaded.hash) to be yes
+    expect MarkdownStore.save_document_checked(hp_doc, "# Wrong\n", "deadbeef").conflict to be yes
+    expect MarkdownStore.save_document_checked(hp_doc, "# Same\n", hp_loaded.hash).ok to be yes
+    expect MarkdownStore.backup_document(hp_doc).ok to be yes
+    expect files.read(hp_backup) to be "# Same\n"
+    files.delete(hp_doc)
+    set hp_recovered to MarkdownStore.load_document_with_recovery(hp_doc)
+    expect hp_recovered.ok to be yes
+    expect hp_recovered.recovered to be yes
+    expect hp_recovered.source to be "backup"
+    expect hp_recovered.text to be "# Same\n"
+    expect files.read(hp_doc) to be "# Same\n"
+    expect MarkdownStore.write_atomic("tests/fixtures/no-such-dir/out.html", "x").ok to be no
+    expect MarkdownStore.write_atomic("tests/fixtures", "x").ok to be no
+    files.write(hp_doc + ".tmp.manual", "leftover")
+    set hp_clean to MarkdownStore.cleanup_temporary_files(hp_doc)
+    expect hp_clean.ok to be yes
+    expect hp_clean.removed >= 1 to be yes
+    for each hp_candidate in [hp_doc, hp_backup]
+        if files.exists(hp_candidate) then
+            files.delete(hp_candidate)
+        end
+    end
+end
+
+test "cache sealing validates payloads and detects tampering"
+    import AppMarkdown
+    import MarkdownStore
+    set hc_cache to {version: 1, entries: [{source: "a.md", fingerprint: "f", source_hash: "h", output: "a.html", output_hash: "o"}]}
+    set hc_sealed to MarkdownStore.cache_seal(hc_cache)
+    expect length(hc_sealed.checksum) to be 64
+    expect MarkdownStore.cache_checksum(hc_sealed) to be hc_sealed.checksum
+    expect MarkdownStore.cache_validate(hc_sealed).ok to be yes
+    expect MarkdownStore.cache_validate(hc_sealed).status to be "ok"
+    set hc_tampered to MarkdownStore.cache_seal(hc_cache)
+    set hc_tampered.entries to []
+    expect MarkdownStore.cache_validate(hc_tampered).ok to be no
+    expect MarkdownStore.cache_validate(hc_tampered).status to be "checksum"
+    expect MarkdownStore.cache_validate(nothing).status to be "invalid"
+    expect MarkdownStore.cache_validate({version: 999, entries: [], checksum: "x"}).status to be "version"
+    expect MarkdownStore.cache_validate({version: 1, entries: [], checksum: 7}).status to be "checksum"
+    set hc_loose to MarkdownStore.cache_seal(hc_cache)
+    set hc_loose.source to "ignored"
+    expect MarkdownStore.cache_validate(hc_loose).ok to be yes
+end
+
+test "cache save backup recovery quarantine repair and health"
+    import AppMarkdown
+    import MarkdownStore
+    set hk_path to "tests/fixtures/.hardening-cache.json"
+    set hk_backup to hk_path + ".bak"
+    set hk_corrupt to hk_path + ".corrupt"
+    for each hk_candidate in [hk_path, hk_backup, hk_corrupt]
+        if files.exists(hk_candidate) then
+            files.delete(hk_candidate)
+        end
+    end
+    expect MarkdownStore.cache_load(hk_path).status to be "missing"
+    set hk_one to {version: 1, entries: [{source: "a.md", fingerprint: "one", source_hash: "s1", output: "a.html", output_hash: "o1"}]}
+    set hk_save_one to MarkdownStore.cache_save_with_backup(hk_path, hk_one)
+    expect hk_save_one.ok to be yes
+    expect files.exists(hk_backup) to be no
+    set hk_two to {version: 1, entries: [{source: "b.md", fingerprint: "two", source_hash: "s2", output: "b.html", output_hash: "o2"}]}
+    expect MarkdownStore.cache_save_with_backup(hk_path, hk_two).ok to be yes
+    expect files.exists(hk_backup) to be yes
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(hk_path).cache, "b.md").fingerprint to be "two"
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(hk_backup).cache, "a.md").fingerprint to be "one"
+    files.write(hk_path, "{broken cache")
+    expect MarkdownStore.cache_load(hk_path).status to be "invalid"
+    set hk_health_bad to MarkdownStore.cache_health(hk_path)
+    expect hk_health_bad.primary_ok to be no
+    expect hk_health_bad.backup_status to be "ok"
+    expect hk_health_bad.recoverable to be yes
+    set hk_recovered to MarkdownStore.cache_load_with_recovery(hk_path)
+    expect hk_recovered.recovered to be yes
+    expect hk_recovered.source to be "backup"
+    expect MarkdownStore.cache_find(hk_recovered.cache, "a.md").fingerprint to be "one"
+    set hk_valid_skip to MarkdownStore.cache_quarantine(hk_backup)
+    expect hk_valid_skip.skipped to be yes
+    set hk_repaired to MarkdownStore.cache_repair(hk_path)
+    expect hk_repaired.ok to be yes
+    expect hk_repaired.repaired to be yes
+    expect hk_repaired.source to be "backup"
+    expect files.exists(hk_corrupt) to be yes
+    expect contains(files.read(hk_corrupt), "{broken cache") to be yes
+    expect MarkdownStore.cache_load(hk_path).status to be "ok"
+    set hk_health_ok to MarkdownStore.cache_health(hk_path)
+    expect hk_health_ok.status to be "ok"
+    expect hk_health_ok.recoverable to be no
+    set hk_again to MarkdownStore.cache_repair(hk_path)
+    expect hk_again.repaired to be no
+    expect contains(hk_again.message, "healthy") to be yes
+    for each hk_candidate in [hk_path, hk_backup, hk_corrupt]
+        if files.exists(hk_candidate) then
+            files.delete(hk_candidate)
+        end
+    end
+end
+
+test "cache recovery treats an empty primary as corrupt and skips bad backups"
+    import AppMarkdown
+    import MarkdownStore
+    set he_path to "tests/fixtures/.empty-cache.json"
+    set he_backup to he_path + ".bak"
+    for each he_candidate in [he_path, he_backup, he_path + ".corrupt"]
+        if files.exists(he_candidate) then
+            files.delete(he_candidate)
+        end
+    end
+    set he_cache to {version: 1, entries: [{source: "a.md", fingerprint: "backup", source_hash: "s", output: "a.html", output_hash: "o"}]}
+    files.write(he_backup, json.stringify(MarkdownStore.cache_seal(he_cache)))
+    files.write(he_path, "")
+    expect MarkdownStore.cache_load(he_path).status to be "empty"
+    expect MarkdownStore.cache_load_with_recovery(he_path).recovered to be yes
+    expect MarkdownStore.cache_load_with_recovery(he_path).source to be "backup"
+    set he_save to MarkdownStore.cache_save_with_backup(he_path, he_cache)
+    expect he_save.ok to be yes
+    expect MarkdownStore.cache_load(he_path).status to be "ok"
+    files.delete(he_backup)
+    set he_lonely to MarkdownStore.cache_load_with_recovery(he_path)
+    expect he_lonely.recovered to be no
+    files.write(he_path, "{broken primary")
+    expect MarkdownStore.cache_repair(he_path).ok to be no
+    expect MarkdownStore.cache_repair("").ok to be no
+    for each he_candidate in [he_path, he_backup, he_path + ".corrupt"]
+        if files.exists(he_candidate) then
+            files.delete(he_candidate)
+        end
+    end
+end
+
+test "advisory locks detect live stale malformed and session ownership"
+    import AppMarkdown
+    import MarkdownStore
+    set hl_lock to "tests/fixtures/.hardening.lock"
+    if files.exists(hl_lock) then
+        files.delete(hl_lock)
+    end
+    set hl_pid to MarkdownStore.current_pid(0)
+    set hl_session to "session-one"
+    set hl_first to MarkdownStore.acquire_lock(hl_lock, hl_pid, hl_session)
+    expect hl_first.ok to be yes
+    expect hl_first.acquired to be yes
+    set hl_status to MarkdownStore.lock_status(hl_lock)
+    expect hl_status.present to be yes
+    expect hl_status.stale to be no
+    expect hl_status.pid to be hl_pid
+    expect MarkdownStore.refresh_lock(hl_lock, hl_pid, "wrong").ok to be no
+    expect MarkdownStore.refresh_lock(hl_lock, hl_pid, hl_session).ok to be yes
+    expect MarkdownStore.release_lock_token(hl_lock, hl_pid + 1, hl_session).ok to be no
+    expect MarkdownStore.release_lock_token(hl_lock, hl_pid, "wrong").ok to be no
+    expect MarkdownStore.release_lock_token(hl_lock, hl_pid, hl_session).ok to be yes
+    expect MarkdownStore.lock_status(hl_lock).present to be no
+    set hl_live to {app: "app-markdown", pid: 1, session: "live", epoch: time.now().seconds}
+    files.write(hl_lock, json.stringify(hl_live) + "\n")
+    expect MarkdownStore.lock_stale(hl_lock) to be no
+    set hl_blocked to MarkdownStore.acquire_lock(hl_lock, hl_pid, "new")
+    expect hl_blocked.ok to be no
+    expect contains(hl_blocked.error, "already") to be yes
+    files.delete(hl_lock)
+    set hl_dead to {app: "app-markdown", pid: 999999, session: "dead", epoch: 1}
+    files.write(hl_lock, json.stringify(hl_dead) + "\n")
+    expect MarkdownStore.lock_stale(hl_lock) to be yes
+    set hl_reclaimed to MarkdownStore.acquire_lock(hl_lock, hl_pid, "reclaimed")
+    expect hl_reclaimed.ok to be yes
+    expect hl_reclaimed.stale to be yes
+    expect MarkdownStore.release_lock_token(hl_lock, hl_pid, "reclaimed").ok to be yes
+    files.write(hl_lock, "{not json")
+    expect MarkdownStore.lock_stale(hl_lock) to be yes
+    expect MarkdownStore.lock_status(hl_lock).stale to be yes
+    set hl_malformed to MarkdownStore.acquire_lock(hl_lock, hl_pid, "malformed")
+    expect hl_malformed.ok to be yes
+    expect MarkdownStore.release_lock_token(hl_lock, hl_pid, "malformed").ok to be yes
+    if files.exists(hl_lock) then
+        files.delete(hl_lock)
+    end
+end
+
+test "incremental build renders skips rebuilds and prunes removed sources"
+    import AppMarkdown
+    import MarkdownStore
+    set hb_source to "tests/fixtures/source"
+    set hb_output to "tests/fixtures/output"
+    set hb_a to hb_source + "/a.md"
+    set hb_b to hb_source + "/b.markdown"
+    set hb_a_out to hb_output + "/a.html"
+    set hb_b_out to hb_output + "/b.html"
+    set hb_cache to hb_output + "/.markdown-cache.json"
+    for each hb_candidate in [hb_a, hb_b, hb_a_out, hb_b_out, hb_cache, hb_cache + ".bak", hb_cache + ".corrupt", hb_cache + ".lock"]
+        if files.exists(hb_candidate) then
+            files.delete(hb_candidate)
+        end
+    end
+    files.write(hb_a, "# A\n\nfirst\n")
+    files.write(hb_b, "# B\n")
+    set hb_first to AppMarkdown.build({source: hb_source, output: hb_output, cache: yes, cache_backup: yes})
+    expect hb_first.ok to be yes
+    expect hb_first.built to be 2
+    expect hb_first.skipped to be 0
+    expect files.read(hb_a_out) to be "<h1>A</h1>\n<p>first</p>"
+    expect files.read(hb_b_out) to be "<h1>B</h1>"
+    expect files.exists(hb_cache) to be yes
+    expect MarkdownStore.cache_health(hb_cache).status to be "ok"
+    set hb_second to AppMarkdown.build({source: hb_source, output: hb_output, cache: yes, cache_backup: yes})
+    expect hb_second.ok to be yes
+    expect hb_second.built to be 0
+    expect hb_second.skipped to be 2
+    files.write(hb_a, "# A2\n")
+    set hb_third to AppMarkdown.build({source: hb_source, output: hb_output, cache: yes, cache_backup: yes})
+    expect hb_third.ok to be yes
+    expect hb_third.built to be 1
+    expect hb_third.skipped to be 1
+    expect files.read(hb_a_out) to be "<h1>A2</h1>"
+    files.delete(hb_b)
+    set hb_pruned to AppMarkdown.build({source: hb_source, output: hb_output, cache: yes, cache_backup: yes, prune: yes})
+    expect hb_pruned.ok to be yes
+    expect hb_pruned.removed to be 1
+    expect hb_pruned.built to be 0
+    expect files.exists(hb_b_out) to be no
+    for each hb_candidate in [hb_a, hb_b, hb_a_out, hb_b_out, hb_cache, hb_cache + ".bak", hb_cache + ".corrupt", hb_cache + ".lock"]
+        if files.exists(hb_candidate) then
+            files.delete(hb_candidate)
+        end
+    end
+end
+
+test "build recovers a corrupt cache from its backup"
+    import AppMarkdown
+    import MarkdownStore
+    set hr_source to "tests/fixtures/source"
+    set hr_output to "tests/fixtures/output"
+    set hr_doc to hr_source + "/recover.md"
+    set hr_out to hr_output + "/recover.html"
+    set hr_cache to hr_output + "/.recover-cache.json"
+    for each hr_candidate in [hr_doc, hr_out, hr_cache, hr_cache + ".bak", hr_cache + ".corrupt"]
+        if files.exists(hr_candidate) then
+            files.delete(hr_candidate)
+        end
+    end
+    files.write(hr_doc, "# Recover\n")
+    expect AppMarkdown.build({source: hr_source, output: hr_output, cache: yes, cache_file: hr_cache}).ok to be yes
+    expect AppMarkdown.build({source: hr_source, output: hr_output, cache: yes, cache_file: hr_cache}).ok to be yes
+    expect files.exists(hr_cache + ".bak") to be yes
+    files.write(hr_cache, "{broken")
+    set hr_recovered to AppMarkdown.build({source: hr_source, output: hr_output, cache: yes, cache_file: hr_cache})
+    expect hr_recovered.ok to be yes
+    expect hr_recovered.cache_status to be "recovered"
+    expect MarkdownStore.cache_load(hr_cache).status to be "ok"
+    for each hr_candidate in [hr_doc, hr_out, hr_cache, hr_cache + ".bak", hr_cache + ".corrupt"]
+        if files.exists(hr_candidate) then
+            files.delete(hr_candidate)
+        end
+    end
+end
+
+test "lenient build continues after an unreadable source and strict build stops"
+    import AppMarkdown
+    set hn_source to "tests/fixtures/bad-source"
+    set hn_output to "tests/fixtures/output"
+    set hn_good to hn_source + "/good.md"
+    set hn_good_out to hn_output + "/good.html"
+    set hn_cache to hn_output + "/.bad-cache.json"
+    for each hn_candidate in [hn_good, hn_good_out, hn_cache, hn_cache + ".bak"]
+        if files.exists(hn_candidate) then
+            files.delete(hn_candidate)
+        end
+    end
+    files.write(hn_good, "# Good\n")
+    set hn_strict to AppMarkdown.build({source: hn_source, output: hn_output, cache: no, lenient: no})
+    expect hn_strict.ok to be no
+    expect files.exists(hn_good_out) to be no
+    set hn_lenient to AppMarkdown.build({source: hn_source, output: hn_output, cache: no, lenient: yes})
+    expect hn_lenient.ok to be yes
+    expect hn_lenient.built to be 1
+    expect length(hn_lenient.errors) to be 1
+    expect files.exists(hn_good_out) to be yes
+    for each hn_candidate in [hn_good, hn_good_out, hn_cache, hn_cache + ".bak"]
+        if files.exists(hn_candidate) then
+            files.delete(hn_candidate)
+        end
+    end
+end
+
+test "locked build rejects a live owner and reclaims a stale owner"
+    import AppMarkdown
+    import MarkdownStore
+    set hg_source to "tests/fixtures/source"
+    set hg_output to "tests/fixtures/output"
+    set hg_doc to hg_source + "/locked.md"
+    set hg_out to hg_output + "/locked.html"
+    set hg_cache to hg_output + "/.locked-cache.json"
+    set hg_lock to hg_cache + ".lock"
+    for each hg_candidate in [hg_doc, hg_out, hg_cache, hg_cache + ".bak", hg_lock]
+        if files.exists(hg_candidate) then
+            files.delete(hg_candidate)
+        end
+    end
+    files.write(hg_doc, "# Locked\n")
+    set hg_live to {app: "app-markdown", pid: 1, session: "live", epoch: time.now().seconds}
+    files.write(hg_lock, json.stringify(hg_live) + "\n")
+    set hg_blocked to AppMarkdown.build({source: hg_source, output: hg_output, cache: yes, cache_file: hg_cache, lock: yes})
+    expect hg_blocked.ok to be no
+    expect contains(hg_blocked.message, "already") to be yes
+    expect files.exists(hg_out) to be no
+    files.delete(hg_lock)
+    set hg_dead to {app: "app-markdown", pid: 999999, session: "dead", epoch: 1}
+    files.write(hg_lock, json.stringify(hg_dead) + "\n")
+    set hg_reclaimed to AppMarkdown.build({source: hg_source, output: hg_output, cache: yes, cache_file: hg_cache, lock: yes})
+    expect hg_reclaimed.ok to be yes
+    expect hg_reclaimed.lock_stale to be yes
+    expect files.exists(hg_out) to be yes
+    expect files.exists(hg_lock) to be no
+    for each hg_candidate in [hg_doc, hg_out, hg_cache, hg_cache + ".bak", hg_lock]
+        if files.exists(hg_candidate) then
+            files.delete(hg_candidate)
+        end
+    end
+end

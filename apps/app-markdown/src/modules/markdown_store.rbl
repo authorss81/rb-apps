@@ -1,0 +1,1061 @@
+// Shared persistence, integrity, recovery and advisory-lock helpers for
+// app-markdown. The module is deliberately independent of the parser so it can
+// be reused by the CLI, the build pipeline and the deterministic test suite.
+//
+// All file writes go through a unique temporary file and an atomic rename. The
+// incremental cache is JSON, versioned, and sealed with a SHA-256 checksum so a
+// truncated or edited cache is ignored instead of crashing a build.
+module MarkdownStore
+
+    constant APP_NAME to "app-markdown"
+    constant STORE_VERSION to "0.2.0"
+    constant CACHE_VERSION to 1
+    constant CACHE_FILE to ".markdown-cache.json"
+    constant CACHE_BACKUP_SUFFIX to ".bak"
+    constant CACHE_CORRUPT_SUFFIX to ".corrupt"
+    constant LOCK_SUFFIX to ".lock"
+    constant BACKUP_SUFFIX to ".bak"
+    constant CORRUPT_SUFFIX to ".corrupt"
+    constant LOCK_STALE_SECONDS to 300
+    constant MAX_DOCUMENT_BYTES to 16777216
+    constant MAX_LOCK_BYTES to 65536
+
+    // ---- Small value and file helpers -------------------------------------
+    to blank(msbl_value)
+        if is_text(msbl_value) is no then
+            give back yes
+        end
+        give back trim(msbl_value) is ""
+    end
+
+    to number_or_nothing(msno_value)
+        if is_number(msno_value) then
+            give back msno_value
+        end
+        if is_text(msno_value) is no then
+            give back nothing
+        end
+        try
+            give back to_number(trim(msno_value))
+        catch msno_error
+            give back nothing
+        end
+    end
+
+    to read_status(msrs_path)
+        try
+            give back {ok: yes, text: files.read(msrs_path), error: ""}
+        catch msrs_error
+            give back {ok: no, text: "", error: to_text(msrs_error)}
+        end
+    end
+
+    to text_size(msts_value)
+        if is_text(msts_value) is no then
+            give back 0
+        end
+        give back length(bytes.from_text(msts_value))
+    end
+
+    to path_is_special(msps_path)
+        if is_text(msps_path) is no then
+            give back no
+        end
+        set msps_resolved to msps_path
+        try
+            set msps_resolved to to_text(path.resolve(msps_path))
+        catch msps_error
+            set msps_resolved to to_text(path.normalize(msps_path))
+        end
+        if msps_resolved is "/dev" or starts_with(msps_resolved, "/dev/") then
+            give back yes
+        end
+        if msps_resolved is "/proc" or starts_with(msps_resolved, "/proc/") then
+            give back yes
+        end
+        if msps_resolved is "/sys" or starts_with(msps_resolved, "/sys/") then
+            give back yes
+        end
+        give back no
+    end
+
+    to path_is_directory(mspd_path)
+        if is_text(mspd_path) is no then
+            give back no
+        end
+        if files.exists(mspd_path) is no then
+            give back no
+        end
+        try
+            path.list(mspd_path)
+            give back yes
+        catch mspd_error
+            give back no
+        end
+    end
+
+    to read_bounded(msrb_path, msrb_limit)
+        set msrb_result to MarkdownStore.read_status(msrb_path)
+        if msrb_result.ok is no then
+            give back msrb_result
+        end
+        if MarkdownStore.text_size(msrb_result.text) > msrb_limit then
+            give back {ok: no, text: "", error: "file is too large (limit " + to_text(msrb_limit) + " bytes)"}
+        end
+        give back msrb_result
+    end
+
+    to read_regular(msrr_path, msrr_limit)
+        if MarkdownStore.path_is_special(msrr_path) is yes then
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        if MarkdownStore.path_is_directory(msrr_path) is yes then
+            give back {ok: no, text: "", error: "path is a directory"}
+        end
+        give back MarkdownStore.read_bounded(msrr_path, msrr_limit)
+    end
+
+    to current_pid(mscp_value)
+        set mscp_status to MarkdownStore.read_status("/proc/self/stat")
+        if mscp_status.ok is yes then
+            set mscp_words to []
+            for each mscp_word in text.split(mscp_status.text, " ")
+                if mscp_word is not "" then
+                    set mscp_words to push(mscp_words, mscp_word)
+                end
+            end
+            if length(mscp_words) > 0 then
+                set mscp_number to MarkdownStore.number_or_nothing(mscp_words[0])
+                if mscp_number is not nothing then
+                    if mscp_number > 0 then
+                        give back floor(mscp_number)
+                    end
+                end
+            end
+        end
+        give back 0
+    end
+
+    to pid_alive(mspa_value)
+        set mspa_number to MarkdownStore.number_or_nothing(mspa_value)
+        if mspa_number is nothing then
+            give back no
+        end
+        if mspa_number <= 0 then
+            give back no
+        end
+        give back files.exists("/proc/" + to_text(floor(mspa_number)))
+    end
+
+    to unique_path(msup_path, msup_suffix)
+        set msup_now to time.now()
+        set msup_base to msup_path + msup_suffix + "." + to_text(MarkdownStore.current_pid(0)) + "." + to_text(msup_now.seconds) + "." + to_text(msup_now.nanoseconds)
+        set msup_candidate to msup_base
+        set msup_attempt to 0
+        while files.exists(msup_candidate) and msup_attempt < 100
+            set msup_attempt to msup_attempt + 1
+            set msup_candidate to msup_base + "-" + to_text(msup_attempt)
+        end
+        if files.exists(msup_candidate) then
+            give back nothing
+        end
+        give back msup_candidate
+    end
+
+    to remove_quiet(msrq_path)
+        if is_text(msrq_path) is no then
+            give back nothing
+        end
+        if trim(msrq_path) is "" then
+            give back nothing
+        end
+        if files.exists(msrq_path) is no then
+            give back nothing
+        end
+        try
+            files.delete(msrq_path)
+        catch msrq_error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to write_atomic(mswa_path, mswa_content)
+        if MarkdownStore.blank(mswa_path) then
+            give back {ok: no, path: "", error: "no output path given"}
+        end
+        if MarkdownStore.path_is_directory(mswa_path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + mswa_path + ": path is a directory"}
+        end
+        if MarkdownStore.path_is_special(mswa_path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + mswa_path + ": path is not a regular file"}
+        end
+        set mswa_parent to nothing
+        try
+            set mswa_parent to path.parent(mswa_path)
+        catch mswa_error
+            set mswa_parent to nothing
+        end
+        if mswa_parent is not nothing then
+            if to_text(mswa_parent) is not "" and files.exists(to_text(mswa_parent)) is no then
+                give back {ok: no, path: "", error: "output directory does not exist: " + to_text(mswa_parent)}
+            end
+        end
+        set mswa_temporary to MarkdownStore.unique_path(mswa_path, ".tmp")
+        if mswa_temporary is nothing then
+            give back {ok: no, path: "", error: "cannot write " + mswa_path + ": no unique temporary path available"}
+        end
+        try
+            files.write(mswa_temporary, mswa_content)
+            try
+                files.rename(mswa_temporary, mswa_path)
+            catch mswa_rename_error
+                files.write(mswa_path, mswa_content)
+                MarkdownStore.remove_quiet(mswa_temporary)
+            end
+        catch mswa_write_error
+            MarkdownStore.remove_quiet(mswa_temporary)
+            give back {ok: no, path: "", error: "cannot write " + mswa_path + ": " + to_text(mswa_write_error)}
+        end
+        give back {ok: yes, path: mswa_path, error: ""}
+    end
+
+    // ---- Hashing and canonical values -------------------------------------
+    to hash_text(mshh_value)
+        give back hash_sha256(to_text(mshh_value))
+    end
+
+    to hash_format_ok(mshf_value)
+        if is_text(mshf_value) is no then
+            give back no
+        end
+        if length(mshf_value) is not 64 then
+            give back no
+        end
+        set mshf_index to 0
+        while mshf_index < length(mshf_value)
+            if text.index_of("0123456789abcdef", text.slice(mshf_value, mshf_index, 1)) is nothing then
+                give back no
+            end
+            set mshf_index to mshf_index + 1
+        end
+        give back yes
+    end
+
+    to field_get(msfg_value, msfg_name)
+        if is_record(msfg_value) is no then
+            give back {found: no, value: nothing}
+        end
+        for each msfg_key in keys(msfg_value)
+            if msfg_key is msfg_name then
+                give back {found: yes, value: collections.field(msfg_value, msfg_name)}
+            end
+        end
+        give back {found: no, value: nothing}
+    end
+
+    to canonical_value(mscv_value)
+        set mscv_type to type_of(mscv_value)
+        if mscv_type is "text" then
+            give back mscv_value
+        end
+        if mscv_type is "number" then
+            give back to_text(mscv_value)
+        end
+        if mscv_type is "yes/no" then
+            if mscv_value is yes then
+                give back "true"
+            end
+            give back "false"
+        end
+        if mscv_type is "nothing" then
+            give back "null"
+        end
+        if is_list(mscv_value) then
+            set mscv_parts to []
+            for each mscv_item in mscv_value
+                set mscv_parts to push(mscv_parts, MarkdownStore.canonical_value(mscv_item))
+            end
+            give back "[" + join(mscv_parts, ",") + "]"
+        end
+        if is_record(mscv_value) then
+            set mscv_keys to sort(keys(mscv_value))
+            set mscv_parts to []
+            for each mscv_key in mscv_keys
+                set mscv_parts to push(mscv_parts, to_text(mscv_key) + "=" + MarkdownStore.canonical_value(collections.field(mscv_value, mscv_key)))
+            end
+            give back "{" + join(mscv_parts, ";") + "}"
+        end
+        give back to_text(mscv_value)
+    end
+
+    // ---- Document persistence ---------------------------------------------
+    to document_hash(msdh_value)
+        give back MarkdownStore.hash_text(msdh_value)
+    end
+
+    to load_document(msld_path)
+        if MarkdownStore.blank(msld_path) then
+            give back {ok: no, kind: "missing", text: "", hash: "", error: "no document path given"}
+        end
+        if files.exists(msld_path) is no then
+            give back {ok: no, kind: "missing", text: "", hash: "", error: "document not found: " + msld_path}
+        end
+        if MarkdownStore.path_is_directory(msld_path) is yes then
+            give back {ok: no, kind: "io", text: "", hash: "", error: "cannot read document: path is a directory"}
+        end
+        if MarkdownStore.path_is_special(msld_path) is yes then
+            give back {ok: no, kind: "io", text: "", hash: "", error: "cannot read document: path is not a regular file"}
+        end
+        set msld_read to MarkdownStore.read_bounded(msld_path, MAX_DOCUMENT_BYTES)
+        if msld_read.ok is no then
+            give back {ok: no, kind: "io", text: "", hash: "", error: "cannot read document: " + msld_read.error}
+        end
+        give back {ok: yes, kind: "", text: msld_read.text, hash: MarkdownStore.document_hash(msld_read.text), error: ""}
+    end
+
+    to read_document_hash(msrdh_path)
+        set msrdh_loaded to MarkdownStore.load_document(msrdh_path)
+        if msrdh_loaded.ok is no then
+            give back {ok: no, hash: "", error: msrdh_loaded.error}
+        end
+        give back {ok: yes, hash: msrdh_loaded.hash, error: ""}
+    end
+
+    to save_document(mssd_path, mssd_content)
+        if is_text(mssd_content) is no then
+            give back {ok: no, path: "", error: "cannot save document: content is not text"}
+        end
+        set mssd_written to MarkdownStore.write_atomic(mssd_path, mssd_content)
+        if mssd_written.ok is no then
+            give back {ok: no, path: "", error: "cannot save document: " + mssd_written.error}
+        end
+        give back {ok: yes, path: mssd_path, error: ""}
+    end
+
+    to save_document_checked(mssdc_path, mssdc_content, mssdc_expected_hash)
+        if mssdc_expected_hash is nothing or MarkdownStore.blank(to_text(mssdc_expected_hash)) then
+            give back MarkdownStore.save_document(mssdc_path, mssdc_content)
+        end
+        set mssdc_current to MarkdownStore.read_document_hash(mssdc_path)
+        if mssdc_current.ok is no then
+            give back {ok: no, path: "", conflict: yes, error: "cannot save document: " + mssdc_current.error}
+        end
+        if mssdc_current.hash is not mssdc_expected_hash then
+            give back {ok: no, path: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
+        end
+        set mssdc_saved to MarkdownStore.save_document(mssdc_path, mssdc_content)
+        if mssdc_saved.ok is no then
+            give back {ok: no, path: "", conflict: no, error: mssdc_saved.error}
+        end
+        give back {ok: yes, path: mssdc_saved.path, conflict: no, error: ""}
+    end
+
+    to backup_document(msbd_path)
+        if MarkdownStore.blank(msbd_path) then
+            give back {ok: no, path: "", error: "no document path given"}
+        end
+        if files.exists(msbd_path) is no then
+            give back {ok: yes, path: "", error: ""}
+        end
+        if MarkdownStore.path_is_directory(msbd_path) is yes then
+            give back {ok: no, path: "", error: "cannot back up document: path is a directory"}
+        end
+        if MarkdownStore.path_is_special(msbd_path) is yes then
+            give back {ok: no, path: "", error: "cannot back up document: path is not a regular file"}
+        end
+        set msbd_read to MarkdownStore.read_regular(msbd_path, MAX_DOCUMENT_BYTES)
+        if msbd_read.ok is no then
+            give back {ok: no, path: "", error: "cannot back up document: " + msbd_read.error}
+        end
+        set msbd_destination to msbd_path + BACKUP_SUFFIX
+        set msbd_written to MarkdownStore.write_atomic(msbd_destination, msbd_read.text)
+        if msbd_written.ok is no then
+            give back {ok: no, path: "", error: msbd_written.error}
+        end
+        give back {ok: yes, path: msbd_destination, error: ""}
+    end
+
+    to save_document_with_backup(mssdb_path, mssdb_content)
+        set mssdb_backup to MarkdownStore.backup_document(mssdb_path)
+        if mssdb_backup.ok is no then
+            give back {ok: no, path: "", backup: "", error: mssdb_backup.error}
+        end
+        set mssdb_saved to MarkdownStore.save_document(mssdb_path, mssdb_content)
+        if mssdb_saved.ok is no then
+            give back {ok: no, path: "", backup: mssdb_backup.path, error: mssdb_saved.error}
+        end
+        give back {ok: yes, path: mssdb_path, backup: mssdb_backup.path, error: ""}
+    end
+
+    to quarantine_file(msqf_path, msqf_suffix)
+        if MarkdownStore.blank(msqf_path) then
+            give back ""
+        end
+        if files.exists(msqf_path) is no then
+            give back ""
+        end
+        if MarkdownStore.path_is_directory(msqf_path) is yes then
+            give back ""
+        end
+        if MarkdownStore.path_is_special(msqf_path) is yes then
+            give back ""
+        end
+        set msqf_destination to MarkdownStore.unique_path(msqf_path, msqf_suffix)
+        if msqf_destination is nothing then
+            give back ""
+        end
+        try
+            files.rename(msqf_path, msqf_destination)
+        catch msqf_error
+            give back ""
+        end
+        give back msqf_destination
+    end
+
+    to document_kind_recoverable(mskr_kind)
+        if mskr_kind is "missing" or mskr_kind is "too_large" or mskr_kind is "io" then
+            give back yes
+        end
+        give back no
+    end
+
+    to load_document_with_recovery(msldr_path)
+        set msldr_primary to MarkdownStore.load_document(msldr_path)
+        set msldr_backup_path to msldr_path + BACKUP_SUFFIX
+        if msldr_primary.ok is yes then
+            give back {ok: yes, kind: "", text: msldr_primary.text, hash: msldr_primary.hash, recovered: no, source: "primary", quarantine: "", backup: msldr_backup_path, error: ""}
+        end
+        if MarkdownStore.document_kind_recoverable(msldr_primary.kind) is no then
+            give back {ok: no, kind: msldr_primary.kind, text: "", hash: "", recovered: no, source: "", quarantine: "", backup: msldr_backup_path, error: msldr_primary.error}
+        end
+        set msldr_quarantine to ""
+        if files.exists(msldr_path) is yes then
+            if MarkdownStore.path_is_directory(msldr_path) is yes then
+                give back {ok: no, kind: msldr_primary.kind, text: "", hash: "", recovered: no, source: "", quarantine: "", backup: msldr_backup_path, error: msldr_primary.error}
+            end
+            set msldr_quarantine to MarkdownStore.quarantine_file(msldr_path, CORRUPT_SUFFIX)
+            if msldr_quarantine is "" then
+                give back {ok: no, kind: msldr_primary.kind, text: "", hash: "", recovered: no, source: "", quarantine: "", backup: msldr_backup_path, error: msldr_primary.error + " (cannot quarantine the unreadable document)"}
+            end
+        end
+        set msldr_backup to MarkdownStore.load_document(msldr_backup_path)
+        if msldr_backup.ok is no then
+            give back {ok: no, kind: msldr_primary.kind, text: "", hash: "", recovered: no, source: "", quarantine: msldr_quarantine, backup: msldr_backup_path, error: msldr_primary.error}
+        end
+        set msldr_restored to MarkdownStore.save_document(msldr_path, msldr_backup.text)
+        if msldr_restored.ok is no then
+            give back {ok: no, kind: msldr_primary.kind, text: "", hash: "", recovered: no, source: "backup", quarantine: msldr_quarantine, backup: msldr_backup_path, error: "recovered a backup but cannot restore the document: " + msldr_restored.error}
+        end
+        give back {ok: yes, kind: "", text: msldr_backup.text, hash: msldr_backup.hash, recovered: yes, source: "backup", quarantine: msldr_quarantine, backup: msldr_backup_path, error: msldr_primary.error}
+    end
+
+    // ---- Incremental cache ------------------------------------------------
+    to empty_cache(msec_value)
+        give back {version: CACHE_VERSION, entries: []}
+    end
+
+    to cache_entry_valid(msce_entry)
+        if is_record(msce_entry) is no then
+            give back no
+        end
+        set msce_source to MarkdownStore.field_get(msce_entry, "source")
+        set msce_fingerprint to MarkdownStore.field_get(msce_entry, "fingerprint")
+        set msce_source_hash to MarkdownStore.field_get(msce_entry, "source_hash")
+        set msce_output to MarkdownStore.field_get(msce_entry, "output")
+        set msce_output_hash to MarkdownStore.field_get(msce_entry, "output_hash")
+        if msce_source.found is no or is_text(msce_source.value) is no or msce_source.value is "" then
+            give back no
+        end
+        if msce_fingerprint.found is no or is_text(msce_fingerprint.value) is no then
+            give back no
+        end
+        if msce_source_hash.found is no or is_text(msce_source_hash.value) is no then
+            give back no
+        end
+        if msce_output.found is no or is_text(msce_output.value) is no then
+            give back no
+        end
+        if msce_output_hash.found is no or is_text(msce_output_hash.value) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to cache_normalize(msnc_entries)
+        set msnc_out to []
+        if is_list(msnc_entries) is no then
+            give back msnc_out
+        end
+        for each msnc_entry in msnc_entries
+            if MarkdownStore.cache_entry_valid(msnc_entry) is yes then
+                set msnc_out to MarkdownStore.cache_put(msnc_out, msnc_entry)
+            end
+        end
+        give back msnc_out
+    end
+
+    to cache_find(mscf_cache, mscf_source)
+        if is_record(mscf_cache) is no then
+            give back nothing
+        end
+        set mscf_field to MarkdownStore.field_get(mscf_cache, "entries")
+        if mscf_field.found is no or is_list(mscf_field.value) is no then
+            give back nothing
+        end
+        for each mscf_entry in mscf_field.value
+            if is_record(mscf_entry) is yes and MarkdownStore.field_get(mscf_entry, "source").value is mscf_source then
+                give back mscf_entry
+            end
+        end
+        give back nothing
+    end
+
+    to cache_put(mscp_entries, mscp_entry)
+        set mscp_out to []
+        set mscp_found to no
+        for each mscp_item in mscp_entries
+            if mscp_item.source is mscp_entry.source then
+                if mscp_found is no then
+                    set mscp_out to push(mscp_out, mscp_entry)
+                    set mscp_found to yes
+                end
+            else
+                set mscp_out to push(mscp_out, mscp_item)
+            end
+        end
+        if mscp_found is no then
+            set mscp_out to push(mscp_out, mscp_entry)
+        end
+        give back mscp_out
+    end
+
+    to cache_remove(mscr_entries, mscr_source)
+        set mscr_out to []
+        for each mscr_item in mscr_entries
+            if mscr_item.source is not mscr_source then
+                set mscr_out to push(mscr_out, mscr_item)
+            end
+        end
+        give back mscr_out
+    end
+
+    to cache_checksum(mscc_cache)
+        set mscc_payload to {version: CACHE_VERSION, entries: MarkdownStore.field_get(mscc_cache, "entries").value}
+        if is_list(mscc_payload.entries) is no then
+            set mscc_payload.entries to []
+        end
+        give back MarkdownStore.hash_text(MarkdownStore.canonical_value(mscc_payload))
+    end
+
+    to cache_seal(mscsl_cache)
+        set mscsl_out to MarkdownStore.empty_cache(nothing)
+        set mscsl_entries to MarkdownStore.field_get(mscsl_cache, "entries")
+        if mscsl_entries.found is yes and is_list(mscsl_entries.value) is yes then
+            set mscsl_out.entries to mscsl_entries.value
+        end
+        set mscsl_out.checksum to MarkdownStore.cache_checksum(mscsl_out)
+        give back mscsl_out
+    end
+
+    to cache_validate(mscva_cache)
+        if is_record(mscva_cache) is no then
+            give back {ok: no, status: "invalid", message: "Cache is not an object."}
+        end
+        set mscva_version to MarkdownStore.field_get(mscva_cache, "version")
+        if mscva_version.found is no or mscva_version.value is not CACHE_VERSION then
+            give back {ok: no, status: "version", message: "Cache version mismatch."}
+        end
+        set mscva_checksum to MarkdownStore.field_get(mscva_cache, "checksum")
+        if mscva_checksum.found is yes then
+            if is_text(mscva_checksum.value) is no then
+                give back {ok: no, status: "checksum", message: "Cache checksum is malformed."}
+            end
+            if mscva_checksum.value is not MarkdownStore.cache_checksum(mscva_cache) then
+                give back {ok: no, status: "checksum", message: "Cache checksum does not match."}
+            end
+        end
+        give back {ok: yes, status: "ok", message: ""}
+    end
+
+    to cache_load(mscl_path)
+        set mscl_empty to MarkdownStore.empty_cache(nothing)
+        if files.exists(mscl_path) is no then
+            give back {ok: yes, cache: mscl_empty, message: "", status: "missing"}
+        end
+        set mscl_read to MarkdownStore.read_status(mscl_path)
+        if mscl_read.ok is no then
+            give back {ok: yes, cache: mscl_empty, message: "Cannot read cache: " + mscl_read.error, status: "invalid"}
+        end
+        if trim(mscl_read.text) is "" then
+            give back {ok: yes, cache: mscl_empty, message: "", status: "empty"}
+        end
+        set mscl_parsed to nothing
+        try
+            set mscl_parsed to json.parse(mscl_read.text)
+        catch mscl_error
+            give back {ok: yes, cache: mscl_empty, message: "Ignoring invalid cache: " + to_text(mscl_error), status: "invalid"}
+        end
+        if is_record(mscl_parsed) is no then
+            give back {ok: yes, cache: mscl_empty, message: "Ignoring cache with unexpected shape.", status: "invalid"}
+        end
+        set mscl_version to MarkdownStore.field_get(mscl_parsed, "version")
+        if mscl_version.found is no or mscl_version.value is not CACHE_VERSION then
+            give back {ok: yes, cache: mscl_empty, message: "Ignoring cache from another version.", status: "version"}
+        end
+        set mscl_checksum to MarkdownStore.field_get(mscl_parsed, "checksum")
+        if mscl_checksum.found is yes then
+            if is_text(mscl_checksum.value) is no then
+                give back {ok: yes, cache: mscl_empty, message: "Ignoring cache with a malformed checksum.", status: "checksum"}
+            end
+            if mscl_checksum.value is not MarkdownStore.cache_checksum(mscl_parsed) then
+                give back {ok: yes, cache: mscl_empty, message: "Ignoring cache with a mismatched checksum.", status: "checksum"}
+            end
+        end
+        set mscl_entries to MarkdownStore.field_get(mscl_parsed, "entries")
+        set mscl_raw to []
+        if mscl_entries.found is yes and is_list(mscl_entries.value) is yes then
+            set mscl_raw to mscl_entries.value
+        end
+        set mscl_cache to MarkdownStore.empty_cache(nothing)
+        set mscl_cache.entries to MarkdownStore.cache_normalize(mscl_raw)
+        if length(mscl_raw) > length(mscl_cache.entries) then
+            give back {ok: yes, cache: mscl_cache, message: "Ignored " + to_text(length(mscl_raw) - length(mscl_cache.entries)) + " invalid cache record(s).", status: "ok"}
+        end
+        give back {ok: yes, cache: mscl_cache, message: "", status: "ok"}
+    end
+
+    to cache_save(mscs_path, mscs_cache)
+        set mscs_body to json.stringify(mscs_cache)
+        set mscs_written to MarkdownStore.write_atomic(mscs_path, mscs_body)
+        if mscs_written.ok is no then
+            give back {ok: no, message: "Cannot write cache " + mscs_path + ": " + mscs_written.error}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to cache_backup_path(mscbp_path)
+        give back to_text(mscbp_path) + CACHE_BACKUP_SUFFIX
+    end
+
+    to cache_load_with_recovery(msclr_path)
+        set msclr_primary to MarkdownStore.cache_load(msclr_path)
+        set msclr_backup_path to MarkdownStore.cache_backup_path(msclr_path)
+        if msclr_primary.status is "missing" or msclr_primary.status is "ok" then
+            give back {ok: yes, cache: msclr_primary.cache, recovered: no, source: "primary", backup: msclr_backup_path, quarantine: "", message: msclr_primary.message, status: msclr_primary.status}
+        end
+        set msclr_backup to MarkdownStore.cache_load(msclr_backup_path)
+        if msclr_backup.status is "ok" then
+            give back {ok: yes, cache: msclr_backup.cache, recovered: yes, source: "backup", backup: msclr_backup_path, quarantine: "", message: "Recovered cache from backup.", status: "recovered"}
+        end
+        give back {ok: yes, cache: msclr_primary.cache, recovered: no, source: "primary", backup: msclr_backup_path, quarantine: "", message: msclr_primary.message, status: msclr_primary.status}
+    end
+
+    to cache_health(msch_path)
+        set msch_primary to MarkdownStore.cache_load(msch_path)
+        set msch_backup_path to MarkdownStore.cache_backup_path(msch_path)
+        set msch_backup to MarkdownStore.cache_load(msch_backup_path)
+        set msch_recoverable to no
+        if msch_primary.status is not "ok" and msch_primary.status is not "missing" and msch_backup.status is "ok" then
+            set msch_recoverable to yes
+        end
+        set msch_primary_ok to no
+        if msch_primary.status is "ok" then
+            set msch_primary_ok to yes
+        end
+        give back {ok: yes, path: msch_path, status: msch_primary.status, primary_ok: msch_primary_ok, entries: length(msch_primary.cache.entries), message: msch_primary.message, backup_path: msch_backup_path, backup_exists: files.exists(msch_backup_path), backup_status: msch_backup.status, backup_entries: length(msch_backup.cache.entries), recoverable: msch_recoverable}
+    end
+
+    to cache_quarantine(mscq_path)
+        if trim(to_text(mscq_path)) is "" then
+            give back {ok: no, skipped: yes, path: "", status: "missing", message: "No cache path given."}
+        end
+        if files.exists(mscq_path) is no then
+            give back {ok: yes, skipped: yes, path: "", status: "missing", message: "No cache to quarantine."}
+        end
+        set mscq_loaded to MarkdownStore.cache_load(mscq_path)
+        if mscq_loaded.status is "ok" then
+            give back {ok: yes, skipped: yes, path: "", status: "ok", message: "Cache is valid; nothing to quarantine."}
+        end
+        set mscq_read to MarkdownStore.read_status(mscq_path)
+        if mscq_read.ok is no then
+            give back {ok: no, skipped: no, path: "", status: mscq_loaded.status, message: "Cannot read cache for quarantine: " + mscq_read.error}
+        end
+        set mscq_target to mscq_path + CACHE_CORRUPT_SUFFIX
+        set mscq_written to MarkdownStore.write_atomic(mscq_target, mscq_read.text)
+        if mscq_written.ok is no then
+            give back {ok: no, skipped: no, path: mscq_target, status: mscq_loaded.status, message: mscq_written.error}
+        end
+        give back {ok: yes, skipped: no, path: mscq_target, status: mscq_loaded.status, message: "Quarantined cache at " + mscq_target + "."}
+    end
+
+    to cache_repair(mscrp_path)
+        set mscrp_text to trim(to_text(mscrp_path))
+        if mscrp_text is "" then
+            give back {ok: no, repaired: no, quarantined: "", path: "", source: "", entries: 0, message: "No cache path given."}
+        end
+        set mscrp_primary to MarkdownStore.cache_load(mscrp_text)
+        if mscrp_primary.status is "ok" then
+            give back {ok: yes, repaired: no, quarantined: "", path: mscrp_text, source: "primary", entries: length(mscrp_primary.cache.entries), message: "Cache is healthy; nothing to repair."}
+        end
+        if mscrp_primary.status is "missing" then
+            give back {ok: yes, repaired: no, quarantined: "", path: mscrp_text, source: "primary", entries: 0, message: "No cache to repair."}
+        end
+        set mscrp_recovered to MarkdownStore.cache_load_with_recovery(mscrp_text)
+        if mscrp_recovered.recovered is no then
+            give back {ok: no, repaired: no, quarantined: "", path: mscrp_text, source: mscrp_recovered.source, entries: 0, message: "Cannot repair cache: " + mscrp_recovered.message}
+        end
+        set mscrp_quarantine to MarkdownStore.cache_quarantine(mscrp_text)
+        if mscrp_quarantine.ok is no then
+            give back {ok: no, repaired: no, quarantined: "", path: mscrp_text, source: mscrp_recovered.source, entries: length(mscrp_recovered.cache.entries), message: mscrp_quarantine.message}
+        end
+        set mscrp_sealed to MarkdownStore.cache_seal(mscrp_recovered.cache)
+        set mscrp_saved to MarkdownStore.cache_save(mscrp_text, mscrp_sealed)
+        if mscrp_saved.ok is no then
+            give back {ok: no, repaired: no, quarantined: mscrp_quarantine.path, path: mscrp_text, source: mscrp_recovered.source, entries: length(mscrp_recovered.cache.entries), message: mscrp_saved.message}
+        end
+        give back {ok: yes, repaired: yes, quarantined: mscrp_quarantine.path, path: mscrp_text, source: mscrp_recovered.source, entries: length(mscrp_recovered.cache.entries), message: "Repaired cache from " + mscrp_recovered.source + "."}
+    end
+
+    to cache_backup(mscb_path)
+        if files.exists(mscb_path) is no then
+            give back {ok: yes, path: MarkdownStore.cache_backup_path(mscb_path), message: ""}
+        end
+        set mscb_existing to MarkdownStore.cache_load(mscb_path)
+        if mscb_existing.status is not "ok" then
+            give back {ok: yes, path: MarkdownStore.cache_backup_path(mscb_path), message: "Skipped backup of unreadable cache."}
+        end
+        set mscb_read to MarkdownStore.read_status(mscb_path)
+        if mscb_read.ok is no then
+            give back {ok: no, path: MarkdownStore.cache_backup_path(mscb_path), message: "Cannot read cache for backup: " + mscb_read.error}
+        end
+        set mscb_written to MarkdownStore.write_atomic(MarkdownStore.cache_backup_path(mscb_path), mscb_read.text)
+        if mscb_written.ok is no then
+            give back {ok: no, path: MarkdownStore.cache_backup_path(mscb_path), message: mscb_written.error}
+        end
+        give back {ok: yes, path: MarkdownStore.cache_backup_path(mscb_path), message: ""}
+    end
+
+    to cache_save_with_backup(mscsb_path, mscsb_cache)
+        set mscsb_backup to MarkdownStore.cache_backup(mscsb_path)
+        set mscsb_sealed to MarkdownStore.cache_seal(mscsb_cache)
+        set mscsb_saved to MarkdownStore.cache_save(mscsb_path, mscsb_sealed)
+        if mscsb_saved.ok is no then
+            give back {ok: no, message: mscsb_saved.message, backup: mscsb_backup.path, backup_ok: mscsb_backup.ok, backup_message: mscsb_backup.message}
+        end
+        if mscsb_backup.ok is no then
+            give back {ok: yes, message: mscsb_backup.message, backup: mscsb_backup.path, backup_ok: no, backup_message: mscsb_backup.message}
+        end
+        give back {ok: yes, message: "", backup: mscsb_backup.path, backup_ok: yes, backup_message: mscsb_backup.message}
+    end
+
+    // ---- Path containment -------------------------------------------------
+    to path_within(mspw_child, mspw_parent)
+        if not is_text(mspw_child) or not is_text(mspw_parent) then
+            give back no
+        end
+        set mspw_child_text to to_text(path.normalize(mspw_child))
+        set mspw_parent_text to to_text(path.normalize(mspw_parent))
+        try
+            set mspw_child_text to to_text(path.resolve(mspw_child))
+            set mspw_parent_text to to_text(path.resolve(mspw_parent))
+        catch mspw_error
+            set mspw_child_text to to_text(path.normalize(mspw_child))
+            set mspw_parent_text to to_text(path.normalize(mspw_parent))
+        end
+        if mspw_child_text is mspw_parent_text then
+            give back yes
+        end
+        set mspw_prefix to mspw_parent_text
+        if ends_with(mspw_prefix, "/") is no then
+            set mspw_prefix to mspw_prefix + "/"
+        end
+        if starts_with(mspw_child_text, mspw_prefix) is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    // ---- Advisory locks ---------------------------------------------------
+    to lock_payload(mslp_pid, mslp_session)
+        set mslp_epoch to time.now().seconds
+        give back {app: APP_NAME, version: STORE_VERSION, pid: mslp_pid, session: mslp_session, epoch: mslp_epoch, started_at: time.format(mslp_epoch, "%Y-%m-%d %H:%M:%S")}
+    end
+
+    to read_lock(mslr_path)
+        set mslr_read to MarkdownStore.read_regular(mslr_path, MAX_LOCK_BYTES)
+        if mslr_read.ok is no then
+            give back {ok: no, owner: nothing, error: mslr_read.error}
+        end
+        if trim(mslr_read.text) is "" then
+            give back {ok: no, owner: nothing, error: "lock is empty"}
+        end
+        set mslr_owner to nothing
+        try
+            set mslr_owner to json.parse(trim(mslr_read.text))
+        catch mslr_error
+            give back {ok: no, owner: nothing, error: "lock is not valid JSON"}
+        end
+        if is_record(mslr_owner) is no then
+            give back {ok: no, owner: nothing, error: "lock payload is not an object"}
+        end
+        give back {ok: yes, owner: mslr_owner, error: ""}
+    end
+
+    to lock_owner_stale(mslos_owner, mslos_now)
+        set mslos_epoch to MarkdownStore.number_or_nothing(MarkdownStore.field_get(mslos_owner, "epoch").value)
+        if mslos_epoch is not nothing then
+            if mslos_epoch > 0 then
+                if mslos_now - mslos_epoch > LOCK_STALE_SECONDS then
+                    give back yes
+                end
+                if mslos_epoch > mslos_now + LOCK_STALE_SECONDS then
+                    give back yes
+                end
+            end
+        end
+        set mslos_pid to MarkdownStore.number_or_nothing(MarkdownStore.field_get(mslos_owner, "pid").value)
+        if mslos_pid is not nothing then
+            if mslos_pid > 0 then
+                if MarkdownStore.pid_alive(mslos_pid) is yes then
+                    give back no
+                end
+                give back yes
+            end
+        end
+        if mslos_epoch is not nothing then
+            if mslos_epoch > 0 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to lock_stale(mslst_path)
+        set mslst_current to MarkdownStore.read_lock(mslst_path)
+        if mslst_current.ok is no then
+            give back yes
+        end
+        give back MarkdownStore.lock_owner_stale(mslst_current.owner, time.now().seconds)
+    end
+
+    to default_lock_path(msdlp_path)
+        if MarkdownStore.blank(msdlp_path) then
+            give back ""
+        end
+        give back msdlp_path + LOCK_SUFFIX
+    end
+
+    to acquire_lock(msal_path, msal_pid, msal_session)
+        if MarkdownStore.blank(msal_path) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "no lock path given"}
+        end
+        if MarkdownStore.path_is_special(msal_path) is yes then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + msal_path + " is not a regular file"}
+        end
+        set msal_stale to no
+        if files.exists(msal_path) is yes then
+            if MarkdownStore.path_is_directory(msal_path) is yes then
+                give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + msal_path + " exists but cannot be read safely"}
+            end
+            set msal_current to MarkdownStore.read_lock(msal_path)
+            if msal_current.ok is yes then
+                set msal_owner_pid to MarkdownStore.number_or_nothing(MarkdownStore.field_get(msal_current.owner, "pid").value)
+                set msal_owner_known to no
+                if msal_owner_pid is not nothing then
+                    if msal_owner_pid > 0 then
+                        set msal_owner_known to yes
+                    end
+                end
+                if msal_owner_known is yes and msal_owner_pid is msal_pid then
+                    set msal_stale to no
+                else if MarkdownStore.lock_owner_stale(msal_current.owner, time.now().seconds) is yes then
+                    set msal_stale to yes
+                else if msal_owner_known is yes then
+                    give back {ok: no, acquired: no, stale: no, owner: msal_current.owner, error: "another app-markdown command is already using " + msal_path + " (pid " + to_text(msal_owner_pid) + ")"}
+                else
+                    give back {ok: no, acquired: no, stale: no, owner: msal_current.owner, error: "lock " + msal_path + " is held by an unknown process"}
+                end
+            else
+                if MarkdownStore.lock_stale(msal_path) is no then
+                    give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + msal_path + " exists but cannot be read safely"}
+                end
+                set msal_stale to yes
+            end
+        end
+        set msal_payload to MarkdownStore.lock_payload(msal_pid, msal_session)
+        set msal_written to MarkdownStore.write_atomic(msal_path, json.stringify(msal_payload) + "\n")
+        if msal_written.ok is no then
+            give back {ok: no, acquired: no, stale: msal_stale, owner: msal_payload, error: msal_written.error}
+        end
+        set msal_verified to MarkdownStore.read_lock(msal_path)
+        if msal_verified.ok is no then
+            give back {ok: no, acquired: no, stale: msal_stale, owner: msal_payload, error: "cannot verify lock " + msal_path + ": " + msal_verified.error}
+        end
+        if to_text(MarkdownStore.field_get(msal_verified.owner, "session").value) is not msal_session then
+            give back {ok: no, acquired: no, stale: msal_stale, owner: msal_verified.owner, error: "another app-markdown command acquired lock " + msal_path}
+        end
+        give back {ok: yes, acquired: yes, stale: msal_stale, owner: msal_payload, error: ""}
+    end
+
+    to release_lock_token(msrl_path, msrl_pid, msrl_session)
+        if MarkdownStore.blank(msrl_path) then
+            give back {ok: no, error: "no lock path given"}
+        end
+        if files.exists(msrl_path) is no then
+            give back {ok: yes, error: ""}
+        end
+        if MarkdownStore.path_is_directory(msrl_path) is yes then
+            give back {ok: no, error: "cannot remove lock " + msrl_path + ": path is a directory"}
+        end
+        if MarkdownStore.path_is_special(msrl_path) is yes then
+            give back {ok: no, error: "cannot remove lock " + msrl_path + ": path is not a regular file"}
+        end
+        set msrl_current to MarkdownStore.read_lock(msrl_path)
+        if msrl_current.ok is yes then
+            set msrl_owner_pid to MarkdownStore.number_or_nothing(MarkdownStore.field_get(msrl_current.owner, "pid").value)
+            if msrl_owner_pid is not nothing then
+                if msrl_owner_pid > 0 and msrl_owner_pid is not msrl_pid then
+                    give back {ok: no, error: "lock is owned by pid " + to_text(msrl_owner_pid)}
+                end
+            end
+            if msrl_session is not nothing then
+                set msrl_owner_session to MarkdownStore.field_get(msrl_current.owner, "session")
+                if msrl_owner_session.found is yes and is_text(msrl_owner_session.value) is yes then
+                    if msrl_owner_session.value is not to_text(msrl_session) then
+                        give back {ok: no, error: "lock session does not match the current owner"}
+                    end
+                end
+            end
+        end
+        try
+            files.delete(msrl_path)
+        catch msrl_error
+            give back {ok: no, error: "cannot remove lock " + msrl_path + ": " + to_text(msrl_error)}
+        end
+        give back {ok: yes, error: ""}
+    end
+
+    to release_lock(msrlt_path, msrlt_pid)
+        give back MarkdownStore.release_lock_token(msrlt_path, msrlt_pid, nothing)
+    end
+
+    to lock_status(msls_path)
+        if MarkdownStore.blank(msls_path) then
+            give back {ok: no, present: no, stale: no, lock_path: "", owner: nothing, pid: 0, session: "", epoch: 0, age: 0, error: "no lock path given"}
+        end
+        if files.exists(msls_path) is no then
+            give back {ok: yes, present: no, stale: no, lock_path: msls_path, owner: nothing, pid: 0, session: "", epoch: 0, age: 0, error: ""}
+        end
+        if MarkdownStore.path_is_directory(msls_path) is yes then
+            give back {ok: no, present: yes, stale: no, lock_path: msls_path, owner: nothing, pid: 0, session: "", epoch: 0, age: 0, error: "lock path is a directory"}
+        end
+        set msls_current to MarkdownStore.read_lock(msls_path)
+        if msls_current.ok is no then
+            give back {ok: no, present: yes, stale: yes, lock_path: msls_path, owner: nothing, pid: 0, session: "", epoch: 0, age: 0, error: msls_current.error}
+        end
+        set msls_pid to MarkdownStore.number_or_nothing(MarkdownStore.field_get(msls_current.owner, "pid").value)
+        if msls_pid is nothing then
+            set msls_pid to 0
+        end
+        set msls_session to to_text(MarkdownStore.field_get(msls_current.owner, "session").value)
+        set msls_epoch to MarkdownStore.number_or_nothing(MarkdownStore.field_get(msls_current.owner, "epoch").value)
+        if msls_epoch is nothing then
+            set msls_epoch to 0
+        end
+        set msls_age to 0
+        if msls_epoch > 0 then
+            set msls_age to time.now().seconds - msls_epoch
+            if msls_age < 0 then
+                set msls_age to 0
+            end
+        end
+        give back {ok: yes, present: yes, stale: MarkdownStore.lock_owner_stale(msls_current.owner, time.now().seconds), lock_path: msls_path, owner: msls_current.owner, pid: msls_pid, session: msls_session, epoch: msls_epoch, age: msls_age, error: ""}
+    end
+
+    to refresh_lock(msrf_path, msrf_pid, msrf_session)
+        if MarkdownStore.blank(msrf_path) then
+            give back {ok: no, refreshed: no, owner: nothing, error: "no lock path given"}
+        end
+        if files.exists(msrf_path) is no then
+            give back {ok: no, refreshed: no, owner: nothing, error: "lock not found: " + msrf_path}
+        end
+        set msrf_current to MarkdownStore.read_lock(msrf_path)
+        if msrf_current.ok is no then
+            give back {ok: no, refreshed: no, owner: nothing, error: msrf_current.error}
+        end
+        set msrf_owner_pid to MarkdownStore.number_or_nothing(MarkdownStore.field_get(msrf_current.owner, "pid").value)
+        if msrf_owner_pid is nothing or msrf_owner_pid is not msrf_pid then
+            give back {ok: no, refreshed: no, owner: msrf_current.owner, error: "lock is owned by another process"}
+        end
+        if msrf_session is not nothing then
+            set msrf_owner_session to MarkdownStore.field_get(msrf_current.owner, "session")
+            if msrf_owner_session.found is yes and is_text(msrf_owner_session.value) is yes then
+                if msrf_owner_session.value is not to_text(msrf_session) then
+                    give back {ok: no, refreshed: no, owner: msrf_current.owner, error: "lock session does not match the current owner"}
+                end
+            end
+        end
+        set msrf_payload to MarkdownStore.lock_payload(msrf_pid, msrf_session)
+        set msrf_written to MarkdownStore.write_atomic(msrf_path, json.stringify(msrf_payload) + "\n")
+        if msrf_written.ok is no then
+            give back {ok: no, refreshed: no, owner: msrf_payload, error: msrf_written.error}
+        end
+        give back {ok: yes, refreshed: yes, owner: msrf_payload, error: ""}
+    end
+
+    // ---- Cleanup ----------------------------------------------------------
+    to cleanup_temporary_files(msctf_path)
+        if MarkdownStore.blank(msctf_path) then
+            give back {ok: no, removed: 0, error: "no path given"}
+        end
+        set msctf_parent to ""
+        try
+            set msctf_parent to to_text(path.parent(msctf_path))
+        catch msctf_error
+            set msctf_parent to ""
+        end
+        if msctf_parent is "" then
+            set msctf_parent to "."
+        end
+        set msctf_prefix to msctf_path + ".tmp."
+        set msctf_removed to 0
+        set msctf_names to []
+        try
+            set msctf_names to path.list(msctf_parent)
+        catch msctf_error
+            give back {ok: no, removed: 0, error: "cannot list " + msctf_parent}
+        end
+        for each msctf_name in msctf_names
+            set msctf_full to to_text(path.join(msctf_parent, to_text(msctf_name)))
+            set msctf_trimmed to msctf_full
+            if starts_with(msctf_trimmed, "./") then
+                set msctf_trimmed to text.slice(msctf_trimmed, 2, length(msctf_trimmed) - 2)
+            end
+            if starts_with(msctf_full, msctf_prefix) or starts_with(msctf_trimmed, msctf_prefix) then
+                MarkdownStore.remove_quiet(msctf_full)
+                set msctf_removed to msctf_removed + 1
+            end
+        end
+        give back {ok: yes, removed: msctf_removed, error: ""}
+    end
+
+    to remove_stale_lock(msrsl_path)
+        if MarkdownStore.blank(msrsl_path) then
+            give back {ok: no, removed: no, error: "no path given"}
+        end
+        if files.exists(msrsl_path) is no then
+            give back {ok: yes, removed: no, error: ""}
+        end
+        if MarkdownStore.lock_stale(msrsl_path) is no then
+            give back {ok: yes, removed: no, error: "lock is held by a live owner"}
+        end
+        MarkdownStore.remove_quiet(msrsl_path)
+        if files.exists(msrsl_path) is yes then
+            give back {ok: no, removed: no, error: "cannot remove stale lock " + msrsl_path}
+        end
+        give back {ok: yes, removed: yes, error: ""}
+    end
+
+    export all
+end

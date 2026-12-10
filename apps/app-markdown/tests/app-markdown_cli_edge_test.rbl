@@ -1,0 +1,200 @@
+// app-markdown Slice 2 CLI edge-case tests.
+//
+// These tests drive the public `run_command` entry point, which is what
+// `main` uses. They cover help/version aliases, `--name=value` expansion,
+// `--` handling, render/build output, cache inspection and lock inspection.
+// Every generated file lives under tests/fixtures/cli-* and is removed again.
+test "cli help version aliases and descriptive argument errors"
+    import AppMarkdown
+    set ce_source to "tests/fixtures/cli-source/errors.md"
+    set ce_output to "tests/fixtures/cli-output"
+    set ce_empty to AppMarkdown.run_command([])
+    expect ce_empty.ok to be yes
+    expect contains(ce_empty.output, "app-markdown") to be yes
+    set ce_help to AppMarkdown.run_command(["help"])
+    expect ce_help.ok to be yes
+    expect contains(ce_help.output, "build") to be yes
+    expect contains(AppMarkdown.run_command(["--help"]).output, "Usage") to be yes
+    expect contains(AppMarkdown.run_command(["-h"]).output, "Usage") to be yes
+    set ce_version to AppMarkdown.run_command(["version"])
+    expect ce_version.ok to be yes
+    expect contains(ce_version.output, "app-markdown") to be yes
+    expect contains(ce_version.output, "0.2.0") to be yes
+    expect AppMarkdown.run_command(["--version"]).ok to be yes
+    expect AppMarkdown.run_command(["-v"]).ok to be yes
+    expect AppMarkdown.run_command(["render"]).ok to be no
+    expect contains(AppMarkdown.run_command(["render"]).message, "render needs a Markdown file path") to be yes
+    expect AppMarkdown.run_command(["render", ce_source, ce_source]).ok to be no
+    expect contains(AppMarkdown.run_command(["render", ce_source, ce_source]).message, "render accepts one Markdown file path") to be yes
+    expect contains(AppMarkdown.run_command(["render", "--help"]).output, "Usage") to be yes
+    expect contains(AppMarkdown.run_command(["build", "--help"]).output, "Usage") to be yes
+    expect AppMarkdown.run_command(["build"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build"]).message, "build needs --source") to be yes
+    expect AppMarkdown.run_command(["build", "--source=" + "tests/fixtures/cli-source"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source=" + "tests/fixtures/cli-source"]).message, "build needs --output") to be yes
+    expect AppMarkdown.run_command(["build", "--source"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source"]).message, "needs a value") to be yes
+    expect AppMarkdown.run_command(["build", "--source", "--output", ce_output]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source", "--output", ce_output]).message, "needs a value") to be yes
+    expect AppMarkdown.run_command(["build", "--source=tests/fixtures/does-not-exist", "--output=" + ce_output]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source=tests/fixtures/does-not-exist", "--output=" + ce_output]).message, "Source not found") to be yes
+    expect AppMarkdown.run_command(["build", "--source=tests/fixtures/cli-source", "--output=tests/fixtures/does-not-exist"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--source=tests/fixtures/cli-source", "--output=tests/fixtures/does-not-exist"]).message, "Output directory does not exist") to be yes
+    expect AppMarkdown.run_command(["build", "--max-bytes=abc"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--max-bytes=abc"]).message, "positive number") to be yes
+    expect AppMarkdown.run_command(["build", "--nope=1"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--nope=1"]).message, "Unknown option") to be yes
+    expect AppMarkdown.run_command(["render", ce_source, "--nope"]).ok to be no
+    expect contains(AppMarkdown.run_command(["render", ce_source, "--nope"]).message, "Unknown option") to be yes
+    expect AppMarkdown.run_command(["--nope"]).ok to be no
+    expect contains(AppMarkdown.run_command(["--nope"]).message, "Unknown option") to be yes
+    expect AppMarkdown.run_command(["render", "tests/fixtures/cli-source/missing.md"]).ok to be no
+end
+
+test "cli render supports bom equals output dashdash and legacy positional forms"
+    import AppMarkdown
+    set cr_source to "tests/fixtures/cli-source/render-bom.md"
+    set cr_empty to "tests/fixtures/cli-source/render-empty.md"
+    set cr_out to "tests/fixtures/cli-output/render-bom.html"
+    set cr_out2 to "tests/fixtures/cli-output/render-dashdash.html"
+    for each cr_candidate in [cr_source, cr_empty, cr_out, cr_out2]
+        if files.exists(cr_candidate) then
+            files.delete(cr_candidate)
+        end
+    end
+    files.write(cr_source, bytes.text([239, 187, 191]) + "# CLI\n\nHello **world**\n")
+    files.write(cr_empty, "")
+    set cr_expected to "<h1>CLI</h1>\n<p>Hello <strong>world</strong></p>"
+    set cr_stdout to AppMarkdown.run_command(["render", cr_source])
+    expect cr_stdout.ok to be yes
+    expect cr_stdout.output to be cr_expected
+    set cr_equals to AppMarkdown.run_command(["render", "--output=" + cr_out, cr_source])
+    expect cr_equals.ok to be yes
+    expect contains(cr_equals.output, "Rendered") to be yes
+    expect files.read(cr_out) to be cr_expected
+    set cr_dashdash to AppMarkdown.run_command(["render", "--", cr_source])
+    expect cr_dashdash.ok to be yes
+    expect cr_dashdash.output to be cr_expected
+    set cr_legacy to AppMarkdown.run_command([cr_source])
+    expect cr_legacy.ok to be yes
+    expect cr_legacy.output to be cr_expected
+    set cr_inline to AppMarkdown.run_command(["render", cr_source, "--output", cr_out2])
+    expect cr_inline.ok to be yes
+    expect files.read(cr_out2) to be cr_expected
+    expect AppMarkdown.run_command(["render", cr_empty]).output to be ""
+    expect AppMarkdown.run_command(["render", "tests/fixtures/cli-source"]).ok to be no
+    for each cr_candidate in [cr_source, cr_empty, cr_out, cr_out2]
+        if files.exists(cr_candidate) then
+            files.delete(cr_candidate)
+        end
+    end
+end
+
+test "cli build uses equals options and reports incremental skips"
+    import AppMarkdown
+    set cb_source to "tests/fixtures/cli-source"
+    set cb_output to "tests/fixtures/cli-output"
+    set cb_one to cb_source + "/build-one.md"
+    set cb_two to cb_source + "/build-two.md"
+    set cb_one_out to cb_output + "/build-one.html"
+    set cb_two_out to cb_output + "/build-two.html"
+    set cb_cache to cb_output + "/.cli-build-cache.json"
+    for each cb_candidate in [cb_one, cb_two, cb_one_out, cb_two_out, cb_cache, cb_cache + ".bak", cb_cache + ".lock"]
+        if files.exists(cb_candidate) then
+            files.delete(cb_candidate)
+        end
+    end
+    files.write(cb_one, "# One\n")
+    files.write(cb_two, "# Two\n")
+    set cb_first to AppMarkdown.run_command(["build", "--source=" + cb_source, "--output=" + cb_output, "--cache-file=" + cb_cache, "--no-lock"])
+    expect cb_first.ok to be yes
+    expect contains(cb_first.output, "Built 2") to be yes
+    expect files.exists(cb_one_out) to be yes
+    expect files.exists(cb_two_out) to be yes
+    expect files.read(cb_one_out) to be "<h1>One</h1>"
+    set cb_second to AppMarkdown.run_command(["build", "--source=" + cb_source, "--output=" + cb_output, "--cache-file=" + cb_cache, "--no-lock"])
+    expect cb_second.ok to be yes
+    expect contains(cb_second.output, "Built 0") to be yes
+    expect contains(cb_second.output, "skipped 2") to be yes
+    set cb_health to AppMarkdown.run_command(["cache-check", "--cache-file=" + cb_cache])
+    expect cb_health.ok to be yes
+    expect contains(cb_health.output, "Cache ok") to be yes
+    set cb_cleaned to AppMarkdown.run_command(["clean", "--cache-file=" + cb_cache, "--lock-file=" + cb_cache + ".lock"])
+    expect cb_cleaned.ok to be yes
+    expect contains(cb_cleaned.output, "Removed") to be yes
+    expect files.exists(cb_cache) to be no
+    for each cb_candidate in [cb_one, cb_two, cb_one_out, cb_two_out, cb_cache, cb_cache + ".bak", cb_cache + ".lock"]
+        if files.exists(cb_candidate) then
+            files.delete(cb_candidate)
+        end
+    end
+end
+
+test "cli cache and lock inspection commands report actionable state"
+    import AppMarkdown
+    import MarkdownStore
+    set ci_cache to "tests/fixtures/cli-output/.cli-state-cache.json"
+    set ci_lock to ci_cache + ".lock"
+    set ci_corrupt to ci_cache + ".corrupt"
+    for each ci_candidate in [ci_cache, ci_cache + ".bak", ci_corrupt, ci_lock]
+        if files.exists(ci_candidate) then
+            files.delete(ci_candidate)
+        end
+    end
+    set ci_missing to AppMarkdown.run_command(["cache-status", "--cache-file=" + ci_cache])
+    expect ci_missing.ok to be yes
+    expect contains(ci_missing.output, "Cache missing") to be yes
+    set ci_repair_missing to AppMarkdown.run_command(["cache-repair", "--cache-file=" + ci_cache])
+    expect ci_repair_missing.ok to be yes
+    expect contains(ci_repair_missing.output, "No cache to repair") to be yes
+    set ci_quarantine_missing to AppMarkdown.run_command(["cache-quarantine", "--cache-file=" + ci_cache])
+    expect ci_quarantine_missing.ok to be yes
+    expect contains(ci_quarantine_missing.output, "No cache to quarantine") to be yes
+    expect MarkdownStore.cache_save(ci_cache, MarkdownStore.cache_seal({version: 1, entries: []})).ok to be yes
+    set ci_healthy to AppMarkdown.run_command(["cache-health", "--cache-file=" + ci_cache])
+    expect ci_healthy.ok to be yes
+    expect contains(ci_healthy.output, "Cache ok") to be yes
+    set ci_free to AppMarkdown.run_command(["lock-status", "--lock-file=" + ci_lock])
+    expect ci_free.ok to be yes
+    expect contains(ci_free.output, "Lock free") to be yes
+    expect contains(AppMarkdown.run_command(["lock-check", "--lock-file=" + ci_lock]).output, "Lock free") to be yes
+    files.write(ci_lock, json.stringify({pid: MarkdownStore.current_pid(0), session: "cli-test", epoch: time.now().seconds}))
+    set ci_held to AppMarkdown.run_command(["lock-status", "--lock-file=" + ci_lock])
+    expect ci_held.ok to be yes
+    expect contains(ci_held.output, "Lock held") to be yes
+    files.delete(ci_lock)
+    files.write(ci_cache, "{broken")
+    set ci_invalid to AppMarkdown.run_command(["cache-check", "--cache-file=" + ci_cache])
+    expect ci_invalid.ok to be yes
+    expect contains(ci_invalid.output, "Cache invalid") to be yes
+    set ci_quarantine to AppMarkdown.run_command(["cache-quarantine", "--cache-file=" + ci_cache])
+    expect ci_quarantine.ok to be yes
+    expect contains(ci_quarantine.output, "Quarantined cache") to be yes
+    expect files.exists(ci_corrupt) to be yes
+    set ci_repair_bad to AppMarkdown.run_command(["cache-repair", "--cache-file=" + ci_cache])
+    expect ci_repair_bad.ok to be no
+    expect contains(ci_repair_bad.message, "Cannot repair cache") to be yes
+    for each ci_candidate in [ci_cache, ci_cache + ".bak", ci_corrupt, ci_lock]
+        if files.exists(ci_candidate) then
+            files.delete(ci_candidate)
+        end
+    end
+    files.write(ci_cache, "x")
+    files.write(ci_cache + ".bak", "y")
+    files.write(ci_corrupt, "z")
+    files.write(ci_lock, "l")
+    set ci_clean to AppMarkdown.run_command(["cache-clear", "--cache-file=" + ci_cache, "--lock-file=" + ci_lock])
+    expect ci_clean.ok to be yes
+    expect contains(ci_clean.output, "Removed 4 cache/lock file(s)") to be yes
+    for each ci_candidate in [ci_cache, ci_cache + ".bak", ci_corrupt, ci_lock]
+        expect files.exists(ci_candidate) to be no
+    end
+end
+
+test "render strips a utf-8 bom and preserves unusual but valid text"
+    import AppMarkdown
+    expect AppMarkdown.render(bytes.text([239, 187, 191]) + "# BOM\n") to be "<h1>BOM</h1>"
+    expect AppMarkdown.render(bytes.text([239, 187, 191])) to be ""
+    expect AppMarkdown.render("a\u0000b\n") to be "<p>a\u0000b</p>"
+    expect AppMarkdown.render("<div>\nraw\n</div>\n") to be "<div>\nraw\n</div>"
+end

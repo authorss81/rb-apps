@@ -4,10 +4,20 @@
 // list of block records and collects link reference definitions. Inline
 // parsing then turns each block's raw text into inline records, and the
 // emitter renders those records as deterministic HTML.
+//
+// The module also provides a production CLI (render/build/cache/lock), an
+// incremental build cache, atomic persistence and advisory locking through the
+// shared MarkdownStore helper module.
+import MarkdownStore
+
 module AppMarkdown
 
     constant PUNCTUATION to "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
     constant BLOCK_TAGS to "address,article,aside,base,basefont,blockquote,body,caption,center,col,colgroup,dd,details,dialog,dir,div,dl,dt,fieldset,figcaption,figure,footer,form,frame,frameset,h1,h2,h3,h4,h5,h6,head,header,hr,html,iframe,legend,li,link,main,menu,menuitem,nav,noframes,ol,optgroup,option,p,param,pre,script,section,source,style,summary,table,tbody,td,textarea,tfoot,th,thead,title,tr,track,ul"
+    constant APP_VERSION to "0.2.0"
+    constant MARKDOWN_CACHE_FILE to ".markdown-cache.json"
+    constant MARKDOWN_EXTENSIONS to [".md", ".markdown", ".mdown", ".mkd"]
+    constant MARKDOWN_MAX_BYTES to 16777216
 
     // Redblue stores each function's `set` names in one shared namespace, so a
     // recursive call would overwrite its caller's working variables.  These
@@ -2082,6 +2092,19 @@ module AppMarkdown
         give back join(md70_parts, "\n")
     end
 
+    to strip_bom(mdbom_value)
+        if is_text(mdbom_value) is no then
+            give back ""
+        end
+        set mdbom_prefix to bytes.text([239, 187, 191])
+        if length(mdbom_value) >= 1 then
+            if text.slice(mdbom_value, 0, 1) is mdbom_prefix then
+                give back text.slice(mdbom_value, 1, length(mdbom_value) - 1)
+            end
+        end
+        give back mdbom_value
+    end
+
     to render(md71_source)
         set md_block_frames to []
         set md_list_frames to []
@@ -2091,6 +2114,7 @@ module AppMarkdown
         set md_emit_frames to []
         set md_render_blocks_frames to []
         set md_render_list_frames to []
+        set md71_source to strip_bom(md71_source)
         set md71_normalized to text.replace(md71_source, "\r\n", "\n")
         set md71_normalized to text.replace(md71_normalized, "\r", "\n")
         set md71_normalized to text.replace(md71_normalized, "\t", "    ")
@@ -2106,24 +2130,768 @@ module AppMarkdown
         give back render(files.read(md72_path))
     end
 
+    // ---- Option helpers ---------------------------------------------------
+    to option_text(amot_options, amot_names, amot_default)
+        if is_record(amot_options) is no then
+            give back amot_default
+        end
+        for each amot_name in amot_names
+            set amot_field to MarkdownStore.field_get(amot_options, amot_name)
+            if amot_field.found is yes and is_text(amot_field.value) is yes then
+                give back amot_field.value
+            end
+        end
+        give back amot_default
+    end
+
+    to option_bool(amob_options, amob_names, amob_default)
+        if is_record(amob_options) is no then
+            give back amob_default
+        end
+        for each amob_name in amob_names
+            set amob_field to MarkdownStore.field_get(amob_options, amob_name)
+            if amob_field.found is yes then
+                set amob_type to type_of(amob_field.value)
+                if amob_type is "yes/no" then
+                    give back amob_field.value
+                end
+                if amob_type is "number" then
+                    give back amob_field.value is not 0
+                end
+                if amob_type is "text" then
+                    set amob_parsed to cli_bool(amob_field.value)
+                    if amob_parsed.found is yes then
+                        give back amob_parsed.value
+                    end
+                end
+                give back amob_default
+            end
+        end
+        give back amob_default
+    end
+
+    to option_number(amon_options, amon_names, amon_default)
+        if is_record(amon_options) is no then
+            give back amon_default
+        end
+        for each amon_name in amon_names
+            set amon_field to MarkdownStore.field_get(amon_options, amon_name)
+            if amon_field.found is yes then
+                set amon_value to MarkdownStore.number_or_nothing(amon_field.value)
+                if amon_value is not nothing then
+                    give back amon_value
+                end
+                give back amon_default
+            end
+        end
+        give back amon_default
+    end
+
+    to cli_bool(acb_value)
+        if is_text(acb_value) is no then
+            give back {found: no, value: no}
+        end
+        set acb_text to lowercase(trim(acb_value))
+        if acb_text is "yes" or acb_text is "true" or acb_text is "on" or acb_text is "1" then
+            give back {found: yes, value: yes}
+        end
+        if acb_text is "no" or acb_text is "false" or acb_text is "off" or acb_text is "0" then
+            give back {found: yes, value: no}
+        end
+        give back {found: no, value: no}
+    end
+
+    to cli_success(acs_output)
+        give back {ok: yes, output: acs_output, message: ""}
+    end
+
+    to cli_error(ace_message)
+        give back {ok: no, output: "", message: ace_message}
+    end
+
+    to expand_arguments(aea_arguments)
+        set aea_out to []
+        set aea_after_dash to no
+        for each aea_arg in aea_arguments
+            if aea_after_dash is yes then
+                set aea_out to push(aea_out, aea_arg)
+            else if aea_arg is "--" then
+                set aea_after_dash to yes
+                set aea_out to push(aea_out, aea_arg)
+            else if starts_with(aea_arg, "--") is yes and text.index_of(aea_arg, "=") is not nothing then
+                set aea_index to text.index_of(aea_arg, "=")
+                if aea_index > 2 then
+                    set aea_out to push(aea_out, text.slice(aea_arg, 0, aea_index))
+                    set aea_out to push(aea_out, text.slice(aea_arg, aea_index + 1, length(aea_arg) - aea_index - 1))
+                else
+                    set aea_out to push(aea_out, aea_arg)
+                end
+            else
+                set aea_out to push(aea_out, aea_arg)
+            end
+        end
+        give back aea_out
+    end
+
+    to bool_flag(abf_arguments, abf_index)
+        if abf_index + 1 < length(abf_arguments) then
+            if starts_with(abf_arguments[abf_index + 1], "-") is no then
+                set abf_parsed to cli_bool(abf_arguments[abf_index + 1])
+                if abf_parsed.found is yes then
+                    give back {value: abf_parsed.value, next: abf_index + 2}
+                end
+            end
+        end
+        give back {value: yes, next: abf_index + 1}
+    end
+
+    to option_value(aov_arguments, aov_index, aov_name)
+        if aov_index + 1 >= length(aov_arguments) then
+            give back {ok: no, value: "", next: aov_index + 1, message: "Option " + aov_name + " needs a value."}
+        end
+        if starts_with(aov_arguments[aov_index + 1], "--") is yes then
+            give back {ok: no, value: "", next: aov_index + 1, message: "Option " + aov_name + " needs a value."}
+        end
+        give back {ok: yes, value: aov_arguments[aov_index + 1], next: aov_index + 2, message: ""}
+    end
+
+    to build_defaults(abd_ignored)
+        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, help: no}
+    end
+
+    to parse_build_options(apb_arguments, apb_start)
+        import MarkdownStore
+        set apb_options to build_defaults(0)
+        set apb_positionals to []
+        set apb_i to apb_start
+        while apb_i < length(apb_arguments)
+            set apb_arg to apb_arguments[apb_i]
+            if apb_arg is "--" then
+                set apb_i to apb_i + 1
+                while apb_i < length(apb_arguments)
+                    set apb_positionals to push(apb_positionals, apb_arguments[apb_i])
+                    set apb_i to apb_i + 1
+                end
+            else if starts_with(apb_arg, "--") is yes then
+                if apb_arg is "--help" or apb_arg is "-h" then
+                    set apb_options.help to yes
+                    set apb_i to apb_i + 1
+                else if apb_arg is "--source" or apb_arg is "--from" or apb_arg is "--input" or apb_arg is "--source-dir" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.source to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--output" or apb_arg is "--out" or apb_arg is "--to" or apb_arg is "--output-dir" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.output to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--cache" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.cache to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-cache" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.cache to no
+                    else
+                        set apb_options.cache to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--cache-file" or apb_arg is "--cache-path" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.cache_file to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--cache-backup" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.cache_backup to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-cache-backup" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.cache_backup to no
+                    else
+                        set apb_options.cache_backup to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--lock" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.lock to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-lock" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.lock to no
+                    else
+                        set apb_options.lock to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--lock-file" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.lock_file to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--prune" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.prune to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-prune" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.prune to no
+                    else
+                        set apb_options.prune to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--flat" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.flat to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-flat" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.flat to no
+                    else
+                        set apb_options.flat to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--lenient" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.lenient to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--strict" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.lenient to no
+                    else
+                        set apb_options.lenient to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--max-bytes" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_number to MarkdownStore.number_or_nothing(apb_value.value)
+                    if apb_number is nothing then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Option --max-bytes needs a positive number."}
+                    end
+                    if apb_number < 1 then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Option --max-bytes needs a positive number."}
+                    end
+                    set apb_options.max_bytes to floor(apb_number)
+                    set apb_i to apb_value.next
+                else
+                    give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Unknown option: " + apb_arg}
+                end
+            else if apb_arg is "-h" then
+                set apb_options.help to yes
+                set apb_i to apb_i + 1
+            else if starts_with(apb_arg, "-") is yes then
+                give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Unknown option: " + apb_arg}
+            else
+                set apb_positionals to push(apb_positionals, apb_arg)
+                set apb_i to apb_i + 1
+            end
+        end
+        give back {ok: yes, options: apb_options, positionals: apb_positionals, message: ""}
+    end
+
+    // ---- Build path helpers -----------------------------------------------
+    to is_markdown_name(amn_name)
+        set amn_lower to lowercase(amn_name)
+        for each amn_ext in MARKDOWN_EXTENSIONS
+            if ends_with(amn_lower, amn_ext) is yes then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to base_name(abn_path)
+        set abn_text to text.replace(abn_path, "\\", "/")
+        set abn_i to length(abn_text) - 1
+        while abn_i >= 0 and char_at(abn_text, abn_i) is not "/"
+            set abn_i to abn_i - 1
+        end
+        give back text.slice(abn_text, abn_i + 1, length(abn_text) - abn_i - 1)
+    end
+
+    to relative_to(art_full, art_root)
+        set art_full_text to text.replace(art_full, "\\", "/")
+        set art_root_text to text.replace(art_root, "\\", "/")
+        if art_root_text is "." or art_root_text is "" then
+            give back art_full_text
+        end
+        if starts_with(art_full_text, art_root_text + "/") is yes then
+            give back text.slice(art_full_text, length(art_root_text) + 1, length(art_full_text) - length(art_root_text) - 1)
+        end
+        give back base_name(art_full)
+    end
+
+    to html_name(ahn_rel, ahn_flat)
+        set ahn_text to text.replace(ahn_rel, "\\", "/")
+        if ahn_flat is yes then
+            set ahn_text to text.replace(ahn_text, "/", "-")
+        end
+        set ahn_i to length(ahn_text) - 1
+        while ahn_i >= 0
+            set ahn_ch to char_at(ahn_text, ahn_i)
+            if ahn_ch is "." then
+                give back text.slice(ahn_text, 0, ahn_i) + ".html"
+            end
+            if ahn_ch is "/" then
+                break
+            end
+            set ahn_i to ahn_i - 1
+        end
+        give back ahn_text + ".html"
+    end
+
+    to collect_markdown(acm_root, acm_skip)
+        set acm_out to []
+        set acm_stack to [{path: acm_root, depth: 0}]
+        set acm_skipped to 0
+        while length(acm_stack) > 0
+            set acm_current to acm_stack[length(acm_stack) - 1]
+            set acm_stack to list_drop_last(acm_stack)
+            if acm_current.depth <= 64 then
+                set acm_names_raw to []
+                try
+                    set acm_names_raw to path.list(acm_current.path)
+                catch acm_error
+                    set acm_names_raw to []
+                end
+                set acm_names to []
+                for each acm_name_value in acm_names_raw
+                    set acm_names to push(acm_names, to_text(acm_name_value))
+                end
+                set acm_names to sort(acm_names)
+                for each acm_name in acm_names
+                    if starts_with(acm_name, ".") is no then
+                        set acm_full to to_text(path.join(acm_current.path, acm_name))
+                        if acm_skip is not "" and MarkdownStore.path_within(acm_full, acm_skip) is yes then
+                            set acm_skipped to acm_skipped + 1
+                        else if MarkdownStore.path_is_directory(acm_full) is yes then
+                            set acm_stack to push(acm_stack, {path: acm_full, depth: acm_current.depth + 1})
+                        else if is_markdown_name(acm_name) is yes then
+                            set acm_out to push(acm_out, acm_full)
+                        end
+                    end
+                end
+            end
+        end
+        give back sort(acm_out)
+    end
+
+    to build_cache_path(bcp_source, bcp_output, bcp_is_dir, bcp_cache_file)
+        if bcp_cache_file is not "" then
+            give back bcp_cache_file
+        end
+        if bcp_is_dir is yes then
+            give back to_text(path.join(bcp_output, MARKDOWN_CACHE_FILE))
+        end
+        give back bcp_output + ".cache.json"
+    end
+
+    to cache_option_path(acp_options)
+        import MarkdownStore
+        set acp_file to option_text(acp_options, ["cache_file", "cache_path"], "")
+        if acp_file is not "" then
+            give back acp_file
+        end
+        set acp_output to option_text(acp_options, ["output", "output_dir", "out"], "")
+        if acp_output is not "" then
+            if MarkdownStore.path_is_directory(acp_output) is yes or ends_with(acp_output, "/") is yes then
+                give back to_text(path.join(acp_output, MARKDOWN_CACHE_FILE))
+            end
+            give back acp_output + ".cache.json"
+        end
+        give back MARKDOWN_CACHE_FILE
+    end
+
+    to lock_option_path(alop_options)
+        set alop_lock to option_text(alop_options, ["lock_file"], "")
+        if alop_lock is not "" then
+            give back alop_lock
+        end
+        give back cache_option_path(alop_options) + ".lock"
+    end
+
+    // ---- Render and build -------------------------------------------------
+    to render_to(amrt_source, amrt_output)
+        import MarkdownStore
+        if amrt_output is "" then
+            give back {ok: no, output: "", message: "render --output needs a file path.", source_hash: "", output_hash: "", path: ""}
+        end
+        set amrt_doc to MarkdownStore.load_document(amrt_source)
+        if amrt_doc.ok is no then
+            give back {ok: no, output: "", message: amrt_doc.error, source_hash: "", output_hash: "", path: ""}
+        end
+        set amrt_html to render(amrt_doc.text)
+        set amrt_written to MarkdownStore.write_atomic(amrt_output, amrt_html)
+        if amrt_written.ok is no then
+            give back {ok: no, output: "", message: amrt_written.error, source_hash: amrt_doc.hash, output_hash: "", path: ""}
+        end
+        give back {ok: yes, output: amrt_html, message: "Rendered " + amrt_source + " to " + amrt_output + ".", source_hash: amrt_doc.hash, output_hash: MarkdownStore.hash_text(amrt_html), path: amrt_output}
+    end
+
+    to build_execute(abe_options)
+        import MarkdownStore
+        set abe_source to option_text(abe_options, ["source", "source_dir", "input"], "")
+        set abe_output to option_text(abe_options, ["output", "output_dir", "out"], "")
+        set abe_cache_on to option_bool(abe_options, ["cache"], yes)
+        set abe_cache_file to option_text(abe_options, ["cache_file", "cache_path"], "")
+        set abe_backup_on to option_bool(abe_options, ["cache_backup"], yes)
+        set abe_prune_on to option_bool(abe_options, ["prune"], no)
+        set abe_flat_on to option_bool(abe_options, ["flat"], no)
+        set abe_lenient_on to option_bool(abe_options, ["lenient"], no)
+        set abe_max_bytes to option_number(abe_options, ["max_bytes"], MARKDOWN_MAX_BYTES)
+        if abe_source is "" then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "build needs --source.", cache_path: "", lock_path: "", cache_status: "missing"}
+        end
+        if abe_output is "" then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "build needs --output.", cache_path: "", lock_path: "", cache_status: "missing"}
+        end
+        if files.exists(abe_source) is no then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Source not found: " + abe_source, cache_path: "", lock_path: "", cache_status: "missing"}
+        end
+        set abe_source_is_dir to MarkdownStore.path_is_directory(abe_source)
+        if abe_source_is_dir is yes then
+            if MarkdownStore.path_is_directory(abe_output) is no then
+                give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Output directory does not exist: " + abe_output, cache_path: "", lock_path: "", cache_status: "missing"}
+            end
+        end
+        set abe_cache_path to build_cache_path(abe_source, abe_output, abe_source_is_dir, abe_cache_file)
+        set abe_cache_status to "disabled"
+        set abe_entries to []
+        if abe_cache_on is yes then
+            set abe_loaded_cache to MarkdownStore.cache_load_with_recovery(abe_cache_path)
+            set abe_cache_status to abe_loaded_cache.status
+            set abe_entries to abe_loaded_cache.cache.entries
+        end
+        if abe_source_is_dir is yes then
+            set abe_files to collect_markdown(abe_source, abe_output)
+        else
+            set abe_files to [abe_source]
+        end
+        set abe_seen to []
+        set abe_built to 0
+        set abe_skipped to 0
+        set abe_removed to 0
+        set abe_errors to []
+        set abe_abort to ""
+        for each abe_file in abe_files
+            if abe_abort is "" then
+                set abe_seen to push(abe_seen, abe_file)
+                set abe_doc to MarkdownStore.load_document(abe_file)
+                if abe_doc.ok is no then
+                    if abe_lenient_on is yes then
+                        set abe_errors to push(abe_errors, abe_doc.error)
+                    else
+                        set abe_abort to abe_doc.error
+                    end
+                else if abe_max_bytes > 0 and length(bytes.from_text(abe_doc.text)) > abe_max_bytes then
+                    if abe_lenient_on is yes then
+                        set abe_errors to push(abe_errors, "file is too large (limit " + to_text(abe_max_bytes) + " bytes): " + abe_file)
+                    else
+                        set abe_abort to "file is too large (limit " + to_text(abe_max_bytes) + " bytes): " + abe_file
+                    end
+                else
+                    set abe_rel to relative_to(abe_file, abe_source)
+                    set abe_out_name to html_name(abe_rel, abe_flat_on)
+                    set abe_out_path to abe_output
+                    if abe_source_is_dir is yes then
+                        set abe_out_path to to_text(path.join(abe_output, abe_out_name))
+                    end
+                    set abe_fingerprint to MarkdownStore.hash_text("app-markdown|" + APP_VERSION + "|" + abe_doc.hash + "|" + abe_out_path)
+                    set abe_existing to nothing
+                    if abe_cache_on is yes then
+                        set abe_existing to MarkdownStore.cache_find({version: 1, entries: abe_entries}, abe_file)
+                    end
+                    set abe_skip to no
+                    if abe_existing is not nothing then
+                        set abe_existing_fp to MarkdownStore.field_get(abe_existing, "fingerprint")
+                        set abe_existing_hash to MarkdownStore.field_get(abe_existing, "output_hash")
+                        if abe_existing_fp.found is yes and abe_existing_fp.value is abe_fingerprint then
+                            if abe_existing_hash.found is yes and is_text(abe_existing_hash.value) is yes then
+                                if files.exists(abe_out_path) is yes then
+                                    set abe_out_read to MarkdownStore.read_status(abe_out_path)
+                                    if abe_out_read.ok is yes and MarkdownStore.hash_text(abe_out_read.text) is abe_existing_hash.value then
+                                        set abe_skip to yes
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if abe_skip is yes then
+                        set abe_skipped to abe_skipped + 1
+                    else
+                        set abe_html to render(abe_doc.text)
+                        set abe_written to MarkdownStore.write_atomic(abe_out_path, abe_html)
+                        if abe_written.ok is no then
+                            if abe_lenient_on is yes then
+                                set abe_errors to push(abe_errors, abe_written.error)
+                            else
+                                set abe_abort to abe_written.error
+                            end
+                        else
+                            set abe_built to abe_built + 1
+                            if abe_cache_on is yes then
+                                set abe_entry to {source: abe_file, fingerprint: abe_fingerprint, source_hash: abe_doc.hash, output: abe_out_path, output_hash: MarkdownStore.hash_text(abe_html)}
+                                set abe_entries to MarkdownStore.cache_put(abe_entries, abe_entry)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if abe_abort is not "" then
+            give back {ok: no, built: abe_built, skipped: abe_skipped, removed: 0, errors: abe_errors, message: abe_abort, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status}
+        end
+        if abe_cache_on is yes and abe_prune_on is yes then
+            set abe_output_root to abe_output
+            if abe_source_is_dir is no then
+                set abe_output_root to to_text(path.parent(abe_output))
+            end
+            set abe_kept to []
+            for each abe_entry in abe_entries
+                set abe_entry_source to MarkdownStore.field_get(abe_entry, "source").value
+                if contains(abe_seen, abe_entry_source) is yes then
+                    set abe_kept to push(abe_kept, abe_entry)
+                else
+                    set abe_entry_output to MarkdownStore.field_get(abe_entry, "output").value
+                    if is_text(abe_entry_output) is yes and MarkdownStore.path_within(abe_entry_output, abe_output_root) is yes then
+                        if files.exists(abe_entry_output) is yes then
+                            MarkdownStore.remove_quiet(abe_entry_output)
+                        end
+                    end
+                    set abe_removed to abe_removed + 1
+                end
+            end
+            set abe_entries to abe_kept
+        end
+        if abe_cache_on is yes then
+            set abe_to_save to {version: 1, entries: abe_entries}
+            if abe_backup_on is yes then
+                set abe_saved to MarkdownStore.cache_save_with_backup(abe_cache_path, abe_to_save)
+            else
+                set abe_saved to MarkdownStore.cache_save(abe_cache_path, MarkdownStore.cache_seal(abe_to_save))
+            end
+            if abe_saved.ok is no then
+                give back {ok: no, built: abe_built, skipped: abe_skipped, removed: abe_removed, errors: abe_errors, message: abe_saved.message, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status}
+            end
+        end
+        set abe_message to "Built " + to_text(abe_built) + " file(s), skipped " + to_text(abe_skipped) + ", removed " + to_text(abe_removed) + "."
+        if length(abe_errors) > 0 then
+            set abe_message to abe_message + " " + to_text(length(abe_errors)) + " error(s)."
+        end
+        give back {ok: yes, built: abe_built, skipped: abe_skipped, removed: abe_removed, errors: abe_errors, message: abe_message, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status}
+    end
+
+    to build(amb_options)
+        import MarkdownStore
+        if is_record(amb_options) is no then
+            set amb_options to build_defaults(0)
+        end
+        set amb_lock_on to option_bool(amb_options, ["lock"], no)
+        if amb_lock_on is no then
+            give back build_execute(amb_options)
+        end
+        set amb_source to option_text(amb_options, ["source", "source_dir", "input"], "")
+        set amb_output to option_text(amb_options, ["output", "output_dir", "out"], "")
+        set amb_source_is_dir to MarkdownStore.path_is_directory(amb_source)
+        set amb_cache_path to build_cache_path(amb_source, amb_output, amb_source_is_dir, option_text(amb_options, ["cache_file", "cache_path"], ""))
+        set amb_lock_path to option_text(amb_options, ["lock_file"], "")
+        if amb_lock_path is "" then
+            set amb_lock_path to amb_cache_path + ".lock"
+        end
+        set amb_pid to MarkdownStore.current_pid(0)
+        set amb_session to to_text(amb_pid) + "-" + to_text(time.now().seconds) + "-" + to_text(time.now().nanoseconds)
+        set amb_acquired to MarkdownStore.acquire_lock(amb_lock_path, amb_pid, amb_session)
+        if amb_acquired.ok is no then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [amb_acquired.error], message: amb_acquired.error, cache_path: amb_cache_path, lock_path: amb_lock_path, cache_status: "locked"}
+        end
+        set amb_result to build_execute(amb_options)
+        set amb_released to MarkdownStore.release_lock_token(amb_lock_path, amb_pid, amb_session)
+        set amb_result.lock_path to amb_lock_path
+        set amb_result.lock_stale to amb_acquired.stale
+        if amb_released.ok is no then
+            set amb_result.ok to no
+            set amb_result.errors to push(amb_result.errors, amb_released.error)
+            set amb_result.message to amb_result.message + " " + amb_released.error
+        end
+        give back amb_result
+    end
+
+    // ---- CLI --------------------------------------------------------------
+    to version()
+        give back "app-markdown " + APP_VERSION
+    end
+
     to usage()
-        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb --help", "", "Reads a Markdown file and prints the rendered HTML fragment."]
+        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb cache-status|clean|cache-repair|lock-status [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
         give back join(md73_lines, "\n")
     end
 
+    to run_command(arc_arguments)
+        import MarkdownStore
+        set arc_args to expand_arguments(arc_arguments)
+        if length(arc_args) is 0 then
+            give back cli_success(usage())
+        end
+        set arc_command to lowercase(arc_args[0])
+        if arc_command is "help" or arc_command is "--help" or arc_command is "-h" then
+            give back cli_success(usage())
+        end
+        if arc_command is "version" or arc_command is "--version" or arc_command is "-v" then
+            give back cli_success(version())
+        end
+        if arc_command is "render" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is 0 then
+                give back cli_error("render needs a Markdown file path.")
+            end
+            if length(arc_parsed.positionals) > 1 then
+                give back cli_error("render accepts one Markdown file path.")
+            end
+            set arc_source to arc_parsed.positionals[0]
+            set arc_output to option_text(arc_parsed.options, ["output", "output_dir", "out"], "")
+            if arc_output is not "" then
+                set arc_rendered to render_to(arc_source, arc_output)
+                if arc_rendered.ok is no then
+                    give back cli_error(arc_rendered.message)
+                end
+                give back cli_success(arc_rendered.message)
+            end
+            set arc_doc to MarkdownStore.load_document(arc_source)
+            if arc_doc.ok is no then
+                give back cli_error(arc_doc.error)
+            end
+            give back cli_success(render(arc_doc.text))
+        end
+        if arc_command is "build" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_built to build(arc_parsed.options)
+            if arc_built.ok is no then
+                give back cli_error(arc_built.message)
+            end
+            give back cli_success(arc_built.message)
+        end
+        if arc_command is "cache-status" or arc_command is "cache-health" or arc_command is "cache-check" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            set arc_path to cache_option_path(arc_parsed.options)
+            set arc_health to MarkdownStore.cache_health(arc_path)
+            set arc_msg to "Cache " + arc_health.status + ": " + to_text(arc_health.entries) + " entr(ies), backup " + arc_health.backup_status + "."
+            if arc_health.recoverable is yes then
+                set arc_msg to arc_msg + " Backup recovery is available."
+            end
+            give back cli_success(arc_msg)
+        end
+        if arc_command is "cache-repair" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            set arc_path to cache_option_path(arc_parsed.options)
+            set arc_repaired to MarkdownStore.cache_repair(arc_path)
+            if arc_repaired.ok is no then
+                give back cli_error(arc_repaired.message)
+            end
+            give back cli_success(arc_repaired.message)
+        end
+        if arc_command is "cache-quarantine" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            set arc_path to cache_option_path(arc_parsed.options)
+            set arc_quarantined to MarkdownStore.cache_quarantine(arc_path)
+            if arc_quarantined.ok is no then
+                give back cli_error(arc_quarantined.message)
+            end
+            give back cli_success(arc_quarantined.message)
+        end
+        if arc_command is "cache-clear" or arc_command is "clean" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            set arc_path to cache_option_path(arc_parsed.options)
+            set arc_lock to lock_option_path(arc_parsed.options)
+            set arc_removed to 0
+            for each arc_candidate in [arc_path, arc_path + ".bak", arc_path + ".corrupt", arc_lock]
+                if files.exists(arc_candidate) is yes then
+                    MarkdownStore.remove_quiet(arc_candidate)
+                    set arc_removed to arc_removed + 1
+                end
+            end
+            set arc_cleaned_temps to MarkdownStore.cleanup_temporary_files(arc_path)
+            give back cli_success("Removed " + to_text(arc_removed) + " cache/lock file(s).")
+        end
+        if arc_command is "lock-status" or arc_command is "lock-check" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            set arc_lock to lock_option_path(arc_parsed.options)
+            set arc_status to MarkdownStore.lock_status(arc_lock)
+            set arc_word to "free"
+            if arc_status.present is yes then
+                if arc_status.stale is yes then
+                    set arc_word to "stale"
+                else
+                    set arc_word to "held"
+                end
+            end
+            set arc_msg to "Lock " + arc_word + ": " + arc_lock
+            if arc_status.pid > 0 then
+                set arc_msg to arc_msg + " (pid " + to_text(arc_status.pid) + ")"
+            end
+            give back cli_success(arc_msg)
+        end
+        if starts_with(arc_args[0], "-") is yes then
+            give back cli_error("Unknown option: " + arc_args[0])
+        end
+        set arc_doc to MarkdownStore.load_document(arc_args[0])
+        if arc_doc.ok is no then
+            give back cli_error(arc_doc.error)
+        end
+        give back cli_success(render(arc_doc.text))
+    end
+
     to main(md74_arguments)
-        if length(md74_arguments) is 0 then
-            say usage()
-            give back nothing
-        end
-        if md74_arguments[0] is "--help" or md74_arguments[0] is "-h" then
-            say usage()
-            give back nothing
-        end
-        try
-            say render_file(md74_arguments[0])
-        catch md74_error
-            console.error("Error: " + to_text(md74_error))
+        set md74_result to run_command(md74_arguments)
+        if md74_result.ok is yes then
+            if md74_result.output is not "" then
+                say md74_result.output
+            end
+        else
+            console.error("Error: " + md74_result.message)
         end
         give back nothing
     end
