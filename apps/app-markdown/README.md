@@ -6,8 +6,12 @@ Render Markdown files to HTML fragments with a pure-Redblue CommonMark-style par
 
 ```sh
 rb run src/main.rb <file.md>
-rb run src/main.rb render <file.md> [--output <file.html>]
+rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]
 rb run src/main.rb build --source <dir> --output <dir> [options]
+rb run src/main.rb outline <file.md>
+rb run src/main.rb toc <file.md>
+rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>
+rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]
 rb run src/main.rb --help
 ```
 
@@ -27,6 +31,22 @@ given. Builds are incremental when caching is enabled.
 - `--flat`: write every output directly into the output directory.
 - `--lenient` / `--strict`: continue past bad sources or abort on them.
 - `--max-bytes`: reject sources larger than the given byte limit.
+- `--dry-run`: report the work without writing outputs or the cache.
+- `--report-json`: print the build result as JSON.
+
+### Document and page options
+
+- `--standalone`: render a complete HTML5 document instead of a fragment.
+- `--title`, `--lang`, `--css`, `--style`: control document metadata.
+- `--toc` / `--no-toc`: include a heading table of contents (default off).
+- `--ids` / `--no-ids`: add deterministic heading anchors (default on).
+- `--text`, `--text-file`: document content for `doc-save`.
+- `--expected`: compare-and-swap hash for `doc-save`.
+- `--backup`: keep a `*.bak` copy when saving a document.
+- `--recover`: restore a document from its backup with `doc-load`.
+
+`outline` prints the heading structure as JSON with level, text and unique
+slug. `toc` prints a nested HTML table of contents that links to those slugs.
 
 Options accept both `--name value` and `--name=value`. `--` ends option
 parsing, and a bare positional path still renders a file for compatibility.
@@ -39,9 +59,17 @@ rb run src/main.rb cache-status|--cache-file <path>
 rb run src/main.rb cache-health|--cache-file <path>
 rb run src/main.rb cache-repair|--cache-file <path>
 rb run src/main.rb cache-quarantine|--cache-file <path>
+rb run src/main.rb cache-verify|--cache-file <path>
 rb run src/main.rb clean|--cache-file <path> [--lock-file <path>]
 rb run src/main.rb lock-status|--lock-file <path>
 ```
+
+`cache-verify` reports cached outputs that are present, missing, or fail their
+recorded checksum. `doc-save` uses an atomic write, optionally with a backup or
+an expected hash, and `doc-recover` restores a document from its `*.bak` copy.
+An explicit empty `--text=` truncates a document, and `--backup` composes with
+`--expected` so a compare-and-swap save still preserves the previous version.
+Every maintenance command accepts `--help`.
 
 Documents and caches are written through temporary files and atomic renames.
 Cache payloads are sealed with a checksum; corrupt caches can be backed up,

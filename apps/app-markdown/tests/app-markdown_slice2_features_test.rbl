@@ -1,0 +1,335 @@
+// app-markdown Slice 2 production feature and edge-case tests.
+//
+// Covers heading anchors, outline/TOC extraction, standalone HTML documents,
+// dry-run builds, cache integrity verification, CLI report JSON and the
+// document persistence commands. Every generated artifact is removed again.
+test "outline extracts headings with deterministic unique slugs"
+    import AppMarkdown
+    expect length(AppMarkdown.outline("")) to be 0
+    expect length(AppMarkdown.outline("\n\n")) to be 0
+    set of_source to "# Hello, World!\n\n## Sub *em*\n\n# Hello, World!\n\n### !!!\n"
+    set of_entries to AppMarkdown.outline(of_source)
+    expect length(of_entries) to be 4
+    expect of_entries[0].level to be 1
+    expect of_entries[0].text to be "Hello, World!"
+    expect of_entries[0].slug to be "hello-world"
+    expect of_entries[1].level to be 2
+    expect of_entries[1].text to be "Sub em"
+    expect of_entries[1].slug to be "sub-em"
+    expect of_entries[2].slug to be "hello-world-2"
+    expect of_entries[3].slug to be "section"
+end
+
+test "outline traverses quotes lists and normalizes bom crlf and tabs"
+    import AppMarkdown
+    set on_bom to bytes.text([239, 187, 191])
+    set on_source to on_bom + "# One\r\n\r\n## Two\tThree\r\n"
+    set on_entries to AppMarkdown.outline(on_source)
+    expect length(on_entries) to be 2
+    expect on_entries[0].text to be "One"
+    expect on_entries[1].slug to be "two-three"
+    set on_nested to AppMarkdown.outline("> ## Quoted\n\n- ### Listed\n\n1. #### Ordered\n")
+    expect length(on_nested) to be 3
+    expect on_nested[0].text to be "Quoted"
+    expect on_nested[0].slug to be "quoted"
+    expect on_nested[1].text to be "Listed"
+    expect on_nested[1].slug to be "listed"
+    expect on_nested[2].text to be "Ordered"
+    expect on_nested[2].slug to be "ordered"
+end
+
+test "outline survives deeply nested quotes"
+    import AppMarkdown
+    set od_source to ""
+    set od_i to 0
+    while od_i < 24
+        set od_source to od_source + "> "
+        set od_i to od_i + 1
+    end
+    set od_source to od_source + "# Deep\n"
+    set od_entries to AppMarkdown.outline(od_source)
+    expect length(od_entries) to be 1
+    expect od_entries[0].text to be "Deep"
+    expect od_entries[0].slug to be "deep"
+end
+
+test "toc html nests levels escapes text and handles empty input"
+    import AppMarkdown
+    expect AppMarkdown.toc_html("") to be ""
+    expect AppMarkdown.toc_html("plain paragraph\n") to be ""
+    set tc_flat to AppMarkdown.toc_html("# A\n## B\n# C\n")
+    set tc_expected to join(["<ul>", "<li><a href=\"#a\">A</a>", "<ul><li><a href=\"#b\">B</a></li></ul>", "</li>", "<li><a href=\"#c\">C</a></li>", "</ul>"], "")
+    expect tc_flat to be tc_expected
+    set tc_jump to AppMarkdown.toc_html("# A\n### C\n")
+    expect tc_jump to be "<ul><li><a href=\"#a\">A</a><ul><li><a href=\"#c\">C</a></li></ul></li></ul>"
+    set tc_escaped to AppMarkdown.toc_html("# A & B\n")
+    expect contains(tc_escaped, "A &amp; B") to be yes
+    expect contains(tc_escaped, "href=\"#a-b\"") to be yes
+end
+
+test "standalone documents include metadata anchors toc and escaping"
+    import AppMarkdown
+    set sd_source to "# Top\n\nBody **bold**\n"
+    set sd_doc to AppMarkdown.render_document(sd_source, {title: "My <Doc>", lang: "fr", css: "site.css", style: "body", toc: yes})
+    expect starts_with(sd_doc, "<!DOCTYPE html>") to be yes
+    expect contains(sd_doc, "<html lang=\"fr\">") to be yes
+    expect contains(sd_doc, "<title>My &lt;Doc&gt;</title>") to be yes
+    expect contains(sd_doc, "<link rel=\"stylesheet\" href=\"site.css\" />") to be yes
+    expect contains(sd_doc, "<style>\nbody\n</style>") to be yes
+    expect contains(sd_doc, "<nav class=\"toc\">") to be yes
+    expect contains(sd_doc, "<h1 id=\"top\">Top</h1>") to be yes
+    expect contains(sd_doc, "<p>Body <strong>bold</strong></p>") to be yes
+    set sd_default to AppMarkdown.render_document("# Top\n", {})
+    expect contains(sd_default, "<title>Document</title>") to be yes
+    expect contains(sd_default, "<h1 id=\"top\">Top</h1>") to be yes
+    set sd_no_ids to AppMarkdown.render_document("# Top\n", {anchor_ids: no})
+    expect contains(sd_no_ids, "<h1>Top</h1>") to be yes
+    expect contains(sd_no_ids, "id=") to be no
+    set sd_empty to AppMarkdown.render_document("", {title: "Empty"})
+    expect contains(sd_empty, "<body>\n</body>") to be yes
+end
+
+test "dry run reports work without writing outputs or cache"
+    import AppMarkdown
+    set dr_source to "tests/fixtures/slice2-source/dry"
+    set dr_output to "tests/fixtures/slice2-output/dry"
+    set dr_doc to dr_source + "/dry.md"
+    set dr_out to dr_output + "/dry.html"
+    set dr_cache to dr_output + "/.slice2-dry-cache.json"
+    for each dr_candidate in [dr_doc, dr_out, dr_cache, dr_cache + ".bak", dr_cache + ".corrupt", dr_cache + ".lock"]
+        if files.exists(dr_candidate) then
+            files.delete(dr_candidate)
+        end
+    end
+    files.write(dr_doc, "# Dry\n")
+    set dr_result to AppMarkdown.build({source: dr_source, output: dr_output, cache: yes, cache_file: dr_cache, dry_run: yes})
+    expect dr_result.ok to be yes
+    expect dr_result.built to be 1
+    expect dr_result.skipped to be 0
+    expect dr_result.dry_run to be yes
+    expect contains(dr_result.message, "Would build") to be yes
+    expect files.exists(dr_out) to be no
+    expect files.exists(dr_cache) to be no
+    set dr_real to AppMarkdown.build({source: dr_source, output: dr_output, cache: yes, cache_file: dr_cache})
+    expect dr_real.ok to be yes
+    expect dr_real.built to be 1
+    expect dr_real.dry_run to be no
+    expect files.exists(dr_out) to be yes
+    expect files.exists(dr_cache) to be yes
+    set dr_again to AppMarkdown.build({source: dr_source, output: dr_output, cache: yes, cache_file: dr_cache})
+    expect dr_again.built to be 0
+    expect dr_again.skipped to be 1
+    for each dr_candidate in [dr_doc, dr_out, dr_cache, dr_cache + ".bak", dr_cache + ".corrupt", dr_cache + ".lock"]
+        if files.exists(dr_candidate) then
+            files.delete(dr_candidate)
+        end
+    end
+end
+
+test "standalone build writes a complete document and cache verify detects drift"
+    import AppMarkdown
+    set sb_source to "tests/fixtures/slice2-source/page"
+    set sb_output to "tests/fixtures/slice2-output/page"
+    set sb_doc to sb_source + "/page.md"
+    set sb_out to sb_output + "/page.html"
+    set sb_cache to sb_output + "/.slice2-page-cache.json"
+    for each sb_candidate in [sb_doc, sb_out, sb_cache, sb_cache + ".bak", sb_cache + ".corrupt", sb_cache + ".lock"]
+        if files.exists(sb_candidate) then
+            files.delete(sb_candidate)
+        end
+    end
+    files.write(sb_doc, "# Page\n\n## Part\n\nText\n")
+    set sb_build to AppMarkdown.build({source: sb_source, output: sb_output, cache: yes, cache_file: sb_cache, standalone: yes, title: "Slice Two", toc: yes})
+    expect sb_build.ok to be yes
+    expect sb_build.built to be 1
+    expect files.exists(sb_out) to be yes
+    set sb_html to files.read(sb_out)
+    expect starts_with(sb_html, "<!DOCTYPE html>") to be yes
+    expect contains(sb_html, "<title>Slice Two</title>") to be yes
+    expect contains(sb_html, "<nav class=\"toc\">") to be yes
+    expect contains(sb_html, "<h1 id=\"page\">Page</h1>") to be yes
+    set sb_ok to AppMarkdown.cache_verify(sb_cache)
+    expect sb_ok.ok to be yes
+    expect sb_ok.healthy to be yes
+    expect sb_ok.checked to be 1
+    expect sb_ok.valid to be 1
+    expect sb_ok.missing to be 0
+    expect sb_ok.mismatched to be 0
+    set sb_retitled to AppMarkdown.build({source: sb_source, output: sb_output, cache: yes, cache_file: sb_cache, standalone: yes, title: "Slice Two B", toc: yes})
+    expect sb_retitled.ok to be yes
+    expect sb_retitled.built to be 1
+    expect contains(files.read(sb_out), "<title>Slice Two B</title>") to be yes
+    set sb_same to AppMarkdown.build({source: sb_source, output: sb_output, cache: yes, cache_file: sb_cache, standalone: yes, title: "Slice Two B", toc: yes})
+    expect sb_same.built to be 0
+    expect sb_same.skipped to be 1
+    files.write(sb_out, "tampered output")
+    set sb_bad to AppMarkdown.cache_verify(sb_cache)
+    expect sb_bad.ok to be yes
+    expect sb_bad.healthy to be no
+    expect sb_bad.mismatched to be 1
+    expect contains(sb_bad.message, "1 mismatched") to be yes
+    files.delete(sb_out)
+    set sb_gone to AppMarkdown.cache_verify(sb_cache)
+    expect sb_gone.healthy to be no
+    expect sb_gone.missing to be 1
+    expect contains(sb_gone.message, "1 missing") to be yes
+    files.write(sb_cache, "{broken")
+    set sb_invalid to AppMarkdown.cache_verify(sb_cache)
+    expect sb_invalid.ok to be no
+    expect sb_invalid.healthy to be no
+    expect contains(sb_invalid.message, "invalid") to be yes
+    for each sb_candidate in [sb_doc, sb_out, sb_cache, sb_cache + ".bak", sb_cache + ".corrupt", sb_cache + ".lock"]
+        if files.exists(sb_candidate) then
+            files.delete(sb_candidate)
+        end
+    end
+    set sb_missing to AppMarkdown.cache_verify(sb_cache)
+    expect sb_missing.ok to be no
+    expect contains(sb_missing.message, "No cache") to be yes
+end
+
+test "cli exposes outline toc and standalone render options"
+    import AppMarkdown
+    set co_source to "tests/fixtures/slice2-source/cli/cli.md"
+    set co_out to "tests/fixtures/slice2-output/cli/cli.html"
+    for each co_candidate in [co_source, co_out]
+        if files.exists(co_candidate) then
+            files.delete(co_candidate)
+        end
+    end
+    files.write(co_source, "# A\n\n## B\n")
+    set co_outline to AppMarkdown.run_command(["outline", co_source])
+    expect co_outline.ok to be yes
+    expect contains(co_outline.output, "\"slug\": \"a\"") to be yes
+    expect contains(co_outline.output, "\"slug\": \"b\"") to be yes
+    set co_toc to AppMarkdown.run_command(["toc", co_source])
+    expect co_toc.ok to be yes
+    expect co_toc.output to be "<ul><li><a href=\"#a\">A</a><ul><li><a href=\"#b\">B</a></li></ul></li></ul>"
+    set co_doc to AppMarkdown.run_command(["render", co_source, "--standalone", "--title=CLI Doc", "--toc"])
+    expect co_doc.ok to be yes
+    expect starts_with(co_doc.output, "<!DOCTYPE html>") to be yes
+    expect contains(co_doc.output, "<title>CLI Doc</title>") to be yes
+    expect contains(co_doc.output, "<h1 id=\"a\">A</h1>") to be yes
+    set co_written to AppMarkdown.run_command(["render", co_source, "--standalone", "--no-ids", "--css=theme.css", "--output=" + co_out])
+    expect co_written.ok to be yes
+    expect contains(co_written.output, "Rendered") to be yes
+    set co_html to files.read(co_out)
+    expect contains(co_html, "<h1>A</h1>") to be yes
+    expect contains(co_html, "id=") to be no
+    expect contains(co_html, "href=\"theme.css\"") to be yes
+    expect AppMarkdown.run_command(["outline"]).ok to be no
+    expect contains(AppMarkdown.run_command(["outline"]).message, "needs one") to be yes
+    expect AppMarkdown.run_command(["toc"]).ok to be no
+    expect AppMarkdown.run_command(["outline", co_source + ".missing"]).ok to be no
+    expect AppMarkdown.run_command(["render", co_source, "--standalone", "--css"]).ok to be no
+    expect contains(AppMarkdown.run_command(["render", co_source, "--standalone", "--css"]).message, "needs a value") to be yes
+    for each co_candidate in [co_source, co_out]
+        if files.exists(co_candidate) then
+            files.delete(co_candidate)
+        end
+    end
+end
+
+test "cli build supports dry run and json reports"
+    import AppMarkdown
+    set cj_source to "tests/fixtures/slice2-source/json"
+    set cj_output to "tests/fixtures/slice2-output/json"
+    set cj_doc to cj_source + "/json.md"
+    set cj_out to cj_output + "/json.html"
+    set cj_cache to cj_output + "/.slice2-json-cache.json"
+    for each cj_candidate in [cj_doc, cj_out, cj_cache, cj_cache + ".bak", cj_cache + ".corrupt", cj_cache + ".lock"]
+        if files.exists(cj_candidate) then
+            files.delete(cj_candidate)
+        end
+    end
+    files.write(cj_doc, "# Json\n")
+    set cj_dry to AppMarkdown.run_command(["build", "--source=" + cj_source, "--output=" + cj_output, "--cache-file=" + cj_cache, "--dry-run", "--report-json"])
+    expect cj_dry.ok to be yes
+    set cj_report to json.parse(cj_dry.output)
+    expect cj_report.dry_run to be yes
+    expect cj_report.built to be 1
+    expect files.exists(cj_out) to be no
+    set cj_real to AppMarkdown.run_command(["build", "--source=" + cj_source, "--output=" + cj_output, "--cache-file=" + cj_cache, "--standalone", "--title=Report", "--toc", "--report-json"])
+    expect cj_real.ok to be yes
+    set cj_real_report to json.parse(cj_real.output)
+    expect cj_real_report.dry_run to be no
+    expect cj_real_report.built to be 1
+    expect files.exists(cj_out) to be yes
+    expect contains(files.read(cj_out), "<title>Report</title>") to be yes
+    set cj_again to AppMarkdown.run_command(["build", "--source=" + cj_source, "--output=" + cj_output, "--cache-file=" + cj_cache, "--standalone", "--title=Report", "--toc", "--report-json"])
+    set cj_again_report to json.parse(cj_again.output)
+    expect cj_again_report.built to be 0
+    expect cj_again_report.skipped to be 1
+    set cj_verify to AppMarkdown.run_command(["cache-verify", "--cache-file=" + cj_cache])
+    expect cj_verify.ok to be yes
+    expect contains(cj_verify.output, "1 ok") to be yes
+    for each cj_candidate in [cj_doc, cj_out, cj_cache, cj_cache + ".bak", cj_cache + ".corrupt", cj_cache + ".lock"]
+        if files.exists(cj_candidate) then
+            files.delete(cj_candidate)
+        end
+    end
+end
+
+test "cli document commands save hash backup load and recover"
+    import AppMarkdown
+    set dm_dir to "tests/fixtures/slice2-source/manual"
+    set dm_doc to dm_dir + "/manual.md"
+    set dm_backup to dm_doc + ".bak"
+    set dm_corrupt to dm_doc + ".corrupt"
+    set dm_source to dm_dir + "/manual-source.md"
+    for each dm_candidate in [dm_doc, dm_backup, dm_corrupt, dm_source]
+        if files.exists(dm_candidate) then
+            files.delete(dm_candidate)
+        end
+    end
+    set dm_missing to AppMarkdown.run_command(["doc-status", dm_doc])
+    expect dm_missing.ok to be yes
+    expect contains(dm_missing.output, "Document missing") to be yes
+    set dm_saved to AppMarkdown.run_command(["doc-save", dm_doc, "--text=# One\n\nBody\n"])
+    expect dm_saved.ok to be yes
+    expect contains(dm_saved.output, "Saved") to be yes
+    set dm_status to AppMarkdown.run_command(["doc-status", dm_doc])
+    expect dm_status.ok to be yes
+    expect contains(dm_status.output, "Document ok") to be yes
+    set dm_hash to AppMarkdown.run_command(["doc-hash", dm_doc])
+    expect dm_hash.ok to be yes
+    expect length(dm_hash.output) to be 64
+    set dm_loaded to AppMarkdown.run_command(["doc-load", dm_doc])
+    expect dm_loaded.ok to be yes
+    expect dm_loaded.output to be "# One\n\nBody\n"
+    set dm_conflict to AppMarkdown.run_command(["doc-save", dm_doc, "--text=# Nope\n", "--expected=deadbeef"])
+    expect dm_conflict.ok to be no
+    expect contains(dm_conflict.message, "changed") to be yes
+    set dm_checked to AppMarkdown.run_command(["doc-save", dm_doc, "--text=# Two\n", "--expected=" + dm_hash.output])
+    expect dm_checked.ok to be yes
+    expect files.read(dm_doc) to be "# Two\n"
+    set dm_backed to AppMarkdown.run_command(["doc-backup", dm_doc])
+    expect dm_backed.ok to be yes
+    expect files.exists(dm_backup) to be yes
+    expect files.read(dm_backup) to be "# Two\n"
+    set dm_nothing to AppMarkdown.run_command(["doc-backup", dm_doc + ".missing"])
+    expect dm_nothing.ok to be yes
+    expect contains(dm_nothing.output, "No document") to be yes
+    files.delete(dm_doc)
+    set dm_recovered to AppMarkdown.run_command(["doc-recover", dm_doc])
+    expect dm_recovered.ok to be yes
+    expect dm_recovered.output to be "# Two\n"
+    expect files.read(dm_doc) to be "# Two\n"
+    files.delete(dm_doc)
+    set dm_recovered_load to AppMarkdown.run_command(["doc-load", dm_doc, "--recover"])
+    expect dm_recovered_load.ok to be yes
+    expect dm_recovered_load.output to be "# Two\n"
+    expect AppMarkdown.run_command(["doc-save", dm_doc]).ok to be no
+    expect contains(AppMarkdown.run_command(["doc-save", dm_doc]).message, "needs --text") to be yes
+    files.write(dm_source, "# From File\n")
+    set dm_from_file to AppMarkdown.run_command(["doc-save", dm_doc, "--text-file=" + dm_source])
+    expect dm_from_file.ok to be yes
+    expect files.read(dm_doc) to be "# From File\n"
+    set dm_bad_file to AppMarkdown.run_command(["doc-save", dm_doc, "--text-file=" + dm_source + ".missing"])
+    expect dm_bad_file.ok to be no
+    for each dm_candidate in [dm_doc, dm_backup, dm_corrupt, dm_source]
+        if files.exists(dm_candidate) then
+            files.delete(dm_candidate)
+        end
+    end
+end

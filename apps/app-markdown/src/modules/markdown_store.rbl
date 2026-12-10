@@ -388,6 +388,32 @@ module MarkdownStore
         give back {ok: yes, path: mssdb_path, backup: mssdb_backup.path, error: ""}
     end
 
+    to save_document_checked_with_backup(msdcb_path, msdcb_content, msdcb_expected_hash)
+        if msdcb_expected_hash is nothing or MarkdownStore.blank(to_text(msdcb_expected_hash)) then
+            set msdcb_unchecked to MarkdownStore.save_document_with_backup(msdcb_path, msdcb_content)
+            if msdcb_unchecked.ok is no then
+                give back {ok: no, path: "", backup: msdcb_unchecked.backup, conflict: no, error: msdcb_unchecked.error}
+            end
+            give back {ok: yes, path: msdcb_unchecked.path, backup: msdcb_unchecked.backup, conflict: no, error: ""}
+        end
+        set msdcb_current to MarkdownStore.read_document_hash(msdcb_path)
+        if msdcb_current.ok is no then
+            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: " + msdcb_current.error}
+        end
+        if msdcb_current.hash is not msdcb_expected_hash then
+            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
+        end
+        set msdcb_backup to MarkdownStore.backup_document(msdcb_path)
+        if msdcb_backup.ok is no then
+            give back {ok: no, path: "", backup: "", conflict: no, error: msdcb_backup.error}
+        end
+        set msdcb_saved to MarkdownStore.save_document(msdcb_path, msdcb_content)
+        if msdcb_saved.ok is no then
+            give back {ok: no, path: "", backup: msdcb_backup.path, conflict: no, error: msdcb_saved.error}
+        end
+        give back {ok: yes, path: msdcb_saved.path, backup: msdcb_backup.path, conflict: no, error: ""}
+    end
+
     to quarantine_file(msqf_path, msqf_suffix)
         if MarkdownStore.blank(msqf_path) then
             give back ""

@@ -1,0 +1,161 @@
+// app-markdown Slice 2 reliability tests.
+//
+// Covers combined checked-and-backed-up saves, empty document truncation,
+// help handling for every maintenance command, persistence error paths and
+// byte-limited builds. Every filesystem artifact is removed again.
+test "cli maintenance and document commands expose help"
+    import AppMarkdown
+    set rh_commands to ["cache-status", "cache-health", "cache-check", "cache-verify", "cache-integrity", "cache-repair", "cache-quarantine", "clean", "cache-clear", "lock-status", "lock-check", "outline", "headings", "toc", "doc-status", "doc-hash", "doc-load", "doc-save", "doc-backup", "doc-recover"]
+    for each rh_command in rh_commands
+        set rh_help to AppMarkdown.run_command([rh_command, "--help"])
+        expect rh_help.ok to be yes
+        expect contains(rh_help.output, "Usage") to be yes
+        expect contains(rh_help.output, "app-markdown") to be yes
+    end
+    expect contains(AppMarkdown.run_command(["build", "--help"]).output, "Usage") to be yes
+    expect contains(AppMarkdown.run_command(["render", "--help"]).output, "Usage") to be yes
+end
+
+test "doc-save truncates empty text and combines expected hash with backup"
+    import AppMarkdown
+    import MarkdownStore
+    set rd_doc to "tests/fixtures/.reliability-doc.md"
+    set rd_backup to rd_doc + ".bak"
+    set rd_corrupt to rd_doc + ".corrupt"
+    for each rd_candidate in [rd_doc, rd_backup, rd_corrupt]
+        if files.exists(rd_candidate) then
+            files.delete(rd_candidate)
+        end
+    end
+    expect AppMarkdown.run_command(["doc-save", rd_doc, "--text=# Original\n"]).ok to be yes
+    expect files.read(rd_doc) to be "# Original\n"
+    set rd_cleared to AppMarkdown.run_command(["doc-save", rd_doc, "--text="])
+    expect rd_cleared.ok to be yes
+    expect files.read(rd_doc) to be ""
+    set rd_blank_hash to AppMarkdown.run_command(["doc-hash", rd_doc]).output
+    expect MarkdownStore.hash_format_ok(rd_blank_hash) to be yes
+    set rd_saved to AppMarkdown.run_command(["doc-save", rd_doc, "--text=# Two\n", "--expected=" + rd_blank_hash, "--backup"])
+    expect rd_saved.ok to be yes
+    expect files.read(rd_doc) to be "# Two\n"
+    expect files.exists(rd_backup) to be yes
+    expect files.read(rd_backup) to be ""
+    set rd_conflict to AppMarkdown.run_command(["doc-save", rd_doc, "--text=# Three\n", "--expected=" + rd_blank_hash, "--backup"])
+    expect rd_conflict.ok to be no
+    expect contains(rd_conflict.message, "changed") to be yes
+    expect files.read(rd_doc) to be "# Two\n"
+    expect files.read(rd_backup) to be ""
+    set rd_two_hash to AppMarkdown.run_command(["doc-hash", rd_doc]).output
+    set rd_saved_again to AppMarkdown.run_command(["doc-save", rd_doc, "--text=# Four\n", "--expected=" + rd_two_hash, "--backup"])
+    expect rd_saved_again.ok to be yes
+    expect files.read(rd_doc) to be "# Four\n"
+    expect files.read(rd_backup) to be "# Two\n"
+    expect AppMarkdown.run_command(["doc-save", rd_doc]).ok to be no
+    for each rd_candidate in [rd_doc, rd_backup, rd_corrupt]
+        if files.exists(rd_candidate) then
+            files.delete(rd_candidate)
+        end
+    end
+end
+
+test "persistence helpers reject invalid paths and handle missing files"
+    import AppMarkdown
+    import MarkdownStore
+    set rp_doc to "tests/fixtures/.reliability-persist.md"
+    for each rp_candidate in [rp_doc, rp_doc + ".bak", rp_doc + ".corrupt"]
+        if files.exists(rp_candidate) then
+            files.delete(rp_candidate)
+        end
+    end
+    expect MarkdownStore.load_document("").kind to be "missing"
+    expect MarkdownStore.load_document(rp_doc).kind to be "missing"
+    expect MarkdownStore.load_document("tests/fixtures").kind to be "io"
+    set rp_recovery to MarkdownStore.load_document_with_recovery(rp_doc)
+    expect rp_recovery.ok to be no
+    expect rp_recovery.kind to be "missing"
+    expect MarkdownStore.save_document("", "x").ok to be no
+    expect MarkdownStore.save_document("tests/fixtures", "x").ok to be no
+    expect MarkdownStore.save_document(rp_doc, 7).ok to be no
+    expect MarkdownStore.save_document_checked(rp_doc, "x", "deadbeef").conflict to be yes
+    expect MarkdownStore.save_document_checked(rp_doc, "", "").ok to be yes
+    expect files.read(rp_doc) to be ""
+    set rp_hash to MarkdownStore.document_hash("")
+    expect MarkdownStore.hash_format_ok(rp_hash) to be yes
+    expect MarkdownStore.hash_format_ok("deadbeef") to be no
+    expect MarkdownStore.hash_format_ok(rp_hash + "0") to be no
+    expect MarkdownStore.backup_document(rp_doc + "-missing").path to be ""
+    expect MarkdownStore.backup_document("tests/fixtures").ok to be no
+    expect MarkdownStore.write_atomic("tests/fixtures/no-such-directory/out.html", "x").ok to be no
+    expect MarkdownStore.write_atomic("", "x").ok to be no
+    expect MarkdownStore.read_document_hash(rp_doc).hash to be rp_hash
+    expect MarkdownStore.read_document_hash(rp_doc + "-missing").ok to be no
+    for each rp_candidate in [rp_doc, rp_doc + ".bak", rp_doc + ".corrupt"]
+        if files.exists(rp_candidate) then
+            files.delete(rp_candidate)
+        end
+    end
+end
+
+test "cache and lock helpers reject empty inputs and normalize records"
+    import AppMarkdown
+    import MarkdownStore
+    expect MarkdownStore.cache_find(nothing, "a.md") to be nothing
+    expect MarkdownStore.cache_find({version: 1}, "a.md") to be nothing
+    expect length(MarkdownStore.cache_normalize(nothing)) to be 0
+    expect length(MarkdownStore.cache_normalize([{source: ""}, {source: "a.md", fingerprint: "f", source_hash: "s", output: "a.html", output_hash: "o"}])) to be 1
+    set rl_one to {source: "a.md", fingerprint: "one", source_hash: "s1", output: "a.html", output_hash: "o1"}
+    set rl_two to {source: "a.md", fingerprint: "two", source_hash: "s2", output: "b.html", output_hash: "o2"}
+    set rl_put to MarkdownStore.cache_put([rl_one, rl_one], rl_two)
+    expect length(rl_put) to be 1
+    expect rl_put[0].fingerprint to be "two"
+    expect MarkdownStore.cache_validate({version: 1, entries: []}).status to be "ok"
+    expect MarkdownStore.cache_validate({version: 2, entries: []}).status to be "version"
+    expect MarkdownStore.cache_validate({version: 1}).status to be "ok"
+    expect MarkdownStore.cache_quarantine("").ok to be no
+    expect MarkdownStore.acquire_lock("", 1, "s").ok to be no
+    expect MarkdownStore.release_lock_token("", 1, "s").ok to be no
+    expect MarkdownStore.lock_status("").ok to be no
+    expect MarkdownStore.refresh_lock("", 1, "s").ok to be no
+    expect MarkdownStore.cleanup_temporary_files("").ok to be no
+    expect MarkdownStore.remove_stale_lock("").ok to be no
+end
+
+test "byte-limited builds abort strictly and continue leniently"
+    import AppMarkdown
+    set rb_source to "tests/fixtures/reliability-source"
+    set rb_output to "tests/fixtures/reliability-output"
+    set rb_big to rb_source + "/big.md"
+    set rb_small to rb_source + "/small.md"
+    set rb_big_out to rb_output + "/big.html"
+    set rb_small_out to rb_output + "/small.html"
+    set rb_cache to rb_output + "/.reliability-cache.json"
+    for each rb_candidate in [rb_big, rb_small, rb_big_out, rb_small_out, rb_cache, rb_cache + ".bak", rb_cache + ".corrupt", rb_cache + ".lock"]
+        if files.exists(rb_candidate) then
+            files.delete(rb_candidate)
+        end
+    end
+    files.write(rb_big, "# Big Heading\n\nMore content\n")
+    files.write(rb_small, "# Small\n")
+    set rb_strict to AppMarkdown.run_command(["build", "--source=" + rb_source, "--output=" + rb_output, "--cache-file=" + rb_cache, "--max-bytes=10", "--no-lock"])
+    expect rb_strict.ok to be no
+    expect contains(rb_strict.message, "too large") to be yes
+    expect files.exists(rb_big_out) to be no
+    expect files.exists(rb_small_out) to be no
+    set rb_lenient to AppMarkdown.run_command(["build", "--source=" + rb_source, "--output=" + rb_output, "--cache-file=" + rb_cache, "--max-bytes=10", "--lenient", "--no-lock"])
+    expect rb_lenient.ok to be yes
+    expect contains(rb_lenient.output, "Built 1") to be yes
+    expect contains(rb_lenient.output, "1 error") to be yes
+    expect files.exists(rb_small_out) to be yes
+    expect files.exists(rb_big_out) to be no
+    expect files.read(rb_small_out) to be "<h1>Small</h1>"
+    set rb_full to AppMarkdown.run_command(["build", "--source=" + rb_source, "--output=" + rb_output, "--cache-file=" + rb_cache, "--no-lock"])
+    expect rb_full.ok to be yes
+    expect contains(rb_full.output, "Built 1") to be yes
+    expect contains(rb_full.output, "skipped 1") to be yes
+    expect files.exists(rb_big_out) to be yes
+    expect files.read(rb_big_out) to be "<h1>Big Heading</h1>\n<p>More content</p>"
+    for each rb_candidate in [rb_big, rb_small, rb_big_out, rb_small_out, rb_cache, rb_cache + ".bak", rb_cache + ".corrupt", rb_cache + ".lock"]
+        if files.exists(rb_candidate) then
+            files.delete(rb_candidate)
+        end
+    end
+end

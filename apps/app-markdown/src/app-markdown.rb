@@ -30,6 +30,9 @@ module AppMarkdown
     set md_emit_frames to []
     set md_render_blocks_frames to []
     set md_render_list_frames to []
+    set md_heading_frames to []
+    set md_anchor_ids to no
+    set md_anchor_used to []
 
     // ---- Small text and list helpers -------------------------------------
     to char_at(md1_value, md1_index)
@@ -2032,7 +2035,14 @@ module AppMarkdown
             give back "<p>" + md69_content + "</p>"
         end
         if md69_block.kind is "heading" then
-            give back "<h" + to_text(md69_block.level) + ">" + render_inlines(md69_block.text, md69_refs) + "</h" + to_text(md69_block.level) + ">"
+            set md69_anchor to ""
+            if md_anchor_ids is yes then
+                set md69_plain to render_plain(parse_inlines(md69_block.text, md69_refs))
+                set md69_unique to unique_slug(slugify(md69_plain), md_anchor_used)
+                set md_anchor_used to md69_unique.used
+                set md69_anchor to " id=\"" + escape_attr(md69_unique.slug) + "\""
+            end
+            give back "<h" + to_text(md69_block.level) + md69_anchor + ">" + render_inlines(md69_block.text, md69_refs) + "</h" + to_text(md69_block.level) + ">"
         end
         if md69_block.kind is "thematic_break" then
             give back "<hr />"
@@ -2114,6 +2124,9 @@ module AppMarkdown
         set md_emit_frames to []
         set md_render_blocks_frames to []
         set md_render_list_frames to []
+        set md_heading_frames to []
+        set md_anchor_ids to no
+        set md_anchor_used to []
         set md71_source to strip_bom(md71_source)
         set md71_normalized to text.replace(md71_source, "\r\n", "\n")
         set md71_normalized to text.replace(md71_normalized, "\r", "\n")
@@ -2130,8 +2143,205 @@ module AppMarkdown
         give back render(files.read(md72_path))
     end
 
+    // ---- Document outline, anchors and standalone HTML --------------------
+    to source_blocks(ams_source)
+        set md_block_frames to []
+        set md_list_frames to []
+        set md_inline_frames to []
+        set md_finalize_frames to []
+        set md_plain_frames to []
+        set md_emit_frames to []
+        set md_render_blocks_frames to []
+        set md_render_list_frames to []
+        set md_heading_frames to []
+        set ams_text to strip_bom(ams_source)
+        set ams_text to text.replace(ams_text, "\r\n", "\n")
+        set ams_text to text.replace(ams_text, "\r", "\n")
+        set ams_text to text.replace(ams_text, "\t", "    ")
+        set ams_lines to text.split(ams_text, "\n")
+        if length(ams_lines) > 0 then
+            if ams_lines[length(ams_lines) - 1] is "" then
+                set ams_lines to list_drop_last(ams_lines)
+            end
+        end
+        give back parse_blocks(ams_lines)
+    end
+
+    to slugify(asl_text)
+        set asl_lower to lowercase(to_text(asl_text))
+        set asl_out to ""
+        set asl_dash to no
+        set asl_i to 0
+        while asl_i < length(asl_lower)
+            set asl_ch to char_at(asl_lower, asl_i)
+            if text.index_of("abcdefghijklmnopqrstuvwxyz0123456789_", asl_ch) is not nothing then
+                set asl_out to asl_out + asl_ch
+                set asl_dash to no
+            else
+                if asl_out is not "" and asl_dash is no then
+                    set asl_out to asl_out + "-"
+                    set asl_dash to yes
+                end
+            end
+            set asl_i to asl_i + 1
+        end
+        while ends_with(asl_out, "-") is yes
+            set asl_out to text.slice(asl_out, 0, length(asl_out) - 1)
+        end
+        if asl_out is "" then
+            give back "section"
+        end
+        give back asl_out
+    end
+
+    to unique_slug(asu_base, asu_used)
+        set asu_candidate to asu_base
+        set asu_n to 2
+        while contains(asu_used, asu_candidate) is yes
+            set asu_candidate to asu_base + "-" + to_text(asu_n)
+            set asu_n to asu_n + 1
+        end
+        set asu_next to []
+        for each asu_item in asu_used
+            set asu_next to push(asu_next, asu_item)
+        end
+        set asu_next to push(asu_next, asu_candidate)
+        give back {slug: asu_candidate, used: asu_next}
+    end
+
+    to heading_plain(ahp_text, ahp_defs)
+        give back render_plain(parse_inlines(ahp_text, ahp_defs))
+    end
+
+    to collect_headings(ach_blocks, ach_defs, ach_out, ach_used)
+        set ach_i to 0
+        while ach_i < length(ach_blocks)
+            set ach_block to ach_blocks[ach_i]
+            if ach_block.kind is "heading" then
+                set ach_text to heading_plain(ach_block.text, ach_defs)
+                set ach_unique to unique_slug(slugify(ach_text), ach_used)
+                set ach_used to ach_unique.used
+                set ach_out to push(ach_out, {level: ach_block.level, text: ach_text, slug: ach_unique.slug})
+            else if ach_block.kind is "block_quote" or ach_block.kind is "list" then
+                set md_heading_frames to push(md_heading_frames, {blocks: ach_blocks, defs: ach_defs, out: ach_out, used: ach_used, i: ach_i, block: ach_block})
+                set ach_child_blocks to []
+                if ach_block.kind is "block_quote" then
+                    set ach_child_blocks to ach_block.children
+                else
+                    for each ach_item_blocks in ach_block.items
+                        set ach_child_blocks to chain(ach_child_blocks, ach_item_blocks)
+                    end
+                end
+                set ach_child to collect_headings(ach_child_blocks, ach_defs, ach_out, ach_used)
+                set ach_frame to md_heading_frames[length(md_heading_frames) - 1]
+                set md_heading_frames to list_drop_last(md_heading_frames)
+                set ach_blocks to ach_frame.blocks
+                set ach_defs to ach_frame.defs
+                set ach_out to ach_child.out
+                set ach_used to ach_child.used
+                set ach_i to ach_frame.i
+                set ach_block to ach_frame.block
+            end
+            set ach_i to ach_i + 1
+        end
+        give back {out: ach_out, used: ach_used}
+    end
+
+    to outline(aol_source)
+        set aol_parsed to source_blocks(aol_source)
+        set aol_result to collect_headings(aol_parsed.blocks, aol_parsed.defs, [], [])
+        give back aol_result.out
+    end
+
+    to toc_html(atc_source)
+        set atc_entries to outline(atc_source)
+        if length(atc_entries) is 0 then
+            give back ""
+        end
+        set atc_levels to []
+        set atc_parts to []
+        for each atc_entry in atc_entries
+            set atc_level to atc_entry.level
+            while length(atc_levels) > 0
+                if atc_level >= atc_levels[length(atc_levels) - 1] then
+                    break
+                end
+                set atc_parts to push(atc_parts, "</li></ul>")
+                set atc_levels to list_drop_last(atc_levels)
+            end
+            if length(atc_levels) is 0 then
+                set atc_parts to push(atc_parts, "<ul>")
+                set atc_levels to push(atc_levels, atc_level)
+            else if atc_level > atc_levels[length(atc_levels) - 1] then
+                set atc_parts to push(atc_parts, "<ul>")
+                set atc_levels to push(atc_levels, atc_level)
+            else
+                set atc_parts to push(atc_parts, "</li>")
+            end
+            set atc_parts to push(atc_parts, "<li><a href=\"#" + escape_attr(atc_entry.slug) + "\">" + escape_html(atc_entry.text) + "</a>")
+        end
+        while length(atc_levels) > 0
+            set atc_parts to push(atc_parts, "</li></ul>")
+            set atc_levels to list_drop_last(atc_levels)
+        end
+        give back join(atc_parts, "")
+    end
+
+    to cache_verify(acv_path)
+        import MarkdownStore
+        set acv_loaded to MarkdownStore.cache_load(acv_path)
+        if acv_loaded.status is "missing" then
+            give back {ok: no, healthy: no, checked: 0, valid: 0, missing: 0, mismatched: 0, message: "No cache to verify."}
+        end
+        if acv_loaded.status is not "ok" then
+            give back {ok: no, healthy: no, checked: 0, valid: 0, missing: 0, mismatched: 0, message: "Cache " + acv_loaded.status + ": cannot verify entries."}
+        end
+        set acv_entries to acv_loaded.cache.entries
+        set acv_valid to 0
+        set acv_missing to 0
+        set acv_mismatched to 0
+        for each acv_entry in acv_entries
+            set acv_output to MarkdownStore.field_get(acv_entry, "output").value
+            set acv_output_hash to MarkdownStore.field_get(acv_entry, "output_hash").value
+            if is_text(acv_output) is no or acv_output is "" then
+                set acv_missing to acv_missing + 1
+            else if files.exists(acv_output) is no then
+                set acv_missing to acv_missing + 1
+            else
+                set acv_read to MarkdownStore.read_status(acv_output)
+                if acv_read.ok is no then
+                    set acv_missing to acv_missing + 1
+                else if is_text(acv_output_hash) is yes and MarkdownStore.hash_text(acv_read.text) is not acv_output_hash then
+                    set acv_mismatched to acv_mismatched + 1
+                else
+                    set acv_valid to acv_valid + 1
+                end
+            end
+        end
+        set acv_healthy to no
+        if acv_missing is 0 and acv_mismatched is 0 then
+            set acv_healthy to yes
+        end
+        give back {ok: yes, healthy: acv_healthy, checked: length(acv_entries), valid: acv_valid, missing: acv_missing, mismatched: acv_mismatched, message: "Cache verify: " + to_text(acv_valid) + " ok, " + to_text(acv_missing) + " missing, " + to_text(acv_mismatched) + " mismatched."}
+    end
+
     // ---- Option helpers ---------------------------------------------------
+    to cli_bool(acb_value)
+        if is_text(acb_value) is no then
+            give back {found: no, value: no}
+        end
+        set acb_text to lowercase(trim(acb_value))
+        if acb_text is "yes" or acb_text is "true" or acb_text is "on" or acb_text is "1" then
+            give back {found: yes, value: yes}
+        end
+        if acb_text is "no" or acb_text is "false" or acb_text is "off" or acb_text is "0" then
+            give back {found: yes, value: no}
+        end
+        give back {found: no, value: no}
+    end
+
     to option_text(amot_options, amot_names, amot_default)
+        import MarkdownStore
         if is_record(amot_options) is no then
             give back amot_default
         end
@@ -2145,6 +2355,7 @@ module AppMarkdown
     end
 
     to option_bool(amob_options, amob_names, amob_default)
+        import MarkdownStore
         if is_record(amob_options) is no then
             give back amob_default
         end
@@ -2171,6 +2382,7 @@ module AppMarkdown
     end
 
     to option_number(amon_options, amon_names, amon_default)
+        import MarkdownStore
         if is_record(amon_options) is no then
             give back amon_default
         end
@@ -2187,18 +2399,69 @@ module AppMarkdown
         give back amon_default
     end
 
-    to cli_bool(acb_value)
-        if is_text(acb_value) is no then
-            give back {found: no, value: no}
+    to render_document(adc_source, adc_options)
+        set adc_title to option_text(adc_options, ["title"], "")
+        if adc_title is "" then
+            set adc_title to "Document"
         end
-        set acb_text to lowercase(trim(acb_value))
-        if acb_text is "yes" or acb_text is "true" or acb_text is "on" or acb_text is "1" then
-            give back {found: yes, value: yes}
+        set adc_lang to option_text(adc_options, ["lang", "language"], "en")
+        set adc_css to option_text(adc_options, ["css", "stylesheet"], "")
+        set adc_style to option_text(adc_options, ["style", "inline_css"], "")
+        set adc_toc_on to option_bool(adc_options, ["toc"], no)
+        set adc_anchor_on to option_bool(adc_options, ["anchor_ids", "anchors", "ids"], yes)
+        set adc_parsed to source_blocks(adc_source)
+        set md_anchor_ids to adc_anchor_on
+        set md_anchor_used to []
+        set adc_body to render_blocks(adc_parsed.blocks, adc_parsed.defs, no)
+        set md_anchor_ids to no
+        set adc_head_parts to []
+        set adc_head_parts to push(adc_head_parts, "<meta charset=\"utf-8\" />")
+        set adc_head_parts to push(adc_head_parts, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />")
+        set adc_head_parts to push(adc_head_parts, "<title>" + escape_html(adc_title) + "</title>")
+        if adc_css is not "" then
+            set adc_head_parts to push(adc_head_parts, "<link rel=\"stylesheet\" href=\"" + escape_attr(adc_css) + "\" />")
         end
-        if acb_text is "no" or acb_text is "false" or acb_text is "off" or acb_text is "0" then
-            give back {found: yes, value: no}
+        if adc_style is not "" then
+            set adc_head_parts to push(adc_head_parts, "<style>\n" + adc_style + "\n</style>")
         end
-        give back {found: no, value: no}
+        set adc_parts to []
+        set adc_parts to push(adc_parts, "<!DOCTYPE html>")
+        set adc_parts to push(adc_parts, "<html lang=\"" + escape_attr(adc_lang) + "\">")
+        set adc_parts to push(adc_parts, "<head>")
+        set adc_parts to push(adc_parts, join(adc_head_parts, "\n"))
+        set adc_parts to push(adc_parts, "</head>")
+        set adc_parts to push(adc_parts, "<body>")
+        if adc_toc_on is yes then
+            set adc_toc to toc_html(adc_source)
+            if adc_toc is not "" then
+                set adc_parts to push(adc_parts, "<nav class=\"toc\">")
+                set adc_parts to push(adc_parts, adc_toc)
+                set adc_parts to push(adc_parts, "</nav>")
+            end
+        end
+        if adc_body is not "" then
+            set adc_parts to push(adc_parts, adc_body)
+        end
+        set adc_parts to push(adc_parts, "</body>")
+        set adc_parts to push(adc_parts, "</html>")
+        give back join(adc_parts, "\n")
+    end
+
+    to render_document_to(adt_source, adt_output, adt_options)
+        import MarkdownStore
+        if adt_output is "" then
+            give back {ok: no, output: "", message: "render --output needs a file path."}
+        end
+        set adt_doc to MarkdownStore.load_document(adt_source)
+        if adt_doc.ok is no then
+            give back {ok: no, output: "", message: adt_doc.error}
+        end
+        set adt_html to render_document(adt_doc.text, adt_options)
+        set adt_written to MarkdownStore.write_atomic(adt_output, adt_html)
+        if adt_written.ok is no then
+            give back {ok: no, output: "", message: adt_written.error}
+        end
+        give back {ok: yes, output: adt_html, message: "Rendered " + adt_source + " to " + adt_output + "."}
     end
 
     to cli_success(acs_output)
@@ -2256,7 +2519,7 @@ module AppMarkdown
     end
 
     to build_defaults(abd_ignored)
-        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, help: no}
+        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, standalone: no, title: "", lang: "en", css: "", style: "", toc: no, anchor_ids: yes, dry_run: no, report_json: no, content: "", content_set: no, text_file: "", expected: "", backup: no, recover: no, json: no, help: no}
     end
 
     to parse_build_options(apb_arguments, apb_start)
@@ -2374,6 +2637,109 @@ module AppMarkdown
                         set apb_options.lenient to no
                     else
                         set apb_options.lenient to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--standalone" or apb_arg is "--document" or apb_arg is "--html" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.standalone to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--title" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.title to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--lang" or apb_arg is "--language" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.lang to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--css" or apb_arg is "--stylesheet" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.css to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--style" or apb_arg is "--inline-css" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.style to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--toc" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.toc to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-toc" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.toc to no
+                    else
+                        set apb_options.toc to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--ids" or apb_arg is "--anchors" or apb_arg is "--anchor-ids" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.anchor_ids to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-ids" or apb_arg is "--no-anchors" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.anchor_ids to no
+                    else
+                        set apb_options.anchor_ids to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--dry-run" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.dry_run to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--report-json" or apb_arg is "--json" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.report_json to apb_flag.value
+                    set apb_options.json to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--text" or apb_arg is "--content" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.content to apb_value.value
+                    set apb_options.content_set to yes
+                    set apb_i to apb_value.next
+                else if apb_arg is "--text-file" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.text_file to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--expected" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.expected to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--backup" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.backup to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--recover" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.recover to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--no-backup" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.backup to no
+                    else
+                        set apb_options.backup to yes
                     end
                     set apb_i to apb_flag.next
                 else if apb_arg is "--max-bytes" then
@@ -2556,6 +2922,14 @@ module AppMarkdown
         set abe_flat_on to option_bool(abe_options, ["flat"], no)
         set abe_lenient_on to option_bool(abe_options, ["lenient"], no)
         set abe_max_bytes to option_number(abe_options, ["max_bytes"], MARKDOWN_MAX_BYTES)
+        set abe_standalone_on to option_bool(abe_options, ["standalone", "document", "html"], no)
+        set abe_title to option_text(abe_options, ["title"], "")
+        set abe_lang to option_text(abe_options, ["lang", "language"], "en")
+        set abe_css to option_text(abe_options, ["css", "stylesheet"], "")
+        set abe_style to option_text(abe_options, ["style", "inline_css"], "")
+        set abe_toc_on to option_bool(abe_options, ["toc"], no)
+        set abe_anchor_on to option_bool(abe_options, ["anchor_ids", "anchors", "ids"], yes)
+        set abe_dry_run to option_bool(abe_options, ["dry_run"], no)
         if abe_source is "" then
             give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "build needs --source.", cache_path: "", lock_path: "", cache_status: "missing"}
         end
@@ -2613,7 +2987,11 @@ module AppMarkdown
                     if abe_source_is_dir is yes then
                         set abe_out_path to to_text(path.join(abe_output, abe_out_name))
                     end
-                    set abe_fingerprint to MarkdownStore.hash_text("app-markdown|" + APP_VERSION + "|" + abe_doc.hash + "|" + abe_out_path)
+                    set abe_render_key to "fragment"
+                    if abe_standalone_on is yes then
+                        set abe_render_key to "document|" + abe_title + "|" + abe_lang + "|" + abe_css + "|" + abe_style + "|" + to_text(abe_toc_on) + "|" + to_text(abe_anchor_on)
+                    end
+                    set abe_fingerprint to MarkdownStore.hash_text("app-markdown|" + APP_VERSION + "|" + abe_render_key + "|" + abe_doc.hash + "|" + abe_out_path)
                     set abe_existing to nothing
                     if abe_cache_on is yes then
                         set abe_existing to MarkdownStore.cache_find({version: 1, entries: abe_entries}, abe_file)
@@ -2635,8 +3013,16 @@ module AppMarkdown
                     end
                     if abe_skip is yes then
                         set abe_skipped to abe_skipped + 1
+                    else if abe_dry_run is yes then
+                        set abe_built to abe_built + 1
                     else
-                        set abe_html to render(abe_doc.text)
+                        set abe_html to ""
+                        if abe_standalone_on is yes then
+                            set abe_doc_options to {title: abe_title, lang: abe_lang, css: abe_css, style: abe_style, toc: abe_toc_on, anchor_ids: abe_anchor_on}
+                            set abe_html to render_document(abe_doc.text, abe_doc_options)
+                        else
+                            set abe_html to render(abe_doc.text)
+                        end
                         set abe_written to MarkdownStore.write_atomic(abe_out_path, abe_html)
                         if abe_written.ok is no then
                             if abe_lenient_on is yes then
@@ -2656,9 +3042,9 @@ module AppMarkdown
             end
         end
         if abe_abort is not "" then
-            give back {ok: no, built: abe_built, skipped: abe_skipped, removed: 0, errors: abe_errors, message: abe_abort, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status}
+            give back {ok: no, built: abe_built, skipped: abe_skipped, removed: 0, errors: abe_errors, message: abe_abort, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
         end
-        if abe_cache_on is yes and abe_prune_on is yes then
+        if abe_cache_on is yes and abe_prune_on is yes and abe_dry_run is no then
             set abe_output_root to abe_output
             if abe_source_is_dir is no then
                 set abe_output_root to to_text(path.parent(abe_output))
@@ -2680,7 +3066,7 @@ module AppMarkdown
             end
             set abe_entries to abe_kept
         end
-        if abe_cache_on is yes then
+        if abe_cache_on is yes and abe_dry_run is no then
             set abe_to_save to {version: 1, entries: abe_entries}
             if abe_backup_on is yes then
                 set abe_saved to MarkdownStore.cache_save_with_backup(abe_cache_path, abe_to_save)
@@ -2688,14 +3074,17 @@ module AppMarkdown
                 set abe_saved to MarkdownStore.cache_save(abe_cache_path, MarkdownStore.cache_seal(abe_to_save))
             end
             if abe_saved.ok is no then
-                give back {ok: no, built: abe_built, skipped: abe_skipped, removed: abe_removed, errors: abe_errors, message: abe_saved.message, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status}
+                give back {ok: no, built: abe_built, skipped: abe_skipped, removed: abe_removed, errors: abe_errors, message: abe_saved.message, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
             end
         end
         set abe_message to "Built " + to_text(abe_built) + " file(s), skipped " + to_text(abe_skipped) + ", removed " + to_text(abe_removed) + "."
+        if abe_dry_run is yes then
+            set abe_message to "Would build " + to_text(abe_built) + " file(s), skipped " + to_text(abe_skipped) + ", removed 0."
+        end
         if length(abe_errors) > 0 then
             set abe_message to abe_message + " " + to_text(length(abe_errors)) + " error(s)."
         end
-        give back {ok: yes, built: abe_built, skipped: abe_skipped, removed: abe_removed, errors: abe_errors, message: abe_message, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status}
+        give back {ok: yes, built: abe_built, skipped: abe_skipped, removed: abe_removed, errors: abe_errors, message: abe_message, cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
     end
 
     to build(amb_options)
@@ -2739,7 +3128,7 @@ module AppMarkdown
     end
 
     to usage()
-        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb cache-status|clean|cache-repair|lock-status [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
+        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb outline|toc <file.md>", "  rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>", "  rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]", "  rb run src/main.rb cache-status|clean|cache-repair|cache-verify|lock-status [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes", "  --standalone, --title, --lang, --css, --style, --toc, --no-ids", "  --dry-run, --report-json, --text, --text-file, --expected, --backup", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
         give back join(md73_lines, "\n")
     end
 
@@ -2772,8 +3161,14 @@ module AppMarkdown
             end
             set arc_source to arc_parsed.positionals[0]
             set arc_output to option_text(arc_parsed.options, ["output", "output_dir", "out"], "")
+            set arc_standalone_on to option_bool(arc_parsed.options, ["standalone", "document", "html"], no)
+            set arc_doc_options to {title: option_text(arc_parsed.options, ["title"], ""), lang: option_text(arc_parsed.options, ["lang", "language"], "en"), css: option_text(arc_parsed.options, ["css", "stylesheet"], ""), style: option_text(arc_parsed.options, ["style", "inline_css"], ""), toc: option_bool(arc_parsed.options, ["toc"], no), anchor_ids: option_bool(arc_parsed.options, ["anchor_ids", "anchors", "ids"], yes)}
             if arc_output is not "" then
-                set arc_rendered to render_to(arc_source, arc_output)
+                if arc_standalone_on is yes then
+                    set arc_rendered to render_document_to(arc_source, arc_output, arc_doc_options)
+                else
+                    set arc_rendered to render_to(arc_source, arc_output)
+                end
                 if arc_rendered.ok is no then
                     give back cli_error(arc_rendered.message)
                 end
@@ -2783,7 +3178,44 @@ module AppMarkdown
             if arc_doc.ok is no then
                 give back cli_error(arc_doc.error)
             end
+            if arc_standalone_on is yes then
+                give back cli_success(render_document(arc_doc.text, arc_doc_options))
+            end
             give back cli_success(render(arc_doc.text))
+        end
+        if arc_command is "outline" or arc_command is "headings" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("outline needs one Markdown file path.")
+            end
+            set arc_doc to MarkdownStore.load_document(arc_parsed.positionals[0])
+            if arc_doc.ok is no then
+                give back cli_error(arc_doc.error)
+            end
+            give back cli_success(json.stringify(outline(arc_doc.text)))
+        end
+        if arc_command is "toc" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("toc needs one Markdown file path.")
+            end
+            set arc_doc to MarkdownStore.load_document(arc_parsed.positionals[0])
+            if arc_doc.ok is no then
+                give back cli_error(arc_doc.error)
+            end
+            give back cli_success(toc_html(arc_doc.text))
         end
         if arc_command is "build" then
             set arc_parsed to parse_build_options(arc_args, 1)
@@ -2797,12 +3229,18 @@ module AppMarkdown
             if arc_built.ok is no then
                 give back cli_error(arc_built.message)
             end
+            if option_bool(arc_parsed.options, ["report_json", "json"], no) is yes then
+                give back cli_success(json.stringify(arc_built))
+            end
             give back cli_success(arc_built.message)
         end
         if arc_command is "cache-status" or arc_command is "cache-health" or arc_command is "cache-check" then
             set arc_parsed to parse_build_options(arc_args, 1)
             if arc_parsed.ok is no then
                 give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
             end
             set arc_path to cache_option_path(arc_parsed.options)
             set arc_health to MarkdownStore.cache_health(arc_path)
@@ -2812,10 +3250,25 @@ module AppMarkdown
             end
             give back cli_success(arc_msg)
         end
+        if arc_command is "cache-verify" or arc_command is "cache-integrity" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_path to cache_option_path(arc_parsed.options)
+            set arc_verified to cache_verify(arc_path)
+            give back cli_success(arc_verified.message)
+        end
         if arc_command is "cache-repair" then
             set arc_parsed to parse_build_options(arc_args, 1)
             if arc_parsed.ok is no then
                 give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
             end
             set arc_path to cache_option_path(arc_parsed.options)
             set arc_repaired to MarkdownStore.cache_repair(arc_path)
@@ -2829,6 +3282,9 @@ module AppMarkdown
             if arc_parsed.ok is no then
                 give back cli_error(arc_parsed.message)
             end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
             set arc_path to cache_option_path(arc_parsed.options)
             set arc_quarantined to MarkdownStore.cache_quarantine(arc_path)
             if arc_quarantined.ok is no then
@@ -2841,6 +3297,9 @@ module AppMarkdown
             if arc_parsed.ok is no then
                 give back cli_error(arc_parsed.message)
             end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
             set arc_path to cache_option_path(arc_parsed.options)
             set arc_lock to lock_option_path(arc_parsed.options)
             set arc_removed to 0
@@ -2850,13 +3309,16 @@ module AppMarkdown
                     set arc_removed to arc_removed + 1
                 end
             end
-            set arc_cleaned_temps to MarkdownStore.cleanup_temporary_files(arc_path)
+            MarkdownStore.cleanup_temporary_files(arc_path)
             give back cli_success("Removed " + to_text(arc_removed) + " cache/lock file(s).")
         end
         if arc_command is "lock-status" or arc_command is "lock-check" then
             set arc_parsed to parse_build_options(arc_args, 1)
             if arc_parsed.ok is no then
                 give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
             end
             set arc_lock to lock_option_path(arc_parsed.options)
             set arc_status to MarkdownStore.lock_status(arc_lock)
@@ -2873,6 +3335,138 @@ module AppMarkdown
                 set arc_msg to arc_msg + " (pid " + to_text(arc_status.pid) + ")"
             end
             give back cli_success(arc_msg)
+        end
+        if arc_command is "doc-status" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-status needs one document path.")
+            end
+            set arc_doc to MarkdownStore.load_document(arc_parsed.positionals[0])
+            if arc_doc.ok is yes then
+                give back cli_success("Document ok: " + arc_parsed.positionals[0] + " (" + to_text(length(bytes.from_text(arc_doc.text))) + " bytes, " + arc_doc.hash + ")")
+            end
+            give back cli_success("Document " + arc_doc.kind + ": " + arc_doc.error)
+        end
+        if arc_command is "doc-hash" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-hash needs one document path.")
+            end
+            set arc_hash to MarkdownStore.read_document_hash(arc_parsed.positionals[0])
+            if arc_hash.ok is no then
+                give back cli_error(arc_hash.error)
+            end
+            give back cli_success(arc_hash.hash)
+        end
+        if arc_command is "doc-load" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-load needs one document path.")
+            end
+            set arc_recover_on to option_bool(arc_parsed.options, ["recover"], no)
+            if arc_recover_on is yes then
+                set arc_doc to MarkdownStore.load_document_with_recovery(arc_parsed.positionals[0])
+            else
+                set arc_doc to MarkdownStore.load_document(arc_parsed.positionals[0])
+            end
+            if arc_doc.ok is no then
+                give back cli_error(arc_doc.error)
+            end
+            give back cli_success(arc_doc.text)
+        end
+        if arc_command is "doc-save" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-save needs one document path.")
+            end
+            set arc_content to option_text(arc_parsed.options, ["content", "text"], "")
+            set arc_text_file to option_text(arc_parsed.options, ["text_file"], "")
+            if arc_text_file is not "" then
+                set arc_source_read to MarkdownStore.read_regular(arc_text_file, MARKDOWN_MAX_BYTES)
+                if arc_source_read.ok is no then
+                    give back cli_error("doc-save cannot read --text-file: " + arc_source_read.error)
+                end
+                set arc_content to arc_source_read.text
+            end
+            if arc_text_file is "" and option_bool(arc_parsed.options, ["content_set"], no) is no then
+                give back cli_error("doc-save needs --text or --text-file.")
+            end
+            set arc_expected to option_text(arc_parsed.options, ["expected"], "")
+            set arc_backup_on to option_bool(arc_parsed.options, ["backup"], no)
+            if arc_expected is not "" and arc_backup_on is yes then
+                set arc_saved to MarkdownStore.save_document_checked_with_backup(arc_parsed.positionals[0], arc_content, arc_expected)
+            else if arc_expected is not "" then
+                set arc_saved to MarkdownStore.save_document_checked(arc_parsed.positionals[0], arc_content, arc_expected)
+            else if arc_backup_on is yes then
+                set arc_saved to MarkdownStore.save_document_with_backup(arc_parsed.positionals[0], arc_content)
+            else
+                set arc_saved to MarkdownStore.save_document(arc_parsed.positionals[0], arc_content)
+            end
+            if arc_saved.ok is no then
+                give back cli_error(arc_saved.error)
+            end
+            give back cli_success("Saved " + arc_parsed.positionals[0] + ".")
+        end
+        if arc_command is "doc-backup" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-backup needs one document path.")
+            end
+            set arc_backup to MarkdownStore.backup_document(arc_parsed.positionals[0])
+            if arc_backup.ok is no then
+                give back cli_error(arc_backup.error)
+            end
+            if arc_backup.path is "" then
+                give back cli_success("No document to back up.")
+            end
+            give back cli_success("Backed up " + arc_parsed.positionals[0] + " to " + arc_backup.path + ".")
+        end
+        if arc_command is "doc-recover" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-recover needs one document path.")
+            end
+            set arc_doc to MarkdownStore.load_document_with_recovery(arc_parsed.positionals[0])
+            if arc_doc.ok is no then
+                give back cli_error(arc_doc.error)
+            end
+            give back cli_success(arc_doc.text)
         end
         if starts_with(arc_args[0], "-") is yes then
             give back cli_error("Unknown option: " + arc_args[0])
