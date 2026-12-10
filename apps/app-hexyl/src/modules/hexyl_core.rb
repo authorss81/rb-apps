@@ -3,6 +3,7 @@
 // line-oriented terminal interface. All rendering, classification, parsing,
 // and navigation helpers are pure functions so they can be tested without a
 // terminal or a real file.
+import hexyl_store
 module Hexyl
     constant APP_NAME to "app-hexyl"
     constant APP_VERSION to "0.1.0"
@@ -13,6 +14,8 @@ module Hexyl
     constant OFFSET_DIGITS to 8
     constant MAX_OFFSET to 9007199254740991
     constant GROUP_SIZE to 8
+    constant MAX_GROUP_SIZE to 64
+    constant DEFAULT_STORE to ".hexyl-bookmarks.json"
     constant HEX_DIGITS to "0123456789abcdef"
     // ---- Small shared helpers --------------------------------------------
     to hx_utf8_codepoint(value)
@@ -253,6 +256,13 @@ module Hexyl
         set hx_hex_byte__hb_low to hx_hex_byte__hb_number - hx_hex_byte__hb_high * 16
         give back text.slice(HEX_DIGITS, hx_hex_byte__hb_high, 1) + text.slice(HEX_DIGITS, hx_hex_byte__hb_low, 1)
     end
+    to hx_hex_byte_case(value, uppercase)
+        set hx_hex_byte_case__hc_text to hx_hex_byte(value)
+        if uppercase is yes then
+            give back text.uppercase(hx_hex_byte_case__hc_text)
+        end
+        give back hx_hex_byte_case__hc_text
+    end
     to hx_hex_digit_count(value)
         set hx_hex_digit_count__dc_number to math.floor(value)
         if hx_hex_digit_count__dc_number < 0 then
@@ -297,6 +307,13 @@ module Hexyl
             set hx_hex_offset__ho_index to hx_hex_offset__ho_index + 1
         end
         give back hx_hex_offset__ho_text
+    end
+    to hx_hex_offset_case(value, width, uppercase)
+        set hx_hex_offset_case__oc_text to hx_hex_offset(value, width)
+        if uppercase is yes then
+            give back text.uppercase(hx_hex_offset_case__oc_text)
+        end
+        give back hx_hex_offset_case__oc_text
     end
     to hx_json_escape_unsafe(value)
         set hx_json_escape_unsafe__ju_text to to_text(value)
@@ -422,6 +439,17 @@ module Hexyl
         end
         give back hx_parse_bounded__pb_number
     end
+    to hx_resolve_offset(value, current)
+        set hx_resolve_offset__ro_parsed to hx_parse_offset(value)
+        if hx_resolve_offset__ro_parsed is nothing then
+            give back nothing
+        end
+        set hx_resolve_offset__ro_clean to text.trim(to_text(value))
+        if text.starts_with(hx_resolve_offset__ro_clean, "+") or text.starts_with(hx_resolve_offset__ro_clean, "-") then
+            give back current + hx_resolve_offset__ro_parsed
+        end
+        give back hx_resolve_offset__ro_parsed
+    end
     to hx_parse_hex_pattern(value)
         if is_text(value) is no then
             give back nothing
@@ -466,6 +494,69 @@ module Hexyl
             give back nothing
         end
         give back hx_parse_hex_pattern__hp_out
+    end
+    to hx_is_hex_text(value)
+        if is_text(value) is no or value is "" then
+            give back no
+        end
+        set hx_is_hex_text__ht_index to 0
+        while hx_is_hex_text__ht_index < length(value)
+            set hx_is_hex_text__ht_char to text.lowercase(text.slice(value, hx_is_hex_text__ht_index, 1))
+            if text.index_of(HEX_DIGITS, hx_is_hex_text__ht_char) is nothing then
+                give back no
+            end
+            set hx_is_hex_text__ht_index to hx_is_hex_text__ht_index + 1
+        end
+        give back yes
+    end
+    to hx_parse_hex_dump(source)
+        if is_text(source) is no then
+            give back {ok: no, data: [], message: "hex dump must be text", lines: 0, skipped: 0}
+        end
+        set hx_parse_hex_dump__pd_out to []
+        set hx_parse_hex_dump__pd_lines to 0
+        set hx_parse_hex_dump__pd_skipped to 0
+        for each hx_parse_hex_dump__pd_raw_line in text.split(source, "\n")
+            set hx_parse_hex_dump__pd_line to text.trim(hx_parse_hex_dump__pd_raw_line)
+            if hx_parse_hex_dump__pd_line is not "" then
+                set hx_parse_hex_dump__pd_bar to text.index_of(hx_parse_hex_dump__pd_line, "|")
+                if hx_parse_hex_dump__pd_bar is not nothing then
+                    set hx_parse_hex_dump__pd_line to text.slice(hx_parse_hex_dump__pd_line, 0, hx_parse_hex_dump__pd_bar)
+                end
+                set hx_parse_hex_dump__pd_tokens to hx_split_words(hx_parse_hex_dump__pd_line)
+                if length(hx_parse_hex_dump__pd_tokens) > 0 then
+                    set hx_parse_hex_dump__pd_first to hx_parse_hex_dump__pd_tokens[0]
+                    if length(hx_parse_hex_dump__pd_first) >= 8 and hx_is_hex_text(hx_parse_hex_dump__pd_first) is yes then
+                        set hx_parse_hex_dump__pd_tokens to skip(hx_parse_hex_dump__pd_tokens, 1)
+                    end
+                end
+                set hx_parse_hex_dump__pd_line_bytes to 0
+                for each hx_parse_hex_dump__pd_token in hx_parse_hex_dump__pd_tokens
+                    if hx_parse_hex_dump__pd_token is not "*" then
+                        set hx_parse_hex_dump__pd_clean to hx_parse_hex_dump__pd_token
+                        if text.starts_with(text.lowercase(hx_parse_hex_dump__pd_clean), "0x") then
+                            set hx_parse_hex_dump__pd_clean to text.slice(hx_parse_hex_dump__pd_clean, 2, length(hx_parse_hex_dump__pd_clean) - 2)
+                        end
+                        set hx_parse_hex_dump__pd_bytes to hx_parse_hex_pattern(hx_parse_hex_dump__pd_clean)
+                        if hx_parse_hex_dump__pd_bytes is nothing then
+                            set hx_parse_hex_dump__pd_skipped to hx_parse_hex_dump__pd_skipped + 1
+                        else
+                            for each hx_parse_hex_dump__pd_byte in hx_parse_hex_dump__pd_bytes
+                                set hx_parse_hex_dump__pd_out to push(hx_parse_hex_dump__pd_out, hx_parse_hex_dump__pd_byte)
+                                set hx_parse_hex_dump__pd_line_bytes to hx_parse_hex_dump__pd_line_bytes + 1
+                            end
+                        end
+                    end
+                end
+                if hx_parse_hex_dump__pd_line_bytes > 0 then
+                    set hx_parse_hex_dump__pd_lines to hx_parse_hex_dump__pd_lines + 1
+                end
+            end
+        end
+        if length(hx_parse_hex_dump__pd_out) is 0 then
+            give back {ok: no, data: [], message: "no hex bytes found", lines: hx_parse_hex_dump__pd_lines, skipped: hx_parse_hex_dump__pd_skipped}
+        end
+        give back {ok: yes, data: hx_parse_hex_dump__pd_out, message: "decoded " + to_text(length(hx_parse_hex_dump__pd_out)) + " byte(s)", lines: hx_parse_hex_dump__pd_lines, skipped: hx_parse_hex_dump__pd_skipped}
     end
     to hx_match_at(data, offset, needle)
         if is_list(data) is no or is_list(needle) is no then
@@ -673,6 +764,18 @@ module Hexyl
         end
         give back data[index]
     end
+    to hx_default_view()
+        give back {uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no}
+    end
+    to hx_view_from_state(state)
+        give back {uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze}
+    end
+    to hx_view_is_default(view)
+        if view.uppercase is no and view.group_size is GROUP_SIZE and view.show_ascii is yes and view.squeeze is no then
+            give back yes
+        end
+        give back no
+    end
     to hx_render_line(data, offset, width, use_color, finish)
         give back hx_render_line_range(data, offset, width, use_color, finish, nothing, 0)
     end
@@ -727,6 +830,54 @@ module Hexyl
         end
         give back hx_hex_offset(offset, hx_offset_field_width(length(data))) + "  " + text.join(hx_render_line_range__rl_cells, " ") + "  |" + text.join(hx_render_line_range__rl_ascii, "") + "|"
     end
+    to hx_render_line_view(data, offset, width, use_color, finish, match, match_length, view)
+        set hx_render_line_view__lv_cells to []
+        set hx_render_line_view__lv_ascii to []
+        set hx_render_line_view__lv_index to 0
+        while hx_render_line_view__lv_index < width
+            set hx_render_line_view__lv_value to hx_byte_or_nothing(data, offset + hx_render_line_view__lv_index, finish)
+            if hx_render_line_view__lv_value is nothing then
+                set hx_render_line_view__lv_cells to push(hx_render_line_view__lv_cells, "  ")
+                set hx_render_line_view__lv_ascii to push(hx_render_line_view__lv_ascii, " ")
+            else
+                set hx_render_line_view__lv_class to hx_byte_class(hx_render_line_view__lv_value)
+                set hx_render_line_view__lv_hex to hx_hex_byte_case(hx_render_line_view__lv_value, view.uppercase)
+                set hx_render_line_view__lv_char to hx_printable(hx_render_line_view__lv_value)
+                set hx_render_line_view__lv_hit to hx_cell_in_match(offset + hx_render_line_view__lv_index, match, match_length)
+                set hx_render_line_view__lv_hex to hx_style_cell(hx_render_line_view__lv_hex, hx_render_line_view__lv_class, use_color, hx_render_line_view__lv_hit)
+                set hx_render_line_view__lv_char to hx_style_cell(hx_render_line_view__lv_char, hx_render_line_view__lv_class, use_color, hx_render_line_view__lv_hit)
+                set hx_render_line_view__lv_cells to push(hx_render_line_view__lv_cells, hx_render_line_view__lv_hex)
+                set hx_render_line_view__lv_ascii to push(hx_render_line_view__lv_ascii, hx_render_line_view__lv_char)
+            end
+            if view.group_size > 0 then
+                if (hx_render_line_view__lv_index + 1) % view.group_size is 0 and hx_render_line_view__lv_index + 1 < width then
+                    set hx_render_line_view__lv_cells to push(hx_render_line_view__lv_cells, "")
+                end
+            end
+            set hx_render_line_view__lv_index to hx_render_line_view__lv_index + 1
+        end
+        set hx_render_line_view__lv_text to hx_hex_offset_case(offset, hx_offset_field_width(length(data)), view.uppercase) + "  " + text.join(hx_render_line_view__lv_cells, " ")
+        if view.show_ascii is yes then
+            set hx_render_line_view__lv_text to hx_render_line_view__lv_text + "  |" + text.join(hx_render_line_view__lv_ascii, "") + "|"
+        end
+        give back hx_render_line_view__lv_text
+    end
+    to hx_rows_equal(data, left, right, count)
+        if left < 0 or right < 0 then
+            give back no
+        end
+        if left + count > length(data) or right + count > length(data) then
+            give back no
+        end
+        set hx_rows_equal__re_index to 0
+        while hx_rows_equal__re_index < count
+            if data[left + hx_rows_equal__re_index] is not data[right + hx_rows_equal__re_index] then
+                give back no
+            end
+            set hx_rows_equal__re_index to hx_rows_equal__re_index + 1
+        end
+        give back yes
+    end
     to hx_render_row(data, offset, width)
         give back hx_render_line(data, offset, width, no, length(data))
     end
@@ -744,6 +895,24 @@ module Hexyl
             set hx_column_header_sized__chs_index to hx_column_header_sized__chs_index + 1
         end
         give back hx_fit("Offset", offset_width) + "  " + text.join(hx_column_header_sized__chs_cells, " ") + "  |" + hx_fit("ASCII", width) + "|"
+    end
+    to hx_column_header_view(width, offset_width, view)
+        set hx_column_header_view__cv_cells to []
+        set hx_column_header_view__cv_index to 0
+        while hx_column_header_view__cv_index < width
+            set hx_column_header_view__cv_cells to push(hx_column_header_view__cv_cells, hx_hex_byte_case(hx_column_header_view__cv_index, view.uppercase))
+            if view.group_size > 0 then
+                if (hx_column_header_view__cv_index + 1) % view.group_size is 0 and hx_column_header_view__cv_index + 1 < width then
+                    set hx_column_header_view__cv_cells to push(hx_column_header_view__cv_cells, "")
+                end
+            end
+            set hx_column_header_view__cv_index to hx_column_header_view__cv_index + 1
+        end
+        set hx_column_header_view__cv_text to hx_fit("Offset", offset_width) + "  " + text.join(hx_column_header_view__cv_cells, " ")
+        if view.show_ascii is yes then
+            set hx_column_header_view__cv_text to hx_column_header_view__cv_text + "  |" + hx_fit("ASCII", width) + "|"
+        end
+        give back hx_column_header_view__cv_text
     end
     to hx_column_header(width)
         give back hx_column_header_sized(width, OFFSET_DIGITS)
@@ -764,6 +933,41 @@ module Hexyl
         end
         give back hx_page_slice__ps_lines
     end
+    to hx_page_slice_view(data, offset, rows, width, use_color, finish, match, match_length, view)
+        set hx_page_slice_view__pv_lines to []
+        set hx_page_slice_view__pv_row to 0
+        set hx_page_slice_view__pv_last to offset
+        set hx_page_slice_view__pv_squeezing to no
+        while hx_page_slice_view__pv_row < rows
+            set hx_page_slice_view__pv_line_offset to offset + hx_page_slice_view__pv_row * width
+            if hx_page_slice_view__pv_line_offset >= length(data) then
+                break
+            end
+            if hx_page_slice_view__pv_line_offset >= finish then
+                break
+            end
+            set hx_page_slice_view__pv_can_squeeze to no
+            if view.squeeze is yes and hx_page_slice_view__pv_row > 0 then
+                if hx_page_slice_view__pv_line_offset + width <= finish and hx_page_slice_view__pv_line_offset + width <= length(data) then
+                    if hx_page_slice_view__pv_last + width <= length(data) then
+                        set hx_page_slice_view__pv_can_squeeze to yes
+                    end
+                end
+            end
+            if hx_page_slice_view__pv_can_squeeze is yes and hx_rows_equal(data, hx_page_slice_view__pv_line_offset, hx_page_slice_view__pv_last, width) is yes then
+                if hx_page_slice_view__pv_squeezing is no then
+                    set hx_page_slice_view__pv_lines to push(hx_page_slice_view__pv_lines, "*")
+                    set hx_page_slice_view__pv_squeezing to yes
+                end
+            else
+                set hx_page_slice_view__pv_squeezing to no
+                set hx_page_slice_view__pv_lines to push(hx_page_slice_view__pv_lines, hx_render_line_view(data, hx_page_slice_view__pv_line_offset, width, use_color, finish, match, match_length, view))
+                set hx_page_slice_view__pv_last to hx_page_slice_view__pv_line_offset
+            end
+            set hx_page_slice_view__pv_row to hx_page_slice_view__pv_row + 1
+        end
+        give back hx_page_slice_view__pv_lines
+    end
     to hx_render_page_lines(data, offset, rows, width, use_color, finish)
         give back hx_page_slice(data, offset, rows, width, use_color, finish, nothing, 0)
     end
@@ -772,10 +976,10 @@ module Hexyl
     end
     // ---- Viewer state ----------------------------------------------------
     to hx_default_options()
-        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, errors: []}
+        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, errors: []}
     end
     to hx_copy_state(state)
-        give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match}
+        give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, store_file: state.store_file, store: state.store, store_digest: state.store_digest}
     end
     to hx_state_needle(state)
         if state.search_kind is "hex" then
@@ -821,6 +1025,7 @@ module Hexyl
         give back hx_visible_finish__vf_finish
     end
     to hx_initial_state(options, data)
+        import hexyl_store
         set hx_initial_state__is_use_color to no
         if options.color is "always" then
             set hx_initial_state__is_use_color to yes
@@ -829,7 +1034,16 @@ module Hexyl
         if options.search_hex is not nothing then
             set hx_initial_state__is_kind to "hex"
         end
-        set hx_initial_state__is_state to {path: options.path, data: data, size: length(data), offset: hx_clamp_offset(options.offset, length(data)), width: options.width, rows: options.rows, use_color: hx_initial_state__is_use_color, color_mode: options.color, limit: options.length, message: "", running: yes, show_help: no, search: options.search, search_hex: options.search_hex, search_kind: hx_initial_state__is_kind, search_length: 0, search_match: nothing}
+        set hx_initial_state__is_state to {path: options.path, data: data, size: length(data), offset: hx_clamp_offset(options.offset, length(data)), width: options.width, rows: options.rows, use_color: hx_initial_state__is_use_color, color_mode: options.color, limit: options.length, message: "", running: yes, show_help: no, search: options.search, search_hex: options.search_hex, search_kind: hx_initial_state__is_kind, search_length: 0, search_match: nothing, uppercase: options.uppercase, group_size: options.group_size, show_ascii: options.show_ascii, squeeze: options.squeeze, store_file: options.store_file, store: hexyl_store.hs_default(), store_digest: ""}
+        if options.store_file is not nothing then
+            set hx_initial_state__is_loaded to hexyl_store.hs_store_read(to_text(options.store_file))
+            if hx_initial_state__is_loaded.ok is yes then
+                set hx_initial_state__is_state.store to hx_initial_state__is_loaded.store
+                if hx_initial_state__is_loaded.fresh is not yes then
+                    set hx_initial_state__is_state.store_digest to hexyl_store.hs_store_digest(hx_initial_state__is_loaded.store)
+                end
+            end
+        end
         if options.search is not nothing or options.search_hex is not nothing then
             set hx_initial_state__is_needle to hx_state_needle(hx_initial_state__is_state)
             if hx_initial_state__is_needle is nothing then
@@ -892,8 +1106,9 @@ module Hexyl
     to hx_render_screen(state)
         set hx_render_screen__rs_lines to []
         set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_header(state))
-        set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_column_header_sized(state.width, hx_offset_field_width(state.size)))
-        set hx_render_screen__rs_body to hx_page_slice(state.data, state.offset, state.rows, state.width, state.use_color, hx_visible_finish(state), state.search_match, state.search_length)
+        set hx_render_screen__rs_view to hx_view_from_state(state)
+        set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_column_header_view(state.width, hx_offset_field_width(state.size), hx_render_screen__rs_view))
+        set hx_render_screen__rs_body to hx_page_slice_view(state.data, state.offset, state.rows, state.width, state.use_color, hx_visible_finish(state), state.search_match, state.search_length, hx_render_screen__rs_view)
         if length(hx_render_screen__rs_body) is 0 then
             if state.size is 0 then
                 set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, "(empty file)")
@@ -938,7 +1153,7 @@ module Hexyl
                     set hx_render_json__rj_classes to push(hx_render_json__rj_classes, "padding")
                     set hx_render_json__rj_ascii to hx_render_json__rj_ascii + " "
                 else
-                    set hx_render_json__rj_cells to push(hx_render_json__rj_cells, hx_hex_byte(hx_render_json__rj_value))
+                    set hx_render_json__rj_cells to push(hx_render_json__rj_cells, hx_hex_byte_case(hx_render_json__rj_value, state.uppercase))
                     set hx_render_json__rj_classes to push(hx_render_json__rj_classes, hx_byte_class(hx_render_json__rj_value))
                     set hx_render_json__rj_ascii to hx_render_json__rj_ascii + hx_printable(hx_render_json__rj_value)
                 end
@@ -947,7 +1162,7 @@ module Hexyl
             set hx_render_json__rj_lines to push(hx_render_json__rj_lines, {offset: hx_render_json__rj_line_offset, hex: text.join(hx_render_json__rj_cells, " "), ascii: hx_render_json__rj_ascii, classes: hx_render_json__rj_classes})
             set hx_render_json__rj_row to hx_render_json__rj_row + 1
         end
-        give back {path: state.path, size: state.size, offset: state.offset, width: state.width, rows: state.rows, limit: state.limit, page: hx_current_page(state.offset, state.size, state.rows, state.width), pages: hx_page_count(state.size, state.rows, state.width), search_kind: state.search_kind, search: state.search, search_hex: state.search_hex, search_match: state.search_match, search_length: state.search_length, lines: hx_render_json__rj_lines}
+        give back {path: state.path, size: state.size, offset: state.offset, width: state.width, rows: state.rows, limit: state.limit, page: hx_current_page(state.offset, state.size, state.rows, state.width), pages: hx_page_count(state.size, state.rows, state.width), search_kind: state.search_kind, search: state.search, search_hex: state.search_hex, search_match: state.search_match, search_length: state.search_length, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, digest: hash.sha256(state.data), lines: hx_render_json__rj_lines}
     end
     // ---- Command handling ------------------------------------------------
     to hx_toggle(value)
@@ -1043,7 +1258,32 @@ module Hexyl
         end
         give back "page " + to_text(hx_current_page(state.offset, state.size, state.rows, state.width)) + "/" + to_text(hx_page_count(state.size, state.rows, state.width)) + "  offset " + hx_hex_offset(state.offset, hx_offset_field_width(state.size))
     end
+    to hx_store_path(options)
+        if options.store_file is nothing then
+            give back DEFAULT_STORE
+        end
+        if to_text(options.store_file) is "" then
+            give back DEFAULT_STORE
+        end
+        give back to_text(options.store_file)
+    end
+    to hx_persist_store(state)
+        import hexyl_store
+        set hx_persist_store__ps_path to DEFAULT_STORE
+        if state.store_file is not nothing and to_text(state.store_file) is not "" then
+            set hx_persist_store__ps_path to to_text(state.store_file)
+        end
+        give back hexyl_store.hs_store_write_cas(hx_persist_store__ps_path, state.store_digest, state.store)
+    end
+    to hx_bookmark_summary(entries)
+        set hx_bookmark_summary__bs_parts to []
+        for each hx_bookmark_summary__bs_entry in entries
+            set hx_bookmark_summary__bs_parts to push(hx_bookmark_summary__bs_parts, hx_bookmark_summary__bs_entry.name + "@" + hx_hex_offset(hx_bookmark_summary__bs_entry.offset, OFFSET_DIGITS))
+        end
+        give back text.join(hx_bookmark_summary__bs_parts, ", ")
+    end
     to hx_apply_command(state, line)
+        import hexyl_store
         set hx_apply_command__ac_state to hx_copy_state(state)
         set hx_apply_command__ac_output to nothing
         set hx_apply_command__ac_quit to no
@@ -1090,7 +1330,7 @@ module Hexyl
                 set hx_apply_command__ac_state.offset to 0
                 set hx_apply_command__ac_state.message to "start of file"
             else
-                set hx_apply_command__ac_parsed to hx_parse_offset(hx_apply_command__ac_value)
+                set hx_apply_command__ac_parsed to hx_resolve_offset(hx_apply_command__ac_value, state.offset)
                 if hx_apply_command__ac_parsed is nothing then
                     set hx_apply_command__ac_state.message to "invalid offset: " + hx_sanitize(to_text(hx_apply_command__ac_value))
                 else
@@ -1202,7 +1442,19 @@ module Hexyl
                 set hx_apply_command__ac_state.data to hx_apply_command__ac_reloaded.data
                 set hx_apply_command__ac_state.size to length(hx_apply_command__ac_reloaded.data)
                 set hx_apply_command__ac_state.offset to hx_clamp_offset(state.offset, hx_apply_command__ac_state.size)
+                set hx_apply_command__ac_state.search_match to nothing
+                set hx_apply_command__ac_state.search_length to 0
                 set hx_apply_command__ac_state.message to "reloaded " + to_text(hx_apply_command__ac_state.size) + " bytes"
+                if state.search is not nothing or state.search_hex is not nothing then
+                    set hx_apply_command__ac_result to hx_run_search(hx_apply_command__ac_state, state.search_kind, yes, nothing)
+                    set hx_apply_command__ac_state.offset to hx_apply_command__ac_result.offset
+                    set hx_apply_command__ac_state.search to hx_apply_command__ac_result.search
+                    set hx_apply_command__ac_state.search_hex to hx_apply_command__ac_result.search_hex
+                    set hx_apply_command__ac_state.search_kind to hx_apply_command__ac_result.search_kind
+                    set hx_apply_command__ac_state.search_length to hx_apply_command__ac_result.search_length
+                    set hx_apply_command__ac_state.search_match to hx_apply_command__ac_result.search_match
+                    set hx_apply_command__ac_state.message to hx_apply_command__ac_state.message + "; " + hx_apply_command__ac_result.message
+                end
             end
         else if hx_apply_command__ac_command is "r" or hx_apply_command__ac_command is "refresh" then
             set hx_apply_command__ac_state.message to "refreshed"
@@ -1213,8 +1465,118 @@ module Hexyl
             else
                 set hx_apply_command__ac_state.message to "help off"
             end
+        else if hx_apply_command__ac_command is "uppercase" or hx_apply_command__ac_command is "upper" then
+            set hx_apply_command__ac_state.uppercase to yes
+            set hx_apply_command__ac_state.message to "uppercase on"
+        else if hx_apply_command__ac_command is "lowercase" or hx_apply_command__ac_command is "lower" then
+            set hx_apply_command__ac_state.uppercase to no
+            set hx_apply_command__ac_state.message to "uppercase off"
+        else if hx_apply_command__ac_command is "group" or hx_apply_command__ac_command is "group-size" then
+            set hx_apply_command__ac_parsed to hx_parse_bounded(hx_apply_command__ac_value, 0, MAX_GROUP_SIZE)
+            if hx_apply_command__ac_parsed is nothing then
+                set hx_apply_command__ac_state.message to "group size must be 0-" + to_text(MAX_GROUP_SIZE)
+            else
+                set hx_apply_command__ac_state.group_size to hx_apply_command__ac_parsed
+                set hx_apply_command__ac_state.message to "group size " + to_text(hx_apply_command__ac_parsed)
+            end
+        else if hx_apply_command__ac_command is "ascii" then
+            set hx_apply_command__ac_state.show_ascii to yes
+            set hx_apply_command__ac_state.message to "ascii on"
+        else if hx_apply_command__ac_command is "no-ascii" or hx_apply_command__ac_command is "hex-only" then
+            set hx_apply_command__ac_state.show_ascii to no
+            set hx_apply_command__ac_state.message to "ascii off"
+        else if hx_apply_command__ac_command is "squeeze" then
+            set hx_apply_command__ac_state.squeeze to yes
+            set hx_apply_command__ac_state.message to "squeeze on"
+        else if hx_apply_command__ac_command is "no-squeeze" then
+            set hx_apply_command__ac_state.squeeze to no
+            set hx_apply_command__ac_state.message to "squeeze off"
+        else if hx_apply_command__ac_command is "bookmark" then
+            if hx_apply_command__ac_value is nothing then
+                set hx_apply_command__ac_state.message to "bookmark needs a name"
+            else
+                set hx_apply_command__ac_result to hexyl_store.hs_bookmark_set(state.store, state.path, hx_apply_command__ac_value, state.offset, 0)
+                if hx_apply_command__ac_result.ok is no then
+                    set hx_apply_command__ac_state.message to hx_sanitize(hx_apply_command__ac_result.message)
+                else
+                    set hx_apply_command__ac_state.store to hx_apply_command__ac_result.store
+                    set hx_apply_command__ac_state.message to hx_sanitize(hx_apply_command__ac_result.message)
+                    set hx_apply_command__ac_persist to hx_persist_store(hx_apply_command__ac_state)
+                    if hx_apply_command__ac_persist.ok is no then
+                        set hx_apply_command__ac_state.message to hx_apply_command__ac_state.message + " (" + hx_sanitize(hx_apply_command__ac_persist.message) + ")"
+                    else
+                        set hx_apply_command__ac_state.store to hx_apply_command__ac_persist.store
+                        set hx_apply_command__ac_state.store_digest to hx_apply_command__ac_persist.digest
+                    end
+                end
+            end
+        else if hx_apply_command__ac_command is "bookmarks" or hx_apply_command__ac_command is "list-bookmarks" then
+            set hx_apply_command__ac_entries to hexyl_store.hs_bookmarks_for(state.store, state.path)
+            if length(hx_apply_command__ac_entries) is 0 then
+                set hx_apply_command__ac_state.message to "no bookmarks for " + hx_sanitize(to_text(state.path))
+            else
+                set hx_apply_command__ac_state.message to "bookmarks: " + hx_bookmark_summary(hx_apply_command__ac_entries)
+            end
+        else if hx_apply_command__ac_command is "delete-bookmark" or hx_apply_command__ac_command is "unbookmark" then
+            if hx_apply_command__ac_value is nothing then
+                set hx_apply_command__ac_state.message to "delete-bookmark needs a name"
+            else
+                set hx_apply_command__ac_result to hexyl_store.hs_bookmark_remove(state.store, state.path, hx_apply_command__ac_value)
+                set hx_apply_command__ac_state.message to hx_sanitize(hx_apply_command__ac_result.message)
+                if hx_apply_command__ac_result.ok is yes then
+                    set hx_apply_command__ac_state.store to hx_apply_command__ac_result.store
+                    set hx_apply_command__ac_persist to hx_persist_store(hx_apply_command__ac_state)
+                    if hx_apply_command__ac_persist.ok is no then
+                        set hx_apply_command__ac_state.message to hx_apply_command__ac_state.message + " (" + hx_sanitize(hx_apply_command__ac_persist.message) + ")"
+                    else
+                        set hx_apply_command__ac_state.store to hx_apply_command__ac_persist.store
+                        set hx_apply_command__ac_state.store_digest to hx_apply_command__ac_persist.digest
+                    end
+                end
+            end
+        else if hx_apply_command__ac_command is "goto-bookmark" then
+            if hx_apply_command__ac_value is nothing then
+                set hx_apply_command__ac_state.message to "goto-bookmark needs a name"
+            else
+                set hx_apply_command__ac_bookmark_offset to hexyl_store.hs_bookmark_get(state.store, state.path, hx_apply_command__ac_value)
+                if hx_apply_command__ac_bookmark_offset is nothing then
+                    set hx_apply_command__ac_state.message to "no bookmark named " + hx_sanitize(to_text(hx_apply_command__ac_value))
+                else
+                    set hx_apply_command__ac_state.offset to hx_clamp_offset(hx_apply_command__ac_bookmark_offset, state.size)
+                    set hx_apply_command__ac_state.message to "bookmark " + hx_sanitize(to_text(hx_apply_command__ac_value)) + " at " + hx_hex_offset(hx_apply_command__ac_state.offset, OFFSET_DIGITS)
+                end
+            end
+        else if hx_apply_command__ac_command is "save-session" then
+            set hx_apply_command__ac_result to hexyl_store.hs_view_set(state.store, state.path, state.offset, state.width, state.rows, state.color_mode, 0)
+            set hx_apply_command__ac_state.message to hx_sanitize(hx_apply_command__ac_result.message)
+            if hx_apply_command__ac_result.ok is yes then
+                set hx_apply_command__ac_state.store to hx_apply_command__ac_result.store
+                set hx_apply_command__ac_persist to hx_persist_store(hx_apply_command__ac_state)
+                if hx_apply_command__ac_persist.ok is no then
+                    set hx_apply_command__ac_state.message to hx_apply_command__ac_state.message + " (" + hx_sanitize(hx_apply_command__ac_persist.message) + ")"
+                else
+                    set hx_apply_command__ac_state.store to hx_apply_command__ac_persist.store
+                    set hx_apply_command__ac_state.store_digest to hx_apply_command__ac_persist.digest
+                end
+            end
+        else if hx_apply_command__ac_command is "restore-session" then
+            set hx_apply_command__ac_view to hexyl_store.hs_view_get(state.store, state.path)
+            if hx_apply_command__ac_view is nothing then
+                set hx_apply_command__ac_state.message to "no saved session for " + hx_sanitize(to_text(state.path))
+            else
+                set hx_apply_command__ac_state.offset to hx_clamp_offset(hx_apply_command__ac_view.offset, state.size)
+                set hx_apply_command__ac_state.width to hx_apply_command__ac_view.width
+                set hx_apply_command__ac_state.rows to hx_apply_command__ac_view.rows
+                set hx_apply_command__ac_state.color_mode to hx_apply_command__ac_view.color
+                if hx_apply_command__ac_view.color is "always" then
+                    set hx_apply_command__ac_state.use_color to yes
+                else
+                    set hx_apply_command__ac_state.use_color to no
+                end
+                set hx_apply_command__ac_state.message to "restored session at " + hx_hex_offset(hx_apply_command__ac_state.offset, OFFSET_DIGITS)
+            end
         else
-            set hx_apply_command__ac_parsed to hx_parse_offset(hx_apply_command__ac_raw)
+            set hx_apply_command__ac_parsed to hx_resolve_offset(hx_apply_command__ac_raw, state.offset)
             if hx_apply_command__ac_parsed is not nothing then
                 set hx_apply_command__ac_state.offset to hx_clamp_offset(hx_apply_command__ac_parsed, state.size)
                 set hx_apply_command__ac_state.message to "offset " + hx_hex_offset(hx_apply_command__ac_state.offset, OFFSET_DIGITS)
@@ -1265,7 +1627,158 @@ module Hexyl
                     set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "invalid color mode: " + hx_sanitize(to_text(hx_parse_args__pa_mode)) + " (expected auto, always, or never)")
                 end
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
-            else if hx_parse_args__pa_argument is "--offset" or hx_parse_args__pa_argument is "-o" then
+            else if hx_parse_args__pa_argument is "--uppercase" or hx_parse_args__pa_argument is "-u" then
+                set hx_parse_args__pa_options.uppercase to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--lowercase" then
+                set hx_parse_args__pa_options.uppercase to no
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--group-size" or hx_parse_args__pa_argument is "--group" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--group-size needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_parsed to hx_parse_bounded(arguments[hx_parse_args__pa_index + 1], 0, MAX_GROUP_SIZE)
+                    if hx_parse_args__pa_parsed is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--group-size must be 0-" + to_text(MAX_GROUP_SIZE))
+                    else
+                        set hx_parse_args__pa_options.group_size to hx_parse_args__pa_parsed
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--group-size=") then
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, 13, length(hx_parse_args__pa_argument) - 13), 0, MAX_GROUP_SIZE)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--group-size must be 0-" + to_text(MAX_GROUP_SIZE))
+                else
+                    set hx_parse_args__pa_options.group_size to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "--group=") then
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, 8, length(hx_parse_args__pa_argument) - 8), 0, MAX_GROUP_SIZE)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--group-size must be 0-" + to_text(MAX_GROUP_SIZE))
+                else
+                    set hx_parse_args__pa_options.group_size to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--no-ascii" or hx_parse_args__pa_argument is "--hex-only" then
+                set hx_parse_args__pa_options.show_ascii to no
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--ascii" then
+                set hx_parse_args__pa_options.show_ascii to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--squeeze" then
+                set hx_parse_args__pa_options.squeeze to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--no-squeeze" then
+                set hx_parse_args__pa_options.squeeze to no
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--store" or hx_parse_args__pa_argument is "--bookmark-file" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_store to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_args__pa_store is "" then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a non-empty path")
+                    else
+                        set hx_parse_args__pa_options.store_file to hx_parse_args__pa_store
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--store=") then
+                set hx_parse_args__pa_store to text.slice(hx_parse_args__pa_argument, 8, length(hx_parse_args__pa_argument) - 8)
+                if hx_parse_args__pa_store is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--store needs a non-empty path")
+                else
+                    set hx_parse_args__pa_options.store_file to hx_parse_args__pa_store
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "--bookmark-file=") then
+                set hx_parse_args__pa_store to text.slice(hx_parse_args__pa_argument, 16, length(hx_parse_args__pa_argument) - 16)
+                if hx_parse_args__pa_store is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--bookmark-file needs a non-empty path")
+                else
+                    set hx_parse_args__pa_options.store_file to hx_parse_args__pa_store
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--bookmark" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--bookmark needs a name")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_name to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_args__pa_name is "" then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--bookmark needs a non-empty name")
+                    else
+                        set hx_parse_args__pa_options.bookmark to hx_parse_args__pa_name
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--bookmark=") then
+                set hx_parse_args__pa_name to text.slice(hx_parse_args__pa_argument, 11, length(hx_parse_args__pa_argument) - 11)
+                if hx_parse_args__pa_name is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--bookmark needs a non-empty name")
+                else
+                    set hx_parse_args__pa_options.bookmark to hx_parse_args__pa_name
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--goto-bookmark" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--goto-bookmark needs a name")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_name to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_args__pa_name is "" then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--goto-bookmark needs a non-empty name")
+                    else
+                        set hx_parse_args__pa_options.goto_bookmark to hx_parse_args__pa_name
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--goto-bookmark=") then
+                set hx_parse_args__pa_name to text.slice(hx_parse_args__pa_argument, 16, length(hx_parse_args__pa_argument) - 16)
+                if hx_parse_args__pa_name is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--goto-bookmark needs a non-empty name")
+                else
+                    set hx_parse_args__pa_options.goto_bookmark to hx_parse_args__pa_name
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--list-bookmarks" or hx_parse_args__pa_argument is "--bookmarks" then
+                set hx_parse_args__pa_options.list_bookmarks to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--save-session" then
+                set hx_parse_args__pa_options.save_session to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--restore-session" then
+                set hx_parse_args__pa_options.restore_session to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--reverse" then
+                set hx_parse_args__pa_options.reverse to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--output" or hx_parse_args__pa_argument is "-O" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--output needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_output to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_args__pa_output is "" then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--output needs a non-empty path")
+                    else
+                        set hx_parse_args__pa_options.output to hx_parse_args__pa_output
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--output=") then
+                set hx_parse_args__pa_output to text.slice(hx_parse_args__pa_argument, 9, length(hx_parse_args__pa_argument) - 9)
+                if hx_parse_args__pa_output is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--output needs a non-empty path")
+                else
+                    set hx_parse_args__pa_options.output to hx_parse_args__pa_output
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--offset" or hx_parse_args__pa_argument is "-o" or hx_parse_args__pa_argument is "--skip" or hx_parse_args__pa_argument is "--seek" then
                 if hx_parse_args__pa_index + 1 >= length(arguments) then
                     set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--offset needs a value")
                     set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
@@ -1278,8 +1791,9 @@ module Hexyl
                     end
                     set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
                 end
-            else if text.starts_with(hx_parse_args__pa_argument, "--offset=") then
-                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, 9, length(hx_parse_args__pa_argument) - 9), 0, MAX_OFFSET)
+            else if text.starts_with(hx_parse_args__pa_argument, "--offset=") or text.starts_with(hx_parse_args__pa_argument, "--skip=") or text.starts_with(hx_parse_args__pa_argument, "--seek=") then
+                set hx_parse_args__pa_separator to text.index_of(hx_parse_args__pa_argument, "=")
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, hx_parse_args__pa_separator + 1, length(hx_parse_args__pa_argument) - hx_parse_args__pa_separator - 1), 0, MAX_OFFSET)
                 if hx_parse_args__pa_parsed is nothing then
                     set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--offset needs a non-negative number")
                 else
@@ -1365,7 +1879,7 @@ module Hexyl
                     set hx_parse_args__pa_options.search_hex to hx_parse_args__pa_search
                 end
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
-            else if hx_parse_args__pa_argument is "--width" or hx_parse_args__pa_argument is "-w" then
+            else if hx_parse_args__pa_argument is "--width" or hx_parse_args__pa_argument is "-w" or hx_parse_args__pa_argument is "--columns" or hx_parse_args__pa_argument is "--cols" then
                 if hx_parse_args__pa_index + 1 >= length(arguments) then
                     set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--width needs a value")
                     set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
@@ -1386,7 +1900,16 @@ module Hexyl
                     set hx_parse_args__pa_options.width to hx_parse_args__pa_parsed
                 end
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
-            else if hx_parse_args__pa_argument is "--rows" or hx_parse_args__pa_argument is "-r" then
+            else if text.starts_with(hx_parse_args__pa_argument, "--columns=") or text.starts_with(hx_parse_args__pa_argument, "--cols=") then
+                set hx_parse_args__pa_separator to text.index_of(hx_parse_args__pa_argument, "=")
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, hx_parse_args__pa_separator + 1, length(hx_parse_args__pa_argument) - hx_parse_args__pa_separator - 1), 1, MAX_WIDTH)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--columns must be 1-" + to_text(MAX_WIDTH))
+                else
+                    set hx_parse_args__pa_options.width to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--rows" or hx_parse_args__pa_argument is "-r" or hx_parse_args__pa_argument is "--lines" or hx_parse_args__pa_argument is "--height" then
                 if hx_parse_args__pa_index + 1 >= length(arguments) then
                     set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--rows needs a value")
                     set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
@@ -1407,6 +1930,15 @@ module Hexyl
                     set hx_parse_args__pa_options.rows to hx_parse_args__pa_parsed
                 end
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "--lines=") or text.starts_with(hx_parse_args__pa_argument, "--height=") then
+                set hx_parse_args__pa_separator to text.index_of(hx_parse_args__pa_argument, "=")
+                set hx_parse_args__pa_parsed to hx_parse_bounded(text.slice(hx_parse_args__pa_argument, hx_parse_args__pa_separator + 1, length(hx_parse_args__pa_argument) - hx_parse_args__pa_separator - 1), 1, MAX_ROWS)
+                if hx_parse_args__pa_parsed is nothing then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--lines must be 1-" + to_text(MAX_ROWS))
+                else
+                    set hx_parse_args__pa_options.rows to hx_parse_args__pa_parsed
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
             else if text.starts_with(hx_parse_args__pa_argument, "-") and hx_parse_args__pa_argument is not "-" then
                 set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "unknown option: " + hx_sanitize(to_text(hx_parse_args__pa_argument)))
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
@@ -1418,11 +1950,23 @@ module Hexyl
         if hx_parse_args__pa_options.search is not nothing and hx_parse_args__pa_options.search_hex is not nothing then
             set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --search or --search-hex, not both")
         end
+        if hx_parse_args__pa_options.bookmark is not nothing and hx_parse_args__pa_options.goto_bookmark is not nothing then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --bookmark or --goto-bookmark, not both")
+        end
+        if hx_parse_args__pa_options.reverse is yes and hx_parse_args__pa_options.json is yes then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --reverse or --json, not both")
+        end
+        if hx_parse_args__pa_options.reverse is yes and hx_parse_args__pa_options.interactive is yes then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --reverse or --interactive, not both")
+        end
+        if hx_parse_args__pa_options.output is not nothing and hx_parse_args__pa_options.reverse is no then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--output requires --reverse")
+        end
         if length(hx_parse_args__pa_positional) > 1 then
             set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "expected a single file path, got " + to_text(length(hx_parse_args__pa_positional)))
         end
         if length(hx_parse_args__pa_positional) is 0 then
-            if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no then
+            if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no and hx_parse_args__pa_options.list_bookmarks is no then
                 set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "missing FILE argument")
             end
         else
@@ -1433,7 +1977,7 @@ module Hexyl
     end
     // ---- Help and entry point --------------------------------------------
     to hx_help_text()
-        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n      --columns N       alias for --width (--cols is also accepted)\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --lines N         alias for --rows (--height is also accepted)\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -u, --uppercase       render hex digits in uppercase\n      --lowercase       render hex digits in lowercase\n      --group-size N    group bytes in the hex panel, 0 disables grouping\n      --ascii           show the ASCII panel (default)\n      --no-ascii        hide the ASCII panel\n      --squeeze         collapse repeated rows into '*'\n      --no-squeeze      show every row\n      --store PATH      bookmark and session store file (default " + DEFAULT_STORE + ")\n      --bookmark NAME   save the current offset as NAME\n      --goto-bookmark N jump to a saved bookmark\n      --list-bookmarks  list saved bookmarks for FILE (--bookmarks is an alias)\n      --save-session    save the current view for FILE\n      --restore-session restore the saved view for FILE\n      --reverse         dump all bytes as hex instead of a page\n  -O, --output PATH     write --reverse output to PATH instead of stdout\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  g +N, g -N            jump forward or backward from the current offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  uppercase, lowercase  toggle uppercase hex digits\n  group N               group the hex panel (0 disables)\n  ascii, no-ascii       toggle the ASCII panel\n  squeeze, no-squeeze   toggle collapsing repeated rows\n  bookmark NAME         save the current offset as NAME\n  bookmarks             list saved bookmarks\n  delete-bookmark NAME  forget a saved bookmark\n  goto-bookmark NAME    jump to a saved bookmark\n  save-session          save the current view\n  restore-session       restore the saved view\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
     end
     to hx_run_tui(state)
         while state.running is yes
@@ -1457,7 +2001,62 @@ module Hexyl
         say "Goodbye."
         give back nothing
     end
+    to hx_render_reverse(state)
+        set hx_render_reverse__rr_view to hx_view_from_state(state)
+        set hx_render_reverse__rr_lines to []
+        set hx_render_reverse__rr_offset to 0
+        while hx_render_reverse__rr_offset < state.size
+            set hx_render_reverse__rr_width to state.width
+            if state.size - hx_render_reverse__rr_offset < hx_render_reverse__rr_width then
+                set hx_render_reverse__rr_width to state.size - hx_render_reverse__rr_offset
+            end
+            set hx_render_reverse__rr_lines to push(hx_render_reverse__rr_lines, hx_render_line_view(state.data, hx_render_reverse__rr_offset, hx_render_reverse__rr_width, no, state.size, nothing, 0, hx_render_reverse__rr_view))
+            set hx_render_reverse__rr_offset to hx_render_reverse__rr_offset + hx_render_reverse__rr_width
+        end
+        give back text.join(hx_render_reverse__rr_lines, "\n")
+    end
+    to hx_write_bytes(path, data)
+        if path is nothing or path is "" or path is "-" or path is "/dev/stdout" then
+            print(data)
+            give back {ok: yes, message: ""}
+        end
+        try
+            bytes.write(to_text(path), bytes.from_text(data))
+        catch error of Error hx_write_bytes__wb_problem
+            give back {ok: no, message: "cannot write " + to_text(path) + ": " + hx_write_bytes__wb_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to hx_list_bookmarks(options)
+        import hexyl_store
+        set hx_list_bookmarks__lb_read to hexyl_store.hs_store_read(hx_store_path(options))
+        if hx_list_bookmarks__lb_read.ok is no then
+            console.error("Error: " + hx_sanitize(hx_list_bookmarks__lb_read.message))
+            give back nothing
+        end
+        if options.path is nothing then
+            set hx_list_bookmarks__lb_entries to hexyl_store.hs_all_bookmarks(hx_list_bookmarks__lb_read.store)
+            if length(hx_list_bookmarks__lb_entries) is 0 then
+                say "no bookmarks in " + hx_store_path(options)
+                give back nothing
+            end
+            for each hx_list_bookmarks__lb_entry in hx_list_bookmarks__lb_entries
+                say hx_sanitize(hx_list_bookmarks__lb_entry.path) + ": " + hx_sanitize(hx_list_bookmarks__lb_entry.name) + "@" + hx_hex_offset(hx_list_bookmarks__lb_entry.offset, OFFSET_DIGITS)
+            end
+            give back nothing
+        end
+        set hx_list_bookmarks__lb_for to hexyl_store.hs_bookmarks_for(hx_list_bookmarks__lb_read.store, options.path)
+        if length(hx_list_bookmarks__lb_for) is 0 then
+            say "no bookmarks for " + hx_sanitize(to_text(options.path))
+            give back nothing
+        end
+        for each hx_list_bookmarks__lb_match in hx_list_bookmarks__lb_for
+            say hx_sanitize(hx_list_bookmarks__lb_match.name) + "@" + hx_hex_offset(hx_list_bookmarks__lb_match.offset, OFFSET_DIGITS)
+        end
+        give back nothing
+    end
     to main(main_arguments)
+        import hexyl_store
         set main_options to hx_parse_args(main_arguments)
         if main_options.help is yes then
             say hx_help_text()
@@ -1474,12 +2073,78 @@ module Hexyl
             console.error("Try '" + APP_NAME + " --help' for usage.")
             give back nothing
         end
+        if main_options.list_bookmarks is yes then
+            hx_list_bookmarks(main_options)
+            give back nothing
+        end
         set main_loaded to hx_load_file(main_options.path)
         if main_loaded.ok is no then
             console.error("Error: " + main_loaded.message)
             give back nothing
         end
         set main_state to hx_initial_state(main_options, main_loaded.data)
+        set main_store_read to hexyl_store.hs_store_read(hx_store_path(main_options))
+        if main_store_read.ok is yes then
+            set main_state.store to main_store_read.store
+            if main_store_read.fresh is not yes then
+                set main_state.store_digest to hexyl_store.hs_store_digest(main_store_read.store)
+            end
+        end
+        if main_options.restore_session is yes then
+            set main_view to hexyl_store.hs_view_get(main_state.store, main_state.path)
+            if main_view is not nothing then
+                set main_state.offset to hx_clamp_offset(main_view.offset, main_state.size)
+                set main_state.width to main_view.width
+                set main_state.rows to main_view.rows
+                set main_state.color_mode to main_view.color
+                if main_view.color is "always" then
+                    set main_state.use_color to yes
+                else
+                    set main_state.use_color to no
+                end
+            end
+        end
+        if main_options.goto_bookmark is not nothing then
+            set main_bookmark_offset to hexyl_store.hs_bookmark_get(main_state.store, main_state.path, main_options.goto_bookmark)
+            if main_bookmark_offset is nothing then
+                console.error("Error: no bookmark named " + hx_sanitize(to_text(main_options.goto_bookmark)))
+                give back nothing
+            end
+            set main_state.offset to hx_clamp_offset(main_bookmark_offset, main_state.size)
+        end
+        if main_options.bookmark is not nothing then
+            set main_bookmark_set to hexyl_store.hs_bookmark_set(main_state.store, main_state.path, main_options.bookmark, main_state.offset, 0)
+            if main_bookmark_set.ok is no then
+                console.error("Error: " + hx_sanitize(main_bookmark_set.message))
+                give back nothing
+            end
+            set main_state.store to main_bookmark_set.store
+            set main_bookmark_persist to hx_persist_store(main_state)
+            if main_bookmark_persist.ok is no then
+                console.error("Error: " + hx_sanitize(main_bookmark_persist.message))
+                give back nothing
+            end
+            set main_state.store to main_bookmark_persist.store
+            set main_state.store_digest to main_bookmark_persist.digest
+        end
+        if main_options.save_session is yes then
+            set main_view_saved to hexyl_store.hs_view_set(main_state.store, main_state.path, main_state.offset, main_state.width, main_state.rows, main_state.color_mode, 0)
+            set main_state.store to main_view_saved.store
+            set main_view_persist to hx_persist_store(main_state)
+            if main_view_persist.ok is no then
+                console.error("Error: " + hx_sanitize(main_view_persist.message))
+                give back nothing
+            end
+            set main_state.store to main_view_persist.store
+            set main_state.store_digest to main_view_persist.digest
+        end
+        if main_options.reverse is yes then
+            set main_reverse_written to hx_write_bytes(main_options.output, hx_render_reverse(main_state) + "\n")
+            if main_reverse_written.ok is no then
+                console.error("Error: " + hx_sanitize(main_reverse_written.message))
+            end
+            give back nothing
+        end
         if main_options.json is yes then
             say hx_json_escape_unsafe(json.stringify(hx_render_json(main_state)))
             give back nothing

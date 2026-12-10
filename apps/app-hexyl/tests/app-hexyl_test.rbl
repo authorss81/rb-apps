@@ -1,0 +1,610 @@
+// app-hexyl hardening tests: durable bookmarks, session persistence, atomic
+// writes, corrupt-store recovery, view options, hex-dump parsing, reverse
+// output, CLI aliases and interactive commands. All state lives in /tmp files
+// that each test creates and removes, so the suite is deterministic.
+// ---- bookmarks and sessions ----------------------------------------------
+test "hexyl store: bookmarks round-trip through an atomic on-disk write"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-store-roundtrip.json"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set base to store.hs_default()
+    expect length(base.bookmarks) to be 0
+    set saved to store.hs_bookmark_set(base, "/tmp/input.bin", "  alpha  ", 42, 7)
+    expect saved.ok to be yes
+    expect saved.store.bookmarks[0].name to be "alpha"
+    expect saved.store.bookmarks[0].offset to be 42
+    expect saved.store.bookmarks[0].updated to be 7
+    set written to store.hs_store_write(path, saved.store)
+    expect written.ok to be yes
+    expect files.exists(path) to be yes
+    set body to store.hs_store_json(saved.store)
+    set temp to path + ".tmp." + text.slice(hash.sha256(body), 0, 12)
+    expect files.exists(temp) to be no
+    set loaded to store.hs_store_read(path)
+    expect loaded.ok to be yes
+    expect length(loaded.store.bookmarks) to be 1
+    expect loaded.store.bookmarks[0].offset to be 42
+    files.delete(path)
+end
+test "hexyl store: bookmarks replace by name and list in sorted order"
+    import hexyl_store as store
+    set s to store.hs_default()
+    set s to store.hs_bookmark_set(s, "/tmp/a.bin", "zeta", 5, 1).store
+    set s to store.hs_bookmark_set(s, "/tmp/a.bin", "alpha", 3, 2).store
+    set s to store.hs_bookmark_set(s, "/tmp/a.bin", "zeta", 9, 3).store
+    set entries to store.hs_bookmarks_for(s, "/tmp/a.bin")
+    expect length(entries) to be 2
+    expect entries[0].name to be "alpha"
+    expect entries[0].offset to be 3
+    expect entries[1].name to be "zeta"
+    expect entries[1].offset to be 9
+    expect length(store.hs_all_bookmarks(s)) to be 2
+end
+test "hexyl store: removing bookmarks reports missing names without changing the store"
+    import hexyl_store as store
+    set s to store.hs_bookmark_set(store.hs_default(), "/tmp/b.bin", "keep", 1, 0).store
+    set missed to store.hs_bookmark_remove(s, "/tmp/b.bin", "absent")
+    expect missed.ok to be no
+    expect length(missed.store.bookmarks) to be 1
+    set removed to store.hs_bookmark_remove(s, "/tmp/b.bin", "keep")
+    expect removed.ok to be yes
+    expect length(removed.store.bookmarks) to be 0
+end
+test "hexyl store: invalid bookmarks and offsets are rejected"
+    import hexyl_store as store
+    set base to store.hs_default()
+    expect store.hs_bookmark_set(base, "", "x", 1, 0).ok to be no
+    expect store.hs_bookmark_set(base, "/tmp/a", "", 1, 0).ok to be no
+    expect store.hs_bookmark_set(base, "/tmp/a", "x", -1, 0).ok to be no
+    expect store.hs_bookmark_get(base, "/tmp/a", "x") to be nothing
+    expect store.hs_valid_offset(-1) to be no
+    expect store.hs_valid_offset(0) to be yes
+end
+test "hexyl store: view state is stored, replaced and sanitized"
+    import hexyl_store as store
+    set s to store.hs_default()
+    set first to store.hs_view_set(s, "/tmp/view.bin", 16, 8, 4, "always", 0)
+    expect first.ok to be yes
+    set again to store.hs_view_set(first.store, "/tmp/view.bin", 32, 16, 8, "bogus", 0)
+    expect again.ok to be yes
+    expect length(again.store.views) to be 1
+    set view to store.hs_view_get(again.store, "/tmp/view.bin")
+    expect view.offset to be 32
+    expect view.width to be 16
+    expect view.rows to be 8
+    expect view.color to be "auto"
+    expect store.hs_view_set(s, "/tmp/view.bin", 0, 0, 4, "auto", 0).ok to be no
+    expect store.hs_view_set(s, "", 0, 8, 4, "auto", 0).ok to be no
+    expect store.hs_view_get(s, "/tmp/missing.bin") to be nothing
+end
+test "hexyl store: corrupt and versioned payloads recover to a safe default"
+    import hexyl_store as store
+    set corrupt to store.hs_store_parse("{not json")
+    expect corrupt.ok to be no
+    expect corrupt.recovered to be yes
+    expect length(corrupt.store.bookmarks) to be 0
+    set versioned to store.hs_store_parse("{\"version\":99,\"bookmarks\":[],\"views\":[]}")
+    expect versioned.ok to be no
+    expect text.contains(versioned.message, "version") to be yes
+    set empty to store.hs_store_parse("   ")
+    expect empty.ok to be yes
+    expect empty.fresh to be yes
+    set nottext to store.hs_store_parse(nothing)
+    expect nottext.ok to be no
+end
+test "hexyl store: malformed entries are skipped while valid entries survive"
+    import hexyl_store as store
+    set source to "{\"version\":1,\"bookmarks\":[{\"path\":\"/tmp/a\",\"name\":\"ok\",\"offset\":3},{\"path\":\"/tmp/a\",\"name\":\"\",\"offset\":4}],\"views\":[]}"
+    set parsed to store.hs_store_parse(source)
+    expect parsed.ok to be yes
+    expect length(parsed.store.bookmarks) to be 1
+    expect parsed.skipped to be 1
+    expect parsed.recovered to be yes
+    expect parsed.store.bookmarks[0].name to be "ok"
+end
+test "hexyl store: reading a missing store is a fresh, writable default"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-store-missing.json"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set read to store.hs_store_read(path)
+    expect read.ok to be yes
+    expect read.fresh to be yes
+    expect length(read.store.bookmarks) to be 0
+    expect store.hs_store_read(nothing).fresh to be yes
+    expect store.hs_store_write("", store.hs_default()).ok to be no
+    expect store.hs_store_write(nothing, store.hs_default()).ok to be no
+end
+test "hexyl store: delete removes an existing store and is idempotent"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-store-delete.json"
+    set written to store.hs_store_write(path, store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 1, 0).store)
+    expect written.ok to be yes
+    expect files.exists(path) to be yes
+    expect store.hs_store_delete(path).ok to be yes
+    expect files.exists(path) to be no
+    expect store.hs_store_delete(path).ok to be yes
+    expect store.hs_store_delete("").ok to be no
+end
+test "hexyl core: store path and persistence helpers honor defaults"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    expect hx.hx_store_path(options) to be ".hexyl-bookmarks.json"
+    set options.store_file to ""
+    expect hx.hx_store_path(options) to be ".hexyl-bookmarks.json"
+    set options.store_file to "/tmp/hexyl-custom.json"
+    expect hx.hx_store_path(options) to be "/tmp/hexyl-custom.json"
+    set state to hx.hx_initial_state(options, [1, 2, 3])
+    expect hx.hx_persist_store(state).ok to be yes
+    expect files.exists("/tmp/hexyl-custom.json") to be yes
+    files.delete("/tmp/hexyl-custom.json")
+end
+test "hexyl core: bookmark summaries render names with fixed-width offsets"
+    import hexyl_core as hx
+    set entries to [{path: "/tmp/a", name: "alpha", offset: 0, updated: 0}, {path: "/tmp/a", name: "beta", offset: 16, updated: 0}]
+    expect hx.hx_bookmark_summary(entries) to be "alpha@00000000, beta@00000010"
+end
+// ---- rendering options ----------------------------------------------------
+test "hexyl render: uppercase hex and grouped byte cells"
+    import hexyl_core as hx
+    set data to [171, 205, 239, 1]
+    set view to {uppercase: yes, group_size: 2, show_ascii: no, squeeze: no}
+    set line to hx.hx_render_line_view(data, 0, 4, no, length(data), nothing, 0, view)
+    expect text.contains(line, "AB CD") to be yes
+    expect text.contains(line, "EF 01") to be yes
+    expect text.contains(line, "|") to be no
+end
+test "hexyl render: byte grouping can be disabled"
+    import hexyl_core as hx
+    set data to [65, 66, 67, 68]
+    set view to {uppercase: no, group_size: 0, show_ascii: yes, squeeze: no}
+    set line to hx.hx_render_line_view(data, 0, 4, no, length(data), nothing, 0, view)
+    expect line to be "00000000  41 42 43 44  |ABCD|"
+end
+test "hexyl render: column headers honor view options"
+    import hexyl_core as hx
+    set plain to {uppercase: no, group_size: 0, show_ascii: no, squeeze: no}
+    expect hx.hx_column_header_view(4, 8, plain) to be "Offset    00 01 02 03"
+    set grouped to {uppercase: no, group_size: 2, show_ascii: yes, squeeze: no}
+    expect text.contains(hx.hx_column_header_view(4, 8, grouped), "|ASCI|") to be yes
+end
+test "hexyl render: squeeze collapses repeated rows into a star"
+    import hexyl_core as hx
+    set data to [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]
+    set view to {uppercase: no, group_size: 0, show_ascii: yes, squeeze: yes}
+    set lines to hx.hx_page_slice_view(data, 0, 3, 4, no, 12, nothing, 0, view)
+    expect length(lines) to be 2
+    expect lines[1] to be "*"
+    set flat to {uppercase: no, group_size: 0, show_ascii: yes, squeeze: no}
+    expect length(hx.hx_page_slice_view(data, 0, 3, 4, no, 12, nothing, 0, flat)) to be 3
+    expect hx.hx_rows_equal(data, 0, 4, 4) to be yes
+    expect hx.hx_rows_equal(data, 0, 3, 4) to be no
+    expect hx.hx_rows_equal(data, 0, 100, 4) to be no
+end
+test "hexyl render: default and state-derived views agree"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [1, 2])
+    set view to hx.hx_view_from_state(state)
+    expect view.uppercase to be no
+    expect view.group_size to be 8
+    expect view.show_ascii to be yes
+    expect view.squeeze to be no
+    expect hx.hx_view_is_default(view) to be yes
+    set state.uppercase to yes
+    expect hx.hx_view_is_default(hx.hx_view_from_state(state)) to be no
+end
+// ---- hex dump parsing -----------------------------------------------------
+test "hexyl parse: hex dumps strip offsets and ASCII panels"
+    import hexyl_core as hx
+    set source to "00000000  41 42 43 44  |ABCD|\n00000004  0x45 46  ZZ\n"
+    set parsed to hx.hx_parse_hex_dump(source)
+    expect parsed.ok to be yes
+    expect length(parsed.data) to be 6
+    expect parsed.data[0] to be 65
+    expect parsed.data[5] to be 70
+    expect parsed.lines to be 2
+    expect parsed.skipped to be 1
+end
+test "hexyl parse: stars skip and empty dumps are reported"
+    import hexyl_core as hx
+    set starred to hx.hx_parse_hex_dump("*\n00000000  00 01\n")
+    expect starred.ok to be yes
+    expect length(starred.data) to be 2
+    set empty to hx.hx_parse_hex_dump("just words\n")
+    expect empty.ok to be no
+    expect text.contains(empty.message, "no hex bytes") to be yes
+    set nottext to hx.hx_parse_hex_dump(nothing)
+    expect nottext.ok to be no
+    expect hx.hx_is_hex_text("aBcD") to be yes
+    expect hx.hx_is_hex_text("xyz") to be no
+end
+// ---- reverse output -------------------------------------------------------
+test "hexyl reverse: full dump renders every byte without a page limit"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [65, 66, 67, 68])
+    expect hx.hx_render_reverse(state) to be "00000000  41 42 43 44  |ABCD|"
+    set uppercase to hx.hx_initial_state(hx.hx_default_options(), [171])
+    set uppercase.uppercase to yes
+    set uppercase.show_ascii to no
+    expect hx.hx_render_reverse(uppercase) to be "00000000  AB"
+    set blank to hx.hx_initial_state(hx.hx_default_options(), [])
+    expect hx.hx_render_reverse(blank) to be ""
+end
+test "hexyl reverse: output is written to a file with a trailing newline"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-reverse.txt"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set state to hx.hx_initial_state(hx.hx_default_options(), [65, 66])
+    set written to hx.hx_write_bytes(path, hx.hx_render_reverse(state) + "\n")
+    expect written.ok to be yes
+    expect files.read(path) to be "00000000  41 42  |AB|\n"
+    files.delete(path)
+end
+// ---- CLI parsing ----------------------------------------------------------
+test "hexyl cli: offset aliases accept separate and equals forms"
+    import hexyl_core as hx
+    expect hx.hx_parse_args(["--skip=4", "f"]).offset to be 4
+    expect hx.hx_parse_args(["--seek", "8", "f"]).offset to be 8
+    expect hx.hx_parse_args(["--skip", "12", "f"]).offset to be 12
+    expect hx.hx_parse_args(["--seek=16", "f"]).offset to be 16
+end
+test "hexyl cli: view and persistence flags parse together"
+    import hexyl_core as hx
+    set options to hx.hx_parse_args(["--uppercase", "--group=4", "--no-ascii", "--squeeze", "--store", "/tmp/s.json", "--reverse", "--output", "/tmp/o.txt", "f"])
+    expect length(options.errors) to be 0
+    expect options.uppercase to be yes
+    expect options.group_size to be 4
+    expect options.show_ascii to be no
+    expect options.squeeze to be yes
+    expect options.store_file to be "/tmp/s.json"
+    expect options.reverse to be yes
+    expect options.output to be "/tmp/o.txt"
+    set lower to hx.hx_parse_args(["--lowercase", "--ascii", "--no-squeeze", "--bookmark-file=/tmp/b.json", "f"])
+    expect lower.uppercase to be no
+    expect lower.show_ascii to be yes
+    expect lower.squeeze to be no
+    expect lower.store_file to be "/tmp/b.json"
+end
+test "hexyl cli: invalid values and conflicting flags are rejected"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--group=99", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--group-size", "x", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--bookmark", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--goto-bookmark", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--store", "", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--output", "o.txt", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--reverse", "--json", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--reverse", "--interactive", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--bookmark", "a", "--goto-bookmark", "b", "f"]).errors) to be 1
+end
+test "hexyl cli: listing bookmarks does not require a file argument"
+    import hexyl_core as hx
+    set options to hx.hx_parse_args(["--list-bookmarks"])
+    expect length(options.errors) to be 0
+    expect options.list_bookmarks to be yes
+    expect options.path to be nothing
+    set withfile to hx.hx_parse_args(["--list-bookmarks", "--store=/tmp/x.json", "f"])
+    expect length(withfile.errors) to be 0
+    expect withfile.path to be "f"
+    expect withfile.store_file to be "/tmp/x.json"
+end
+test "hexyl cli: goto, session and output equals forms parse"
+    import hexyl_core as hx
+    set options to hx.hx_parse_args(["--goto-bookmark=start", "--restore-session", "--save-session", "--reverse", "--output=/tmp/out.hex", "f"])
+    expect length(options.errors) to be 0
+    expect options.goto_bookmark to be "start"
+    expect options.restore_session to be yes
+    expect options.save_session to be yes
+    expect options.output to be "/tmp/out.hex"
+end
+// ---- interactive commands -------------------------------------------------
+test "hexyl commands: view toggles update state and messages"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [1, 2, 3, 4])
+    set state to hx.hx_apply_command(state, "uppercase").state
+    expect state.uppercase to be yes
+    set state to hx.hx_apply_command(state, "lowercase").state
+    expect state.uppercase to be no
+    set outcome to hx.hx_apply_command(state, "group 4")
+    expect outcome.state.group_size to be 4
+    expect text.contains(outcome.state.message, "group size 4") to be yes
+    expect text.contains(hx.hx_apply_command(state, "group 99").state.message, "0-64") to be yes
+    set state to hx.hx_apply_command(state, "no-ascii").state
+    expect state.show_ascii to be no
+    set state to hx.hx_apply_command(state, "ascii").state
+    expect state.show_ascii to be yes
+    set state to hx.hx_apply_command(state, "squeeze").state
+    expect state.squeeze to be yes
+    set state to hx.hx_apply_command(state, "no-squeeze").state
+    expect state.squeeze to be no
+end
+test "hexyl commands: bookmarks are saved, listed and deleted through the store file"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-command-store.json"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") is yes then
+        files.delete(path + ".bak")
+    end
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set options.path to "/tmp/app-hexyl-command-input.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4, 5, 6, 7, 8])
+    set state.offset to 4
+    set saved to hx.hx_apply_command(state, "bookmark start")
+    expect text.contains(saved.state.message, "bookmarked start") to be yes
+    expect files.exists(path) to be yes
+    set loaded to hx.hx_parse_args(["--store=" + path, "f"])
+    expect loaded.store_file to be path
+    set list to hx.hx_apply_command(saved.state, "bookmarks")
+    expect text.contains(list.state.message, "start@00000004") to be yes
+    set jumped to hx.hx_apply_command(saved.state, "goto-bookmark start")
+    expect jumped.state.offset to be 4
+    set missing to hx.hx_apply_command(saved.state, "goto-bookmark absent")
+    expect text.contains(missing.state.message, "no bookmark") to be yes
+    set deleted to hx.hx_apply_command(saved.state, "delete-bookmark start")
+    expect text.contains(deleted.state.message, "removed bookmark start") to be yes
+    set after to hx.hx_apply_command(deleted.state, "bookmarks")
+    expect text.contains(after.state.message, "no bookmarks") to be yes
+    expect text.contains(hx.hx_apply_command(saved.state, "delete-bookmark absent").state.message, "no bookmark") to be yes
+    files.delete(path)
+    if files.exists(path + ".bak") is yes then
+        files.delete(path + ".bak")
+    end
+end
+test "hexyl commands: sessions save and restore the current view"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-command-view.json"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") is yes then
+        files.delete(path + ".bak")
+    end
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set options.path to "/tmp/app-hexyl-view-input.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    set state.offset to 4
+    set state.width to 2
+    set state.rows to 2
+    set saved to hx.hx_apply_command(state, "save-session")
+    expect text.contains(saved.state.message, "saved view") to be yes
+    set restored_state to saved.state
+    set restored_state.offset to 0
+    set restored_state.width to 8
+    set restored to hx.hx_apply_command(restored_state, "restore-session")
+    expect restored.state.offset to be 4
+    expect restored.state.width to be 2
+    expect restored.state.rows to be 2
+    expect text.contains(restored.state.message, "restored session") to be yes
+    set fresh to hx.hx_initial_state(hx.hx_default_options(), [1, 2])
+    expect text.contains(hx.hx_apply_command(fresh, "restore-session").state.message, "no saved session") to be yes
+    files.delete(path)
+    if files.exists(path + ".bak") is yes then
+        files.delete(path + ".bak")
+    end
+end
+test "hexyl commands: repeated session saves keep the store digest current"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-session-repeat.json"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") is yes then
+        files.delete(path + ".bak")
+    end
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set options.path to "/tmp/app-hexyl-session-repeat-input.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4])
+    set first to hx.hx_apply_command(state, "save-session")
+    expect text.contains(first.state.message, "saved view") to be yes
+    set second to hx.hx_apply_command(first.state, "save-session")
+    expect text.contains(second.state.message, "saved view") to be yes
+    expect text.contains(second.state.message, "changed on disk") to be no
+    files.delete(path)
+    if files.exists(path + ".bak") is yes then
+        files.delete(path + ".bak")
+    end
+end
+test "hexyl commands: reload re-reads the file and re-runs an active search"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-reload.txt"
+    files.write(path, "abcabc")
+    set options to hx.hx_default_options()
+    set options.path to path
+    set options.search to "bc"
+    set state to hx.hx_initial_state(options, [97, 98, 99, 97, 98, 99])
+    expect state.offset to be 1
+    files.write(path, "xxxxbc")
+    set reloaded to hx.hx_apply_command(state, "reload")
+    expect reloaded.state.size to be 6
+    expect text.contains(reloaded.state.message, "reloaded 6 bytes") to be yes
+    expect reloaded.state.offset to be 4
+    files.delete(path)
+end
+test "hexyl commands: reload failures keep the previous data and report the error"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-reload-missing.txt"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set options to hx.hx_default_options()
+    set options.path to path
+    set state to hx.hx_initial_state(options, [1, 2, 3])
+    set reloaded to hx.hx_apply_command(state, "reload")
+    expect reloaded.state.size to be 3
+    expect text.contains(reloaded.state.message, "cannot read") to be yes
+end
+// ---- store compaction and merge ------------------------------------------
+test "hexyl store: compaction dedupes entries and keeps the newest stamp"
+    import hexyl_store as store
+    set source to {version: 1, bookmarks: [{path: "/tmp/a", name: "x", offset: 1, updated: 1}, {path: "/tmp/a", name: "y", offset: 2, updated: 1}, {path: "/tmp/a", name: "x", offset: 9, updated: 5}], views: [{path: "/tmp/a", offset: 1, width: 4, rows: 2, color: "auto", updated: 1}, {path: "/tmp/a", offset: 8, width: 8, rows: 4, color: "always", updated: 3}]}
+    set compact to store.hs_store_compact(source)
+    expect length(compact.bookmarks) to be 2
+    expect length(compact.views) to be 1
+    expect store.hs_bookmark_get(compact, "/tmp/a", "x") to be 9
+    expect store.hs_bookmark_get(compact, "/tmp/a", "y") to be 2
+    expect store.hs_view_get(compact, "/tmp/a").offset to be 8
+    expect store.hs_view_get(compact, "/tmp/a").color to be "always"
+    set older to {version: 1, bookmarks: [{path: "/tmp/a", name: "x", offset: 9, updated: 5}, {path: "/tmp/a", name: "x", offset: 1, updated: 1}], views: []}
+    expect store.hs_bookmark_get(store.hs_store_compact(older), "/tmp/a", "x") to be 9
+end
+test "hexyl store: merge unions independent writers and prefers newer stamps"
+    import hexyl_store as store
+    set left to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "left", 1, 2).store
+    set right to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "right", 4, 1).store
+    set merged to store.hs_store_merge(left, right)
+    expect length(merged.bookmarks) to be 2
+    expect store.hs_bookmark_get(merged, "/tmp/a", "left") to be 1
+    expect store.hs_bookmark_get(merged, "/tmp/a", "right") to be 4
+    set older to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "same", 1, 1).store
+    set newer to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "same", 9, 7).store
+    expect store.hs_bookmark_get(store.hs_store_merge(older, newer), "/tmp/a", "same") to be 9
+    set tieLeft to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "same", 1, 5).store
+    set tieRight to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "same", 9, 5).store
+    expect store.hs_bookmark_get(store.hs_store_merge(tieLeft, tieRight), "/tmp/a", "same") to be 9
+    set viewLeft to store.hs_view_set(store.hs_default(), "/tmp/v", 1, 4, 2, "auto", 2).store
+    set viewRight to store.hs_view_set(store.hs_default(), "/tmp/v", 8, 8, 4, "always", 6).store
+    set viewMerged to store.hs_store_merge(viewLeft, viewRight)
+    expect length(viewMerged.views) to be 1
+    expect store.hs_view_get(viewMerged, "/tmp/v").width to be 8
+end
+test "hexyl store: corrupt primary recovers from the last good backup"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-backup-recovery.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "one", 1, 1).store
+    set firstWrite to store.hs_store_write(path, first)
+    expect firstWrite.ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/a.bin", "two", 2, 2).store
+    set secondWrite to store.hs_store_write(path, second)
+    expect secondWrite.ok to be yes
+    expect files.exists(path + ".bak") to be yes
+    files.write(path, "{not json")
+    set recovered to store.hs_store_read(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.backup to be yes
+    expect length(recovered.store.bookmarks) to be 1
+    expect store.hs_bookmark_get(recovered.store, "/tmp/a.bin", "one") to be 1
+    expect store.hs_bookmark_get(recovered.store, "/tmp/a.bin", "two") is nothing to be yes
+    store.hs_store_delete(path)
+    expect files.exists(path + ".bak") to be no
+end
+test "hexyl store: a missing primary is fresh even when an old backup exists"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-backup-stale.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "one", 1, 1).store
+    expect store.hs_store_write(path, first).ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/a.bin", "two", 2, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    files.delete(path)
+    expect files.exists(path + ".bak") to be yes
+    set fresh to store.hs_store_read(path)
+    expect fresh.ok to be yes
+    expect fresh.fresh to be yes
+    expect length(fresh.store.bookmarks) to be 0
+    store.hs_store_delete(path)
+end
+test "hexyl store: compare-and-swap detects a stale writer and keeps disk state"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-cas.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "one", 1, 1).store
+    set firstWrite to store.hs_store_write(path, first)
+    expect firstWrite.ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/a.bin", "two", 2, 2).store
+    set accepted to store.hs_store_write_cas(path, firstWrite.digest, second)
+    expect accepted.ok to be yes
+    expect accepted.conflict to be no
+    expect accepted.digest to be store.hs_store_digest(second)
+    set third to store.hs_bookmark_set(second, "/tmp/a.bin", "three", 3, 3).store
+    set rejected to store.hs_store_write_cas(path, firstWrite.digest, third)
+    expect rejected.ok to be no
+    expect rejected.conflict to be yes
+    expect text.contains(rejected.message, "changed on disk") to be yes
+    set onDisk to store.hs_store_read(path)
+    expect length(onDisk.store.bookmarks) to be 2
+    expect store.hs_bookmark_get(onDisk.store, "/tmp/a.bin", "three") is nothing to be yes
+    set unconditional to store.hs_store_write_cas(path, "", third)
+    expect unconditional.ok to be yes
+    expect store.hs_bookmark_get(store.hs_store_read(path).store, "/tmp/a.bin", "three") to be 3
+    store.hs_store_delete(path)
+    expect store.hs_store_write_cas(path, firstWrite.digest, third).conflict to be yes
+end
+test "hexyl store: names are capped and numeric ranges stay exact"
+    import hexyl_store as store
+    set longName to "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    set saved to store.hs_bookmark_set(store.hs_default(), "/tmp/a", longName, 9007199254740991, 1)
+    expect saved.ok to be yes
+    expect length(saved.store.bookmarks[0].name) to be 128
+    expect saved.store.bookmarks[0].offset to be 9007199254740991
+    expect store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 9007199254740992, 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/a", 0, 64, 200, "auto", 1).ok to be yes
+    expect store.hs_view_set(store.hs_default(), "/tmp/a", 0, 65, 200, "auto", 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/a", 0, 64, 201, "auto", 1).ok to be no
+end
+// ---- CLI aliases and relative navigation ---------------------------------
+test "hexyl cli: column and line aliases parse in both forms"
+    import hexyl_core as hx
+    expect hx.hx_parse_args(["--cols=8", "f"]).width to be 8
+    expect hx.hx_parse_args(["--columns", "6", "f"]).width to be 6
+    expect hx.hx_parse_args(["--columns=12", "f"]).width to be 12
+    expect hx.hx_parse_args(["--lines=4", "f"]).rows to be 4
+    expect hx.hx_parse_args(["--height", "3", "f"]).rows to be 3
+    expect hx.hx_parse_args(["--height=7", "f"]).rows to be 7
+    expect length(hx.hx_parse_args(["--cols=0", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--lines=0", "f"]).errors) to be 1
+    set listing to hx.hx_parse_args(["--bookmarks"])
+    expect length(listing.errors) to be 0
+    expect listing.list_bookmarks to be yes
+end
+test "hexyl commands: goto and colon forms accept relative offsets"
+    import hexyl_core as hx
+    set options to hx.hx_parse_args(["--width=4", "--rows=2", "f"])
+    set state to hx.hx_initial_state(options, bytes.from_text("0123456789012345678901234567890123456789"))
+    set state.offset to 16
+    set forward to hx.hx_apply_command(state, "g +8")
+    expect forward.state.offset to be 24
+    set backOutcome to hx.hx_apply_command(forward.state, "g -4")
+    expect backOutcome.state.offset to be 20
+    set colon to hx.hx_apply_command(backOutcome.state, ":+4")
+    expect colon.state.offset to be 24
+    set clampHigh to hx.hx_apply_command(state, "g +100")
+    expect clampHigh.state.offset to be 39
+    set clampLow to hx.hx_apply_command(state, "g -100")
+    expect clampLow.state.offset to be 0
+    set invalid to hx.hx_apply_command(state, "g notanumber")
+    expect invalid.state.offset to be 16
+    expect text.contains(invalid.state.message, "invalid offset") to be yes
+end
+test "hexyl commands: a stale store digest is reported instead of clobbering"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-command-cas.json"
+    store.hs_store_delete(path)
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set options.path to "/tmp/app-hexyl-command-cas.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4, 5, 6, 7, 8])
+    set saved to hx.hx_apply_command(state, "bookmark one")
+    expect text.contains(saved.state.message, "bookmarked one") to be yes
+    expect saved.state.store_digest is "" to be no
+    set external to store.hs_bookmark_set(saved.state.store, options.path, "two", 6, 2).store
+    expect store.hs_store_write(path, external).ok to be yes
+    set blocked to hx.hx_apply_command(saved.state, "bookmark three")
+    expect text.contains(blocked.state.message, "changed on disk") to be yes
+    set onDisk to store.hs_store_read(path)
+    expect store.hs_bookmark_get(onDisk.store, options.path, "two") to be 6
+    expect store.hs_bookmark_get(onDisk.store, options.path, "three") is nothing to be yes
+    store.hs_store_delete(path)
+end

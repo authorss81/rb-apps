@@ -16,10 +16,13 @@ apps/app-hexyl/
   README.md
   rb.toml
   redblue.manifest
-  src/app-hexyl.rb                  entry point
+  src/app-hexyl.rb                  legacy entry point
+  src/app-hexyl.rbl                 canonical entry point
   src/modules/hexyl_core.rb         classifier, renderer, navigation, CLI
+  src/modules/hexyl_store.rbl       durable bookmarks and session store
   modules/                          symlink used by imports from the app root
   tests/app-hexyl_test.rb           deterministic unit and integration tests
+  tests/app-hexyl_test.rbl          persistence, CLI and edge-case tests
 ```
 
 ## Usage
@@ -54,16 +57,27 @@ cat FILE | rb run src/app-hexyl.rb -
 
 | Option | Description |
 | --- | --- |
-| `-o`, `--offset N` | Start at byte offset `N` (decimal, `0x` hex, `0b` binary, or `0o` octal; `_` digit separators and a leading `+` are accepted). |
+| `-o`, `--offset N` | Start at byte offset `N` (decimal, `0x` hex, `0b` binary, or `0o` octal; `_` digit separators and a leading `+` are accepted). `--skip` and `--seek` are aliases. |
 | `-l`, `--length N` | Show at most `N` bytes from the offset. |
-| `-w`, `--width N` | Bytes per line, 1-64 (default 16). |
-| `-r`, `--rows N` | Rows per page, 1-200 (default 16). |
+| `-w`, `--width N` | Bytes per line, 1-64 (default 16). `--columns` and `--cols` are aliases. |
+| `-r`, `--rows N` | Rows per page, 1-200 (default 16). `--lines` and `--height` are aliases. |
 | `-s`, `--search TEXT` | Jump to the first occurrence of UTF-8 text. `--find` is an alias. |
 | `-x`, `--search-hex HEX` | Jump to a byte pattern such as `41 42`, `0x4142`, or `41:42`. `--find-hex` is an alias. |
 | `--color[=MODE]` | Color mode: `auto`, `always`, or `never`. `--color` alone means `always`. |
 | `--no-color`, `--plain` | Disable ANSI coloring. |
 | `-i`, `--interactive`, `--tui` | Start the line-oriented viewer. |
 | `--json` | Print the visible page as JSON. |
+| `-u`, `--uppercase` | Render hex digits in uppercase; `--lowercase` restores lowercase. |
+| `--group-size N` | Group bytes in the hex panel, 0-64; `0` disables grouping. `--group` is an alias. |
+| `--ascii`, `--no-ascii` | Show or hide the ASCII panel (`--hex-only` is an alias). |
+| `--squeeze`, `--no-squeeze` | Collapse repeated rows into `*`, or show every row. |
+| `--store PATH` | Bookmark and session store file (default `.hexyl-bookmarks.json`). `--bookmark-file` is an alias. |
+| `--bookmark NAME` | Save the current offset as `NAME`. |
+| `--goto-bookmark NAME` | Jump to a saved bookmark. |
+| `--list-bookmarks` | List saved bookmarks (FILE is optional). `--bookmarks` is an alias. |
+| `--save-session`, `--restore-session` | Save or restore the current view for FILE. |
+| `--reverse` | Dump every byte as hex instead of one page. |
+| `-O`, `--output PATH` | Write `--reverse` output to PATH instead of stdout. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the version. |
 
@@ -80,15 +94,46 @@ only. A blank line, `q`, `quit`, or EOF exits.
 | `g`, `home`, `first` | First page. |
 | `G`, `end`, `last` | Last page. |
 | `g OFFSET`, `:OFFSET`, `OFFSET` | Jump to a decimal or hex offset. |
+| `g +N`, `g -N`, `:+N`, `:-N` | Jump forward or backward `N` bytes from the current offset. |
 | `s`, `find`, `search` | Repeat the previous search, or search text with `find TEXT`. |
 | `find-next`, `find-hex` | Find the next text or hex-pattern match; searches wrap. |
 | `S`, `find-prev`, `find-hex-prev` | Find the previous text or byte-pattern match. |
 | `x HEX`, `find-hex HEX` | Search for a byte pattern. |
 | `width N`, `rows N` | Change the layout. |
 | `color on\|off\|auto` | Toggle ANSI coloring. |
-| `reload`, `refresh` | Re-read the file or refresh the status. |
+| `uppercase`, `lowercase` | Toggle uppercase hex digits. |
+| `group N` | Group the hex panel; `0` disables grouping. |
+| `ascii`, `no-ascii` | Toggle the ASCII panel. |
+| `squeeze`, `no-squeeze` | Toggle collapsing repeated rows. |
+| `bookmark NAME` | Save the current offset as `NAME`. |
+| `bookmarks` | List saved bookmarks for the file. |
+| `delete-bookmark NAME` | Forget a saved bookmark. |
+| `goto-bookmark NAME` | Jump to a saved bookmark. |
+| `save-session`, `restore-session` | Save or restore the current view. |
+| `reload`, `refresh` | Re-read the file and re-run an active search. |
 | `h`, `help`, `?` | Toggle help. |
 | `q`, `quit`, blank line | Quit. |
+
+## Persistence
+
+Bookmarks and per-file session views live in a small JSON document whose path
+is chosen with `--store` (default `.hexyl-bookmarks.json`). Writes are atomic:
+the store is compacted, serialized to a content-addressed temporary file, and
+renamed into place, so readers never see a half-written document. The previous
+valid document is mirrored to `PATH.bak`; if the primary file becomes corrupt,
+the reader recovers the last good backup automatically. Invalid JSON,
+unsupported versions, and malformed entries are recovered safely; valid
+entries are kept and the skipped count is reported internally. Duplicate
+bookmark and view keys are collapsed using their `updated` stamp, so repeated
+imports and merges stay compact.
+
+Interactive persistence is optimistic: the state carries the digest of the
+store it last read and a write is rejected with `bookmark store changed on
+disk; reload and retry` when another process changed the file first. This
+prevents an unrelated writer from being silently overwritten but is not a true
+lock; Redblue exposes no file-locking or atomic compare-and-swap primitive, so
+two processes can still race between the digest check and the rename.
+`hs_store_merge` is available for callers that want to union two stores.
 
 ## Byte classes
 
@@ -136,7 +181,9 @@ rb format --check src/modules/hexyl_core.rb
 ## Core limitations
 
 Redblue reads files as UTF-8 text and exposes no binary-safe reader, raw
-single-key input, terminal-size detection, or process exit status. The app
-therefore rejects non-UTF-8 files, waits for Enter after each TUI command,
-uses fixed width and row counts, and cannot return a non-zero process status.
-These items are recorded in `docs/ledger/app-hexyl.md`.
+single-key input, terminal-size detection, process exit status, or file-locking
+API. The app therefore rejects non-UTF-8 files, waits for Enter after each TUI
+command, uses fixed width and row counts, cannot return a non-zero process
+status, and can only detect concurrent store changes with a best-effort digest
+check before the atomic rename. These items are recorded in
+`docs/ledger/app-hexyl.md`.

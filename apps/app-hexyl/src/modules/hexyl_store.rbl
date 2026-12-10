@@ -1,0 +1,667 @@
+// hexyl_store: durable bookmarks and per-file view state for app-hexyl.
+//
+// The store is a small JSON document with two lists. Every function is pure
+// except hs_store_read, hs_store_write and hs_store_write_cas, which touch the
+// filesystem. Writes go to a content-addressed temporary file and are then
+// renamed into place, so a reader never observes a half-written store and
+// concurrent writers with different content cannot corrupt each other's
+// temporary file. The previous good store is mirrored to PATH.bak and is used
+// to recover from a corrupt primary document. Writers can pass the digest they
+// last read so a concurrent modification is reported instead of silently
+// overwriting another process's bookmarks.
+module HexylStore
+    constant HS_STORE_VERSION to 1
+    constant HS_MAX_OFFSET to 9007199254740991
+    constant HS_MAX_NAME to 128
+    constant HS_MAX_WIDTH to 64
+    constant HS_MAX_ROWS to 200
+    constant HS_MAX_BOOKMARKS to 4096
+    constant HS_MAX_VIEWS to 4096
+
+    to hs_record_field(record, field, fallback)
+        if is_record(record) is no then
+            give back fallback
+        end
+        try
+            if field is "version" then
+                give back record.version
+            end
+            if field is "bookmarks" then
+                give back record.bookmarks
+            end
+            if field is "views" then
+                give back record.views
+            end
+            if field is "path" then
+                give back record.path
+            end
+            if field is "name" then
+                give back record.name
+            end
+            if field is "offset" then
+                give back record.offset
+            end
+            if field is "width" then
+                give back record.width
+            end
+            if field is "rows" then
+                give back record.rows
+            end
+            if field is "color" then
+                give back record.color
+            end
+            if field is "updated" then
+                give back record.updated
+            end
+        catch error of Error hs_record_field__rf_problem
+            give back fallback
+        end
+        give back fallback
+    end
+
+    to hs_default()
+        give back {version: HS_STORE_VERSION, bookmarks: [], views: []}
+    end
+
+    to hs_valid_offset(value)
+        if is_number(value) is no then
+            give back no
+        end
+        if value < 0 then
+            give back no
+        end
+        if value > HS_MAX_OFFSET then
+            give back no
+        end
+        give back yes
+    end
+
+    to hs_valid_color(value)
+        if is_text(value) is no then
+            give back no
+        end
+        if value is "auto" or value is "always" or value is "never" then
+            give back yes
+        end
+        give back no
+    end
+
+    to hs_stamp(value)
+        if is_number(value) is no then
+            give back 0
+        end
+        if value < 0 then
+            give back 0
+        end
+        give back math.floor(value)
+    end
+
+    to hs_parse_bookmark(entry)
+        if is_record(entry) is no then
+            give back nothing
+        end
+        set hs_parse_bookmark__pb_path to hs_record_field(entry, "path", nothing)
+        set hs_parse_bookmark__pb_name to hs_record_field(entry, "name", nothing)
+        set hs_parse_bookmark__pb_offset to hs_record_field(entry, "offset", nothing)
+        if is_text(hs_parse_bookmark__pb_path) is no or is_text(hs_parse_bookmark__pb_name) is no then
+            give back nothing
+        end
+        if hs_parse_bookmark__pb_path is "" then
+            give back nothing
+        end
+        set hs_parse_bookmark__pb_name to text.trim(hs_parse_bookmark__pb_name)
+        if hs_parse_bookmark__pb_name is "" then
+            give back nothing
+        end
+        if length(hs_parse_bookmark__pb_name) > HS_MAX_NAME then
+            set hs_parse_bookmark__pb_name to text.slice(hs_parse_bookmark__pb_name, 0, HS_MAX_NAME)
+        end
+        if hs_valid_offset(hs_parse_bookmark__pb_offset) is no then
+            give back nothing
+        end
+        set hs_parse_bookmark__pb_updated to hs_stamp(hs_record_field(entry, "updated", 0))
+        give back {path: hs_parse_bookmark__pb_path, name: hs_parse_bookmark__pb_name, offset: math.floor(hs_parse_bookmark__pb_offset), updated: hs_parse_bookmark__pb_updated}
+    end
+
+    to hs_parse_view(entry)
+        if is_record(entry) is no then
+            give back nothing
+        end
+        set hs_parse_view__pv_path to hs_record_field(entry, "path", nothing)
+        set hs_parse_view__pv_offset to hs_record_field(entry, "offset", nothing)
+        set hs_parse_view__pv_width to hs_record_field(entry, "width", nothing)
+        set hs_parse_view__pv_rows to hs_record_field(entry, "rows", nothing)
+        set hs_parse_view__pv_color to hs_record_field(entry, "color", "auto")
+        if is_text(hs_parse_view__pv_path) is no or hs_parse_view__pv_path is "" then
+            give back nothing
+        end
+        if hs_valid_offset(hs_parse_view__pv_offset) is no then
+            give back nothing
+        end
+        if is_number(hs_parse_view__pv_width) is no or is_number(hs_parse_view__pv_rows) is no then
+            give back nothing
+        end
+        set hs_parse_view__pv_width to math.floor(hs_parse_view__pv_width)
+        set hs_parse_view__pv_rows to math.floor(hs_parse_view__pv_rows)
+        if hs_parse_view__pv_width < 1 or hs_parse_view__pv_width > HS_MAX_WIDTH then
+            give back nothing
+        end
+        if hs_parse_view__pv_rows < 1 or hs_parse_view__pv_rows > HS_MAX_ROWS then
+            give back nothing
+        end
+        if hs_valid_color(hs_parse_view__pv_color) is no then
+            set hs_parse_view__pv_color to "auto"
+        end
+        set hs_parse_view__pv_updated to hs_stamp(hs_record_field(entry, "updated", 0))
+        give back {path: hs_parse_view__pv_path, offset: math.floor(hs_parse_view__pv_offset), width: hs_parse_view__pv_width, rows: hs_parse_view__pv_rows, color: hs_parse_view__pv_color, updated: hs_parse_view__pv_updated}
+    end
+
+    to hs_normalize(store)
+        if is_record(store) is no then
+            give back hs_default()
+        end
+        set hs_normalize__nz_raw_bookmarks to hs_record_field(store, "bookmarks", [])
+        if is_list(hs_normalize__nz_raw_bookmarks) is no then
+            set hs_normalize__nz_raw_bookmarks to []
+        end
+        set hs_normalize__nz_bookmarks to []
+        for each hs_normalize__nz_bookmark in hs_normalize__nz_raw_bookmarks
+            set hs_normalize__nz_parsed_bookmark to hs_parse_bookmark(hs_normalize__nz_bookmark)
+            if hs_normalize__nz_parsed_bookmark is not nothing then
+                set hs_normalize__nz_bookmarks to push(hs_normalize__nz_bookmarks, hs_normalize__nz_parsed_bookmark)
+            end
+        end
+        set hs_normalize__nz_raw_views to hs_record_field(store, "views", [])
+        if is_list(hs_normalize__nz_raw_views) is no then
+            set hs_normalize__nz_raw_views to []
+        end
+        set hs_normalize__nz_views to []
+        for each hs_normalize__nz_view in hs_normalize__nz_raw_views
+            set hs_normalize__nz_parsed_view to hs_parse_view(hs_normalize__nz_view)
+            if hs_normalize__nz_parsed_view is not nothing then
+                set hs_normalize__nz_views to push(hs_normalize__nz_views, hs_normalize__nz_parsed_view)
+            end
+        end
+        give back {version: HS_STORE_VERSION, bookmarks: hs_normalize__nz_bookmarks, views: hs_normalize__nz_views}
+    end
+
+    to hs_store_backup_path(path)
+        if is_text(path) is no or path is "" then
+            give back nothing
+        end
+        give back path + ".bak"
+    end
+
+    to hs_bookmark_upsert(entries, entry)
+        set hs_bookmark_upsert__bu_out to []
+        set hs_bookmark_upsert__bu_replaced to no
+        for each hs_bookmark_upsert__bu_existing in entries
+            if hs_bookmark_upsert__bu_existing.path is entry.path and hs_bookmark_upsert__bu_existing.name is entry.name then
+                if hs_bookmark_upsert__bu_replaced is no then
+                    if entry.updated >= hs_bookmark_upsert__bu_existing.updated then
+                        set hs_bookmark_upsert__bu_out to push(hs_bookmark_upsert__bu_out, entry)
+                    else
+                        set hs_bookmark_upsert__bu_out to push(hs_bookmark_upsert__bu_out, hs_bookmark_upsert__bu_existing)
+                    end
+                    set hs_bookmark_upsert__bu_replaced to yes
+                end
+            else
+                set hs_bookmark_upsert__bu_out to push(hs_bookmark_upsert__bu_out, hs_bookmark_upsert__bu_existing)
+            end
+        end
+        if hs_bookmark_upsert__bu_replaced is no then
+            set hs_bookmark_upsert__bu_out to push(hs_bookmark_upsert__bu_out, entry)
+        end
+        give back hs_bookmark_upsert__bu_out
+    end
+
+    to hs_view_upsert(entries, entry)
+        set hs_view_upsert__vu_out to []
+        set hs_view_upsert__vu_replaced to no
+        for each hs_view_upsert__vu_existing in entries
+            if hs_view_upsert__vu_existing.path is entry.path then
+                if hs_view_upsert__vu_replaced is no then
+                    if entry.updated >= hs_view_upsert__vu_existing.updated then
+                        set hs_view_upsert__vu_out to push(hs_view_upsert__vu_out, entry)
+                    else
+                        set hs_view_upsert__vu_out to push(hs_view_upsert__vu_out, hs_view_upsert__vu_existing)
+                    end
+                    set hs_view_upsert__vu_replaced to yes
+                end
+            else
+                set hs_view_upsert__vu_out to push(hs_view_upsert__vu_out, hs_view_upsert__vu_existing)
+            end
+        end
+        if hs_view_upsert__vu_replaced is no then
+            set hs_view_upsert__vu_out to push(hs_view_upsert__vu_out, entry)
+        end
+        give back hs_view_upsert__vu_out
+    end
+
+    to hs_tail(entries, limit)
+        set hs_tail__tl_out to []
+        if limit <= 0 then
+            give back hs_tail__tl_out
+        end
+        set hs_tail__tl_start to length(entries) - limit
+        if hs_tail__tl_start < 0 then
+            set hs_tail__tl_start to 0
+        end
+        set hs_tail__tl_index to hs_tail__tl_start
+        while hs_tail__tl_index < length(entries)
+            set hs_tail__tl_out to push(hs_tail__tl_out, entries[hs_tail__tl_index])
+            set hs_tail__tl_index to hs_tail__tl_index + 1
+        end
+        give back hs_tail__tl_out
+    end
+
+    to hs_store_compact(store)
+        set hs_store_compact__sc_store to hs_normalize(store)
+        set hs_store_compact__sc_bookmarks to []
+        for each hs_store_compact__sc_bookmark in hs_store_compact__sc_store.bookmarks
+            set hs_store_compact__sc_bookmarks to hs_bookmark_upsert(hs_store_compact__sc_bookmarks, hs_store_compact__sc_bookmark)
+        end
+        set hs_store_compact__sc_views to []
+        for each hs_store_compact__sc_view in hs_store_compact__sc_store.views
+            set hs_store_compact__sc_views to hs_view_upsert(hs_store_compact__sc_views, hs_store_compact__sc_view)
+        end
+        give back {version: HS_STORE_VERSION, bookmarks: hs_tail(hs_store_compact__sc_bookmarks, HS_MAX_BOOKMARKS), views: hs_tail(hs_store_compact__sc_views, HS_MAX_VIEWS)}
+    end
+
+    to hs_store_merge(left, right)
+        set hs_store_merge__sm_left to hs_normalize(left)
+        set hs_store_merge__sm_right to hs_normalize(right)
+        set hs_store_merge__sm_bookmarks to []
+        for each hs_store_merge__sm_bookmark in hs_store_merge__sm_left.bookmarks
+            set hs_store_merge__sm_bookmarks to hs_bookmark_upsert(hs_store_merge__sm_bookmarks, hs_store_merge__sm_bookmark)
+        end
+        for each hs_store_merge__sm_bookmark in hs_store_merge__sm_right.bookmarks
+            set hs_store_merge__sm_bookmarks to hs_bookmark_upsert(hs_store_merge__sm_bookmarks, hs_store_merge__sm_bookmark)
+        end
+        set hs_store_merge__sm_views to []
+        for each hs_store_merge__sm_view in hs_store_merge__sm_left.views
+            set hs_store_merge__sm_views to hs_view_upsert(hs_store_merge__sm_views, hs_store_merge__sm_view)
+        end
+        for each hs_store_merge__sm_view in hs_store_merge__sm_right.views
+            set hs_store_merge__sm_views to hs_view_upsert(hs_store_merge__sm_views, hs_store_merge__sm_view)
+        end
+        give back {version: HS_STORE_VERSION, bookmarks: hs_tail(hs_store_merge__sm_bookmarks, HS_MAX_BOOKMARKS), views: hs_tail(hs_store_merge__sm_views, HS_MAX_VIEWS)}
+    end
+
+    to hs_bookmark_get(store, path, name)
+        if is_text(path) is no or is_text(name) is no then
+            give back nothing
+        end
+        set hs_bookmark_get__bg_clean_name to text.trim(name)
+        set hs_bookmark_get__bg_store to hs_normalize(store)
+        for each hs_bookmark_get__bg_entry in hs_bookmark_get__bg_store.bookmarks
+            if hs_bookmark_get__bg_entry.path is path and hs_bookmark_get__bg_entry.name is hs_bookmark_get__bg_clean_name then
+                give back hs_bookmark_get__bg_entry.offset
+            end
+        end
+        give back nothing
+    end
+
+    to hs_bookmark_set(store, path, name, offset, stamp)
+        set hs_bookmark_set__bs_store to hs_normalize(store)
+        if is_text(path) is no or path is "" then
+            give back {ok: no, store: hs_bookmark_set__bs_store, message: "bookmark needs a file path"}
+        end
+        if is_text(name) is no then
+            give back {ok: no, store: hs_bookmark_set__bs_store, message: "bookmark needs a name"}
+        end
+        set hs_bookmark_set__bs_name to text.trim(name)
+        if hs_bookmark_set__bs_name is "" then
+            give back {ok: no, store: hs_bookmark_set__bs_store, message: "bookmark needs a name"}
+        end
+        if length(hs_bookmark_set__bs_name) > HS_MAX_NAME then
+            set hs_bookmark_set__bs_name to text.slice(hs_bookmark_set__bs_name, 0, HS_MAX_NAME)
+        end
+        if hs_valid_offset(offset) is no then
+            give back {ok: no, store: hs_bookmark_set__bs_store, message: "bookmark offset must be a non-negative number"}
+        end
+        set hs_bookmark_set__bs_entry to {path: path, name: hs_bookmark_set__bs_name, offset: math.floor(offset), updated: hs_stamp(stamp)}
+        set hs_bookmark_set__bs_next to []
+        set hs_bookmark_set__bs_replaced to no
+        for each hs_bookmark_set__bs_existing in hs_bookmark_set__bs_store.bookmarks
+            if hs_bookmark_set__bs_existing.path is path and hs_bookmark_set__bs_existing.name is hs_bookmark_set__bs_name then
+                set hs_bookmark_set__bs_next to push(hs_bookmark_set__bs_next, hs_bookmark_set__bs_entry)
+                set hs_bookmark_set__bs_replaced to yes
+            else
+                set hs_bookmark_set__bs_next to push(hs_bookmark_set__bs_next, hs_bookmark_set__bs_existing)
+            end
+        end
+        if hs_bookmark_set__bs_replaced is no then
+            set hs_bookmark_set__bs_next to push(hs_bookmark_set__bs_next, hs_bookmark_set__bs_entry)
+        end
+        set hs_bookmark_set__bs_store.bookmarks to hs_bookmark_set__bs_next
+        give back {ok: yes, store: hs_bookmark_set__bs_store, message: "bookmarked " + hs_bookmark_set__bs_name + " at " + to_text(hs_bookmark_set__bs_entry.offset)}
+    end
+
+    to hs_bookmark_remove(store, path, name)
+        set hs_bookmark_remove__br_store to hs_normalize(store)
+        if is_text(path) is no or is_text(name) is no then
+            give back {ok: no, store: hs_bookmark_remove__br_store, message: "bookmark needs a file path and name"}
+        end
+        set hs_bookmark_remove__br_name to text.trim(name)
+        if hs_bookmark_remove__br_name is "" then
+            give back {ok: no, store: hs_bookmark_remove__br_store, message: "bookmark needs a name"}
+        end
+        set hs_bookmark_remove__br_next to []
+        set hs_bookmark_remove__br_removed to no
+        for each hs_bookmark_remove__br_existing in hs_bookmark_remove__br_store.bookmarks
+            if hs_bookmark_remove__br_existing.path is path and hs_bookmark_remove__br_existing.name is hs_bookmark_remove__br_name then
+                set hs_bookmark_remove__br_removed to yes
+            else
+                set hs_bookmark_remove__br_next to push(hs_bookmark_remove__br_next, hs_bookmark_remove__br_existing)
+            end
+        end
+        if hs_bookmark_remove__br_removed is no then
+            give back {ok: no, store: hs_bookmark_remove__br_store, message: "no bookmark named " + hs_bookmark_remove__br_name}
+        end
+        set hs_bookmark_remove__br_store.bookmarks to hs_bookmark_remove__br_next
+        give back {ok: yes, store: hs_bookmark_remove__br_store, message: "removed bookmark " + hs_bookmark_remove__br_name}
+    end
+
+    to hs_bookmarks_for(store, path)
+        if is_text(path) is no then
+            give back []
+        end
+        set hs_bookmarks_for__bf_store to hs_normalize(store)
+        set hs_bookmarks_for__bf_matches to []
+        for each hs_bookmarks_for__bf_entry in hs_bookmarks_for__bf_store.bookmarks
+            if hs_bookmarks_for__bf_entry.path is path then
+                set hs_bookmarks_for__bf_matches to push(hs_bookmarks_for__bf_matches, hs_bookmarks_for__bf_entry)
+            end
+        end
+        give back sort(hs_bookmarks_for__bf_matches, "name")
+    end
+
+    to hs_all_bookmarks(store)
+        set hs_all_bookmarks__ab_store to hs_normalize(store)
+        give back sort(hs_all_bookmarks__ab_store.bookmarks, "path")
+    end
+
+    to hs_view_get(store, path)
+        if is_text(path) is no then
+            give back nothing
+        end
+        set hs_view_get__vg_store to hs_normalize(store)
+        for each hs_view_get__vg_entry in hs_view_get__vg_store.views
+            if hs_view_get__vg_entry.path is path then
+                give back hs_view_get__vg_entry
+            end
+        end
+        give back nothing
+    end
+
+    to hs_view_set(store, path, offset, width, rows, color, stamp)
+        set hs_view_set__vs_store to hs_normalize(store)
+        if is_text(path) is no or path is "" then
+            give back {ok: no, store: hs_view_set__vs_store, message: "view state needs a file path"}
+        end
+        if hs_valid_offset(offset) is no then
+            give back {ok: no, store: hs_view_set__vs_store, message: "view offset must be a non-negative number"}
+        end
+        if is_number(width) is no or is_number(rows) is no then
+            give back {ok: no, store: hs_view_set__vs_store, message: "view width and rows must be numbers"}
+        end
+        set hs_view_set__vs_width to math.floor(width)
+        set hs_view_set__vs_rows to math.floor(rows)
+        if hs_view_set__vs_width < 1 or hs_view_set__vs_width > HS_MAX_WIDTH then
+            give back {ok: no, store: hs_view_set__vs_store, message: "view width must be 1-" + to_text(HS_MAX_WIDTH)}
+        end
+        if hs_view_set__vs_rows < 1 or hs_view_set__vs_rows > HS_MAX_ROWS then
+            give back {ok: no, store: hs_view_set__vs_store, message: "view rows must be 1-" + to_text(HS_MAX_ROWS)}
+        end
+        if hs_valid_color(color) is no then
+            set color to "auto"
+        end
+        set hs_view_set__vs_entry to {path: path, offset: math.floor(offset), width: hs_view_set__vs_width, rows: hs_view_set__vs_rows, color: color, updated: hs_stamp(stamp)}
+        set hs_view_set__vs_next to []
+        set hs_view_set__vs_replaced to no
+        for each hs_view_set__vs_existing in hs_view_set__vs_store.views
+            if hs_view_set__vs_existing.path is path then
+                set hs_view_set__vs_next to push(hs_view_set__vs_next, hs_view_set__vs_entry)
+                set hs_view_set__vs_replaced to yes
+            else
+                set hs_view_set__vs_next to push(hs_view_set__vs_next, hs_view_set__vs_existing)
+            end
+        end
+        if hs_view_set__vs_replaced is no then
+            set hs_view_set__vs_next to push(hs_view_set__vs_next, hs_view_set__vs_entry)
+        end
+        set hs_view_set__vs_store.views to hs_view_set__vs_next
+        give back {ok: yes, store: hs_view_set__vs_store, message: "saved view state"}
+    end
+
+    to hs_store_json(store)
+        set hs_store_json__sj_store to hs_normalize(store)
+        set hs_store_json__sj_bookmarks to []
+        for each hs_store_json__sj_bookmark in hs_store_json__sj_store.bookmarks
+            set hs_store_json__sj_bookmarks to push(hs_store_json__sj_bookmarks, {path: hs_store_json__sj_bookmark.path, name: hs_store_json__sj_bookmark.name, offset: hs_store_json__sj_bookmark.offset, updated: hs_store_json__sj_bookmark.updated})
+        end
+        set hs_store_json__sj_views to []
+        for each hs_store_json__sj_view in hs_store_json__sj_store.views
+            set hs_store_json__sj_views to push(hs_store_json__sj_views, {path: hs_store_json__sj_view.path, offset: hs_store_json__sj_view.offset, width: hs_store_json__sj_view.width, rows: hs_store_json__sj_view.rows, color: hs_store_json__sj_view.color, updated: hs_store_json__sj_view.updated})
+        end
+        give back json.stringify({version: HS_STORE_VERSION, bookmarks: hs_store_json__sj_bookmarks, views: hs_store_json__sj_views})
+    end
+
+    to hs_store_digest(store)
+        give back hash.sha256(hs_store_json(store))
+    end
+
+    to hs_store_parse(source)
+        if is_text(source) is no then
+            give back {ok: no, store: hs_default(), message: "bookmark data is not text", recovered: yes, skipped: 0}
+        end
+        if text.trim(source) is "" then
+            give back {ok: yes, store: hs_default(), message: "empty bookmark store", recovered: no, skipped: 0, fresh: yes}
+        end
+        set hs_store_parse__sp_parsed to nothing
+        try
+            set hs_store_parse__sp_parsed to json.parse(text.trim(source))
+        catch error of Error hs_store_parse__sp_problem
+            give back {ok: no, store: hs_default(), message: "invalid bookmark JSON: " + hs_store_parse__sp_problem.message, recovered: yes, skipped: 0}
+        end
+        if is_record(hs_store_parse__sp_parsed) is no then
+            give back {ok: no, store: hs_default(), message: "bookmark store must be an object", recovered: yes, skipped: 0}
+        end
+        set hs_store_parse__sp_version to hs_record_field(hs_store_parse__sp_parsed, "version", 0)
+        if is_number(hs_store_parse__sp_version) is no then
+            give back {ok: no, store: hs_default(), message: "bookmark store has no numeric version", recovered: yes, skipped: 0}
+        end
+        if math.floor(hs_store_parse__sp_version) is not HS_STORE_VERSION then
+            give back {ok: no, store: hs_default(), message: "unsupported bookmark store version " + to_text(hs_store_parse__sp_version), recovered: yes, skipped: 0}
+        end
+        set hs_store_parse__sp_raw_bookmarks to hs_record_field(hs_store_parse__sp_parsed, "bookmarks", [])
+        if is_list(hs_store_parse__sp_raw_bookmarks) is no then
+            set hs_store_parse__sp_raw_bookmarks to []
+        end
+        set hs_store_parse__sp_bookmarks to []
+        for each hs_store_parse__sp_candidate in hs_store_parse__sp_raw_bookmarks
+            set hs_store_parse__sp_parsed_bookmark to hs_parse_bookmark(hs_store_parse__sp_candidate)
+            if hs_store_parse__sp_parsed_bookmark is not nothing then
+                set hs_store_parse__sp_bookmarks to push(hs_store_parse__sp_bookmarks, hs_store_parse__sp_parsed_bookmark)
+            end
+        end
+        set hs_store_parse__sp_raw_views to hs_record_field(hs_store_parse__sp_parsed, "views", [])
+        if is_list(hs_store_parse__sp_raw_views) is no then
+            set hs_store_parse__sp_raw_views to []
+        end
+        set hs_store_parse__sp_views to []
+        for each hs_store_parse__sp_candidate_view in hs_store_parse__sp_raw_views
+            set hs_store_parse__sp_parsed_view to hs_parse_view(hs_store_parse__sp_candidate_view)
+            if hs_store_parse__sp_parsed_view is not nothing then
+                set hs_store_parse__sp_views to push(hs_store_parse__sp_views, hs_store_parse__sp_parsed_view)
+            end
+        end
+        set hs_store_parse__sp_skipped to length(hs_store_parse__sp_raw_bookmarks) - length(hs_store_parse__sp_bookmarks) + length(hs_store_parse__sp_raw_views) - length(hs_store_parse__sp_views)
+        set hs_store_parse__sp_message to "loaded " + to_text(length(hs_store_parse__sp_bookmarks)) + " bookmark(s) and " + to_text(length(hs_store_parse__sp_views)) + " view(s)"
+        if hs_store_parse__sp_skipped > 0 then
+            set hs_store_parse__sp_message to hs_store_parse__sp_message + ", skipped " + to_text(hs_store_parse__sp_skipped) + " invalid entr(y/ies)"
+        end
+        give back {ok: yes, store: {version: HS_STORE_VERSION, bookmarks: hs_store_parse__sp_bookmarks, views: hs_store_parse__sp_views}, message: hs_store_parse__sp_message, recovered: hs_store_parse__sp_skipped > 0, skipped: hs_store_parse__sp_skipped}
+    end
+
+    to hs_store_read_backup(path, primary_message)
+        set hs_store_read_backup__rb_backup to hs_store_backup_path(path)
+        set hs_store_read_backup__rb_exists to no
+        try
+            set hs_store_read_backup__rb_exists to files.exists(hs_store_read_backup__rb_backup)
+        catch error of Error hs_store_read_backup__rb_probe_problem
+            set hs_store_read_backup__rb_exists to no
+        end
+        if hs_store_read_backup__rb_exists is no then
+            give back {ok: no, store: hs_default(), message: primary_message, recovered: yes, skipped: 0}
+        end
+        set hs_store_read_backup__rb_content to ""
+        try
+            set hs_store_read_backup__rb_content to files.read(hs_store_read_backup__rb_backup)
+        catch error of Error hs_store_read_backup__rb_read_problem
+            give back {ok: no, store: hs_default(), message: primary_message + "; backup is unreadable: " + hs_store_read_backup__rb_read_problem.message, recovered: yes, skipped: 0}
+        end
+        set hs_store_read_backup__rb_parsed to hs_store_parse(hs_store_read_backup__rb_content)
+        if hs_store_read_backup__rb_parsed.ok is no then
+            give back {ok: no, store: hs_default(), message: primary_message + "; backup is also invalid: " + hs_store_read_backup__rb_parsed.message, recovered: yes, skipped: 0}
+        end
+        give back {ok: yes, store: hs_store_read_backup__rb_parsed.store, message: "recovered bookmarks from backup after: " + primary_message, recovered: yes, skipped: hs_store_read_backup__rb_parsed.skipped, backup: yes, fresh: no}
+    end
+
+    to hs_store_read(path)
+        if path is nothing then
+            give back {ok: yes, store: hs_default(), message: "no bookmark file configured", recovered: no, skipped: 0, fresh: yes}
+        end
+        if is_text(path) is no or path is "" then
+            give back {ok: yes, store: hs_default(), message: "no bookmark file configured", recovered: no, skipped: 0, fresh: yes}
+        end
+        set hs_store_read__sr_exists to no
+        try
+            set hs_store_read__sr_exists to files.exists(path)
+        catch error of Error hs_store_read__sr_problem
+            set hs_store_read__sr_exists to no
+        end
+        if hs_store_read__sr_exists is no then
+            give back {ok: yes, store: hs_default(), message: "no bookmarks yet", recovered: no, skipped: 0, fresh: yes}
+        end
+        set hs_store_read__sr_content to ""
+        try
+            set hs_store_read__sr_content to files.read(path)
+        catch error of Error hs_store_read__sr_read_problem
+            give back hs_store_read_backup(path, "cannot read bookmarks: " + hs_store_read__sr_read_problem.message)
+        end
+        set hs_store_read__sr_parsed to hs_store_parse(hs_store_read__sr_content)
+        if hs_store_read__sr_parsed.ok is yes then
+            give back hs_store_read__sr_parsed
+        end
+        give back hs_store_read_backup(path, hs_store_read__sr_parsed.message)
+    end
+
+    to hs_store_write(path, store)
+        if path is nothing then
+            give back {ok: no, message: "bookmark file path is required", digest: ""}
+        end
+        if is_text(path) is no or path is "" then
+            give back {ok: no, message: "bookmark file path is required", digest: ""}
+        end
+        set hs_store_write__sw_store to hs_store_compact(store)
+        set hs_store_write__sw_body to hs_store_json(hs_store_write__sw_store)
+        set hs_store_write__sw_digest to hash.sha256(hs_store_write__sw_body)
+        set hs_store_write__sw_backup to hs_store_backup_path(path)
+        set hs_store_write__sw_previous to hs_store_read(path)
+        if hs_store_write__sw_previous.ok is yes and hs_store_write__sw_previous.fresh is not yes then
+            set hs_store_write__sw_previous_body to hs_store_json(hs_store_write__sw_previous.store)
+            set hs_store_write__sw_backupTemp to hs_store_write__sw_backup + ".tmp." + text.slice(hash.sha256(hs_store_write__sw_previous_body), 0, 12)
+            try
+                files.write(hs_store_write__sw_backupTemp, hs_store_write__sw_previous_body + "\n")
+                files.rename(hs_store_write__sw_backupTemp, hs_store_write__sw_backup)
+            catch error of Error hs_store_write__sw_backup_problem
+                try
+                    if files.exists(hs_store_write__sw_backupTemp) is yes then
+                        files.delete(hs_store_write__sw_backupTemp)
+                    end
+                catch error of Error hs_store_write__sw_backup_cleanup_problem
+                    set hs_store_write__sw_backup_cleanup_problem to hs_store_write__sw_backup_cleanup_problem
+                end
+            end
+        end
+        set hs_store_write__sw_temp to path + ".tmp." + text.slice(hs_store_write__sw_digest, 0, 12)
+        try
+            files.write(hs_store_write__sw_temp, hs_store_write__sw_body + "\n")
+            files.rename(hs_store_write__sw_temp, path)
+        catch error of Error hs_store_write__sw_problem
+            try
+                if files.exists(hs_store_write__sw_temp) is yes then
+                    files.delete(hs_store_write__sw_temp)
+                end
+            catch error of Error hs_store_write__sw_cleanup_problem
+                set hs_store_write__sw_cleanup_problem to hs_store_write__sw_cleanup_problem
+            end
+            give back {ok: no, message: "cannot save bookmarks: " + hs_store_write__sw_problem.message, digest: hs_store_write__sw_digest, store: hs_store_write__sw_store}
+        end
+        give back {ok: yes, message: "saved bookmarks", digest: hs_store_write__sw_digest, store: hs_store_write__sw_store}
+    end
+
+    to hs_store_write_cas(path, expected_digest, store)
+        if path is nothing or is_text(path) is no or path is "" then
+            set hs_store_write_cas__wc_written to hs_store_write(path, store)
+            set hs_store_write_cas__wc_written.conflict to no
+            give back hs_store_write_cas__wc_written
+        end
+        if expected_digest is nothing or is_text(expected_digest) is no or expected_digest is "" then
+            set hs_store_write_cas__wc_written to hs_store_write(path, store)
+            set hs_store_write_cas__wc_written.conflict to no
+            give back hs_store_write_cas__wc_written
+        end
+        set hs_store_write_cas__wc_exists to no
+        try
+            set hs_store_write_cas__wc_exists to files.exists(path)
+        catch error of Error hs_store_write_cas__wc_probe_problem
+            set hs_store_write_cas__wc_exists to no
+        end
+        if hs_store_write_cas__wc_exists is no then
+            give back {ok: no, message: "bookmark store changed on disk (file is missing); reload and retry", digest: "", conflict: yes}
+        end
+        set hs_store_write_cas__wc_content to ""
+        try
+            set hs_store_write_cas__wc_content to files.read(path)
+        catch error of Error hs_store_write_cas__wc_read_problem
+            give back {ok: no, message: "bookmark store changed on disk (unreadable); reload and retry", digest: "", conflict: yes}
+        end
+        set hs_store_write_cas__wc_parsed to hs_store_parse(hs_store_write_cas__wc_content)
+        set hs_store_write_cas__wc_current to ""
+        if hs_store_write_cas__wc_parsed.ok is yes then
+            set hs_store_write_cas__wc_current to hs_store_digest(hs_store_write_cas__wc_parsed.store)
+        else
+            set hs_store_write_cas__wc_current to hash.sha256(text.trim(hs_store_write_cas__wc_content))
+        end
+        if hs_store_write_cas__wc_current is not expected_digest then
+            give back {ok: no, message: "bookmark store changed on disk; reload and retry", digest: hs_store_write_cas__wc_current, conflict: yes}
+        end
+        set hs_store_write_cas__wc_written to hs_store_write(path, store)
+        set hs_store_write_cas__wc_written.conflict to no
+        give back hs_store_write_cas__wc_written
+    end
+
+    to hs_store_delete(path)
+        if is_text(path) is no or path is "" then
+            give back {ok: no, message: "bookmark file path is required"}
+        end
+        set hs_store_delete__sd_targets to [path, hs_store_backup_path(path)]
+        try
+            for each hs_store_delete__sd_target in hs_store_delete__sd_targets
+                if hs_store_delete__sd_target is not nothing then
+                    if files.exists(hs_store_delete__sd_target) is yes then
+                        files.delete(hs_store_delete__sd_target)
+                    end
+                end
+            end
+        catch error of Error hs_store_delete__sd_problem
+            give back {ok: no, message: "cannot delete bookmarks: " + hs_store_delete__sd_problem.message}
+        end
+        give back {ok: yes, message: "deleted bookmarks"}
+    end
+
+    export all
+end

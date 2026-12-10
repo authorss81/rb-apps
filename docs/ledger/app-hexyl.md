@@ -11,11 +11,17 @@ edited by this slice.
 | HEXYL-003 | [BLOCKED_BY_CORE] | app-hexyl / stdlib terminal | No terminal-size, ioctl, resize-signal, or stdout-is-a-tty API is exposed. The layout uses fixed `--width` and `--rows` values, and `--color=auto` falls back to plain output because tty detection is impossible; callers must pass `--color` to force ANSI colors. | `terminal.size()` / `console.is_tty()` are unavailable; app-hexyl hard-codes defaults and treats `auto` as plain. |
 | HEXYL-004 | [BLOCKED_BY_CORE] | app-hexyl / stdlib files | No byte-seek or offset-read API is exposed. app-hexyl loads the whole file into memory and slices the requested window, so very large files are read and held in full even when only one page is displayed. | `files.read_from(path, offset, length)` / `files.seek(path, offset)` are unavailable; app-hexyl calls `files.read(path)` and applies `hx_clamp_offset` and `hx_visible_finish` in memory. |
 | HEXYL-005 | [BLOCKED_BY_CORE] | app-hexyl / CLI exit status | Redblue exposes no process-exit or status-code API. The CLI validates options and prints descriptive `Error: ...` diagnostics, but a failed run still exits 0, so scripts must inspect stderr. | `exit(code)` / `process.exit(code)` are unavailable; `main` prints errors and returns normally. |
+| HEXYL-006 | [BLOCKED_BY_CORE] | app-hexyl / stdlib files | No file-locking or advisory-lock API is exposed. Bookmark and session writes use a content-addressed temporary file plus `files.rename`, which prevents partial reads, and interactive writes pass the digest they last read so a stale writer is rejected. The check and the rename are still separate calls, so two processes can race between them and the loser is reported rather than serialized through a lock. | `files.lock(path)` / `flock` / `files.try_lock(path)` are unavailable; `hs_store_write_cas` reads the file, compares its digest, then calls `hs_store_write`, which writes `path + ".tmp." + digest` and renames it over the target. |
+| HEXYL-007 | [BLOCKED_BY_CORE] | app-hexyl / stdlib files | The files API has no `fsync`/`fdatasync` or explicit flush call. The primary store and its `PATH.bak` recovery copy are written through a temporary sibling followed by `files.rename`, which recovers from process crashes, but neither rename can be forced to stable storage before success, so power-loss durability depends on the operating system writeback policy. | `files.rename(tmp, path)` is atomic but has no durability argument; `files.fsync(path)` is unavailable, so `hs_store_write` reports success after both renames return. |
+| HEXYL-008 | [BLOCKED_BY_CORE] | app-hexyl / stdlib files | No directory-creation API is exposed. A `--store` or `--output` path must have an existing parent directory; `files.write` reports a descriptive failure instead of creating nested folders. | `files.mkdir(path)` / `files.mkdir_all(path)` are unavailable; `hs_store_write` and `hx_write_bytes` call `files.write` and surface the parent-directory error. |
 
-Slice hardening did not require additional core features: the hex formatter,
-byte classifier, ANSI styling, ASCII panel, offset/page navigation, text and
-hex-pattern search with forward/backward wrapping, active-match highlighting,
-quoted command parsing with escapes, C1/bidi-safe diagnostic sanitization,
-terminal-safe JSON escaping, non-mutating command state, line-oriented command
-state machine, JSON renderer, and deterministic tests all use existing Redblue
-text, list, record, JSON, math, and file APIs.
+Slice hardening did not require additional core features beyond HEXYL-006 to
+HEXYL-008: the hex formatter, byte classifier, ANSI styling, ASCII panel,
+offset/page navigation, text and hex-pattern search with forward/backward
+wrapping, relative goto offsets, active-match highlighting, quoted command
+parsing with escapes, C1/bidi-safe diagnostic sanitization, terminal-safe JSON
+escaping, non-mutating command state, line-oriented command state machine, JSON
+renderer, durable bookmark and session store with compaction, merge, backup
+recovery and optimistic concurrency detection, hex-dump parsing, reverse
+output, CLI aliases, and deterministic tests all use existing Redblue text,
+list, record, JSON, math, hash, and file APIs.

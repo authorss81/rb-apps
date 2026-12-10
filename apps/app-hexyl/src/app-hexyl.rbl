@@ -1,0 +1,7 @@
+// app-hexyl canonical-Redblue entry point.
+//
+// The production implementation lives in src/modules/hexyl_core.rb, which is
+// shared by the legacy entry, this canonical entry and the deterministic test
+// suites.
+import hexyl_core
+hexyl_core.main(sys.argv())
