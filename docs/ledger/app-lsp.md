@@ -65,3 +65,29 @@ cap as state loads before replacing the primary or backup snapshot.
   `src/modules/AppLsp.rb`) so root and src imports resolve identically.
 - Verification: `rb test` passes for both test files; `../ops-core/verify.sh
   app-lsp` exits 0 (2 test files).
+
+## Malformed-input and envelope hardening (this run)
+
+- Fixed a class of wrong-type crashes caused by Redblue evaluating both sides
+  of `and`/`or`: `save_state(nothing, ...)`, `load_state(nothing)`,
+  `parse_frames_report(text, nothing)`, and similar calls used to reach `trim`
+  or numeric comparisons with a non-text/non-number value. The affected paths
+  now use nested `htext_present`/`hnumber_at_least` guards and return
+  descriptive `{ok: no, ...}` results.
+- Added safe defaults for the public text, framing, document-store, navigation,
+  and CLI helpers so `nothing`, records, lists, and malformed options cannot
+  raise from `analyze_source`, `parse_frames`, `parse_content_length`,
+  `byte_length`, `render_messages`, `find_document`, `put_document`,
+  `remove_document`, `offset_for_position`, `apply_edit`, `parse_args`,
+  `drain_queue`, or the stream drivers.
+- Enforced the JSON-RPC envelope before dispatch: absent or non-`2.0`
+  `jsonrpc`, non-string/non-number ids, and params that are neither objects nor
+  arrays now return `-32600` or `-32602` and increment the error counter without
+  disturbing server state.
+- Request queueing and cancellation now reject ids that are not strings or
+  numbers, matching LSP id types.
+- Added tests for missing-primary backup recovery, guarded malformed-value
+  calls, strict envelope errors, and malformed CLI argument containers.
+- No new core APIs were required and no new `[BLOCKED_BY_CORE]` items were
+  added. Verification: `rb test` passes 56 tests across both test files;
+  `ops-core/verify.sh app-lsp target-repo` exits 0 (2 test files).

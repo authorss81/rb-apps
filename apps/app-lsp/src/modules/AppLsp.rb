@@ -35,11 +35,55 @@ module AppLsp
     constant ERROR_PARSE to -32700
     constant ERROR_INVALID_REQUEST to -32600
     constant ERROR_METHOD_NOT_FOUND to -32601
+    constant ERROR_INVALID_PARAMS to -32602
     constant ERROR_REQUEST_CANCELLED to -32800
+
+    // ---- guarded value helpers ---------------------------------------------
+    //
+    // Redblue evaluates both sides of `and`/`or`, so guards must be nested
+    // instead of written as `not is_text(x) or trim(x) is ""`.  These helpers
+    // keep every public entry point safe when a caller supplies nothing, a
+    // number, or a malformed record.
+
+    to htext_present(htp_value)
+        if not is_text(htp_value) then
+            give back no
+        end
+        if trim(htp_value) is "" then
+            give back no
+        end
+        give back yes
+    end
+
+    to hnumber_at_least(hna_value, hna_minimum)
+        if not is_number(hna_value) then
+            give back no
+        end
+        if hna_value < hna_minimum then
+            give back no
+        end
+        give back yes
+    end
+
+    to hvalid_id(hvi_value)
+        if is_text(hvi_value) then
+            give back yes
+        end
+        if is_number(hvi_value) then
+            give back yes
+        end
+        give back no
+    end
 
     // ---- small text helpers -------------------------------------------------
 
     to char_at(cch_value, cch_index)
+        if not is_text(cch_value) then
+            give back ""
+        end
+        if not is_number(cch_index) then
+            give back ""
+        end
         if cch_index < 0 or cch_index >= length(cch_value) then
             give back ""
         end
@@ -47,6 +91,9 @@ module AppLsp
     end
 
     to is_word_char(iwc_value)
+        if not is_text(iwc_value) then
+            give back no
+        end
         if length(iwc_value) is not 1 then
             give back no
         end
@@ -54,6 +101,9 @@ module AppLsp
     end
 
     to strip_cr(scr_line)
+        if not is_text(scr_line) then
+            give back ""
+        end
         if ends_with(scr_line, "\r") then
             give back text.slice(scr_line, 0, length(scr_line) - 1)
         end
@@ -61,6 +111,9 @@ module AppLsp
     end
 
     to first_word(fw_value)
+        if not is_text(fw_value) then
+            give back ""
+        end
         set fw_i to 0
         while fw_i < length(fw_value) and is_word_char(char_at(fw_value, fw_i)) is no
             set fw_i to fw_i + 1
@@ -73,6 +126,9 @@ module AppLsp
     end
 
     to word_after(waf_line, waf_prefix)
+        if not is_text(waf_line) or not is_text(waf_prefix) then
+            give back {text: "", col: 0}
+        end
         set waf_pos to text.index_of(waf_line, waf_prefix)
         if waf_pos is nothing then
             give back {text: "", col: 0}
@@ -94,6 +150,9 @@ module AppLsp
     end
 
     to find_word(fwd_text, fwd_word)
+        if not is_text(fwd_text) or not is_text(fwd_word) then
+            give back nothing
+        end
         set fwd_offset to 0
         set fwd_limit to length(fwd_text) - length(fwd_word)
         while fwd_offset <= fwd_limit
@@ -120,6 +179,9 @@ module AppLsp
     end
 
     to count_word(cwd_text, cwd_word)
+        if not is_text(cwd_text) or not is_text(cwd_word) then
+            give back 0
+        end
         set cwd_count to 0
         set cwd_offset to 0
         set cwd_limit to length(cwd_text) - length(cwd_word)
@@ -150,6 +212,9 @@ module AppLsp
     // original column positions.  The returned string still contains the quote
     // characters so delimiter scanning never sees text inside a literal.
     to clean_line(cln_line)
+        if not is_text(cln_line) then
+            give back {clean: "", string_error: no, string_col: 0}
+        end
         set cln_out to ""
         set cln_i to 0
         set cln_in_string to no
@@ -191,6 +256,9 @@ module AppLsp
     end
 
     to string_after(str_line, str_start)
+        if not is_text(str_line) or not is_number(str_start) then
+            give back {found: no, text: "", col: 0}
+        end
         set str_i to str_start
         while str_i < length(str_line)
             if char_at(str_line, str_i) is "\"" then
@@ -278,6 +346,9 @@ module AppLsp
     // ---- source analysis ----------------------------------------------------
 
     to analyze_source(ans_text)
+        if not is_text(ans_text) then
+            give back {diagnostics: [], symbols: []}
+        end
         set ans_lines to text.split(ans_text, "\n")
         set ans_diagnostics to []
         set ans_symbols to []
@@ -399,10 +470,16 @@ module AppLsp
     // ---- JSON-RPC framing ---------------------------------------------------
 
     to byte_length(btl_text)
+        if not is_text(btl_text) then
+            give back 0
+        end
         give back length(bytes_from_text(btl_text))
     end
 
     to take_bytes(tkb_text, tkb_count)
+        if not is_text(tkb_text) or not is_number(tkb_count) then
+            give back ""
+        end
         set tkb_bytes to bytes_from_text(tkb_text)
         set tkb_size to tkb_count
         if tkb_size < 0 then
@@ -415,6 +492,15 @@ module AppLsp
     end
 
     to find_header_end(fhe_text, fhe_from)
+        if not is_text(fhe_text) or not is_number(fhe_from) then
+            give back {found: no, index: 0, width: 0}
+        end
+        if fhe_from < 0 then
+            give back {found: no, index: 0, width: 0}
+        end
+        if fhe_from >= length(fhe_text) then
+            give back {found: no, index: fhe_from, width: 0}
+        end
         set fhe_rest to text.slice(fhe_text, fhe_from, length(fhe_text) - fhe_from)
         set fhe_crlf to text.index_of(fhe_rest, "\r\n\r\n")
         set fhe_lf to text.index_of(fhe_rest, "\n\n")
@@ -440,6 +526,9 @@ module AppLsp
     end
 
     to parse_content_length(pcl_headers)
+        if not is_list(pcl_headers) then
+            give back nothing
+        end
         set pcl_value to nothing
         for each pcl_line in pcl_headers
             set pcl_clean to trim(strip_cr(pcl_line))
@@ -457,7 +546,10 @@ module AppLsp
                     catch error
                         set pcl_number to nothing
                     end
-                    if not is_number(pcl_number) or pcl_number < 0 then
+                    if not is_number(pcl_number) then
+                        give back nothing
+                    end
+                    if pcl_number < 0 then
                         give back nothing
                     end
                     set pcl_parsed to floor(pcl_number)
@@ -473,6 +565,9 @@ module AppLsp
 
     to parse_frames(pfs_text)
         set pfs_bodies to []
+        if not is_text(pfs_text) then
+            give back pfs_bodies
+        end
         set pfs_pos to 0
         while pfs_pos < length(pfs_text)
             while pfs_pos < length(pfs_text) and (char_at(pfs_text, pfs_pos) is "\r" or char_at(pfs_text, pfs_pos) is "\n")
@@ -519,6 +614,9 @@ module AppLsp
 
     to render_messages(rdm_messages)
         set rdm_output to ""
+        if not is_list(rdm_messages) then
+            give back rdm_output
+        end
         for each rdm_message in rdm_messages
             set rdm_output to rdm_output + frame_message(rdm_message)
         end
@@ -721,9 +819,14 @@ module AppLsp
     end
 
     to find_document(fdc_documents, fdc_uri)
+        if not is_list(fdc_documents) then
+            give back nothing
+        end
         for each fdc_document in fdc_documents
-            if fdc_document.uri is fdc_uri then
-                give back fdc_document
+            if is_record(fdc_document) then
+                if hrecord_get(fdc_document, "uri", nothing) is fdc_uri then
+                    give back fdc_document
+                end
             end
         end
         give back nothing
@@ -731,9 +834,20 @@ module AppLsp
 
     to put_document(pdc_documents, pdc_document)
         set pdc_result to []
+        if not is_record(pdc_document) then
+            if is_list(pdc_documents) then
+                give back pdc_documents
+            end
+            give back pdc_result
+        end
+        if not is_list(pdc_documents) then
+            give back push(pdc_result, pdc_document)
+        end
         for each pdc_existing in pdc_documents
-            if pdc_existing.uri is not pdc_document.uri then
-                set pdc_result to push(pdc_result, pdc_existing)
+            if is_record(pdc_existing) then
+                if hrecord_get(pdc_existing, "uri", nothing) is not hrecord_get(pdc_document, "uri", nothing) then
+                    set pdc_result to push(pdc_result, pdc_existing)
+                end
             end
         end
         give back push(pdc_result, pdc_document)
@@ -741,15 +855,26 @@ module AppLsp
 
     to remove_document(rmd_documents, rmd_uri)
         set rmd_result to []
+        if not is_list(rmd_documents) then
+            give back rmd_result
+        end
         for each rmd_existing in rmd_documents
-            if rmd_existing.uri is not rmd_uri then
-                set rmd_result to push(rmd_result, rmd_existing)
+            if is_record(rmd_existing) then
+                if hrecord_get(rmd_existing, "uri", nothing) is not rmd_uri then
+                    set rmd_result to push(rmd_result, rmd_existing)
+                end
             end
         end
         give back rmd_result
     end
 
     to offset_for_position(ofp_text, ofp_line, ofp_character)
+        if not is_text(ofp_text) then
+            give back 0
+        end
+        if not is_number(ofp_line) or not is_number(ofp_character) then
+            give back 0
+        end
         if ofp_line < 0 or ofp_character < 0 then
             give back 0
         end
@@ -771,22 +896,38 @@ module AppLsp
     end
 
     to apply_edit(ape_text, ape_range, ape_new_text)
+        if not is_text(ape_text) then
+            if is_text(ape_new_text) then
+                give back ape_new_text
+            end
+            give back ""
+        end
         if not is_record(ape_range) then
-            give back ape_new_text
+            if is_text(ape_new_text) then
+                give back ape_new_text
+            end
+            give back ape_text
         end
-        set ape_start_range to ape_range.start
-        set ape_end_range to collections.field(ape_range, "end")
+        set ape_start_range to hrecord_get(ape_range, "start", nothing)
+        set ape_end_range to hrecord_get(ape_range, "end", nothing)
         if not is_record(ape_start_range) or not is_record(ape_end_range) then
-            give back ape_new_text
+            if is_text(ape_new_text) then
+                give back ape_new_text
+            end
+            give back ape_text
         end
-        set ape_start to offset_for_position(ape_text, ape_start_range.line, ape_start_range.character)
-        set ape_end to offset_for_position(ape_text, ape_end_range.line, ape_end_range.character)
+        set ape_replacement to ""
+        if is_text(ape_new_text) then
+            set ape_replacement to ape_new_text
+        end
+        set ape_start to offset_for_position(ape_text, hrecord_get(ape_start_range, "line", nothing), hrecord_get(ape_start_range, "character", nothing))
+        set ape_end to offset_for_position(ape_text, hrecord_get(ape_end_range, "line", nothing), hrecord_get(ape_end_range, "character", nothing))
         if ape_end < ape_start then
             set ape_end to ape_start
         end
         set ape_before to text.slice(ape_text, 0, ape_start)
         set ape_after to text.slice(ape_text, ape_end, length(ape_text) - ape_end)
-        give back ape_before + ape_new_text + ape_after
+        give back ape_before + ape_replacement + ape_after
     end
 
     // ---- LSP notifications --------------------------------------------------
@@ -997,8 +1138,11 @@ module AppLsp
     end
 
     to hunique_temp(hut_base, hut_tag)
-        if not is_text(hut_base) or trim(hut_base) is "" then
+        if htext_present(hut_base) is no then
             give back ""
+        end
+        if not is_text(hut_tag) then
+            set hut_tag to "tmp"
         end
         set hut_now to time.now()
         set hut_stamp to to_text(hut_now.seconds) + "." + to_text(hut_now.nanoseconds) + "." + to_text(random())
@@ -1015,7 +1159,7 @@ module AppLsp
     end
 
     to hatomic_write(haw_path, haw_text)
-        if not is_text(haw_path) or trim(haw_path) is "" then
+        if htext_present(haw_path) is no then
             give back {ok: no, message: "no path given"}
         end
         if not is_text(haw_text) then
@@ -1140,7 +1284,7 @@ module AppLsp
     end
 
     to hstate_load(hsl_path)
-        if not is_text(hsl_path) or trim(hsl_path) is "" then
+        if htext_present(hsl_path) is no then
             give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, message: "no state path given"}
         end
         set hsl_primary to hread_text(hsl_path)
@@ -1175,7 +1319,7 @@ module AppLsp
     end
 
     to hstate_save(hsv_path, hsv_state)
-        if not is_text(hsv_path) or trim(hsv_path) is "" then
+        if htext_present(hsv_path) is no then
             give back {ok: no, path: hsv_path, bytes: 0, checksum: "", backed_up: no, message: "no state path given"}
         end
         set hsv_snapshot to hstate_snapshot(hsv_state)
@@ -1226,6 +1370,9 @@ module AppLsp
         if not is_text(fht_text) then
             give back nothing
         end
+        if not is_number(fht_from) then
+            give back nothing
+        end
         set fht_start to fht_from
         if fht_start < 0 then
             set fht_start to 0
@@ -1249,7 +1396,7 @@ module AppLsp
             return {bodies: prt_bodies, errors: prt_errors}
         end
         set prt_max to prt_max_bytes
-        if not is_number(prt_max) or prt_max < 1 then
+        if hnumber_at_least(prt_max, 1) is no then
             set prt_max to MAX_FRAME_BYTES
         end
         set prt_pos to 0
@@ -1311,6 +1458,9 @@ module AppLsp
         if qrq_id is nothing then
             give back {ok: no, state: hstate_clone(qrq_state), entry: nothing, message: "only requests with ids can be queued"}
         end
+        if hvalid_id(qrq_id) is no then
+            give back {ok: no, state: hstate_clone(qrq_state), entry: nothing, message: "request id must be a string or number"}
+        end
         set qrq_next to hstate_clone(qrq_state)
         if length(qrq_next.pending) >= MAX_PENDING_REQUESTS then
             set qrq_next.stats to hstats_bump(qrq_next.stats, "rejected", 1)
@@ -1331,6 +1481,9 @@ module AppLsp
     to cancel_request(cnr_state, cnr_id)
         if cnr_id is nothing then
             give back {ok: no, state: hstate_clone(cnr_state), message: "cancel request needs an id"}
+        end
+        if hvalid_id(cnr_id) is no then
+            give back {ok: no, state: hstate_clone(cnr_state), message: "cancel request id must be a string or number"}
         end
         give back {ok: yes, state: hcancelled_add(cnr_state, cnr_id), message: ""}
     end
@@ -1573,6 +1726,12 @@ module AppLsp
             set hrq_next.initialized to hrq_state.initialized
         else if hrq_method is "workspace/didChangeWatchedFiles" then
             set hrq_next.initialized to hrq_state.initialized
+        else if hrq_method is "$/setTrace" then
+            set hrq_next.initialized to hrq_state.initialized
+        else if hrq_method is "$/logTrace" then
+            set hrq_next.initialized to hrq_state.initialized
+        else if hrq_method is "telemetry/event" then
+            set hrq_next.initialized to hrq_state.initialized
         else
             if hrq_is_request then
                 set hrq_messages to push(hrq_messages, error_message(hrq_id, ERROR_METHOD_NOT_FOUND, "Method not found: " + hrq_method))
@@ -1606,6 +1765,16 @@ module AppLsp
             set hbd_next.stats to hstats_bump(hbd_next.stats, "errors", 1)
             give back {state: hbd_next, messages: [error_message(nothing, ERROR_INVALID_REQUEST, "Invalid Request: expected a JSON object.")], exit: no}
         end
+        set hbd_version to hrecord_get(hbd_parsed, "jsonrpc", nothing)
+        set hbd_early_id to hrecord_get(hbd_parsed, "id", nothing)
+        if hbd_version is not "2.0" then
+            set hbd_next.stats to hstats_bump(hbd_next.stats, "errors", 1)
+            give back {state: hbd_next, messages: [error_message(hbd_early_id, ERROR_INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\".")], exit: no}
+        end
+        if hbd_early_id is not nothing and hvalid_id(hbd_early_id) is no then
+            set hbd_next.stats to hstats_bump(hbd_next.stats, "errors", 1)
+            give back {state: hbd_next, messages: [error_message(nothing, ERROR_INVALID_REQUEST, "Invalid Request: id must be a string or number.")], exit: no}
+        end
         set hbd_method to hrecord_get(hbd_parsed, "method", nothing)
         set hbd_id to hrecord_get(hbd_parsed, "id", nothing)
         if not is_text(hbd_method) then
@@ -1614,6 +1783,13 @@ module AppLsp
                 give back {state: hbd_next, messages: [error_message(hbd_id, ERROR_INVALID_REQUEST, "Invalid Request: missing method.")], exit: no}
             end
             give back {state: hbd_next, messages: [], exit: no}
+        end
+        set hbd_params to hrecord_get(hbd_parsed, "params", nothing)
+        if hbd_id is not nothing and hbd_params is not nothing then
+            if not is_record(hbd_params) and not is_list(hbd_params) then
+                set hbd_next.stats to hstats_bump(hbd_next.stats, "errors", 1)
+                give back {state: hbd_next, messages: [error_message(hbd_id, ERROR_INVALID_PARAMS, "Invalid params: expected an object or array.")], exit: no}
+            end
         end
         give back handle_request(hbd_next, hbd_parsed)
     end
@@ -1624,7 +1800,7 @@ module AppLsp
         set drq_remaining to []
         set drq_processed to 0
         set drq_limit_value to drq_limit
-        if not is_number(drq_limit_value) or drq_limit_value < 1 then
+        if hnumber_at_least(drq_limit_value, 1) is no then
             set drq_limit_value to 0
         end
         set drq_index to 0
@@ -1881,7 +2057,7 @@ module AppLsp
         catch error
             give back nothing
         end
-        if not is_number(hcn_number) or hcn_number < 1 then
+        if hnumber_at_least(hcn_number, 1) is no then
             give back nothing
         end
         give back floor(hcn_number)
@@ -1902,11 +2078,18 @@ module AppLsp
 
     to parse_args(par_args)
         set par_options to {ok: yes, command: "serve", file: nothing, state_path: nothing, max_frame_bytes: MAX_FRAME_BYTES, restore: no, schedule: no, no_persist: no, verbose: no, quiet: no, help: no, version: no, errors: []}
+        if not is_list(par_args) then
+            set par_options.errors to push(par_options.errors, "arguments must be a list of option strings.")
+            set par_options.ok to no
+            give back par_options
+        end
         set par_index to 0
         set par_literal to no
         while par_index < length(par_args)
             set par_arg to par_args[par_index]
-            if par_literal is no and par_arg is "--" then
+            if not is_text(par_arg) then
+                set par_options.errors to push(par_options.errors, "argument at index " + to_text(par_index) + " must be text.")
+            else if par_literal is no and par_arg is "--" then
                 set par_literal to yes
             else if par_literal is no and (par_arg is "--help" or par_arg is "-h") then
                 set par_options.help to yes
@@ -2076,6 +2259,9 @@ module AppLsp
             give back hrun_result(yes, json.stringify(rcm_info), rcm_note, rcm_parsed, {state: rcm_loaded.state})
         end
         if rcm_parsed.command is "serve" and rcm_parsed.file is not nothing then
+            if rcm_parsed.restore is yes and rcm_parsed.state_path is nothing then
+                give back hrun_result(no, "", "--restore needs --state FILE.", rcm_parsed, nothing)
+            end
             set rcm_read to hread_text(rcm_parsed.file)
             if rcm_read.ok is no then
                 give back hrun_result(no, "", "cannot read " + rcm_parsed.file + ": " + rcm_read.message, rcm_parsed, nothing)
@@ -2104,6 +2290,9 @@ module AppLsp
                 set rcm_error to hrecord_get(rcm_result.errors[0], "message", "stream error")
             end
             give back hrun_result(length(rcm_result.errors) is 0, rcm_result.output, rcm_error, rcm_parsed, {state: rcm_result.state, result: rcm_result})
+        end
+        if rcm_parsed.restore is yes and rcm_parsed.state_path is nothing then
+            give back hrun_result(no, "", "--restore needs --state FILE.", rcm_parsed, nothing)
         end
         give back hrun_result(yes, "", "", rcm_parsed, {run_stdio: yes})
     end

@@ -34,6 +34,12 @@ request queue, definition/completion navigation, and a complete CLI.
 - Incremental counters for requests, notifications, errors, cancellations,
   persisted snapshots, recovered snapshots, rejected queue entries, and
   restarts.
+- Strict JSON-RPC envelope checks: non-`2.0` versions, invalid ids, and
+  non-object/non-array params are rejected with standard error codes before
+  they reach a handler.
+- Defensive public APIs: malformed records, missing paths, non-list arguments,
+  and wrong-typed positions return descriptive results instead of raising, so a
+  bad client frame or CLI value cannot crash the process.
 
 ## Layout
 
@@ -116,6 +122,12 @@ Document symbols use the standard LSP `DocumentSymbol` shape:
 
 Kinds map to LSP values: module `2`, object `5`, method `6`, function `12`,
 constant `14`.
+
+Requests must carry `"jsonrpc": "2.0"`, and ids must be strings or numbers.
+A missing or wrong version returns `-32600` (invalid request), an invalid id
+returns `-32600`, and params that are neither an object nor an array return
+`-32602` (invalid params). Unknown methods return `-32601` and malformed JSON
+returns `-32700`; the server remains usable after every error.
 
 ## Diagnostics
 
@@ -210,4 +222,7 @@ The suite covers framing, byte-accurate content lengths, diagnostics,
 outlines, document lifecycle, ranged edits, workspace symbols, JSON-RPC
 errors, shutdown/exit, CLI help text, state round-trips, backup recovery,
 checksum rejection, frame fault classification, cancellation scheduling,
-request queueing, definition/completion, and CLI replay.
+request queueing, definition/completion, and CLI replay. It also checks missing
+primary recovery, malformed-value guards across every public helper, strict
+JSON-RPC version/id/params validation, and CLI option containers with wrong
+types.

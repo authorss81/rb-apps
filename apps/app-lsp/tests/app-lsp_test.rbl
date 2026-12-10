@@ -712,3 +712,189 @@ test "slice2 initialize advertises definition completion and hover capabilities"
     expect s2ac_result.messages[0].result.capabilities.hoverProvider to be yes
     expect s2ac_result.messages[0].result.capabilities.completionProvider.resolveProvider to be no
 end
+
+test "slice2 guarded APIs tolerate malformed values without raising"
+    import AppLsp
+    expect AppLsp.analyze_source(nothing).diagnostics to be []
+    expect AppLsp.analyze_source(nothing).symbols to be []
+    expect AppLsp.diagnostics_for(nothing) to be []
+    expect AppLsp.outline_for(nothing) to be []
+    expect AppLsp.parse_frames(nothing) to be []
+    expect length(AppLsp.parse_frames_report(nothing, nothing).bodies) to be 0
+    expect AppLsp.parse_content_length(nothing) to be nothing
+    expect AppLsp.parse_content_length(["not a header", nothing]) to be nothing
+    expect AppLsp.byte_length(nothing) to be 0
+    expect AppLsp.take_bytes(nothing, 4) to be ""
+    expect AppLsp.render_messages(nothing) to be ""
+    expect AppLsp.find_document(nothing, "file:///none") to be nothing
+    expect AppLsp.remove_document(nothing, "file:///none") to be []
+    expect AppLsp.put_document(nothing, nothing) to be []
+    expect AppLsp.offset_for_position(nothing, nothing, nothing) to be 0
+    expect AppLsp.apply_edit(nothing, nothing, "replacement") to be "replacement"
+    set s2ad_range to json.parse("{\"start\":{\"line\":\"x\",\"character\":\"y\"},\"end\":{\"line\":0,\"character\":0}}")
+    expect AppLsp.apply_edit("abc", s2ad_range, "z") to be "zabc"
+    expect AppLsp.load_state(nothing).ok to be no
+    expect AppLsp.save_state(nothing, AppLsp.new_state(0)).ok to be no
+    expect AppLsp.state_info(nothing).ok to be no
+    expect AppLsp.cancel_request(AppLsp.new_state(0), yes).ok to be no
+    set s2ad_queue to AppLsp.queue_request(AppLsp.new_state(0), {jsonrpc: "2.0", id: yes, method: "workspace/symbol", params: {query: ""}})
+    expect s2ad_queue.ok to be no
+    expect contains(s2ad_queue.message, "string or number") to be yes
+    set s2ad_drain to AppLsp.drain_queue(nothing, nothing)
+    expect s2ad_drain.processed to be 0
+    expect length(s2ad_drain.state.documents) to be 0
+    set s2ad_report to AppLsp.parse_frames_report("Content-Length: 2\r\n\r\n{}", nothing)
+    expect length(s2ad_report.bodies) to be 1
+    expect s2ad_report.bodies[0] to be "{}"
+    expect AppLsp.run_command(nothing).ok to be no
+    expect AppLsp.parse_args(nothing).ok to be no
+    expect contains(AppLsp.parse_args(nothing).errors[0], "list") to be yes
+    expect AppLsp.parse_args([nothing]).ok to be no
+    expect contains(AppLsp.parse_args([nothing]).errors[0], "must be text") to be yes
+end
+
+test "slice2 rejects invalid JSON-RPC versions ids and parameter shapes"
+    import AppLsp
+    set s2ae_state to AppLsp.new_state(0)
+    set s2ae_version to AppLsp.handle_body(s2ae_state, "{\"jsonrpc\": \"1.0\", \"id\": 1, \"method\": \"initialize\"}")
+    expect s2ae_version.messages[0].error.code to be -32600
+    expect s2ae_version.messages[0].id to be 1
+    expect contains(s2ae_version.messages[0].error.message, "jsonrpc") to be yes
+    expect s2ae_version.state.stats.errors to be 1
+    set s2ae_missing to AppLsp.handle_body(s2ae_state, "{\"id\": 2, \"method\": \"initialize\"}")
+    expect s2ae_missing.messages[0].error.code to be -32600
+    expect s2ae_missing.messages[0].id to be 2
+    set s2ae_bad_id to AppLsp.handle_body(s2ae_state, "{\"jsonrpc\": \"2.0\", \"id\": true, \"method\": \"initialize\"}")
+    expect s2ae_bad_id.messages[0].error.code to be -32600
+    expect s2ae_bad_id.messages[0].id to be nothing
+    set s2ae_bad_params to AppLsp.handle_body(s2ae_state, "{\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"initialize\", \"params\": \"nope\"}")
+    expect s2ae_bad_params.messages[0].error.code to be -32602
+    expect s2ae_bad_params.messages[0].id to be 3
+    set s2ae_array_params to AppLsp.handle_body(s2ae_state, "{\"jsonrpc\": \"2.0\", \"id\": 4, \"method\": \"initialize\", \"params\": []}")
+    expect s2ae_array_params.messages[0].id to be 4
+    expect s2ae_array_params.messages[0].result.capabilities.hoverProvider to be yes
+end
+
+test "slice2 missing primary state recovers from a valid backup"
+    import AppLsp
+    set s2af_path to "tests/.app_lsp_state_missing_primary.json"
+    set s2af_backup to s2af_path + ".bak"
+    if files.exists(s2af_path) then
+        files.delete(s2af_path)
+    end
+    if files.exists(s2af_backup) then
+        files.delete(s2af_backup)
+    end
+    set s2af_state_one to AppLsp.new_state(0)
+    set s2af_state_one.received to 21
+    set s2af_first to AppLsp.save_state(s2af_path, s2af_state_one)
+    expect s2af_first.ok to be yes
+    set s2af_state_two to AppLsp.new_state(0)
+    set s2af_state_two.received to 22
+    set s2af_second to AppLsp.save_state(s2af_path, s2af_state_two)
+    expect s2af_second.backed_up to be yes
+    files.delete(s2af_path)
+    set s2af_recovered to AppLsp.load_state(s2af_path)
+    expect s2af_recovered.ok to be yes
+    expect s2af_recovered.recovered to be yes
+    expect s2af_recovered.source to be s2af_backup
+    expect s2af_recovered.state.received to be 21
+    expect files.exists(s2af_path) to be yes
+    set s2af_again to AppLsp.load_state(s2af_path)
+    expect s2af_again.ok to be yes
+    expect s2af_again.recovered to be no
+    expect s2af_again.state.received to be 21
+    if files.exists(s2af_path) then
+        files.delete(s2af_path)
+    end
+    if files.exists(s2af_backup) then
+        files.delete(s2af_backup)
+    end
+end
+
+test "slice2 CLI value options reject malformed argument containers"
+    import AppLsp
+    expect AppLsp.parse_args(["--state", nothing]).ok to be no
+    expect AppLsp.parse_args(["--check", nothing]).ok to be no
+    expect AppLsp.parse_args(["--max-frame-bytes", nothing]).ok to be no
+    expect AppLsp.parse_args(["--state", "x", nothing]).ok to be no
+    set s2ag_ok to AppLsp.parse_args(["--state", "x", "--max-frame-bytes", "8"])
+    expect s2ag_ok.ok to be yes
+    expect s2ag_ok.state_path to be "x"
+    expect s2ag_ok.max_frame_bytes to be 8
+end
+
+test "slice2 run_command rejects restore without state path"
+    import AppLsp
+    set s2ah_path to "tests/.app_lsp_cli_restore_only.frames"
+    if files.exists(s2ah_path) then
+        files.delete(s2ah_path)
+    end
+    files.write(s2ah_path, AppLsp.frame_message({jsonrpc: "2.0", method: "initialized", params: {}}))
+    set s2ah_result to AppLsp.run_command(["--serve", s2ah_path, "--restore"])
+    expect s2ah_result.ok to be no
+    expect contains(s2ah_result.error, "--restore needs --state") to be yes
+    if files.exists(s2ah_path) then
+        files.delete(s2ah_path)
+    end
+end
+
+test "slice2 ignored notifications do not emit errors"
+    import AppLsp
+    set s2ai_state to AppLsp.new_state(0)
+    set s2ai_trace to {jsonrpc: "2.0", method: "$/setTrace", params: {value: "verbose"}}
+    set s2ai_log to {jsonrpc: "2.0", method: "$/logTrace", params: {message: "hi"}}
+    set s2ai_tel to {jsonrpc: "2.0", method: "telemetry/event", params: {name: "x"}}
+    set s2ai_result to AppLsp.serve_stream(s2ai_state, AppLsp.frame_message(s2ai_trace) + AppLsp.frame_message(s2ai_log) + AppLsp.frame_message(s2ai_tel))
+    expect length(s2ai_result.messages) to be 0
+    expect s2ai_result.state.stats.notifications to be 3
+    expect s2ai_result.state.stats.errors to be 0
+end
+
+test "slice2 parse_frames_report handles empty input and zero max"
+    import AppLsp
+    set s2aj_empty to AppLsp.parse_frames_report("", 0)
+    expect s2aj_empty.bodies to be []
+    expect s2aj_empty.errors to be []
+    set s2aj_zero_max to AppLsp.parse_frames_report(AppLsp.frame_message({jsonrpc: "2.0", id: 1, method: "ping"}), 0)
+    expect length(s2aj_zero_max.bodies) to be 1
+    expect json.parse(s2aj_zero_max.bodies[0]).method to be "ping"
+end
+
+test "slice2 state_info on corrupt primary reports recovery metadata"
+    import AppLsp
+    set s2ak_path to "tests/.app_lsp_state_info_recover.json"
+    set s2ak_backup to s2ak_path + ".bak"
+    if files.exists(s2ak_path) then
+        files.delete(s2ak_path)
+    end
+    if files.exists(s2ak_backup) then
+        files.delete(s2ak_backup)
+    end
+    set s2ak_first to AppLsp.save_state(s2ak_path, AppLsp.new_state(0))
+    expect s2ak_first.ok to be yes
+    set s2ak_state2 to AppLsp.new_state(0)
+    set s2ak_state2.received to 5
+    set s2ak_second to AppLsp.save_state(s2ak_path, s2ak_state2)
+    expect s2ak_second.backed_up to be yes
+    files.write(s2ak_path, "{broken")
+    set s2ak_info to AppLsp.state_info(s2ak_path)
+    expect s2ak_info.ok to be yes
+    expect s2ak_info.recovered to be yes
+    expect s2ak_info.received to be 0
+    if files.exists(s2ak_path) then
+        files.delete(s2ak_path)
+    end
+    if files.exists(s2ak_backup) then
+        files.delete(s2ak_backup)
+    end
+end
+
+test "slice2 drain_queue returns empty on non-list pending state"
+    import AppLsp
+    set s2al_state to {documents: [], initialized: no, shutdown: no, received: 0, pending: nothing, cancelled: [], cache: [], journal: [], stats: {requests: 0, notifications: 0, errors: 0, cancellations: 0, persisted: 0, recovered: 0, rejected: 0, restarted: 0}}
+    set s2al_drained to AppLsp.drain_queue(s2al_state, 0)
+    expect s2al_drained.processed to be 0
+    expect s2al_drained.messages to be []
+    expect s2al_drained.state.pending to be []
+end
