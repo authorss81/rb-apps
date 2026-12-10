@@ -42,11 +42,37 @@ without a network or a timer.
 - Append-only journals with checksummed records, replay of upstream/health/
   request/activation events, and recovery from an incomplete final record.
 - Deterministic admission control with `max_inflight`, a FIFO `queue_limit`,
-  ticket tracking, promotion on completion, and explicit cancellation.
+  ticket tracking, promotion on completion, explicit cancellation, priority
+  ordering, deadline expiry, and client-wide cancellation.
 - JSON/TOML configuration loading and deterministic event replay.
 - CLI helpers for routing a target, replaying a raw request, planning health
   checks and rounds, printing statistics, computing an accept key, replaying
   event files, persisting state, inspecting journals, and validating configs.
+
+Slice 3 adds production hardening:
+
+- `snapshot_verify` checks a snapshot's checksum, payload version, byte size,
+  upstream count, duplicates, and clock without mutating the proxy.
+- `snapshot_repair` promotes a valid `.bak` over a corrupt primary, preserves
+  the corrupt bytes in a `.corrupt` file, and reports whether a repair ran.
+- `journal_verify` counts valid records and byte offsets and distinguishes a
+  truncated tail from mid-file corruption.
+- `journal_repair` keeps the valid prefix, moves the original journal to
+  `.bak`, and drops corrupt or incomplete records atomically.
+- `journal_append` normalizes a missing trailing newline before appending so a
+  truncated tail cannot merge into the next record.
+- `journal_compact` replaces a journal with one replayable checksummed
+  checkpoint event, rotating the previous journal to `.bak`.
+- `journal_replay_resilient` skips corrupt middle records and continues, while
+  strict `journal_replay` still stops at the first bad record.
+- `recover_proxy_resilient` degrades from a missing snapshot to a journal and
+  reports warnings instead of failing when one source remains usable.
+- `begin_request_with` accepts priority and deadline options; priority waiters
+  are ordered stably and `expire_requests` frees capacity when deadlines pass.
+- `cancel_client` cancels every inflight and waiting ticket for one client.
+- The CLI adds `--verify-snapshot`, `--snapshot-info`, `--repair-snapshot`,
+  `--verify-journal`, `--repair-journal`, `--compact-journal`, `--scheduler`,
+  `--print-config`, `--check-request`, `--tick`, and `--expire`.
 
 ## Layout
 
@@ -62,6 +88,14 @@ apps/rb-proxy/
   tests/rb-proxy_test.rb     deterministic unit and integration tests
   tests/rb-proxy_slice2_hardening_test.rbl
                              persistence, scheduler, failover, CLI edge cases
+  tests/rb-proxy_slice3_hardening_test.rbl
+                             snapshot/journal verification, repair, compaction
+  tests/rb-proxy_slice3_hardening_test.rb
+                             `.rb` mirror for `rb test` discovery
+  tests/rb-proxy_slice3_edge_test.rbl
+                             scheduler priorities, deadlines, CLI introspection
+  tests/rb-proxy_slice3_edge_test.rb
+                             `.rb` mirror for `rb test` discovery
 ```
 
 ## Run
@@ -81,6 +115,15 @@ rb run src/rb-proxy.rbl --upstream http://127.0.0.1:8081 --save state.json
 rb run src/rb-proxy.rbl --load state.json --list-upstreams
 rb run src/rb-proxy.rbl --load state.json --journal state.journal
 rb run src/rb-proxy.rbl --config config.json --check-config
+rb run src/rb-proxy.rbl --verify-snapshot state.json
+rb run src/rb-proxy.rbl --repair-snapshot state.json
+rb run src/rb-proxy.rbl --verify-journal state.journal
+rb run src/rb-proxy.rbl --repair-journal state.journal
+rb run src/rb-proxy.rbl --load state.json --compact-journal state.journal
+rb run src/rb-proxy.rbl --check-request request.http
+rb run src/rb-proxy.rbl --scheduler
+rb run src/rb-proxy.rbl --print-config
+rb run src/rb-proxy.rbl --upstream http://127.0.0.1:8081 --tick 30
 ```
 
 Example route output:

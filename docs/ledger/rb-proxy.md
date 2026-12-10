@@ -23,3 +23,12 @@ written as nested `if` blocks.
 The canonical new entry is `src/rb-proxy.rbl`; the implementation remains in
 the importable `src/rb-proxy.rb` module. Legacy `.rb` tests and the new `.rbl`
 hardening tests are both run by `ops-core/verify.sh`.
+
+Slice 3 hardening added no new blocked item. Snapshot verification and repair,
+journal verification/repair/compaction, resilient journal replay and recovery,
+priority and deadline-aware tickets, deadline expiry, and client-wide
+cancellation are all expressed with the existing text, record, JSON, hashing,
+time, and file APIs. Durability is still bounded by PROXY-004 (no `fsync`), and
+real listener/threading limits remain PROXY-001/PROXY-003. The new
+`src/rb-proxy.rbl` tests exist as `.rbl` sources plus `.rb` mirrors so both
+`rb test` discovery paths exercise them.

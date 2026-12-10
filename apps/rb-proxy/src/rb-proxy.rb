@@ -1844,7 +1844,11 @@ module RbProxy
                 queue_rejected: 0,
                 completed: 0,
                 retries: 0,
-                failovers: 0
+                failovers: 0,
+                expired: 0,
+                cancelled: 0,
+                journal_skips: 0,
+                journal_compactions: 0
             }
         }
     end
@@ -1897,6 +1901,14 @@ module RbProxy
             set pxbs_stats.retries to pxbs_stats.retries + pxbs_amount
         else if pxbs_name is "failovers" then
             set pxbs_stats.failovers to pxbs_stats.failovers + pxbs_amount
+        else if pxbs_name is "expired" then
+            set pxbs_stats.expired to pxbs_stats.expired + pxbs_amount
+        else if pxbs_name is "cancelled" then
+            set pxbs_stats.cancelled to pxbs_stats.cancelled + pxbs_amount
+        else if pxbs_name is "journal_skips" then
+            set pxbs_stats.journal_skips to pxbs_stats.journal_skips + pxbs_amount
+        else if pxbs_name is "journal_compactions" then
+            set pxbs_stats.journal_compactions to pxbs_stats.journal_compactions + pxbs_amount
         end
         set pxbs_proxy.stats to pxbs_stats
         give back pxbs_proxy
@@ -3032,6 +3044,10 @@ module RbProxy
         set pxrst_stats.completed to non_negative_number(record_number(pxrst_source, "completed", pxrst_stats.completed), pxrst_stats.completed)
         set pxrst_stats.retries to non_negative_number(record_number(pxrst_source, "retries", pxrst_stats.retries), pxrst_stats.retries)
         set pxrst_stats.failovers to non_negative_number(record_number(pxrst_source, "failovers", pxrst_stats.failovers), pxrst_stats.failovers)
+        set pxrst_stats.expired to non_negative_number(record_number(pxrst_source, "expired", pxrst_stats.expired), pxrst_stats.expired)
+        set pxrst_stats.cancelled to non_negative_number(record_number(pxrst_source, "cancelled", pxrst_stats.cancelled), pxrst_stats.cancelled)
+        set pxrst_stats.journal_skips to non_negative_number(record_number(pxrst_source, "journal_skips", pxrst_stats.journal_skips), pxrst_stats.journal_skips)
+        set pxrst_stats.journal_compactions to non_negative_number(record_number(pxrst_source, "journal_compactions", pxrst_stats.journal_compactions), pxrst_stats.journal_compactions)
         give back pxrst_stats
     end
 
@@ -3348,6 +3364,14 @@ module RbProxy
         end
         set pxja_line to journal_encode(pxja_event)
         try
+            if files.exists(pxja_path) is yes then
+                set pxja_existing to files.read(pxja_path)
+                if length(pxja_existing) > 0 then
+                    if not ends_with(pxja_existing, "\n") then
+                        files.append(pxja_path, "\n")
+                    end
+                end
+            end
             files.append(pxja_path, pxja_line)
         catch error of Error pxja_problem
             give back {ok: no, path: pxja_path, bytes: 0, message: "cannot append to journal: " + pxja_problem.message}
@@ -3385,15 +3409,36 @@ module RbProxy
                     set pxjrp_recoveries to push(pxjrp_recoveries, pxjrp_decoded.message)
                     break
                 end
-                set pxjrp_result to dispatch_event(pxjrp_state, pxjrp_decoded.event)
-                set pxjrp_state to pxjrp_result.proxy
-                set pxjrp_applied to pxjrp_applied + 1
-                if pxjrp_result.ok is no then
-                    if length(pxjrp_result.errors) is 0 then
-                        set pxjrp_errors to push(pxjrp_errors, pxjrp_result.message)
+                set pxjrp_kind to ""
+                if is_record(pxjrp_decoded.event) then
+                    if is_text(pxjrp_decoded.event.kind) then
+                        set pxjrp_kind to lowercase(pxjrp_decoded.event.kind)
+                    end
+                end
+                if pxjrp_kind is "checkpoint" then
+                    if is_text(pxjrp_decoded.event.snapshot) then
+                        set pxjrp_checkpoint to snapshot_decode(pxjrp_decoded.event.snapshot)
+                        if pxjrp_checkpoint.ok is yes then
+                            set pxjrp_state to pxjrp_checkpoint.proxy
+                            set pxjrp_state.journal_path to pxjrp_path
+                            set pxjrp_applied to pxjrp_applied + 1
+                        else
+                            set pxjrp_errors to push(pxjrp_errors, "invalid journal checkpoint: " + pxjrp_checkpoint.message)
+                        end
                     else
-                        for each pxjrp_problem in pxjrp_result.errors
-                            set pxjrp_errors to push(pxjrp_errors, pxjrp_problem)
+                        set pxjrp_errors to push(pxjrp_errors, "journal checkpoint has no snapshot")
+                    end
+                else
+                    set pxjrp_result to dispatch_event(pxjrp_state, pxjrp_decoded.event)
+                    set pxjrp_state to pxjrp_result.proxy
+                    set pxjrp_applied to pxjrp_applied + 1
+                    if pxjrp_result.ok is no then
+                        if length(pxjrp_result.errors) is 0 then
+                            set pxjrp_errors to push(pxjrp_errors, pxjrp_result.message)
+                        else
+                            for each pxjrp_problem in pxjrp_result.errors
+                                set pxjrp_errors to push(pxjrp_errors, pxjrp_problem)
+                            end
                         end
                     end
                 end
@@ -3445,6 +3490,395 @@ module RbProxy
         give back {ok: yes, proxy: pxrcv_state, snapshot: pxrcv_loaded, journal: pxrcv_journal_result is not nothing, message: ""}
     end
 
+    // ---- slice 3 persistence verification ----------------------------------
+
+    to snapshot_verify(pxsv_path)
+        set pxsv_out to {ok: no, path: pxsv_path, upstreams: 0, duplicates: 0, skipped: 0, clock: 0, bytes: 0, checksum: "", message: ""}
+        if not is_text(pxsv_path) then
+            set pxsv_out.message to "snapshot path must not be empty"
+            give back pxsv_out
+        end
+        if trim(pxsv_path) is "" then
+            set pxsv_out.message to "snapshot path must not be empty"
+            give back pxsv_out
+        end
+        if files.exists(pxsv_path) is no then
+            set pxsv_out.message to "snapshot not found: " + pxsv_path
+            give back pxsv_out
+        end
+        set pxsv_text to ""
+        try
+            set pxsv_text to files.read(pxsv_path)
+        catch error of Error pxsv_problem
+            set pxsv_out.message to "cannot read snapshot: " + pxsv_problem.message
+            give back pxsv_out
+        end
+        set pxsv_decoded to snapshot_decode(pxsv_text)
+        set pxsv_out.ok to pxsv_decoded.ok
+        set pxsv_out.upstreams to pxsv_decoded.upstreams
+        set pxsv_out.duplicates to pxsv_decoded.duplicates
+        set pxsv_out.skipped to pxsv_decoded.skipped
+        set pxsv_out.bytes to byte_length(pxsv_text)
+        set pxsv_clean to trim(pxsv_text)
+        if length(pxsv_clean) >= 64 then
+            set pxsv_out.checksum to slice_safe(pxsv_clean, 0, 64)
+        end
+        if pxsv_decoded.ok is yes then
+            set pxsv_out.clock to pxsv_decoded.proxy.clock
+        end
+        set pxsv_out.message to pxsv_decoded.message
+        give back pxsv_out
+    end
+
+    to snapshot_repair(pxsr_path)
+        set pxsr_out to {ok: no, path: pxsr_path, repaired: no, source: "", upstreams: 0, backup: "", message: ""}
+        if not is_text(pxsr_path) then
+            set pxsr_out.message to "snapshot path must not be empty"
+            give back pxsr_out
+        end
+        if trim(pxsr_path) is "" then
+            set pxsr_out.message to "snapshot path must not be empty"
+            give back pxsr_out
+        end
+        set pxsr_primary to snapshot_verify(pxsr_path)
+        if pxsr_primary.ok is yes then
+            set pxsr_out.ok to yes
+            set pxsr_out.source to "primary"
+            set pxsr_out.upstreams to pxsr_primary.upstreams
+            give back pxsr_out
+        end
+        set pxsr_backup_path to pxsr_path + BACKUP_SUFFIX
+        if files.exists(pxsr_backup_path) is no then
+            set pxsr_out.message to "no valid snapshot or backup: " + pxsr_primary.message
+            give back pxsr_out
+        end
+        set pxsr_backup_check to snapshot_verify(pxsr_backup_path)
+        if pxsr_backup_check.ok is no then
+            set pxsr_out.message to "backup snapshot is not valid: " + pxsr_backup_check.message
+            give back pxsr_out
+        end
+        set pxsr_preserved to pxsr_path + ".corrupt"
+        set pxsr_temporary to pxsr_path + TEMP_SUFFIX
+        try
+            if files.exists(pxsr_preserved) is yes then
+                files.delete(pxsr_preserved)
+            end
+            if files.exists(pxsr_path) is yes then
+                set pxsr_corrupt to files.read(pxsr_path)
+                files.write(pxsr_preserved, pxsr_corrupt)
+            end
+            set pxsr_backup_text to files.read(pxsr_backup_path)
+            files.write(pxsr_temporary, pxsr_backup_text)
+            files.rename(pxsr_temporary, pxsr_path)
+        catch error of Error pxsr_problem
+            remove_quiet(pxsr_temporary)
+            set pxsr_out.message to "cannot repair snapshot: " + pxsr_problem.message
+            give back pxsr_out
+        end
+        set pxsr_out.ok to yes
+        set pxsr_out.repaired to yes
+        set pxsr_out.source to "backup"
+        set pxsr_out.upstreams to pxsr_backup_check.upstreams
+        set pxsr_out.backup to pxsr_preserved
+        give back pxsr_out
+    end
+
+    to journal_verify(pxjv_path)
+        set pxjv_out to {ok: no, path: pxjv_path, records: 0, bytes: 0, valid_bytes: 0, truncated: no, invalid: no, message: ""}
+        if not is_text(pxjv_path) then
+            set pxjv_out.message to "journal path must not be empty"
+            give back pxjv_out
+        end
+        if trim(pxjv_path) is "" then
+            set pxjv_out.message to "journal path must not be empty"
+            give back pxjv_out
+        end
+        if files.exists(pxjv_path) is no then
+            set pxjv_out.message to "journal not found: " + pxjv_path
+            give back pxjv_out
+        end
+        set pxjv_text to ""
+        try
+            set pxjv_text to files.read(pxjv_path)
+        catch error of Error pxjv_problem
+            set pxjv_out.message to "cannot read journal: " + pxjv_problem.message
+            give back pxjv_out
+        end
+        set pxjv_out.bytes to byte_length(pxjv_text)
+        set pxjv_out.ok to yes
+        set pxjv_lines to text.split(pxjv_text, "\n")
+        set pxjv_count to length(pxjv_lines)
+        set pxjv_last to pxjv_count - 1
+        set pxjv_valid to 0
+        set pxjv_records to 0
+        set pxjv_i to 0
+        while pxjv_i < pxjv_count
+            set pxjv_line to pxjv_lines[pxjv_i]
+            set pxjv_span to byte_length(pxjv_line)
+            if pxjv_i < pxjv_last then
+                set pxjv_span to pxjv_span + 1
+            end
+            if trim(pxjv_line) is "" then
+                set pxjv_valid to pxjv_valid + pxjv_span
+            else
+                set pxjv_decoded to journal_decode(pxjv_line)
+                if pxjv_decoded.ok is yes then
+                    set pxjv_records to pxjv_records + 1
+                    set pxjv_valid to pxjv_valid + pxjv_span
+                else
+                    set pxjv_later to no
+                    set pxjv_j to pxjv_i + 1
+                    while pxjv_j < pxjv_count
+                        if trim(pxjv_lines[pxjv_j]) is not "" then
+                            set pxjv_later to yes
+                        end
+                        set pxjv_j to pxjv_j + 1
+                    end
+                    if pxjv_later is yes then
+                        set pxjv_out.invalid to yes
+                        set pxjv_out.message to "invalid journal record: " + pxjv_decoded.message
+                    else
+                        set pxjv_out.truncated to yes
+                        set pxjv_out.message to "truncated journal tail"
+                    end
+                    break
+                end
+            end
+            set pxjv_i to pxjv_i + 1
+        end
+        set pxjv_out.records to pxjv_records
+        set pxjv_out.valid_bytes to pxjv_valid
+        if pxjv_out.invalid is yes then
+            set pxjv_out.ok to no
+        end
+        give back pxjv_out
+    end
+
+    to journal_repair(pxjr_path)
+        set pxjr_out to {ok: no, path: pxjr_path, repaired: no, records: 0, bytes: 0, dropped: 0, backup: "", message: ""}
+        set pxjr_verified to journal_verify(pxjr_path)
+        if pxjr_verified.invalid is not yes and pxjr_verified.truncated is not yes then
+            set pxjr_out.ok to pxjr_verified.ok
+            set pxjr_out.records to pxjr_verified.records
+            set pxjr_out.bytes to pxjr_verified.bytes
+            set pxjr_out.message to pxjr_verified.message
+            give back pxjr_out
+        end
+        if files.exists(pxjr_path) is no then
+            set pxjr_out.message to pxjr_verified.message
+            give back pxjr_out
+        end
+        set pxjr_text to ""
+        try
+            set pxjr_text to files.read(pxjr_path)
+        catch error of Error pxjr_problem
+            set pxjr_out.message to "cannot read journal: " + pxjr_problem.message
+            give back pxjr_out
+        end
+        set pxjr_prefix to take_bytes(pxjr_text, pxjr_verified.valid_bytes)
+        set pxjr_backup to pxjr_path + BACKUP_SUFFIX
+        set pxjr_temporary to pxjr_path + TEMP_SUFFIX
+        set pxjr_backup_temporary to pxjr_backup + TEMP_SUFFIX
+        try
+            files.write(pxjr_backup_temporary, pxjr_text)
+            files.rename(pxjr_backup_temporary, pxjr_backup)
+            files.write(pxjr_temporary, pxjr_prefix)
+            files.rename(pxjr_temporary, pxjr_path)
+        catch error of Error pxjr_write_problem
+            remove_quiet(pxjr_temporary)
+            remove_quiet(pxjr_backup_temporary)
+            set pxjr_out.message to "cannot repair journal: " + pxjr_write_problem.message
+            give back pxjr_out
+        end
+        set pxjr_out.ok to yes
+        set pxjr_out.repaired to yes
+        set pxjr_out.records to pxjr_verified.records
+        set pxjr_out.bytes to byte_length(pxjr_prefix)
+        set pxjr_out.dropped to byte_length(pxjr_text) - byte_length(pxjr_prefix)
+        set pxjr_out.backup to pxjr_backup
+        give back pxjr_out
+    end
+
+    to journal_compact(pxjc_proxy, pxjc_path)
+        set pxjc_out to {ok: no, proxy: pxjc_proxy, path: pxjc_path, records: 0, bytes: 0, upstreams: 0, backup: "", message: ""}
+        if not is_record(pxjc_proxy) then
+            set pxjc_out.message to "proxy is not an object"
+            give back pxjc_out
+        end
+        if not is_text(pxjc_path) then
+            set pxjc_out.message to "journal path must not be empty"
+            give back pxjc_out
+        end
+        if trim(pxjc_path) is "" then
+            set pxjc_out.message to "journal path must not be empty"
+            give back pxjc_out
+        end
+        set pxjc_encoded to snapshot_encode(pxjc_proxy)
+        if pxjc_encoded.ok is no then
+            set pxjc_out.message to pxjc_encoded.message
+            give back pxjc_out
+        end
+        set pxjc_event to {kind: "checkpoint", clock: pxjc_proxy.clock, upstreams: length(pxjc_proxy.upstreams), snapshot: pxjc_encoded.text}
+        set pxjc_line to journal_encode(pxjc_event)
+        set pxjc_backup to pxjc_path + BACKUP_SUFFIX
+        set pxjc_temporary to pxjc_path + TEMP_SUFFIX
+        set pxjc_backup_temporary to pxjc_backup + TEMP_SUFFIX
+        try
+            if files.exists(pxjc_path) is yes then
+                set pxjc_current to files.read(pxjc_path)
+                files.write(pxjc_backup_temporary, pxjc_current)
+                files.rename(pxjc_backup_temporary, pxjc_backup)
+            end
+            files.write(pxjc_temporary, pxjc_line)
+            files.rename(pxjc_temporary, pxjc_path)
+        catch error of Error pxjc_problem
+            remove_quiet(pxjc_temporary)
+            remove_quiet(pxjc_backup_temporary)
+            set pxjc_out.message to "cannot compact journal: " + pxjc_problem.message
+            give back pxjc_out
+        end
+        set pxjc_proxy.journal_path to pxjc_path
+        set pxjc_proxy to bump_stat(pxjc_proxy, "journal_compactions", 1)
+        set pxjc_out.ok to yes
+        set pxjc_out.proxy to pxjc_proxy
+        set pxjc_out.records to 1
+        set pxjc_out.bytes to byte_length(pxjc_line)
+        set pxjc_out.upstreams to pxjc_encoded.upstreams
+        set pxjc_out.backup to pxjc_backup
+        give back pxjc_out
+    end
+
+    to journal_replay_resilient(pxjrr_proxy, pxjrr_path)
+        set pxjrr_state to pxjrr_proxy
+        set pxjrr_applied to 0
+        set pxjrr_skipped to 0
+        set pxjrr_errors to []
+        if not is_text(pxjrr_path) then
+            give back {ok: no, proxy: pxjrr_state, path: pxjrr_path, applied: 0, skipped: 0, recovered: no, clean: no, errors: ["journal path must not be empty"], message: "journal path must not be empty"}
+        end
+        if trim(pxjrr_path) is "" then
+            give back {ok: no, proxy: pxjrr_state, path: pxjrr_path, applied: 0, skipped: 0, recovered: no, clean: no, errors: ["journal path must not be empty"], message: "journal path must not be empty"}
+        end
+        if files.exists(pxjrr_path) is no then
+            give back {ok: no, proxy: pxjrr_state, path: pxjrr_path, applied: 0, skipped: 0, recovered: no, clean: no, errors: ["journal not found: " + pxjrr_path], message: "journal not found: " + pxjrr_path}
+        end
+        set pxjrr_text to ""
+        try
+            set pxjrr_text to files.read(pxjrr_path)
+        catch error of Error pxjrr_problem
+            give back {ok: no, proxy: pxjrr_state, path: pxjrr_path, applied: 0, skipped: 0, recovered: no, clean: no, errors: ["cannot read journal: " + pxjrr_problem.message], message: "cannot read journal: " + pxjrr_problem.message}
+        end
+        set pxjrr_lines to text.split(pxjrr_text, "\n")
+        for each pxjrr_line in pxjrr_lines
+            if trim(pxjrr_line) is not "" then
+                set pxjrr_decoded to journal_decode(pxjrr_line)
+                if pxjrr_decoded.ok is no then
+                    set pxjrr_skipped to pxjrr_skipped + 1
+                    set pxjrr_errors to push(pxjrr_errors, pxjrr_decoded.message)
+                else
+                    set pxjrr_kind to ""
+                    if is_record(pxjrr_decoded.event) then
+                        if is_text(pxjrr_decoded.event.kind) then
+                            set pxjrr_kind to lowercase(pxjrr_decoded.event.kind)
+                        end
+                    end
+                    if pxjrr_kind is "checkpoint" then
+                        if is_text(pxjrr_decoded.event.snapshot) then
+                            set pxjrr_checkpoint to snapshot_decode(pxjrr_decoded.event.snapshot)
+                            if pxjrr_checkpoint.ok is yes then
+                                set pxjrr_state to pxjrr_checkpoint.proxy
+                                set pxjrr_state.journal_path to pxjrr_path
+                                set pxjrr_applied to pxjrr_applied + 1
+                            else
+                                set pxjrr_skipped to pxjrr_skipped + 1
+                                set pxjrr_errors to push(pxjrr_errors, "invalid journal checkpoint: " + pxjrr_checkpoint.message)
+                            end
+                        else
+                            set pxjrr_skipped to pxjrr_skipped + 1
+                            set pxjrr_errors to push(pxjrr_errors, "journal checkpoint has no snapshot")
+                        end
+                    else
+                        set pxjrr_result to dispatch_event(pxjrr_state, pxjrr_decoded.event)
+                        set pxjrr_state to pxjrr_result.proxy
+                        set pxjrr_applied to pxjrr_applied + 1
+                        if pxjrr_result.ok is no then
+                            if length(pxjrr_result.errors) is 0 then
+                                set pxjrr_errors to push(pxjrr_errors, pxjrr_result.message)
+                            else
+                                for each pxjrr_problem in pxjrr_result.errors
+                                    set pxjrr_errors to push(pxjrr_errors, pxjrr_problem)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        set pxjrr_state to bump_stat(pxjrr_state, "journal_replayed", pxjrr_applied)
+        if pxjrr_skipped > 0 then
+            set pxjrr_state to bump_stat(pxjrr_state, "journal_skips", pxjrr_skipped)
+            set pxjrr_state to bump_stat(pxjrr_state, "journal_recovered", 1)
+        end
+        set pxjrr_state.journal_path to pxjrr_path
+        set pxjrr_recovered to no
+        if pxjrr_skipped > 0 then
+            set pxjrr_recovered to yes
+        end
+        set pxjrr_clean to no
+        if pxjrr_skipped is 0 then
+            set pxjrr_clean to yes
+        end
+        give back {ok: yes, proxy: pxjrr_state, path: pxjrr_path, applied: pxjrr_applied, skipped: pxjrr_skipped, recovered: pxjrr_recovered, clean: pxjrr_clean, errors: pxjrr_errors, message: ""}
+    end
+
+    to recover_proxy_resilient(pxrcr_proxy, pxrcr_snapshot, pxrcr_journal)
+        set pxrcr_state to pxrcr_proxy
+        set pxrcr_snapshot_loaded to no
+        set pxrcr_journal_loaded to no
+        set pxrcr_warnings to []
+        set pxrcr_applied to 0
+        set pxrcr_skipped to 0
+        set pxrcr_sources to 0
+        if is_text(pxrcr_snapshot) then
+            if trim(pxrcr_snapshot) is not "" then
+                set pxrcr_snapshot_result to load_snapshot(pxrcr_state, pxrcr_snapshot)
+                if pxrcr_snapshot_result.ok is yes then
+                    set pxrcr_state to pxrcr_snapshot_result.proxy
+                    set pxrcr_snapshot_loaded to yes
+                    set pxrcr_sources to pxrcr_sources + 1
+                else
+                    set pxrcr_warnings to push(pxrcr_warnings, "snapshot: " + pxrcr_snapshot_result.message)
+                end
+            end
+        end
+        if is_text(pxrcr_journal) then
+            if trim(pxrcr_journal) is not "" then
+                set pxrcr_journal_result to journal_replay_resilient(pxrcr_state, pxrcr_journal)
+                if pxrcr_journal_result.ok is yes then
+                    set pxrcr_state to pxrcr_journal_result.proxy
+                    set pxrcr_journal_loaded to yes
+                    set pxrcr_sources to pxrcr_sources + 1
+                    set pxrcr_applied to pxrcr_journal_result.applied
+                    set pxrcr_skipped to pxrcr_journal_result.skipped
+                else
+                    set pxrcr_warnings to push(pxrcr_warnings, "journal: " + pxrcr_journal_result.message)
+                end
+            end
+        end
+        if pxrcr_sources is 0 then
+            set pxrcr_message to "no recovery source was available"
+            if length(pxrcr_warnings) > 0 then
+                set pxrcr_message to pxrcr_message + ": " + pxrcr_warnings[0]
+            end
+            give back {ok: no, proxy: pxrcr_state, snapshot: no, journal: no, degraded: yes, warnings: pxrcr_warnings, applied: 0, skipped: 0, message: pxrcr_message}
+        end
+        set pxrcr_degraded to no
+        if pxrcr_snapshot_loaded is no then
+            set pxrcr_degraded to yes
+        end
+        give back {ok: yes, proxy: pxrcr_state, snapshot: pxrcr_snapshot_loaded, journal: pxrcr_journal_loaded, degraded: pxrcr_degraded, warnings: pxrcr_warnings, applied: pxrcr_applied, skipped: pxrcr_skipped, message: ""}
+    end
+
     // ---- deterministic concurrency controls --------------------------------
 
     to promote_waiting(pxpw_proxy)
@@ -3467,25 +3901,57 @@ module RbProxy
         give back {ok: yes, proxy: pxsc_promoted.proxy, promoted: pxsc_promoted.promoted, message: ""}
     end
 
+    to insert_waiting(pxiw_list, pxiw_ticket)
+        set pxiw_out to []
+        set pxiw_inserted to no
+        set pxiw_priority to non_negative_number(record_number(pxiw_ticket, "priority", 0), 0)
+        if is_list(pxiw_list) then
+            for each pxiw_entry in pxiw_list
+                if pxiw_inserted is no then
+                    set pxiw_entry_priority to non_negative_number(record_number(pxiw_entry, "priority", 0), 0)
+                    if pxiw_priority > pxiw_entry_priority then
+                        set pxiw_out to push(pxiw_out, pxiw_ticket)
+                        set pxiw_inserted to yes
+                    end
+                end
+                set pxiw_out to push(pxiw_out, pxiw_entry)
+            end
+        end
+        if pxiw_inserted is no then
+            set pxiw_out to push(pxiw_out, pxiw_ticket)
+        end
+        give back pxiw_out
+    end
+
+    to begin_request_with(pxbw_proxy, pxbw_client, pxbw_options)
+        set pxbw_priority to 0
+        set pxbw_deadline to 0
+        if is_record(pxbw_options) then
+            set pxbw_priority to floor(non_negative_number(record_number(pxbw_options, "priority", 0), 0))
+            set pxbw_deadline to non_negative_number(record_number(pxbw_options, "deadline", 0), 0)
+        end
+        set pxbw_id to pxbw_proxy.next_ticket
+        set pxbw_ticket to {id: pxbw_id, client: pxbw_client, state: "inflight", started: pxbw_proxy.clock, priority: pxbw_priority, deadline: pxbw_deadline}
+        if length(pxbw_proxy.inflight) < pxbw_proxy.max_inflight then
+            set pxbw_ticket.state to "inflight"
+            set pxbw_proxy.inflight to push(pxbw_proxy.inflight, pxbw_ticket)
+            set pxbw_proxy.next_ticket to pxbw_id + 1
+            set pxbw_proxy to bump_stat(pxbw_proxy, "admitted", 1)
+            give back {ok: yes, proxy: pxbw_proxy, ticket: pxbw_ticket, state: "inflight", message: ""}
+        end
+        if length(pxbw_proxy.waiting) < pxbw_proxy.queue_limit then
+            set pxbw_ticket.state to "waiting"
+            set pxbw_proxy.waiting to insert_waiting(pxbw_proxy.waiting, pxbw_ticket)
+            set pxbw_proxy.next_ticket to pxbw_id + 1
+            set pxbw_proxy to bump_stat(pxbw_proxy, "queued", 1)
+            give back {ok: yes, proxy: pxbw_proxy, ticket: pxbw_ticket, state: "waiting", message: ""}
+        end
+        set pxbw_proxy to bump_stat(pxbw_proxy, "queue_rejected", 1)
+        give back {ok: no, proxy: pxbw_proxy, ticket: nothing, state: "rejected", message: "request queue is full"}
+    end
+
     to begin_request(pxbr_proxy, pxbr_client)
-        set pxbr_id to pxbr_proxy.next_ticket
-        set pxbr_ticket to {id: pxbr_id, client: pxbr_client, state: "inflight", started: pxbr_proxy.clock}
-        if length(pxbr_proxy.inflight) < pxbr_proxy.max_inflight then
-            set pxbr_ticket.state to "inflight"
-            set pxbr_proxy.inflight to push(pxbr_proxy.inflight, pxbr_ticket)
-            set pxbr_proxy.next_ticket to pxbr_id + 1
-            set pxbr_proxy to bump_stat(pxbr_proxy, "admitted", 1)
-            give back {ok: yes, proxy: pxbr_proxy, ticket: pxbr_ticket, state: "inflight", message: ""}
-        end
-        if length(pxbr_proxy.waiting) < pxbr_proxy.queue_limit then
-            set pxbr_ticket.state to "waiting"
-            set pxbr_proxy.waiting to push(pxbr_proxy.waiting, pxbr_ticket)
-            set pxbr_proxy.next_ticket to pxbr_id + 1
-            set pxbr_proxy to bump_stat(pxbr_proxy, "queued", 1)
-            give back {ok: yes, proxy: pxbr_proxy, ticket: pxbr_ticket, state: "waiting", message: ""}
-        end
-        set pxbr_proxy to bump_stat(pxbr_proxy, "queue_rejected", 1)
-        give back {ok: no, proxy: pxbr_proxy, ticket: nothing, state: "rejected", message: "request queue is full"}
+        give back begin_request_with(pxbr_proxy, pxbr_client, {})
     end
 
     to remove_inflight(pxri_list, pxri_id)
@@ -3537,22 +4003,98 @@ module RbProxy
         if length(pxcr_proxy.inflight) is pxcr_inflight and length(pxcr_proxy.waiting) is pxcr_waiting then
             give back {ok: no, proxy: pxcr_proxy, cancelled: nothing, message: "unknown ticket: " + to_text(pxcr_id)}
         end
+        set pxcr_proxy to bump_stat(pxcr_proxy, "cancelled", 1)
         set pxcr_promote to promote_waiting(pxcr_proxy)
         set pxcr_proxy to pxcr_promote.proxy
         give back {ok: yes, proxy: pxcr_proxy, cancelled: pxcr_id, promoted: pxcr_promote.promoted, message: ""}
     end
 
+    to expire_requests(pxex_proxy)
+        set pxex_inflight to []
+        set pxex_waiting to []
+        set pxex_expired to []
+        for each pxex_ticket in pxex_proxy.inflight
+            set pxex_deadline to non_negative_number(record_number(pxex_ticket, "deadline", 0), 0)
+            if pxex_deadline > 0 and pxex_deadline <= pxex_proxy.clock then
+                set pxex_expired to push(pxex_expired, pxex_ticket.id)
+            else
+                set pxex_inflight to push(pxex_inflight, pxex_ticket)
+            end
+        end
+        for each pxex_ticket in pxex_proxy.waiting
+            set pxex_deadline to non_negative_number(record_number(pxex_ticket, "deadline", 0), 0)
+            if pxex_deadline > 0 and pxex_deadline <= pxex_proxy.clock then
+                set pxex_expired to push(pxex_expired, pxex_ticket.id)
+            else
+                set pxex_waiting to push(pxex_waiting, pxex_ticket)
+            end
+        end
+        set pxex_state to pxex_proxy
+        set pxex_state.inflight to pxex_inflight
+        set pxex_state.waiting to pxex_waiting
+        if length(pxex_expired) > 0 then
+            set pxex_state to bump_stat(pxex_state, "expired", length(pxex_expired))
+            set pxex_state to bump_stat(pxex_state, "cancelled", length(pxex_expired))
+            set pxex_promote to promote_waiting(pxex_state)
+            set pxex_state to pxex_promote.proxy
+            give back {ok: yes, proxy: pxex_state, expired: pxex_expired, promoted: pxex_promote.promoted, message: ""}
+        end
+        give back {ok: yes, proxy: pxex_state, expired: [], promoted: [], message: ""}
+    end
+
+    to cancel_client(pxcc_proxy, pxcc_client)
+        set pxcc_inflight to []
+        set pxcc_waiting to []
+        set pxcc_cancelled to []
+        for each pxcc_ticket in pxcc_proxy.inflight
+            if pxcc_ticket.client is pxcc_client then
+                set pxcc_cancelled to push(pxcc_cancelled, pxcc_ticket.id)
+            else
+                set pxcc_inflight to push(pxcc_inflight, pxcc_ticket)
+            end
+        end
+        for each pxcc_ticket in pxcc_proxy.waiting
+            if pxcc_ticket.client is pxcc_client then
+                set pxcc_cancelled to push(pxcc_cancelled, pxcc_ticket.id)
+            else
+                set pxcc_waiting to push(pxcc_waiting, pxcc_ticket)
+            end
+        end
+        if length(pxcc_cancelled) is 0 then
+            give back {ok: no, proxy: pxcc_proxy, cancelled: [], promoted: [], message: "no tickets for client: " + to_text(pxcc_client)}
+        end
+        set pxcc_state to pxcc_proxy
+        set pxcc_state.inflight to pxcc_inflight
+        set pxcc_state.waiting to pxcc_waiting
+        set pxcc_state to bump_stat(pxcc_state, "cancelled", length(pxcc_cancelled))
+        set pxcc_promote to promote_waiting(pxcc_state)
+        set pxcc_state to pxcc_promote.proxy
+        give back {ok: yes, proxy: pxcc_state, cancelled: pxcc_cancelled, promoted: pxcc_promote.promoted, message: ""}
+    end
+
     to scheduler_status(pxss_proxy)
+        set pxss_available to pxss_proxy.max_inflight - length(pxss_proxy.inflight)
+        if pxss_available < 0 then
+            set pxss_available to 0
+        end
+        set pxss_oldest to nothing
+        if length(pxss_proxy.waiting) > 0 then
+            set pxss_oldest to pxss_proxy.waiting[0].id
+        end
         give back {
             max_inflight: pxss_proxy.max_inflight,
             queue_limit: pxss_proxy.queue_limit,
             inflight: length(pxss_proxy.inflight),
             waiting: length(pxss_proxy.waiting),
+            available: pxss_available,
+            oldest_waiting: pxss_oldest,
             next_ticket: pxss_proxy.next_ticket,
             admitted: pxss_proxy.stats.admitted,
             queued: pxss_proxy.stats.queued,
             queue_rejected: pxss_proxy.stats.queue_rejected,
-            completed: pxss_proxy.stats.completed
+            completed: pxss_proxy.stats.completed,
+            expired: pxss_proxy.stats.expired,
+            cancelled: pxss_proxy.stats.cancelled
         }
     end
 
@@ -3572,6 +4114,13 @@ module RbProxy
             "  rb run src/rb-proxy.rb --upstream URL --stats",
             "  rb run src/rb-proxy.rb --accept KEY",
             "  rb run src/rb-proxy.rb --load STATE --events FILE --save STATE",
+            "  rb run src/rb-proxy.rb --verify-snapshot STATE",
+            "  rb run src/rb-proxy.rb --repair-snapshot STATE",
+            "  rb run src/rb-proxy.rb --verify-journal FILE",
+            "  rb run src/rb-proxy.rb --repair-journal FILE",
+            "  rb run src/rb-proxy.rb --load STATE --compact-journal FILE",
+            "  rb run src/rb-proxy.rb --check-request FILE",
+            "  rb run src/rb-proxy.rb --tick SECONDS --stats",
             "  rb run src/rb-proxy.rb --version",
             "  rb run src/rb-proxy.rb --help",
             "",
@@ -3585,6 +4134,17 @@ module RbProxy
             "  --snapshot FILE     alias for --load",
             "  --state FILE        alias for --load",
             "  --save FILE         save a checksummed state snapshot after running",
+            "  --verify-snapshot FILE validate a snapshot and print its metadata",
+            "  --snapshot-info FILE alias for --verify-snapshot",
+            "  --repair-snapshot FILE promote a valid backup over a corrupt snapshot",
+            "  --verify-journal FILE validate journal records and byte offsets",
+            "  --repair-journal FILE drop a corrupt or truncated journal tail",
+            "  --compact-journal FILE replace a journal with a replayable checkpoint",
+            "  --scheduler         print the request scheduler status",
+            "  --print-config      print the effective tuning configuration",
+            "  --check-request FILE parse and validate a raw HTTP request",
+            "  --tick SECONDS      advance the clock and report due health checks",
+            "  --expire            expire scheduler tickets whose deadline has passed",
             "  --route TARGET      route one request through the pool",
             "  --method METHOD     HTTP method used by --route (default GET)",
             "  --request FILE      parse and route one raw HTTP request",
@@ -3751,6 +4311,16 @@ module RbProxy
         set pxrc_accept to nothing
         set pxrc_save_path to nothing
         set pxrc_check_config to nothing
+        set pxrc_verify_snapshot to nothing
+        set pxrc_repair_snapshot to nothing
+        set pxrc_verify_journal to nothing
+        set pxrc_repair_journal to nothing
+        set pxrc_compact_journal to nothing
+        set pxrc_check_request to nothing
+        set pxrc_scheduler to no
+        set pxrc_print_config to no
+        set pxrc_expire to no
+        set pxrc_tick_report to nothing
         set pxrc_method to "GET"
         set pxrc_health to no
         set pxrc_health_round to no
@@ -3820,6 +4390,66 @@ module RbProxy
                 end
                 set pxrc_save_path to pxrc_arguments[pxrc_i + 1]
                 set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--verify-snapshot" or pxrc_option is "--snapshot-info" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_verify_snapshot to pxrc_text_result.value
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--repair-snapshot" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_repair_snapshot to pxrc_text_result.value
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--verify-journal" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_verify_journal to pxrc_text_result.value
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--repair-journal" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_repair_journal to pxrc_text_result.value
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--compact-journal" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_compact_journal to pxrc_text_result.value
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--check-request" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_check_request to pxrc_text_result.value
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--tick" then
+                set pxrc_number to command_number(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_number.ok is no then
+                    give back {ok: no, output: "", message: pxrc_number.message}
+                end
+                set pxrc_tick_result to tick(pxrc_proxy, pxrc_number.value)
+                set pxrc_proxy to pxrc_tick_result.proxy
+                set pxrc_tick_report to {clock: pxrc_proxy.clock, checks: pxrc_tick_result.checks}
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--scheduler" then
+                set pxrc_scheduler to yes
+                set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--print-config" then
+                set pxrc_print_config to yes
+                set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--expire" then
+                set pxrc_expire to yes
+                set pxrc_i to pxrc_i + 1
             else if pxrc_option is "--journal" then
                 if pxrc_i + 1 >= length(pxrc_arguments) then
                     give back {ok: no, output: "", message: "--journal needs a file"}
@@ -3938,6 +4568,78 @@ module RbProxy
         end
         if pxrc_version is yes then
             give back {ok: yes, output: SERVER_NAME + " " + SERVER_VERSION, message: ""}
+        end
+        if pxrc_verify_snapshot is not nothing then
+            set pxrc_snapshot_check to snapshot_verify(pxrc_verify_snapshot)
+            give back {ok: pxrc_snapshot_check.ok, output: json.stringify(pxrc_snapshot_check), message: pxrc_snapshot_check.message}
+        end
+        if pxrc_repair_snapshot is not nothing then
+            set pxrc_snapshot_fix to snapshot_repair(pxrc_repair_snapshot)
+            give back {ok: pxrc_snapshot_fix.ok, output: json.stringify(pxrc_snapshot_fix), message: pxrc_snapshot_fix.message}
+        end
+        if pxrc_verify_journal is not nothing then
+            set pxrc_journal_check to journal_verify(pxrc_verify_journal)
+            give back {ok: pxrc_journal_check.ok, output: json.stringify(pxrc_journal_check), message: pxrc_journal_check.message}
+        end
+        if pxrc_repair_journal is not nothing then
+            set pxrc_journal_fix to journal_repair(pxrc_repair_journal)
+            give back {ok: pxrc_journal_fix.ok, output: json.stringify(pxrc_journal_fix), message: pxrc_journal_fix.message}
+        end
+        if pxrc_compact_journal is not nothing then
+            set pxrc_compacted to journal_compact(pxrc_proxy, pxrc_compact_journal)
+            set pxrc_proxy to pxrc_compacted.proxy
+            set pxrc_compact_summary to {ok: pxrc_compacted.ok, path: pxrc_compacted.path, records: pxrc_compacted.records, bytes: pxrc_compacted.bytes, upstreams: pxrc_compacted.upstreams, backup: pxrc_compacted.backup, message: pxrc_compacted.message}
+            give back {ok: pxrc_compacted.ok, output: json.stringify(pxrc_compact_summary), message: pxrc_compacted.message}
+        end
+        if pxrc_print_config is yes then
+            set pxrc_config_summary to {
+                ok: yes,
+                health_path: pxrc_proxy.health_path,
+                health_method: pxrc_proxy.health_method,
+                healthy_after: pxrc_proxy.healthy_after,
+                unhealthy_after: pxrc_proxy.unhealthy_after,
+                check_interval: pxrc_proxy.check_interval,
+                max_frame: pxrc_proxy.max_frame,
+                max_input: pxrc_proxy.max_input,
+                max_inflight: pxrc_proxy.max_inflight,
+                queue_limit: pxrc_proxy.queue_limit,
+                retry_limit: pxrc_proxy.retry_limit,
+                retry_backoff: pxrc_proxy.retry_backoff,
+                upstreams: length(pxrc_proxy.upstreams)
+            }
+            give back {ok: yes, output: json.stringify(pxrc_config_summary), message: ""}
+        end
+        if pxrc_scheduler is yes then
+            give back {ok: yes, output: json.stringify(scheduler_status(pxrc_proxy)), message: ""}
+        end
+        if pxrc_expire is yes then
+            set pxrc_expired to expire_requests(pxrc_proxy)
+            set pxrc_proxy to pxrc_expired.proxy
+            set pxrc_expire_summary to {ok: pxrc_expired.ok, expired: pxrc_expired.expired, promoted: pxrc_expired.promoted, message: pxrc_expired.message}
+            give back {ok: pxrc_expired.ok, output: json.stringify(pxrc_expire_summary), message: pxrc_expired.message}
+        end
+        if pxrc_check_request is not nothing then
+            if files.exists(pxrc_check_request) is no then
+                give back {ok: no, output: "", message: "request file not found: " + pxrc_check_request}
+            end
+            set pxrc_check_request_read to read_file_text(pxrc_check_request)
+            if pxrc_check_request_read.ok is no then
+                give back {ok: no, output: "", message: "cannot read " + pxrc_check_request + ": " + pxrc_check_request_read.message}
+            end
+            set pxrc_check_request_parsed to parse_http_request(pxrc_check_request_read.text)
+            if pxrc_check_request_parsed.ok is no then
+                set pxrc_check_request_bad to {ok: no, need_more: pxrc_check_request_parsed.need_more, message: pxrc_check_request_parsed.message}
+                give back {ok: no, output: json.stringify(pxrc_check_request_bad), message: pxrc_check_request_parsed.message}
+            end
+            set pxrc_check_request_good to {
+                ok: yes,
+                method: pxrc_check_request_parsed.request.method,
+                path: pxrc_check_request_parsed.request.path,
+                query: pxrc_check_request_parsed.request.query,
+                headers: length(pxrc_check_request_parsed.request.headers),
+                body_bytes: byte_length(pxrc_check_request_parsed.request.body)
+            }
+            give back {ok: yes, output: json.stringify(pxrc_check_request_good), message: ""}
         end
         if pxrc_check_config is not nothing then
             if files.exists(pxrc_check_config) is no then
@@ -4070,6 +4772,9 @@ module RbProxy
                 give back {ok: no, output: "", message: pxrc_saved.message}
             end
             give back {ok: yes, output: json.stringify({ok: yes, path: pxrc_save_path, upstreams: length(pxrc_saved.proxy.upstreams)}), message: ""}
+        end
+        if pxrc_tick_report is not nothing then
+            give back {ok: yes, output: json.stringify(pxrc_tick_report), message: ""}
         end
         give back {ok: yes, output: usage(0), message: ""}
     end
