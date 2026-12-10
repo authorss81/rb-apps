@@ -1,0 +1,164 @@
+// app-markdown Slice 4 hardening tests.
+//
+// These tests cover the operational hardening added on top of Slice 3: a
+// source-count guard, fail-fast output-directory preflight so strict builds
+// never leave a partial tree, artifact cleanup for quarantined and temporary
+// files, machine-readable cache diagnostics, and stricter cache output
+// verification. Every artifact lives under tests/fixtures and is removed again.
+test "build enforces max-files before writing any output"
+    import AppMarkdown
+    set s4a_source to "tests/fixtures/slice4-source"
+    set s4a_output to "tests/fixtures/slice4-output"
+    set s4a_one to s4a_source + "/a-one.md"
+    set s4a_two to s4a_source + "/b-two.md"
+    set s4a_three to s4a_source + "/nested/c-three.md"
+    set s4a_one_out to s4a_output + "/a-one.html"
+    set s4a_two_out to s4a_output + "/b-two.html"
+    set s4a_three_out to s4a_output + "/nested-c-three.html"
+    for each s4a_candidate in [s4a_one, s4a_two, s4a_three, s4a_one_out, s4a_two_out, s4a_three_out]
+        if files.exists(s4a_candidate) then
+            files.delete(s4a_candidate)
+        end
+    end
+    files.write(s4a_one, "# One\n")
+    files.write(s4a_two, "# Two\n")
+    files.write(s4a_three, "# Three\n")
+    set s4a_blocked to AppMarkdown.build({source: s4a_source, output: s4a_output, cache: no, flat: yes, max_files: 2})
+    expect s4a_blocked.ok to be no
+    expect contains(s4a_blocked.message, "exceeds the limit") to be yes
+    expect contains(s4a_blocked.message, "--max-files") to be yes
+    expect files.exists(s4a_one_out) to be no
+    expect files.exists(s4a_two_out) to be no
+    expect files.exists(s4a_three_out) to be no
+    set s4a_allowed to AppMarkdown.build({source: s4a_source, output: s4a_output, cache: no, flat: yes, max_files: 3})
+    expect s4a_allowed.ok to be yes
+    expect s4a_allowed.built to be 3
+    expect files.exists(s4a_one_out) to be yes
+    expect files.exists(s4a_two_out) to be yes
+    expect files.exists(s4a_three_out) to be yes
+    expect files.read(s4a_three_out) to be "<h1>Three</h1>"
+    expect AppMarkdown.run_command(["build", "--max-files=0"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--max-files=0"]).message, "positive number") to be yes
+    expect AppMarkdown.run_command(["build", "--max-files=abc"]).ok to be no
+    expect contains(AppMarkdown.run_command(["build", "--max-files=abc"]).message, "positive number") to be yes
+    expect contains(AppMarkdown.run_command(["build", "--help"]).output, "--max-files") to be yes
+    for each s4a_candidate in [s4a_one, s4a_two, s4a_three, s4a_one_out, s4a_two_out, s4a_three_out]
+        if files.exists(s4a_candidate) then
+            files.delete(s4a_candidate)
+        end
+    end
+end
+
+test "strict builds fail fast when a nested output directory is missing"
+    import AppMarkdown
+    set s4b_source to "tests/fixtures/slice4-source"
+    set s4b_output to "tests/fixtures/slice4-output"
+    set s4b_one to s4b_source + "/a-one.md"
+    set s4b_two to s4b_source + "/b-two.md"
+    set s4b_three to s4b_source + "/nested/c-three.md"
+    set s4b_one_out to s4b_output + "/a-one.html"
+    set s4b_two_out to s4b_output + "/b-two.html"
+    set s4b_three_out to s4b_output + "/nested/c-three.html"
+    set s4b_three_flat to s4b_output + "/nested-c-three.html"
+    for each s4b_candidate in [s4b_one, s4b_two, s4b_three, s4b_one_out, s4b_two_out, s4b_three_out, s4b_three_flat]
+        if files.exists(s4b_candidate) then
+            files.delete(s4b_candidate)
+        end
+    end
+    files.write(s4b_one, "# One\n")
+    files.write(s4b_two, "# Two\n")
+    files.write(s4b_three, "# Three\n")
+    set s4b_strict to AppMarkdown.build({source: s4b_source, output: s4b_output, cache: no})
+    expect s4b_strict.ok to be no
+    expect contains(s4b_strict.message, "Output directory does not exist") to be yes
+    expect contains(s4b_strict.message, "--flat") to be yes
+    expect s4b_strict.built to be 0
+    expect files.exists(s4b_one_out) to be no
+    expect files.exists(s4b_two_out) to be no
+    set s4b_lenient to AppMarkdown.build({source: s4b_source, output: s4b_output, cache: no, lenient: yes})
+    expect s4b_lenient.ok to be yes
+    expect s4b_lenient.built to be 2
+    expect length(s4b_lenient.errors) to be 1
+    expect contains(s4b_lenient.errors[0], "output directory does not exist") to be yes
+    expect files.exists(s4b_one_out) to be yes
+    expect files.exists(s4b_two_out) to be yes
+    expect files.exists(s4b_three_out) to be no
+    set s4b_flat to AppMarkdown.build({source: s4b_source, output: s4b_output, cache: no, flat: yes})
+    expect s4b_flat.ok to be yes
+    expect s4b_flat.built to be 3
+    expect files.exists(s4b_three_flat) to be yes
+    expect files.read(s4b_three_flat) to be "<h1>Three</h1>"
+    for each s4b_candidate in [s4b_one, s4b_two, s4b_three, s4b_one_out, s4b_two_out, s4b_three_out, s4b_three_flat]
+        if files.exists(s4b_candidate) then
+            files.delete(s4b_candidate)
+        end
+    end
+end
+
+test "clean removes timestamped quarantine and temporary artifacts"
+    import AppMarkdown
+    set s4c_output to "tests/fixtures/slice4-output"
+    set s4c_cache to s4c_output + "/.slice4-clean.json"
+    set s4c_lock to s4c_cache + ".lock"
+    set s4c_corrupt to s4c_cache + ".corrupt.123.456"
+    set s4c_temporary to s4c_cache + ".tmp.99.88"
+    set s4c_unrelated to s4c_output + "/.slice4-clean-other.corrupt.1"
+    for each s4c_candidate in [s4c_cache, s4c_cache + ".bak", s4c_cache + ".corrupt", s4c_lock, s4c_corrupt, s4c_temporary, s4c_unrelated]
+        if files.exists(s4c_candidate) then
+            files.delete(s4c_candidate)
+        end
+    end
+    files.write(s4c_cache, "cache")
+    files.write(s4c_cache + ".bak", "backup")
+    files.write(s4c_cache + ".corrupt", "corrupt")
+    files.write(s4c_lock, "lock")
+    files.write(s4c_corrupt, "quarantined")
+    files.write(s4c_temporary, "temporary")
+    files.write(s4c_unrelated, "keep")
+    set s4c_cleaned to AppMarkdown.run_command(["clean", "--cache-file=" + s4c_cache, "--lock-file=" + s4c_lock])
+    expect s4c_cleaned.ok to be yes
+    expect contains(s4c_cleaned.output, "Removed 6 cache/lock file(s)") to be yes
+    for each s4c_candidate in [s4c_cache, s4c_cache + ".bak", s4c_cache + ".corrupt", s4c_lock, s4c_corrupt, s4c_temporary]
+        expect files.exists(s4c_candidate) to be no
+    end
+    expect files.exists(s4c_unrelated) to be yes
+    files.delete(s4c_unrelated)
+end
+
+test "cache diagnostics support json and treat malformed output hashes as mismatched"
+    import AppMarkdown
+    import MarkdownStore
+    set s4d_output to "tests/fixtures/slice4-output"
+    set s4d_cache to s4d_output + "/.slice4-report.json"
+    set s4d_artifact to s4d_output + "/slice4-report.html"
+    for each s4d_candidate in [s4d_cache, s4d_cache + ".bak", s4d_cache + ".corrupt", s4d_artifact]
+        if files.exists(s4d_candidate) then
+            files.delete(s4d_candidate)
+        end
+    end
+    files.write(s4d_artifact, "<h1>Report</h1>")
+    set s4d_entry to {source: "report.md", fingerprint: "fp", source_hash: "sh", output: s4d_artifact, output_hash: ""}
+    expect MarkdownStore.cache_save(s4d_cache, MarkdownStore.cache_seal({version: 1, entries: [s4d_entry]})).ok to be yes
+    set s4d_verify to AppMarkdown.cache_verify(s4d_cache)
+    expect s4d_verify.ok to be yes
+    expect s4d_verify.healthy to be no
+    expect s4d_verify.checked to be 1
+    expect s4d_verify.mismatched to be 1
+    set s4d_status_cli to AppMarkdown.run_command(["cache-status", "--cache-file=" + s4d_cache, "--report-json"])
+    expect s4d_status_cli.ok to be yes
+    set s4d_status to json.parse(s4d_status_cli.output)
+    expect s4d_status.status to be "ok"
+    expect s4d_status.entries to be 1
+    expect s4d_status.primary_ok to be yes
+    set s4d_verify_cli to AppMarkdown.run_command(["cache-verify", "--cache-file=" + s4d_cache, "--report-json"])
+    expect s4d_verify_cli.ok to be yes
+    set s4d_report to json.parse(s4d_verify_cli.output)
+    expect s4d_report.checked to be 1
+    expect s4d_report.mismatched to be 1
+    expect s4d_report.healthy to be no
+    for each s4d_candidate in [s4d_cache, s4d_cache + ".bak", s4d_cache + ".corrupt", s4d_artifact]
+        if files.exists(s4d_candidate) then
+            files.delete(s4d_candidate)
+        end
+    end
+end

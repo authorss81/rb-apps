@@ -1,0 +1,330 @@
+// app-markdown Slice 3 hardening tests.
+//
+// These tests exercise the production persistence, recovery, concurrency and
+// CLI-completeness additions on top of the Slice 2 renderer: cache backup and
+// restore, document restore and quarantine, lock lifecycle management, single
+// file builds, prune containment and remaining parser edge cases. Every
+// filesystem artifact is created under tests/fixtures and removed again.
+test "cache backup and restore recover a corrupted primary cache"
+    import AppMarkdown
+    import MarkdownStore
+    set s3a_cache to "tests/fixtures/.slice3-cache.json"
+    set s3a_backup to s3a_cache + ".bak"
+    set s3a_corrupt to s3a_cache + ".corrupt"
+    for each s3a_candidate in [s3a_cache, s3a_backup, s3a_corrupt]
+        if files.exists(s3a_candidate) then
+            files.delete(s3a_candidate)
+        end
+    end
+    set s3a_missing to AppMarkdown.run_command(["cache-restore", "--cache-file=" + s3a_cache])
+    expect s3a_missing.ok to be no
+    expect contains(s3a_missing.message, "No cache backup") to be yes
+    set s3a_noop to AppMarkdown.run_command(["cache-backup", "--cache-file=" + s3a_cache])
+    expect s3a_noop.ok to be yes
+    expect contains(s3a_noop.output, "No cache to back up") to be yes
+    set s3a_one to {version: 1, entries: [{source: "a.md", fingerprint: "one", source_hash: "s1", output: "a.html", output_hash: "o1"}]}
+    expect MarkdownStore.cache_save_with_backup(s3a_cache, s3a_one).ok to be yes
+    set s3a_two to {version: 1, entries: [{source: "b.md", fingerprint: "two", source_hash: "s2", output: "b.html", output_hash: "o2"}]}
+    expect MarkdownStore.cache_save_with_backup(s3a_cache, s3a_two).ok to be yes
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(s3a_cache).cache, "b.md").fingerprint to be "two"
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(s3a_backup).cache, "a.md").fingerprint to be "one"
+    set s3a_backed to AppMarkdown.run_command(["cache-backup", "--cache-file=" + s3a_cache])
+    expect s3a_backed.ok to be yes
+    expect contains(s3a_backed.output, "Backed up cache") to be yes
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(s3a_backup).cache, "b.md").fingerprint to be "two"
+    files.write(s3a_cache, "{broken primary")
+    expect MarkdownStore.cache_load(s3a_cache).status to be "invalid"
+    set s3a_restored to AppMarkdown.run_command(["cache-restore", "--cache-file=" + s3a_cache])
+    expect s3a_restored.ok to be yes
+    expect contains(s3a_restored.output, "Restored cache from backup") to be yes
+    expect MarkdownStore.cache_load(s3a_cache).status to be "ok"
+    expect MarkdownStore.cache_find(MarkdownStore.cache_load(s3a_cache).cache, "b.md").fingerprint to be "two"
+    files.write(s3a_backup, "{broken backup")
+    files.write(s3a_cache, "{broken primary")
+    set s3a_bad_backup to MarkdownStore.cache_restore(s3a_cache)
+    expect s3a_bad_backup.ok to be no
+    expect contains(s3a_bad_backup.message, "cannot restore") to be yes
+    expect MarkdownStore.cache_restore("").ok to be no
+    expect contains(AppMarkdown.run_command(["cache-backup", "--help"]).output, "Usage") to be yes
+    expect contains(AppMarkdown.run_command(["cache-restore", "--help"]).output, "Usage") to be yes
+    for each s3a_candidate in [s3a_cache, s3a_backup, s3a_corrupt]
+        if files.exists(s3a_candidate) then
+            files.delete(s3a_candidate)
+        end
+    end
+end
+
+test "cli lock lifecycle enforces session ownership and stale removal"
+    import AppMarkdown
+    import MarkdownStore
+    set s3b_lock to "tests/fixtures/.slice3-lifecycle.lock"
+    if files.exists(s3b_lock) then
+        files.delete(s3b_lock)
+    end
+    set s3b_acquired to AppMarkdown.run_command(["lock-acquire", "--lock-file=" + s3b_lock, "--session=alpha"])
+    expect s3b_acquired.ok to be yes
+    expect contains(s3b_acquired.output, "session alpha") to be yes
+    expect files.exists(s3b_lock) to be yes
+    expect MarkdownStore.lock_status(s3b_lock).stale to be no
+    expect MarkdownStore.acquire_lock(s3b_lock, MarkdownStore.current_pid(0), "alpha").ok to be yes
+    expect MarkdownStore.acquire_lock(s3b_lock, MarkdownStore.current_pid(0), "beta").ok to be no
+    expect AppMarkdown.run_command(["lock-refresh", "--lock-file=" + s3b_lock, "--session=wrong"]).ok to be no
+    expect AppMarkdown.run_command(["lock-refresh", "--lock-file=" + s3b_lock, "--session=alpha"]).ok to be yes
+    expect AppMarkdown.run_command(["lock-release", "--lock-file=" + s3b_lock, "--session=wrong"]).ok to be no
+    expect files.exists(s3b_lock) to be yes
+    set s3b_released to AppMarkdown.run_command(["lock-release", "--lock-file=" + s3b_lock, "--session=alpha"])
+    expect s3b_released.ok to be yes
+    expect contains(s3b_released.output, "Lock released") to be yes
+    expect files.exists(s3b_lock) to be no
+    set s3b_again to AppMarkdown.run_command(["lock-release", "--lock-file=" + s3b_lock, "--session=alpha"])
+    expect s3b_again.ok to be yes
+    expect contains(s3b_again.output, "No lock to release") to be yes
+    files.write(s3b_lock, json.stringify({app: "app-markdown", pid: 999999, session: "dead", epoch: 1}) + "\n")
+    set s3b_removed to AppMarkdown.run_command(["lock-remove-stale", "--lock-file=" + s3b_lock])
+    expect s3b_removed.ok to be yes
+    expect contains(s3b_removed.output, "Removed stale lock") to be yes
+    expect files.exists(s3b_lock) to be no
+    files.write(s3b_lock, json.stringify({app: "app-markdown", pid: MarkdownStore.current_pid(0), session: "live", epoch: time.now().seconds}) + "\n")
+    set s3b_live to AppMarkdown.run_command(["lock-remove-stale", "--lock-file=" + s3b_lock])
+    expect s3b_live.ok to be yes
+    expect contains(s3b_live.output, "No stale lock removed") to be yes
+    expect files.exists(s3b_lock) to be yes
+    expect AppMarkdown.run_command(["lock-refresh", "--lock-file=" + s3b_lock]).ok to be yes
+    expect AppMarkdown.run_command(["lock-release", "--lock-file=" + s3b_lock]).ok to be yes
+    expect files.exists(s3b_lock) to be no
+    expect AppMarkdown.run_command(["lock-remove-stale", "--lock-file=" + s3b_lock]).ok to be yes
+    for each s3b_command in ["lock-acquire", "lock-refresh", "lock-release", "lock-remove-stale", "lock-clear"]
+        expect contains(AppMarkdown.run_command([s3b_command, "--help"]).output, "Usage") to be yes
+    end
+    if files.exists(s3b_lock) then
+        files.delete(s3b_lock)
+    end
+end
+
+test "cli lock acquisition blocks concurrent builds until released"
+    import AppMarkdown
+    set s3c_source to "tests/fixtures/source"
+    set s3c_output to "tests/fixtures/output"
+    set s3c_doc to s3c_source + "/slice3-locked.md"
+    set s3c_out to s3c_output + "/slice3-locked.html"
+    set s3c_cache to s3c_output + "/.slice3-lock-cache.json"
+    set s3c_lock to s3c_cache + ".lock"
+    for each s3c_candidate in [s3c_doc, s3c_out, s3c_cache, s3c_cache + ".bak", s3c_cache + ".corrupt", s3c_lock]
+        if files.exists(s3c_candidate) then
+            files.delete(s3c_candidate)
+        end
+    end
+    files.write(s3c_doc, "# Locked build\n")
+    expect AppMarkdown.run_command(["lock-acquire", "--lock-file=" + s3c_lock, "--session=owner"]).ok to be yes
+    set s3c_blocked to AppMarkdown.run_command(["build", "--source=" + s3c_source, "--output=" + s3c_output, "--cache-file=" + s3c_cache, "--lock", "--lock-file=" + s3c_lock])
+    expect s3c_blocked.ok to be no
+    expect contains(s3c_blocked.message, "already") to be yes
+    expect files.exists(s3c_out) to be no
+    expect AppMarkdown.run_command(["lock-status", "--lock-file=" + s3c_lock]).ok to be yes
+    expect AppMarkdown.run_command(["lock-release", "--lock-file=" + s3c_lock, "--session=owner"]).ok to be yes
+    set s3c_built to AppMarkdown.run_command(["build", "--source=" + s3c_source, "--output=" + s3c_output, "--cache-file=" + s3c_cache, "--lock", "--lock-file=" + s3c_lock])
+    expect s3c_built.ok to be yes
+    expect contains(s3c_built.output, "Built 1") to be yes
+    expect files.exists(s3c_out) to be yes
+    expect files.read(s3c_out) to be "<h1>Locked build</h1>"
+    expect files.exists(s3c_lock) to be no
+    for each s3c_candidate in [s3c_doc, s3c_out, s3c_cache, s3c_cache + ".bak", s3c_cache + ".corrupt", s3c_lock]
+        if files.exists(s3c_candidate) then
+            files.delete(s3c_candidate)
+        end
+    end
+end
+
+test "doc-restore rolls back and doc-quarantine isolates unreadable documents"
+    import AppMarkdown
+    import MarkdownStore
+    set s3d_doc to "tests/fixtures/.slice3-restore.md"
+    set s3d_backup to s3d_doc + ".bak"
+    set s3d_other to "tests/fixtures/.slice3-restore-other.md"
+    set s3d_prefix to ".slice3-restore.md.corrupt."
+    for each s3d_candidate in [s3d_doc, s3d_backup, s3d_other]
+        if files.exists(s3d_candidate) then
+            files.delete(s3d_candidate)
+        end
+    end
+    set s3d_names to path.list("tests/fixtures")
+    for each s3d_name in s3d_names
+        set s3d_text to to_text(s3d_name)
+        if starts_with(s3d_text, s3d_prefix) then
+            files.delete(to_text(path.join("tests/fixtures", s3d_text)))
+        end
+    end
+    expect MarkdownStore.save_document(s3d_doc, "# v1\n").ok to be yes
+    expect MarkdownStore.backup_document(s3d_doc).ok to be yes
+    expect MarkdownStore.save_document(s3d_doc, "# v2\n").ok to be yes
+    expect files.read(s3d_doc) to be "# v2\n"
+    set s3d_restored to AppMarkdown.run_command(["doc-restore", s3d_doc])
+    expect s3d_restored.ok to be yes
+    expect contains(s3d_restored.output, "Restored") to be yes
+    expect files.read(s3d_doc) to be "# v1\n"
+    set s3d_missing to AppMarkdown.run_command(["doc-restore", s3d_other])
+    expect s3d_missing.ok to be no
+    expect contains(s3d_missing.message, "no backup") to be yes
+    set s3d_quarantined to MarkdownStore.quarantine_document(s3d_backup)
+    expect s3d_quarantined.ok to be yes
+    expect length(s3d_quarantined.path) > 0 to be yes
+    expect files.exists(s3d_quarantined.path) to be yes
+    expect files.exists(s3d_backup) to be no
+    files.delete(s3d_quarantined.path)
+    set s3d_cli_quarantine to AppMarkdown.run_command(["doc-quarantine", s3d_doc])
+    expect s3d_cli_quarantine.ok to be yes
+    expect contains(s3d_cli_quarantine.output, "Quarantined") to be yes
+    expect files.exists(s3d_doc) to be no
+    set s3d_names_again to path.list("tests/fixtures")
+    for each s3d_name in s3d_names_again
+        set s3d_text to to_text(s3d_name)
+        if starts_with(s3d_text, s3d_prefix) then
+            files.delete(to_text(path.join("tests/fixtures", s3d_text)))
+        end
+    end
+    set s3d_nothing to AppMarkdown.run_command(["doc-quarantine", s3d_other])
+    expect s3d_nothing.ok to be yes
+    expect contains(s3d_nothing.output, "No document to quarantine") to be yes
+    expect MarkdownStore.quarantine_document("").ok to be no
+    expect MarkdownStore.quarantine_document("tests/fixtures").ok to be no
+    expect MarkdownStore.restore_document_backup("").ok to be no
+    expect contains(AppMarkdown.run_command(["doc-restore", "--help"]).output, "Usage") to be yes
+    expect contains(AppMarkdown.run_command(["doc-quarantine", "--help"]).output, "Usage") to be yes
+    for each s3d_candidate in [s3d_doc, s3d_backup, s3d_other]
+        if files.exists(s3d_candidate) then
+            files.delete(s3d_candidate)
+        end
+    end
+end
+
+test "single-file builds persist cache backups and recover a corrupt cache"
+    import AppMarkdown
+    import MarkdownStore
+    set s3e_source to "tests/fixtures/.slice3-single.md"
+    set s3e_output to "tests/fixtures/.slice3-single.html"
+    set s3e_cache to "tests/fixtures/.slice3-single.cache.json"
+    for each s3e_candidate in [s3e_source, s3e_output, s3e_cache, s3e_cache + ".bak", s3e_cache + ".corrupt", s3e_cache + ".lock"]
+        if files.exists(s3e_candidate) then
+            files.delete(s3e_candidate)
+        end
+    end
+    files.write(s3e_source, "# Single\n\nbody\n")
+    set s3e_first to AppMarkdown.build({source: s3e_source, output: s3e_output, cache: yes, cache_file: s3e_cache})
+    expect s3e_first.ok to be yes
+    expect s3e_first.built to be 1
+    expect files.read(s3e_output) to be "<h1>Single</h1>\n<p>body</p>"
+    expect MarkdownStore.cache_load(s3e_cache).status to be "ok"
+    set s3e_second to AppMarkdown.build({source: s3e_source, output: s3e_output, cache: yes, cache_file: s3e_cache})
+    expect s3e_second.ok to be yes
+    expect s3e_second.built to be 0
+    expect s3e_second.skipped to 1
+    expect files.exists(s3e_cache + ".bak") to be yes
+    set s3e_verify to AppMarkdown.cache_verify(s3e_cache)
+    expect s3e_verify.healthy to be yes
+    expect s3e_verify.checked to be 1
+    files.write(s3e_source, "# Single two\n")
+    set s3e_third to AppMarkdown.build({source: s3e_source, output: s3e_output, cache: yes, cache_file: s3e_cache})
+    expect s3e_third.ok to be yes
+    expect s3e_third.built to be 1
+    expect files.read(s3e_output) to be "<h1>Single two</h1>"
+    files.write(s3e_cache, "{broken")
+    set s3e_recovered to AppMarkdown.build({source: s3e_source, output: s3e_output, cache: yes, cache_file: s3e_cache})
+    expect s3e_recovered.ok to be yes
+    expect s3e_recovered.cache_status to be "recovered"
+    expect files.read(s3e_output) to be "<h1>Single two</h1>"
+    files.delete(s3e_source)
+    set s3e_missing to AppMarkdown.build({source: s3e_source, output: s3e_output, cache: yes, cache_file: s3e_cache})
+    expect s3e_missing.ok to be no
+    expect contains(s3e_missing.message, "Source not found") to be yes
+    for each s3e_candidate in [s3e_source, s3e_output, s3e_cache, s3e_cache + ".bak", s3e_cache + ".corrupt", s3e_cache + ".lock"]
+        if files.exists(s3e_candidate) then
+            files.delete(s3e_candidate)
+        end
+    end
+end
+
+test "prune never deletes an output that escapes the build root"
+    import AppMarkdown
+    import MarkdownStore
+    set s3f_source to "tests/fixtures/source"
+    set s3f_output to "tests/fixtures/output"
+    set s3f_keep to s3f_source + "/slice3-prune-keep.md"
+    set s3f_keep_out to s3f_output + "/slice3-prune-keep.html"
+    set s3f_inside to s3f_output + "/.slice3-prune-gone.html"
+    set s3f_outside to "tests/fixtures/.slice3-prune-sentinel.html"
+    set s3f_cache to s3f_output + "/.slice3-prune-cache.json"
+    for each s3f_candidate in [s3f_keep, s3f_keep_out, s3f_inside, s3f_outside, s3f_cache, s3f_cache + ".bak", s3f_cache + ".corrupt"]
+        if files.exists(s3f_candidate) then
+            files.delete(s3f_candidate)
+        end
+    end
+    files.write(s3f_keep, "# Keep\n")
+    files.write(s3f_inside, "stale inside")
+    files.write(s3f_outside, "stale outside")
+    set s3f_entries to [
+        {source: s3f_source + "/gone.md", fingerprint: "f1", source_hash: "s1", output: s3f_inside, output_hash: "o1"},
+        {source: s3f_source + "/outside.md", fingerprint: "f2", source_hash: "s2", output: s3f_outside, output_hash: "o2"}
+    ]
+    expect MarkdownStore.cache_save(s3f_cache, MarkdownStore.cache_seal({version: 1, entries: s3f_entries})).ok to be yes
+    set s3f_built to AppMarkdown.build({source: s3f_source, output: s3f_output, cache: yes, cache_file: s3f_cache, prune: yes})
+    expect s3f_built.ok to be yes
+    expect s3f_built.built to be 1
+    expect s3f_built.removed to be 2
+    expect files.exists(s3f_keep_out) to be yes
+    expect files.read(s3f_keep_out) to be "<h1>Keep</h1>"
+    expect files.exists(s3f_inside) to be no
+    expect files.exists(s3f_outside) to be yes
+    expect files.read(s3f_outside) to be "stale outside"
+    for each s3f_candidate in [s3f_keep, s3f_keep_out, s3f_inside, s3f_outside, s3f_cache, s3f_cache + ".bak", s3f_cache + ".corrupt"]
+        if files.exists(s3f_candidate) then
+            files.delete(s3f_candidate)
+        end
+    end
+end
+
+test "build ignores hidden entries and its own output directory"
+    import AppMarkdown
+    set s3g_source to "tests/fixtures/slice2-source"
+    set s3g_output to s3g_source + "/cli"
+    set s3g_visible to s3g_source + "/slice3-scan.md"
+    set s3g_hidden to s3g_source + "/.slice3-hidden.md"
+    set s3g_inside to s3g_output + "/slice3-inside.md"
+    set s3g_out to s3g_output + "/slice3-scan.html"
+    set s3g_cache to s3g_output + "/.slice3-scan-cache.json"
+    for each s3g_candidate in [s3g_visible, s3g_hidden, s3g_inside, s3g_out, s3g_out + ".skip", s3g_cache, s3g_cache + ".bak", s3g_cache + ".corrupt"]
+        if files.exists(s3g_candidate) then
+            files.delete(s3g_candidate)
+        end
+    end
+    files.write(s3g_visible, "# Visible\n")
+    files.write(s3g_hidden, "# Hidden\n")
+    files.write(s3g_inside, "# Inside\n")
+    set s3g_built to AppMarkdown.build({source: s3g_source, output: s3g_output, cache: yes, cache_file: s3g_cache})
+    expect s3g_built.ok to be yes
+    expect s3g_built.built to be 1
+    expect files.exists(s3g_out) to be yes
+    expect files.read(s3g_out) to be "<h1>Visible</h1>"
+    expect files.exists(s3g_output + "/slice3-inside.html") to be no
+    expect files.exists(s3g_output + "/.slice3-hidden.html") to be no
+    for each s3g_candidate in [s3g_visible, s3g_hidden, s3g_inside, s3g_out, s3g_output + "/slice3-inside.html", s3g_output + "/.slice3-hidden.html", s3g_cache, s3g_cache + ".bak", s3g_cache + ".corrupt"]
+        if files.exists(s3g_candidate) then
+            files.delete(s3g_candidate)
+        end
+    end
+end
+
+test "parser entity references fences and link destinations stay deterministic"
+    import AppMarkdown
+    set s3h_replacement to "\uFFFD"
+    set s3h_invalid to "&#0; &#x110000; &#xD800;\n"
+    set s3h_expected to "<p>" + s3h_replacement + " " + s3h_replacement + " " + s3h_replacement + "</p>"
+    expect AppMarkdown.render(s3h_invalid) to be s3h_expected
+    expect AppMarkdown.render("&bogus; &#zz;\n") to be "<p>&amp;bogus; &amp;#zz;</p>"
+    expect AppMarkdown.render("[dup]\n\n[dup]: /first\n[dup]: /second\n") to be "<p><a href=\"/first\">dup</a></p>"
+    expect AppMarkdown.render("```rb\nunclosed\n") to be "<pre><code class=\"language-rb\">unclosed\n</code></pre>"
+    expect AppMarkdown.render("[a](<https://e.test/a b> \"t\")\n") to be "<p><a href=\"https://e.test/a b\" title=\"t\">a</a></p>"
+    expect AppMarkdown.render("<http://a.b/c?d=e&f=g>\n") to be "<p><a href=\"http://a.b/c?d=e&amp;f=g\">http://a.b/c?d=e&amp;f=g</a></p>"
+    expect AppMarkdown.render("-\n-\n") to be "<ul>\n<li></li>\n<li></li>\n</ul>"
+    expect AppMarkdown.render("## Heading ## trailing\n") to be "<h2>Heading ## trailing</h2>"
+    expect AppMarkdown.render("a\\\n") to be "<p>a\\</p>"
+end

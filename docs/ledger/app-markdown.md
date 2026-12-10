@@ -1,4 +1,4 @@
-# app-markdown Slice 2 Ledger
+# app-markdown Slice 2 & 3 Ledger
 
 ## Implemented hardening
 
@@ -25,6 +25,22 @@
   sources map to the same output and lenient builds keep the first deterministic
   source while reporting the collision.
 
+## Slice 3 additions
+
+- Cache backup and explicit restore commands (`cache-backup`, `cache-restore`)
+  with checksum verification of the restored primary.
+- Document rollback and isolation commands (`doc-restore`, `doc-quarantine`) plus
+  store-level `restore_document_backup` and `quarantine_document` helpers.
+- Full advisory-lock CLI lifecycle (`lock-acquire`, `lock-refresh`,
+  `lock-release`, `lock-remove-stale`) with `--session` ownership checks.
+- Same-PID lock re-acquisition now requires the matching session, so a second
+  in-process build cannot silently steal an active lock.
+- Single-file incremental builds, cache backup recovery and prune containment
+  tests; pruning never deletes an output outside the configured build root.
+- Additional parser edge-case coverage for invalid numeric entities, duplicate
+  reference definitions, unclosed fences, angle-bracket destinations, autolinks
+  and empty list items.
+
 ## Core limitations
 
 - [BLOCKED_BY_CORE] True parallel builds: the Redblue standard library exposes
@@ -37,3 +53,34 @@
   file paths instead of a `--stdin` byte stream.
 - [BLOCKED_BY_CORE] Explicit fsync: there is no fsync or directory-sync API;
   durability relies on atomic rename semantics where the platform provides them.
+- [BLOCKED_BY_CORE] Exclusive lock creation: the standard library exposes no
+  `O_CREAT | O_EXCL` or equivalent atomic create-if-absent primitive. The
+  advisory lock uses a temporary file, rename and session verification to narrow
+  the window and reject same-process stealing, but two processes that both
+  observe a missing lock can still race before either rename completes.
+
+## Slice 4 additions
+
+- Build `--max-files` guard (default 10000) rejects a source tree whose
+  discovered Markdown count exceeds the limit before planning or writing.
+- Strict builds now preflight every planned output parent directory and fail
+  before writing any output when a nested directory is missing, preventing a
+  partial build tree; lenient builds record the write failure and continue.
+- `clean` now removes timestamped `*.corrupt.*` quarantine copies, `*.tmp.*`
+  temporary write siblings, the fixed cache/backup/corrupt files and the derived
+  lock in one pass, while leaving unrelated files untouched.
+- `cache-status`/`cache-health` and `cache-verify` accept `--report-json` for
+  machine-readable diagnostics alongside their existing human messages.
+- Cache verification now treats a missing or empty `output_hash` as a mismatch
+  instead of silently accepting an unverifiable cached output.
+- Slice 4 tests cover the source-count guard, fail-fast nested output preflight,
+  lenient recovery, artifact cleanup containment, JSON cache diagnostics and
+  malformed cache hashes.
+
+## Core limitations (Slice 4)
+
+- [BLOCKED_BY_CORE] Directory creation: the files API exposes read, write,
+  append, copy, rename, delete, exists and list but no `mkdir`/`mkdir_all`.
+  Nested non-flat builds therefore cannot create missing output subdirectories;
+  a strict build reports the missing directory up front and suggests `--flat`
+  or a pre-created directory instead of producing a partial tree.

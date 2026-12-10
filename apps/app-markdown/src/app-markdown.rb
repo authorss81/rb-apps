@@ -18,6 +18,7 @@ module AppMarkdown
     constant MARKDOWN_CACHE_FILE to ".markdown-cache.json"
     constant MARKDOWN_EXTENSIONS to [".md", ".markdown", ".mdown", ".mkd"]
     constant MARKDOWN_MAX_BYTES to 16777216
+    constant MARKDOWN_MAX_FILES to 10000
 
     // Redblue stores each function's `set` names in one shared namespace, so a
     // recursive call would overwrite its caller's working variables.  These
@@ -181,7 +182,7 @@ module AppMarkdown
     // ---- Entity handling --------------------------------------------------
     to codepoint_text(md18_code)
         set md18_point to md18_code
-        if md18_point < 0 or md18_point > 1114111 or (md18_point >= 55296 and md18_point <= 57343) then
+        if md18_point <= 0 or md18_point > 1114111 or (md18_point >= 55296 and md18_point <= 57343) then
             set md18_point to 65533
         end
         if md18_point < 128 then
@@ -2381,7 +2382,9 @@ module AppMarkdown
                 set acv_read to MarkdownStore.read_status(acv_output)
                 if acv_read.ok is no then
                     set acv_missing to acv_missing + 1
-                else if is_text(acv_output_hash) is yes and MarkdownStore.hash_text(acv_read.text) is not acv_output_hash then
+                else if is_text(acv_output_hash) is no or acv_output_hash is "" then
+                    set acv_mismatched to acv_mismatched + 1
+                else if MarkdownStore.hash_text(acv_read.text) is not acv_output_hash then
                     set acv_mismatched to acv_mismatched + 1
                 else
                     set acv_valid to acv_valid + 1
@@ -2592,7 +2595,7 @@ module AppMarkdown
     end
 
     to build_defaults(abd_ignored)
-        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, standalone: no, title: "", lang: "en", css: "", style: "", toc: no, anchor_ids: yes, safe: no, dry_run: no, report_json: no, content: "", content_set: no, text_file: "", expected: "", backup: no, recover: no, json: no, help: no}
+        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, max_files: MARKDOWN_MAX_FILES, standalone: no, title: "", lang: "en", css: "", style: "", toc: no, anchor_ids: yes, safe: no, dry_run: no, report_json: no, content: "", content_set: no, text_file: "", expected: "", backup: no, recover: no, session: "", json: no, help: no}
     end
 
     to parse_build_options(apb_arguments, apb_start)
@@ -2675,6 +2678,13 @@ module AppMarkdown
                         give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
                     end
                     set apb_options.lock_file to apb_value.value
+                    set apb_i to apb_value.next
+                else if apb_arg is "--session" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_options.session to apb_value.value
                     set apb_i to apb_value.next
                 else if apb_arg is "--prune" then
                     set apb_flag to bool_flag(apb_arguments, apb_i)
@@ -2840,6 +2850,20 @@ module AppMarkdown
                         give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Option --max-bytes needs a positive number."}
                     end
                     set apb_options.max_bytes to floor(apb_number)
+                    set apb_i to apb_value.next
+                else if apb_arg is "--max-files" then
+                    set apb_value to option_value(apb_arguments, apb_i, apb_arg)
+                    if apb_value.ok is no then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: apb_value.message}
+                    end
+                    set apb_number to MarkdownStore.number_or_nothing(apb_value.value)
+                    if apb_number is nothing then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Option --max-files needs a positive number."}
+                    end
+                    if apb_number < 1 then
+                        give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Option --max-files needs a positive number."}
+                    end
+                    set apb_options.max_files to floor(apb_number)
                     set apb_i to apb_value.next
                 else
                     give back {ok: no, options: apb_options, positionals: apb_positionals, message: "Unknown option: " + apb_arg}
@@ -3025,6 +3049,10 @@ module AppMarkdown
         set abe_flat_on to option_bool(abe_options, ["flat"], no)
         set abe_lenient_on to option_bool(abe_options, ["lenient"], no)
         set abe_max_bytes to option_number(abe_options, ["max_bytes"], MARKDOWN_MAX_BYTES)
+        set abe_max_files to option_number(abe_options, ["max_files"], MARKDOWN_MAX_FILES)
+        if abe_max_files < 1 then
+            set abe_max_files to MARKDOWN_MAX_FILES
+        end
         set abe_standalone_on to option_bool(abe_options, ["standalone", "document", "html"], no)
         set abe_title to option_text(abe_options, ["title"], "")
         set abe_lang to option_text(abe_options, ["lang", "language"], "en")
@@ -3062,6 +3090,9 @@ module AppMarkdown
         else
             set abe_files to [abe_source]
         end
+        if length(abe_files) > abe_max_files then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Build contains " + to_text(length(abe_files)) + " source(s), which exceeds the limit of " + to_text(abe_max_files) + ". Raise it with --max-files.", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
+        end
         set abe_planned to []
         set abe_collision_paths to []
         for each abe_plan_file in abe_files
@@ -3088,6 +3119,31 @@ module AppMarkdown
         end
         if length(abe_collision_paths) > 0 and abe_lenient_on is no then
             give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Output collision: multiple sources map to " + abe_collision_paths[0] + ".", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
+        end
+        set abe_missing_dirs to []
+        if abe_lenient_on is no and abe_dry_run is no then
+            for each abe_plan in abe_planned
+                set abe_plan_parent_value to nothing
+                try
+                    set abe_plan_parent_value to path.parent(abe_plan.output)
+                catch abe_parent_error
+                    set abe_plan_parent_value to nothing
+                end
+                set abe_plan_parent to ""
+                if abe_plan_parent_value is not nothing then
+                    set abe_plan_parent to to_text(abe_plan_parent_value)
+                end
+                if abe_plan_parent is not "" then
+                    if files.exists(abe_plan_parent) is no then
+                        if contains(abe_missing_dirs, abe_plan_parent) is no then
+                            set abe_missing_dirs to push(abe_missing_dirs, abe_plan_parent)
+                        end
+                    end
+                end
+            end
+        end
+        if length(abe_missing_dirs) > 0 then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Output directory does not exist: " + abe_missing_dirs[0] + ". Create it or use --flat.", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
         end
         set abe_seen to []
         set abe_built to 0
@@ -3268,8 +3324,17 @@ module AppMarkdown
         give back "app-markdown " + APP_VERSION
     end
 
+    to cli_session(acses_options)
+        import MarkdownStore
+        set acses_explicit to option_text(acses_options, ["session"], "")
+        if acses_explicit is not "" then
+            give back acses_explicit
+        end
+        give back to_text(MarkdownStore.current_pid(0)) + "-" + to_text(time.now().seconds) + "-" + to_text(time.now().nanoseconds)
+    end
+
     to usage()
-        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb outline|toc <file.md>", "  rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>", "  rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]", "  rb run src/main.rb cache-status|clean|cache-repair|cache-verify|lock-status [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes", "  --standalone, --title, --lang, --css, --style, --toc, --no-ids", "  --safe, --unsafe, --dry-run, --report-json, --text, --text-file", "  --expected, --backup", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
+        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb outline|toc <file.md>", "  rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>", "  rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]", "  rb run src/main.rb doc-restore|doc-quarantine <file.md>", "  rb run src/main.rb cache-status|backup|restore|clean [options]", "  rb run src/main.rb cache-repair|cache-verify|cache-quarantine [options]", "  rb run src/main.rb lock-status|lock-acquire|lock-refresh|lock-release [options]", "  rb run src/main.rb lock-remove-stale [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes, --max-files", "  --standalone, --title, --lang, --css, --style, --toc, --no-ids", "  --safe, --unsafe, --dry-run, --report-json, --text, --text-file", "  --expected, --backup, --session", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
         give back join(md73_lines, "\n")
     end
 
@@ -3386,6 +3451,9 @@ module AppMarkdown
             end
             set arc_path to cache_option_path(arc_parsed.options)
             set arc_health to MarkdownStore.cache_health(arc_path)
+            if option_bool(arc_parsed.options, ["report_json", "json"], no) is yes then
+                give back cli_success(json.stringify(arc_health))
+            end
             set arc_msg to "Cache " + arc_health.status + ": " + to_text(arc_health.entries) + " entr(ies), backup " + arc_health.backup_status + "."
             if arc_health.recoverable is yes then
                 set arc_msg to arc_msg + " Backup recovery is available."
@@ -3402,6 +3470,9 @@ module AppMarkdown
             end
             set arc_path to cache_option_path(arc_parsed.options)
             set arc_verified to cache_verify(arc_path)
+            if option_bool(arc_parsed.options, ["report_json", "json"], no) is yes then
+                give back cli_success(json.stringify(arc_verified))
+            end
             give back cli_success(arc_verified.message)
         end
         if arc_command is "cache-repair" then
@@ -3434,6 +3505,39 @@ module AppMarkdown
             end
             give back cli_success(arc_quarantined.message)
         end
+        if arc_command is "cache-backup" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_path to cache_option_path(arc_parsed.options)
+            set arc_backup_result to MarkdownStore.cache_backup(arc_path)
+            if arc_backup_result.ok is no then
+                give back cli_error(arc_backup_result.message)
+            end
+            if files.exists(arc_backup_result.path) is no then
+                give back cli_success("No cache to back up.")
+            end
+            give back cli_success("Backed up cache to " + arc_backup_result.path + ".")
+        end
+        if arc_command is "cache-restore" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_path to cache_option_path(arc_parsed.options)
+            set arc_restored to MarkdownStore.cache_restore(arc_path)
+            if arc_restored.ok is no then
+                give back cli_error(arc_restored.message)
+            end
+            give back cli_success(arc_restored.message)
+        end
         if arc_command is "cache-clear" or arc_command is "clean" then
             set arc_parsed to parse_build_options(arc_args, 1)
             if arc_parsed.ok is no then
@@ -3451,7 +3555,14 @@ module AppMarkdown
                     set arc_removed to arc_removed + 1
                 end
             end
-            MarkdownStore.cleanup_temporary_files(arc_path)
+            set arc_artifacts to MarkdownStore.cleanup_artifacts(arc_path)
+            if arc_artifacts.ok is yes then
+                set arc_removed to arc_removed + arc_artifacts.removed
+            end
+            set arc_lock_artifacts to MarkdownStore.cleanup_artifacts(arc_lock)
+            if arc_lock_artifacts.ok is yes then
+                set arc_removed to arc_removed + arc_lock_artifacts.removed
+            end
             give back cli_success("Removed " + to_text(arc_removed) + " cache/lock file(s).")
         end
         if arc_command is "lock-status" or arc_command is "lock-check" then
@@ -3477,6 +3588,89 @@ module AppMarkdown
                 set arc_msg to arc_msg + " (pid " + to_text(arc_status.pid) + ")"
             end
             give back cli_success(arc_msg)
+        end
+        if arc_command is "lock-acquire" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_lock to lock_option_path(arc_parsed.options)
+            set arc_pid to MarkdownStore.current_pid(0)
+            set arc_session to cli_session(arc_parsed.options)
+            set arc_acquired to MarkdownStore.acquire_lock(arc_lock, arc_pid, arc_session)
+            if arc_acquired.ok is no then
+                give back cli_error(arc_acquired.error)
+            end
+            set arc_msg to "Lock acquired: " + arc_lock + " (session " + arc_session + ")."
+            if arc_acquired.stale is yes then
+                set arc_msg to arc_msg + " Reclaimed a stale lock."
+            end
+            give back cli_success(arc_msg)
+        end
+        if arc_command is "lock-refresh" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_lock to lock_option_path(arc_parsed.options)
+            set arc_pid to MarkdownStore.current_pid(0)
+            set arc_session to option_text(arc_parsed.options, ["session"], "")
+            if arc_session is "" then
+                set arc_session to nothing
+            end
+            set arc_refreshed to MarkdownStore.refresh_lock(arc_lock, arc_pid, arc_session)
+            if arc_refreshed.ok is no then
+                give back cli_error(arc_refreshed.error)
+            end
+            give back cli_success("Lock refreshed: " + arc_lock + ".")
+        end
+        if arc_command is "lock-release" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_lock to lock_option_path(arc_parsed.options)
+            set arc_pid to MarkdownStore.current_pid(0)
+            set arc_session to option_text(arc_parsed.options, ["session"], "")
+            if arc_session is "" then
+                set arc_session to nothing
+            end
+            set arc_existed to files.exists(arc_lock)
+            set arc_released to MarkdownStore.release_lock_token(arc_lock, arc_pid, arc_session)
+            if arc_released.ok is no then
+                give back cli_error(arc_released.error)
+            end
+            if arc_existed is no then
+                give back cli_success("No lock to release: " + arc_lock + ".")
+            end
+            give back cli_success("Lock released: " + arc_lock + ".")
+        end
+        if arc_command is "lock-remove-stale" or arc_command is "lock-clear" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            set arc_lock to lock_option_path(arc_parsed.options)
+            set arc_removed_stale to MarkdownStore.remove_stale_lock(arc_lock)
+            if arc_removed_stale.ok is no then
+                give back cli_error(arc_removed_stale.error)
+            end
+            if arc_removed_stale.removed is yes then
+                give back cli_success("Removed stale lock: " + arc_lock + ".")
+            end
+            give back cli_success("No stale lock removed: " + arc_lock + ".")
         end
         if arc_command is "doc-status" then
             set arc_parsed to parse_build_options(arc_args, 1)
@@ -3592,6 +3786,43 @@ module AppMarkdown
                 give back cli_success("No document to back up.")
             end
             give back cli_success("Backed up " + arc_parsed.positionals[0] + " to " + arc_backup.path + ".")
+        end
+        if arc_command is "doc-restore" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-restore needs one document path.")
+            end
+            set arc_restored_doc to MarkdownStore.restore_document_backup(arc_parsed.positionals[0])
+            if arc_restored_doc.ok is no then
+                give back cli_error(arc_restored_doc.error)
+            end
+            give back cli_success("Restored " + arc_restored_doc.path + " from " + arc_restored_doc.backup + ".")
+        end
+        if arc_command is "doc-quarantine" then
+            set arc_parsed to parse_build_options(arc_args, 1)
+            if arc_parsed.ok is no then
+                give back cli_error(arc_parsed.message)
+            end
+            if arc_parsed.options.help is yes then
+                give back cli_success(usage())
+            end
+            if length(arc_parsed.positionals) is not 1 then
+                give back cli_error("doc-quarantine needs one document path.")
+            end
+            set arc_quarantined_doc to MarkdownStore.quarantine_document(arc_parsed.positionals[0])
+            if arc_quarantined_doc.ok is no then
+                give back cli_error(arc_quarantined_doc.error)
+            end
+            if arc_quarantined_doc.path is "" then
+                give back cli_success("No document to quarantine.")
+            end
+            give back cli_success("Quarantined " + arc_parsed.positionals[0] + " as " + arc_quarantined_doc.path + ".")
         end
         if arc_command is "doc-recover" then
             set arc_parsed to parse_build_options(arc_args, 1)
