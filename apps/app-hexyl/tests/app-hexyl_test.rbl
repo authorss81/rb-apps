@@ -608,3 +608,410 @@ test "hexyl commands: a stale store digest is reported instead of clobbering"
     expect store.hs_bookmark_get(onDisk.store, options.path, "three") is nothing to be yes
     store.hs_store_delete(path)
 end
+// ---- slice 3: statistics, hex-dump input and store maintenance -------------
+test "hexyl stats: byte class counts cover every class and invalid input"
+    import hexyl_core as hx
+    set counts to hx.hx_byte_class_counts([0, 9, 32, 65, 200])
+    expect counts.nul to be 1
+    expect counts.control to be 0
+    expect counts.whitespace to be 2
+    expect counts.printable to be 1
+    expect counts.high to be 1
+    expect counts.invalid to be 0
+    expect counts.total to be 5
+    set mixed to hx.hx_byte_class_counts(["not-a-byte"])
+    expect mixed.invalid to be 1
+    expect mixed.total to be 1
+    expect hx.hx_byte_class_counts(nothing).total to be 0
+end
+test "hexyl stats: record and text summary reflect the current state"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set state to hx.hx_initial_state(options, [0, 65, 66, 255])
+    set stats to hx.hx_stats(state)
+    expect stats.size to be 4
+    expect stats.pages to be 1
+    expect stats.classes.nul to be 1
+    expect stats.classes.printable to be 2
+    expect stats.classes.high to be 1
+    expect stats.bookmarks to be 0
+    expect stats.session to be no
+    set textOut to hx.hx_render_stats(state)
+    expect text.contains(textOut, "size: 4 byte(s)") to be yes
+    expect text.contains(textOut, "classes: nul 1") to be yes
+    expect text.contains(textOut, "bookmarks: 0") to be yes
+    expect text.contains(textOut, "digest: ") to be yes
+end
+test "hexyl stats: empty input has a stable summary"
+    import hexyl_core as hx
+    set state to hx.hx_initial_state(hx.hx_default_options(), [])
+    set stats to hx.hx_stats(state)
+    expect stats.size to be 0
+    expect stats.pages to be 0
+    expect stats.classes.total to be 0
+    expect text.contains(hx.hx_render_stats(state), "size: 0 byte(s)") to be yes
+end
+test "hexyl hex input: a dump is decoded into viewable bytes"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-from-hex.dump"
+    files.write(path, "00000000  41 42 43 44  |ABCD|\n00000004  45 46  ZZ\n")
+    set loaded to hx.hx_load_hex_dump(path)
+    expect loaded.ok to be yes
+    expect loaded.size to be 6
+    expect loaded.lines to be 2
+    expect loaded.skipped to be 1
+    expect loaded.data[0] to be 65
+    expect loaded.data[5] to be 70
+    expect text.contains(loaded.message, "decoded 6 byte") to be yes
+    files.delete(path)
+end
+test "hexyl hex input: malformed and missing dumps fail cleanly"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-from-hex-bad.dump"
+    files.write(path, "justsomewords\n")
+    set bad to hx.hx_load_hex_dump(path)
+    expect bad.ok to be no
+    expect text.contains(bad.message, "no hex bytes") to be yes
+    set missing to hx.hx_load_hex_dump("/tmp/app-hexyl-from-hex-does-not-exist.dump")
+    expect missing.ok to be no
+    expect text.contains(missing.message, "cannot read hex dump") to be yes
+    expect hx.hx_load_hex_dump(nothing).ok to be no
+    files.delete(path)
+end
+test "hexyl cli: statistics, store maintenance and hex input flags parse"
+    import hexyl_core as hx
+    set stats to hx.hx_parse_args(["--stats", "f"])
+    expect length(stats.errors) to be 0
+    expect stats.stats to be yes
+    set check to hx.hx_parse_args(["--check-store"])
+    expect length(check.errors) to be 0
+    expect check.check_store to be yes
+    expect check.path is nothing to be yes
+    set verify to hx.hx_parse_args(["--verify-store", "--store=/tmp/s.json"])
+    expect length(verify.errors) to be 0
+    expect verify.check_store to be yes
+    set repair to hx.hx_parse_args(["--repair-store", "--store", "/tmp/s.json"])
+    expect length(repair.errors) to be 0
+    expect repair.repair_store to be yes
+    set merge to hx.hx_parse_args(["--merge-store=/tmp/other.json", "f"])
+    expect length(merge.errors) to be 0
+    expect merge.merge_store to be "/tmp/other.json"
+    set fromHex to hx.hx_parse_args(["--from-hex=/tmp/dump.txt", "--reverse"])
+    expect length(fromHex.errors) to be 0
+    expect fromHex.hex_input to be "/tmp/dump.txt"
+    expect fromHex.path to be "/tmp/dump.txt"
+    expect fromHex.reverse to be yes
+    set labelled to hx.hx_parse_args(["--hex-input", "/tmp/dump.txt", "label.bin"])
+    expect length(labelled.errors) to be 0
+    expect labelled.hex_input to be "/tmp/dump.txt"
+    expect labelled.path to be "label.bin"
+end
+test "hexyl cli: new flags validate missing values and conflicts"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--merge-store"]).errors) to be 2
+    expect length(hx.hx_parse_args(["--merge-store="]).errors) to be 2
+    expect length(hx.hx_parse_args(["--from-hex"]).errors) to be 2
+    expect length(hx.hx_parse_args(["--from-hex="]).errors) to be 2
+    expect length(hx.hx_parse_args(["--stats", "--reverse", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--stats", "--interactive", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--check-store", "--repair-store"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--check-store", "--json"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--merge-store=/tmp/x", "--list-bookmarks"]).errors) to be 1
+end
+test "hexyl store: counts, emptiness and unique source paths"
+    import hexyl_store as store
+    set base to store.hs_default()
+    expect store.hs_store_counts(base).bookmarks to be 0
+    expect store.hs_store_counts(base).views to be 0
+    expect store.hs_store_is_empty(base) to be yes
+    set s to store.hs_bookmark_set(base, "/tmp/a.bin", "one", 1, 1).store
+    expect store.hs_store_is_empty(s) to be no
+    expect store.hs_store_counts(s).bookmarks to be 1
+    set s to store.hs_view_set(s, "/tmp/a.bin", 0, 8, 4, "auto", 1).store
+    set s to store.hs_bookmark_set(s, "/tmp/b.bin", "two", 2, 1).store
+    expect store.hs_store_counts(s).views to be 1
+    set paths to store.hs_store_paths(s)
+    expect length(paths) to be 2
+    expect paths[0] to be "/tmp/a.bin"
+    expect paths[1] to be "/tmp/b.bin"
+    expect length(store.hs_store_paths(base)) to be 0
+end
+test "hexyl store: check reports a missing store without creating it"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-check-missing.json"
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set checked to hx.hx_store_report(options, no)
+    expect checked.ok to be yes
+    expect checked.fresh to be yes
+    expect files.exists(path) to be no
+end
+test "hexyl store: repair rewrites malformed entries into a compact store"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-repair.json"
+    store.hs_store_delete(path)
+    set source to "{\"version\":1,\"bookmarks\":[{\"path\":\"/tmp/a\",\"name\":\"ok\",\"offset\":3,\"updated\":1},{\"path\":\"/tmp/a\",\"name\":\"\",\"offset\":4},{\"path\":\"/tmp/a\",\"name\":\"ok\",\"offset\":9,\"updated\":5}],\"views\":[{\"path\":\"/tmp/a\",\"offset\":1,\"width\":99,\"rows\":2,\"color\":\"auto\"}]}"
+    files.write(path, source)
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set checked to hx.hx_store_report(options, no)
+    expect checked.ok to be yes
+    expect checked.fresh to be no
+    expect checked.recovered to be yes
+    expect checked.bookmarks to be 2
+    expect checked.views to be 0
+    expect checked.repaired to be no
+    set repaired to hx.hx_store_report(options, yes)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    set after to store.hs_store_read(path)
+    expect after.ok to be yes
+    expect after.skipped to be 0
+    expect length(after.store.bookmarks) to be 1
+    expect store.hs_bookmark_get(after.store, "/tmp/a", "ok") to be 9
+    expect length(after.store.views) to be 0
+    store.hs_store_delete(path)
+end
+test "hexyl store: merge-store unions two files and persists the target"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set targetPath to "/tmp/app-hexyl-merge-target.json"
+    set sourcePath to "/tmp/app-hexyl-merge-source.json"
+    store.hs_store_delete(targetPath)
+    store.hs_store_delete(sourcePath)
+    set sourceStore to store.hs_bookmark_set(store.hs_default(), "/tmp/shared.bin", "from-source", 20, 2).store
+    expect store.hs_store_write(sourcePath, sourceStore).ok to be yes
+    set options to hx.hx_default_options()
+    set options.store_file to targetPath
+    set options.path to "/tmp/shared.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4])
+    set state.store to store.hs_bookmark_set(state.store, options.path, "from-target", 1, 1).store
+    set merged to hx.hx_merge_store(state, sourcePath)
+    expect merged.ok to be yes
+    expect text.contains(merged.message, "merged store") to be yes
+    expect store.hs_bookmark_get(merged.state.store, options.path, "from-target") to be 1
+    expect store.hs_bookmark_get(merged.state.store, options.path, "from-source") to be 20
+    expect merged.state.store_digest is "" to be no
+    set onDisk to store.hs_store_read(targetPath)
+    expect onDisk.ok to be yes
+    expect length(onDisk.store.bookmarks) to be 2
+    expect store.hs_bookmark_get(onDisk.store, options.path, "from-source") to be 20
+    expect hx.hx_merge_store(state, nothing).ok to be no
+    expect hx.hx_merge_store(state, "/tmp/app-hexyl-merge-missing.json").ok to be no
+    store.hs_store_delete(targetPath)
+    store.hs_store_delete(sourcePath)
+end
+test "hexyl commands: merge-store imports another store interactively"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set targetPath to "/tmp/app-hexyl-cmd-merge-target.json"
+    set sourcePath to "/tmp/app-hexyl-cmd-merge-source.json"
+    store.hs_store_delete(targetPath)
+    store.hs_store_delete(sourcePath)
+    set sourceStore to store.hs_bookmark_set(store.hs_default(), "/tmp/cmd.bin", "remote", 8, 1).store
+    expect store.hs_store_write(sourcePath, sourceStore).ok to be yes
+    set options to hx.hx_default_options()
+    set options.store_file to targetPath
+    set options.path to "/tmp/cmd.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    set state.store to store.hs_bookmark_set(state.store, options.path, "local", 2, 1).store
+    set outcome to hx.hx_apply_command(state, "merge-store " + sourcePath)
+    expect text.contains(outcome.state.message, "merged store") to be yes
+    expect store.hs_bookmark_get(outcome.state.store, options.path, "local") to be 2
+    expect store.hs_bookmark_get(outcome.state.store, options.path, "remote") to be 8
+    set missing to hx.hx_apply_command(state, "merge-store")
+    expect text.contains(missing.state.message, "needs a store path") to be yes
+    set bad to hx.hx_apply_command(state, "merge-store /tmp/app-hexyl-cmd-merge-missing.json")
+    expect text.contains(bad.state.message, "cannot read") to be yes
+    store.hs_store_delete(targetPath)
+    store.hs_store_delete(sourcePath)
+end
+// ---- slice 3: store pruning and wider edge cases --------------------------
+test "hexyl store: removing paths drops matching bookmarks and views"
+    import hexyl_store as store
+    set base to store.hs_default()
+    set s to store.hs_bookmark_set(base, "/tmp/a", "a1", 1, 1).store
+    set s to store.hs_bookmark_set(s, "/tmp/b", "b1", 2, 1).store
+    set s to store.hs_view_set(s, "/tmp/a", 0, 8, 4, "auto", 1).store
+    set s to store.hs_view_set(s, "/tmp/c", 0, 8, 4, "always", 1).store
+    set pruned to store.hs_store_remove_paths(s, ["/tmp/a"])
+    expect store.hs_store_counts(pruned).bookmarks to be 1
+    expect store.hs_store_counts(pruned).views to be 1
+    expect store.hs_bookmark_get(pruned, "/tmp/b", "b1") to be 2
+    expect store.hs_bookmark_get(pruned, "/tmp/a", "a1") to be nothing
+    expect store.hs_view_get(pruned, "/tmp/a") to be nothing
+    expect store.hs_view_get(pruned, "/tmp/c") is nothing to be no
+    set unchanged to store.hs_store_remove_paths(s, [])
+    expect store.hs_store_counts(unchanged).bookmarks to be 2
+    expect store.hs_store_counts(store.hs_store_remove_paths(s, nothing)).bookmarks to be 2
+    expect store.hs_store_counts(store.hs_store_remove_paths(s, ["/tmp/zzz"])).views to be 2
+end
+test "hexyl core: prune-store removes entries for missing files only"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set present to "/tmp/app-hexyl-prune-present.bin"
+    set absent to "/tmp/app-hexyl-prune-absent.bin"
+    files.write(present, "abc")
+    if files.exists(absent) is yes then
+        files.delete(absent)
+    end
+    set path to "/tmp/app-hexyl-prune-store.json"
+    store.hs_store_delete(path)
+    set s to store.hs_bookmark_set(store.hs_default(), present, "keep", 1, 1).store
+    set s to store.hs_bookmark_set(s, absent, "drop", 2, 1).store
+    set s to store.hs_view_set(s, absent, 0, 8, 4, "auto", 1).store
+    expect store.hs_store_write(path, s).ok to be yes
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set pruned to hx.hx_prune_store(options)
+    expect pruned.ok to be yes
+    expect pruned.removed to be 1
+    expect pruned.kept to be 1
+    set after to store.hs_store_read(path)
+    expect store.hs_bookmark_get(after.store, present, "keep") to be 1
+    expect store.hs_bookmark_get(after.store, absent, "drop") to be nothing
+    expect store.hs_view_get(after.store, absent) to be nothing
+    store.hs_store_delete(path)
+    files.delete(present)
+end
+test "hexyl core: prune-store is a no-op for fresh and fully present stores"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-prune-fresh.json"
+    store.hs_store_delete(path)
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set fresh to hx.hx_prune_store(options)
+    expect fresh.ok to be yes
+    expect fresh.fresh to be yes
+    expect fresh.removed to be 0
+    expect files.exists(path) to be no
+    set present to "/tmp/app-hexyl-prune-present2.bin"
+    files.write(present, "xyz")
+    set s to store.hs_bookmark_set(store.hs_default(), present, "keep", 1, 1).store
+    expect store.hs_store_write(path, s).ok to be yes
+    set again to hx.hx_prune_store(options)
+    expect again.ok to be yes
+    expect again.fresh to be no
+    expect again.removed to be 0
+    expect again.kept to be 1
+    set onDisk to store.hs_store_read(path)
+    expect store.hs_bookmark_get(onDisk.store, present, "keep") to be 1
+    store.hs_store_delete(path)
+    files.delete(present)
+end
+test "hexyl core: prune-store reports an unreadable store without writing"
+    import hexyl_core as hx
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-prune-corrupt.json"
+    store.hs_store_delete(path)
+    files.write(path, "{not json")
+    set options to hx.hx_default_options()
+    set options.store_file to path
+    set outcome to hx.hx_prune_store(options)
+    expect outcome.ok to be no
+    expect files.read(path) to be "{not json"
+    store.hs_store_delete(path)
+end
+test "hexyl cli: prune-store parses alone and rejects conflicting modes"
+    import hexyl_core as hx
+    set prune to hx.hx_parse_args(["--prune-store"])
+    expect length(prune.errors) to be 0
+    expect prune.prune_store to be yes
+    expect prune.path is nothing to be yes
+    set alias to hx.hx_parse_args(["--gc-store", "--store=/tmp/p.json"])
+    expect length(alias.errors) to be 0
+    expect alias.prune_store to be yes
+    expect alias.store_file to be "/tmp/p.json"
+    expect length(hx.hx_parse_args(["--prune-store", "--check-store"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--repair-store"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--json"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--interactive", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--reverse", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--stats", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--merge-store=/tmp/x", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--prune-store", "--list-bookmarks"]).errors) to be 1
+end
+test "hexyl store: merging the same store twice is idempotent"
+    import hexyl_store as store
+    set left to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 3, 5).store
+    set right to store.hs_bookmark_set(store.hs_default(), "/tmp/b", "y", 4, 2).store
+    set once to store.hs_store_merge(left, right)
+    set twice to store.hs_store_merge(once, right)
+    expect store.hs_store_counts(twice).bookmarks to be 2
+    expect store.hs_store_digest(twice) to be store.hs_store_digest(once)
+    expect store.hs_bookmark_get(twice, "/tmp/a", "x") to be 3
+end
+test "hexyl store: corrupt primary and backup report a safe failure"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-backup-both-bad.json"
+    store.hs_store_delete(path)
+    files.write(path, "{bad primary")
+    files.write(path + ".bak", "also bad")
+    set read to store.hs_store_read(path)
+    expect read.ok to be no
+    expect read.recovered to be yes
+    expect length(read.store.bookmarks) to be 0
+    store.hs_store_delete(path)
+end
+test "hexyl search: forward and backward searches wrap around the data"
+    import hexyl_core as hx
+    set data to [97, 98, 97, 98]
+    expect hx.hx_find_bytes(data, [97, 98], 3, yes) to be 0
+    expect hx.hx_find_bytes(data, [97, 98], 3, no) to be nothing
+    expect hx.hx_find_previous(data, [97, 98], 0, yes) to be 2
+    expect hx.hx_find_previous(data, [97, 98], 0, no) to be nothing
+    expect hx.hx_find_bytes(data, [], 0, yes) to be nothing
+    expect hx.hx_find_bytes(data, [99], 0, yes) to be nothing
+end
+test "hexyl parse: wide offsets, uppercase digits and 0x tokens decode"
+    import hexyl_core as hx
+    set source to "0000000000000010  AB 0xCD EF\n0000000000000013  *\n"
+    set parsed to hx.hx_parse_hex_dump(source)
+    expect parsed.ok to be yes
+    expect length(parsed.data) to be 3
+    expect parsed.data[0] to be 171
+    expect parsed.data[1] to be 205
+    expect parsed.data[2] to be 239
+    expect parsed.lines to be 1
+end
+test "hexyl stats: JSON output stays parseable for unsafe paths"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/a" + bytes.text([7]) + "b.bin"
+    set state to hx.hx_initial_state(options, [65, 0])
+    set encoded to hx.hx_json_escape_unsafe(json.stringify(hx.hx_stats(state)))
+    set decoded to json.parse(encoded)
+    expect decoded.size to be 2
+    expect decoded.classes.printable to be 1
+    expect decoded.classes.nul to be 1
+end
+test "hexyl commands: quoted search patterns and unknown commands are safe"
+    import hexyl_core as hx
+    set data to bytes.from_text("say hello world now")
+    set state to hx.hx_initial_state(hx.hx_default_options(), data)
+    set found to hx.hx_apply_command(state, "find \"hello world\"")
+    expect found.state.offset to be 4
+    expect text.contains(found.state.message, "found 11 byte(s)") to be yes
+    set escaped to hx.hx_apply_command(state, "find 'hello world'")
+    expect escaped.state.offset to be 4
+    set unknown to hx.hx_apply_command(state, "bogus-command")
+    expect text.contains(unknown.state.message, "unknown command") to be yes
+    expect text.contains(unknown.state.message, "bogus-command") to be yes
+end
+test "hexyl render: offsets grow past eight digits and navigation clamps"
+    import hexyl_core as hx
+    expect hx.hx_offset_field_width(0) to be 8
+    expect hx.hx_offset_field_width(4294967296) to be 9
+    expect hx.hx_hex_offset(4294967296, 8) to be "100000000"
+    expect hx.hx_clamp_offset(-5, 10) to be 0
+    expect hx.hx_clamp_offset(100, 10) to be 9
+    expect hx.hx_clamp_offset(5, 0) to be 0
+    expect hx.hx_last_page_offset(10, 2, 2) to be 8
+    expect hx.hx_next_page_offset(0, 10, 2, 2) to be 4
+    expect hx.hx_prev_page_offset(4, 10, 2, 2) to be 0
+end

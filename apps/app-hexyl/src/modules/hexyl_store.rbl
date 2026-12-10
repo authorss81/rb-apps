@@ -644,6 +644,79 @@ module HexylStore
         give back hs_store_write_cas__wc_written
     end
 
+    to hs_store_counts(store)
+        set hs_store_counts__sc_store to hs_normalize(store)
+        give back {bookmarks: length(hs_store_counts__sc_store.bookmarks), views: length(hs_store_counts__sc_store.views)}
+    end
+
+    to hs_store_is_empty(store)
+        set hs_store_is_empty__ie_counts to hs_store_counts(store)
+        if hs_store_is_empty__ie_counts.bookmarks is 0 and hs_store_is_empty__ie_counts.views is 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    to hs_store_paths(store)
+        set hs_store_paths__sp_store to hs_normalize(store)
+        set hs_store_paths__sp_out to []
+        for each hs_store_paths__sp_bookmark in hs_store_paths__sp_store.bookmarks
+            set hs_store_paths__sp_seen to no
+            for each hs_store_paths__sp_existing in hs_store_paths__sp_out
+                if hs_store_paths__sp_existing is hs_store_paths__sp_bookmark.path then
+                    set hs_store_paths__sp_seen to yes
+                end
+            end
+            if hs_store_paths__sp_seen is no then
+                set hs_store_paths__sp_out to push(hs_store_paths__sp_out, hs_store_paths__sp_bookmark.path)
+            end
+        end
+        for each hs_store_paths__sp_view in hs_store_paths__sp_store.views
+            set hs_store_paths__sp_seen to no
+            for each hs_store_paths__sp_existing in hs_store_paths__sp_out
+                if hs_store_paths__sp_existing is hs_store_paths__sp_view.path then
+                    set hs_store_paths__sp_seen to yes
+                end
+            end
+            if hs_store_paths__sp_seen is no then
+                set hs_store_paths__sp_out to push(hs_store_paths__sp_out, hs_store_paths__sp_view.path)
+            end
+        end
+        give back sort(hs_store_paths__sp_out)
+    end
+
+    to hs_store_remove_paths(store, paths)
+        set hs_store_remove_paths__rp_store to hs_normalize(store)
+        if is_list(paths) is no then
+            give back hs_store_remove_paths__rp_store
+        end
+        set hs_store_remove_paths__rp_bookmarks to []
+        for each hs_store_remove_paths__rp_bookmark in hs_store_remove_paths__rp_store.bookmarks
+            set hs_store_remove_paths__rp_drop to no
+            for each hs_store_remove_paths__rp_path in paths
+                if hs_store_remove_paths__rp_bookmark.path is hs_store_remove_paths__rp_path then
+                    set hs_store_remove_paths__rp_drop to yes
+                end
+            end
+            if hs_store_remove_paths__rp_drop is no then
+                set hs_store_remove_paths__rp_bookmarks to push(hs_store_remove_paths__rp_bookmarks, hs_store_remove_paths__rp_bookmark)
+            end
+        end
+        set hs_store_remove_paths__rp_views to []
+        for each hs_store_remove_paths__rp_view in hs_store_remove_paths__rp_store.views
+            set hs_store_remove_paths__rp_drop to no
+            for each hs_store_remove_paths__rp_path in paths
+                if hs_store_remove_paths__rp_view.path is hs_store_remove_paths__rp_path then
+                    set hs_store_remove_paths__rp_drop to yes
+                end
+            end
+            if hs_store_remove_paths__rp_drop is no then
+                set hs_store_remove_paths__rp_views to push(hs_store_remove_paths__rp_views, hs_store_remove_paths__rp_view)
+            end
+        end
+        give back {version: HS_STORE_VERSION, bookmarks: hs_store_remove_paths__rp_bookmarks, views: hs_store_remove_paths__rp_views}
+    end
+
     to hs_store_delete(path)
         if is_text(path) is no or path is "" then
             give back {ok: no, message: "bookmark file path is required"}

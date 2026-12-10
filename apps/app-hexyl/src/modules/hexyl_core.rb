@@ -976,7 +976,7 @@ module Hexyl
     end
     // ---- Viewer state ----------------------------------------------------
     to hx_default_options()
-        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, errors: []}
+        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, stats: no, check_store: no, repair_store: no, prune_store: no, merge_store: nothing, hex_input: nothing, errors: []}
     end
     to hx_copy_state(state)
         give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, store_file: state.store_file, store: state.store, store_digest: state.store_digest}
@@ -1164,6 +1164,61 @@ module Hexyl
         end
         give back {path: state.path, size: state.size, offset: state.offset, width: state.width, rows: state.rows, limit: state.limit, page: hx_current_page(state.offset, state.size, state.rows, state.width), pages: hx_page_count(state.size, state.rows, state.width), search_kind: state.search_kind, search: state.search, search_hex: state.search_hex, search_match: state.search_match, search_length: state.search_length, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, digest: hash.sha256(state.data), lines: hx_render_json__rj_lines}
     end
+    // ---- Statistics ------------------------------------------------------
+    to hx_byte_class_counts(data)
+        set hx_byte_class_counts__cc_counts to {nul: 0, control: 0, whitespace: 0, printable: 0, high: 0, invalid: 0, total: 0}
+        if is_list(data) is no then
+            give back hx_byte_class_counts__cc_counts
+        end
+        for each hx_byte_class_counts__cc_value in data
+            set hx_byte_class_counts__cc_class to hx_byte_class(hx_byte_class_counts__cc_value)
+            if hx_byte_class_counts__cc_class is "nul" then
+                set hx_byte_class_counts__cc_counts.nul to hx_byte_class_counts__cc_counts.nul + 1
+            else if hx_byte_class_counts__cc_class is "control" then
+                set hx_byte_class_counts__cc_counts.control to hx_byte_class_counts__cc_counts.control + 1
+            else if hx_byte_class_counts__cc_class is "whitespace" then
+                set hx_byte_class_counts__cc_counts.whitespace to hx_byte_class_counts__cc_counts.whitespace + 1
+            else if hx_byte_class_counts__cc_class is "printable" then
+                set hx_byte_class_counts__cc_counts.printable to hx_byte_class_counts__cc_counts.printable + 1
+            else if hx_byte_class_counts__cc_class is "high" then
+                set hx_byte_class_counts__cc_counts.high to hx_byte_class_counts__cc_counts.high + 1
+            else
+                set hx_byte_class_counts__cc_counts.invalid to hx_byte_class_counts__cc_counts.invalid + 1
+            end
+            set hx_byte_class_counts__cc_counts.total to hx_byte_class_counts__cc_counts.total + 1
+        end
+        give back hx_byte_class_counts__cc_counts
+    end
+    to hx_stats(state)
+        import hexyl_store
+        set hx_stats__st_counts to hx_byte_class_counts(state.data)
+        set hx_stats__st_bookmarks to []
+        set hx_stats__st_view to nothing
+        if state.path is not nothing then
+            set hx_stats__st_bookmarks to hexyl_store.hs_bookmarks_for(state.store, state.path)
+            set hx_stats__st_view to hexyl_store.hs_view_get(state.store, state.path)
+        end
+        set hx_stats__st_session to no
+        if hx_stats__st_view is not nothing then
+            set hx_stats__st_session to yes
+        end
+        give back {path: state.path, size: state.size, offset: state.offset, width: state.width, rows: state.rows, page: hx_current_page(state.offset, state.size, state.rows, state.width), pages: hx_page_count(state.size, state.rows, state.width), digest: hash.sha256(state.data), classes: hx_stats__st_counts, bookmarks: length(hx_stats__st_bookmarks), session: hx_stats__st_session}
+    end
+    to hx_render_stats(state)
+        set hx_render_stats__rs_stats to hx_stats(state)
+        set hx_render_stats__rs_path to "-"
+        if hx_render_stats__rs_stats.path is not nothing then
+            set hx_render_stats__rs_path to hx_sanitize(to_text(hx_render_stats__rs_stats.path))
+        end
+        set hx_render_stats__rs_lines to []
+        set hx_render_stats__rs_lines to push(hx_render_stats__rs_lines, "path: " + hx_render_stats__rs_path)
+        set hx_render_stats__rs_lines to push(hx_render_stats__rs_lines, "size: " + to_text(hx_render_stats__rs_stats.size) + " byte(s)")
+        set hx_render_stats__rs_lines to push(hx_render_stats__rs_lines, "page: " + to_text(hx_render_stats__rs_stats.page) + "/" + to_text(hx_render_stats__rs_stats.pages) + "  width " + to_text(hx_render_stats__rs_stats.width) + "  rows " + to_text(hx_render_stats__rs_stats.rows) + "  offset " + hx_hex_offset(hx_render_stats__rs_stats.offset, hx_offset_field_width(hx_render_stats__rs_stats.size)))
+        set hx_render_stats__rs_lines to push(hx_render_stats__rs_lines, "digest: " + hx_render_stats__rs_stats.digest)
+        set hx_render_stats__rs_lines to push(hx_render_stats__rs_lines, "classes: nul " + to_text(hx_render_stats__rs_stats.classes.nul) + "  control " + to_text(hx_render_stats__rs_stats.classes.control) + "  whitespace " + to_text(hx_render_stats__rs_stats.classes.whitespace) + "  printable " + to_text(hx_render_stats__rs_stats.classes.printable) + "  high " + to_text(hx_render_stats__rs_stats.classes.high))
+        set hx_render_stats__rs_lines to push(hx_render_stats__rs_lines, "bookmarks: " + to_text(hx_render_stats__rs_stats.bookmarks) + "  session: " + to_text(hx_render_stats__rs_stats.session))
+        give back text.join(hx_render_stats__rs_lines, "\n")
+    end
     // ---- Command handling ------------------------------------------------
     to hx_toggle(value)
         if value is yes then
@@ -1252,6 +1307,26 @@ module Hexyl
         set hx_load_file__lf_data to bytes.from_text(hx_load_file__lf_content)
         give back {ok: yes, path: path, data: hx_load_file__lf_data, size: length(hx_load_file__lf_data), message: ""}
     end
+    to hx_load_hex_dump(path)
+        set hx_load_hex_dump__lh_content to ""
+        if path is nothing then
+            give back {ok: no, path: path, data: [], size: 0, message: "no hex dump path was provided", lines: 0, skipped: 0}
+        end
+        try
+            if path is "-" then
+                set hx_load_hex_dump__lh_content to files.read("/dev/stdin")
+            else
+                set hx_load_hex_dump__lh_content to files.read(path)
+            end
+        catch error of Error hx_load_hex_dump__lh_problem
+            give back {ok: no, path: path, data: [], size: 0, message: "cannot read hex dump " + hx_sanitize(to_text(path)) + ": " + hx_sanitize(to_text(hx_load_hex_dump__lh_problem.message)), lines: 0, skipped: 0}
+        end
+        set hx_load_hex_dump__lh_parsed to hx_parse_hex_dump(hx_load_hex_dump__lh_content)
+        if hx_load_hex_dump__lh_parsed.ok is no then
+            give back {ok: no, path: path, data: [], size: 0, message: hx_load_hex_dump__lh_parsed.message, lines: hx_load_hex_dump__lh_parsed.lines, skipped: hx_load_hex_dump__lh_parsed.skipped}
+        end
+        give back {ok: yes, path: path, data: hx_load_hex_dump__lh_parsed.data, size: length(hx_load_hex_dump__lh_parsed.data), message: hx_load_hex_dump__lh_parsed.message, lines: hx_load_hex_dump__lh_parsed.lines, skipped: hx_load_hex_dump__lh_parsed.skipped}
+    end
     to hx_page_message(state)
         if state.size <= 0 then
             give back "empty file"
@@ -1281,6 +1356,111 @@ module Hexyl
             set hx_bookmark_summary__bs_parts to push(hx_bookmark_summary__bs_parts, hx_bookmark_summary__bs_entry.name + "@" + hx_hex_offset(hx_bookmark_summary__bs_entry.offset, OFFSET_DIGITS))
         end
         give back text.join(hx_bookmark_summary__bs_parts, ", ")
+    end
+    to hx_merge_store(state, source_path)
+        import hexyl_store
+        if source_path is nothing or is_text(source_path) is no or to_text(source_path) is "" then
+            give back {ok: no, state: state, message: "merge-store needs a store path"}
+        end
+        set hx_merge_store__ms_exists to no
+        try
+            set hx_merge_store__ms_exists to files.exists(to_text(source_path))
+        catch error of Error hx_merge_store__ms_probe_problem
+            set hx_merge_store__ms_exists to no
+        end
+        if hx_merge_store__ms_exists is no then
+            give back {ok: no, state: state, message: "cannot read " + hx_sanitize(to_text(source_path)) + ": store file does not exist"}
+        end
+        set hx_merge_store__ms_source to hexyl_store.hs_store_read(to_text(source_path))
+        if hx_merge_store__ms_source.ok is no then
+            give back {ok: no, state: state, message: "cannot read " + hx_sanitize(to_text(source_path)) + ": " + hx_sanitize(hx_merge_store__ms_source.message)}
+        end
+        set hx_merge_store__ms_next to hx_copy_state(state)
+        set hx_merge_store__ms_next.store to hexyl_store.hs_store_merge(state.store, hx_merge_store__ms_source.store)
+        set hx_merge_store__ms_written to hx_persist_store(hx_merge_store__ms_next)
+        if hx_merge_store__ms_written.ok is no then
+            give back {ok: no, state: state, message: "cannot persist merged store: " + hx_sanitize(hx_merge_store__ms_written.message)}
+        end
+        set hx_merge_store__ms_next.store to hx_merge_store__ms_written.store
+        set hx_merge_store__ms_next.store_digest to hx_merge_store__ms_written.digest
+        set hx_merge_store__ms_counts to hexyl_store.hs_store_counts(hx_merge_store__ms_next.store)
+        give back {ok: yes, state: hx_merge_store__ms_next, message: "merged store: " + to_text(hx_merge_store__ms_counts.bookmarks) + " bookmark(s), " + to_text(hx_merge_store__ms_counts.views) + " view(s)"}
+    end
+    to hx_prune_store(options)
+        import hexyl_store
+        set hx_prune_store__pr_path to hx_store_path(options)
+        set hx_prune_store__pr_read to hexyl_store.hs_store_read(hx_prune_store__pr_path)
+        if hx_prune_store__pr_read.ok is no then
+            console.error("Error: " + hx_sanitize(hx_prune_store__pr_read.message))
+            give back {ok: no, path: hx_prune_store__pr_path, message: hx_prune_store__pr_read.message}
+        end
+        if hx_prune_store__pr_read.fresh is yes then
+            say "store " + hx_sanitize(hx_prune_store__pr_path) + ": no saved state"
+            give back {ok: yes, path: hx_prune_store__pr_path, fresh: yes, removed: 0, kept: 0, paths: 0}
+        end
+        set hx_prune_store__pr_paths to hexyl_store.hs_store_paths(hx_prune_store__pr_read.store)
+        set hx_prune_store__pr_missing to []
+        for each hx_prune_store__pr_entry in hx_prune_store__pr_paths
+            set hx_prune_store__pr_exists to no
+            try
+                set hx_prune_store__pr_exists to files.exists(hx_prune_store__pr_entry)
+            catch error of Error hx_prune_store__pr_probe_problem
+                set hx_prune_store__pr_exists to no
+            end
+            if hx_prune_store__pr_exists is no then
+                set hx_prune_store__pr_missing to push(hx_prune_store__pr_missing, hx_prune_store__pr_entry)
+            end
+        end
+        set hx_prune_store__pr_kept to length(hx_prune_store__pr_paths) - length(hx_prune_store__pr_missing)
+        if length(hx_prune_store__pr_missing) is 0 then
+            say "store " + hx_sanitize(hx_prune_store__pr_path) + ": nothing to prune (" + to_text(hx_prune_store__pr_kept) + " path(s) present)"
+            give back {ok: yes, path: hx_prune_store__pr_path, fresh: no, removed: 0, kept: hx_prune_store__pr_kept, paths: length(hx_prune_store__pr_paths)}
+        end
+        set hx_prune_store__pr_next to hexyl_store.hs_store_remove_paths(hx_prune_store__pr_read.store, hx_prune_store__pr_missing)
+        set hx_prune_store__pr_counts to hexyl_store.hs_store_counts(hx_prune_store__pr_next)
+        set hx_prune_store__pr_written to hexyl_store.hs_store_write(hx_prune_store__pr_path, hx_prune_store__pr_next)
+        if hx_prune_store__pr_written.ok is no then
+            console.error("Error: " + hx_sanitize(hx_prune_store__pr_written.message))
+            give back {ok: no, path: hx_prune_store__pr_path, message: hx_prune_store__pr_written.message}
+        end
+        say "pruned " + hx_sanitize(hx_prune_store__pr_path) + ": removed " + to_text(length(hx_prune_store__pr_missing)) + " missing path(s), kept " + to_text(hx_prune_store__pr_kept) + " (" + to_text(hx_prune_store__pr_counts.bookmarks) + " bookmark(s), " + to_text(hx_prune_store__pr_counts.views) + " view(s))"
+        give back {ok: yes, path: hx_prune_store__pr_path, fresh: no, removed: length(hx_prune_store__pr_missing), kept: hx_prune_store__pr_kept, paths: length(hx_prune_store__pr_paths), bookmarks: hx_prune_store__pr_counts.bookmarks, views: hx_prune_store__pr_counts.views}
+    end
+    to hx_store_report(options, repair)
+        import hexyl_store
+        set hx_store_report__sr_path to hx_store_path(options)
+        set hx_store_report__sr_read to hexyl_store.hs_store_read(hx_store_report__sr_path)
+        if hx_store_report__sr_read.ok is no then
+            console.error("Error: " + hx_sanitize(hx_store_report__sr_read.message))
+            give back {ok: no, path: hx_store_report__sr_path, message: hx_store_report__sr_read.message}
+        end
+        set hx_store_report__sr_counts to hexyl_store.hs_store_counts(hx_store_report__sr_read.store)
+        if hx_store_report__sr_read.fresh is yes then
+            say "store " + hx_sanitize(hx_store_report__sr_path) + ": no saved state"
+            give back {ok: yes, path: hx_store_report__sr_path, fresh: yes, recovered: no, bookmarks: 0, views: 0, repaired: no}
+        end
+        set hx_store_report__sr_recovered to no
+        if hx_store_report__sr_read.recovered is yes then
+            set hx_store_report__sr_recovered to yes
+        end
+        say "store " + hx_sanitize(hx_store_report__sr_path) + ": " + to_text(hx_store_report__sr_counts.bookmarks) + " bookmark(s), " + to_text(hx_store_report__sr_counts.views) + " view(s), " + to_text(hx_store_report__sr_read.skipped) + " skipped"
+        if hx_store_report__sr_recovered is yes then
+            set hx_store_report__sr_detail to "recovered state"
+            if hx_store_report__sr_read.backup is yes then
+                set hx_store_report__sr_detail to "recovered from backup"
+            end
+            say "  " + hx_store_report__sr_detail + ": " + hx_sanitize(hx_store_report__sr_read.message)
+        end
+        if repair is no then
+            give back {ok: yes, path: hx_store_report__sr_path, fresh: no, recovered: hx_store_report__sr_recovered, bookmarks: hx_store_report__sr_counts.bookmarks, views: hx_store_report__sr_counts.views, repaired: no}
+        end
+        set hx_store_report__sr_written to hexyl_store.hs_store_write(hx_store_report__sr_path, hx_store_report__sr_read.store)
+        if hx_store_report__sr_written.ok is no then
+            console.error("Error: " + hx_sanitize(hx_store_report__sr_written.message))
+            give back {ok: no, path: hx_store_report__sr_path, message: hx_store_report__sr_written.message}
+        end
+        say "repaired " + hx_sanitize(hx_store_report__sr_path) + ": rewrote compacted store"
+        give back {ok: yes, path: hx_store_report__sr_path, fresh: no, recovered: hx_store_report__sr_recovered, bookmarks: hx_store_report__sr_counts.bookmarks, views: hx_store_report__sr_counts.views, repaired: yes}
     end
     to hx_apply_command(state, line)
         import hexyl_store
@@ -1546,6 +1726,18 @@ module Hexyl
                     set hx_apply_command__ac_state.message to "bookmark " + hx_sanitize(to_text(hx_apply_command__ac_value)) + " at " + hx_hex_offset(hx_apply_command__ac_state.offset, OFFSET_DIGITS)
                 end
             end
+        else if hx_apply_command__ac_command is "merge-store" then
+            if hx_apply_command__ac_value_tail is nothing then
+                set hx_apply_command__ac_state.message to "merge-store needs a store path"
+            else
+                set hx_apply_command__ac_merged to hx_merge_store(hx_apply_command__ac_state, hx_apply_command__ac_value_tail)
+                if hx_apply_command__ac_merged.ok is no then
+                    set hx_apply_command__ac_state.message to hx_sanitize(hx_apply_command__ac_merged.message)
+                else
+                    set hx_apply_command__ac_state to hx_apply_command__ac_merged.state
+                    set hx_apply_command__ac_state.message to hx_sanitize(hx_apply_command__ac_merged.message)
+                end
+            end
         else if hx_apply_command__ac_command is "save-session" then
             set hx_apply_command__ac_result to hexyl_store.hs_view_set(state.store, state.path, state.offset, state.width, state.rows, state.color_mode, 0)
             set hx_apply_command__ac_state.message to hx_sanitize(hx_apply_command__ac_result.message)
@@ -1747,6 +1939,68 @@ module Hexyl
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
             else if hx_parse_args__pa_argument is "--list-bookmarks" or hx_parse_args__pa_argument is "--bookmarks" then
                 set hx_parse_args__pa_options.list_bookmarks to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--stats" then
+                set hx_parse_args__pa_options.stats to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--check-store" or hx_parse_args__pa_argument is "--verify-store" then
+                set hx_parse_args__pa_options.check_store to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--repair-store" then
+                set hx_parse_args__pa_options.repair_store to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--prune-store" or hx_parse_args__pa_argument is "--gc-store" then
+                set hx_parse_args__pa_options.prune_store to yes
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--merge-store" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--merge-store needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_merge to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_args__pa_merge is "" then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--merge-store needs a non-empty path")
+                    else
+                        set hx_parse_args__pa_options.merge_store to hx_parse_args__pa_merge
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--merge-store=") then
+                set hx_parse_args__pa_merge to text.slice(hx_parse_args__pa_argument, 14, length(hx_parse_args__pa_argument) - 14)
+                if hx_parse_args__pa_merge is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--merge-store needs a non-empty path")
+                else
+                    set hx_parse_args__pa_options.merge_store to hx_parse_args__pa_merge
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--from-hex" or hx_parse_args__pa_argument is "--hex-input" then
+                if hx_parse_args__pa_index + 1 >= length(arguments) then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a value")
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_hex to arguments[hx_parse_args__pa_index + 1]
+                    if hx_parse_args__pa_hex is "" then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a non-empty path")
+                    else
+                        set hx_parse_args__pa_options.hex_input to hx_parse_args__pa_hex
+                    end
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                end
+            else if text.starts_with(hx_parse_args__pa_argument, "--from-hex=") then
+                set hx_parse_args__pa_hex to text.slice(hx_parse_args__pa_argument, 11, length(hx_parse_args__pa_argument) - 11)
+                if hx_parse_args__pa_hex is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--from-hex needs a non-empty path")
+                else
+                    set hx_parse_args__pa_options.hex_input to hx_parse_args__pa_hex
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if text.starts_with(hx_parse_args__pa_argument, "--hex-input=") then
+                set hx_parse_args__pa_hex to text.slice(hx_parse_args__pa_argument, 12, length(hx_parse_args__pa_argument) - 12)
+                if hx_parse_args__pa_hex is "" then
+                    set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--hex-input needs a non-empty path")
+                else
+                    set hx_parse_args__pa_options.hex_input to hx_parse_args__pa_hex
+                end
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
             else if hx_parse_args__pa_argument is "--save-session" then
                 set hx_parse_args__pa_options.save_session to yes
@@ -1962,22 +2216,59 @@ module Hexyl
         if hx_parse_args__pa_options.output is not nothing and hx_parse_args__pa_options.reverse is no then
             set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--output requires --reverse")
         end
+        if hx_parse_args__pa_options.stats is yes and hx_parse_args__pa_options.reverse is yes then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --stats or --reverse, not both")
+        end
+        if hx_parse_args__pa_options.stats is yes and hx_parse_args__pa_options.interactive is yes then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --stats or --interactive, not both")
+        end
+        if hx_parse_args__pa_options.check_store is yes or hx_parse_args__pa_options.repair_store is yes then
+            if hx_parse_args__pa_options.check_store is yes and hx_parse_args__pa_options.repair_store is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --check-store or --repair-store, not both")
+            end
+            if hx_parse_args__pa_options.json is yes or hx_parse_args__pa_options.interactive is yes or hx_parse_args__pa_options.reverse is yes or hx_parse_args__pa_options.stats is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--check-store and --repair-store cannot be combined with view output modes")
+            end
+            if hx_parse_args__pa_options.merge_store is not nothing then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--check-store and --repair-store cannot be combined with --merge-store")
+            end
+        end
+        if hx_parse_args__pa_options.prune_store is yes then
+            if hx_parse_args__pa_options.check_store is yes or hx_parse_args__pa_options.repair_store is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --prune-store, --check-store or --repair-store, not more than one")
+            end
+            if hx_parse_args__pa_options.json is yes or hx_parse_args__pa_options.interactive is yes or hx_parse_args__pa_options.reverse is yes or hx_parse_args__pa_options.stats is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--prune-store cannot be combined with view output modes")
+            end
+            if hx_parse_args__pa_options.merge_store is not nothing then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--prune-store cannot be combined with --merge-store")
+            end
+            if hx_parse_args__pa_options.list_bookmarks is yes then
+                set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--prune-store cannot be combined with --list-bookmarks")
+            end
+        end
+        if hx_parse_args__pa_options.merge_store is not nothing and hx_parse_args__pa_options.list_bookmarks is yes then
+            set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "use either --merge-store or --list-bookmarks, not both")
+        end
         if length(hx_parse_args__pa_positional) > 1 then
             set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "expected a single file path, got " + to_text(length(hx_parse_args__pa_positional)))
         end
         if length(hx_parse_args__pa_positional) is 0 then
-            if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no and hx_parse_args__pa_options.list_bookmarks is no then
+            if hx_parse_args__pa_options.help is no and hx_parse_args__pa_options.version is no and hx_parse_args__pa_options.list_bookmarks is no and hx_parse_args__pa_options.check_store is no and hx_parse_args__pa_options.repair_store is no and hx_parse_args__pa_options.prune_store is no and hx_parse_args__pa_options.hex_input is nothing then
                 set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "missing FILE argument")
             end
         else
             set hx_parse_args__pa_options.path to hx_parse_args__pa_positional[0]
+        end
+        if hx_parse_args__pa_options.path is nothing and hx_parse_args__pa_options.hex_input is not nothing then
+            set hx_parse_args__pa_options.path to hx_parse_args__pa_options.hex_input
         end
         set hx_parse_args__pa_options.errors to hx_parse_args__pa_errors
         give back hx_parse_args__pa_options
     end
     // ---- Help and entry point --------------------------------------------
     to hx_help_text()
-        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n      --columns N       alias for --width (--cols is also accepted)\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --lines N         alias for --rows (--height is also accepted)\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -u, --uppercase       render hex digits in uppercase\n      --lowercase       render hex digits in lowercase\n      --group-size N    group bytes in the hex panel, 0 disables grouping\n      --ascii           show the ASCII panel (default)\n      --no-ascii        hide the ASCII panel\n      --squeeze         collapse repeated rows into '*'\n      --no-squeeze      show every row\n      --store PATH      bookmark and session store file (default " + DEFAULT_STORE + ")\n      --bookmark NAME   save the current offset as NAME\n      --goto-bookmark N jump to a saved bookmark\n      --list-bookmarks  list saved bookmarks for FILE (--bookmarks is an alias)\n      --save-session    save the current view for FILE\n      --restore-session restore the saved view for FILE\n      --reverse         dump all bytes as hex instead of a page\n  -O, --output PATH     write --reverse output to PATH instead of stdout\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  g +N, g -N            jump forward or backward from the current offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  uppercase, lowercase  toggle uppercase hex digits\n  group N               group the hex panel (0 disables)\n  ascii, no-ascii       toggle the ASCII panel\n  squeeze, no-squeeze   toggle collapsing repeated rows\n  bookmark NAME         save the current offset as NAME\n  bookmarks             list saved bookmarks\n  delete-bookmark NAME  forget a saved bookmark\n  goto-bookmark NAME    jump to a saved bookmark\n  save-session          save the current view\n  restore-session       restore the saved view\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n      --columns N       alias for --width (--cols is also accepted)\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --lines N         alias for --rows (--height is also accepted)\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -u, --uppercase       render hex digits in uppercase\n      --lowercase       render hex digits in lowercase\n      --group-size N    group bytes in the hex panel, 0 disables grouping\n      --ascii           show the ASCII panel (default)\n      --no-ascii        hide the ASCII panel\n      --squeeze         collapse repeated rows into '*'\n      --no-squeeze      show every row\n      --store PATH      bookmark and session store file (default " + DEFAULT_STORE + ")\n      --bookmark NAME   save the current offset as NAME\n      --goto-bookmark N jump to a saved bookmark\n      --list-bookmarks  list saved bookmarks for FILE (--bookmarks is an alias)\n      --save-session    save the current view for FILE\n      --restore-session restore the saved view for FILE\n      --merge-store P   union bookmarks and sessions from another store P\n      --check-store     validate the bookmark store and report recovery (FILE optional)\n      --repair-store    recovery-check and rewrite a compacted bookmark store (FILE optional)\n      --prune-store     drop bookmarks and sessions whose files no longer exist\n      --from-hex PATH   decode a hex dump from PATH instead of raw bytes\n      --stats           print file and store statistics instead of a page (--json for JSON)\n      --reverse         dump all bytes as hex instead of a page\n  -O, --output PATH     write --reverse output to PATH instead of stdout\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  g +N, g -N            jump forward or backward from the current offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  uppercase, lowercase  toggle uppercase hex digits\n  group N               group the hex panel (0 disables)\n  ascii, no-ascii       toggle the ASCII panel\n  squeeze, no-squeeze   toggle collapsing repeated rows\n  bookmark NAME         save the current offset as NAME\n  bookmarks             list saved bookmarks\n  delete-bookmark NAME  forget a saved bookmark\n  goto-bookmark NAME    jump to a saved bookmark\n  save-session          save the current view\n  restore-session       restore the saved view\n  merge-store PATH      union bookmarks and sessions from another store\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
     end
     to hx_run_tui(state)
         while state.running is yes
@@ -2077,18 +2368,41 @@ module Hexyl
             hx_list_bookmarks(main_options)
             give back nothing
         end
+        if main_options.check_store is yes or main_options.repair_store is yes then
+            hx_store_report(main_options, main_options.repair_store)
+            give back nothing
+        end
+        if main_options.prune_store is yes then
+            hx_prune_store(main_options)
+            give back nothing
+        end
         set main_loaded to hx_load_file(main_options.path)
+        if main_options.hex_input is not nothing then
+            set main_loaded to hx_load_hex_dump(main_options.hex_input)
+        end
         if main_loaded.ok is no then
             console.error("Error: " + main_loaded.message)
             give back nothing
         end
         set main_state to hx_initial_state(main_options, main_loaded.data)
+        if main_options.hex_input is not nothing then
+            set main_state.message to hx_sanitize(main_loaded.message)
+        end
         set main_store_read to hexyl_store.hs_store_read(hx_store_path(main_options))
         if main_store_read.ok is yes then
             set main_state.store to main_store_read.store
             if main_store_read.fresh is not yes then
                 set main_state.store_digest to hexyl_store.hs_store_digest(main_store_read.store)
             end
+        end
+        if main_options.merge_store is not nothing then
+            set main_merged to hx_merge_store(main_state, main_options.merge_store)
+            if main_merged.ok is no then
+                console.error("Error: " + hx_sanitize(main_merged.message))
+                give back nothing
+            end
+            set main_state to main_merged.state
+            set main_state.message to hx_sanitize(main_merged.message)
         end
         if main_options.restore_session is yes then
             set main_view to hexyl_store.hs_view_get(main_state.store, main_state.path)
@@ -2137,6 +2451,14 @@ module Hexyl
             end
             set main_state.store to main_view_persist.store
             set main_state.store_digest to main_view_persist.digest
+        end
+        if main_options.stats is yes then
+            if main_options.json is yes then
+                say hx_json_escape_unsafe(json.stringify(hx_stats(main_state)))
+            else
+                say hx_render_stats(main_state)
+            end
+            give back nothing
         end
         if main_options.reverse is yes then
             set main_reverse_written to hx_write_bytes(main_options.output, hx_render_reverse(main_state) + "\n")

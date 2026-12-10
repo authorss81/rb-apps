@@ -49,6 +49,21 @@ rb run src/app-hexyl.rb --search-hex "41 42" FILE
 # Machine-readable visible page
 rb run src/app-hexyl.rb --json FILE
 
+# File and store statistics (plain text or JSON)
+rb run src/app-hexyl.rb --stats FILE
+rb run src/app-hexyl.rb --stats --json FILE
+
+# View the bytes encoded in a hex dump
+rb run src/app-hexyl.rb --from-hex dump.txt
+
+# Validate or repair the bookmark store, and union another writer's store
+rb run src/app-hexyl.rb --check-store
+rb run src/app-hexyl.rb --repair-store --store state.json
+rb run src/app-hexyl.rb --merge-store teammate.json --store state.json FILE
+
+# Drop bookmarks and sessions whose files no longer exist
+rb run src/app-hexyl.rb --prune-store --store state.json
+
 # Read valid UTF-8 from standard input
 cat FILE | rb run src/app-hexyl.rb -
 ```
@@ -76,6 +91,12 @@ cat FILE | rb run src/app-hexyl.rb -
 | `--goto-bookmark NAME` | Jump to a saved bookmark. |
 | `--list-bookmarks` | List saved bookmarks (FILE is optional). `--bookmarks` is an alias. |
 | `--save-session`, `--restore-session` | Save or restore the current view for FILE. |
+| `--merge-store PATH` | Union bookmarks and sessions from another store into `--store`. |
+| `--check-store`, `--verify-store` | Validate the store and report recovery, skipped counts, and backup use (FILE optional). |
+| `--repair-store` | Validate and rewrite a compacted store, recovering from corrupt entries or backups (FILE optional). |
+| `--prune-store` | Drop bookmarks and sessions whose source files no longer exist (FILE optional). `--gc-store` is an alias. |
+| `--from-hex PATH` | Decode a hex dump from PATH instead of reading raw bytes. `--hex-input` is an alias. |
+| `--stats` | Print file, byte-class, digest, bookmark, and session statistics; combine with `--json` for JSON. |
 | `--reverse` | Dump every byte as hex instead of one page. |
 | `-O`, `--output PATH` | Write `--reverse` output to PATH instead of stdout. |
 | `-h`, `--help` | Show help. |
@@ -110,6 +131,7 @@ only. A blank line, `q`, `quit`, or EOF exits.
 | `delete-bookmark NAME` | Forget a saved bookmark. |
 | `goto-bookmark NAME` | Jump to a saved bookmark. |
 | `save-session`, `restore-session` | Save or restore the current view. |
+| `merge-store PATH` | Union bookmarks and sessions from another store. |
 | `reload`, `refresh` | Re-read the file and re-run an active search. |
 | `h`, `help`, `?` | Toggle help. |
 | `q`, `quit`, blank line | Quit. |
@@ -133,7 +155,14 @@ disk; reload and retry` when another process changed the file first. This
 prevents an unrelated writer from being silently overwritten but is not a true
 lock; Redblue exposes no file-locking or atomic compare-and-swap primitive, so
 two processes can still race between the digest check and the rename.
-`hs_store_merge` is available for callers that want to union two stores.
+`hs_store_merge` is available for callers that want to union two stores, and
+`--merge-store PATH` applies it to the active store before the view is drawn.
+`--check-store` reports whether a store was read cleanly, whether it came from
+`PATH.bak`, and how many malformed entries were skipped; `--repair-store`
+rewrites the recovered, compacted document so later reads are clean.
+`--prune-store` (alias `--gc-store`) inspects every source path in the store,
+keeps entries whose files still exist, and rewrites the compacted store without
+the rest; it never creates a store that did not already exist.
 
 ## Byte classes
 

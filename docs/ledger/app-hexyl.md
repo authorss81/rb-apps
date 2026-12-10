@@ -15,13 +15,27 @@ edited by this slice.
 | HEXYL-007 | [BLOCKED_BY_CORE] | app-hexyl / stdlib files | The files API has no `fsync`/`fdatasync` or explicit flush call. The primary store and its `PATH.bak` recovery copy are written through a temporary sibling followed by `files.rename`, which recovers from process crashes, but neither rename can be forced to stable storage before success, so power-loss durability depends on the operating system writeback policy. | `files.rename(tmp, path)` is atomic but has no durability argument; `files.fsync(path)` is unavailable, so `hs_store_write` reports success after both renames return. |
 | HEXYL-008 | [BLOCKED_BY_CORE] | app-hexyl / stdlib files | No directory-creation API is exposed. A `--store` or `--output` path must have an existing parent directory; `files.write` reports a descriptive failure instead of creating nested folders. | `files.mkdir(path)` / `files.mkdir_all(path)` are unavailable; `hs_store_write` and `hx_write_bytes` call `files.write` and surface the parent-directory error. |
 
-Slice hardening did not require additional core features beyond HEXYL-006 to
-HEXYL-008: the hex formatter, byte classifier, ANSI styling, ASCII panel,
-offset/page navigation, text and hex-pattern search with forward/backward
-wrapping, relative goto offsets, active-match highlighting, quoted command
-parsing with escapes, C1/bidi-safe diagnostic sanitization, terminal-safe JSON
-escaping, non-mutating command state, line-oriented command state machine, JSON
-renderer, durable bookmark and session store with compaction, merge, backup
-recovery and optimistic concurrency detection, hex-dump parsing, reverse
-output, CLI aliases, and deterministic tests all use existing Redblue text,
-list, record, JSON, math, hash, and file APIs.
+Slice 3 hardening added byte-class statistics (`--stats`, JSON when combined
+with `--json`), hex-dump input (`--from-hex`/`--hex-input`), store inspection
+and compaction (`--check-store`/`--verify-store`, `--repair-store`), and
+explicit store unioning for concurrent writers (`--merge-store` and the
+interactive `merge-store PATH` command). It also added source-path listing,
+path-removal and empty/count helpers to the store module, tightened CLI
+conflict validation, and added deterministic tests for
+missing/oversized/invalid inputs, malformed store recovery, merge persistence,
+and statistics edge cases. A follow-up hardening pass added `--prune-store`
+(alias `--gc-store`), which drops bookmarks and sessions whose source files no
+longer exist while keeping live entries, plus tests for idempotent merges,
+double-corrupt backups, search wrapping, wide offsets, JSON escaping of unsafe
+paths, and quoted interactive searches.
+
+These additions did not require new core features beyond HEXYL-006 to HEXYL-008:
+the hex formatter, byte classifier, ANSI styling, ASCII panel, offset/page
+navigation, text and hex-pattern search with forward/backward wrapping, relative
+goto offsets, active-match highlighting, quoted command parsing with escapes,
+C1/bidi-safe diagnostic sanitization, terminal-safe JSON escaping, non-mutating
+command state, line-oriented command state machine, JSON renderer, durable
+bookmark and session store with compaction, merge, backup recovery and
+optimistic concurrency detection, hex-dump parsing, reverse output, CLI aliases,
+and deterministic tests all use existing Redblue text, list, record, JSON,
+math, hash, and file APIs.
