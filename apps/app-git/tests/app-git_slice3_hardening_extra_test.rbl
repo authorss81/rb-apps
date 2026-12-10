@@ -1,0 +1,208 @@
+// Extra slice 3 hardening: index integrity, lock refresh edge cases,
+// bundle/restore edge cases, CLI error recovery, and status/add edge cases.
+
+test "read_index rejects duplicate paths and status/fsck surface the error"
+    import AppGit
+    set root to "tests/.app_git_s3_dup_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "dup").id
+    files.write(repo.index_path, json.stringify([{path: "a.txt", id: blob, mode: "100644"}, {path: "a.txt", id: blob, mode: "100644"}]))
+    set read to AppGit.read_index(repo)
+    expect read.ok to be no
+    expect contains(read.message, "duplicate path") to be yes
+    set checked to AppGit.verify_repo(repo)
+    expect checked.ok to be no
+    set status to AppGit.run_command(root, ["status"])
+    expect status.ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "lock refresh rejects missing or foreign tokens and updates timestamp"
+    import AppGit
+    set root to "tests/.app_git_s3_lock_refresh"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    // Force an old timestamp then refresh.
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds) - 120, app: "app-git", version: "0.3.0", token: acquired.token}) + "\n")
+    set stale to AppGit.lock_status(repo, 30)
+    expect stale.stale to be yes
+    set refreshed to AppGit.refresh_lock(repo, acquired.token)
+    expect refreshed.ok to be yes
+    set after to AppGit.lock_status(repo, 30)
+    expect after.stale to be no
+    expect after.token to be acquired.token
+    expect AppGit.refresh_lock(repo, "").ok to be no
+    expect AppGit.refresh_lock(repo, "wrong").ok to be no
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    expect AppGit.refresh_lock(repo, acquired.token).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "restore rejects malformed index metadata and keeps repo intact"
+    import AppGit
+    set source_root to "tests/.app_git_s3_restore_src"
+    set target_root to "tests/.app_git_s3_restore_tgt"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    set source to AppGit.init(source_root).repo
+    set built to AppGit.write_tree_from_files(source, [{path: "ok.txt", content: "ok\n"}])
+    set commit to AppGit.write_commit(source, built.id, [], "Ada", "msg", 1).id
+    expect AppGit.update_head(source, commit).ok to be yes
+    set target to AppGit.init(target_root).repo
+    set base to AppGit.write_tree_from_files(target, [{path: "keep.txt", content: "keep\n"}])
+    set base_commit to AppGit.write_commit(target, base.id, [], "Ada", "base", 1).id
+    expect AppGit.update_head(target, base_commit).ok to be yes
+    set before_head to AppGit.head_commit(target).id
+    set before_objects to files.read(target.objects_path)
+
+    set bad_index to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: files.read(source.objects_path), refs: "[]", head: commit, index: "not-json"}), yes)
+    expect bad_index.ok to be no
+    expect contains(bad_index.message, "not valid JSON") to be yes
+
+    set dup_index to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: files.read(source.objects_path), refs: "[]", head: commit, index: json.stringify([{path: "a.txt", id: built.blobs[0].id, mode: "100644"}, {path: "a.txt", id: built.blobs[0].id, mode: "100644"}])}), yes)
+    expect dup_index.ok to be no
+    expect contains(dup_index.message, "duplicate path") to be yes
+
+    set bad_ref_name to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: files.read(source.objects_path), refs: json.stringify([{name: "heads/main", id: commit}]), head: commit, index: "[]"}), yes)
+    expect bad_ref_name.ok to be no
+    expect contains(bad_ref_name.message, "refs/") to be yes
+
+    expect files.read(target.objects_path) to be before_objects
+    expect AppGit.head_commit(target).id to be before_head
+    expect AppGit.verify_repo(target).ok to be yes
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end
+
+test "CLI add/reset/rm handle edge cases and keep status coherent"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    for each name in ["f.txt", "n.txt", "x.txt", "add-a.txt", "add-b.txt", "add-c.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/f.txt", "one\n")
+    expect AppGit.run_command(root, ["add", "f.txt"]).ok to be yes
+    set dup to AppGit.run_command(root, ["add", "f.txt"])
+    expect dup.ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    expect length(AppGit.read_index(repo).entries) to be 1
+
+    expect AppGit.run_command(root, ["commit", "-m", "base", "--time", "1"]).ok to be yes
+    files.delete(root + "/f.txt")
+    set st_missing to AppGit.run_command(root, ["status", "--porcelain"])
+    expect st_missing.ok to be yes
+    expect contains(st_missing.output, " D f.txt") to be yes
+    // add --all reconciles index with work tree (deletion removed from index)
+    set reconciled to AppGit.run_command(root, ["add", "--all"])
+    expect reconciled.ok to be yes
+    expect length(AppGit.read_index(repo).entries) to be 0
+    // status compares HEAD vs work tree, so missing file is still reported
+    set st_still_missing to AppGit.run_command(root, ["status", "--porcelain"])
+    expect st_still_missing.ok to be yes
+    expect contains(st_still_missing.output, " D f.txt") to be yes
+
+    files.write(root + "/f.txt", "back\n")
+    expect AppGit.run_command(root, ["add", "f.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["reset", "missing-path"]).ok to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "missing-path") to be nothing
+    expect AppGit.run_command(root, ["rm", "--cached", "nope"]).ok to be no
+    if files.exists(root + "/f.txt") then
+        files.delete(root + "/f.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "CLI lock shows token and locked operations recover cleanly"
+    import AppGit
+    set root to "tests/.app_git_s3_cli_lock"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    set shown to AppGit.run_command(root, ["lock"])
+    expect shown.ok to be yes
+    expect contains(shown.output, "locked: yes") to be yes
+    expect contains(shown.output, "token: " + acquired.token) to be yes
+    set blocked to AppGit.run_command(root, ["add", "--all"])
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    expect AppGit.release_lock_owned(repo, acquired.token).ok to be yes
+    set after to AppGit.run_command(root, ["lock"])
+    expect after.ok to be yes
+    expect contains(after.output, "locked: no") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "checkout and cat-file error paths do not corrupt repo"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    set out to "tests/.app_git_s3_err_paths_out"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/x.txt") then
+        files.delete(root + "/x.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/x.txt", "hello\n")
+    expect AppGit.run_command(root, ["add", "x.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "x", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set head to AppGit.head_commit(repo).id
+
+    expect AppGit.run_command(root, ["cat-file", "-t", "deadbeef"]).ok to be no
+    expect AppGit.run_command(root, ["cat-file", "-p"]).ok to be no
+    expect AppGit.run_command(root, ["checkout"]).ok to be no
+    expect AppGit.run_command(root, ["checkout", "deadbeef", "--target", out]).ok to be no
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.head_commit(repo).id to be head
+
+    set missing_target to AppGit.run_command(root, ["checkout", head, "--target", out])
+    expect missing_target.ok to be no
+    expect contains(missing_target.message, "does not exist") to be yes
+    if files.exists(root + "/x.txt") then
+        files.delete(root + "/x.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "rev-parse and branch/tag CLI edge cases"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/n.txt") then
+        files.delete(root + "/n.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(root + "/n.txt", "n\n")
+    expect AppGit.run_command(root, ["add", "n.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "n", "--time", "1"]).ok to be yes
+    set head to AppGit.head_commit(repo).id
+
+    expect AppGit.run_command(root, ["rev-parse", "--short", "HEAD"]).output to be AppGit.short_id(head)
+    expect AppGit.run_command(root, ["rev-parse", "--verify", head]).ok to be yes
+    expect AppGit.run_command(root, ["rev-parse", "--verify", "missing"]).ok to be no
+    expect AppGit.run_command(root, ["rev-parse", "--abbrev-ref", "missing"]).ok to be no
+
+    expect AppGit.run_command(root, ["branch", "feature/x"]).ok to be yes
+    expect AppGit.run_command(root, ["branch", "feature/x"]).ok to be no
+    expect AppGit.run_command(root, ["branch", "-m", "feature/x", "feature/y"]).ok to be yes
+    expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "main"
+
+    expect AppGit.run_command(root, ["tag", "v1.0", head]).ok to be yes
+    expect AppGit.run_command(root, ["tag", "v1.0", head]).ok to be no
+    expect AppGit.run_command(root, ["tag", "-d", "v1.0"]).ok to be yes
+    expect AppGit.run_command(root, ["tag", "-d", "v1.0"]).ok to be no
+    expect AppGit.run_command(root, ["tag", "bad name"]).ok to be no
+    if files.exists(root + "/n.txt") then
+        files.delete(root + "/n.txt")
+    end
+    AppGit.remove_repo(root)
+end

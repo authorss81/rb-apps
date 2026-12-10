@@ -1,4 +1,4 @@
 [package]
 name = "app_git"
-version = "0.2.0"
-description = "Content-addressable Git-style blob, tree and commit object store with checkout, repair, and cooperative locking"
+version = "0.3.0"
+description = "Content-addressable Git-style blob, tree and commit object store with checkout, repair, portable bundles, index staging, and token-owned cooperative locking"

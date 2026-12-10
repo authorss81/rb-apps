@@ -23,9 +23,11 @@ module AppGit
     constant MODE_TREE_ALT to "040000"
     constant MODE_SUBMODULE to "160000"
 
-    constant APP_VERSION to "0.2.0"
+    constant APP_VERSION to "0.3.0"
     constant MAX_TREE_DEPTH to 256
     constant LOCK_STALE_AGE to 300
+    constant BUNDLE_FORMAT to "app-git-bundle"
+    constant BUNDLE_VERSION to 1
 
     // ---- path helpers -------------------------------------------------------
 
@@ -134,13 +136,19 @@ module AppGit
         give back {ok: yes, root: rrp_root, message: ""}
     end
 
-    to lock_payload(lp_pid)
+    to new_lock_token(nlt_seed)
+        set nlt_now to time_now()
+        set nlt_text to to_text(current_pid("/proc")) + "." + to_text(nlt_now.seconds) + "." + to_text(nlt_now.nanoseconds) + "." + to_text(nlt_seed)
+        give back hash_sha256(nlt_text)
+    end
+
+    to lock_payload(lp_pid, lp_token)
         set lp_now to floor(time_now().seconds)
-        give back {pid: lp_pid, time: lp_now, app: "app-git", version: APP_VERSION}
+        give back {pid: lp_pid, time: lp_now, app: "app-git", version: APP_VERSION, token: lp_token}
     end
 
     to lock_status(ls_repo, ls_stale_age)
-        set ls_base to {ok: yes, path: ls_repo.lock_path, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, owner: nothing, message: ""}
+        set ls_base to {ok: yes, path: ls_repo.lock_path, exists: no, valid: no, stale: no, pid: 0, time: 0, age: 0, alive: no, token: "", owner: nothing, message: ""}
         if not files.exists(ls_repo.lock_path) then
             give back ls_base
         end
@@ -180,6 +188,10 @@ module AppGit
             set ls_base.message to "Lock payload has an invalid time."
             give back ls_base
         end
+        set ls_token to ""
+        if is_text(ls_owner.token) then
+            set ls_token to ls_owner.token
+        end
         set ls_now to floor(time_now().seconds)
         set ls_age to ls_now - ls_time
         if ls_age < 0 then
@@ -201,7 +213,7 @@ module AppGit
         if ls_alive is no then
             set ls_stale to yes
         end
-        give back {ok: yes, path: ls_repo.lock_path, exists: yes, valid: yes, stale: ls_stale, pid: ls_pid, time: ls_time, age: ls_age, alive: ls_alive, owner: ls_owner, message: ""}
+        give back {ok: yes, path: ls_repo.lock_path, exists: yes, valid: yes, stale: ls_stale, pid: ls_pid, time: ls_time, age: ls_age, alive: ls_alive, token: ls_token, owner: ls_owner, message: ""}
     end
 
     to lock_info(ls_repo)
@@ -227,23 +239,24 @@ module AppGit
                     if acl_status.valid is no then
                         set acl_reason to acl_reason + " (unreadable lock; use 'unlock' to remove it)"
                     end
-                    give back {ok: no, stale: no, message: acl_reason}
+                    give back {ok: no, stale: no, token: "", message: acl_reason}
                 end
             end
         end
-        set acl_payload to lock_payload(current_pid("/proc"))
+        set acl_token to new_lock_token(acl_repo.lock_path)
+        set acl_payload to lock_payload(current_pid("/proc"), acl_token)
         set acl_temporary to unique_temp_path(acl_repo.lock_path, "lock")
         if acl_temporary is "" then
-            give back {ok: no, stale: no, message: "Cannot choose a lock temporary path: " + acl_repo.lock_path}
+            give back {ok: no, stale: no, token: "", message: "Cannot choose a lock temporary path: " + acl_repo.lock_path}
         end
         try
             files.write(acl_temporary, json.stringify(acl_payload) + "\n")
             files.rename(acl_temporary, acl_repo.lock_path)
         catch error of Error acl_problem
             remove_if_exists(acl_temporary)
-            give back {ok: no, stale: no, message: "Cannot write lock: " + acl_problem.message}
+            give back {ok: no, stale: no, token: "", message: "Cannot write lock: " + acl_problem.message}
         end
-        give back {ok: yes, stale: (acl_status.valid is yes and acl_status.stale is yes), message: ""}
+        give back {ok: yes, stale: (acl_status.valid is yes and acl_status.stale is yes), token: acl_token, message: ""}
     end
 
     to acquire_lock(acl_repo)
@@ -252,7 +265,28 @@ module AppGit
 
     to release_lock(rll_repo)
         remove_if_exists(rll_repo.lock_path)
-        give back {ok: yes, message: ""}
+        give back {ok: yes, removed: yes, message: ""}
+    end
+
+    to release_lock_owned(rlo_repo, rlo_token)
+        if not files.exists(rlo_repo.lock_path) then
+            give back {ok: yes, removed: no, message: ""}
+        end
+        set rlo_status to lock_status(rlo_repo, 0)
+        if rlo_status.exists is no then
+            give back {ok: yes, removed: no, message: ""}
+        end
+        if rlo_status.valid is no then
+            give back {ok: no, removed: no, message: "Lock is unreadable; not releasing it automatically."}
+        end
+        if not is_text(rlo_token) or trim(rlo_token) is "" then
+            give back {ok: no, removed: no, message: "A lock token is required to release a lock safely."}
+        end
+        if rlo_status.token is not rlo_token then
+            give back {ok: no, removed: no, message: "Lock is owned by another process; refusing to release it."}
+        end
+        remove_if_exists(rlo_repo.lock_path)
+        give back {ok: yes, removed: yes, message: ""}
     end
 
     // ---- repository lifecycle ----------------------------------------------
@@ -1069,6 +1103,28 @@ module AppGit
         end
     end
 
+    to refresh_lock(rfl_repo, rfl_token)
+        set rfl_status to lock_status(rfl_repo, 0)
+        if rfl_status.exists is no then
+            give back {ok: no, token: "", time: 0, message: "No lock present."}
+        end
+        if rfl_status.valid is no then
+            give back {ok: no, token: "", time: 0, message: "Lock is unreadable."}
+        end
+        if not is_text(rfl_token) or trim(rfl_token) is "" then
+            give back {ok: no, token: "", time: 0, message: "A lock token is required to refresh a lock."}
+        end
+        if rfl_status.token is not rfl_token then
+            give back {ok: no, token: "", time: 0, message: "Lock is owned by another process; refusing to refresh it."}
+        end
+        set rfl_payload to lock_payload(rfl_status.pid, rfl_token)
+        set rfl_written to atomic_write_text(rfl_repo.lock_path, json.stringify(rfl_payload) + "\n")
+        if rfl_written.ok is no then
+            give back {ok: no, token: "", time: 0, message: rfl_written.message}
+        end
+        give back {ok: yes, token: rfl_token, time: rfl_payload.time, message: ""}
+    end
+
     to repair_repo(rep_repo)
         if not files.exists(rep_repo.objects_path) then
             give back {ok: yes, before: 0, after: 0, dropped: 0, duplicates: 0, repaired: no, message: ""}
@@ -1321,11 +1377,16 @@ module AppGit
         if not is_list(rid_parsed) then
             give back {ok: no, entries: [], message: "Index must hold a list."}
         end
+        set rid_paths to []
         for each rid_entry in rid_parsed
             set rid_checked to index_entry_valid(rid_entry)
             if rid_checked.ok is no then
                 give back {ok: no, entries: [], message: "Index has an invalid entry: " + rid_checked.message}
             end
+            if rid_entry.path is in rid_paths then
+                give back {ok: no, entries: [], message: "Index has a duplicate path: " + rid_entry.path}
+            end
+            set rid_paths to push(rid_paths, rid_entry.path)
         end
         give back {ok: yes, entries: rid_parsed, message: ""}
     end
@@ -1467,21 +1528,47 @@ module AppGit
                 if not is_directory(cko_parent) then
                     give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": directory does not exist: " + cko_parent}
                 end
+                if files.exists(cko_full) and is_directory(cko_full) then
+                    give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": a directory already exists at " + cko_full}
+                end
                 set cko_blob to read_blob(cko_repo, cko_entry.id)
                 if cko_blob.ok is no then
                     give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: cko_blob.message}
                 end
-                set cko_plan to push(cko_plan, {path: cko_entry.path, full: cko_full, content: cko_blob.content})
+                set cko_existed to no
+                set cko_previous to ""
+                if files.exists(cko_full) then
+                    set cko_existed to yes
+                    try
+                        set cko_previous to files.read(cko_full)
+                    catch error of Error cko_previous_problem
+                        give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot read existing file " + cko_full + ": " + cko_previous_problem.message}
+                    end
+                end
+                set cko_plan to push(cko_plan, {path: cko_entry.path, full: cko_full, content: cko_blob.content, existed: cko_existed, previous: cko_previous})
             end
         end
         set cko_paths to []
+        set cko_done to []
         for each cko_item in cko_plan
             try
                 files.write(cko_item.full, cko_item.content)
             catch error of Error cko_problem
-                give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: "Cannot write " + cko_item.full + ": " + cko_problem.message}
+                for each cko_undo in cko_done
+                    if cko_undo.existed is yes then
+                        try
+                            files.write(cko_undo.full, cko_undo.previous)
+                        catch error
+                            set cko_undo to cko_undo
+                        end
+                    else if files.exists(cko_undo.full) then
+                        remove_if_exists(cko_undo.full)
+                    end
+                end
+                give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot write " + cko_item.full + ": " + cko_problem.message + " (checkout rolled back)"}
             end
             set cko_paths to push(cko_paths, cko_item.path)
+            set cko_done to push(cko_done, cko_item)
         end
         write_index(cko_repo, cko_flat.entries)
         if cko_is_commit is yes then
@@ -1607,6 +1694,17 @@ module AppGit
         give back text.slice(shd_id, 0, 7)
     end
 
+    to first_line(fln_text)
+        if not is_text(fln_text) then
+            give back ""
+        end
+        set fln_index to text.index_of(fln_text, "\n")
+        if fln_index is nothing then
+            give back fln_text
+        end
+        give back text.slice(fln_text, 0, fln_index)
+    end
+
     to format_object(fob_object)
         if fob_object.type is OBJECT_BLOB then
             give back fob_object.content
@@ -1670,6 +1768,227 @@ module AppGit
         give back join(fst_lines, "\n")
     end
 
+    // ---- portable repository bundles ---------------------------------------
+
+    to read_text_or(rto_path, rto_fallback)
+        if not files.exists(rto_path) then
+            give back rto_fallback
+        end
+        try
+            give back files.read(rto_path)
+        catch error
+            give back rto_fallback
+        end
+    end
+
+    to bundle_count_objects(bco_text)
+        set bco_count to 0
+        for each bco_line in text.split(bco_text, "\n")
+            if trim(bco_line) is not "" then
+                set bco_count to bco_count + 1
+            end
+        end
+        give back bco_count
+    end
+
+    to export_bundle(exb_repo)
+        if not files.exists(exb_repo.objects_path) then
+            give back {ok: no, text: "", objects: 0, message: "Object database does not exist."}
+        end
+        set exb_objects to ""
+        try
+            set exb_objects to files.read(exb_repo.objects_path)
+        catch error of Error exb_problem
+            give back {ok: no, text: "", objects: 0, message: "Cannot read object database: " + exb_problem.message}
+        end
+        set exb_refs to read_text_or(exb_repo.refs_path, "[]")
+        set exb_head to read_text_or(exb_repo.head_path, DEFAULT_HEAD)
+        set exb_index to read_text_or(exb_repo.index_path, "[]")
+        set exb_bundle to {format: BUNDLE_FORMAT, version: BUNDLE_VERSION, objects: exb_objects, refs: exb_refs, head: exb_head, index: exb_index}
+        give back {ok: yes, text: json.stringify(exb_bundle), objects: bundle_count_objects(exb_objects), message: ""}
+    end
+
+    to validate_bundle_text(vbt_text)
+        set vbt_empty to {ok: no, bundle: nothing, ids: [], refs: [], index: [], head: "", count: 0, message: ""}
+        if not is_text(vbt_text) or trim(vbt_text) is "" then
+            set vbt_empty.message to "Bundle is empty."
+            give back vbt_empty
+        end
+        set vbt_parsed to nothing
+        try
+            set vbt_parsed to json.parse(vbt_text)
+        catch error
+            set vbt_empty.message to "Bundle is not valid JSON."
+            give back vbt_empty
+        end
+        if not is_record(vbt_parsed) then
+            set vbt_empty.message to "Bundle must be an object."
+            give back vbt_empty
+        end
+        if vbt_parsed.format is not BUNDLE_FORMAT then
+            set vbt_empty.message to "Bundle format is not " + BUNDLE_FORMAT + "."
+            give back vbt_empty
+        end
+        if not is_number(vbt_parsed.version) or floor(vbt_parsed.version) is not BUNDLE_VERSION then
+            set vbt_empty.message to "Unsupported bundle version."
+            give back vbt_empty
+        end
+        if not is_text(vbt_parsed.objects) or not is_text(vbt_parsed.refs) or not is_text(vbt_parsed.head) or not is_text(vbt_parsed.index) then
+            set vbt_empty.message to "Bundle is missing metadata text."
+            give back vbt_empty
+        end
+        set vbt_ids to []
+        for each vbt_line in text.split(vbt_parsed.objects, "\n")
+            if trim(vbt_line) is not "" then
+                set vbt_obj to parse_object_line(vbt_line)
+                if vbt_obj.ok is no then
+                    set vbt_empty.message to "Bundle has an invalid object record: " + vbt_obj.message
+                    give back vbt_empty
+                end
+                if vbt_obj.id is in vbt_ids then
+                    set vbt_empty.message to "Bundle has a duplicate object record: " + vbt_obj.id
+                    give back vbt_empty
+                end
+                set vbt_ids to push(vbt_ids, vbt_obj.id)
+            end
+        end
+        set vbt_refs to nothing
+        try
+            set vbt_refs to json.parse(vbt_parsed.refs)
+        catch error
+            set vbt_empty.message to "Bundle refs are not valid JSON."
+            give back vbt_empty
+        end
+        if not is_list(vbt_refs) then
+            set vbt_empty.message to "Bundle refs must be a list."
+            give back vbt_empty
+        end
+        set vbt_ref_names to []
+        for each vbt_ref in vbt_refs
+            if not is_record(vbt_ref) or not is_text(vbt_ref.name) or not is_text(vbt_ref.id) or trim(vbt_ref.name) is "" or trim(vbt_ref.id) is "" then
+                set vbt_empty.message to "Bundle has an invalid ref."
+                give back vbt_empty
+            end
+            if not starts_with(vbt_ref.name, "refs/") then
+                set vbt_empty.message to "Bundle ref is not under refs/: " + vbt_ref.name
+                give back vbt_empty
+            end
+            if vbt_ref.name is in vbt_ref_names then
+                set vbt_empty.message to "Bundle has a duplicate ref: " + vbt_ref.name
+                give back vbt_empty
+            end
+            set vbt_ref_names to push(vbt_ref_names, vbt_ref.name)
+            if not (vbt_ref.id is in vbt_ids) then
+                set vbt_empty.message to "Bundle ref points to a missing object: " + vbt_ref.name
+                give back vbt_empty
+            end
+        end
+        set vbt_head to trim(vbt_parsed.head)
+        if vbt_head is "" then
+            set vbt_empty.message to "Bundle HEAD is empty."
+            give back vbt_empty
+        end
+        if starts_with(vbt_head, "refs/") then
+            if not (vbt_head is in vbt_ref_names) then
+                set vbt_empty.message to "Bundle HEAD names a missing ref: " + vbt_head
+                give back vbt_empty
+            end
+        else if not (vbt_head is in vbt_ids) then
+            set vbt_empty.message to "Bundle detached HEAD points to a missing object: " + vbt_head
+            give back vbt_empty
+        end
+        set vbt_index to nothing
+        try
+            set vbt_index to json.parse(vbt_parsed.index)
+        catch error
+            set vbt_empty.message to "Bundle index is not valid JSON."
+            give back vbt_empty
+        end
+        if not is_list(vbt_index) then
+            set vbt_empty.message to "Bundle index must be a list."
+            give back vbt_empty
+        end
+        set vbt_paths to []
+        for each vbt_entry in vbt_index
+            set vbt_checked to index_entry_valid(vbt_entry)
+            if vbt_checked.ok is no then
+                set vbt_empty.message to "Bundle index has an invalid entry: " + vbt_checked.message
+                give back vbt_empty
+            end
+            if vbt_entry.path is in vbt_paths then
+                set vbt_empty.message to "Bundle index has a duplicate path: " + vbt_entry.path
+                give back vbt_empty
+            end
+            set vbt_paths to push(vbt_paths, vbt_entry.path)
+            if not (vbt_entry.id is in vbt_ids) then
+                set vbt_empty.message to "Bundle index points to a missing object: " + vbt_entry.path
+                give back vbt_empty
+            end
+        end
+        give back {ok: yes, bundle: vbt_parsed, ids: vbt_ids, refs: vbt_refs, index: vbt_index, head: vbt_head, count: length(vbt_ids), message: ""}
+    end
+
+    to restore_bundle_text(rbt_repo, rbt_text, rbt_force)
+        set rbt_checked to validate_bundle_text(rbt_text)
+        if rbt_checked.ok is no then
+            give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: rbt_checked.message}
+        end
+        set rbt_old_objects to read_text_or(rbt_repo.objects_path, "")
+        set rbt_old_refs to read_text_or(rbt_repo.refs_path, "[]")
+        set rbt_old_head to read_text_or(rbt_repo.head_path, DEFAULT_HEAD)
+        set rbt_old_index to read_text_or(rbt_repo.index_path, "[]")
+        set rbt_empty to yes
+        if trim(rbt_old_objects) is not "" then
+            set rbt_empty to no
+        end
+        set rbt_current_refs to nothing
+        try
+            set rbt_current_refs to json.parse(rbt_old_refs)
+        catch error
+            set rbt_current_refs to nothing
+        end
+        if not is_list(rbt_current_refs) or length(rbt_current_refs) > 0 then
+            set rbt_empty to no
+        end
+        if trim(rbt_old_head) is not "" and trim(rbt_old_head) is not DEFAULT_HEAD then
+            set rbt_empty to no
+        end
+        set rbt_current_index to nothing
+        try
+            set rbt_current_index to json.parse(rbt_old_index)
+        catch error
+            set rbt_current_index to nothing
+        end
+        if not is_list(rbt_current_index) or length(rbt_current_index) > 0 then
+            set rbt_empty to no
+        end
+        if rbt_empty is no and rbt_force is no then
+            give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Repository is not empty; use --force to restore over it."}
+        end
+        set rbt_writes to [
+            {path: rbt_repo.objects_path, text: rbt_checked.bundle.objects, old: rbt_old_objects},
+            {path: rbt_repo.refs_path, text: rbt_checked.bundle.refs, old: rbt_old_refs},
+            {path: rbt_repo.head_path, text: rbt_checked.bundle.head, old: rbt_old_head},
+            {path: rbt_repo.index_path, text: rbt_checked.bundle.index, old: rbt_old_index}
+        ]
+        set rbt_done to []
+        for each rbt_write in rbt_writes
+            set rbt_written to atomic_write_text(rbt_write.path, rbt_write.text)
+            if rbt_written.ok is no then
+                for each rbt_rollback in rbt_done
+                    atomic_write_text(rbt_rollback.path, rbt_rollback.old)
+                end
+                give back {ok: no, objects: 0, refs: 0, index: 0, forced: no, message: "Cannot restore bundle: " + rbt_written.message}
+            end
+            set rbt_done to push(rbt_done, rbt_write)
+        end
+        set rbt_forced to no
+        if rbt_empty is no then
+            set rbt_forced to yes
+        end
+        give back {ok: yes, objects: length(rbt_checked.ids), refs: length(rbt_checked.refs), index: length(rbt_checked.index), forced: rbt_forced, message: ""}
+    end
+
     // ---- command line helpers ----------------------------------------------
 
     to command_error(cer_message)
@@ -1685,7 +2004,7 @@ module AppGit
     end
 
     to usage(usg_placeholder)
-        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rbl [--repo DIR] [--stale-lock-age SECONDS] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p|-e] ID        Show type, size, content, or check existence\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  ls-files                         List the saved index\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID] [-n COUNT]              Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status [--porcelain]             Compare HEAD with the work tree\n  stats                            Show object database counts\n  fsck [--repair]                  Verify or repair object database integrity\n  repair                           Drop corrupt or duplicate object records\n  gc [--dry-run]                   Remove objects unreachable from refs, HEAD or index\n  lock                             Show the repository lock state\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  branch -d NAME                   Delete a branch\n  branch -m OLD NEW                Rename a branch\n  tag [NAME [ID]]                  List tags or create a lightweight tag\n  tag -d NAME                      Delete a tag\n  rev-parse [--short] [--verify] NAME\n                                   Resolve a ref, HEAD or object id\n  version                          Print the app-git version\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
+        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rbl [--repo DIR] [--stale-lock-age SECONDS] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p|-e] ID        Show type, size, content, or check existence\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] [--name-only] ID    List a tree, recursively with -r\n  ls-files                         List the saved index\n  add [-A|--all] [PATH...]         Stage work-tree files in the index\n  rm [-c|--cached] PATH...         Remove paths from the index and work tree\n  reset [PATH...]                  Reset the index from HEAD\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID] [-n COUNT] [--oneline]  Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status [--porcelain]             Compare HEAD with the work tree\n  stats | count-objects            Show object database counts\n  fsck [--repair]                  Verify or repair object database integrity\n  repair                           Drop corrupt or duplicate object records\n  gc [--dry-run]                   Remove objects unreachable from refs, HEAD or index\n  bundle PATH                      Write all metadata to a portable JSON bundle\n  restore PATH [--force]           Restore metadata from a portable bundle\n  lock                             Show the repository lock state\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  branch -d NAME                   Delete a branch\n  branch -m OLD NEW                Rename a branch\n  branch --show-current            Print the current branch name\n  tag [NAME [ID]]                  List tags or create a lightweight tag\n  tag -d NAME                      Delete a tag\n  rev-parse [--short] [--verify] [--abbrev-ref] NAME\n                                   Resolve a ref, HEAD or object id\n  version                          Print the app-git version\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
     end
 
     to cli_hash_object(cho_repo, cho_args)
@@ -1794,12 +2113,15 @@ module AppGit
 
     to cli_ls_tree(clt_repo, clt_args)
         set clt_recursive to no
+        set clt_names to no
         set clt_id to ""
         set clt_index to 0
         while clt_index < length(clt_args)
             set clt_token to clt_args[clt_index]
             if clt_token is "-r" then
                 set clt_recursive to yes
+            else if clt_token is "--name-only" or clt_token is "--name-status" then
+                set clt_names to yes
             else if starts_with(clt_token, "-") then
                 give back command_error("Unknown ls-tree option: " + clt_token)
             else if clt_id is "" then
@@ -1819,7 +2141,11 @@ module AppGit
             end
             set clt_lines to []
             for each clt_entry in clt_flat.entries
-                set clt_lines to push(clt_lines, clt_entry.mode + " " + clt_entry.type + " " + clt_entry.id + "\t" + clt_entry.path)
+                if clt_names is yes then
+                    set clt_lines to push(clt_lines, clt_entry.path)
+                else
+                    set clt_lines to push(clt_lines, clt_entry.mode + " " + clt_entry.type + " " + clt_entry.id + "\t" + clt_entry.path)
+                end
             end
             give back command_success(join(clt_lines, "\n"), no)
         end
@@ -1829,7 +2155,11 @@ module AppGit
         end
         set clt_lines to []
         for each clt_entry in clt_read.entries
-            set clt_lines to push(clt_lines, clt_entry.mode + " " + tree_kind(clt_entry.mode) + " " + clt_entry.id + "\t" + clt_entry.name)
+            if clt_names is yes then
+                set clt_lines to push(clt_lines, clt_entry.name)
+            else
+                set clt_lines to push(clt_lines, clt_entry.mode + " " + tree_kind(clt_entry.mode) + " " + clt_entry.id + "\t" + clt_entry.name)
+            end
         end
         give back command_success(join(clt_lines, "\n"), no)
     end
@@ -1968,10 +2298,14 @@ module AppGit
     to cli_log(clg_repo, clg_args)
         set clg_start to nothing
         set clg_limit to 0
+        set clg_oneline to no
         set clg_index to 0
         while clg_index < length(clg_args)
             set clg_token to clg_args[clg_index]
-            if clg_token is "-n" or clg_token is "--max-count" then
+            if clg_token is "--oneline" then
+                set clg_oneline to yes
+                set clg_index to clg_index + 1
+            else if clg_token is "-n" or clg_token is "--max-count" then
                 if clg_index + 1 >= length(clg_args) then
                     give back command_error(clg_token + " needs a count.")
                 end
@@ -2023,6 +2357,13 @@ module AppGit
         end
         if length(clg_commits) is 0 then
             give back command_success("No commits.", no)
+        end
+        if clg_oneline is yes then
+            set clg_lines to []
+            for each clg_commit in clg_commits
+                set clg_lines to push(clg_lines, short_id(clg_commit.id) + " " + first_line(clg_commit.message))
+            end
+            give back command_success(join(clg_lines, "\n"), no)
         end
         set clg_texts to []
         for each clg_commit in clg_commits
@@ -2111,6 +2452,286 @@ module AppGit
             set lsf_lines to push(lsf_lines, lsf_entry.mode + " " + lsf_entry.id + "\t" + lsf_entry.path)
         end
         give back command_success(join(lsf_lines, "\n"), no)
+    end
+
+    to index_find(ixf_entries, ixf_path)
+        for each ixf_entry in ixf_entries
+            if ixf_entry.path is ixf_path then
+                give back ixf_entry
+            end
+        end
+        give back nothing
+    end
+
+    to index_upsert(iup_entries, iup_entry)
+        set iup_result to []
+        set iup_found to no
+        for each iup_item in iup_entries
+            if iup_item.path is iup_entry.path then
+                set iup_result to push(iup_result, iup_entry)
+                set iup_found to yes
+            else
+                set iup_result to push(iup_result, iup_item)
+            end
+        end
+        if iup_found is no then
+            set iup_result to push(iup_result, iup_entry)
+        end
+        give back sort(iup_result, "path")
+    end
+
+    to index_drop(ixd_entries, ixd_path)
+        set ixd_result to []
+        for each ixd_entry in ixd_entries
+            if ixd_entry.path is not ixd_path then
+                set ixd_result to push(ixd_result, ixd_entry)
+            end
+        end
+        give back ixd_result
+    end
+
+    to cli_add(cad_repo, cad_args)
+        set cad_all to no
+        set cad_paths to []
+        set cad_end to no
+        for each cad_token in cad_args
+            if cad_end is yes then
+                set cad_paths to push(cad_paths, cad_token)
+            else if cad_token is "--" then
+                set cad_end to yes
+            else if cad_token is "-A" or cad_token is "--all" then
+                set cad_all to yes
+            else if starts_with(cad_token, "-") then
+                give back command_error("Unknown add option: " + cad_token)
+            else
+                set cad_paths to push(cad_paths, cad_token)
+            end
+        end
+        if cad_all is no and length(cad_paths) is 0 then
+            give back command_error("add needs a path or --all.")
+        end
+        set cad_existing to read_index(cad_repo)
+        if cad_existing.ok is no then
+            give back command_error(cad_existing.message)
+        end
+        set cad_entries to cad_existing.entries
+        set cad_added to 0
+        if cad_all is yes then
+            set cad_scan to scan_work_tree(cad_repo.work_tree)
+            if cad_scan.ok is no then
+                give back command_error(cad_scan.message)
+            end
+            set cad_entries to []
+            for each cad_file in cad_scan.files
+                set cad_blob to write_blob(cad_repo, cad_file.content)
+                if cad_blob.ok is no then
+                    give back command_error(cad_blob.message)
+                end
+                set cad_entries to push(cad_entries, {path: cad_file.path, id: cad_blob.id, mode: cad_file.mode})
+                set cad_added to cad_added + 1
+            end
+        else
+            for each cad_path in cad_paths
+                set cad_parts to path_parts(cad_path)
+                if cad_parts.ok is no then
+                    give back command_error(cad_parts.message)
+                end
+                set cad_full to join_path(cad_repo.work_tree, cad_path)
+                if not files.exists(cad_full) then
+                    give back command_error("Path does not exist: " + cad_path)
+                end
+                if is_directory(cad_full) then
+                    give back command_error("Path is a directory: " + cad_path)
+                end
+                set cad_content to ""
+                try
+                    set cad_content to files.read(cad_full)
+                catch error of Error cad_problem
+                    give back command_error("Cannot read " + cad_path + ": " + cad_problem.message)
+                end
+                set cad_blob to write_blob(cad_repo, cad_content)
+                if cad_blob.ok is no then
+                    give back command_error(cad_blob.message)
+                end
+                set cad_entries to index_upsert(cad_entries, {path: cad_path, id: cad_blob.id, mode: MODE_FILE})
+                set cad_added to cad_added + 1
+            end
+        end
+        set cad_saved to write_index(cad_repo, sort(cad_entries, "path"))
+        if cad_saved.ok is no then
+            give back command_error(cad_saved.message)
+        end
+        give back command_success("Added " + to_text(cad_added) + " file(s).", yes)
+    end
+
+    to cli_rm(crm_repo, crm_args)
+        set crm_cached to no
+        set crm_paths to []
+        set crm_end to no
+        for each crm_token in crm_args
+            if crm_end is yes then
+                set crm_paths to push(crm_paths, crm_token)
+            else if crm_token is "--" then
+                set crm_end to yes
+            else if crm_token is "-c" or crm_token is "--cached" then
+                set crm_cached to yes
+            else if starts_with(crm_token, "-") then
+                give back command_error("Unknown rm option: " + crm_token)
+            else
+                set crm_paths to push(crm_paths, crm_token)
+            end
+        end
+        if length(crm_paths) is 0 then
+            give back command_error("rm needs at least one path.")
+        end
+        set crm_existing to read_index(crm_repo)
+        if crm_existing.ok is no then
+            give back command_error(crm_existing.message)
+        end
+        set crm_entries to crm_existing.entries
+        for each crm_path in crm_paths
+            set crm_parts to path_parts(crm_path)
+            if crm_parts.ok is no then
+                give back command_error(crm_parts.message)
+            end
+            if index_find(crm_entries, crm_path) is nothing then
+                give back command_error("Path is not in the index: " + crm_path)
+            end
+        end
+        for each crm_path in crm_paths
+            if crm_cached is no then
+                set crm_full to join_path(crm_repo.work_tree, crm_path)
+                if files.exists(crm_full) then
+                    if is_directory(crm_full) then
+                        give back command_error("Path is a directory: " + crm_path)
+                    end
+                    try
+                        files.delete(crm_full)
+                    catch error of Error crm_problem
+                        give back command_error("Cannot remove " + crm_path + ": " + crm_problem.message)
+                    end
+                end
+            end
+            set crm_entries to index_drop(crm_entries, crm_path)
+        end
+        set crm_saved to write_index(crm_repo, sort(crm_entries, "path"))
+        if crm_saved.ok is no then
+            give back command_error(crm_saved.message)
+        end
+        if crm_cached is yes then
+            give back command_success("Removed " + to_text(length(crm_paths)) + " path(s) from the index.", yes)
+        end
+        give back command_success("Removed " + to_text(length(crm_paths)) + " path(s).", yes)
+    end
+
+    to cli_reset(csr_repo, csr_args)
+        set csr_paths to []
+        set csr_end to no
+        for each csr_token in csr_args
+            if csr_end is yes then
+                set csr_paths to push(csr_paths, csr_token)
+            else if csr_token is "--" then
+                set csr_end to yes
+            else if starts_with(csr_token, "-") then
+                give back command_error("Unknown reset option: " + csr_token)
+            else
+                set csr_paths to push(csr_paths, csr_token)
+            end
+        end
+        set csr_existing to read_index(csr_repo)
+        if csr_existing.ok is no then
+            give back command_error(csr_existing.message)
+        end
+        set csr_entries to csr_existing.entries
+        set csr_head to head_commit(csr_repo)
+        if csr_head.ok is no then
+            give back command_error(csr_head.message)
+        end
+        set csr_base to []
+        if csr_head.id is not nothing then
+            set csr_commit to read_commit(csr_repo, csr_head.id)
+            if csr_commit.ok is no then
+                give back command_error(csr_commit.message)
+            end
+            set csr_flat to flatten_tree(csr_repo, csr_commit.commit.tree)
+            if csr_flat.ok is no then
+                give back command_error(csr_flat.message)
+            end
+            set csr_base to csr_flat.entries
+        end
+        if length(csr_paths) is 0 then
+            set csr_entries to csr_base
+        else
+            for each csr_path in csr_paths
+                set csr_parts to path_parts(csr_path)
+                if csr_parts.ok is no then
+                    give back command_error(csr_parts.message)
+                end
+                set csr_base_entry to find_entry_by_path(csr_base, csr_path)
+                if csr_base_entry is nothing then
+                    set csr_entries to index_drop(csr_entries, csr_path)
+                else
+                    set csr_entries to index_upsert(csr_entries, {path: csr_path, id: csr_base_entry.id, mode: csr_base_entry.mode})
+                end
+            end
+        end
+        set csr_saved to write_index(csr_repo, sort(csr_entries, "path"))
+        if csr_saved.ok is no then
+            give back command_error(csr_saved.message)
+        end
+        give back command_success("Reset index to " + to_text(length(csr_entries)) + " entry(ies).", yes)
+    end
+
+    to cli_bundle(cbu_repo, cbu_args)
+        if length(cbu_args) is not 1 then
+            give back command_error("bundle needs one output path.")
+        end
+        if starts_with(cbu_args[0], "-") then
+            give back command_error("Unknown bundle option: " + cbu_args[0])
+        end
+        set cbu_export to export_bundle(cbu_repo)
+        if cbu_export.ok is no then
+            give back command_error(cbu_export.message)
+        end
+        set cbu_written to atomic_write_text(cbu_args[0], cbu_export.text)
+        if cbu_written.ok is no then
+            give back command_error(cbu_written.message)
+        end
+        give back command_success("Wrote bundle with " + to_text(cbu_export.objects) + " object(s) to " + cbu_args[0] + ".", no)
+    end
+
+    to cli_restore(crr_repo, crr_args)
+        set crr_force to no
+        set crr_path to ""
+        for each crr_token in crr_args
+            if crr_token is "--force" or crr_token is "-f" then
+                set crr_force to yes
+            else if starts_with(crr_token, "-") then
+                give back command_error("Unknown restore option: " + crr_token)
+            else if crr_path is "" then
+                set crr_path to crr_token
+            else
+                give back command_error("restore accepts one bundle path.")
+            end
+        end
+        if crr_path is "" then
+            give back command_error("restore needs a bundle path.")
+        end
+        set crr_text to ""
+        try
+            set crr_text to files.read(crr_path)
+        catch error of Error crr_problem
+            give back command_error("Cannot read " + crr_path + ": " + crr_problem.message)
+        end
+        set crr_result to restore_bundle_text(crr_repo, crr_text, crr_force)
+        if crr_result.ok is no then
+            give back command_error(crr_result.message)
+        end
+        set crr_suffix to ""
+        if crr_result.forced is yes then
+            set crr_suffix to " (forced)"
+        end
+        give back command_success("Restored " + to_text(crr_result.objects) + " object(s), " + to_text(crr_result.refs) + " ref(s) and " + to_text(crr_result.index) + " index entry(ies) from " + crr_path + crr_suffix + ".", yes)
     end
 
     to cli_stats(css_repo, css_args)
@@ -2435,6 +3056,7 @@ module AppGit
             set clk_lines to push(clk_lines, "pid: " + to_text(clk_status.pid))
             set clk_lines to push(clk_lines, "age: " + to_text(clk_status.age))
             set clk_lines to push(clk_lines, "alive: " + to_text(clk_status.alive))
+            set clk_lines to push(clk_lines, "token: " + clk_status.token)
         end
         give back command_success(join(clk_lines, "\n"), no)
     end
@@ -2509,6 +3131,20 @@ module AppGit
         else if cbr_args[0] is "--list" or cbr_args[0] is "-l" then
             set cbr_mode to "list"
             set cbr_offset to 1
+        else if cbr_args[0] is "--show-current" or cbr_args[0] is "--current" then
+            set cbr_mode to "current"
+            set cbr_offset to 1
+        end
+        if cbr_mode is "current" then
+            if length(cbr_args) is not 1 then
+                give back command_error("branch --show-current accepts no names.")
+            end
+            set cbr_target to head_ref(cbr_repo)
+            set cbr_branch_prefix to "refs/heads/"
+            if starts_with(cbr_target, cbr_branch_prefix) then
+                give back command_success(text.slice(cbr_target, length(cbr_branch_prefix), length(cbr_target) - length(cbr_branch_prefix)), no)
+            end
+            give back command_success("", no)
         end
         if cbr_mode is "list" then
             if length(cbr_args) is not 1 then
@@ -2621,11 +3257,14 @@ module AppGit
         set crp_name to ""
         set crp_short to no
         set crp_verify to no
+        set crp_abbrev to no
         for each crp_token in crp_args
             if crp_token is "--short" then
                 set crp_short to yes
             else if crp_token is "--verify" then
                 set crp_verify to yes
+            else if crp_token is "--abbrev-ref" then
+                set crp_abbrev to yes
             else if starts_with(crp_token, "-") then
                 give back command_error("Unknown rev-parse option: " + crp_token)
             else if crp_name is "" then
@@ -2648,6 +3287,20 @@ module AppGit
             if not object_exists(crp_repo, crp_resolved.id) then
                 give back command_error("Object not found: " + crp_resolved.id)
             end
+        end
+        if crp_abbrev is yes then
+            set crp_branch_prefix to "refs/heads/"
+            if starts_with(crp_resolved.name, crp_branch_prefix) then
+                give back command_success(text.slice(crp_resolved.name, length(crp_branch_prefix), length(crp_resolved.name) - length(crp_branch_prefix)), no)
+            end
+            if crp_name is "HEAD" then
+                set crp_head_target to head_ref(crp_repo)
+                if starts_with(crp_head_target, crp_branch_prefix) then
+                    give back command_success(text.slice(crp_head_target, length(crp_branch_prefix), length(crp_head_target) - length(crp_branch_prefix)), no)
+                end
+                give back command_success("HEAD", no)
+            end
+            give back command_success(crp_resolved.name, no)
         end
         if crp_short is yes then
             give back command_success(short_id(crp_resolved.id), no)
@@ -2804,13 +3457,16 @@ module AppGit
         if rcm_command is "write-tree" or rcm_command is "commit-tree" or rcm_command is "commit" or rcm_command is "checkout" or rcm_command is "branch" then
             if rcm_command is "branch" then
                 if length(rcm_rest) > 0 then
-                    if rcm_rest[0] is not "-l" and rcm_rest[0] is not "--list" then
+                    if rcm_rest[0] is not "-l" and rcm_rest[0] is not "--list" and rcm_rest[0] is not "--show-current" and rcm_rest[0] is not "--current" then
                         set rcm_mutating to yes
                     end
                 end
             else
                 set rcm_mutating to yes
             end
+        end
+        if rcm_command is "add" or rcm_command is "rm" or rcm_command is "reset" or rcm_command is "restore" then
+            set rcm_mutating to yes
         end
         if rcm_command is "repair" or rcm_command is "recover" then
             set rcm_mutating to yes
@@ -2833,11 +3489,13 @@ module AppGit
         if rcm_command is "unlock" then
             set rcm_mutating to no
         end
+        set rcm_lock_token to ""
         if rcm_mutating is yes then
             set rcm_lock to acquire_lock_aged(rcm_repo, rcm_stale_age)
             if rcm_lock.ok is no then
                 give back command_error(rcm_lock.message)
             end
+            set rcm_lock_token to rcm_lock.token
         end
         set rcm_result to nothing
         if rcm_command is "hash-object" then
@@ -2850,6 +3508,12 @@ module AppGit
             set rcm_result to cli_ls_tree(rcm_repo, rcm_rest)
         else if rcm_command is "ls-files" or rcm_command is "index" then
             set rcm_result to cli_ls_files(rcm_repo, rcm_rest)
+        else if rcm_command is "add" then
+            set rcm_result to cli_add(rcm_repo, rcm_rest)
+        else if rcm_command is "rm" then
+            set rcm_result to cli_rm(rcm_repo, rcm_rest)
+        else if rcm_command is "reset" then
+            set rcm_result to cli_reset(rcm_repo, rcm_rest)
         else if rcm_command is "commit-tree" then
             set rcm_result to cli_commit_tree(rcm_repo, rcm_rest)
         else if rcm_command is "commit" then
@@ -2860,8 +3524,12 @@ module AppGit
             set rcm_result to cli_checkout(rcm_repo, rcm_rest)
         else if rcm_command is "status" then
             set rcm_result to cli_status(rcm_repo, rcm_rest)
-        else if rcm_command is "stats" then
+        else if rcm_command is "stats" or rcm_command is "count-objects" then
             set rcm_result to cli_stats(rcm_repo, rcm_rest)
+        else if rcm_command is "bundle" or rcm_command is "export" then
+            set rcm_result to cli_bundle(rcm_repo, rcm_rest)
+        else if rcm_command is "restore" then
+            set rcm_result to cli_restore(rcm_repo, rcm_rest)
         else if rcm_command is "fsck" or rcm_command is "verify" then
             set rcm_result to cli_verify(rcm_repo, rcm_rest)
         else if rcm_command is "repair" or rcm_command is "recover" then
@@ -2891,7 +3559,7 @@ module AppGit
             set rcm_result to command_error("Unknown command '" + rcm_command + "'. Try 'help'.")
         end
         if rcm_mutating is yes then
-            release_lock(rcm_repo)
+            release_lock_owned(rcm_repo, rcm_lock_token)
         end
         give back rcm_result
     end

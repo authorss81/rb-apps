@@ -1,0 +1,308 @@
+// Slice 3 hardening: lock ownership tokens, lease refresh, portable
+// bundles, transactional restore, index staging, and richer CLI coverage.
+test "lock tokens are returned persisted and required for safe release"
+    import AppGit
+    set root to "tests/.app_git_s3_lock_token"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set acquired to AppGit.acquire_lock(repo)
+    expect acquired.ok to be yes
+    expect length(acquired.token) > 0 to be yes
+    set status to AppGit.lock_status(repo, 0)
+    expect status.ok to be yes
+    expect status.valid to be yes
+    expect status.token to be acquired.token
+    set reopened to AppGit.open_repo(root).repo
+    expect AppGit.lock_status(reopened, 0).token to be acquired.token
+    set refreshed to AppGit.refresh_lock(reopened, acquired.token)
+    expect refreshed.ok to be yes
+    expect refreshed.token to be acquired.token
+    set blocked to AppGit.acquire_lock(repo)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    set wrong to AppGit.release_lock_owned(repo, "not-the-owner-token")
+    expect wrong.ok to be no
+    expect wrong.removed to be no
+    expect files.exists(repo.lock_path) to be yes
+    set foreign to AppGit.refresh_lock(repo, "not-the-owner-token")
+    expect foreign.ok to be no
+    expect contains(foreign.message, "another process") to be yes
+    set released to AppGit.release_lock_owned(reopened, acquired.token)
+    expect released.ok to be yes
+    expect released.removed to be yes
+    expect files.exists(repo.lock_path) to be no
+    set again to AppGit.release_lock_owned(repo, acquired.token)
+    expect again.ok to be yes
+    expect again.removed to be no
+    set missing to AppGit.refresh_lock(repo, acquired.token)
+    expect missing.ok to be no
+    expect contains(missing.message, "No lock") to be yes
+    AppGit.remove_repo(root)
+end
+test "a reclaimed lock is not deleted by its previous owner"
+    import AppGit
+    set root to "tests/.app_git_s3_lock_reclaim"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.acquire_lock(repo)
+    expect first.ok to be yes
+    // Simulate another process reclaiming the lease with its own token.
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds), app: "app-git", version: "test", token: "second-owner"}) + "\n")
+    set stale_release to AppGit.release_lock_owned(repo, first.token)
+    expect stale_release.ok to be no
+    expect stale_release.removed to be no
+    expect files.exists(repo.lock_path) to be yes
+    set current to AppGit.lock_status(repo, 0)
+    expect current.token to be "second-owner"
+    expect AppGit.refresh_lock(repo, "second-owner").ok to be yes
+    expect AppGit.release_lock_owned(repo, "second-owner").removed to be yes
+    AppGit.remove_repo(root)
+end
+test "bundle export and restore round-trip objects refs head and index"
+    import AppGit
+    set source_root to "tests/.app_git_s3_bundle_source"
+    set target_root to "tests/.app_git_s3_bundle_target"
+    set bundle_path to "tests/.app_git_s3_bundle.json"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    if files.exists(bundle_path) then
+        files.delete(bundle_path)
+    end
+    set source to AppGit.init(source_root).repo
+    set built to AppGit.write_tree_from_files(source, [{path: "a.txt", content: "alpha\n"}, {path: "dir/b.txt", content: "beta\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(source, built.id, [], "Ada <ada@example.test>", "bundle base", 100).id
+    expect AppGit.update_head(source, commit).ok to be yes
+    expect AppGit.ref_set(source, "refs/heads/feature", commit).ok to be yes
+    expect AppGit.ref_set(source, "refs/tags/v1", commit).ok to be yes
+    set flat to AppGit.flatten_tree(source, built.id)
+    expect AppGit.write_index(source, flat.entries).ok to be yes
+    set exported to AppGit.export_bundle(source)
+    expect exported.ok to be yes
+    expect exported.objects >= 5 to be yes
+    set bundled to AppGit.run_command(source_root, ["bundle", bundle_path])
+    expect bundled.ok to be yes
+    expect contains(bundled.output, "Wrote bundle") to be yes
+    expect files.exists(bundle_path) to be yes
+    set target to AppGit.init(target_root).repo
+    set restored to AppGit.restore_bundle_text(target, files.read(bundle_path), no)
+    expect restored.ok to be yes
+    expect restored.objects to be exported.objects
+    expect restored.refs to be 3
+    expect restored.index to be 2
+    expect restored.forced to be no
+    expect AppGit.head_commit(target).id to be commit
+    expect AppGit.resolve_ref(target, "feature").id to be commit
+    expect AppGit.resolve_ref(target, "v1").id to be commit
+    expect AppGit.read_blob(target, built.blobs[0].id).content to be "alpha\n"
+    expect length(AppGit.read_index(target).entries) to be 2
+    expect AppGit.verify_repo(target).ok to be yes
+    set blocked to AppGit.run_command(target_root, ["restore", bundle_path])
+    expect blocked.ok to be no
+    expect contains(blocked.message, "not empty") to be yes
+    set forced to AppGit.run_command(target_root, ["restore", bundle_path, "--force"])
+    expect forced.ok to be yes
+    expect contains(forced.output, "Restored") to be yes
+    expect contains(forced.output, "forced") to be yes
+    expect AppGit.head_commit(target).id to be commit
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    if files.exists(bundle_path) then
+        files.delete(bundle_path)
+    end
+end
+test "corrupt bundles are rejected without changing repository metadata"
+    import AppGit
+    set source_root to "tests/.app_git_s3_bundle_bad_source"
+    set target_root to "tests/.app_git_s3_bundle_bad_target"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    set source to AppGit.init(source_root).repo
+    set built to AppGit.write_tree_from_files(source, [{path: "ok.txt", content: "ok"}])
+    set commit to AppGit.write_commit(source, built.id, [], "Ada", "bundle", 1).id
+    set objects_raw to files.read(source.objects_path)
+    set target to AppGit.init(target_root).repo
+    set keep_built to AppGit.write_tree_from_files(target, [{path: "keep.txt", content: "keep"}])
+    set keep_commit to AppGit.write_commit(target, keep_built.id, [], "Ada", "keep", 1).id
+    expect AppGit.update_head(target, keep_commit).ok to be yes
+    set before_objects to files.read(target.objects_path)
+    set before_head to AppGit.head_commit(target).id
+    set bad_json to AppGit.restore_bundle_text(target, "not json", yes)
+    expect bad_json.ok to be no
+    expect contains(bad_json.message, "not valid JSON") to be yes
+    set bad_format to AppGit.restore_bundle_text(target, json.stringify({format: "other", version: 1, objects: objects_raw, refs: "[]", head: commit, index: "[]"}), yes)
+    expect bad_format.ok to be no
+    expect contains(bad_format.message, "format") to be yes
+    set bad_object to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: "torn record\n", refs: "[]", head: commit, index: "[]"}), yes)
+    expect bad_object.ok to be no
+    expect contains(bad_object.message, "invalid object") to be yes
+    set missing_ref to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: json.stringify([{name: "refs/heads/main", id: "deadbeef"}]), head: "refs/heads/main", index: "[]"}), yes)
+    expect missing_ref.ok to be no
+    expect contains(missing_ref.message, "missing object") to be yes
+    set missing_head to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: "[]", head: "refs/heads/missing", index: "[]"}), yes)
+    expect missing_head.ok to be no
+    expect contains(missing_head.message, "HEAD") to be yes
+    set missing_index to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: "[]", head: commit, index: json.stringify([{path: "x.txt", id: "deadbeef", mode: "100644"}])}), yes)
+    expect missing_index.ok to be no
+    expect contains(missing_index.message, "missing object") to be yes
+    expect files.read(target.objects_path) to be before_objects
+    expect AppGit.head_commit(target).id to be before_head
+    expect AppGit.verify_repo(target).ok to be yes
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end
+test "add rm and reset keep the saved index consistent"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    for each name in ["add-a.txt", "add-b.txt", "add-c.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/add-a.txt", "alpha\n")
+    files.write(root + "/add-b.txt", "beta\n")
+    set added to AppGit.run_command(root, ["add", "add-a.txt", "add-b.txt"])
+    expect added.ok to be yes
+    expect contains(added.output, "Added 2") to be yes
+    set repo to AppGit.open_repo(root).repo
+    set listing to AppGit.run_command(root, ["ls-files"])
+    expect contains(listing.output, "add-a.txt") to be yes
+    expect contains(listing.output, "add-b.txt") to be yes
+    expect length(AppGit.read_index(repo).entries) to be 2
+    files.write(root + "/add-a.txt", "alpha two\n")
+    expect AppGit.run_command(root, ["add", "add-a.txt"]).ok to be yes
+    expect length(AppGit.read_index(repo).entries) to be 2
+    set changed_id to AppGit.index_find(AppGit.read_index(repo).entries, "add-a.txt").id
+    expect changed_id is not AppGit.object_id({type: "blob", content: "alpha\n"}) to be yes
+    expect AppGit.run_command(root, ["add", "missing.txt"]).ok to be no
+    expect AppGit.run_command(root, ["add", "../escape"]).ok to be no
+    expect AppGit.run_command(root, ["add"]).ok to be no
+    expect AppGit.run_command(root, ["add", "--bad"]).ok to be no
+    expect AppGit.run_command(root, ["add", "--all"]).ok to be yes
+    expect length(AppGit.read_index(repo).entries) to be 2
+    expect AppGit.run_command(root, ["commit", "-m", "index base", "--time", "10"]).ok to be yes
+    set committed_id to AppGit.object_id({type: "blob", content: "alpha two\n"})
+    files.write(root + "/add-a.txt", "alpha three\n")
+    expect AppGit.run_command(root, ["add", "add-a.txt"]).ok to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "add-a.txt").id is not committed_id to be yes
+    expect AppGit.run_command(root, ["reset", "add-a.txt"]).ok to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "add-a.txt").id to be committed_id
+    expect AppGit.run_command(root, ["rm", "--cached", "add-a.txt"]).ok to be yes
+    expect files.exists(root + "/add-a.txt") to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "add-a.txt") to be nothing
+    expect AppGit.run_command(root, ["rm", "add-b.txt"]).ok to be yes
+    expect files.exists(root + "/add-b.txt") to be no
+    expect AppGit.run_command(root, ["rm", "add-b.txt"]).ok to be no
+    expect AppGit.run_command(root, ["rm", "missing.txt"]).ok to be no
+    expect AppGit.run_command(root, ["rm", "--bad", "add-a.txt"]).ok to be no
+    expect AppGit.run_command(root, ["reset"]).ok to be yes
+    expect length(AppGit.read_index(repo).entries) to be 2
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "add-a.txt").id to be committed_id
+    files.write(root + "/add-b.txt", "beta\n")
+    files.write(root + "/add-c.txt", "gamma\n")
+    set all_again to AppGit.run_command(root, ["add", "-A"])
+    expect all_again.ok to be yes
+    expect contains(all_again.output, "Added 3") to be yes
+    expect AppGit.run_command(root, ["reset", "--bad"]).ok to be no
+    expect AppGit.verify_repo(repo).ok to be yes
+    for each name in ["add-a.txt", "add-b.txt", "add-c.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+test "CLI log oneline branch current name-only and count-objects compose"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/cli-slice3.txt") then
+        files.delete(root + "/cli-slice3.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/cli-slice3.txt", "one\n")
+    expect AppGit.run_command(root, ["commit", "-m", "first line\nsecond line", "--time", "1"]).ok to be yes
+    files.write(root + "/cli-slice3.txt", "two\n")
+    expect AppGit.run_command(root, ["commit", "-m", "second commit", "--time", "2"]).ok to be yes
+    set oneline to AppGit.run_command(root, ["log", "--oneline"])
+    expect oneline.ok to be yes
+    expect contains(oneline.output, "second commit") to be yes
+    expect contains(oneline.output, "first line") to be yes
+    expect contains(oneline.output, "second line") to be no
+    set current to AppGit.run_command(root, ["branch", "--show-current"])
+    expect current.ok to be yes
+    expect current.output to be "main"
+    expect AppGit.run_command(root, ["branch", "--show-current", "extra"]).ok to be no
+    set abbrev to AppGit.run_command(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    expect abbrev.ok to be yes
+    expect abbrev.output to be "main"
+    expect AppGit.run_command(root, ["rev-parse", "--abbrev-ref", "refs/heads/main"]).output to be "main"
+    set repo to AppGit.open_repo(root).repo
+    set head_id to AppGit.head_commit(repo).id
+    set tree_id to AppGit.read_commit(repo, head_id).commit.tree
+    set names to AppGit.run_command(root, ["ls-tree", "--name-only", tree_id])
+    expect names.ok to be yes
+    expect contains(names.output, "cli-slice3.txt") to be yes
+    expect contains(names.output, "100644") to be no
+    set recursive to AppGit.run_command(root, ["ls-tree", "-r", "--name-only", tree_id])
+    expect contains(recursive.output, "cli-slice3.txt") to be yes
+    set counted to AppGit.run_command(root, ["count-objects"])
+    expect counted.ok to be yes
+    expect contains(counted.output, "objects:") to be yes
+    expect AppGit.run_command(root, ["count-objects", "extra"]).ok to be no
+    if files.exists(root + "/cli-slice3.txt") then
+        files.delete(root + "/cli-slice3.txt")
+    end
+    AppGit.remove_repo(root)
+end
+test "checkout refuses directory collisions before writing any file"
+    import AppGit
+    set root to "tests/.app_git_s3_checkout_guard"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    if files.exists(target + "/guard.txt") then
+        files.delete(target + "/guard.txt")
+    end
+    set repo to AppGit.init(root).repo
+    set first to AppGit.write_blob(repo, "first").id
+    set collision to AppGit.write_blob(repo, "collision").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "guard.txt", id: first}, {mode: "100644", name: "nested", id: collision}])
+    expect tree.ok to be yes
+    set result to AppGit.checkout(repo, tree.id, target)
+    expect result.ok to be no
+    expect contains(result.message, "directory already exists") to be yes
+    expect files.exists(target + "/guard.txt") to be no
+    AppGit.remove_repo(root)
+end
+test "CLI staging bundle and restore reject malformed invocations"
+    import AppGit
+    set root to "tests/.app_git_s3_cli_guards"
+    set missing_bundle to "tests/.app_git_s3_missing_bundle.json"
+    AppGit.remove_repo(root)
+    if files.exists(missing_bundle) then
+        files.delete(missing_bundle)
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["add"]).ok to be no
+    expect AppGit.run_command(root, ["rm"]).ok to be no
+    expect AppGit.run_command(root, ["reset", "--bad"]).ok to be no
+    expect AppGit.run_command(root, ["bundle"]).ok to be no
+    expect AppGit.run_command(root, ["bundle", "a", "b"]).ok to be no
+    expect AppGit.run_command(root, ["bundle", "--bad"]).ok to be no
+    expect AppGit.run_command(root, ["restore"]).ok to be no
+    expect AppGit.run_command(root, ["restore", missing_bundle]).ok to be no
+    expect AppGit.run_command(root, ["restore", "--bad", missing_bundle]).ok to be no
+    expect AppGit.run_command(root, ["restore", missing_bundle, "--force", "extra"]).ok to be no
+    set bundle_path to "tests/.app_git_s3_cli_guard_bundle.json"
+    expect AppGit.run_command(root, ["bundle", bundle_path]).ok to be yes
+    files.write(bundle_path, "not a bundle")
+    set corrupt to AppGit.run_command(root, ["restore", bundle_path, "--force"])
+    expect corrupt.ok to be no
+    expect contains(corrupt.message, "not valid JSON") to be yes
+    if files.exists(bundle_path) then
+        files.delete(bundle_path)
+    end
+    AppGit.remove_repo(root)
+end

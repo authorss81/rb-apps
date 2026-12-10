@@ -36,11 +36,25 @@ Redblue does not expose SHA-1 or zlib compression.
   object-id resolution.
 - Branch creation and renaming reject duplicate names, same-name renames are
   safe no-ops, and the current branch cannot be deleted.
-- A repository lock with a JSON owner record, stale-lease detection, dead-owner
-  recovery, and `--stale-lock-age` automatic reclaim. All mutating commands,
-  including `repair` and `fsck --repair`, honour the lock; read-only commands
-  such as `branch --list`, `tag --list`, and plain `fsck` stay lock-free.
-- A line-oriented CLI for scripting and manual inspection.
+- A repository lock with a JSON owner record, per-acquisition owner tokens,
+  stale-lease detection, dead-owner recovery, lease refresh, safe release, and
+  `--stale-lock-age` automatic reclaim. All mutating commands, including
+  `repair` and `fsck --repair`, honour the lock; read-only commands such as
+  `branch --list`, `tag --list`, and plain `fsck` stay lock-free. A process can
+  only release or refresh the exact lease it acquired, so a reclaiming writer is
+  never unlocked by the previous owner.
+- Portable JSON bundles (`bundle`/`restore`) that capture objects, refs, HEAD,
+  and the index. Restore validates every object, ref, HEAD, and index entry
+  before writing, refuses non-empty repositories unless `--force` is used, and
+  rolls back already-written metadata if a later write fails.
+- Index staging with `add`, `rm`, and `reset`, including `add --all` work-tree
+  reconciliation and `rm --cached` index-only removal.
+- Transactional checkout: every target is validated before writing, directory
+  collisions are rejected up front, and a write failure restores overwritten
+  files and removes newly created ones.
+- A line-oriented CLI for scripting and manual inspection, including
+  `log --oneline`, `branch --show-current`, `ls-tree --name-only`,
+  `rev-parse --abbrev-ref`, and `count-objects`.
 
 ## Layout
 
@@ -55,6 +69,9 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_slice2_test.rbl` - deep integrity, duplicate detection,
   garbage collection, dead lock recovery, tags, checkout preflight, branch/tag
   name guards, and further CLI edge-case tests.
+- `tests/app-git_slice3_test.rbl` - lock tokens and lease refresh, bundle
+  export/restore validation and rollback, index staging, checkout collision
+  preflight, and the expanded CLI surface.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
@@ -73,6 +90,9 @@ rb run src/app-git.rbl log -n 5
 rb run src/app-git.rbl status --porcelain
 rb run src/app-git.rbl repair
 rb run src/app-git.rbl checkout <commit-id> --target /tmp/checkout
+rb run src/app-git.rbl add --all
+rb run src/app-git.rbl bundle /tmp/repo.bundle.json
+rb run src/app-git.rbl restore /tmp/repo.bundle.json --force
 ```
 
 Use `--repo DIR` (or `--repo=DIR`) or `-C DIR` before the command to choose the
@@ -93,26 +113,32 @@ has no directory-creation API.
 | `hash-object [-w] [--text TEXT] FILE` | Hash a file or literal text as a blob, optionally storing it. |
 | `cat-file [-t\|-s\|-p\|-e] ID` | Show an object's type, size, or formatted content, or check that it exists. |
 | `write-tree [--entry MODE NAME ID]...` | Build and store a tree from entries. |
-| `ls-tree [-r] ID` | List a tree, recursively with `-r`. |
+| `ls-tree [-r] [--name-only] ID` | List a tree, recursively with `-r`, or only its names. |
 | `ls-files` | List the saved index. |
+| `add [-A\|--all] [PATH...]` | Stage work-tree files in the index. |
+| `rm [-c\|--cached] PATH...` | Remove paths from the index and optionally the work tree. |
+| `reset [PATH...]` | Reset the index from HEAD, or just the named paths. |
 | `commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]` | Create a commit without moving HEAD. |
 | `commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]` | Commit the work tree and move HEAD. |
-| `log [ID] [-n COUNT]` | Show first-parent history from HEAD or `ID`, optionally limited. |
+| `log [ID] [-n COUNT] [--oneline]` | Show first-parent history from HEAD or `ID`, optionally limited or summarized. |
 | `checkout ID [--target DIR]` | Write a commit or tree into an existing directory. |
 | `status [--porcelain]` | Compare HEAD with the work tree. |
-| `stats` | Show object database counts. |
+| `stats`, `count-objects` | Show object database counts. |
 | `fsck [--repair]` | Verify integrity, or repair torn/duplicate object records first. |
 | `repair` | Drop corrupt and duplicate object records while keeping valid objects. |
 | `gc [--dry-run]` | Remove objects unreachable from refs, HEAD, and the index. |
-| `lock` | Show the lock path, owner pid, age, validity, and staleness. |
+| `bundle PATH` | Write objects, refs, HEAD, and index to a portable JSON bundle. |
+| `restore PATH [--force]` | Validate and restore a portable bundle into the repository. |
+| `lock` | Show the lock path, owner pid, token, age, validity, and staleness. |
 | `unlock` | Remove a stale repository lock file. |
 | `refs` | List refs and HEAD. |
 | `branch [NAME]` | List branches or create one at HEAD. |
 | `branch -d NAME` | Delete a branch (the current branch is protected). |
 | `branch -m OLD NEW` | Rename a branch and retarget HEAD when it named the old branch. |
+| `branch --show-current` | Print the current branch name, or nothing when detached. |
 | `tag [NAME [ID]]` | List tags or create a lightweight tag at HEAD or `ID`. |
 | `tag -d NAME` | Delete a tag. |
-| `rev-parse [--short] [--verify] NAME` | Resolve a ref, branch, HEAD, or object id. |
+| `rev-parse [--short] [--verify] [--abbrev-ref] NAME` | Resolve a ref, branch, HEAD, or object id. |
 | `version` | Print the app-git version. |
 | `help` | Show usage. |
 
@@ -167,8 +193,11 @@ Important functions:
 | `verify_repo(repo)` | Deep integrity check of objects, references, refs, HEAD, and index. |
 | `collect_reachable(repo)` | Walk refs, HEAD, and index to find every reachable object id. |
 | `gc_repo(repo, dry_run)` | Remove unreachable objects, or report them when `dry_run` is `yes`. |
-| `lock_status(repo, stale_age)`, `lock_info(repo)` | Inspect the lock owner, age, validity, and staleness. |
-| `acquire_lock(repo)`, `acquire_lock_aged(repo, stale_age)` | Acquire the cooperative lock, optionally reclaiming an aged lease. |
+| `lock_status(repo, stale_age)`, `lock_info(repo)` | Inspect the lock owner, token, age, validity, and staleness. |
+| `acquire_lock(repo)`, `acquire_lock_aged(repo, stale_age)` | Acquire the cooperative lock, optionally reclaiming an aged lease. Returns the lease `token`. |
+| `release_lock_owned(repo, token)`, `refresh_lock(repo, token)` | Safely release or refresh only the exact lease named by `token`. |
+| `export_bundle(repo)`, `restore_bundle_text(repo, text, force)` | Serialize or validate-and-restore a portable repository bundle. |
+| `index_find`, `index_upsert`, `index_drop` | Look up and edit validated index entry lists. |
 | `run_command(root, arguments)` | Run a CLI command and return `{ok, output, message, changed}`. |
 | `run_command_ex(root, arguments, stale_age)` | Run a CLI command with an explicit stale-lock reclaim age. |
 

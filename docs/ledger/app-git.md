@@ -38,3 +38,15 @@ explicit. Mutating repair commands now honour the cooperative lock, while
 read-only listings remain lock-free, and read-only CLI commands reject
 unexpected arguments. All of this uses existing Redblue APIs and adds no new
 core blockers.
+
+Slice 3 hardening adds token-owned repository leases, lease refresh, safe
+release, portable JSON bundles with preflight validation and rollback, index
+staging (`add`, `rm`, `reset`), transactional checkout rollback, and the
+`log --oneline`, `branch --show-current`, `ls-tree --name-only`,
+`rev-parse --abbrev-ref`, and `count-objects` CLI forms. Bundle restore and
+checkout rollback keep an in-memory copy of the previous metadata and rewrite it
+if a later write fails, so they use only existing text, JSON, file, hashing, and
+list APIs. They add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through
+GIT-006; true multi-file atomic commits and exclusive file creation remain
+blocked by GIT-003 and GIT-004, and the token protocol narrows but does not
+eliminate the documented create race.
