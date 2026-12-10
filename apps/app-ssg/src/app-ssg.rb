@@ -4005,6 +4005,13 @@ module AppSsg
             give back {ok: no, refreshed: no, owner: lkref_current.owner, message: "Lock is owned by another build."}
         end
         set lkref_payload to lock_payload_impl(lkref_pid, lkref_session)
+        // A heartbeat updates the freshness deadline but must never rewrite the
+        // original acquisition time, otherwise lock history and diagnostics
+        // silently lie about how long a build has owned the lock.
+        set lkref_started to field_get_impl(lkref_current.owner, "started_at")
+        if lkref_started.found is yes and is_text(lkref_started.value) and trim(lkref_started.value) is not "" then
+            set lkref_payload.started_at to lkref_started.value
+        end
         set lkref_write to write_file_atomic_impl(lkref_path, json.stringify(lkref_payload) + "\n")
         if lkref_write.ok is no then
             give back {ok: no, refreshed: no, owner: lkref_payload, message: lkref_write.message}

@@ -1,0 +1,217 @@
+// app-ssg Slice 3 resilience edge cases.
+//
+// These tests add recovery, persistence and CLI coverage that complements the
+// existing Slice 3 suites. Each test uses uniquely named fixtures below
+// tests/fixtures and removes everything it creates so the suite stays
+// deterministic and leaves the working tree unchanged.
+test "lock heartbeats preserve the original acquisition time"
+    import AppSsg
+    set path to "tests/fixtures/public/.resilience-refresh.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to AppSsg.current_pid()
+    set session to "resilience-session"
+    expect AppSsg.acquire_lock(path, pid, session).ok to be yes
+    set before to AppSsg.lock_status(path)
+    expect before.held to be yes
+    expect before.owner.started_at is not nothing to be yes
+    // Cross a whole-second boundary so the refreshed heartbeat is guaranteed to
+    // carry a larger epoch than the acquisition.
+    set probe_start to time.now().seconds
+    set probe_guard to 0
+    while time.now().seconds <= probe_start and probe_guard < 100000000
+        set probe_guard to probe_guard + 1
+    end
+    set refreshed to AppSsg.lock_refresh(path, pid, session)
+    expect refreshed.ok to be yes
+    expect refreshed.refreshed to be yes
+    set after to AppSsg.lock_status(path)
+    expect after.held to be yes
+    expect after.pid to be pid
+    expect after.session to be session
+    expect after.owner.started_at to be before.owner.started_at
+    expect after.epoch > before.epoch to be yes
+    expect AppSsg.release_lock_session(path, pid, session).ok to be yes
+    expect files.exists(path) to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "cache normalization drops duplicate and malformed records"
+    import AppSsg
+    set path to "tests/fixtures/public/.resilience-normalize.json"
+    for each candidate in [path, path + ".bak", path + ".corrupt"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set raw to {version: 1, entries: [{source: "a.md", fingerprint: "first", output_hash: "h1"}, {source: "a.md", fingerprint: "second", output_hash: "h2"}, {source: "", fingerprint: "bad", output_hash: "h3"}, {source: "b.md"}], artifacts: [{path: "public/feed.xml", hash: "old"}, {path: "public/feed.xml", hash: "new"}, {path: "", hash: "bad"}], sources: [{path: "a.md", hash: "old", kind: "content"}, {path: "a.md", hash: "new", kind: "content"}, {path: "", hash: "bad"}]}
+    files.write(path, json.stringify(raw))
+    set loaded to AppSsg.cache_load(path)
+    expect loaded.status to be "ok"
+    expect contains(loaded.message, "Ignored") to be yes
+    expect length(loaded.cache.entries) to be 1
+    expect length(loaded.cache.artifacts) to be 1
+    expect length(loaded.cache.sources) to be 1
+    expect AppSsg.cache_find(loaded.cache, "a.md").fingerprint to be "second"
+    expect loaded.cache.artifacts[0].hash to be "new"
+    expect loaded.cache.sources[0].hash to be "new"
+    set sealed to AppSsg.cache_seal(loaded.cache)
+    expect AppSsg.cache_validate(sealed).ok to be yes
+    expect AppSsg.cache_save(path, sealed).ok to be yes
+    set reloaded to AppSsg.cache_load(path)
+    expect reloaded.status to be "ok"
+    expect length(reloaded.cache.entries) to be 1
+    expect length(reloaded.cache.artifacts) to be 1
+    expect length(reloaded.cache.sources) to be 1
+    for each candidate in [path, path + ".bak", path + ".corrupt"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache save reports a missing parent without creating partial files"
+    import AppSsg
+    set path to "tests/fixtures/missing-cache-dir/.resilience-cache.json"
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "a.md", fingerprint: "f", output_hash: "h"}]
+    set saved to AppSsg.cache_save(path, cache)
+    expect saved.ok to be no
+    expect contains(saved.message, "Output directory does not exist") to be yes
+    expect files.exists(path) to be no
+    set parent to "tests/fixtures/missing-cache-dir"
+    if files.exists(parent) then
+        files.delete(parent)
+    end
+end
+test "cache health and repair separate a missing primary from a good backup"
+    import AppSsg
+    set path to "tests/fixtures/public/.resilience-missing.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup, path + ".corrupt"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set snapshot to AppSsg.empty_cache(nothing)
+    set snapshot.entries to [{source: "backup.md", fingerprint: "from-backup", output_hash: "h"}]
+    files.write(backup, json.stringify(AppSsg.cache_seal(snapshot)))
+    set health to AppSsg.cache_health(path)
+    expect health.status to be "missing"
+    expect health.primary_ok to be no
+    expect health.backup_exists to be yes
+    expect health.backup_status to be "ok"
+    expect health.backup_entries to be 1
+    expect health.recoverable to be no
+    set recovered to AppSsg.cache_load_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be no
+    expect recovered.source to be "primary"
+    expect recovered.status to be "missing"
+    expect length(recovered.cache.entries) to be 0
+    set repaired to AppSsg.cache_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be no
+    expect contains(repaired.message, "No cache to repair") to be yes
+    expect files.exists(path) to be no
+    expect files.exists(backup) to be yes
+    for each candidate in [path, backup, path + ".corrupt"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache quarantine captures empty and truncated primaries"
+    import AppSsg
+    set path to "tests/fixtures/public/.resilience-quarantine.json"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "")
+    set empty to AppSsg.cache_load(path)
+    expect empty.status to be "empty"
+    set empty_quarantine to AppSsg.cache_quarantine(path)
+    expect empty_quarantine.ok to be yes
+    expect empty_quarantine.skipped to be no
+    expect empty_quarantine.status to be "empty"
+    expect empty_quarantine.path to be quarantine
+    expect files.exists(quarantine) to be yes
+    files.delete(quarantine)
+    files.write(path, "{\"version\": 1, \"entries\": [")
+    set truncated to AppSsg.cache_quarantine(path)
+    expect truncated.ok to be yes
+    expect truncated.skipped to be no
+    expect truncated.status to be "invalid"
+    expect files.exists(quarantine) to be yes
+    expect files.read(quarantine) to be "{\"version\": 1, \"entries\": ["
+    set no_path to AppSsg.cache_quarantine("")
+    expect no_path.ok to be no
+    expect no_path.skipped to be yes
+    set no_repair to AppSsg.cache_repair("")
+    expect no_repair.ok to be no
+    expect no_repair.repaired to be no
+    for each candidate in [path, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cli aliases and every value option validate missing arguments"
+    import AppSsg
+    set cache_path to "tests/fixtures/public/.resilience-cli-cache.json"
+    set backup to cache_path + ".bak"
+    set lock_path to "tests/fixtures/public/.resilience-cli.lock"
+    for each candidate in [cache_path, backup, cache_path + ".corrupt", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "a.md", fingerprint: "f", output_hash: "h"}]
+    expect AppSsg.cache_save(cache_path, cache).ok to be yes
+    set checked to AppSsg.run_command(["cache-check", "--cache-file", cache_path])
+    expect checked.ok to be yes
+    expect contains(checked.output, "Cache ok") to be yes
+    set locked to AppSsg.run_command(["lock-check", "--lock-file", lock_path])
+    expect locked.ok to be yes
+    expect contains(locked.output, "Lock free") to be yes
+    for each args in [["build", "--taxonomy-dir"], ["build", "--base-url"], ["build", "--feed-title"], ["build", "--feed-description"], ["build", "--partials-dir"], ["build", "--cache-path"], ["build", "--lock-file"], ["clean", "--cache-file"]]
+        set result to AppSsg.run_command(args)
+        expect result.ok to be no
+        expect contains(result.message, "Missing value for") to be yes
+    end
+    set aliased to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run", "--cache-path=" + cache_path, "--no-cache-backup", "--no-cache-recover=no", "--no-lock=no", "--no-rss=no", "--no-sitemap=no", "--no-taxonomy=no", "--base-url=https://example.com"])
+    expect aliased.ok to be yes
+    expect contains(aliased.output, "Built") to be yes
+    for each candidate in [cache_path, backup, cache_path + ".corrupt", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "atomic replacement survives empty content and repeated writes"
+    import AppSsg
+    set dir to "tests/fixtures/public"
+    set path to dir + "/.resilience-atomic.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect AppSsg.write_file_atomic(path, "first\n").ok to be yes
+    expect files.read(path) to be "first\n"
+    expect AppSsg.write_file_atomic(path, "").ok to be yes
+    expect files.read(path) to be ""
+    expect AppSsg.write_file_atomic(path, "third\n").ok to be yes
+    expect files.read(path) to be "third\n"
+    set leftovers to []
+    for each name in path.list(dir)
+        if starts_with(name, ".resilience-atomic.txt.tmp.") is yes then
+            set leftovers to push(leftovers, name)
+        end
+    end
+    expect length(leftovers) to be 0
+    files.delete(path)
+end

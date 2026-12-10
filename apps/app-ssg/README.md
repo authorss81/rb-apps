@@ -49,8 +49,9 @@ and wraps each page in a template.
   Live owners block competing builds, while stale, dead-process, malformed or
   abandoned locks are reclaimed safely. Locks carry a session id, can be
   refreshed with `lock_refresh`, and are only released by the owning
-  pid/session pair. Locks are released even when a build fails, and page,
-  artifact and cache writes are atomic.
+  pid/session pair. Refreshes update the heartbeat while preserving the
+  original acquisition time. Locks are released even when a build fails, and
+  page, artifact and cache writes are atomic.
 - Error recovery and safety: `--lenient` keeps building valid pages when one
   source file is malformed, and unsafe output paths that escape the output
   directory are rejected. `clean` removes generated outputs, custom feed,
@@ -82,6 +83,10 @@ and wraps each page in a template.
 - `tests/app-ssg_production_test.rbl` - explicit boolean CLI values, cache
   health/repair integration, backup recovery during builds, external state
   cleanup and unknown-owner locking tests.
+- `tests/app-ssg_slice3_resilience_test.rbl` - heartbeat timestamp retention,
+  cache record normalization, persistence failure handling, missing-primary
+  recovery, quarantine of empty/truncated caches, CLI alias coverage and
+  repeated atomic replacement tests.
 - `tests/fixtures/` - content, layout and output fixtures used by the tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
