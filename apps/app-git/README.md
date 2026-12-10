@@ -27,8 +27,9 @@ Redblue does not expose SHA-1 or zlib compression.
 - Crash recovery: `repair` and `fsck --repair` drop torn or corrupt object
   records, remove duplicate records, and keep every valid object.
 - Deep `fsck` verification of tree entries, commit trees and parents, duplicate
-  object records, refs, HEAD, and index entries, including object-type matching
-  for tree entries, index entries, branch refs, and detached HEAD.
+  object records, duplicate or out-of-tree ref names, HEAD, and index entries,
+  including object-type matching for tree entries, index entries, branch refs,
+  and detached HEAD.
 - `gc` (also `prune`) removes objects unreachable from refs, HEAD, and the
   index. `gc --dry-run` reports what would be removed without writing.
 - Lightweight tags under `refs/tags/*` with creation, listing, resolution, and
@@ -47,11 +48,18 @@ Redblue does not expose SHA-1 or zlib compression.
   mutating command never reports success while running without its own lock.
 - Portable JSON bundles (`bundle`/`restore`) that capture objects, refs, HEAD,
   and the index. Restore validates every object, ref, HEAD, and index entry
-  before writing, including type matching for branch refs, detached HEAD, and
-  index modes, refuses non-empty repositories unless `--force` is used, and
-  rolls back already-written metadata if a later write fails.
+  before writing, including deep tree/commit reference checks, type matching for
+  branch refs, detached HEAD, and index modes, refuses non-empty repositories
+  unless `--force` is used, and rolls back already-written metadata if a later
+  write fails.
 - Index staging with `add`, `rm`, and `reset`, including `add --all` work-tree
-  reconciliation and `rm --cached` index-only removal.
+  reconciliation and `rm --cached` index-only removal. Index paths are validated
+  as canonical relative paths: absolute paths, empty or dot segments, control
+  characters, and duplicate entries are rejected, while ordinary names such as
+  `notes..txt` remain valid.
+- Object and ref names reject every control byte, not only newline and tab, and
+  duplicate ref records are surfaced by `fsck` instead of being silently
+  resolved to the first entry.
 - Transactional checkout: every target is validated before writing, directory
   collisions are rejected up front, and a write failure restores overwritten
   files and removes newly created ones. `checkout -b BRANCH` creates and
@@ -81,6 +89,10 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_slice2_test.rbl` - deep integrity, duplicate detection,
   garbage collection, dead lock recovery, tags, checkout preflight, branch/tag
   name guards, and further CLI edge-case tests.
+- `tests/app-git_slice2_hardening_extra_test.rbl` - whole-byte control
+  character rejection, canonical index path checks, duplicate index entries,
+  deep bundle reference validation, duplicate/out-of-tree ref detection, and
+  `init` arity.
 - `tests/app-git_slice3_test.rbl` - lock tokens and lease refresh, bundle
   export/restore validation and rollback, index staging, checkout collision
   preflight, and the expanded CLI surface.

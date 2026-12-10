@@ -69,3 +69,14 @@ mode. These checks reuse existing text, JSON, file, hashing, list, and time
 APIs and add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through GIT-006;
 the read-back narrows but does not eliminate the documented cooperative-lock
 race, which remains blocked by the lack of an exclusive-create primitive.
+
+A further slice 2 hardening pass rejects every control byte (not only newline,
+tab, and carriage return) in tree entries, index paths, and branch/tag names,
+validates index paths as canonical relative paths with no empty or dot
+segments, rejects duplicate entries at index-write time, and keeps ordinary
+names that merely contain two dots. `fsck` now reports duplicate ref records
+and ref names outside `refs/`, and bundle validation walks every tree and commit
+so a bundle cannot restore objects whose internal references are missing or of
+the wrong type. These checks use only existing text, byte, JSON, file, list,
+and hashing APIs and add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001
+through GIT-006.

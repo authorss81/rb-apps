@@ -1,0 +1,125 @@
+// Additional slice 2 hardening: whole-byte control-character rejection,
+// strict index path validation, duplicate index entries, deep bundle
+// reference validation, duplicate/corrupt ref detection, and init arity.
+
+test "tree entries reject every control character not just newline and tab"
+    import AppGit
+    set root to "tests/.app_git_s2x_controls"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "control").id
+    for each name in ["bad\u0000name", "bad\u0001name", "bad\u007fname", "bad\rname"]
+        set built to AppGit.write_tree(repo, [{mode: "100644", name: name, id: blob}])
+        expect built.ok to be no
+        expect contains(built.message, "control") to be yes
+    end
+    set plain to AppGit.write_tree(repo, [{mode: "100644", name: "plain..name", id: blob}])
+    expect plain.ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "index paths reject dot empty absolute and control segments and duplicates"
+    import AppGit
+    set root to "tests/.app_git_s2x_index_paths"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "indexed").id
+    for each path in ["../escape", "a/./b", "a//b", "a/", "/absolute", "a\u0000b"]
+        set written to AppGit.write_index(repo, [{path: path, id: blob, mode: "100644"}])
+        expect written.ok to be no
+    end
+    set dotted to AppGit.write_index(repo, [{path: "a..b", id: blob, mode: "100644"}])
+    expect dotted.ok to be yes
+    set reloaded to AppGit.read_index(repo)
+    expect reloaded.ok to be yes
+    expect reloaded.entries[0].path to be "a..b"
+    set duplicate to AppGit.write_index(repo, [{path: "a..b", id: blob, mode: "100644"}, {path: "a..b", id: blob, mode: "100644"}])
+    expect duplicate.ok to be no
+    expect contains(duplicate.message, "duplicate") to be yes
+    files.write(repo.index_path, json.stringify([{path: "a/./b", id: blob, mode: "100644"}]))
+    set corrupt to AppGit.read_index(repo)
+    expect corrupt.ok to be no
+    expect contains(corrupt.message, "invalid entry") to be yes
+    set bad_tree to AppGit.write_tree_from_paths(repo, [{path: "../escape", id: blob, mode: "100644"}])
+    expect bad_tree.ok to be no
+    set control_tree to AppGit.write_tree_from_paths(repo, [{path: "a\u0001b", id: blob, mode: "100644"}])
+    expect control_tree.ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "bundle restore rejects dangling and mistyped object references"
+    import AppGit
+    set source_root to "tests/.app_git_s2x_bundle_src"
+    set target_root to "tests/.app_git_s2x_bundle_tgt"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    set source to AppGit.init(source_root).repo
+    set blob to AppGit.write_blob(source, "payload").id
+    set dangling_tree to AppGit.write_tree(source, [{mode: "100644", name: "lost.txt", id: "deadbeef"}]).id
+    set dangling_commit to AppGit.write_commit(source, dangling_tree, [], "Ada", "dangling", 1).id
+    set dangling_objects to files.read(source.objects_path)
+
+    set target to AppGit.init(target_root).repo
+    set base to AppGit.write_tree_from_files(target, [{path: "keep.txt", content: "keep\n"}])
+    set base_commit to AppGit.write_commit(target, base.id, [], "Ada", "keep", 1).id
+    expect AppGit.update_head(target, base_commit).ok to be yes
+    set before_objects to files.read(target.objects_path)
+    set before_head to AppGit.head_commit(target).id
+
+    set dangling to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: dangling_objects, refs: "[]", head: dangling_commit, index: "[]"}), yes)
+    expect dangling.ok to be no
+    expect contains(dangling.message, "references missing object") to be yes
+    expect files.read(target.objects_path) to be before_objects
+    expect AppGit.head_commit(target).id to be before_head
+
+    set bad_commit to AppGit.write_object(source, {type: "commit", tree: blob, parents: [], author: {name: "Ada", email: "ada@example.test", time: 2}, committer: {name: "Ada", email: "ada@example.test", time: 2}, message: "bad tree"})
+    expect bad_commit.ok to be yes
+    set mistyped to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: files.read(source.objects_path), refs: "[]", head: bad_commit.id, index: "[]"}), yes)
+    expect mistyped.ok to be no
+    expect contains(mistyped.message, "tree is not a tree") to be yes
+    expect files.read(target.objects_path) to be before_objects
+    expect AppGit.head_commit(target).id to be before_head
+    expect AppGit.verify_repo(target).ok to be yes
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end
+
+test "fsck detects duplicate and out-of-tree ref names"
+    import AppGit
+    set root to "tests/.app_git_s2x_refs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "ref blob").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "x.txt", id: blob}]).id
+    set commit to AppGit.write_commit(repo, tree, [], "Ada", "ref commit", 1).id
+    files.write(repo.refs_path, json.stringify([{name: "refs/heads/main", id: commit}, {name: "refs/heads/main", id: commit}]))
+    set duplicate to AppGit.verify_repo(repo)
+    expect duplicate.ok to be no
+    expect contains(duplicate.message, "Duplicate ref") to be yes
+    files.write(repo.refs_path, json.stringify([{name: "main", id: commit}]))
+    set outside to AppGit.verify_repo(repo)
+    expect outside.ok to be no
+    expect contains(outside.message, "not under refs/") to be yes
+    files.write(repo.refs_path, json.stringify([{name: "refs/heads/main", id: commit}]))
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "init rejects extra arguments and control-character branch names"
+    import AppGit
+    set root to "tests/.app_git_s2x_init"
+    AppGit.remove_repo(root)
+    set extra to AppGit.run_command(root, ["init", root, "extra"])
+    expect extra.ok to be no
+    expect contains(extra.message, "init accepts") to be yes
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set blob to AppGit.write_blob(repo, "branch").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "b.txt", id: blob}]).id
+    set commit to AppGit.write_commit(repo, tree, [], "Ada", "branch base", 1).id
+    expect AppGit.update_head(repo, commit).ok to be yes
+    expect AppGit.run_command(root, ["branch", "bad\u0001name"]).ok to be no
+    expect AppGit.run_command(root, ["tag", "bad\u007fname"]).ok to be no
+    expect AppGit.run_command(root, ["branch", "good-name"]).ok to be yes
+    AppGit.remove_repo(root)
+end

@@ -538,6 +538,65 @@ module AppGit
         give back {ok: no, message: "Unknown object type: " + to_text(ovd_object.type)}
     end
 
+    to has_control_char(hcc_value)
+        if not is_text(hcc_value) then
+            give back no
+        end
+        set hcc_bytes to bytes_from_text(hcc_value)
+        for each hcc_byte in hcc_bytes
+            if hcc_byte < 32 or hcc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to valid_ref_name(vrn_name)
+        if not is_text(vrn_name) or trim(vrn_name) is "" then
+            give back no
+        end
+        if trim(vrn_name) is not vrn_name then
+            give back no
+        end
+        if has_control_char(vrn_name) then
+            give back no
+        end
+        if not starts_with(vrn_name, "refs/") then
+            give back no
+        end
+        if ends_with(vrn_name, "/") or contains(vrn_name, "//") then
+            give back no
+        end
+        for each vrn_part in text.split(vrn_name, "/")
+            if vrn_part is "" or vrn_part is "." or vrn_part is ".." then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to valid_relative_path(vrp_path)
+        if not is_text(vrp_path) or trim(vrp_path) is "" then
+            give back {ok: no, parts: [], message: "path must be non-empty text."}
+        end
+        if has_control_char(vrp_path) then
+            give back {ok: no, parts: [], message: "path must not contain control characters."}
+        end
+        if starts_with(vrp_path, "/") or ends_with(vrp_path, "/") then
+            give back {ok: no, parts: [], message: "path must not start or end with a slash: " + vrp_path}
+        end
+        set vrp_parts to text.split(vrp_path, "/")
+        for each vrp_part in vrp_parts
+            if vrp_part is "" then
+                give back {ok: no, parts: [], message: "path has an empty segment: " + vrp_path}
+            end
+            if vrp_part is "." or vrp_part is ".." then
+                give back {ok: no, parts: [], message: "path has a dot segment: " + vrp_path}
+            end
+        end
+        give back {ok: yes, parts: vrp_parts, message: ""}
+    end
+
     to tree_entry_valid(tev_entry)
         if not is_record(tev_entry) then
             give back {ok: no, message: "Tree entry must be an object."}
@@ -554,7 +613,7 @@ module AppGit
         if contains(tev_entry.name, "/") then
             give back {ok: no, message: "Tree entry name must not contain a slash."}
         end
-        if contains(tev_entry.name, "\n") or contains(tev_entry.name, "\r") or contains(tev_entry.name, "\t") then
+        if has_control_char(tev_entry.name) then
             give back {ok: no, message: "Tree entry name must not contain control characters."}
         end
         if not is_text(tev_entry.id) or trim(tev_entry.id) is "" then
@@ -782,22 +841,7 @@ module AppGit
     end
 
     to path_parts(pps_path)
-        if not is_text(pps_path) or pps_path is "" then
-            give back {ok: no, parts: [], message: "Path must be non-empty text."}
-        end
-        if starts_with(pps_path, "/") or ends_with(pps_path, "/") then
-            give back {ok: no, parts: [], message: "Path must not start or end with a slash: " + pps_path}
-        end
-        set pps_parts to text.split(pps_path, "/")
-        for each pps_part in pps_parts
-            if pps_part is "" then
-                give back {ok: no, parts: [], message: "Path has an empty segment: " + pps_path}
-            end
-            if pps_part is "." or pps_part is ".." then
-                give back {ok: no, parts: [], message: "Path has a dot segment: " + pps_path}
-            end
-        end
-        give back {ok: yes, parts: pps_parts, message: ""}
+        give back valid_relative_path(pps_path)
     end
 
     to lookup_built(lkb_built, lkb_prefix)
@@ -1209,6 +1253,9 @@ module AppGit
         if not is_text(rst_name) or trim(rst_name) is "" then
             give back {ok: no, refs: [], message: "Ref name must be non-empty text."}
         end
+        if not valid_ref_name(rst_name) then
+            give back {ok: no, refs: [], message: "Invalid ref name: " + rst_name}
+        end
         if not is_text(rst_id) or trim(rst_id) is "" then
             give back {ok: no, refs: [], message: "Ref id must be non-empty text."}
         end
@@ -1354,8 +1401,9 @@ module AppGit
         if not is_text(iev_entry.path) or trim(iev_entry.path) is "" then
             give back {ok: no, message: "entry has no path."}
         end
-        if starts_with(iev_entry.path, "/") or contains(iev_entry.path, "..") then
-            give back {ok: no, message: "entry path must be relative and must not contain '..'."}
+        set iev_path to valid_relative_path(iev_entry.path)
+        if iev_path.ok is no then
+            give back {ok: no, message: "entry path must be relative and must not contain '..' or dot segments: " + iev_path.message}
         end
         if not is_text(iev_entry.id) or trim(iev_entry.id) is "" then
             give back {ok: no, message: "entry has no object id."}
@@ -1406,11 +1454,16 @@ module AppGit
         if not is_list(wid_entries) then
             give back {ok: no, entries: [], message: "Index entries must be a list."}
         end
+        set wid_paths to []
         for each wid_entry in wid_entries
             set wid_checked to index_entry_valid(wid_entry)
             if wid_checked.ok is no then
                 give back {ok: no, entries: wid_entries, message: "Cannot write index: " + wid_checked.message}
             end
+            if wid_entry.path is in wid_paths then
+                give back {ok: no, entries: wid_entries, message: "Cannot write index: duplicate path: " + wid_entry.path}
+            end
+            set wid_paths to push(wid_paths, wid_entry.path)
         end
         set wid_written to atomic_write_text(wid_repo.index_path, json.stringify(wid_entries))
         if wid_written.ok is no then
@@ -2002,6 +2055,41 @@ module AppGit
         give back ""
     end
 
+    to bundle_reference_errors(bre_objects, bre_types)
+        set bre_errors to []
+        for each bre_item in bre_objects
+            set bre_id to bre_item.id
+            set bre_obj to bre_item.obj
+            if bre_obj.type is OBJECT_TREE then
+                for each bre_entry in bre_obj.entries
+                    set bre_kind to tree_kind(bre_entry.mode)
+                    set bre_ref_type to bundle_object_type(bre_types, bre_entry.id)
+                    if bre_ref_type is "" then
+                        set bre_errors to push(bre_errors, "Bundle tree " + short_id(bre_id) + " entry '" + bre_entry.name + "' references missing object: " + bre_entry.id)
+                    else if bre_ref_type is not bre_kind then
+                        set bre_errors to push(bre_errors, "Bundle tree " + short_id(bre_id) + " entry '" + bre_entry.name + "' expects " + bre_kind + " but points to " + bre_ref_type + ": " + bre_entry.id)
+                    end
+                end
+            else if bre_obj.type is OBJECT_COMMIT then
+                set bre_tree_type to bundle_object_type(bre_types, bre_obj.tree)
+                if bre_tree_type is "" then
+                    set bre_errors to push(bre_errors, "Bundle commit " + short_id(bre_id) + " references missing tree: " + bre_obj.tree)
+                else if bre_tree_type is not OBJECT_TREE then
+                    set bre_errors to push(bre_errors, "Bundle commit " + short_id(bre_id) + " tree is not a tree: " + bre_obj.tree)
+                end
+                for each bre_parent in bre_obj.parents
+                    set bre_parent_type to bundle_object_type(bre_types, bre_parent)
+                    if bre_parent_type is "" then
+                        set bre_errors to push(bre_errors, "Bundle commit " + short_id(bre_id) + " references missing parent: " + bre_parent)
+                    else if bre_parent_type is not OBJECT_COMMIT then
+                        set bre_errors to push(bre_errors, "Bundle commit " + short_id(bre_id) + " parent is not a commit: " + bre_parent)
+                    end
+                end
+            end
+        end
+        give back bre_errors
+    end
+
     to validate_bundle_text(vbt_text)
         set vbt_empty to {ok: no, bundle: nothing, ids: [], refs: [], index: [], head: "", count: 0, message: ""}
         if not is_text(vbt_text) or trim(vbt_text) is "" then
@@ -2033,6 +2121,7 @@ module AppGit
         end
         set vbt_ids to []
         set vbt_types to []
+        set vbt_objects to []
         for each vbt_line in text.split(vbt_parsed.objects, "\n")
             if trim(vbt_line) is not "" then
                 set vbt_obj to parse_object_line(vbt_line)
@@ -2046,7 +2135,13 @@ module AppGit
                 end
                 set vbt_ids to push(vbt_ids, vbt_obj.id)
                 set vbt_types to push(vbt_types, {id: vbt_obj.id, type: vbt_obj.obj.type})
+                set vbt_objects to push(vbt_objects, {id: vbt_obj.id, obj: vbt_obj.obj})
             end
+        end
+        set vbt_reference_errors to bundle_reference_errors(vbt_objects, vbt_types)
+        if length(vbt_reference_errors) > 0 then
+            set vbt_empty.message to join(vbt_reference_errors, "; ")
+            give back vbt_empty
         end
         set vbt_refs to nothing
         try
@@ -2067,6 +2162,10 @@ module AppGit
             end
             if not starts_with(vbt_ref.name, "refs/") then
                 set vbt_empty.message to "Bundle ref is not under refs/: " + vbt_ref.name
+                give back vbt_empty
+            end
+            if not valid_ref_name(vbt_ref.name) then
+                set vbt_empty.message to "Bundle has an invalid ref name: " + vbt_ref.name
                 give back vbt_empty
             end
             if vbt_ref.name is in vbt_ref_names then
@@ -2093,6 +2192,20 @@ module AppGit
         if starts_with(vbt_head, "refs/") then
             if not (vbt_head is in vbt_ref_names) then
                 set vbt_empty.message to "Bundle HEAD names a missing ref: " + vbt_head
+                give back vbt_empty
+            end
+            set vbt_head_target to nothing
+            for each vbt_ref in vbt_refs
+                if vbt_ref.name is vbt_head then
+                    set vbt_head_target to vbt_ref.id
+                end
+            end
+            if vbt_head_target is nothing then
+                set vbt_empty.message to "Bundle HEAD names a ref with no object: " + vbt_head
+                give back vbt_empty
+            end
+            if bundle_object_type(vbt_types, vbt_head_target) is not OBJECT_COMMIT then
+                set vbt_empty.message to "Bundle HEAD ref does not point to a commit: " + vbt_head
                 give back vbt_empty
             end
         else if not (vbt_head is in vbt_ids) then
@@ -2610,7 +2723,10 @@ module AppGit
         if starts_with(vbn_name, "-") or starts_with(vbn_name, ".") then
             give back no
         end
-        if contains(vbn_name, " ") or contains(vbn_name, "\n") or contains(vbn_name, "\t") or contains(vbn_name, "..") then
+        if has_control_char(vbn_name) then
+            give back no
+        end
+        if contains(vbn_name, " ") or contains(vbn_name, "..") then
             give back no
         end
         if ends_with(vbn_name, "/") or contains(vbn_name, "//") then
@@ -3350,7 +3466,16 @@ module AppGit
         if vfr_refs.ok is no then
             set vfr_errors to push(vfr_errors, vfr_refs.message)
         else
+            set vfr_ref_names to []
             for each vfr_ref in vfr_refs.refs
+                if not starts_with(vfr_ref.name, "refs/") then
+                    set vfr_errors to push(vfr_errors, "Ref name is not under refs/: " + vfr_ref.name)
+                end
+                if vfr_ref.name is in vfr_ref_names then
+                    set vfr_errors to push(vfr_errors, "Duplicate ref: " + vfr_ref.name)
+                else
+                    set vfr_ref_names to push(vfr_ref_names, vfr_ref.name)
+                end
                 if not object_exists(vfr_repo, vfr_ref.id) then
                     set vfr_errors to push(vfr_errors, "Ref points to missing object: " + vfr_ref.name + " -> " + vfr_ref.id)
                 else if starts_with(vfr_ref.name, "refs/heads/") then
@@ -3824,6 +3949,9 @@ module AppGit
             give back command_success(version(), no)
         end
         if rcm_command is "init" then
+            if length(rcm_rest) > 1 then
+                give back command_error("init accepts at most one directory.")
+            end
             set rcm_target to rcm_root
             if length(rcm_rest) > 0 then
                 set rcm_target to rcm_rest[0]
