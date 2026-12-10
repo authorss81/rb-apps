@@ -1,0 +1,224 @@
+// app-ssg Slice 3 production hardening regression tests.
+//
+// These tests extend the persistence, concurrency, recovery, cleanup and CLI
+// coverage without touching the shared fixtures used by the other suites.
+// Every file is created with a unique name and removed at the end of the test.
+test "boolean build options accept explicit equals values"
+    import AppSsg
+    set built to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run=yes", "--drafts=no", "--prune=yes", "--lenient=yes", "--lock=no", "--cache=no", "--sitemap=yes", "--feed=yes", "--taxonomy=yes", "--taxonomy-flat=yes", "--artifacts=yes", "--base-url=https://example.com"])
+    expect built.ok to be yes
+    expect contains(built.output, "Built") to be yes
+    set negated to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run", "--no-cache=no", "--no-sitemap=no", "--no-feed=no", "--no-taxonomy=no", "--base-url=https://example.com"])
+    expect negated.ok to be yes
+    set invalid to AppSsg.run_command(["build", "--drafts=maybe"])
+    expect invalid.ok to be no
+    expect contains(invalid.message, "Unknown build option") to be yes
+    set strict to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run=yes", "--strict=yes"])
+    expect strict.ok to be yes
+end
+test "boolean artifact options keep named outputs instead of literal flag text"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set feed_path to output_dir + "/production-feed.xml"
+    set sitemap_path to output_dir + "/production-sitemap.xml"
+    for each candidate in [feed_path, sitemap_path, output_dir + "/yes", output_dir + "/true"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set built to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=" + output_dir, "--layout=none", "--feed=yes", "--sitemap=yes", "--base-url=https://example.com"])
+    expect built.ok to be yes
+    expect files.exists(output_dir + "/feed.xml") to be yes
+    expect files.exists(output_dir + "/sitemap.xml") to be yes
+    expect files.exists(output_dir + "/yes") to be no
+    expect files.exists(output_dir + "/true") to be no
+    set cleaned to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, write: yes})
+    expect cleaned.ok to be yes
+    for each candidate in [output_dir + "/feed.xml", output_dir + "/sitemap.xml"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache health separates primary and backup integrity states"
+    import AppSsg
+    set path to "tests/fixtures/public/.production-health-cache.json"
+    set backup to path + ".bak"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first_cache to AppSsg.empty_cache(nothing)
+    set first_cache.entries to [{source: "a.md", fingerprint: "one", output_hash: "h1"}]
+    expect AppSsg.cache_save_with_backup(path, first_cache).ok to be yes
+    set second_cache to AppSsg.empty_cache(nothing)
+    set second_cache.entries to [{source: "b.md", fingerprint: "two", output_hash: "h2"}]
+    expect AppSsg.cache_save_with_backup(path, second_cache).ok to be yes
+    set healthy to AppSsg.cache_health(path)
+    expect healthy.status to be "ok"
+    expect healthy.primary_ok to be yes
+    expect healthy.entries to be 1
+    expect healthy.backup_status to be "ok"
+    expect healthy.backup_entries to be 1
+    expect healthy.recoverable to be no
+    set valid_skip to AppSsg.cache_quarantine(path)
+    expect valid_skip.skipped to be yes
+    files.write(backup, "{damaged backup")
+    set corrupt_backup to AppSsg.cache_health(path)
+    expect corrupt_backup.status to be "ok"
+    expect corrupt_backup.primary_ok to be yes
+    expect corrupt_backup.backup_exists to be yes
+    expect corrupt_backup.backup_status to be "invalid"
+    expect corrupt_backup.recoverable to be no
+    set repaired_backup to AppSsg.empty_cache(nothing)
+    set repaired_backup.entries to [{source: "c.md", fingerprint: "three", output_hash: "h3"}]
+    files.write(backup, json.stringify(AppSsg.cache_seal(repaired_backup)))
+    files.write(path, "{damaged primary")
+    set damaged to AppSsg.cache_health(path)
+    expect damaged.status to be "invalid"
+    expect damaged.primary_ok to be no
+    expect damaged.backup_status to be "ok"
+    expect damaged.recoverable to be yes
+    set repaired to AppSsg.cache_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.source to be "backup"
+    expect repaired.quarantined to be quarantine
+    expect files.exists(quarantine) to be yes
+    expect contains(files.read(quarantine), "{damaged primary") to be yes
+    set primary to AppSsg.cache_load(path)
+    expect primary.status to be "ok"
+    expect AppSsg.cache_find(primary.cache, "c.md").fingerprint to be "three"
+    for each candidate in [path, backup, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache quarantine preserves version mismatched primaries"
+    import AppSsg
+    set path to "tests/fixtures/public/.production-version-cache.json"
+    set quarantine to path + ".corrupt"
+    for each candidate in [path, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, json.stringify({version: 999, entries: [], artifacts: [], sources: []}))
+    set health to AppSsg.cache_health(path)
+    expect health.status to be "version"
+    expect health.primary_ok to be no
+    set quarantined to AppSsg.cache_quarantine(path)
+    expect quarantined.ok to be yes
+    expect quarantined.skipped to be no
+    expect quarantined.status to be "version"
+    expect files.exists(quarantine) to be yes
+    set repaired to AppSsg.cache_repair(path)
+    expect repaired.ok to be no
+    expect repaired.repaired to be no
+    expect contains(repaired.message, "Cannot repair cache") to be yes
+    expect files.exists(path) to be yes
+    for each candidate in [path, quarantine]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "build transparently recovers a corrupt cache from a good backup"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to output_dir + "/.production-recover-cache.json"
+    set backup to cache_path + ".bak"
+    set temp_path to "tests/fixtures/content/production-recover-temp.md"
+    for each candidate in [cache_path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(temp_path, "---\ntitle: Production Recover\n---\n# Stable\n")
+    set options to {content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: cache_path, cache_backup: yes}
+    set first to AppSsg.build_site(options)
+    expect first.ok to be yes
+    expect contains(first.rebuilt, temp_path) to be yes
+    set second to AppSsg.build_site(options)
+    expect second.ok to be yes
+    expect contains(second.skipped, temp_path) to be yes
+    expect files.exists(backup) to be yes
+    files.write(cache_path, "{corrupt primary")
+    set recovered to AppSsg.build_site(options)
+    expect recovered.ok to be yes
+    expect recovered.cache_recovered to be yes
+    expect recovered.cache_source to be "backup"
+    expect contains(recovered.skipped, temp_path) to be yes
+    expect contains(recovered.rebuilt, temp_path) to be no
+    for each artifact in recovered.outputs
+        if files.exists(artifact) then
+            files.delete(artifact)
+        end
+    end
+    files.delete(temp_path)
+    for each candidate in [cache_path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "clean removes custom state files outside the output tree"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to "tests/fixtures/production-state-cache.json"
+    set backup to cache_path + ".bak"
+    set corrupt to cache_path + ".corrupt"
+    set lock_path to "tests/fixtures/production-state.lock"
+    for each candidate in [cache_path, backup, corrupt, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(cache_path, json.stringify({version: 1, entries: [], artifacts: [], sources: []}))
+    files.write(backup, "{}")
+    files.write(corrupt, "{}")
+    files.write(lock_path, "{}")
+    set cleaned to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, cache_path: cache_path, lock_path: lock_path, write: yes})
+    expect cleaned.ok to be yes
+    expect contains(cleaned.removed, cache_path) to be yes
+    expect contains(cleaned.removed, backup) to be yes
+    expect contains(cleaned.removed, corrupt) to be yes
+    expect contains(cleaned.removed, lock_path) to be yes
+    expect files.exists("tests/fixtures/content/index.md") to be yes
+    for each candidate in [cache_path, backup, corrupt, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "lock acquisition refuses recent unknown owners but reclaims future epochs"
+    import AppSsg
+    set path to "tests/fixtures/public/.production-owner.lock"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set pid to AppSsg.current_pid()
+    files.write(path, json.stringify({pid: 0, session: "unknown", epoch: time.now().seconds, app: "app-ssg", version: "0.1.0"}))
+    set blocked to AppSsg.acquire_lock(path, pid, "fresh")
+    expect blocked.ok to be no
+    expect contains(blocked.message, "unknown process") to be yes
+    set recent to AppSsg.lock_status(path)
+    expect recent.held to be yes
+    expect recent.stale to be no
+    files.write(path, json.stringify({pid: 0, session: "future", epoch: time.now().seconds + 10000, app: "app-ssg", version: "0.1.0"}))
+    set future to AppSsg.lock_status(path)
+    expect future.held to be no
+    expect future.stale to be yes
+    set acquired to AppSsg.acquire_lock(path, pid, "fresh")
+    expect acquired.ok to be yes
+    expect acquired.stale to be yes
+    expect AppSsg.lock_refresh(path, pid, "fresh").ok to be yes
+    expect AppSsg.release_lock_session(path, pid, "fresh").ok to be yes
+    expect files.exists(path) to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+end

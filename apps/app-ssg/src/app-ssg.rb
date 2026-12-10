@@ -4932,6 +4932,28 @@ module AppSsg
             give back {ok: no, value: 0, message: "Invalid numeric value: " + to_text_value_impl(pno_value)}
         end
     end
+    to bool_value_impl(bv_value)
+        set bv_text to lowercase(trim(to_text_value_impl(bv_value)))
+        if bv_text is "yes" or bv_text is "true" or bv_text is "1" or bv_text is "on" then
+            give back {found: yes, value: yes}
+        end
+        if bv_text is "no" or bv_text is "false" or bv_text is "0" or bv_text is "off" then
+            give back {found: yes, value: no}
+        end
+        give back {found: no, value: yes}
+    end
+    to bool_flag_impl(bf_arguments, bf_index)
+        if bf_index + 1 < length(bf_arguments) then
+            set bf_next to bf_arguments[bf_index + 1]
+            if is_text(bf_next) and starts_with(bf_next, "--") is no then
+                set bf_parsed to bool_value_impl(bf_next)
+                if bf_parsed.found is yes then
+                    give back {value: bf_parsed.value, next: bf_index + 2}
+                end
+            end
+        end
+        give back {value: yes, next: bf_index + 1}
+    end
     to combine_message_errors_impl(cme_message, cme_errors)
         set cme_out to to_text_value_impl(cme_message)
         for each cme_error in cme_errors
@@ -4996,39 +5018,69 @@ module AppSsg
                 set pbo_options.layout to pbo_arguments[pbo_i + 1]
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--drafts" then
-                set pbo_options.drafts to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.drafts to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--dry-run" then
-                set pbo_options.write to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.write to no
+                else
+                    set pbo_options.write to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--prune" then
-                set pbo_options.prune to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.prune to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--lenient" or pbo_arg is "--continue-on-error" then
-                set pbo_options.lenient to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.lenient to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--strict" then
-                set pbo_options.lenient to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.lenient to no
+                else
+                    set pbo_options.lenient to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--lock" then
-                set pbo_options.lock to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.lock to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--no-lock" then
-                set pbo_options.lock to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.lock to no
+                else
+                    set pbo_options.lock to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--lock-file" and pbo_i + 1 < length(pbo_arguments) then
                 set pbo_options.lock_path to pbo_arguments[pbo_i + 1]
                 set pbo_options.lock to yes
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--cache-backup" then
-                set pbo_options.cache_backup to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.cache_backup to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--no-cache-backup" then
-                set pbo_options.cache_backup to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.cache_backup to no
+                else
+                    set pbo_options.cache_backup to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--no-cache-recover" then
-                set pbo_options.cache_recover to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.cache_recover to no
+                else
+                    set pbo_options.cache_recover to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--site" and pbo_i + 1 < length(pbo_arguments) then
                 set pbo_pair to pbo_arguments[pbo_i + 1]
                 set pbo_sep to text.index_of(pbo_pair, "=")
@@ -5037,67 +5089,115 @@ module AppSsg
                 end
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--cache" then
-                set pbo_options.cache to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.cache to pbo_flag.value
+                if pbo_flag.value is no then
+                    set pbo_options.incremental to no
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--no-cache" then
-                set pbo_options.cache to no
-                set pbo_options.incremental to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.cache to no
+                    set pbo_options.incremental to no
+                else
+                    set pbo_options.cache to yes
+                end
+                set pbo_i to pbo_flag.next
             else if (pbo_arg is "--cache-file" or pbo_arg is "--cache-path") and pbo_i + 1 < length(pbo_arguments) then
                 set pbo_options.cache_path to pbo_arguments[pbo_i + 1]
                 set pbo_options.cache to yes
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--incremental" then
-                set pbo_options.incremental to yes
-                set pbo_options.cache to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.incremental to pbo_flag.value
+                set pbo_options.cache to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--sitemap" then
                 if pbo_i + 1 < length(pbo_arguments) and starts_with(pbo_arguments[pbo_i + 1], "--") is no then
-                    set pbo_options.sitemap to pbo_arguments[pbo_i + 1]
+                    set pbo_bool to bool_value_impl(pbo_arguments[pbo_i + 1])
+                    if pbo_bool.found is yes then
+                        set pbo_options.sitemap to pbo_bool.value
+                    else
+                        set pbo_options.sitemap to pbo_arguments[pbo_i + 1]
+                    end
                     set pbo_i to pbo_i + 2
                 else
                     set pbo_options.sitemap to yes
                     set pbo_i to pbo_i + 1
                 end
             else if pbo_arg is "--no-sitemap" then
-                set pbo_options.sitemap to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.sitemap to no
+                else
+                    set pbo_options.sitemap to yes
+                end
+                set pbo_i to pbo_flag.next
             else if (pbo_arg is "--feed" or pbo_arg is "--rss") then
                 if pbo_i + 1 < length(pbo_arguments) and starts_with(pbo_arguments[pbo_i + 1], "--") is no then
-                    set pbo_options.feed to pbo_arguments[pbo_i + 1]
+                    set pbo_bool to bool_value_impl(pbo_arguments[pbo_i + 1])
+                    if pbo_bool.found is yes then
+                        set pbo_options.feed to pbo_bool.value
+                    else
+                        set pbo_options.feed to pbo_arguments[pbo_i + 1]
+                    end
                     set pbo_i to pbo_i + 2
                 else
                     set pbo_options.feed to yes
                     set pbo_i to pbo_i + 1
                 end
             else if pbo_arg is "--no-feed" or pbo_arg is "--no-rss" then
-                set pbo_options.feed to no
-                set pbo_options.rss to no
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.feed to no
+                    set pbo_options.rss to no
+                else
+                    set pbo_options.feed to yes
+                    set pbo_options.rss to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--taxonomy" or pbo_arg is "--taxonomies" then
                 if pbo_i + 1 < length(pbo_arguments) and starts_with(pbo_arguments[pbo_i + 1], "--") is no then
-                    set pbo_options.taxonomy to yes
-                    set pbo_options.taxonomies to pbo_arguments[pbo_i + 1]
+                    set pbo_bool to bool_value_impl(pbo_arguments[pbo_i + 1])
+                    if pbo_bool.found is yes then
+                        set pbo_options.taxonomy to pbo_bool.value
+                        if pbo_bool.value is no then
+                            set pbo_options.taxonomies to nothing
+                        end
+                    else
+                        set pbo_options.taxonomy to yes
+                        set pbo_options.taxonomies to pbo_arguments[pbo_i + 1]
+                    end
                     set pbo_i to pbo_i + 2
                 else
                     set pbo_options.taxonomy to yes
                     set pbo_i to pbo_i + 1
                 end
             else if pbo_arg is "--no-taxonomy" then
-                set pbo_options.taxonomy to no
-                set pbo_options.taxonomies to nothing
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                if pbo_flag.value is yes then
+                    set pbo_options.taxonomy to no
+                    set pbo_options.taxonomies to nothing
+                else
+                    set pbo_options.taxonomy to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--taxonomy-dir" and pbo_i + 1 < length(pbo_arguments) then
                 set pbo_options.taxonomy_dir to pbo_arguments[pbo_i + 1]
                 set pbo_options.taxonomy to yes
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--taxonomy-flat" then
-                set pbo_options.taxonomy_flat to yes
-                set pbo_options.taxonomy to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.taxonomy_flat to pbo_flag.value
+                if pbo_flag.value is yes then
+                    set pbo_options.taxonomy to yes
+                end
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--artifacts" then
-                set pbo_options.artifacts to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.artifacts to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--base-url" and pbo_i + 1 < length(pbo_arguments) then
                 set pbo_options.base_url to pbo_arguments[pbo_i + 1]
                 set pbo_i to pbo_i + 2
@@ -5118,8 +5218,9 @@ module AppSsg
                 set pbo_options.partials_dir to pbo_arguments[pbo_i + 1]
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--once" then
-                set pbo_options.once to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.once to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else if pbo_arg is "--iterations" and pbo_i + 1 < length(pbo_arguments) then
                 set pbo_number to parse_number_option_impl(pbo_arguments[pbo_i + 1])
                 if pbo_number.ok is no then
@@ -5135,8 +5236,9 @@ module AppSsg
                 set pbo_options.interval to pbo_number.value
                 set pbo_i to pbo_i + 2
             else if pbo_arg is "--follow" or pbo_arg is "--watch" then
-                set pbo_options.follow to yes
-                set pbo_i to pbo_i + 1
+                set pbo_flag to bool_flag_impl(pbo_arguments, pbo_i)
+                set pbo_options.follow to pbo_flag.value
+                set pbo_i to pbo_flag.next
             else
                 give back {ok: no, options: pbo_options, message: "Unknown build option: " + pbo_arg}
             end

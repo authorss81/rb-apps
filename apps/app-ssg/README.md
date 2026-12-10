@@ -58,9 +58,10 @@ and wraps each page in a template.
   cache entries that point outside the output directory.
 - CLI completeness: `version`, `clean`, `cache-status`, `cache-repair`,
   `lock-status`,
-  command-level `--help`, `--name=value` options and descriptive validation
-  errors for unknown flags, missing values (even when followed by another flag)
-  and invalid numbers.
+  command-level `--help`, `--name=value` options (including explicit boolean
+  values such as `--drafts=no` and `--no-cache=false`) and descriptive
+  validation errors for unknown flags, missing values (even when followed by
+  another flag) and invalid numbers.
 
 ## Layout
 
@@ -74,6 +75,9 @@ and wraps each page in a template.
   validation and path-traversal edge cases.
 - `tests/app-ssg_slice3_test.rbl` - page metadata, cache health/quarantine, lock
   heartbeat/session ownership and status-command tests.
+- `tests/app-ssg_production_test.rbl` - explicit boolean CLI values, cache
+  health/repair integration, backup recovery during builds, external state
+  cleanup and unknown-owner locking tests.
 - `tests/fixtures/` - content, layout and output fixtures used by the tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
