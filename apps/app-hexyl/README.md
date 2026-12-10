@@ -25,6 +25,7 @@ apps/app-hexyl/
   tests/app-hexyl_test.rbl          persistence, CLI and edge-case tests
   tests/app-hexyl_edge_test.rbl     parser, store-shape and statistics edge cases
   tests/app-hexyl_hardening_test.rbl defensive numeric, geometry and store inputs
+  tests/app-hexyl_resilience_test.rbl xxd offsets, CAS recovery, limits and aliases
 ```
 
 ## Usage
@@ -156,7 +157,10 @@ store it last read and a write is rejected with `bookmark store changed on
 disk; reload and retry` when another process changed the file first. This
 prevents an unrelated writer from being silently overwritten but is not a true
 lock; Redblue exposes no file-locking or atomic compare-and-swap primitive, so
-two processes can still race between the digest check and the rename.
+two processes can still race between the digest check and the rename. Before a
+compare-and-swap write, the reader also consults `PATH.bak`, so a writer holding
+the digest of the recovered backup can repair a corrupt primary instead of being
+rejected.
 `hs_store_merge` is available for callers that want to union two stores, and
 `--merge-store PATH` applies it to the active store before the view is drawn.
 `--check-store` reports whether a store was read cleanly, whether it came from

@@ -1,0 +1,286 @@
+// app-hexyl slice 3 hardening tests: concurrency/conflict recovery, CLI and
+// interactive edge cases, hex-dump/JSON robustness, and defensive parsing.
+// File-backed cases use unique /tmp paths and clean up after themselves.
+
+test "hexyl slice3: CAS conflict is surfaced and does not overwrite"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-s3-cas.json"
+    store.hs_store_delete(path)
+    set base to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "one", 1, 1).store
+    expect store.hs_store_write(path, base).ok to be yes
+    set staleDigest to store.hs_store_digest(base)
+    set other to store.hs_bookmark_set(base, "/tmp/a.bin", "two", 2, 2).store
+    expect store.hs_store_write(path, other).ok to be yes
+    set third to store.hs_bookmark_set(base, "/tmp/a.bin", "three", 3, 3).store
+    set conflict to store.hs_store_write_cas(path, staleDigest, third)
+    expect conflict.ok to be no
+    expect conflict.conflict to be yes
+    expect text.contains(conflict.message, "changed on disk") to be yes
+    set read to store.hs_store_read(path)
+    expect store.hs_bookmark_get(read.store, "/tmp/a.bin", "two") to be 2
+    expect store.hs_bookmark_get(read.store, "/tmp/a.bin", "three") is nothing to be yes
+    store.hs_store_delete(path)
+end
+
+test "hexyl slice3: CAS missing file reports conflict"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-s3-cas-missing.json"
+    store.hs_store_delete(path)
+    set s to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 1, 1).store
+    set out to store.hs_store_write_cas(path, "deadbeef", s)
+    expect out.ok to be no
+    expect out.conflict to be yes
+    expect text.contains(out.message, "missing") to be yes
+end
+
+test "hexyl slice3: corrupt primary with no backup is recovered as empty default"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-s3-corrupt.json"
+    store.hs_store_delete(path)
+    files.write(path, "{broken")
+    set read to store.hs_store_read(path)
+    expect read.ok to be no
+    expect read.recovered to be yes
+    expect read.store.bookmarks to be []
+    expect read.store.views to be []
+    set fixed to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "ok", 9, 1).store
+    expect store.hs_store_write(path, fixed).ok to be yes
+    set after to store.hs_store_read(path)
+    expect after.ok to be yes
+    expect store.hs_bookmark_get(after.store, "/tmp/a", "ok") to be 9
+    store.hs_store_delete(path)
+end
+
+test "hexyl slice3: backup is used when primary is unreadable junk but backup is valid"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-s3-bak.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "first", 5, 1).store
+    expect store.hs_store_write(path, first).ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/f", "second", 6, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    files.write(path, "not json at all")
+    set read to store.hs_store_read(path)
+    expect read.ok to be yes
+    expect read.backup to be yes
+    expect store.hs_bookmark_get(read.store, "/tmp/f", "first") to be 5
+    store.hs_store_delete(path)
+end
+
+test "hexyl slice3: merge-store unions entries and keeps newest on conflict"
+    import hexyl_store as store
+    import hexyl_core as hx
+    set leftPath to "/tmp/app-hexyl-s3-merge-left.json"
+    set rightPath to "/tmp/app-hexyl-s3-merge-right.json"
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+    set left to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 1, 10).store
+    set left to store.hs_bookmark_set(left, "/tmp/a", "y", 2, 1).store
+    expect store.hs_store_write(leftPath, left).ok to be yes
+    set right to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 99, 20).store
+    set right to store.hs_bookmark_set(right, "/tmp/b", "z", 3, 1).store
+    expect store.hs_store_write(rightPath, right).ok to be yes
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/a"
+    set options.store_file to leftPath
+    set state to hx.hx_initial_state(options, [65, 66])
+    set merged to hx.hx_merge_store(state, rightPath)
+    expect merged.ok to be yes
+    expect store.hs_bookmark_get(merged.state.store, "/tmp/a", "x") to be 99
+    expect store.hs_bookmark_get(merged.state.store, "/tmp/a", "y") to be 2
+    expect store.hs_bookmark_get(merged.state.store, "/tmp/b", "z") to be 3
+    store.hs_store_delete(leftPath)
+    store.hs_store_delete(rightPath)
+end
+
+test "hexyl slice3: merge-store missing source is an error"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/a"
+    set state to hx.hx_initial_state(options, [1])
+    set out to hx.hx_merge_store(state, "/tmp/app-hexyl-s3-nope.json")
+    expect out.ok to be no
+    expect text.contains(out.message, "cannot read") to be yes
+end
+
+test "hexyl slice3: prune-store removes missing paths and keeps existing"
+    import hexyl_store as store
+    import hexyl_core as hx
+    set storePath to "/tmp/app-hexyl-s3-prune.json"
+    set liveFile to "/tmp/app-hexyl-s3-live.bin"
+    set deadFile to "/tmp/app-hexyl-s3-dead.bin"
+    store.hs_store_delete(storePath)
+    if files.exists(liveFile) is yes then
+        files.delete(liveFile)
+    end
+    if files.exists(deadFile) is yes then
+        files.delete(deadFile)
+    end
+    files.write(liveFile, "ok")
+    set s to store.hs_bookmark_set(store.hs_default(), liveFile, "live", 1, 1).store
+    set s to store.hs_bookmark_set(s, deadFile, "dead", 2, 2).store
+    expect store.hs_store_write(storePath, s).ok to be yes
+    set options to hx.hx_default_options()
+    set options.store_file to storePath
+    set pruned to hx.hx_prune_store(options)
+    expect pruned.ok to be yes
+    expect pruned.removed to be 1
+    expect pruned.kept to be 1
+    set read to store.hs_store_read(storePath)
+    expect store.hs_bookmark_get(read.store, liveFile, "live") to be 1
+    expect store.hs_bookmark_get(read.store, deadFile, "dead") is nothing to be yes
+    files.delete(liveFile)
+    store.hs_store_delete(storePath)
+end
+
+test "hexyl slice3: parse args validates conflicts and aliases"
+    import hexyl_core as hx
+    set a to hx.hx_parse_args(["--search=a", "--search-hex=41", "f"])
+    expect length(a.errors) > 0 to be yes
+    set b to hx.hx_parse_args(["--bookmark=x", "--goto-bookmark=y", "f"])
+    expect length(b.errors) > 0 to be yes
+    set c to hx.hx_parse_args(["--reverse", "--json", "f"])
+    expect length(c.errors) > 0 to be yes
+    set d to hx.hx_parse_args(["--output=out.txt", "f"])
+    expect length(d.errors) > 0 to be yes
+    set e to hx.hx_parse_args(["--check-store", "--repair-store"])
+    expect length(e.errors) > 0 to be yes
+    set f to hx.hx_parse_args(["--prune-store", "--merge-store=x"])
+    expect length(f.errors) > 0 to be yes
+    set ok to hx.hx_parse_args(["--skip=0x10", "--cols=8", "--lines=2", "--group=4", "--find-hex=41 42", "--plain", "f"])
+    expect length(ok.errors) to be 0
+    expect ok.offset to be 16
+    expect ok.width to be 8
+    expect ok.rows to be 2
+    expect ok.group_size to be 4
+    expect ok.search_hex to be "41 42"
+    expect ok.color to be "never"
+end
+
+test "hexyl slice3: interactive relative goto and quoted bookmark names"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/s3.bin"
+    set options.store_file to "/tmp/app-hexyl-s3-cmd.json"
+    import hexyl_store as store
+    store.hs_store_delete("/tmp/app-hexyl-s3-cmd.json")
+    set state to hx.hx_initial_state(options, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    set state to hx.hx_apply_command(state, "g 4").state
+    expect state.offset to be 4
+    set state to hx.hx_apply_command(state, "+2").state
+    expect state.offset to be 6
+    set state to hx.hx_apply_command(state, "g -3").state
+    expect state.offset to be 3
+    set state to hx.hx_apply_command(state, "bookmark \"my mark\"").state
+    expect text.contains(state.message, "bookmarked my mark") to be yes
+    set state to hx.hx_apply_command(state, "g 0").state
+    set state to hx.hx_apply_command(state, "goto-bookmark \"my mark\"").state
+    expect state.offset to be 3
+    set state to hx.hx_apply_command(state, "delete-bookmark \"my mark\"").state
+    expect text.contains(state.message, "removed bookmark") to be yes
+    set state to hx.hx_apply_command(state, "goto-bookmark \"my mark\"").state
+    expect text.contains(state.message, "no bookmark named") to be yes
+    store.hs_store_delete("/tmp/app-hexyl-s3-cmd.json")
+end
+
+test "hexyl slice3: search wraps and reports missing patterns"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/s3-search.bin"
+    set state to hx.hx_initial_state(options, [65, 66, 67, 65, 66, 67])
+    set state to hx.hx_apply_command(state, "find BC").state
+    expect state.offset to be 1
+    expect state.search_match to be 1
+    set state to hx.hx_apply_command(state, "find-next").state
+    expect state.offset to be 4
+    set state to hx.hx_apply_command(state, "find-next").state
+    expect state.offset to be 1
+    set state to hx.hx_apply_command(state, "find ZZ").state
+    expect text.contains(state.message, "not found") to be yes
+    expect state.offset to be 1
+    set state to hx.hx_apply_command(state, "find-hex 41 42").state
+    expect state.offset to be 3
+    set state to hx.hx_apply_command(state, "find-hex-prev").state
+    expect state.offset to be 0
+end
+
+test "hexyl slice3: hex dump decode and invalid patterns fail cleanly"
+    import hexyl_core as hx
+    set dump to "00000000: 48 65 6c 6c 6f  |Hello|\n00000005: 21              |!|\n"
+    set parsed to hx.hx_parse_hex_dump(dump)
+    expect parsed.ok to be yes
+    expect parsed.data to be [72, 101, 108, 108, 111, 33]
+    expect hx.hx_parse_hex_pattern("GG") is nothing to be yes
+    expect hx.hx_parse_hex_pattern("0x") is nothing to be yes
+    expect hx.hx_parse_hex_pattern("") is nothing to be yes
+end
+
+test "hexyl slice3: JSON output is valid and escapes control chars in fields"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "bad\nname"
+    set state to hx.hx_initial_state(options, [65, 10, 66])
+    set rendered to hx.hx_json_escape_unsafe(json.stringify(hx.hx_render_json(state)))
+    set parsed to json.parse(rendered)
+    expect parsed.size to be 3
+    expect length(parsed.lines) to be 1
+    expect parsed.lines[0].offset to be 0
+    expect parsed.path to be "bad\nname"
+end
+
+test "hexyl slice3: reverse dump respects width, uppercase and ascii toggle"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/s3-rev.bin"
+    set options.width to 2
+    set options.uppercase to yes
+    set options.show_ascii to no
+    set state to hx.hx_initial_state(options, [171, 205, 239])
+    set out to hx.hx_render_reverse(state)
+    expect text.contains(out, "00000000  AB CD") to be yes
+    expect text.contains(out, "00000002  EF") to be yes
+    expect text.contains(out, "|") to be no
+end
+
+test "hexyl slice3: stats report digest and counts"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/s3-stats.bin"
+    set state to hx.hx_initial_state(options, [0, 9, 65, 255])
+    set stats to hx.hx_stats(state)
+    expect stats.size to be 4
+    expect stats.classes.nul to be 1
+    expect stats.classes.whitespace to be 1
+    expect stats.classes.printable to be 1
+    expect stats.classes.high to be 1
+    expect length(stats.digest) to be 64
+    set rendered to hx.hx_render_stats(state)
+    expect text.contains(rendered, "size: 4 byte(s)") to be yes
+    expect text.contains(rendered, "digest:") to be yes
+end
+
+test "hexyl slice3: store write rejects bad path and delete is safe"
+    import hexyl_store as store
+    set bad to store.hs_store_write("", store.hs_default())
+    expect bad.ok to be no
+    set bad2 to store.hs_store_write(nothing, store.hs_default())
+    expect bad2.ok to be no
+    expect store.hs_store_delete("").ok to be no
+    expect store.hs_store_delete(nothing).ok to be no
+    expect store.hs_store_delete("/tmp/app-hexyl-s3-no-such.json").ok to be yes
+end
+
+test "hexyl slice3: parse_offset bounds and invalid inputs"
+    import hexyl_core as hx
+    expect hx.hx_parse_offset("0") to be 0
+    expect hx.hx_parse_offset("000012") to be 12
+    expect hx.hx_parse_offset("0xff") to be 255
+    expect hx.hx_parse_offset("+16") to be 16
+    expect hx.hx_parse_offset("-1") to be -1
+    expect hx.hx_parse_offset("not") is nothing to be yes
+    expect hx.hx_parse_offset("") is nothing to be yes
+    expect hx.hx_parse_offset("99999999999999999999") is nothing to be yes
+    expect hx.hx_parse_bounded("10", 0, 5) is nothing to be yes
+    expect hx.hx_parse_bounded("-1", 0, 5) is nothing to be yes
+    expect hx.hx_parse_bounded("3", 0, 5) to be 3
+end

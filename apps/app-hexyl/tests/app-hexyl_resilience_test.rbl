@@ -1,0 +1,105 @@
+// app-hexyl resilience tests: real-world hex-dump offsets, concurrent-writer
+// conflict handling, backup-assisted recovery, destructive-store cleanup,
+// defensive view limits and full CLI alias coverage. Every file lives in /tmp
+// and is removed afterwards, so the suite stays deterministic.
+
+test "hexyl resilience: xxd-style and traditional offsets are not decoded as bytes"
+    import hexyl_core as hx
+    set xxdSource to "00000000: 41 42 43 44  |ABCD|\n00000004: 45 46 47 48  |EFGH|\n"
+    set parsed to hx.hx_parse_hex_dump(xxdSource)
+    expect parsed.ok to be yes
+    expect length(parsed.data) to be 8
+    expect parsed.data[0] to be 65
+    expect parsed.data[7] to be 72
+    expect parsed.skipped to be 0
+    set plainXxd to hx.hx_parse_hex_dump("00000000: 4142 4344 4546 4748  ABCDEFGH\n")
+    expect plainXxd.ok to be yes
+    expect length(plainXxd.data) to be 8
+    expect plainXxd.data[0] to be 65
+    expect plainXxd.data[7] to be 72
+    set uppercase to hx.hx_parse_hex_dump("0000000F: AB CD\n")
+    expect uppercase.ok to be yes
+    expect uppercase.data to be [171, 205]
+    set traditional to hx.hx_parse_hex_dump("0000000  41 42 43 44\n")
+    expect traditional.ok to be yes
+    expect length(traditional.data) to be 4
+    expect traditional.skipped to be 0
+end
+test "hexyl resilience: stale-writer recovery repairs a corrupt primary from backup"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-resilience-cas-backup.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "one", 1, 1).store
+    set firstWrite to store.hs_store_write(path, first)
+    expect firstWrite.ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/a.bin", "two", 2, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    files.write(path, "{corrupt")
+    set recovered to store.hs_store_read(path)
+    expect recovered.ok to be yes
+    expect recovered.backup to be yes
+    expect store.hs_bookmark_get(recovered.store, "/tmp/a.bin", "one") to be 1
+    set expected to store.hs_store_digest(recovered.store)
+    set third to store.hs_bookmark_set(recovered.store, "/tmp/a.bin", "three", 3, 3).store
+    set repaired to store.hs_store_write_cas(path, expected, third)
+    expect repaired.ok to be yes
+    expect repaired.conflict to be no
+    set after to store.hs_store_read(path)
+    expect after.ok to be yes
+    expect after.recovered to be no
+    expect store.hs_bookmark_get(after.store, "/tmp/a.bin", "three") to be 3
+    expect store.hs_bookmark_get(after.store, "/tmp/a.bin", "one") to be 1
+    store.hs_store_delete(path)
+end
+test "hexyl resilience: deleting a store removes its backup snapshot"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-resilience-delete-bak.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/a.bin", "one", 1, 1).store
+    expect store.hs_store_write(path, first).ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/a.bin", "two", 2, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    expect files.exists(path + ".bak") to be yes
+    expect store.hs_store_delete(path).ok to be yes
+    expect files.exists(path) to be no
+    expect files.exists(path + ".bak") to be no
+end
+test "hexyl resilience: visible limits tolerate non-numeric and negative input"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/app-hexyl-limits.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4])
+    expect hx.hx_visible_finish(state) to be 4
+    set state.limit to "many"
+    expect hx.hx_visible_finish(state) to be 4
+    set state.limit to nothing
+    expect hx.hx_visible_finish(state) to be 4
+    set state.limit to 2
+    expect hx.hx_visible_finish(state) to be 2
+    set state.limit to -1
+    expect hx.hx_visible_finish(state) to be 0
+    set state.limit to 0
+    expect hx.hx_visible_finish(state) to be 0
+    set state.limit to 99
+    expect hx.hx_visible_finish(state) to be 4
+end
+test "hexyl resilience: documented CLI aliases all parse cleanly"
+    import hexyl_core as hx
+    set parsed to hx.hx_parse_args(["--seek=0x10", "--length=4", "--cols=8", "--height=2", "--find=abc", "--group=4", "--bookmark-file=/tmp/a.json", "--no-color", "--tui", "f"])
+    expect length(parsed.errors) to be 0
+    expect parsed.offset to be 16
+    expect parsed.length to be 4
+    expect parsed.width to be 8
+    expect parsed.rows to be 2
+    expect parsed.search to be "abc"
+    expect parsed.group_size to be 4
+    expect parsed.store_file to be "/tmp/a.json"
+    expect parsed.color to be "never"
+    expect parsed.interactive to be yes
+    set hexParsed to hx.hx_parse_args(["--find-hex=0x41 0x42", "--skip", "8", "--length", "16", "--columns", "4", "--lines", "2", "f"])
+    expect length(hexParsed.errors) to be 0
+    expect hexParsed.search_hex to be "0x41 0x42"
+    expect hexParsed.offset to be 8
+    expect hexParsed.width to be 4
+    expect hexParsed.rows to be 2
+end

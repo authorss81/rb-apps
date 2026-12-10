@@ -538,7 +538,26 @@ module Hexyl
                 set hx_parse_hex_dump__pd_tokens to hx_split_words(hx_parse_hex_dump__pd_line)
                 if length(hx_parse_hex_dump__pd_tokens) > 0 then
                     set hx_parse_hex_dump__pd_first to hx_parse_hex_dump__pd_tokens[0]
-                    if length(hx_parse_hex_dump__pd_first) >= 8 and hx_is_hex_text(hx_parse_hex_dump__pd_first) is yes then
+                    set hx_parse_hex_dump__pd_offset_text to hx_parse_hex_dump__pd_first
+                    set hx_parse_hex_dump__pd_colon to no
+                    if text.ends_with(hx_parse_hex_dump__pd_offset_text, ":") then
+                        set hx_parse_hex_dump__pd_offset_text to text.slice(hx_parse_hex_dump__pd_offset_text, 0, length(hx_parse_hex_dump__pd_offset_text) - 1)
+                        set hx_parse_hex_dump__pd_colon to yes
+                    end
+                    set hx_parse_hex_dump__pd_is_offset to no
+                    if length(hx_parse_hex_dump__pd_first) >= 7 or hx_parse_hex_dump__pd_colon is yes then
+                        if hx_is_hex_text(hx_parse_hex_dump__pd_offset_text) is yes then
+                            set hx_parse_hex_dump__pd_is_offset to yes
+                        end
+                    end
+                    if hx_parse_hex_dump__pd_is_offset is yes then
+                        if hx_parse_hex_dump__pd_colon is yes and hx_parse_hex_dump__pd_bar is nothing then
+                            set hx_parse_hex_dump__pd_ascii to text.index_of(hx_parse_hex_dump__pd_line, "  ")
+                            if hx_parse_hex_dump__pd_ascii is not nothing then
+                                set hx_parse_hex_dump__pd_line to text.slice(hx_parse_hex_dump__pd_line, 0, hx_parse_hex_dump__pd_ascii)
+                                set hx_parse_hex_dump__pd_tokens to hx_split_words(hx_parse_hex_dump__pd_line)
+                            end
+                        end
                         set hx_parse_hex_dump__pd_tokens to skip(hx_parse_hex_dump__pd_tokens, 1)
                     end
                 end
@@ -1057,8 +1076,17 @@ module Hexyl
         give back "text not found: " + hx_sanitize(to_text(pattern))
     end
     to hx_visible_finish(state)
+        if is_number(state.size) is no then
+            give back 0
+        end
         if state.limit is nothing then
             give back state.size
+        end
+        if is_number(state.limit) is no then
+            give back state.size
+        end
+        if is_number(state.offset) is no then
+            give back 0
         end
         set hx_visible_finish__vf_finish to state.offset + state.limit
         if hx_visible_finish__vf_finish > state.size then

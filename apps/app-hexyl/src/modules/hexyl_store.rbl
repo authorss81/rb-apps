@@ -630,17 +630,17 @@ module HexylStore
         if hs_store_write_cas__wc_exists is no then
             give back {ok: no, message: "bookmark store changed on disk (file is missing); reload and retry", digest: "", conflict: yes}
         end
-        set hs_store_write_cas__wc_content to ""
-        try
-            set hs_store_write_cas__wc_content to files.read(path)
-        catch error of Error hs_store_write_cas__wc_read_problem
-            give back {ok: no, message: "bookmark store changed on disk (unreadable); reload and retry", digest: "", conflict: yes}
-        end
-        set hs_store_write_cas__wc_parsed to hs_store_parse(hs_store_write_cas__wc_content)
+        set hs_store_write_cas__wc_read to hs_store_read(path)
         set hs_store_write_cas__wc_current to ""
-        if hs_store_write_cas__wc_parsed.ok is yes then
-            set hs_store_write_cas__wc_current to hs_store_digest(hs_store_write_cas__wc_parsed.store)
+        if hs_store_write_cas__wc_read.ok is yes then
+            set hs_store_write_cas__wc_current to hs_store_digest(hs_store_write_cas__wc_read.store)
         else
+            set hs_store_write_cas__wc_content to ""
+            try
+                set hs_store_write_cas__wc_content to files.read(path)
+            catch error of Error hs_store_write_cas__wc_read_problem
+                give back {ok: no, message: "bookmark store changed on disk (unreadable); reload and retry", digest: "", conflict: yes}
+            end
             set hs_store_write_cas__wc_current to hash.sha256(text.trim(hs_store_write_cas__wc_content))
         end
         if hs_store_write_cas__wc_current is not expected_digest then
