@@ -1763,6 +1763,10 @@ module AppGit
             end
             set sts_committed to sts_flat.entries
         end
+        set sts_index to read_index(sts_repo)
+        if sts_index.ok is no then
+            give back {ok: no, head: sts_head.id, changed: [], missing: [], untracked: [], clean: no, message: sts_index.message}
+        end
         set sts_scan to scan_work_tree(sts_repo.work_tree)
         if sts_scan.ok is no then
             give back {ok: no, head: sts_head.id, changed: [], missing: [], untracked: [], clean: no, message: sts_scan.message}
@@ -1774,14 +1778,16 @@ module AppGit
             set sts_existing to find_entry_by_path(sts_committed, sts_file.path)
             if sts_existing is nothing then
                 set sts_untracked to push(sts_untracked, sts_file.path)
-            else if sts_existing.id is not sts_blob_id then
-                set sts_changed to push(sts_changed, sts_file.path)
+            else if find_entry_by_path(sts_index.entries, sts_file.path) is not nothing then
+                if sts_existing.id is not sts_blob_id then
+                    set sts_changed to push(sts_changed, sts_file.path)
+                end
             end
         end
         set sts_missing to []
         for each sts_entry in sts_committed
             if sts_entry.type is not OBJECT_TREE then
-                if find_file_by_path(sts_scan.files, sts_entry.path) is nothing then
+                if find_file_by_path(sts_scan.files, sts_entry.path) is nothing or find_entry_by_path(sts_index.entries, sts_entry.path) is nothing then
                     set sts_missing to push(sts_missing, sts_entry.path)
                 end
             end

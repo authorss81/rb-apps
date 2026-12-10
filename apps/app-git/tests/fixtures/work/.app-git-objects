@@ -1,5 +1,0 @@
-fa633935b38a6e92ef2288bc3c7fbb4881c5a7c034854dbcb6a02d743cb93384 {"type": "blob", "content": "a1\n"}
-d4ba3651a4736a779af4f125397c5b8d075600e0ae362f060096ef9b7b092415 {"type": "blob", "content": "b1\n"}
-967ad3c33762e7ab06f48b3f571623b5c10510b46ff510f6bd2eae97f125ea43 {"type": "tree", "entries": [{"mode": "100644", "name": "a.txt", "id": "fa633935b38a6e92ef2288bc3c7fbb4881c5a7c034854dbcb6a02d743cb93384"}, {"mode": "100644", "name": "b.txt", "id": "d4ba3651a4736a779af4f125397c5b8d075600e0ae362f060096ef9b7b092415"}]}
-c6d37cb5244be7c9220e1e21b29adf2512ccb6d18ac1d44c6f206945f6c3e25d {"type": "commit", "tree": "967ad3c33762e7ab06f48b3f571623b5c10510b46ff510f6bd2eae97f125ea43", "parents": [], "author": {"name": "Redblue", "email": "redblue@example.invalid", "time": 1}, "committer": {"name": "Redblue", "email": "redblue@example.invalid", "time": 1}, "message": "base"}
-51dfad2b2c254e10f61ac5472466619115ec9fa0e4d30d8731b854ecbcb56861 {"type": "blob", "content": "a2\n"}
