@@ -31,9 +31,9 @@ and wraps each page in a template.
   formatting, draft filtering, repeated-location deduplication and deterministic
   ordering. Feed items without a URL are skipped.
 - Incremental rebuilds backed by a JSON cache: unchanged pages are skipped,
-  changed pages are rebuilt, deleted pages can be pruned from the output, and
-  tampered or missing outputs are rebuilt. Malformed cache records are ignored
-  instead of failing the build.
+  changed pages are rebuilt, deleted pages and pages that become drafts can be
+  pruned from the output, and tampered or missing outputs are rebuilt. Malformed
+  cache records are ignored instead of failing the build.
 - Dependency-tracked watch mode that hashes content, layouts, partials and site
   configuration, then reports changed files and affected sources.
 - Persistence hardening: the cache is written atomically and sealed with a
@@ -75,6 +75,10 @@ and wraps each page in a template.
   validation and path-traversal edge cases.
 - `tests/app-ssg_slice3_test.rbl` - page metadata, cache health/quarantine, lock
   heartbeat/session ownership and status-command tests.
+- `tests/app-ssg_slice3_edge_test.rbl` - draft-to-pruned-output transitions,
+  full cache checksum coverage, atomic replacement and clean-preview edges.
+- `tests/app-ssg_slice3_integrity_test.rbl` - sealed saves, backup rotation,
+  recoverable-cache CLI reporting, watch pruning and stale-lock build recovery.
 - `tests/app-ssg_production_test.rbl` - explicit boolean CLI values, cache
   health/repair integration, backup recovery during builds, external state
   cleanup and unknown-owner locking tests.

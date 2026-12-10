@@ -4465,6 +4465,7 @@ module AppSsg
         set bs_lenient to option_get_impl(bs_options, "lenient", no)
         set bs_files to collect_content_files_impl(bs_content_dir)
         set bs_docs to []
+        set bs_inactive to []
         set bs_errors to []
         if bs_partials_ok is no then
             set bs_errors to push(bs_errors, bs_partials_message)
@@ -4478,6 +4479,12 @@ module AppSsg
                 set bs_is_draft to bs_draft_field.found is yes and truthy_impl(bs_draft_field.value) is yes
                 if bs_is_draft is no or truthy_impl(bs_drafts) is yes then
                     set bs_docs to push(bs_docs, bs_loaded)
+                else
+                    // A draft that is not included in this build must not keep a
+                    // stale cache entry alive, otherwise prune would leave the
+                    // previously generated output behind after drafts are turned
+                    // off.
+                    set bs_inactive to push(bs_inactive, bs_file)
                 end
             end
         end
@@ -4649,6 +4656,9 @@ module AppSsg
                 if bs_file is bs_cache_entry.source then
                     set bs_is_current to yes
                 end
+            end
+            if contains(bs_inactive, bs_cache_entry.source) is yes then
+                set bs_is_current to no
             end
             if bs_is_current is yes then
                 set bs_kept_entries to push(bs_kept_entries, bs_cache_entry)
@@ -5837,7 +5847,10 @@ module AppSsg
         give back cache_load_impl(clp_path)
     end
     to cache_save(cas_path, cas_cache)
-        give back cache_save_impl(cas_path, cas_cache)
+        // Persisted caches are always sealed so a later load can detect byte
+        // level tampering or a partially written file. Sealing is idempotent,
+        // so callers that already sealed their cache are unaffected.
+        give back cache_save_impl(cas_path, cache_seal_impl(cas_cache))
     end
     to cache_find(caf_cache, caf_source)
         give back cache_find_impl(caf_cache, caf_source)

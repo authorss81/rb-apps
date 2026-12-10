@@ -1,0 +1,126 @@
+// app-ssg Slice 3 follow-up edge cases.
+//
+// These tests cover draft transitions during pruning, checksum coverage for
+// every cache section, atomic replacement behaviour and the remaining CLI and
+// clean-preview edge cases. Every file uses a unique name and is removed at the
+// end of the test.
+test "incremental prune removes output when a page becomes a draft"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to output_dir + "/.slice3-draft-cache.json"
+    set temp_path to "tests/fixtures/content/slice3-draft-temp.md"
+    set temp_output to output_dir + "/slice3-draft-temp.html"
+    for each candidate in [cache_path, cache_path + ".bak", temp_output]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(temp_path, "---\ntitle: Draft Transition\n---\n# Published\n")
+    set options_on to {content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: yes, cache: yes, cache_path: cache_path, prune: yes}
+    set first to AppSsg.build_site(options_on)
+    expect first.ok to be yes
+    expect contains(first.rebuilt, temp_path) to be yes
+    expect files.exists(temp_output) to be yes
+    files.write(temp_path, "---\ntitle: Draft Transition\ndraft: yes\n---\n# Hidden\n")
+    set options_off to {content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: cache_path, prune: yes}
+    set second to AppSsg.build_site(options_off)
+    expect second.ok to be yes
+    expect contains(second.removed, temp_path) to be yes
+    expect files.exists(temp_output) to be no
+    set cache to AppSsg.cache_load(cache_path)
+    expect cache.status to be "ok"
+    expect AppSsg.cache_find(cache.cache, temp_path) is nothing to be yes
+    set third to AppSsg.build_site(options_on)
+    expect third.ok to be yes
+    expect contains(third.rebuilt, temp_path) to be yes
+    expect files.exists(temp_output) to be yes
+    files.delete(temp_path)
+    if files.exists(temp_output) then
+        files.delete(temp_output)
+    end
+    for each candidate in [cache_path, cache_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cache checksum covers entries artifacts and source snapshots"
+    import AppSsg
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "a.md", fingerprint: "f", output_hash: "h"}]
+    set cache.artifacts to [{path: "public/feed.xml", hash: "feed"}]
+    set cache.sources to [{path: "a.md", hash: "src", kind: "content"}]
+    set sealed to AppSsg.cache_seal(cache)
+    expect AppSsg.cache_validate(sealed).ok to be yes
+    set artifact_tamper to AppSsg.cache_seal(cache)
+    set artifact_tamper.artifacts to [{path: "public/feed.xml", hash: "evil"}]
+    expect AppSsg.cache_validate(artifact_tamper).status to be "checksum"
+    set source_tamper to AppSsg.cache_seal(cache)
+    set source_tamper.sources to [{path: "a.md", hash: "evil", kind: "content"}]
+    expect AppSsg.cache_validate(source_tamper).status to be "checksum"
+    set entry_tamper to AppSsg.cache_seal(cache)
+    set entry_tamper.entries to [{source: "b.md", fingerprint: "f", output_hash: "h"}]
+    expect AppSsg.cache_validate(entry_tamper).status to be "checksum"
+    set messy to AppSsg.cache_seal({version: 999, entries: "not a list", artifacts: nothing, sources: [{path: "a.md", hash: "src"}]})
+    expect AppSsg.cache_validate(messy).ok to be yes
+    expect length(messy.entries) to be 0
+    expect length(messy.artifacts) to be 0
+    expect messy.version to be 1
+end
+test "atomic writes replace existing files and leave no temporary siblings"
+    import AppSsg
+    set dir to "tests/fixtures/public"
+    set path to dir + "/.slice3-atomic-edge.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "old\n")
+    set written to AppSsg.write_file_atomic(path, "new\n")
+    expect written.ok to be yes
+    expect files.read(path) to be "new\n"
+    set leftovers to []
+    for each name in path.list(dir)
+        if starts_with(name, ".slice3-atomic-edge.txt.tmp.") is yes then
+            set leftovers to push(leftovers, name)
+        end
+    end
+    expect length(leftovers) to be 0
+    files.delete(path)
+end
+test "cli validates numeric watch options and explicit boolean values"
+    import AppSsg
+    for each args in [["watch", "--iterations=abc"], ["watch", "--interval=nope"], ["build", "--feed-limit=abc"], ["build", "--feed-limit"]]
+        set result to AppSsg.run_command(args)
+        expect result.ok to be no
+    end
+    set build to AppSsg.run_command(["build", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run=yes", "--cache=yes", "--no-cache-recover=false", "--cache-backup=no", "--feed=off", "--sitemap=on", "--taxonomy=0", "--base-url=https://example.com"])
+    expect build.ok to be yes
+    expect contains(build.output, "Built") to be yes
+    set watch to AppSsg.run_command(["watch", "--content=tests/fixtures/content", "--output=tests/fixtures/public", "--layout=none", "--dry-run=yes", "--iterations=0", "--interval=0"])
+    expect watch.ok to be yes
+    expect contains(watch.output, "Watched") to be yes
+end
+test "clean dry runs report external state files without deleting them"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to "tests/fixtures/slice3-clean-preview-cache.json"
+    set backup to cache_path + ".bak"
+    set corrupt to cache_path + ".corrupt"
+    set lock_path to "tests/fixtures/slice3-clean-preview.lock"
+    for each candidate in [cache_path, backup, corrupt, lock_path]
+        files.write(candidate, "{}")
+    end
+    set preview to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, cache_path: cache_path, lock_path: lock_path, write: no})
+    expect preview.ok to be yes
+    expect contains(preview.message, "Would clean") to be yes
+    for each candidate in [cache_path, backup, corrupt, lock_path]
+        expect files.exists(candidate) to be yes
+    end
+    set cleaned to AppSsg.clean({content_dir: "tests/fixtures/content", output_dir: output_dir, cache_path: cache_path, lock_path: lock_path, write: yes})
+    expect cleaned.ok to be yes
+    for each candidate in [cache_path, backup, corrupt, lock_path]
+        expect contains(cleaned.removed, candidate) to be yes
+        expect files.exists(candidate) to be no
+    end
+    expect files.exists("tests/fixtures/content/index.md") to be yes
+end

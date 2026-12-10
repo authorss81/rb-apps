@@ -1,0 +1,174 @@
+// app-ssg Slice 3 persistence, concurrency and recovery edge cases.
+test "cache save seals entries so persisted tampering is detected"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-integrity-save.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set cache to AppSsg.empty_cache(nothing)
+    set cache.entries to [{source: "a.md", fingerprint: "f", output_hash: "h"}]
+    set cache.artifacts to [{path: "public/feed.xml", hash: "feed"}]
+    set cache.sources to [{path: "a.md", hash: "src", kind: "content"}]
+    set saved to AppSsg.cache_save(path, cache)
+    expect saved.ok to be yes
+    set body to files.read(path)
+    expect contains(body, "\"checksum\"") to be yes
+    expect length(AppSsg.cache_load(path).cache.entries) to be 1
+    expect AppSsg.cache_health(path).status to be "ok"
+    set tampered_body to text.replace(body, "\"a.md\"", "\"evil.md\"")
+    expect tampered_body is not body to be yes
+    files.write(path, tampered_body)
+    set tampered to AppSsg.cache_load(path)
+    expect tampered.status to be "checksum"
+    expect length(tampered.cache.entries) to be 0
+    files.delete(path)
+end
+test "cache backups rotate sealed snapshots across repeated saves"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-integrity-backup.json"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first_cache to AppSsg.empty_cache(nothing)
+    set first_cache.entries to [{source: "a.md", fingerprint: "one", output_hash: "h1"}]
+    expect AppSsg.cache_save_with_backup(path, first_cache).ok to be yes
+    expect files.exists(backup) to be no
+    set second_cache to AppSsg.empty_cache(nothing)
+    set second_cache.entries to [{source: "b.md", fingerprint: "two", output_hash: "h2"}]
+    expect AppSsg.cache_save_with_backup(path, second_cache).ok to be yes
+    set second_backup to AppSsg.cache_load(backup)
+    expect second_backup.status to be "ok"
+    expect AppSsg.cache_find(second_backup.cache, "a.md").fingerprint to be "one"
+    set third_cache to AppSsg.empty_cache(nothing)
+    set third_cache.entries to [{source: "c.md", fingerprint: "three", output_hash: "h3"}]
+    expect AppSsg.cache_save_with_backup(path, third_cache).ok to be yes
+    set rotated to AppSsg.cache_load(backup)
+    expect rotated.status to be "ok"
+    expect AppSsg.cache_find(rotated.cache, "b.md").fingerprint to be "two"
+    expect AppSsg.cache_find(rotated.cache, "a.md") is nothing to be yes
+    expect contains(files.read(backup), "\"checksum\"") to be yes
+    expect AppSsg.cache_health(path).backup_status to be "ok"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "cli cache status reports recoverable backups and stale locks"
+    import AppSsg
+    set path to "tests/fixtures/public/.slice3-integrity-cli.json"
+    set backup to path + ".bak"
+    set quarantine to path + ".corrupt"
+    set lock_path to "tests/fixtures/public/.slice3-integrity.lock"
+    for each candidate in [path, backup, quarantine, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set first_cache to AppSsg.empty_cache(nothing)
+    set first_cache.entries to [{source: "a.md", fingerprint: "one", output_hash: "h1"}]
+    expect AppSsg.cache_save_with_backup(path, first_cache).ok to be yes
+    set second_cache to AppSsg.empty_cache(nothing)
+    set second_cache.entries to [{source: "b.md", fingerprint: "two", output_hash: "h2"}]
+    expect AppSsg.cache_save_with_backup(path, second_cache).ok to be yes
+    files.write(path, "{broken primary")
+    set healthy to AppSsg.run_command(["cache-status", "--cache-file", path])
+    expect healthy.ok to be yes
+    expect contains(healthy.output, "Cache invalid") to be yes
+    expect contains(healthy.output, "Backup recovery is available") to be yes
+    set repaired to AppSsg.run_command(["cache-repair", "--cache-file", path])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "Repaired cache from backup") to be yes
+    expect files.exists(quarantine) to be yes
+    set rechecked to AppSsg.run_command(["cache-status", "--cache-file", path])
+    expect contains(rechecked.output, "Cache ok") to be yes
+    expect contains(rechecked.output, "Backup recovery is available") to be no
+    files.write(lock_path, json.stringify({pid: 0, session: "old", epoch: time.now().seconds - 10000, app: "app-ssg", version: "0.1.0"}))
+    set stale to AppSsg.run_command(["lock-status", "--lock-file", lock_path])
+    expect stale.ok to be yes
+    expect contains(stale.output, "Lock stale") to be yes
+    files.write(lock_path, json.stringify({pid: 2147483647, session: "dead", epoch: time.now().seconds, app: "app-ssg", version: "0.1.0"}))
+    set dead to AppSsg.run_command(["lock-status", "--lock-file", lock_path])
+    expect dead.ok to be yes
+    expect contains(dead.output, "Lock stale") to be yes
+    expect contains(dead.output, "2147483647") to be yes
+    files.write(lock_path, "not a lock")
+    set malformed to AppSsg.run_command(["lock-status", "--lock-file", lock_path])
+    expect malformed.ok to be yes
+    expect contains(malformed.output, "Lock stale") to be yes
+    for each candidate in [path, backup, quarantine, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "watch prunes output when a source disappears and reports the change"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set cache_path to output_dir + "/.slice3-integrity-watch.json"
+    set temp_path to "tests/fixtures/content/slice3-integrity-watch.md"
+    set temp_output to output_dir + "/slice3-integrity-watch.html"
+    for each candidate in [cache_path, cache_path + ".bak", temp_output]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(temp_path, "---\ntitle: Watch Prune\n---\n# Watched\n")
+    set options to {content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: cache_path}
+    set first to AppSsg.watch_tick(options, nothing)
+    expect first.ok to be yes
+    expect contains(first.changed, temp_path) to be yes
+    expect files.exists(temp_output) to be yes
+    files.delete(temp_path)
+    set second to AppSsg.watch_tick(options, first)
+    expect second.ok to be yes
+    expect contains(second.changed, temp_path) to be yes
+    expect contains(second.removed, temp_path) to be yes
+    expect files.exists(temp_output) to be no
+    for each output in second.result.outputs
+        if files.exists(output) then
+            files.delete(output)
+        end
+    end
+    for each candidate in [cache_path, cache_path + ".bak", temp_output]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+test "build reclaims a stale lock and releases it on success and failure"
+    import AppSsg
+    set output_dir to "tests/fixtures/public"
+    set lock_path to output_dir + "/.slice3-integrity-build.lock"
+    set cache_path to output_dir + "/.slice3-integrity-build.json"
+    for each candidate in [lock_path, cache_path, cache_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(lock_path, json.stringify({pid: 0, session: "old", epoch: time.now().seconds - 10000, app: "app-ssg", version: "0.1.0"}))
+    set built to AppSsg.build_site({content_dir: "tests/fixtures/content", output_dir: output_dir, layout_source: "", write: yes, drafts: no, cache: yes, cache_path: cache_path, lock: yes, lock_path: lock_path})
+    expect built.ok to be yes
+    expect built.lock_stale to be yes
+    expect files.exists(lock_path) to be no
+    for each output in built.outputs
+        if files.exists(output) then
+            files.delete(output)
+        end
+    end
+    files.write(lock_path, "not a lock")
+    set failed to AppSsg.build_site({content_dir: "tests/fixtures/missing-content", output_dir: output_dir, layout_source: "", write: no, drafts: no, cache: no, lock: yes, lock_path: lock_path})
+    expect failed.ok to be no
+    expect files.exists(lock_path) to be no
+    for each candidate in [lock_path, cache_path, cache_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
