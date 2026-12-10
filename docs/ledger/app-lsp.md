@@ -171,3 +171,57 @@ cap as state loads before replacing the primary or backup snapshot.
   added; this slice inherits LSP-001 through LSP-010. Verification:
   `rb test` passes 100 tests across six test files and
   `ops-core/verify.sh app-lsp target-repo` exits 0.
+
+## Slice 3 hardening follow-up (this run)
+
+- Preserved every existing `src/`, module-link, and test file and re-verified
+  the shipped persistence, scheduler, recovery, and CLI implementations with
+  `ops-core/verify.sh app-lsp`.
+- Fixed a scheduled-stream cancellation regression: a valid `$/cancelRequest`
+  notification was recorded in the cancellation set but then also dispatched as
+  a normal message, inflating the `processed` and notification counters. The
+  scheduler now stages cancellation notifications only for their side effect,
+  while request-form cancellations (those with a top-level id) are still
+  dispatched so they receive their JSON-RPC `null` acknowledgement.
+- Kept the scheduled cancellation path idempotent: the pre-staged cancellation
+  and the dispatch handler both use `hcancelled_add`, so a request-form cancel
+  records exactly one cancellation and one response.
+- Synced the fix into `src/modules/AppLsp.rb` and `modules/AppLsp.rb` so root
+  and `src/` imports behave identically.
+- No new core APIs were required and no new `[BLOCKED_BY_CORE]` items were
+  added; this slice inherits LSP-001 through LSP-010. Verification:
+  `rb test` passes 101 tests across six test files and
+  `ops-core/verify.sh app-lsp target-repo` exits 0.
+
+## Slice 3 edge-case hardening (this run)
+
+- Preserved all existing `src/`, module-link, and test files. Added
+  `tests/app-lsp_slice3_test.rbl` and kept the original suites passing.
+- Fixed a scheduled-stream persistence gap: a notification-form
+  `$/cancelRequest` is staged only for its side effect, so when it was the
+  final frame (or the only frame) no later message triggered a snapshot write
+  and the cancellation was lost on restart. The scheduler now flushes any
+  trailing cancellation state once, with the same `persisted` counter
+  accounting and rollback-on-failure semantics as ordinary messages.
+- Hardened `drain_queue` against hand-edited/foreign snapshots: pending entries
+  that are not records, lack a valid string/number id, or lack a text method
+  are dropped and counted as rejected instead of raising a property-access
+  error. Field reads now use `hrecord_get` so a missing `params` key is safe.
+- Rejected fractional LSP positions and byte counts before they reach
+  Redblue list slicing. `word_at_position`, `offset_for_position`, `char_at`,
+  and `take_bytes` now require whole numbers, so a client position such as
+  `1.5` returns an empty/safe result instead of raising.
+- Sanitised counters to non-negative whole numbers on load and when adopting a
+  state record. Negative or fractional persisted `received`/`stats` values can
+  no longer make summaries or subsequent increments nonsensical.
+- Collapsed duplicate persisted document URIs with last-wins semantics,
+  matching `put_document`, so outlines, lookups, and references cannot
+  double-count one document restored from a hand-edited snapshot.
+- Added coverage for malformed queue drains, counter clamping, duplicate
+  snapshot documents, trailing scheduled-cancellation persistence (success and
+  failed write), fractional positions through a framed request, inline
+  `--state=` restore serving, and missing-state recovery CLI errors.
+- No new core APIs were required and no new `[BLOCKED_BY_CORE]` items were
+  added; this slice inherits LSP-001 through LSP-010. Verification:
+  `rb test` passes 109 tests across seven test files and
+  `ops-core/verify.sh app-lsp target-repo` exits 0.

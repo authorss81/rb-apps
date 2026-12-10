@@ -32,8 +32,9 @@ request queue, definition/completion navigation, and a complete CLI.
 - CLI modes for checking diagnostics and outlines without starting a daemon.
 - Checksummed JSON state snapshots with atomic temporary-file renames, a
   `.bak` copy of the previous valid snapshot, and automatic recovery when the
-  primary snapshot is missing or corrupt. Malformed persisted documents and
-  counter types are sanitized on load.
+  primary snapshot is missing or corrupt. Malformed persisted documents,
+  duplicate URIs, and non-numeric, negative, or fractional counters are
+  sanitized on load.
 - Optimistic-concurrency snapshot saves: read the current checksum, then write
   only when the file still matches, so two processes cannot silently overwrite
   each other's state.
@@ -45,7 +46,10 @@ request queue, definition/completion navigation, and a complete CLI.
 - A bounded, duplicate-rejecting request queue, `$/cancelRequest` tracking, and
   deterministic cancellation-aware scheduled streaming. Pending queue entries
   and cancellation keys are persisted in state snapshots and sanitized on
-  load, so a restarted server can resume or cancel queued requests.
+  load, so a restarted server can resume or cancel queued requests. Malformed
+  pending records are dropped and counted as rejected during a drain instead of
+  crashing the scheduler, and a trailing notification-form cancellation is
+  flushed to the snapshot so it survives a restart.
 - Incremental counters for requests, notifications, errors, cancellations,
   persisted snapshots, recovered snapshots, rejected queue entries, and
   restarts. Every dispatched message increments `received` exactly once, and
@@ -53,7 +57,8 @@ request queue, definition/completion navigation, and a complete CLI.
   A successful snapshot already contains its own `persisted` increment, while a
   failed write rolls the counter back so live and reloaded states agree.
 - A `--frame-report FILE` diagnostic command and inline `--option=value` forms
-  (`--check=`, `--outline=`, `--serve=`, `--frame-report=`) for scripting.
+  (`--check=`, `--outline=`, `--serve=`, `--frame-report=`, `--state=`,
+  `--max-frame-bytes=`) for scripting.
 - `--verbose` emits a deterministic run summary to stderr (command, file,
   state, frame byte limit, document/message/error/processed/persisted counts),
   for successful and failed commands alike.
@@ -61,8 +66,9 @@ request queue, definition/completion navigation, and a complete CLI.
   non-object/non-array params are rejected with standard error codes before
   they reach a handler.
 - Defensive public APIs: malformed records, missing paths, non-list arguments,
-  and wrong-typed positions return descriptive results instead of raising, so a
-  bad client frame or CLI value cannot crash the process.
+  wrong-typed positions, and fractional list/byte indices return descriptive
+  results instead of raising, so a bad client frame or CLI value cannot crash
+  the process.
 
 ## Layout
 
@@ -84,6 +90,9 @@ request queue, definition/completion navigation, and a complete CLI.
 - `tests/app-lsp_reliability_test.rbl` - persisted-counter agreement across
   reloads and failed writes, whitespace-tolerant resynchronization, empty search
   needles, and `--verbose` CLI summaries.
+- `tests/app-lsp_slice3_test.rbl` - fractional-position and malformed-queue
+  guards, counter/duplicate-document sanitisation, trailing scheduled-cancel
+  persistence, and inline `--state=` restore coverage.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -273,7 +282,9 @@ persisted restart counters, persisted queue/cancellation state, inline
 `--option=value` parsing, `--frame-report` fault summaries,
 hardened-stream processed counts, persisted-counter agreement across reloads
 and failed writes, whitespace-tolerant frame resynchronization, empty search
-needles, and `--verbose` CLI summaries. It
+needles, `--verbose` CLI summaries, fractional-position and malformed-queue
+guards, counter and duplicate-document sanitisation, trailing scheduled-cancel
+persistence, and inline `--state=` restore. It
 also checks missing primary recovery, malformed persisted documents and counter
 types, malformed-value guards across every public helper, strict JSON-RPC
 version/id/params validation, and CLI option containers with wrong types.

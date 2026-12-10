@@ -1,0 +1,200 @@
+// app-lsp Slice 3 hardening tests.
+//
+// These tests exercise real-world edge cases around malformed client
+// positions, hand-edited queue state, counter sanitisation, duplicate
+// snapshots, trailing scheduled cancellations, and CLI restore completeness.
+// Every temporary path lives below tests/ and is removed again.
+
+test "slice3 fractional positions and byte counts are rejected safely"
+    import AppLsp
+    set s1_text to "module Demo\n    to greet()\n    end\nend\n"
+    expect AppLsp.word_at_position(s1_text, 0.5, 0) to be ""
+    expect AppLsp.word_at_position(s1_text, 0, 1.5) to be ""
+    expect AppLsp.word_at_position(s1_text, 0, 0) to be "module"
+    expect AppLsp.offset_for_position(s1_text, 0.5, 0) to be 0
+    expect AppLsp.offset_for_position(s1_text, 1, 1.5) to be 0
+    expect AppLsp.take_bytes("abcd", 1.5) to be ""
+    expect AppLsp.take_bytes("abcd", 2) to be "ab"
+    expect AppLsp.char_at("abc", 0.5) to be ""
+    expect AppLsp.char_at("abc", 1) to be "b"
+
+    set s1_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///fraction.rb", version: 1, text: s1_text}}}
+    set s1_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s1_open))
+    set s1_request to {jsonrpc: "2.0", id: 1, method: "textDocument/definition", params: {textDocument: {uri: "file:///fraction.rb"}, position: {line: 0.5, character: 0}}}
+    set s1_response to AppLsp.serve_stream(s1_opened.state, AppLsp.frame_message(s1_request))
+    expect s1_response.messages[0].id to be 1
+    expect s1_response.messages[0].result to be []
+end
+
+test "slice3 malformed pending records are dropped on drain"
+    import AppLsp
+    set s2_state to AppLsp.new_state(0)
+    set s2_state.pending to [{id: 7, method: "workspace/symbol", params: {query: ""}}, {method: "workspace/symbol"}, {id: 8}, "not a record", {id: 9, method: "workspace/symbol", params: {query: ""}}]
+    set s2_drained to AppLsp.drain_queue(s2_state, 0)
+    expect s2_drained.processed to be 2
+    expect length(s2_drained.messages) to be 2
+    expect s2_drained.messages[0].id to be 7
+    expect s2_drained.messages[1].id to be 9
+    expect s2_drained.state.stats.rejected to be 3
+    expect s2_drained.state.pending to be []
+
+    set s2_limited_state to AppLsp.new_state(0)
+    set s2_limited_state.pending to [{id: 1, method: "workspace/symbol"}, {id: 2}, {id: 3, method: "workspace/symbol"}]
+    set s2_limited to AppLsp.drain_queue(s2_limited_state, 1)
+    expect s2_limited.processed to be 1
+    expect s2_limited.state.stats.rejected to be 1
+    expect length(s2_limited.state.pending) to be 1
+    expect s2_limited.state.pending[0].id to be 3
+end
+
+test "slice3 counters are clamped to non-negative whole numbers"
+    import AppLsp
+    set s3_state to {documents: [], initialized: no, shutdown: no, received: -5, pending: [], cancelled: [], cache: [], journal: [], stats: {requests: -2, notifications: 2.7, errors: -1, cancellations: 1.5, persisted: -9, recovered: 0, rejected: 0, restarted: 0}}
+    set s3_drained to AppLsp.drain_queue(s3_state, 0)
+    expect s3_drained.state.received to be 0
+    expect s3_drained.state.stats.requests to be 0
+    expect s3_drained.state.stats.notifications to be 2
+    expect s3_drained.state.stats.errors to be 0
+    expect s3_drained.state.stats.cancellations to be 1
+    expect s3_drained.state.stats.persisted to be 0
+
+    set s3_path to "tests/.app_lsp_slice3_counters.json"
+    for each s3_cleanup in [s3_path, s3_path + ".bak"]
+        if files.exists(s3_cleanup) then
+            files.delete(s3_cleanup)
+        end
+    end
+    set s3_body_record to {documents: [], initialized: no, shutdown: no, received: -3, pending: [], cancelled: [], stats: {requests: -4, notifications: 5.9, errors: -2, cancellations: 0, persisted: -1, recovered: 0, rejected: 0, restarted: 0}}
+    set s3_body to json.stringify(s3_body_record)
+    set s3_envelope to {format: "app-lsp-state", version: 1, server: "app-lsp", server_version: "0.1.0", saved_at: 0, checksum: hash_sha256(s3_body), body: s3_body}
+    files.write(s3_path, json.stringify(s3_envelope))
+    set s3_loaded to AppLsp.load_state(s3_path)
+    expect s3_loaded.ok to be yes
+    expect s3_loaded.state.received to be 0
+    expect s3_loaded.state.stats.requests to be 0
+    expect s3_loaded.state.stats.notifications to be 5
+    expect s3_loaded.state.stats.errors to be 0
+    expect s3_loaded.state.stats.persisted to be 0
+    for each s3_cleanup in [s3_path, s3_path + ".bak"]
+        if files.exists(s3_cleanup) then
+            files.delete(s3_cleanup)
+        end
+    end
+end
+
+test "slice3 duplicate persisted documents collapse to the last copy"
+    import AppLsp
+    set s4_path to "tests/.app_lsp_slice3_duplicates.json"
+    for each s4_cleanup in [s4_path, s4_path + ".bak"]
+        if files.exists(s4_cleanup) then
+            files.delete(s4_cleanup)
+        end
+    end
+    set s4_body_record to {documents: [{uri: "file:///dup.rb", text: "module A\nend\n", version: 1, language_id: "redblue"}, {uri: "file:///other.rb", text: "module B\nend\n", version: 1, language_id: "redblue"}, {uri: "file:///dup.rb", text: "module C\nend\n", version: 2, language_id: "redblue"}], initialized: no, shutdown: no, received: 0, pending: [], cancelled: [], stats: {requests: 0, notifications: 0, errors: 0, cancellations: 0, persisted: 0, recovered: 0, rejected: 0, restarted: 0}}
+    set s4_body to json.stringify(s4_body_record)
+    set s4_envelope to {format: "app-lsp-state", version: 1, server: "app-lsp", server_version: "0.1.0", saved_at: 0, checksum: hash_sha256(s4_body), body: s4_body}
+    files.write(s4_path, json.stringify(s4_envelope))
+    set s4_loaded to AppLsp.load_state(s4_path)
+    expect s4_loaded.ok to be yes
+    expect length(s4_loaded.state.documents) to be 2
+    set s4_dup to AppLsp.find_document(s4_loaded.state.documents, "file:///dup.rb")
+    expect s4_dup is not nothing to be yes
+    expect s4_dup.text to be "module C\nend\n"
+    expect s4_dup.version to be 2
+    set s4_other to AppLsp.find_document(s4_loaded.state.documents, "file:///other.rb")
+    expect s4_other is not nothing to be yes
+    expect s4_other.text to be "module B\nend\n"
+    for each s4_cleanup in [s4_path, s4_path + ".bak"]
+        if files.exists(s4_cleanup) then
+            files.delete(s4_cleanup)
+        end
+    end
+end
+
+test "slice3 trailing scheduled cancellation is persisted for restart"
+    import AppLsp
+    set s5_path to "tests/.app_lsp_slice3_trailing_cancel.json"
+    for each s5_cleanup in [s5_path, s5_path + ".bak"]
+        if files.exists(s5_cleanup) then
+            files.delete(s5_cleanup)
+        end
+    end
+    set s5_cancel to {jsonrpc: "2.0", method: "$/cancelRequest", params: {id: 99}}
+    set s5_result to AppLsp.serve_stream_scheduled(AppLsp.new_state(0), AppLsp.frame_message(s5_cancel), {state_path: s5_path, max_frame_bytes: 8388608})
+    expect s5_result.processed to be 0
+    expect s5_result.persisted to be 1
+    expect length(s5_result.errors) to be 0
+    expect length(s5_result.state.cancelled) to be 1
+    expect s5_result.state.cancelled[0] to be "number:99"
+    expect s5_result.state.stats.persisted to be 1
+    expect files.exists(s5_path) to be yes
+    set s5_loaded to AppLsp.load_state(s5_path)
+    expect s5_loaded.ok to be yes
+    expect length(s5_loaded.state.cancelled) to be 1
+    expect s5_loaded.state.cancelled[0] to be "number:99"
+    expect s5_loaded.state.stats.persisted to be 1
+    for each s5_cleanup in [s5_path, s5_path + ".bak"]
+        if files.exists(s5_cleanup) then
+            files.delete(s5_cleanup)
+        end
+    end
+end
+
+test "slice3 trailing scheduled cancellation survives a persist failure"
+    import AppLsp
+    set s6_cancel to {jsonrpc: "2.0", method: "$/cancelRequest", params: {id: 100}}
+    set s6_result to AppLsp.serve_stream_scheduled(AppLsp.new_state(0), AppLsp.frame_message(s6_cancel), {state_path: "tests/.app_lsp_slice3_missing_dir/state.json", max_frame_bytes: 8388608})
+    expect s6_result.processed to be 0
+    expect s6_result.persisted to be 0
+    expect s6_result.state.stats.persisted to be 0
+    expect length(s6_result.errors) to be 1
+    expect s6_result.errors[0].kind to be "persist-failed"
+    expect length(s6_result.state.cancelled) to be 1
+    expect s6_result.state.cancelled[0] to be "number:100"
+end
+
+test "slice3 CLI inline restore serves persisted documents"
+    import AppLsp
+    set s7_path to "tests/.app_lsp_slice3_cli_state.json"
+    set s7_replay to "tests/.app_lsp_slice3_cli_replay.txt"
+    for each s7_cleanup in [s7_path, s7_path + ".bak", s7_replay]
+        if files.exists(s7_cleanup) then
+            files.delete(s7_cleanup)
+        end
+    end
+    set s7_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///cli.rb", version: 1, text: "module Cli\n    to run()\n    end\nend\n"}}}
+    set s7_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s7_open))
+    set s7_saved to AppLsp.save_state(s7_path, s7_opened.state)
+    expect s7_saved.ok to be yes
+    set s7_request to {jsonrpc: "2.0", id: 41, method: "workspace/symbol", params: {query: "run"}}
+    files.write(s7_replay, AppLsp.frame_message(s7_request))
+    set s7_run to AppLsp.run_command(["--serve=" + s7_replay, "--state=" + s7_path, "--restore"])
+    expect s7_run.ok to be yes
+    expect s7_run.error to be ""
+    expect contains(s7_run.output, "Content-Length:") to be yes
+    expect length(s7_run.result.state.documents) to be 1
+    expect s7_run.result.state.stats.restarted to be 1
+    expect s7_run.result.persisted to be 1
+    set s7_reloaded to AppLsp.load_state(s7_path)
+    expect s7_reloaded.ok to be yes
+    expect length(s7_reloaded.state.documents) to be 1
+    expect s7_reloaded.state.stats.restarted to be 1
+    for each s7_cleanup in [s7_path, s7_path + ".bak", s7_replay]
+        if files.exists(s7_cleanup) then
+            files.delete(s7_cleanup)
+        end
+    end
+end
+
+test "slice3 CLI recovery commands report missing state paths"
+    import AppLsp
+    set s8_recover to AppLsp.run_command(["--recover"])
+    expect s8_recover.ok to be no
+    expect contains(s8_recover.error, "needs --state") to be yes
+    set s8_info to AppLsp.run_command(["--state-info"])
+    expect s8_info.ok to be no
+    expect contains(s8_info.error, "needs --state") to be yes
+    set s8_restore to AppLsp.run_command(["--restore"])
+    expect s8_restore.ok to be no
+    expect contains(s8_restore.error, "needs --state") to be yes
+end

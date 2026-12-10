@@ -75,13 +75,40 @@ module AppLsp
         give back no
     end
 
+    // Redblue list indices and byte counts must be whole numbers.  LSP
+    // positions arrive as JSON numbers, so a malicious or buggy client can
+    // send 1.5 and every helper that slices by position has to reject it
+    // instead of reaching a runtime `take`/index error.
+    to hwhole_number(hwn_value)
+        if not is_number(hwn_value) then
+            give back no
+        end
+        if floor(hwn_value) is not hwn_value then
+            give back no
+        end
+        give back yes
+    end
+
+    // Counters are monotonic non-negative integers.  A hand-edited snapshot
+    // (or a foreign format) may carry negatives or fractions; sanitise them so
+    // summaries and subsequent increments stay meaningful.
+    to hcount_clean(hcc_value)
+        if not is_number(hcc_value) then
+            give back 0
+        end
+        if hcc_value < 0 then
+            give back 0
+        end
+        give back floor(hcc_value)
+    end
+
     // ---- small text helpers -------------------------------------------------
 
     to char_at(cch_value, cch_index)
         if not is_text(cch_value) then
             give back ""
         end
-        if not is_number(cch_index) then
+        if hwhole_number(cch_index) is no then
             give back ""
         end
         if cch_index < 0 or cch_index >= length(cch_value) then
@@ -483,7 +510,10 @@ module AppLsp
     end
 
     to take_bytes(tkb_text, tkb_count)
-        if not is_text(tkb_text) or not is_number(tkb_count) then
+        if not is_text(tkb_text) then
+            give back ""
+        end
+        if hwhole_number(tkb_count) is no then
             give back ""
         end
         set tkb_bytes to bytes_from_text(tkb_text)
@@ -658,38 +688,14 @@ module AppLsp
         if not is_record(hse_stats) then
             give back hse_out
         end
-        set hse_out.requests to hrecord_get(hse_stats, "requests", 0)
-        set hse_out.notifications to hrecord_get(hse_stats, "notifications", 0)
-        set hse_out.errors to hrecord_get(hse_stats, "errors", 0)
-        set hse_out.cancellations to hrecord_get(hse_stats, "cancellations", 0)
-        set hse_out.persisted to hrecord_get(hse_stats, "persisted", 0)
-        set hse_out.recovered to hrecord_get(hse_stats, "recovered", 0)
-        set hse_out.rejected to hrecord_get(hse_stats, "rejected", 0)
-        set hse_out.restarted to hrecord_get(hse_stats, "restarted", 0)
-        if not is_number(hse_out.requests) then
-            set hse_out.requests to 0
-        end
-        if not is_number(hse_out.notifications) then
-            set hse_out.notifications to 0
-        end
-        if not is_number(hse_out.errors) then
-            set hse_out.errors to 0
-        end
-        if not is_number(hse_out.cancellations) then
-            set hse_out.cancellations to 0
-        end
-        if not is_number(hse_out.persisted) then
-            set hse_out.persisted to 0
-        end
-        if not is_number(hse_out.recovered) then
-            set hse_out.recovered to 0
-        end
-        if not is_number(hse_out.rejected) then
-            set hse_out.rejected to 0
-        end
-        if not is_number(hse_out.restarted) then
-            set hse_out.restarted to 0
-        end
+        set hse_out.requests to hcount_clean(hrecord_get(hse_stats, "requests", 0))
+        set hse_out.notifications to hcount_clean(hrecord_get(hse_stats, "notifications", 0))
+        set hse_out.errors to hcount_clean(hrecord_get(hse_stats, "errors", 0))
+        set hse_out.cancellations to hcount_clean(hrecord_get(hse_stats, "cancellations", 0))
+        set hse_out.persisted to hcount_clean(hrecord_get(hse_stats, "persisted", 0))
+        set hse_out.recovered to hcount_clean(hrecord_get(hse_stats, "recovered", 0))
+        set hse_out.rejected to hcount_clean(hrecord_get(hse_stats, "rejected", 0))
+        set hse_out.restarted to hcount_clean(hrecord_get(hse_stats, "restarted", 0))
         give back hse_out
     end
 
@@ -758,6 +764,7 @@ module AppLsp
         if not is_number(hsn_received) then
             set hsn_received to 0
         end
+        set hsn_received to hcount_clean(hsn_received)
         give back {documents: hsn_documents, initialized: hsn_initialized, shutdown: hsn_shutdown, received: hsn_received, pending: hsn_pending, cancelled: hsn_cancelled, cache: hsn_cache, journal: hsn_journal, stats: hsn_stats}
     end
 
@@ -888,7 +895,7 @@ module AppLsp
         if not is_text(ofp_text) then
             give back 0
         end
-        if not is_number(ofp_line) or not is_number(ofp_character) then
+        if hwhole_number(ofp_line) is no or hwhole_number(ofp_character) is no then
             give back 0
         end
         if ofp_line < 0 or ofp_character < 0 then
@@ -1297,7 +1304,10 @@ module AppLsp
                     if hrp_language is "" then
                         set hrp_language to htext_or(hrecord_get(hrp_document, "languageId", ""), "")
                     end
-                    set hrp_documents to push(hrp_documents, {uri: hrecord_get(hrp_document, "uri", ""), text: hrp_text, version: hrp_version, language_id: hrp_language})
+                    // Duplicate URIs can only come from a hand-edited snapshot;
+                    // last-wins matches put_document so lookup, outlines, and
+                    // references never double-count one document.
+                    set hrp_documents to put_document(hrp_documents, {uri: hrecord_get(hrp_document, "uri", ""), text: hrp_text, version: hrp_version, language_id: hrp_language})
                 end
             end
         end
@@ -1310,9 +1320,7 @@ module AppLsp
             set hrp_state.shutdown to yes
         end
         set hrp_received to hrecord_get(hrp_payload, "received", 0)
-        if is_number(hrp_received) then
-            set hrp_state.received to hrp_received
-        end
+        set hrp_state.received to hcount_clean(hrp_received)
         set hrp_state.stats to hstats_ensure(hrecord_get(hrp_payload, "stats", nothing))
         set hrp_state.pending to hstate_restore_pending(hrecord_get(hrp_payload, "pending", []))
         set hrp_state.cancelled to hstate_restore_cancelled(hrecord_get(hrp_payload, "cancelled", []))
@@ -1646,7 +1654,7 @@ module AppLsp
         if not is_text(wap_text) then
             give back ""
         end
-        if not is_number(wap_line) or not is_number(wap_character) then
+        if hwhole_number(wap_line) is no or hwhole_number(wap_character) is no then
             give back ""
         end
         if wap_line < 0 or wap_character < 0 then
@@ -2101,11 +2109,24 @@ module AppLsp
         end
         set drq_index to 0
         while drq_index < length(drq_next.pending)
-            if drq_limit_value > 0 and drq_processed >= drq_limit_value then
-                set drq_remaining to push(drq_remaining, drq_next.pending[drq_index])
+            set drq_entry to drq_next.pending[drq_index]
+            set drq_valid to no
+            if is_record(drq_entry) then
+                set drq_entry_id to hrecord_get(drq_entry, "id", nothing)
+                set drq_entry_method to hrecord_get(drq_entry, "method", nothing)
+                if hvalid_id(drq_entry_id) is yes and is_text(drq_entry_method) then
+                    set drq_valid to yes
+                end
+            end
+            if drq_valid is no then
+                // A malformed record can only arrive from a hand-edited state
+                // because queue_request validates first.  Drop it and account
+                // for the rejection instead of crashing the drain loop.
+                set drq_next.stats to hstats_bump(drq_next.stats, "rejected", 1)
+            else if drq_limit_value > 0 and drq_processed >= drq_limit_value then
+                set drq_remaining to push(drq_remaining, drq_entry)
             else
-                set drq_entry to drq_next.pending[drq_index]
-                set drq_body to json.stringify({jsonrpc: "2.0", id: drq_entry.id, method: drq_entry.method, params: drq_entry.params})
+                set drq_body to json.stringify({jsonrpc: "2.0", id: drq_entry_id, method: drq_entry_method, params: hrecord_get(drq_entry, "params", nothing)})
                 set drq_result to handle_body(drq_next, drq_body)
                 set drq_next to drq_result.state
                 for each drq_message in drq_result.messages
@@ -2175,31 +2196,6 @@ module AppLsp
         for each sss_error in sss_report.errors
             set sss_errors to push(sss_errors, sss_error)
         end
-        set sss_stage to []
-        for each sss_body in sss_report.bodies
-            set sss_message to nothing
-            try
-                set sss_message to json.parse(sss_body)
-            catch error
-                set sss_message to nothing
-            end
-            if is_record(sss_message) then
-                if hrecord_get(sss_message, "method", "") is "$/cancelRequest" then
-                    set sss_params to hrecord_get(sss_message, "params", nothing)
-                    if is_record(sss_params) then
-                        set sss_id to hrecord_get(sss_params, "id", nothing)
-                        if hvalid_id(sss_id) is yes then
-                            set sss_next to hcancelled_add(sss_next, sss_id)
-                        end
-                    end
-                end
-            end
-            set sss_stage to push(sss_stage, {body: sss_body, message: sss_message})
-        end
-        set sss_messages to []
-        set sss_exit to no
-        set sss_persisted to 0
-        set sss_persist_error to ""
         set sss_path to hrecord_get(sss_options, "state_path", nothing)
         set sss_persist to no
         if is_text(sss_path) then
@@ -2207,6 +2203,42 @@ module AppLsp
                 set sss_persist to yes
             end
         end
+        set sss_stage to []
+        set sss_cancel_dirty to no
+        for each sss_body in sss_report.bodies
+            set sss_message to nothing
+            try
+                set sss_message to json.parse(sss_body)
+            catch error
+                set sss_message to nothing
+            end
+            set sss_cancel to no
+            if is_record(sss_message) then
+                if hrecord_get(sss_message, "method", "") is "$/cancelRequest" then
+                    set sss_params to hrecord_get(sss_message, "params", nothing)
+                    if is_record(sss_params) then
+                        set sss_id to hrecord_get(sss_params, "id", nothing)
+                        if hvalid_id(sss_id) is yes then
+                            set sss_before to length(sss_next.cancelled)
+                            set sss_next to hcancelled_add(sss_next, sss_id)
+                            if length(sss_next.cancelled) > sss_before then
+                                set sss_cancel_dirty to yes
+                            end
+                            if hrecord_get(sss_message, "id", nothing) is nothing then
+                                set sss_cancel to yes
+                            end
+                        end
+                    end
+                end
+            end
+            if sss_cancel is no then
+                set sss_stage to push(sss_stage, {body: sss_body, message: sss_message})
+            end
+        end
+        set sss_messages to []
+        set sss_exit to no
+        set sss_persisted to 0
+        set sss_persist_error to ""
         for each sss_entry in sss_stage
             set sss_result to handle_body(sss_next, sss_entry.body)
             set sss_next to sss_result.state
@@ -2225,9 +2257,27 @@ module AppLsp
                     set sss_persist_error to sss_saved.message
                     set sss_errors to push(sss_errors, {kind: "persist-failed", offset: 0, message: sss_saved.message})
                 end
+                // This snapshot already carries every cancellation seen so far.
+                set sss_cancel_dirty to no
             end
             if sss_result.exit is yes then
                 set sss_exit to yes
+            end
+        end
+        // A notification-form cancel is staged only for its side effect, so a
+        // trailing one has no later message to trigger a write.  Flush the
+        // accumulated cancellation state once so a restart can honour it.
+        if sss_persist is yes then
+            if sss_cancel_dirty is yes then
+                set sss_next.stats to hstats_bump(sss_next.stats, "persisted", 1)
+                set sss_saved to hstate_save(sss_path, sss_next)
+                if sss_saved.ok is yes then
+                    set sss_persisted to sss_persisted + 1
+                else
+                    set sss_next.stats to hstats_bump(sss_next.stats, "persisted", -1)
+                    set sss_persist_error to sss_saved.message
+                    set sss_errors to push(sss_errors, {kind: "persist-failed", offset: 0, message: sss_saved.message})
+                end
             end
         end
         give back {state: sss_next, messages: sss_messages, errors: sss_errors, exit: sss_exit, output: render_messages(sss_messages), persisted: sss_persisted, persist_error: sss_persist_error, processed: length(sss_stage)}
