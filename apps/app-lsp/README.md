@@ -5,6 +5,11 @@ Redblue. It keeps an in-memory copy of each open document, publishes syntax
 diagnostics after open/change/save, and returns a document outline for modules,
 objects, functions, constants, and tests.
 
+Slice 2 adds production hardening around the protocol core: checksummed state
+snapshots with atomic writes and backup recovery, a lossless frame decoder that
+classifies framing faults and resynchronizes, a cooperative cancellation-aware
+request queue, definition/completion navigation, and a complete CLI.
+
 ## Features
 
 - LSP `Content-Length` framing over stdin/stdout.
@@ -12,18 +17,34 @@ objects, functions, constants, and tests.
 - `textDocument/didOpen`, `didChange`, `didSave`, and `didClose` notifications.
 - `textDocument/publishDiagnostics` after every open, change, and save.
 - `textDocument/documentSymbol` and `workspace/symbol` outline queries.
+- `textDocument/definition` and `textDocument/completion` navigation from open
+  document symbols.
 - A `textDocument/hover` placeholder that returns `null`.
 - Diagnostics for unterminated strings, balanced delimiters, stray `end`
   keywords, and unclosed blocks.
 - CLI modes for checking diagnostics and outlines without starting a daemon.
+- Checksummed JSON state snapshots with atomic temporary-file renames, a
+  `.bak` copy of the previous valid snapshot, and automatic recovery when the
+  primary snapshot is missing or corrupt.
+- A lossless frame report that distinguishes incomplete headers, missing or
+  invalid `Content-Length`, oversized frames, and truncated bodies, and that
+  resynchronizes to the next frame when a header is malformed.
+- A bounded, duplicate-rejecting request queue, `$/cancelRequest` tracking, and
+  deterministic cancellation-aware scheduled streaming.
+- Incremental counters for requests, notifications, errors, cancellations,
+  persisted snapshots, recovered snapshots, rejected queue entries, and
+  restarts.
 
 ## Layout
 
-- `src/app-lsp.rb` - framing, diagnostics, outline, JSON-RPC dispatch, stdio
-  daemon, and CLI.
+- `src/app-lsp.rbl` - canonical entry point for new runs; delegates to the
+  production module.
+- `src/app-lsp.rb` - framing, diagnostics, outline, persistence, scheduling,
+  JSON-RPC dispatch, stdio daemon, and CLI.
 - `modules/AppLsp.rb` and `src/modules/AppLsp.rb` - import links so
   `import AppLsp` resolves from the project root and from `src/`.
-- `tests/app-lsp_test.rb` - deterministic unit and integration tests.
+- `tests/app-lsp_test.rb` - original deterministic unit and integration tests.
+- `tests/app-lsp_test.rbl` - Slice 2 hardening and edge-case tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -31,16 +52,26 @@ objects, functions, constants, and tests.
 From `apps/app-lsp`:
 
 ```sh
-rb run src/app-lsp.rb --stdio
-rb run src/app-lsp.rb --check path/to/file.rb
-rb run src/app-lsp.rb --outline path/to/file.rb
-rb run src/app-lsp.rb --help
-rb run src/app-lsp.rb --version
+rb run src/app-lsp.rbl --stdio
+rb run src/app-lsp.rbl --check path/to/file.rb
+rb run src/app-lsp.rbl --outline path/to/file.rb
+rb run src/app-lsp.rbl --serve path/to/frames.txt --state .app-lsp.state
+rb run src/app-lsp.rbl --state .app-lsp.state --restore
+rb run src/app-lsp.rbl --state-info --state .app-lsp.state
+rb run src/app-lsp.rbl --recover --state .app-lsp.state
+rb run src/app-lsp.rbl --help
+rb run src/app-lsp.rbl --version
 ```
 
 `--stdio` starts the language server. With no arguments the program also starts
 the stdio daemon. `--check` prints a JSON array of diagnostics. `--outline`
-prints a JSON array of document symbols.
+prints a JSON array of document symbols. `--serve FILE` replays a file of
+framed messages without reading stdin. `--state FILE` persists an atomic,
+checksummed snapshot after each processed message, and `--restore` loads it
+before serving. `--state-info` prints snapshot metadata and `--recover`
+restores a corrupt primary from its `.bak` copy. `--schedule` enables the
+cancellation-aware request scheduler, `--max-frame-bytes N` bounds frame size,
+and `--no-persist` disables writes for one run.
 
 ## Protocol
 
@@ -119,6 +150,20 @@ Important functions:
 | `parse_frames(text)` | list of JSON body strings |
 | `handle_body(state, body)` | `{state, messages, exit}` |
 | `serve_stream(state, text)` | `{state, messages, exit, output}` |
+| `serve_stream_hardened(state, text, options)` | fault-tolerant framed stream |
+| `serve_stream_scheduled(state, text, options)` | cancellation-aware stream |
+| `parse_frames_report(text, max_bytes)` | `{bodies, errors}` frame report |
+| `queue_request(state, message)` | queue a pending JSON-RPC request |
+| `cancel_request(state, id)` | mark a request id as cancelled |
+| `drain_queue(state, limit)` | process pending requests |
+| `save_state(path, state)` | atomic checksummed snapshot |
+| `load_state(path)` | load a snapshot, recovering from `.bak` |
+| `state_info(path)` | compact snapshot metadata |
+| `definition_result(state, params)` | LSP definition locations |
+| `completion_result(state, params)` | symbol completion items |
+| `word_at_position(text, line, character)` | identifier under a position |
+| `parse_args(arguments)` | parsed CLI options |
+| `run_command(arguments)` | testable CLI result |
 | `new_state(received)` | initial server state |
 | `apply_edit(text, range, replacement)` | edited text |
 
@@ -154,4 +199,6 @@ rb test
 
 The suite covers framing, byte-accurate content lengths, diagnostics,
 outlines, document lifecycle, ranged edits, workspace symbols, JSON-RPC
-errors, shutdown/exit, and CLI help text.
+errors, shutdown/exit, CLI help text, state round-trips, backup recovery,
+checksum rejection, frame fault classification, cancellation scheduling,
+request queueing, definition/completion, and CLI replay.

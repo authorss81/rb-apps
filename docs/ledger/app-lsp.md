@@ -1,0 +1,39 @@
+# app-lsp findings ledger
+
+This file records app-lsp-specific `[BLOCKED_BY_CORE]` items. The shared
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
+edited by the app-lsp slice.
+
+| ID | Status | Target | Summary |
+|---|---|---|---|
+| LSP-001 | [BLOCKED_BY_CORE] | app-lsp / core stdin | Redblue exposes line-oriented `input()` but no raw byte or single-byte stdin reader. The live daemon therefore requires a newline after each frame body, and the recoverable frame report can parse exact in-memory frames but cannot read a non-newline-terminated live frame. |
+| LSP-002 | [BLOCKED_BY_CORE] | app-lsp / stdlib output | No newline-free stdout writer exists. `console.log` flushes but appends a newline, so the live daemon cannot emit an exact byte-for-byte LSP frame stream and adds one blank line after each frame. |
+| LSP-003 | [BLOCKED_BY_CORE] | app-lsp / stdlib files | No `fsync`/`fdatasync` or explicit flush API exists. State snapshots use a unique temporary sibling followed by an atomic rename and keep a `.bak` copy of the previous valid snapshot, which recovers from process crashes, but the write cannot be forced to stable storage before success, so power-loss durability depends on the operating system writeback policy. |
+| LSP-004 | [BLOCKED_BY_CORE] | app-lsp / core concurrency | No thread, async task, timer, select, poll, file-locking, or atomic exclusive-create API exists. The request queue and cancellation scheduler are deterministic and cooperative: frames are staged, `$/cancelRequest` is recorded, and pending entries are drained synchronously. Two processes can still write the same state path concurrently. |
+| LSP-005 | [BLOCKED_BY_CORE] | app-lsp / CLI exit status | Redblue exposes no process-exit or status-code API. `run_command` returns `{ok: no, error: ...}` for bad flags, missing files, corrupt snapshots, and stream faults, and `main` prints `Error: ...`, but the process still exits 0. |
+| LSP-006 | [BLOCKED_BY_CORE] | app-lsp / stdlib files | No directory-creation API exists. The parent directory of a `--state` snapshot must already exist; a missing parent is reported as a `persist-failed` stream error and the in-memory document state is preserved. |
+| LSP-007 | [BLOCKED_BY_CORE] | app-lsp / stdlib files | No `stat`, file-size, pre-read limit, or streaming-read API exists. Snapshot loading reads the whole file before enforcing the 8 MiB state cap, and frame parsing operates on already-buffered text. |
+| LSP-008 | [BLOCKED_BY_CORE] | app-lsp / stdlib crypto | No keyed MAC or HMAC API exists. Persisted state carries an unkeyed SHA-256 checksum, so accidental corruption and version mismatches are rejected, but an attacker who can rewrite the file can recompute the digest and forge a state that passes verification. |
+| LSP-009 | [BLOCKED_BY_CORE] | app-lsp / core bytes and text | LSP positions are UTF-16 code-unit offsets, while Redblue string indexing counts code points. Definition, completion, and word lookup are exact for ASCII and BMP text but need client-side position mapping for characters outside the Basic Multilingual Plane. |
+| LSP-010 | [BLOCKED_BY_CORE] | app-lsp / core stdin | `input()` has no explicit EOF signal distinct from an empty line. The live daemon treats a read error as EOF and otherwise depends on the line-oriented protocol; it cannot observe a half-written frame that lacks a trailing newline. |
+
+## Slice 2 notes
+
+Slice 2 added checksummed state snapshots with atomic temporary-file renames
+and `.bak` recovery, a lossless frame report that classifies incomplete
+headers, invalid `Content-Length`, oversized frames, and truncated bodies while
+resynchronizing to the next frame, a bounded duplicate-rejecting request queue,
+`$/cancelRequest` tracking, cancellation-aware scheduled streaming, definition
+and completion helpers, incremental counters, and a complete testable CLI.
+No new core APIs were required; the snapshot, queue, and CLI layers inherit
+LSP-003 through LSP-010.
+
+Redblue requires imported functions to be defined before use and dynamically
+scopes locals across calls, so hardening helpers use unique prefixes
+(`hstate_`, `hstats_`, `hrecord_`, `hcancelled_`, `hatomic_`, `hparse_`,
+`serve_stream_`, `queue_`, `drain_`, `definition_`, `completion_`, `word_`,
+`parse_`, and `run_`). The canonical entry is `src/app-lsp.rbl`; the
+production module remains `src/app-lsp.rb` with identical import links at
+`modules/AppLsp.rb` and `src/modules/AppLsp.rb`. The original `.rb` test file is
+preserved and the new hardening suite lives at
+`tests/app-lsp_test.rbl`.

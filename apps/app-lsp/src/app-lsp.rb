@@ -24,6 +24,19 @@ module AppLsp
 
     constant WORD_CHARS to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 
+    constant STATE_FORMAT to "app-lsp-state"
+    constant STATE_VERSION to 1
+    constant BACKUP_SUFFIX to ".bak"
+    constant MAX_STATE_BYTES to 8388608
+    constant MAX_FRAME_BYTES to 8388608
+    constant MAX_PENDING_REQUESTS to 256
+    constant MAX_COMPLETIONS to 100
+
+    constant ERROR_PARSE to -32700
+    constant ERROR_INVALID_REQUEST to -32600
+    constant ERROR_METHOD_NOT_FOUND to -32601
+    constant ERROR_REQUEST_CANCELLED to -32800
+
     // ---- small text helpers -------------------------------------------------
 
     to char_at(cch_value, cch_index)
@@ -504,7 +517,196 @@ module AppLsp
     // ---- document store -----------------------------------------------------
 
     to new_state(nst_marker)
-        give back {documents: [], initialized: no, shutdown: no, received: 0}
+        give back {documents: [], initialized: no, shutdown: no, received: 0, pending: [], cancelled: [], cache: [], journal: [], stats: {requests: 0, notifications: 0, errors: 0, cancellations: 0, persisted: 0, recovered: 0, rejected: 0, restarted: 0}}
+    end
+
+    // ---- immutable state helpers -------------------------------------------
+
+    to hrecord_get(hrg_record, hrg_name, hrg_fallback)
+        if not is_record(hrg_record) then
+            give back hrg_fallback
+        end
+        for each hrg_key in keys(hrg_record)
+            if hrg_key is hrg_name then
+                set hrg_found to collections.field(hrg_record, hrg_key)
+                if hrg_found is not nothing then
+                    give back hrg_found
+                end
+                give back hrg_fallback
+            end
+        end
+        give back hrg_fallback
+    end
+
+    to hstats_ensure(hse_stats)
+        set hse_out to {requests: 0, notifications: 0, errors: 0, cancellations: 0, persisted: 0, recovered: 0, rejected: 0, restarted: 0}
+        if not is_record(hse_stats) then
+            give back hse_out
+        end
+        set hse_out.requests to hrecord_get(hse_stats, "requests", 0)
+        set hse_out.notifications to hrecord_get(hse_stats, "notifications", 0)
+        set hse_out.errors to hrecord_get(hse_stats, "errors", 0)
+        set hse_out.cancellations to hrecord_get(hse_stats, "cancellations", 0)
+        set hse_out.persisted to hrecord_get(hse_stats, "persisted", 0)
+        set hse_out.recovered to hrecord_get(hse_stats, "recovered", 0)
+        set hse_out.rejected to hrecord_get(hse_stats, "rejected", 0)
+        set hse_out.restarted to hrecord_get(hse_stats, "restarted", 0)
+        if not is_number(hse_out.requests) then
+            set hse_out.requests to 0
+        end
+        if not is_number(hse_out.notifications) then
+            set hse_out.notifications to 0
+        end
+        if not is_number(hse_out.errors) then
+            set hse_out.errors to 0
+        end
+        if not is_number(hse_out.cancellations) then
+            set hse_out.cancellations to 0
+        end
+        if not is_number(hse_out.persisted) then
+            set hse_out.persisted to 0
+        end
+        if not is_number(hse_out.recovered) then
+            set hse_out.recovered to 0
+        end
+        if not is_number(hse_out.rejected) then
+            set hse_out.rejected to 0
+        end
+        if not is_number(hse_out.restarted) then
+            set hse_out.restarted to 0
+        end
+        give back hse_out
+    end
+
+    to hstats_bump(hsb_stats, hsb_name, hsb_amount)
+        set hsb_out to hstats_ensure(hsb_stats)
+        if hsb_name is "requests" then
+            set hsb_out.requests to hsb_out.requests + hsb_amount
+        else if hsb_name is "notifications" then
+            set hsb_out.notifications to hsb_out.notifications + hsb_amount
+        else if hsb_name is "errors" then
+            set hsb_out.errors to hsb_out.errors + hsb_amount
+        else if hsb_name is "cancellations" then
+            set hsb_out.cancellations to hsb_out.cancellations + hsb_amount
+        else if hsb_name is "persisted" then
+            set hsb_out.persisted to hsb_out.persisted + hsb_amount
+        else if hsb_name is "recovered" then
+            set hsb_out.recovered to hsb_out.recovered + hsb_amount
+        else if hsb_name is "rejected" then
+            set hsb_out.rejected to hsb_out.rejected + hsb_amount
+        else if hsb_name is "restarted" then
+            set hsb_out.restarted to hsb_out.restarted + hsb_amount
+        end
+        give back hsb_out
+    end
+
+    to hstate_ensure(hsn_state)
+        set hsn_documents to []
+        set hsn_initialized to no
+        set hsn_shutdown to no
+        set hsn_received to 0
+        set hsn_pending to []
+        set hsn_cancelled to []
+        set hsn_cache to []
+        set hsn_journal to []
+        set hsn_stats to hstats_ensure(nothing)
+        if is_record(hsn_state) then
+            set hsn_documents to hrecord_get(hsn_state, "documents", [])
+            set hsn_pending to hrecord_get(hsn_state, "pending", [])
+            set hsn_cancelled to hrecord_get(hsn_state, "cancelled", [])
+            set hsn_cache to hrecord_get(hsn_state, "cache", [])
+            set hsn_journal to hrecord_get(hsn_state, "journal", [])
+            set hsn_stats to hstats_ensure(hrecord_get(hsn_state, "stats", nothing))
+            if hrecord_get(hsn_state, "initialized", no) is yes then
+                set hsn_initialized to yes
+            end
+            if hrecord_get(hsn_state, "shutdown", no) is yes then
+                set hsn_shutdown to yes
+            end
+            set hsn_received to hrecord_get(hsn_state, "received", 0)
+        end
+        if not is_list(hsn_documents) then
+            set hsn_documents to []
+        end
+        if not is_list(hsn_pending) then
+            set hsn_pending to []
+        end
+        if not is_list(hsn_cancelled) then
+            set hsn_cancelled to []
+        end
+        if not is_list(hsn_cache) then
+            set hsn_cache to []
+        end
+        if not is_list(hsn_journal) then
+            set hsn_journal to []
+        end
+        if not is_number(hsn_received) then
+            set hsn_received to 0
+        end
+        give back {documents: hsn_documents, initialized: hsn_initialized, shutdown: hsn_shutdown, received: hsn_received, pending: hsn_pending, cancelled: hsn_cancelled, cache: hsn_cache, journal: hsn_journal, stats: hsn_stats}
+    end
+
+    to hstate_clone(hsc_state)
+        give back hstate_ensure(hsc_state)
+    end
+
+    to hid_key(hik_id)
+        if hik_id is nothing then
+            give back "nothing"
+        end
+        if is_number(hik_id) then
+            give back "number:" + to_text(hik_id)
+        end
+        if is_text(hik_id) then
+            give back "string:" + hik_id
+        end
+        give back "other:" + to_text(hik_id)
+    end
+
+    to id_key(idk_id)
+        give back hid_key(idk_id)
+    end
+
+    to hlist_remove_text(hlr_items, hlr_value)
+        set hlr_out to []
+        for each hlr_item in hlr_items
+            if hlr_item is not hlr_value then
+                set hlr_out to push(hlr_out, hlr_item)
+            end
+        end
+        give back hlr_out
+    end
+
+    to hcancelled_has(hch_state, hch_id)
+        set hch_key to hid_key(hch_id)
+        for each hch_item in hstate_ensure(hch_state).cancelled
+            if hch_item is hch_key then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to hcancelled_add(hca_state, hca_id)
+        set hca_next to hstate_clone(hca_state)
+        set hca_key to hid_key(hca_id)
+        set hca_found to no
+        for each hca_item in hca_next.cancelled
+            if hca_item is hca_key then
+                set hca_found to yes
+            end
+        end
+        if hca_found is no then
+            set hca_next.cancelled to push(hca_next.cancelled, hca_key)
+            set hca_next.stats to hstats_bump(hca_next.stats, "cancellations", 1)
+        end
+        give back hca_next
+    end
+
+    to hcancelled_remove(hcr_state, hcr_id)
+        set hcr_next to hstate_clone(hcr_state)
+        set hcr_next.cancelled to hlist_remove_text(hcr_next.cancelled, hid_key(hcr_id))
+        give back hcr_next
     end
 
     to find_document(fdc_documents, fdc_uri)
@@ -616,7 +818,9 @@ module AppLsp
             set opd_language to opd_document.languageId
         end
         set opd_entry to {uri: opd_document.uri, text: opd_text, version: opd_version, language_id: opd_language}
-        set opd_next to {documents: put_document(opd_state.documents, opd_entry), initialized: opd_state.initialized, shutdown: opd_state.shutdown, received: opd_state.received + 1}
+        set opd_next to hstate_clone(opd_state)
+        set opd_next.documents to put_document(opd_next.documents, opd_entry)
+        set opd_next.received to opd_next.received + 1
         give back {ok: yes, state: opd_next, notification: publish_notification(opd_document.uri, diagnostics_for(opd_text), opd_version)}
     end
 
@@ -654,7 +858,9 @@ module AppLsp
             set chd_version to chd_document.version
         end
         set chd_entry to {uri: chd_document.uri, text: chd_text, version: chd_version, language_id: chd_existing.language_id}
-        set chd_next to {documents: put_document(chd_state.documents, chd_entry), initialized: chd_state.initialized, shutdown: chd_state.shutdown, received: chd_state.received + 1}
+        set chd_next to hstate_clone(chd_state)
+        set chd_next.documents to put_document(chd_next.documents, chd_entry)
+        set chd_next.received to chd_next.received + 1
         give back {ok: yes, state: chd_next, notification: publish_notification(chd_document.uri, diagnostics_for(chd_text), chd_version)}
     end
 
@@ -682,7 +888,9 @@ module AppLsp
             set svd_version to svd_document.version
         end
         set svd_entry to {uri: svd_document.uri, text: svd_text, version: svd_version, language_id: svd_existing.language_id}
-        set svd_next to {documents: put_document(svd_state.documents, svd_entry), initialized: svd_state.initialized, shutdown: svd_state.shutdown, received: svd_state.received + 1}
+        set svd_next to hstate_clone(svd_state)
+        set svd_next.documents to put_document(svd_next.documents, svd_entry)
+        set svd_next.received to svd_next.received + 1
         give back {ok: yes, state: svd_next, notification: publish_notification(svd_document.uri, diagnostics_for(svd_text), svd_version)}
     end
 
@@ -697,7 +905,9 @@ module AppLsp
         if not is_text(cld_document.uri) then
             give back {ok: no, state: cld_state, notification: nothing}
         end
-        set cld_next to {documents: remove_document(cld_state.documents, cld_document.uri), initialized: cld_state.initialized, shutdown: cld_state.shutdown, received: cld_state.received + 1}
+        set cld_next to hstate_clone(cld_state)
+        set cld_next.documents to remove_document(cld_next.documents, cld_document.uri)
+        set cld_next.received to cld_next.received + 1
         give back {ok: yes, state: cld_next, notification: publish_notification(cld_document.uri, [], nothing)}
     end
 
@@ -733,97 +943,760 @@ module AppLsp
         give back wsr_result
     end
 
+    // ---- durable state snapshots -------------------------------------------
+
+    to htext_or(hto_value, hto_fallback)
+        if is_text(hto_value) then
+            give back hto_value
+        end
+        give back hto_fallback
+    end
+
+    to hread_text(hrd_path)
+        if not is_text(hrd_path) then
+            give back {ok: no, text: "", message: "no path given"}
+        end
+        if trim(hrd_path) is "" then
+            give back {ok: no, text: "", message: "no path given"}
+        end
+        if files.exists(hrd_path) is no then
+            give back {ok: no, text: "", message: "file not found: " + hrd_path}
+        end
+        set hrd_text to ""
+        try
+            set hrd_text to files.read(hrd_path)
+        catch error of Error hrd_problem
+            give back {ok: no, text: "", message: hrd_problem.message}
+        end
+        give back {ok: yes, text: hrd_text, message: ""}
+    end
+
+    to hremove_quiet(hrq_path)
+        if not is_text(hrq_path) then
+            give back no
+        end
+        try
+            if files.exists(hrq_path) is yes then
+                files.delete(hrq_path)
+            end
+        catch error
+            give back no
+        end
+        give back yes
+    end
+
+    to hunique_temp(hut_base, hut_tag)
+        if not is_text(hut_base) or trim(hut_base) is "" then
+            give back ""
+        end
+        set hut_now to time.now()
+        set hut_stamp to to_text(hut_now.seconds) + "." + to_text(hut_now.nanoseconds) + "." + to_text(random())
+        set hut_candidate to hut_base + "." + hut_tag + "." + hut_stamp
+        set hut_tries to 0
+        while files.exists(hut_candidate) is yes and hut_tries < 100
+            set hut_tries to hut_tries + 1
+            set hut_candidate to hut_base + "." + hut_tag + "." + hut_stamp + "." + to_text(hut_tries)
+        end
+        if files.exists(hut_candidate) is yes then
+            give back ""
+        end
+        give back hut_candidate
+    end
+
+    to hatomic_write(haw_path, haw_text)
+        if not is_text(haw_path) or trim(haw_path) is "" then
+            give back {ok: no, message: "no path given"}
+        end
+        if not is_text(haw_text) then
+            give back {ok: no, message: "content is not text"}
+        end
+        set haw_temporary to hunique_temp(haw_path, "tmp")
+        if haw_temporary is "" then
+            give back {ok: no, message: "cannot choose a temporary path for " + haw_path}
+        end
+        try
+            files.write(haw_temporary, haw_text)
+            files.rename(haw_temporary, haw_path)
+        catch error of Error haw_problem
+            hremove_quiet(haw_temporary)
+            give back {ok: no, message: "cannot write " + haw_path + ": " + haw_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to hstate_payload(hsp_state)
+        set hsp_next to hstate_ensure(hsp_state)
+        give back {documents: hsp_next.documents, initialized: hsp_next.initialized, shutdown: hsp_next.shutdown, received: hsp_next.received, stats: hsp_next.stats}
+    end
+
+    to hstate_payload_text(hpt_state)
+        give back json.stringify(hstate_payload(hpt_state))
+    end
+
+    to hstate_checksum(hsc_state)
+        give back hash_sha256(hstate_payload_text(hsc_state))
+    end
+
+    to hstate_snapshot(hss_state)
+        set hss_payload to hstate_payload(hss_state)
+        set hss_body to json.stringify(hss_payload)
+        give back {format: STATE_FORMAT, version: STATE_VERSION, server: SERVER_NAME, server_version: SERVER_VERSION, saved_at: time.now().seconds, checksum: hash_sha256(hss_body), body: hss_body}
+    end
+
+    to hstate_text(hst_state)
+        give back json.stringify(hstate_snapshot(hst_state)) + "\n"
+    end
+
+    to hstate_restore_payload(hrp_payload)
+        set hrp_documents to []
+        set hrp_raw_documents to hrecord_get(hrp_payload, "documents", [])
+        if is_list(hrp_raw_documents) then
+            for each hrp_document in hrp_raw_documents
+                if is_record(hrp_document) and is_text(hrecord_get(hrp_document, "uri", nothing)) then
+                    set hrp_text to htext_or(hrecord_get(hrp_document, "text", ""), "")
+                    set hrp_version to hrecord_get(hrp_document, "version", nothing)
+                    if not is_number(hrp_version) then
+                        set hrp_version to nothing
+                    end
+                    set hrp_language to htext_or(hrecord_get(hrp_document, "language_id", ""), "")
+                    if hrp_language is "" then
+                        set hrp_language to htext_or(hrecord_get(hrp_document, "languageId", ""), "")
+                    end
+                    set hrp_documents to push(hrp_documents, {uri: hrecord_get(hrp_document, "uri", ""), text: hrp_text, version: hrp_version, language_id: hrp_language})
+                end
+            end
+        end
+        set hrp_state to new_state(0)
+        set hrp_state.documents to hrp_documents
+        if hrecord_get(hrp_payload, "initialized", no) is yes then
+            set hrp_state.initialized to yes
+        end
+        if hrecord_get(hrp_payload, "shutdown", no) is yes then
+            set hrp_state.shutdown to yes
+        end
+        set hrp_received to hrecord_get(hrp_payload, "received", 0)
+        if is_number(hrp_received) then
+            set hrp_state.received to hrp_received
+        end
+        set hrp_state.stats to hstats_ensure(hrecord_get(hrp_payload, "stats", nothing))
+        give back hrp_state
+    end
+
+    to hstate_parse_text(hpt_text)
+        if not is_text(hpt_text) then
+            give back {ok: no, state: new_state(0), version: 0, message: "state text is not text"}
+        end
+        if trim(hpt_text) is "" then
+            give back {ok: no, state: new_state(0), version: 0, message: "state file is empty"}
+        end
+        if byte_length(hpt_text) > MAX_STATE_BYTES then
+            give back {ok: no, state: new_state(0), version: 0, message: "state file exceeds the 8 MiB limit"}
+        end
+        set hpt_envelope to nothing
+        try
+            set hpt_envelope to json.parse(hpt_text)
+        catch error of Error hpt_problem
+            give back {ok: no, state: new_state(0), version: 0, message: "cannot parse state JSON: " + hpt_problem.message}
+        end
+        if not is_record(hpt_envelope) then
+            give back {ok: no, state: new_state(0), version: 0, message: "state envelope is not a JSON object"}
+        end
+        if hrecord_get(hpt_envelope, "format", "") is not STATE_FORMAT then
+            give back {ok: no, state: new_state(0), version: 0, message: "unsupported state format"}
+        end
+        set hpt_version to hrecord_get(hpt_envelope, "version", 0)
+        if hpt_version is not STATE_VERSION then
+            give back {ok: no, state: new_state(0), version: 0, message: "unsupported state version: " + to_text(hpt_version)}
+        end
+        set hpt_body to hrecord_get(hpt_envelope, "body", nothing)
+        set hpt_checksum to hrecord_get(hpt_envelope, "checksum", nothing)
+        if not is_text(hpt_body) or not is_text(hpt_checksum) then
+            give back {ok: no, state: new_state(0), version: 0, message: "state envelope is missing its checksum or body"}
+        end
+        if hash_sha256(hpt_body) is not hpt_checksum then
+            give back {ok: no, state: new_state(0), version: 0, message: "state checksum does not match its body"}
+        end
+        set hpt_payload to nothing
+        try
+            set hpt_payload to json.parse(hpt_body)
+        catch error of Error hpt_body_problem
+            give back {ok: no, state: new_state(0), version: 0, message: "cannot parse state body: " + hpt_body_problem.message}
+        end
+        if not is_record(hpt_payload) then
+            give back {ok: no, state: new_state(0), version: 0, message: "state body is not a JSON object"}
+        end
+        give back {ok: yes, state: hstate_restore_payload(hpt_payload), version: hpt_version, message: ""}
+    end
+
+    to hstate_load(hsl_path)
+        if not is_text(hsl_path) or trim(hsl_path) is "" then
+            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, message: "no state path given"}
+        end
+        set hsl_primary to hread_text(hsl_path)
+        set hsl_primary_message to ""
+        if hsl_primary.ok is yes then
+            set hsl_parsed to hstate_parse_text(hsl_primary.text)
+            if hsl_parsed.ok is yes then
+                give back {ok: yes, state: hsl_parsed.state, recovered: no, source: hsl_path, path: hsl_path, version: hsl_parsed.version, message: ""}
+            end
+            set hsl_primary_message to hsl_parsed.message
+        else
+            set hsl_primary_message to hsl_primary.message
+        end
+
+        set hsl_backup_path to hsl_path + BACKUP_SUFFIX
+        set hsl_backup to hread_text(hsl_backup_path)
+        if hsl_backup.ok is no then
+            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, message: "cannot load state: " + hsl_primary_message}
+        end
+        set hsl_backup_parsed to hstate_parse_text(hsl_backup.text)
+        if hsl_backup_parsed.ok is no then
+            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, message: "primary state is invalid (" + hsl_primary_message + ") and backup is invalid (" + hsl_backup_parsed.message + ")"}
+        end
+        set hsl_restore to hatomic_write(hsl_path, hsl_backup.text)
+        set hsl_note to "recovered from backup"
+        if hsl_restore.ok is no then
+            set hsl_note to "recovered from backup in memory; could not rewrite primary: " + hsl_restore.message
+        end
+        set hsl_recovered_state to hsl_backup_parsed.state
+        set hsl_recovered_state.stats to hstats_bump(hsl_recovered_state.stats, "recovered", 1)
+        give back {ok: yes, state: hsl_recovered_state, recovered: yes, source: hsl_backup_path, path: hsl_path, version: hsl_backup_parsed.version, message: hsl_note}
+    end
+
+    to hstate_save(hsv_path, hsv_state)
+        if not is_text(hsv_path) or trim(hsv_path) is "" then
+            give back {ok: no, path: hsv_path, bytes: 0, checksum: "", backed_up: no, message: "no state path given"}
+        end
+        set hsv_existing to hread_text(hsv_path)
+        set hsv_backed_up to no
+        set hsv_backup_message to ""
+        if hsv_existing.ok is yes then
+            set hsv_existing_parsed to hstate_parse_text(hsv_existing.text)
+            if hsv_existing_parsed.ok is yes then
+                set hsv_backup to hatomic_write(hsv_path + BACKUP_SUFFIX, hsv_existing.text)
+                if hsv_backup.ok is yes then
+                    set hsv_backed_up to yes
+                else
+                    set hsv_backup_message to hsv_backup.message
+                end
+            end
+        end
+        set hsv_snapshot to hstate_snapshot(hsv_state)
+        set hsv_text to json.stringify(hsv_snapshot) + "\n"
+        set hsv_write to hatomic_write(hsv_path, hsv_text)
+        if hsv_write.ok is no then
+            give back {ok: no, path: hsv_path, bytes: 0, checksum: hsv_snapshot.checksum, backed_up: hsv_backed_up, message: hsv_write.message}
+        end
+        give back {ok: yes, path: hsv_path, bytes: byte_length(hsv_text), checksum: hsv_snapshot.checksum, backed_up: hsv_backed_up, message: hsv_backup_message}
+    end
+
+    to save_state(svs_path, svs_state)
+        give back hstate_save(svs_path, svs_state)
+    end
+
+    to load_state(lds_path)
+        give back hstate_load(lds_path)
+    end
+
+    to state_info(sta_path)
+        set sta_loaded to hstate_load(sta_path)
+        if sta_loaded.ok is no then
+            give back {ok: no, path: sta_path, documents: 0, received: 0, initialized: no, shutdown: no, recovered: no, stats: hstats_ensure(nothing), message: sta_loaded.message}
+        end
+        give back {ok: yes, path: sta_path, documents: length(sta_loaded.state.documents), received: sta_loaded.state.received, initialized: sta_loaded.state.initialized, shutdown: sta_loaded.state.shutdown, recovered: sta_loaded.recovered, stats: sta_loaded.state.stats, message: sta_loaded.message}
+    end
+
+    // ---- lossless frame diagnostics ----------------------------------------
+
+    to hfind_header_token(fht_text, fht_from)
+        if not is_text(fht_text) then
+            give back nothing
+        end
+        set fht_start to fht_from
+        if fht_start < 0 then
+            set fht_start to 0
+        end
+        if fht_start >= length(fht_text) then
+            give back nothing
+        end
+        set fht_lower to lowercase(fht_text)
+        set fht_rest to text.slice(fht_lower, fht_start, length(fht_lower) - fht_start)
+        set fht_rel to text.index_of(fht_rest, "content-length:")
+        if fht_rel is nothing then
+            give back nothing
+        end
+        give back fht_start + fht_rel
+    end
+
+    to parse_frames_report(prt_text, prt_max_bytes)
+        set prt_bodies to []
+        set prt_errors to []
+        if not is_text(prt_text) then
+            return {bodies: prt_bodies, errors: prt_errors}
+        end
+        set prt_max to prt_max_bytes
+        if not is_number(prt_max) or prt_max < 1 then
+            set prt_max to MAX_FRAME_BYTES
+        end
+        set prt_pos to 0
+        while prt_pos < length(prt_text)
+            while prt_pos < length(prt_text) and (char_at(prt_text, prt_pos) is "\r" or char_at(prt_text, prt_pos) is "\n")
+                set prt_pos to prt_pos + 1
+            end
+            if prt_pos < length(prt_text) then
+                set prt_head to find_header_end(prt_text, prt_pos)
+                if prt_head.found is no then
+                    set prt_errors to push(prt_errors, {kind: "incomplete-headers", offset: prt_pos, message: "frame headers ended without a blank line"})
+                    set prt_pos to length(prt_text)
+                else
+                    set prt_header_text to text.slice(prt_text, prt_pos, prt_head.index - prt_pos)
+                    set prt_headers to text.split(prt_header_text, "\n")
+                    set prt_length to parse_content_length(prt_headers)
+                    if prt_length is nothing then
+                        set prt_errors to push(prt_errors, {kind: "missing-content-length", offset: prt_pos, message: "frame is missing a valid Content-Length header"})
+                        set prt_resync to hfind_header_token(prt_text, prt_pos + 1)
+                        if prt_resync is nothing then
+                            set prt_pos to length(prt_text)
+                        else
+                            set prt_pos to prt_resync
+                        end
+                    else if prt_length > prt_max then
+                        set prt_errors to push(prt_errors, {kind: "frame-too-large", offset: prt_pos, length: prt_length, max: prt_max, message: "frame body exceeds the configured byte limit"})
+                        set prt_resync to hfind_header_token(prt_text, prt_pos + 1)
+                        if prt_resync is nothing then
+                            set prt_pos to length(prt_text)
+                        else
+                            set prt_pos to prt_resync
+                        end
+                    else
+                        set prt_body_start to prt_head.index + prt_head.width
+                        set prt_remainder to text.slice(prt_text, prt_body_start, length(prt_text) - prt_body_start)
+                        set prt_available to byte_length(prt_remainder)
+                        if prt_available < prt_length then
+                            set prt_errors to push(prt_errors, {kind: "truncated-body", offset: prt_pos, expected: prt_length, actual: prt_available, message: "frame body is shorter than Content-Length"})
+                            set prt_pos to length(prt_text)
+                        else
+                            set prt_body to take_bytes(prt_remainder, prt_length)
+                            set prt_bodies to push(prt_bodies, prt_body)
+                            set prt_pos to prt_body_start + length(prt_body)
+                        end
+                    end
+                end
+            end
+        end
+        give back {bodies: prt_bodies, errors: prt_errors}
+    end
+
+    // ---- cooperative request queue -----------------------------------------
+
+    to queue_request(qrq_state, qrq_message)
+        if not is_record(qrq_message) or not is_text(hrecord_get(qrq_message, "method", nothing)) then
+            give back {ok: no, state: hstate_clone(qrq_state), entry: nothing, message: "request must contain a method"}
+        end
+        set qrq_id to hrecord_get(qrq_message, "id", nothing)
+        if qrq_id is nothing then
+            give back {ok: no, state: hstate_clone(qrq_state), entry: nothing, message: "only requests with ids can be queued"}
+        end
+        set qrq_next to hstate_clone(qrq_state)
+        if length(qrq_next.pending) >= MAX_PENDING_REQUESTS then
+            set qrq_next.stats to hstats_bump(qrq_next.stats, "rejected", 1)
+            give back {ok: no, state: qrq_next, entry: nothing, message: "request queue is full"}
+        end
+        set qrq_key to hid_key(qrq_id)
+        for each qrq_pending in qrq_next.pending
+            if hrecord_get(qrq_pending, "id_key", "") is qrq_key then
+                set qrq_next.stats to hstats_bump(qrq_next.stats, "rejected", 1)
+                give back {ok: no, state: qrq_next, entry: nothing, message: "duplicate pending request id"}
+            end
+        end
+        set qrq_entry to {id: qrq_id, id_key: qrq_key, method: hrecord_get(qrq_message, "method", ""), params: hrecord_get(qrq_message, "params", nothing), seq: length(qrq_next.pending)}
+        set qrq_next.pending to push(qrq_next.pending, qrq_entry)
+        give back {ok: yes, state: qrq_next, entry: qrq_entry, message: ""}
+    end
+
+    to cancel_request(cnr_state, cnr_id)
+        if cnr_id is nothing then
+            give back {ok: no, state: hstate_clone(cnr_state), message: "cancel request needs an id"}
+        end
+        give back {ok: yes, state: hcancelled_add(cnr_state, cnr_id), message: ""}
+    end
+
+    // ---- navigation helpers ------------------------------------------------
+
+    to word_at_position(wap_text, wap_line, wap_character)
+        if not is_text(wap_text) then
+            give back ""
+        end
+        if not is_number(wap_line) or not is_number(wap_character) then
+            give back ""
+        end
+        if wap_line < 0 or wap_character < 0 then
+            give back ""
+        end
+        set wap_lines to text.split(wap_text, "\n")
+        if wap_line >= length(wap_lines) then
+            give back ""
+        end
+        set wap_source to wap_lines[wap_line]
+        set wap_index to wap_character
+        if wap_index > length(wap_source) then
+            set wap_index to length(wap_source)
+        end
+        if wap_index is length(wap_source) and wap_index > 0 then
+            set wap_index to wap_index - 1
+        end
+        if wap_index >= length(wap_source) or is_word_char(char_at(wap_source, wap_index)) is no then
+            if wap_index > 0 and is_word_char(char_at(wap_source, wap_index - 1)) is yes then
+                set wap_index to wap_index - 1
+            else if wap_index < length(wap_source) and is_word_char(char_at(wap_source, wap_index)) is yes then
+                set wap_index to wap_index
+            else if wap_index + 1 < length(wap_source) and is_word_char(char_at(wap_source, wap_index + 1)) is yes then
+                set wap_index to wap_index + 1
+            else
+                give back ""
+            end
+        end
+        set wap_start to wap_index
+        while wap_start > 0 and is_word_char(char_at(wap_source, wap_start - 1)) is yes
+            set wap_start to wap_start - 1
+        end
+        set wap_end to wap_index
+        while wap_end < length(wap_source) and is_word_char(char_at(wap_source, wap_end)) is yes
+            set wap_end to wap_end + 1
+        end
+        give back text.slice(wap_source, wap_start, wap_end - wap_start)
+    end
+
+    to definition_result(dfr_state, dfr_params)
+        if not is_record(dfr_params) then
+            give back []
+        end
+        set dfr_document_info to hrecord_get(dfr_params, "textDocument", nothing)
+        set dfr_position to hrecord_get(dfr_params, "position", nothing)
+        if not is_record(dfr_document_info) or not is_record(dfr_position) then
+            give back []
+        end
+        set dfr_uri to hrecord_get(dfr_document_info, "uri", nothing)
+        if not is_text(dfr_uri) then
+            give back []
+        end
+        set dfr_document to find_document(hstate_ensure(dfr_state).documents, dfr_uri)
+        if dfr_document is nothing then
+            give back []
+        end
+        set dfr_word to word_at_position(dfr_document.text, hrecord_get(dfr_position, "line", -1), hrecord_get(dfr_position, "character", -1))
+        if dfr_word is "" then
+            give back []
+        end
+        set dfr_result to []
+        for each dfr_open in hstate_ensure(dfr_state).documents
+            for each dfr_symbol in outline_for(dfr_open.text)
+                if dfr_symbol.name is dfr_word then
+                    set dfr_result to push(dfr_result, {uri: dfr_open.uri, range: dfr_symbol.range})
+                end
+            end
+        end
+        give back dfr_result
+    end
+
+    to completion_result(cpr_state, cpr_params)
+        if not is_record(cpr_params) then
+            give back []
+        end
+        set cpr_document_info to hrecord_get(cpr_params, "textDocument", nothing)
+        set cpr_position to hrecord_get(cpr_params, "position", nothing)
+        if not is_record(cpr_document_info) or not is_record(cpr_position) then
+            give back []
+        end
+        set cpr_uri to hrecord_get(cpr_document_info, "uri", nothing)
+        if not is_text(cpr_uri) then
+            give back []
+        end
+        set cpr_document to find_document(hstate_ensure(cpr_state).documents, cpr_uri)
+        if cpr_document is nothing then
+            give back []
+        end
+        set cpr_prefix to lowercase(word_at_position(cpr_document.text, hrecord_get(cpr_position, "line", -1), hrecord_get(cpr_position, "character", -1)))
+        set cpr_result to []
+        for each cpr_symbol in outline_for(cpr_document.text)
+            set cpr_name to hrecord_get(cpr_symbol, "name", "")
+            if cpr_prefix is "" or starts_with(lowercase(cpr_name), cpr_prefix) then
+                if length(cpr_result) < MAX_COMPLETIONS then
+                    set cpr_result to push(cpr_result, {label: cpr_name, kind: hrecord_get(cpr_symbol, "kind", KIND_FUNCTION), detail: hrecord_get(cpr_symbol, "detail", "")})
+                end
+            end
+        end
+        give back cpr_result
+    end
+
     // ---- JSON-RPC dispatch --------------------------------------------------
 
     to handle_request(hrq_state, hrq_message)
-        set hrq_method to hrq_message.method
+        set hrq_state to hstate_ensure(hrq_state)
+        set hrq_method to htext_or(hrecord_get(hrq_message, "method", ""), "")
+        set hrq_id to hrecord_get(hrq_message, "id", nothing)
+        set hrq_params to hrecord_get(hrq_message, "params", nothing)
         set hrq_is_request to no
-        if not (hrq_message.id is nothing) then
+        if hrq_id is not nothing then
             set hrq_is_request to yes
         end
         set hrq_messages to []
-        set hrq_next to hrq_state
+        set hrq_next to hstate_clone(hrq_state)
         set hrq_exit to no
 
+        if hrq_is_request is yes and hcancelled_has(hrq_state, hrq_id) is yes then
+            set hrq_next to hcancelled_remove(hrq_next, hrq_id)
+            set hrq_next.received to hrq_next.received + 1
+            set hrq_next.stats to hstats_bump(hrq_next.stats, "requests", 1)
+            set hrq_next.stats to hstats_bump(hrq_next.stats, "errors", 1)
+            give back {state: hrq_next, messages: [error_message(hrq_id, ERROR_REQUEST_CANCELLED, "Request cancelled.")], exit: no}
+        end
+
         if hrq_method is "initialize" then
-            set hrq_next to {documents: hrq_state.documents, initialized: yes, shutdown: hrq_state.shutdown, received: hrq_state.received + 1}
-            if hrq_is_request then
-                set hrq_messages to push(hrq_messages, response_message(hrq_message.id, initialize_result(hrq_message.params)))
-            end
+            set hrq_next.initialized to yes
         else if hrq_method is "initialized" then
-            set hrq_next to {documents: hrq_state.documents, initialized: hrq_state.initialized, shutdown: hrq_state.shutdown, received: hrq_state.received + 1}
+            set hrq_next.initialized to hrq_state.initialized
         else if hrq_method is "shutdown" then
-            set hrq_next to {documents: hrq_state.documents, initialized: hrq_state.initialized, shutdown: yes, received: hrq_state.received + 1}
+            set hrq_next.shutdown to yes
             if hrq_is_request then
-                set hrq_messages to push(hrq_messages, response_message(hrq_message.id, nothing))
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, nothing))
             end
         else if hrq_method is "exit" then
             set hrq_exit to yes
-            set hrq_next to {documents: hrq_state.documents, initialized: hrq_state.initialized, shutdown: hrq_state.shutdown, received: hrq_state.received + 1}
         else if hrq_method is "textDocument/didOpen" then
-            set hrq_opened to open_document(hrq_state, hrq_message.params)
+            set hrq_opened to open_document(hrq_state, hrq_params)
             set hrq_next to hrq_opened.state
             if hrq_opened.ok is yes then
                 set hrq_messages to push(hrq_messages, hrq_opened.notification)
             end
         else if hrq_method is "textDocument/didChange" then
-            set hrq_changed to change_document(hrq_state, hrq_message.params)
+            set hrq_changed to change_document(hrq_state, hrq_params)
             set hrq_next to hrq_changed.state
             if hrq_changed.ok is yes then
                 set hrq_messages to push(hrq_messages, hrq_changed.notification)
             end
         else if hrq_method is "textDocument/didSave" then
-            set hrq_saved to save_document(hrq_state, hrq_message.params)
+            set hrq_saved to save_document(hrq_state, hrq_params)
             set hrq_next to hrq_saved.state
             if hrq_saved.ok is yes then
                 set hrq_messages to push(hrq_messages, hrq_saved.notification)
             end
         else if hrq_method is "textDocument/didClose" then
-            set hrq_closed to close_document(hrq_state, hrq_message.params)
+            set hrq_closed to close_document(hrq_state, hrq_params)
             set hrq_next to hrq_closed.state
             if hrq_closed.ok is yes then
                 set hrq_messages to push(hrq_messages, hrq_closed.notification)
             end
         else if hrq_method is "textDocument/documentSymbol" then
             if hrq_is_request then
-                set hrq_messages to push(hrq_messages, response_message(hrq_message.id, symbols_result(hrq_state, hrq_message.params)))
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, symbols_result(hrq_state, hrq_params)))
             end
         else if hrq_method is "workspace/symbol" then
             if hrq_is_request then
-                set hrq_messages to push(hrq_messages, response_message(hrq_message.id, workspace_symbols_result(hrq_state, hrq_message.params)))
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, workspace_symbols_result(hrq_state, hrq_params)))
+            end
+        else if hrq_method is "textDocument/definition" then
+            if hrq_is_request then
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, definition_result(hrq_state, hrq_params)))
+            end
+        else if hrq_method is "textDocument/completion" then
+            if hrq_is_request then
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, completion_result(hrq_state, hrq_params)))
             end
         else if hrq_method is "textDocument/hover" then
             if hrq_is_request then
-                set hrq_messages to push(hrq_messages, response_message(hrq_message.id, nothing))
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, nothing))
             end
         else if hrq_method is "$/cancelRequest" then
-            set hrq_next to {documents: hrq_state.documents, initialized: hrq_state.initialized, shutdown: hrq_state.shutdown, received: hrq_state.received + 1}
+            set hrq_cancel_id to hrecord_get(hrq_params, "id", nothing)
+            if hrq_cancel_id is not nothing then
+                set hrq_next to hcancelled_add(hrq_next, hrq_cancel_id)
+            end
+        else if hrq_method is "workspace/didChangeConfiguration" then
+            set hrq_next.initialized to hrq_state.initialized
+        else if hrq_method is "workspace/didChangeWatchedFiles" then
+            set hrq_next.initialized to hrq_state.initialized
         else
             if hrq_is_request then
-                set hrq_messages to push(hrq_messages, error_message(hrq_message.id, -32601, "Method not found: " + hrq_method))
+                set hrq_messages to push(hrq_messages, error_message(hrq_id, ERROR_METHOD_NOT_FOUND, "Method not found: " + hrq_method))
+                set hrq_next.stats to hstats_bump(hrq_next.stats, "errors", 1)
             end
+        end
+
+        set hrq_next.received to hrq_next.received + 1
+        if hrq_is_request then
+            set hrq_next.stats to hstats_bump(hrq_next.stats, "requests", 1)
+            if hrq_method is "initialize" then
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, initialize_result(hrq_params)))
+            end
+        else
+            set hrq_next.stats to hstats_bump(hrq_next.stats, "notifications", 1)
         end
 
         give back {state: hrq_next, messages: hrq_messages, exit: hrq_exit}
     end
 
     to handle_body(hbd_state, hbd_body)
+        set hbd_next to hstate_clone(hbd_state)
         set hbd_parsed to nothing
         try
             set hbd_parsed to json.parse(hbd_body)
         catch error of Error hbd_problem
-            give back {state: hbd_state, messages: [error_message(nothing, -32700, "Parse error: " + hbd_problem.message)], exit: no}
+            set hbd_next.stats to hstats_bump(hbd_next.stats, "errors", 1)
+            give back {state: hbd_next, messages: [error_message(nothing, ERROR_PARSE, "Parse error: " + hbd_problem.message)], exit: no}
         end
         if not is_record(hbd_parsed) then
-            give back {state: hbd_state, messages: [error_message(nothing, -32600, "Invalid Request: expected a JSON object.")], exit: no}
+            set hbd_next.stats to hstats_bump(hbd_next.stats, "errors", 1)
+            give back {state: hbd_next, messages: [error_message(nothing, ERROR_INVALID_REQUEST, "Invalid Request: expected a JSON object.")], exit: no}
         end
-        if not is_text(hbd_parsed.method) then
-            if not (hbd_parsed.id is nothing) then
-                give back {state: hbd_state, messages: [error_message(hbd_parsed.id, -32600, "Invalid Request: missing method.")], exit: no}
+        set hbd_method to hrecord_get(hbd_parsed, "method", nothing)
+        set hbd_id to hrecord_get(hbd_parsed, "id", nothing)
+        if not is_text(hbd_method) then
+            set hbd_next.stats to hstats_bump(hbd_next.stats, "errors", 1)
+            if hbd_id is not nothing then
+                give back {state: hbd_next, messages: [error_message(hbd_id, ERROR_INVALID_REQUEST, "Invalid Request: missing method.")], exit: no}
             end
-            give back {state: hbd_state, messages: [], exit: no}
+            give back {state: hbd_next, messages: [], exit: no}
         end
-        give back handle_request(hbd_state, hbd_parsed)
+        give back handle_request(hbd_next, hbd_parsed)
+    end
+
+    to drain_queue(drq_state, drq_limit)
+        set drq_next to hstate_clone(drq_state)
+        set drq_messages to []
+        set drq_remaining to []
+        set drq_processed to 0
+        set drq_limit_value to drq_limit
+        if not is_number(drq_limit_value) or drq_limit_value < 1 then
+            set drq_limit_value to 0
+        end
+        set drq_index to 0
+        while drq_index < length(drq_next.pending)
+            if drq_limit_value > 0 and drq_processed >= drq_limit_value then
+                set drq_remaining to push(drq_remaining, drq_next.pending[drq_index])
+            else
+                set drq_entry to drq_next.pending[drq_index]
+                set drq_body to json.stringify({jsonrpc: "2.0", id: drq_entry.id, method: drq_entry.method, params: drq_entry.params})
+                set drq_result to handle_body(drq_next, drq_body)
+                set drq_next to drq_result.state
+                for each drq_message in drq_result.messages
+                    set drq_messages to push(drq_messages, drq_message)
+                end
+                set drq_processed to drq_processed + 1
+            end
+            set drq_index to drq_index + 1
+        end
+        set drq_next.pending to drq_remaining
+        give back {state: drq_next, messages: drq_messages, output: render_messages(drq_messages), processed: drq_processed}
+    end
+
+    // ---- fault tolerant stream drivers -------------------------------------
+
+    to serve_stream_hardened(ssh_state, ssh_text, ssh_options)
+        set ssh_report to parse_frames_report(ssh_text, hrecord_get(ssh_options, "max_frame_bytes", MAX_FRAME_BYTES))
+        set ssh_next to hstate_ensure(ssh_state)
+        set ssh_messages to []
+        set ssh_errors to []
+        for each ssh_error in ssh_report.errors
+            set ssh_errors to push(ssh_errors, ssh_error)
+        end
+        set ssh_exit to no
+        set ssh_persisted to 0
+        set ssh_persist_error to ""
+        set ssh_path to hrecord_get(ssh_options, "state_path", nothing)
+        set ssh_persist to no
+        if is_text(ssh_path) then
+            if trim(ssh_path) is not "" then
+                set ssh_persist to yes
+            end
+        end
+        for each ssh_body in ssh_report.bodies
+            set ssh_result to handle_body(ssh_next, ssh_body)
+            set ssh_next to ssh_result.state
+            for each ssh_message in ssh_result.messages
+                set ssh_messages to push(ssh_messages, ssh_message)
+            end
+            if ssh_persist is yes then
+                set ssh_saved to hstate_save(ssh_path, ssh_next)
+                if ssh_saved.ok is yes then
+                    set ssh_persisted to ssh_persisted + 1
+                    set ssh_next.stats to hstats_bump(ssh_next.stats, "persisted", 1)
+                else
+                    set ssh_persist_error to ssh_saved.message
+                    set ssh_errors to push(ssh_errors, {kind: "persist-failed", offset: 0, message: ssh_saved.message})
+                end
+            end
+            if ssh_result.exit is yes then
+                set ssh_exit to yes
+            end
+        end
+        give back {state: ssh_next, messages: ssh_messages, errors: ssh_errors, exit: ssh_exit, output: render_messages(ssh_messages), persisted: ssh_persisted, persist_error: ssh_persist_error}
+    end
+
+    to serve_stream_scheduled(sss_state, sss_text, sss_options)
+        set sss_report to parse_frames_report(sss_text, hrecord_get(sss_options, "max_frame_bytes", MAX_FRAME_BYTES))
+        set sss_next to hstate_ensure(sss_state)
+        set sss_errors to []
+        for each sss_error in sss_report.errors
+            set sss_errors to push(sss_errors, sss_error)
+        end
+        set sss_stage to []
+        for each sss_body in sss_report.bodies
+            set sss_message to nothing
+            try
+                set sss_message to json.parse(sss_body)
+            catch error
+                set sss_message to nothing
+            end
+            set sss_cancel to no
+            if is_record(sss_message) then
+                if hrecord_get(sss_message, "method", "") is "$/cancelRequest" then
+                    set sss_params to hrecord_get(sss_message, "params", nothing)
+                    if is_record(sss_params) then
+                        set sss_id to hrecord_get(sss_params, "id", nothing)
+                        if sss_id is not nothing then
+                            set sss_next to hcancelled_add(sss_next, sss_id)
+                            set sss_cancel to yes
+                        end
+                    end
+                end
+            end
+            if sss_cancel is no then
+                set sss_stage to push(sss_stage, {body: sss_body, message: sss_message})
+            end
+        end
+        set sss_messages to []
+        set sss_exit to no
+        set sss_persisted to 0
+        set sss_persist_error to ""
+        set sss_path to hrecord_get(sss_options, "state_path", nothing)
+        set sss_persist to no
+        if is_text(sss_path) then
+            if trim(sss_path) is not "" then
+                set sss_persist to yes
+            end
+        end
+        for each sss_entry in sss_stage
+            set sss_result to handle_body(sss_next, sss_entry.body)
+            set sss_next to sss_result.state
+            for each sss_message in sss_result.messages
+                set sss_messages to push(sss_messages, sss_message)
+            end
+            if sss_persist is yes then
+                set sss_saved to hstate_save(sss_path, sss_next)
+                if sss_saved.ok is yes then
+                    set sss_persisted to sss_persisted + 1
+                    set sss_next.stats to hstats_bump(sss_next.stats, "persisted", 1)
+                else
+                    set sss_persist_error to sss_saved.message
+                    set sss_errors to push(sss_errors, {kind: "persist-failed", offset: 0, message: sss_saved.message})
+                end
+            end
+            if sss_result.exit is yes then
+                set sss_exit to yes
+            end
+        end
+        give back {state: sss_next, messages: sss_messages, errors: sss_errors, exit: sss_exit, output: render_messages(sss_messages), persisted: sss_persisted, persist_error: sss_persist_error, processed: length(sss_stage)}
     end
 
     to append_messages(apm_target, apm_items)
@@ -934,48 +1807,275 @@ module AppLsp
     // ---- command line -------------------------------------------------------
 
     to help_text(hlt_placeholder)
-        give back "app-lsp - stdio JSON-RPC language server prototype for Redblue\n\nUsage:\n  rb run src/app-lsp.rb            run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rb --stdio    run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rb --check FILE\n                                   print diagnostics for a file as JSON\n  rb run src/app-lsp.rb --outline FILE\n                                   print the document outline as JSON\n  rb run src/app-lsp.rb --help     show this help\n  rb run src/app-lsp.rb --version  show the server version\n\nEach frame is a Content-Length header, a blank line, and a JSON body.  The\nRedblue standard library reads stdin by line, so the live daemon expects a\nnewline after every frame body."
+        give back "app-lsp - stdio JSON-RPC language server for Redblue\n\nUsage:\n  rb run src/app-lsp.rbl                 run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rbl --stdio         run the LSP daemon on stdin/stdout\n  rb run src/app-lsp.rbl --check FILE    print diagnostics for a file as JSON\n  rb run src/app-lsp.rbl --outline FILE  print the document outline as JSON\n  rb run src/app-lsp.rbl --serve FILE    replay framed messages from FILE\n  rb run src/app-lsp.rbl --state FILE    persist server state to FILE\n  rb run src/app-lsp.rbl --restore       restore --state before serving\n  rb run src/app-lsp.rbl --state-info    print persisted state metadata\n  rb run src/app-lsp.rbl --recover       restore state from its backup copy\n  rb run src/app-lsp.rbl --schedule      drain requests with cancellation\n  rb run src/app-lsp.rbl --max-frame-bytes N\n                                         reject frames larger than N bytes\n  rb run src/app-lsp.rbl --no-persist    disable state writes for this run\n  rb run src/app-lsp.rbl --verbose       print extra diagnostics to stderr\n  rb run src/app-lsp.rbl --quiet         suppress non-error output\n  rb run src/app-lsp.rbl --help          show this help\n  rb run src/app-lsp.rbl --version       show the server version\n\nEach frame is a Content-Length header, a blank line, and a JSON body.  The\nRedblue standard library reads stdin by line, so the live daemon expects a\nnewline after every frame body."
+    end
+
+    to hparse_cli_number(hcn_raw)
+        if not is_text(hcn_raw) then
+            give back nothing
+        end
+        set hcn_value to trim(hcn_raw)
+        if regex.is_match(hcn_value, "^[0-9]+$") is no then
+            give back nothing
+        end
+        set hcn_number to nothing
+        try
+            set hcn_number to to_number(hcn_value)
+        catch error
+            give back nothing
+        end
+        if not is_number(hcn_number) or hcn_number < 1 then
+            give back nothing
+        end
+        give back floor(hcn_number)
+    end
+
+    to parse_args(par_args)
+        set par_options to {ok: yes, command: "serve", file: nothing, state_path: nothing, max_frame_bytes: MAX_FRAME_BYTES, restore: no, schedule: no, no_persist: no, verbose: no, quiet: no, help: no, version: no, errors: []}
+        set par_index to 0
+        while par_index < length(par_args)
+            set par_arg to par_args[par_index]
+            if par_arg is "--help" or par_arg is "-h" then
+                set par_options.help to yes
+                set par_options.command to "help"
+            else if par_arg is "--version" or par_arg is "-V" then
+                set par_options.version to yes
+                set par_options.command to "version"
+            else if par_arg is "--stdio" then
+                set par_options.command to "serve"
+            else if par_arg is "--restore" then
+                set par_options.restore to yes
+            else if par_arg is "--schedule" then
+                set par_options.schedule to yes
+            else if par_arg is "--no-persist" then
+                set par_options.no_persist to yes
+            else if par_arg is "--verbose" then
+                set par_options.verbose to yes
+            else if par_arg is "--quiet" or par_arg is "-q" then
+                set par_options.quiet to yes
+            else if par_arg is "--recover" then
+                set par_options.command to "recover"
+            else if par_arg is "--state-info" then
+                set par_options.command to "state-info"
+            else if par_arg is "--check" or par_arg is "--outline" or par_arg is "--serve" then
+                set par_options.command to text.slice(par_arg, 2, length(par_arg) - 2)
+                if par_index + 1 < length(par_args) then
+                    set par_index to par_index + 1
+                    set par_options.file to par_args[par_index]
+                else
+                    set par_options.errors to push(par_options.errors, par_arg + " needs a file path.")
+                end
+            else if par_arg is "--state" then
+                if par_index + 1 < length(par_args) then
+                    set par_index to par_index + 1
+                    set par_options.state_path to par_args[par_index]
+                else
+                    set par_options.errors to push(par_options.errors, "--state needs a file path.")
+                end
+            else if starts_with(par_arg, "--state=") then
+                set par_options.state_path to text.slice(par_arg, 8, length(par_arg) - 8)
+            else if par_arg is "--max-frame-bytes" then
+                if par_index + 1 < length(par_args) then
+                    set par_index to par_index + 1
+                    set par_number to hparse_cli_number(par_args[par_index])
+                    if par_number is nothing then
+                        set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
+                    else
+                        set par_options.max_frame_bytes to par_number
+                    end
+                else
+                    set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
+                end
+            else if starts_with(par_arg, "--max-frame-bytes=") then
+                set par_number to hparse_cli_number(text.slice(par_arg, 18, length(par_arg) - 18))
+                if par_number is nothing then
+                    set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
+                else
+                    set par_options.max_frame_bytes to par_number
+                end
+            else if starts_with(par_arg, "-") then
+                set par_options.errors to push(par_options.errors, "unknown option '" + par_arg + "'")
+            else
+                if par_options.file is nothing and (par_options.command is "check" or par_options.command is "outline" or par_options.command is "serve") then
+                    set par_options.file to par_arg
+                else
+                    set par_options.errors to push(par_options.errors, "Unexpected argument: " + par_arg)
+                end
+            end
+            set par_index to par_index + 1
+        end
+        if length(par_options.errors) > 0 then
+            set par_options.ok to no
+        end
+        give back par_options
+    end
+
+    to hrun_result(hrr_ok, hrr_output, hrr_error, hrr_options, hrr_extra)
+        set hrr_base to {ok: hrr_ok, output: hrr_output, error: hrr_error, options: hrr_options, run_stdio: no, state: nothing, result: nothing}
+        if is_record(hrr_extra) then
+            for each hrr_key in keys(hrr_extra)
+                if hrr_key is "run_stdio" then
+                    set hrr_base.run_stdio to collections.field(hrr_extra, hrr_key)
+                else if hrr_key is "state" then
+                    set hrr_base.state to collections.field(hrr_extra, hrr_key)
+                else if hrr_key is "result" then
+                    set hrr_base.result to collections.field(hrr_extra, hrr_key)
+                end
+            end
+        end
+        give back hrr_base
+    end
+
+    to run_command(rcm_arguments)
+        set rcm_parsed to parse_args(rcm_arguments)
+        if length(rcm_parsed.errors) > 0 then
+            give back hrun_result(no, "", rcm_parsed.errors[0], rcm_parsed, nothing)
+        end
+        if rcm_parsed.help is yes then
+            give back hrun_result(yes, help_text(0), "", rcm_parsed, nothing)
+        end
+        if rcm_parsed.version is yes then
+            give back hrun_result(yes, SERVER_NAME + " " + SERVER_VERSION, "", rcm_parsed, nothing)
+        end
+        if rcm_parsed.command is "check" or rcm_parsed.command is "outline" then
+            if rcm_parsed.file is nothing then
+                give back hrun_result(no, "", "--" + rcm_parsed.command + " needs a file path.", rcm_parsed, nothing)
+            end
+            set rcm_read to hread_text(rcm_parsed.file)
+            if rcm_read.ok is no then
+                give back hrun_result(no, "", "cannot read " + rcm_parsed.file + ": " + rcm_read.message, rcm_parsed, nothing)
+            end
+            if rcm_parsed.command is "check" then
+                give back hrun_result(yes, json.stringify(diagnostics_for(rcm_read.text)), "", rcm_parsed, nothing)
+            end
+            give back hrun_result(yes, json.stringify(outline_for(rcm_read.text)), "", rcm_parsed, nothing)
+        end
+        if rcm_parsed.command is "state-info" then
+            if rcm_parsed.state_path is nothing then
+                give back hrun_result(no, "", "--state-info needs --state FILE.", rcm_parsed, nothing)
+            end
+            set rcm_info to state_info(rcm_parsed.state_path)
+            if rcm_info.ok is no then
+                give back hrun_result(no, "", rcm_info.message, rcm_parsed, nothing)
+            end
+            give back hrun_result(yes, json.stringify(rcm_info), rcm_info.message, rcm_parsed, nothing)
+        end
+        if rcm_parsed.command is "recover" then
+            if rcm_parsed.state_path is nothing then
+                give back hrun_result(no, "", "--recover needs --state FILE.", rcm_parsed, nothing)
+            end
+            set rcm_loaded to load_state(rcm_parsed.state_path)
+            if rcm_loaded.ok is no then
+                give back hrun_result(no, "", rcm_loaded.message, rcm_parsed, nothing)
+            end
+            set rcm_note to rcm_loaded.message
+            if rcm_loaded.recovered is yes then
+                set rcm_saved to save_state(rcm_parsed.state_path, rcm_loaded.state)
+                if rcm_saved.ok is no then
+                    set rcm_note to "recovered in memory; cannot rewrite primary: " + rcm_saved.message
+                end
+            end
+            set rcm_info to {ok: yes, path: rcm_parsed.state_path, recovered: rcm_loaded.recovered, documents: length(rcm_loaded.state.documents), received: rcm_loaded.state.received, message: rcm_note}
+            give back hrun_result(yes, json.stringify(rcm_info), rcm_note, rcm_parsed, {state: rcm_loaded.state})
+        end
+        if rcm_parsed.command is "serve" and rcm_parsed.file is not nothing then
+            set rcm_read to hread_text(rcm_parsed.file)
+            if rcm_read.ok is no then
+                give back hrun_result(no, "", "cannot read " + rcm_parsed.file + ": " + rcm_read.message, rcm_parsed, nothing)
+            end
+            set rcm_state to new_state(0)
+            if rcm_parsed.restore is yes and rcm_parsed.state_path is not nothing then
+                set rcm_loaded to load_state(rcm_parsed.state_path)
+                if rcm_loaded.ok is no then
+                    give back hrun_result(no, "", rcm_loaded.message, rcm_parsed, nothing)
+                end
+                set rcm_state to rcm_loaded.state
+            end
+            set rcm_state_path to rcm_parsed.state_path
+            if rcm_parsed.no_persist is yes then
+                set rcm_state_path to nothing
+            end
+            set rcm_options to {max_frame_bytes: rcm_parsed.max_frame_bytes, state_path: rcm_state_path}
+            set rcm_result to nothing
+            if rcm_parsed.schedule is yes then
+                set rcm_result to serve_stream_scheduled(rcm_state, rcm_read.text, rcm_options)
+            else
+                set rcm_result to serve_stream_hardened(rcm_state, rcm_read.text, rcm_options)
+            end
+            set rcm_error to ""
+            if length(rcm_result.errors) > 0 then
+                set rcm_error to hrecord_get(rcm_result.errors[0], "message", "stream error")
+            end
+            give back hrun_result(length(rcm_result.errors) is 0, rcm_result.output, rcm_error, rcm_parsed, {state: rcm_result.state, result: rcm_result})
+        end
+        give back hrun_result(yes, "", "", rcm_parsed, {run_stdio: yes})
+    end
+
+    to run_stdio_with_options(rso_options)
+        set rso_state to new_state(0)
+        set rso_state_path to hrecord_get(rso_options, "state_path", nothing)
+        set rso_max to hrecord_get(rso_options, "max_frame_bytes", MAX_FRAME_BYTES)
+        if hrecord_get(rso_options, "no_persist", no) is yes then
+            set rso_state_path to nothing
+        end
+        if hrecord_get(rso_options, "restore", no) is yes and is_text(rso_state_path) then
+            set rso_loaded to load_state(rso_state_path)
+            if rso_loaded.ok is yes then
+                set rso_state to rso_loaded.state
+            else
+                console.error("Error: " + rso_loaded.message)
+            end
+        end
+        set rso_running to yes
+        while rso_running is yes
+            set rso_frame to read_frame(0)
+            if rso_frame.eof is yes then
+                set rso_running to no
+            else if rso_frame.ok is no then
+                console.log(frame_message(error_message(nothing, ERROR_PARSE, "Parse error: invalid or missing Content-Length header.")))
+            else
+                if is_number(rso_max) and byte_length(rso_frame.body) > rso_max then
+                    console.log(frame_message(error_message(nothing, ERROR_PARSE, "Parse error: frame body exceeds the configured byte limit.")))
+                else
+                    set rso_result to handle_body(rso_state, rso_frame.body)
+                    set rso_state to rso_result.state
+                    for each rso_message in rso_result.messages
+                        console.log(frame_message(rso_message))
+                    end
+                    if is_text(rso_state_path) then
+                        if trim(rso_state_path) is not "" then
+                            set rso_saved to save_state(rso_state_path, rso_state)
+                            if rso_saved.ok is yes then
+                                set rso_state.stats to hstats_bump(rso_state.stats, "persisted", 1)
+                            else
+                                console.error("Error: " + rso_saved.message)
+                            end
+                        end
+                    end
+                    if rso_result.exit is yes then
+                        set rso_running to no
+                    end
+                end
+            end
+        end
+        give back rso_state
     end
 
     to main(mna_arguments)
-        if length(mna_arguments) is 0 then
-            run_stdio(0)
-            give back nothing
+        set mna_result to run_command(mna_arguments)
+        set mna_error to hrecord_get(mna_result, "error", "")
+        if is_text(mna_error) and mna_error is not "" then
+            console.error("Error: " + mna_error)
         end
-        set mna_first to mna_arguments[0]
-        if mna_first is "--help" or mna_first is "-h" then
-            say help_text(0)
-            give back nothing
-        end
-        if mna_first is "--version" then
-            say SERVER_NAME + " " + SERVER_VERSION
-            give back nothing
-        end
-        if mna_first is "--stdio" then
-            run_stdio(0)
-            give back nothing
-        end
-        if mna_first is "--check" or mna_first is "--outline" then
-            if length(mna_arguments) < 2 then
-                console.error("Error: " + mna_first + " needs a file path.")
-                give back nothing
+        set mna_output to hrecord_get(mna_result, "output", "")
+        if is_text(mna_output) and mna_output is not "" and hrecord_get(mna_result, "options", nothing) is not nothing then
+            if hrecord_get(hrecord_get(mna_result, "options", nothing), "quiet", no) is no then
+                say mna_output
             end
-            set mna_path to mna_arguments[1]
-            set mna_text to ""
-            try
-                set mna_text to files.read(mna_path)
-            catch error of Error mna_problem
-                console.error("Error: cannot read " + mna_path + ": " + mna_problem.message)
-                give back nothing
-            end
-            if mna_first is "--check" then
-                say json.stringify(diagnostics_for(mna_text))
-            else
-                say json.stringify(outline_for(mna_text))
-            end
-            give back nothing
         end
-        console.error("Error: unknown option '" + mna_first + "'. Try --help.")
+        if hrecord_get(mna_result, "run_stdio", no) is yes then
+            run_stdio_with_options(hrecord_get(mna_result, "options", nothing))
+        end
         give back nothing
     end
 
