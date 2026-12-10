@@ -195,6 +195,12 @@ module AppGit
                 set ls_stale to yes
             end
         end
+        // A lock whose owner process is gone can never be released by that
+        // owner, so treat it as stale regardless of the age threshold. This is
+        // what lets a crashed writer recover without manual intervention.
+        if ls_alive is no then
+            set ls_stale to yes
+        end
         give back {ok: yes, path: ls_repo.lock_path, exists: yes, valid: yes, stale: ls_stale, pid: ls_pid, time: ls_time, age: ls_age, alive: ls_alive, owner: ls_owner, message: ""}
     end
 
@@ -1222,8 +1228,16 @@ module AppGit
                 give back {ok: yes, name: "refs/heads/" + rrf_clean, id: rrf_branch.id, message: ""}
             end
         end
+        // Exact object ids win over short tag names so a tag can never hide
+        // an object that callers address by its content id.
         if object_exists(rrf_repo, rrf_clean) then
             give back {ok: yes, name: rrf_clean, id: rrf_clean, message: ""}
+        end
+        if not starts_with(rrf_clean, "refs/") then
+            set rrf_tag to ref_get(rrf_repo, "refs/tags/" + rrf_clean)
+            if rrf_tag.ok is yes and rrf_tag.id is not nothing then
+                give back {ok: yes, name: "refs/tags/" + rrf_clean, id: rrf_tag.id, message: ""}
+            end
         end
         give back {ok: no, name: rrf_clean, id: nothing, message: "Ref not found: " + rrf_clean}
     end
@@ -1443,25 +1457,31 @@ module AppGit
         if not is_directory(cko_destination) then
             give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: "Checkout target directory does not exist: " + cko_destination}
         end
-        set cko_paths to []
+        // Validate every file and parent directory before touching the
+        // work tree so a bad tree cannot leave a half-written checkout.
+        set cko_plan to []
         for each cko_entry in cko_flat.entries
             if cko_entry.type is not OBJECT_TREE and cko_entry.type is not OBJECT_COMMIT then
                 set cko_full to join_path(cko_destination, cko_entry.path)
                 set cko_parent to to_text(path.parent(cko_full))
                 if not is_directory(cko_parent) then
-                    give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": directory does not exist: " + cko_parent}
+                    give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: "Cannot check out " + cko_entry.path + ": directory does not exist: " + cko_parent}
                 end
                 set cko_blob to read_blob(cko_repo, cko_entry.id)
                 if cko_blob.ok is no then
-                    give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: cko_blob.message}
+                    give back {ok: no, id: cko_id, target: cko_destination, files: 0, paths: [], entries: cko_flat.entries, message: cko_blob.message}
                 end
-                try
-                    files.write(cko_full, cko_blob.content)
-                catch error of Error cko_problem
-                    give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: "Cannot write " + cko_full + ": " + cko_problem.message}
-                end
-                set cko_paths to push(cko_paths, cko_entry.path)
+                set cko_plan to push(cko_plan, {path: cko_entry.path, full: cko_full, content: cko_blob.content})
             end
+        end
+        set cko_paths to []
+        for each cko_item in cko_plan
+            try
+                files.write(cko_item.full, cko_item.content)
+            catch error of Error cko_problem
+                give back {ok: no, id: cko_id, target: cko_destination, files: length(cko_paths), paths: cko_paths, entries: cko_flat.entries, message: "Cannot write " + cko_item.full + ": " + cko_problem.message}
+            end
+            set cko_paths to push(cko_paths, cko_item.path)
         end
         write_index(cko_repo, cko_flat.entries)
         if cko_is_commit is yes then
@@ -1665,7 +1685,7 @@ module AppGit
     end
 
     to usage(usg_placeholder)
-        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rbl [--repo DIR] [--stale-lock-age SECONDS] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p|-e] ID        Show type, size, content, or check existence\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  ls-files                         List the saved index\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID] [-n COUNT]              Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status [--porcelain]             Compare HEAD with the work tree\n  stats                            Show object database counts\n  fsck [--repair]                  Verify or repair object database integrity\n  repair                           Drop corrupt or duplicate object records\n  lock                             Show the repository lock state\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  branch -d NAME                   Delete a branch\n  branch -m OLD NEW                Rename a branch\n  rev-parse [--short] [--verify] NAME\n                                   Resolve a ref, HEAD or object id\n  version                          Print the app-git version\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
+        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rbl [--repo DIR] [--stale-lock-age SECONDS] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p|-e] ID        Show type, size, content, or check existence\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] ID                  List a tree, recursively with -r\n  ls-files                         List the saved index\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID] [-n COUNT]              Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status [--porcelain]             Compare HEAD with the work tree\n  stats                            Show object database counts\n  fsck [--repair]                  Verify or repair object database integrity\n  repair                           Drop corrupt or duplicate object records\n  gc [--dry-run]                   Remove objects unreachable from refs, HEAD or index\n  lock                             Show the repository lock state\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  branch -d NAME                   Delete a branch\n  branch -m OLD NEW                Rename a branch\n  tag [NAME [ID]]                  List tags or create a lightweight tag\n  tag -d NAME                      Delete a tag\n  rev-parse [--short] [--verify] NAME\n                                   Resolve a ref, HEAD or object id\n  version                          Print the app-git version\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
     end
 
     to cli_hash_object(cho_repo, cho_args)
@@ -1967,6 +1987,23 @@ module AppGit
                 end
                 set clg_limit to floor(clg_parsed)
                 set clg_index to clg_index + 2
+            else if starts_with(clg_token, "--max-count=") or starts_with(clg_token, "-n=") then
+                set clg_prefix to "--max-count="
+                if starts_with(clg_token, "-n=") then
+                    set clg_prefix to "-n="
+                end
+                set clg_parsed to number_or_nothing(text.slice(clg_token, length(clg_prefix), length(clg_token) - length(clg_prefix)))
+                if clg_parsed is nothing then
+                    give back command_error("log count must be a non-negative whole number.")
+                end
+                if clg_parsed < 0 then
+                    give back command_error("log count must be a non-negative whole number.")
+                end
+                if floor(clg_parsed) is not clg_parsed then
+                    give back command_error("log count must be a non-negative whole number.")
+                end
+                set clg_limit to floor(clg_parsed)
+                set clg_index to clg_index + 1
             else if starts_with(clg_token, "-") then
                 give back command_error("Unknown log option: " + clg_token)
             else if clg_start is nothing then
@@ -2077,6 +2114,13 @@ module AppGit
     end
 
     to cli_stats(css_repo, css_args)
+        for each css_token in css_args
+            if starts_with(css_token, "-") then
+                give back command_error("Unknown stats option: " + css_token)
+            else
+                give back command_error("stats accepts no arguments.")
+            end
+        end
         set css_stats to object_stats(css_repo)
         if css_stats.ok is no then
             give back command_error(css_stats.message)
@@ -2090,12 +2134,174 @@ module AppGit
         give back command_success(join(css_lines, "\n"), no)
     end
 
+    // ---- deep integrity helpers --------------------------------------------
+
+    to object_reference_errors(ore_repo, ore_id, ore_obj)
+        set ore_errors to []
+        if ore_obj.type is OBJECT_TREE then
+            for each ore_entry in ore_obj.entries
+                set ore_kind to tree_kind(ore_entry.mode)
+                set ore_read to read_object(ore_repo, ore_entry.id)
+                if ore_read.ok is no then
+                    set ore_errors to push(ore_errors, "Tree " + short_id(ore_id) + " entry '" + ore_entry.name + "' references missing object: " + ore_entry.id)
+                else if ore_read.obj.type is not ore_kind then
+                    set ore_errors to push(ore_errors, "Tree " + short_id(ore_id) + " entry '" + ore_entry.name + "' expects " + ore_kind + " but points to " + ore_read.obj.type + ": " + ore_entry.id)
+                end
+            end
+        else if ore_obj.type is OBJECT_COMMIT then
+            set ore_tree to read_object(ore_repo, ore_obj.tree)
+            if ore_tree.ok is no then
+                set ore_errors to push(ore_errors, "Commit " + short_id(ore_id) + " references missing tree: " + ore_obj.tree)
+            else if ore_tree.obj.type is not OBJECT_TREE then
+                set ore_errors to push(ore_errors, "Commit " + short_id(ore_id) + " tree is not a tree: " + ore_obj.tree)
+            end
+            for each ore_parent in ore_obj.parents
+                set ore_parent_read to read_object(ore_repo, ore_parent)
+                if ore_parent_read.ok is no then
+                    set ore_errors to push(ore_errors, "Commit " + short_id(ore_id) + " references missing parent: " + ore_parent)
+                else if ore_parent_read.obj.type is not OBJECT_COMMIT then
+                    set ore_errors to push(ore_errors, "Commit " + short_id(ore_id) + " parent is not a commit: " + ore_parent)
+                end
+            end
+        end
+        give back ore_errors
+    end
+
+    to collect_reachable(cre_repo)
+        set cre_pending to []
+        set cre_seen to []
+        set cre_refs to list_refs(cre_repo)
+        if cre_refs.ok is no then
+            give back {ok: no, ids: [], message: cre_refs.message}
+        end
+        for each cre_ref in cre_refs.refs
+            set cre_pending to push(cre_pending, cre_ref.id)
+        end
+        set cre_head to head_ref(cre_repo)
+        if starts_with(cre_head, "refs/") then
+            set cre_head_ref to ref_get(cre_repo, cre_head)
+            if cre_head_ref.ok is no then
+                give back {ok: no, ids: [], message: cre_head_ref.message}
+            end
+            if cre_head_ref.id is not nothing then
+                set cre_pending to push(cre_pending, cre_head_ref.id)
+            end
+        else if trim(cre_head) is not "" then
+            set cre_pending to push(cre_pending, trim(cre_head))
+        end
+        set cre_index to read_index(cre_repo)
+        if cre_index.ok is no then
+            give back {ok: no, ids: [], message: cre_index.message}
+        end
+        for each cre_entry in cre_index.entries
+            set cre_pending to push(cre_pending, cre_entry.id)
+        end
+        while length(cre_pending) > 0
+            set cre_id to cre_pending[length(cre_pending) - 1]
+            set cre_pending to take(cre_pending, length(cre_pending) - 1)
+            if not (cre_id is in cre_seen) then
+                set cre_seen to push(cre_seen, cre_id)
+                set cre_read to read_object(cre_repo, cre_id)
+                if cre_read.ok is no then
+                    give back {ok: no, ids: [], message: "Cannot reach object while collecting: " + cre_read.message}
+                end
+                if cre_read.obj.type is OBJECT_COMMIT then
+                    set cre_pending to push(cre_pending, cre_read.obj.tree)
+                    for each cre_parent in cre_read.obj.parents
+                        set cre_pending to push(cre_pending, cre_parent)
+                    end
+                else if cre_read.obj.type is OBJECT_TREE then
+                    for each cre_child in cre_read.obj.entries
+                        set cre_pending to push(cre_pending, cre_child.id)
+                    end
+                end
+            end
+        end
+        give back {ok: yes, ids: sort(cre_seen), message: ""}
+    end
+
+    to gc_repo(gcr_repo, gcr_dry_run)
+        set gcr_reach to collect_reachable(gcr_repo)
+        if gcr_reach.ok is no then
+            give back {ok: no, before: 0, after: 0, removed: 0, dry_run: gcr_dry_run, message: gcr_reach.message}
+        end
+        if not files.exists(gcr_repo.objects_path) then
+            give back {ok: yes, before: 0, after: 0, removed: 0, dry_run: gcr_dry_run, message: ""}
+        end
+        set gcr_raw to ""
+        try
+            set gcr_raw to files.read(gcr_repo.objects_path)
+        catch error of Error gcr_problem
+            give back {ok: no, before: 0, after: 0, removed: 0, dry_run: gcr_dry_run, message: "Cannot read object database: " + gcr_problem.message}
+        end
+        set gcr_keep to []
+        set gcr_before to 0
+        set gcr_removed to 0
+        for each gcr_line in text.split(gcr_raw, "\n")
+            if trim(gcr_line) is not "" then
+                set gcr_before to gcr_before + 1
+                set gcr_parsed to parse_object_line(gcr_line)
+                if gcr_parsed.ok is no then
+                    give back {ok: no, before: gcr_before, after: length(gcr_keep), removed: gcr_removed, dry_run: gcr_dry_run, message: "Object database has a corrupt record; run repair first: " + gcr_parsed.message}
+                end
+                if gcr_parsed.id is in gcr_reach.ids then
+                    set gcr_keep to push(gcr_keep, gcr_parsed.id + " " + json.stringify(gcr_parsed.obj))
+                else
+                    set gcr_removed to gcr_removed + 1
+                end
+            end
+        end
+        if gcr_dry_run is yes then
+            give back {ok: yes, before: gcr_before, after: length(gcr_keep), removed: gcr_removed, dry_run: yes, message: ""}
+        end
+        set gcr_text to ""
+        if length(gcr_keep) > 0 then
+            set gcr_text to join(gcr_keep, "\n") + "\n"
+        end
+        set gcr_written to atomic_write_text(gcr_repo.objects_path, gcr_text)
+        if gcr_written.ok is no then
+            give back {ok: no, before: gcr_before, after: length(gcr_keep), removed: gcr_removed, dry_run: no, message: gcr_written.message}
+        end
+        give back {ok: yes, before: gcr_before, after: length(gcr_keep), removed: gcr_removed, dry_run: no, message: ""}
+    end
+
+    to duplicate_object_errors(dob_repo)
+        set dob_errors to []
+        if not files.exists(dob_repo.objects_path) then
+            give back dob_errors
+        end
+        set dob_raw to ""
+        try
+            set dob_raw to files.read(dob_repo.objects_path)
+        catch error
+            give back dob_errors
+        end
+        set dob_seen to []
+        for each dob_line in text.split(dob_raw, "\n")
+            if trim(dob_line) is not "" then
+                set dob_parsed to parse_object_line(dob_line)
+                if dob_parsed.ok is yes then
+                    if dob_parsed.id is in dob_seen then
+                        set dob_errors to push(dob_errors, "Duplicate object record: " + dob_parsed.id)
+                    else
+                        set dob_seen to push(dob_seen, dob_parsed.id)
+                    end
+                end
+            end
+        end
+        give back dob_errors
+    end
+
     to verify_repo(vfr_repo)
         set vfr_list to list_objects(vfr_repo)
         if vfr_list.ok is no then
             give back {ok: no, errors: [vfr_list.message], checked: 0, message: vfr_list.message}
         end
         set vfr_errors to []
+        set vfr_duplicates to duplicate_object_errors(vfr_repo)
+        for each vfr_duplicate in vfr_duplicates
+            set vfr_errors to push(vfr_errors, vfr_duplicate)
+        end
         set vfr_checked to 0
         for each vfr_id in vfr_list.ids
             set vfr_read to read_object(vfr_repo, vfr_id)
@@ -2103,6 +2309,10 @@ module AppGit
                 set vfr_errors to push(vfr_errors, vfr_read.message)
             else
                 set vfr_checked to vfr_checked + 1
+                set vfr_reference_errors to object_reference_errors(vfr_repo, vfr_id, vfr_read.obj)
+                for each vfr_reference_error in vfr_reference_errors
+                    set vfr_errors to push(vfr_errors, vfr_reference_error)
+                end
             end
         end
         set vfr_refs to list_refs(vfr_repo)
@@ -2112,6 +2322,11 @@ module AppGit
             for each vfr_ref in vfr_refs.refs
                 if not object_exists(vfr_repo, vfr_ref.id) then
                     set vfr_errors to push(vfr_errors, "Ref points to missing object: " + vfr_ref.name + " -> " + vfr_ref.id)
+                else if starts_with(vfr_ref.name, "refs/heads/") then
+                    set vfr_ref_read to read_object(vfr_repo, vfr_ref.id)
+                    if vfr_ref_read.ok is yes and vfr_ref_read.obj.type is not OBJECT_COMMIT then
+                        set vfr_errors to push(vfr_errors, "Branch ref " + vfr_ref.name + " points to a " + vfr_ref_read.obj.type + " instead of a commit: " + vfr_ref.id)
+                    end
                 end
             end
         end
@@ -2124,13 +2339,30 @@ module AppGit
                 end
             end
         else
-            if trim(vfr_head) is not "" and not object_exists(vfr_repo, vfr_head) then
-                set vfr_errors to push(vfr_errors, "Detached HEAD points to missing object: " + vfr_head)
+            if trim(vfr_head) is not "" then
+                if not object_exists(vfr_repo, vfr_head) then
+                    set vfr_errors to push(vfr_errors, "Detached HEAD points to missing object: " + vfr_head)
+                else
+                    set vfr_head_read to read_object(vfr_repo, vfr_head)
+                    if vfr_head_read.ok is yes and vfr_head_read.obj.type is not OBJECT_COMMIT then
+                        set vfr_errors to push(vfr_errors, "Detached HEAD points to a " + vfr_head_read.obj.type + " instead of a commit: " + vfr_head)
+                    end
+                end
             end
         end
         set vfr_index to read_index(vfr_repo)
         if vfr_index.ok is no then
             set vfr_errors to push(vfr_errors, vfr_index.message)
+        else
+            for each vfr_index_entry in vfr_index.entries
+                set vfr_index_kind to tree_kind(vfr_index_entry.mode)
+                set vfr_index_read to read_object(vfr_repo, vfr_index_entry.id)
+                if vfr_index_read.ok is no then
+                    set vfr_errors to push(vfr_errors, "Index entry '" + vfr_index_entry.path + "' references missing object: " + vfr_index_entry.id)
+                else if vfr_index_read.obj.type is not vfr_index_kind then
+                    set vfr_errors to push(vfr_errors, "Index entry '" + vfr_index_entry.path + "' expects " + vfr_index_kind + " but points to " + vfr_index_read.obj.type + ": " + vfr_index_entry.id)
+                end
+            end
         end
         if length(vfr_errors) is 0 then
             give back {ok: yes, errors: [], checked: vfr_checked, message: ""}
@@ -2208,6 +2440,13 @@ module AppGit
     end
 
     to cli_refs(crf_repo, crf_args)
+        for each crf_token in crf_args
+            if starts_with(crf_token, "-") then
+                give back command_error("Unknown refs option: " + crf_token)
+            else
+                give back command_error("refs accepts no arguments.")
+            end
+        end
         set crf_list to list_refs(crf_repo)
         if crf_list.ok is no then
             give back command_error(crf_list.message)
@@ -2330,6 +2569,16 @@ module AppGit
             if cbr_found.id is nothing then
                 give back command_error("Branch not found: " + cbr_old)
             end
+            if cbr_old is cbr_new then
+                give back command_success("Branch " + cbr_old + " is already named " + cbr_new + ".", no)
+            end
+            set cbr_existing to ref_get(cbr_repo, "refs/heads/" + cbr_new)
+            if cbr_existing.ok is no then
+                give back command_error(cbr_existing.message)
+            end
+            if cbr_existing.id is not nothing then
+                give back command_error("Branch already exists: " + cbr_new)
+            end
             set cbr_saved to ref_set(cbr_repo, "refs/heads/" + cbr_new, cbr_found.id)
             if cbr_saved.ok is no then
                 give back command_error(cbr_saved.message)
@@ -2346,6 +2595,13 @@ module AppGit
         set cbr_name to cbr_args[cbr_offset]
         if valid_branch_name(cbr_name) is no then
             give back command_error("Invalid branch name: " + cbr_name)
+        end
+        set cbr_existing to ref_get(cbr_repo, "refs/heads/" + cbr_name)
+        if cbr_existing.ok is no then
+            give back command_error(cbr_existing.message)
+        end
+        if cbr_existing.id is not nothing then
+            give back command_error("Branch already exists: " + cbr_name)
         end
         set cbr_head to head_commit(cbr_repo)
         if cbr_head.ok is no then
@@ -2399,6 +2655,113 @@ module AppGit
         give back command_success(crp_resolved.id, no)
     end
 
+    to cli_gc(cgc_repo, cgc_args)
+        set cgc_dry_run to no
+        for each cgc_token in cgc_args
+            if cgc_token is "--dry-run" or cgc_token is "-n" then
+                set cgc_dry_run to yes
+            else
+                give back command_error("Unknown gc option: " + cgc_token)
+            end
+        end
+        set cgc_result to gc_repo(cgc_repo, cgc_dry_run)
+        if cgc_result.ok is no then
+            give back command_error(cgc_result.message)
+        end
+        if cgc_dry_run is yes then
+            give back command_success("Would remove " + to_text(cgc_result.removed) + " object(s); kept " + to_text(cgc_result.after) + ".", no)
+        end
+        set cgc_changed to no
+        if cgc_result.removed > 0 then
+            set cgc_changed to yes
+        end
+        give back command_success("Removed " + to_text(cgc_result.removed) + " object(s); kept " + to_text(cgc_result.after) + ".", cgc_changed)
+    end
+
+    to cli_tag(ctg_repo, ctg_args)
+        set ctg_list to no
+        set ctg_delete to no
+        set ctg_offset to 0
+        if length(ctg_args) > 0 then
+            if ctg_args[0] is "-l" or ctg_args[0] is "--list" then
+                set ctg_list to yes
+                set ctg_offset to 1
+            else if ctg_args[0] is "-d" or ctg_args[0] is "--delete" then
+                set ctg_delete to yes
+                set ctg_offset to 1
+            end
+        end
+        if ctg_list is yes or length(ctg_args) is 0 then
+            if length(ctg_args) - ctg_offset > 0 then
+                give back command_error("tag --list accepts no names.")
+            end
+            set ctg_refs to list_refs(ctg_repo)
+            if ctg_refs.ok is no then
+                give back command_error(ctg_refs.message)
+            end
+            set ctg_lines to []
+            for each ctg_ref in ctg_refs.refs
+                if starts_with(ctg_ref.name, "refs/tags/") then
+                    set ctg_lines to push(ctg_lines, text.slice(ctg_ref.name, length("refs/tags/"), length(ctg_ref.name) - length("refs/tags/")))
+                end
+            end
+            give back command_success(join(ctg_lines, "\n"), no)
+        end
+        if ctg_delete is yes then
+            if length(ctg_args) - ctg_offset is not 1 then
+                give back command_error("tag -d needs one tag name.")
+            end
+            set ctg_name to ctg_args[ctg_offset]
+            if valid_branch_name(ctg_name) is no then
+                give back command_error("Invalid tag name: " + ctg_name)
+            end
+            set ctg_removed to ref_delete(ctg_repo, "refs/tags/" + ctg_name)
+            if ctg_removed.ok is no then
+                give back command_error(ctg_removed.message)
+            end
+            if ctg_removed.found is no then
+                give back command_error("Tag not found: " + ctg_name)
+            end
+            give back command_success("Deleted tag " + ctg_name + ".", yes)
+        end
+        if length(ctg_args) - ctg_offset < 1 or length(ctg_args) - ctg_offset > 2 then
+            give back command_error("tag needs a name and an optional object id.")
+        end
+        set ctg_name to ctg_args[ctg_offset]
+        if valid_branch_name(ctg_name) is no then
+            give back command_error("Invalid tag name: " + ctg_name)
+        end
+        set ctg_existing to ref_get(ctg_repo, "refs/tags/" + ctg_name)
+        if ctg_existing.ok is no then
+            give back command_error(ctg_existing.message)
+        end
+        if ctg_existing.id is not nothing then
+            give back command_error("Tag already exists: " + ctg_name)
+        end
+        set ctg_target to nothing
+        if length(ctg_args) - ctg_offset is 2 then
+            set ctg_resolved to resolve_ref(ctg_repo, ctg_args[ctg_offset + 1])
+            if ctg_resolved.ok is no then
+                give back command_error(ctg_resolved.message)
+            end
+            set ctg_target to ctg_resolved.id
+        else
+            set ctg_head to head_commit(ctg_repo)
+            if ctg_head.ok is no then
+                give back command_error(ctg_head.message)
+            end
+            set ctg_target to ctg_head.id
+        end
+        if ctg_target is nothing then
+            give back command_error("Cannot tag before the first commit.")
+        end
+        set ctg_saved to ref_set(ctg_repo, "refs/tags/" + ctg_name, ctg_target)
+        if ctg_saved.ok is no then
+            give back command_error(ctg_saved.message)
+        end
+        give back command_success("Tagged " + ctg_name + " at " + short_id(ctg_target) + ".", yes)
+    end
+
     // ---- command dispatch ---------------------------------------------------
 
     to run_command_ex(rcm_root, rcm_arguments, rcm_stale_age)
@@ -2441,10 +2804,30 @@ module AppGit
         if rcm_command is "write-tree" or rcm_command is "commit-tree" or rcm_command is "commit" or rcm_command is "checkout" or rcm_command is "branch" then
             if rcm_command is "branch" then
                 if length(rcm_rest) > 0 then
-                    set rcm_mutating to yes
+                    if rcm_rest[0] is not "-l" and rcm_rest[0] is not "--list" then
+                        set rcm_mutating to yes
+                    end
                 end
             else
                 set rcm_mutating to yes
+            end
+        end
+        if rcm_command is "repair" or rcm_command is "recover" then
+            set rcm_mutating to yes
+        end
+        if (rcm_command is "fsck" or rcm_command is "verify") and contains(rcm_rest, "--repair") then
+            set rcm_mutating to yes
+        end
+        if rcm_command is "gc" then
+            if contains(rcm_rest, "--dry-run") is no and contains(rcm_rest, "-n") is no then
+                set rcm_mutating to yes
+            end
+        end
+        if rcm_command is "tag" then
+            if length(rcm_rest) > 0 then
+                if rcm_rest[0] is not "-l" and rcm_rest[0] is not "--list" then
+                    set rcm_mutating to yes
+                end
             end
         end
         if rcm_command is "unlock" then
@@ -2483,10 +2866,14 @@ module AppGit
             set rcm_result to cli_verify(rcm_repo, rcm_rest)
         else if rcm_command is "repair" or rcm_command is "recover" then
             set rcm_result to cli_repair(rcm_repo, rcm_rest)
+        else if rcm_command is "gc" or rcm_command is "prune" then
+            set rcm_result to cli_gc(rcm_repo, rcm_rest)
         else if rcm_command is "lock" or rcm_command is "lock-info" or rcm_command is "lock_info" then
             set rcm_result to cli_lock(rcm_repo, rcm_rest)
         else if rcm_command is "unlock" then
-            if files.exists(rcm_repo.lock_path) then
+            if length(rcm_rest) > 0 then
+                set rcm_result to command_error("unlock accepts no arguments.")
+            else if files.exists(rcm_repo.lock_path) then
                 remove_if_exists(rcm_repo.lock_path)
                 set rcm_result to command_success("Removed lock.", yes)
             else
@@ -2496,6 +2883,8 @@ module AppGit
             set rcm_result to cli_refs(rcm_repo, rcm_rest)
         else if rcm_command is "branch" then
             set rcm_result to cli_branch(rcm_repo, rcm_rest)
+        else if rcm_command is "tag" then
+            set rcm_result to cli_tag(rcm_repo, rcm_rest)
         else if rcm_command is "rev-parse" then
             set rcm_result to cli_rev_parse(rcm_repo, rcm_rest)
         else

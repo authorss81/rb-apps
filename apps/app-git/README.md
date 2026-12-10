@@ -21,11 +21,25 @@ Redblue does not expose SHA-1 or zlib compression.
 - Work-tree commits that build a tree from the filesystem and update HEAD.
 - `status` reporting modified, missing, and untracked paths, with a
   `--porcelain` machine-readable mode.
-- Checkout of a commit or tree into an existing directory.
+- Checkout of a commit or tree into an existing directory. Every entry is
+  validated before any file is written, so a broken tree cannot leave a partial
+  checkout behind.
 - Crash recovery: `repair` and `fsck --repair` drop torn or corrupt object
   records, remove duplicate records, and keep every valid object.
-- A repository lock with a JSON owner record, stale-lease detection, and
-  `--stale-lock-age` automatic reclaim.
+- Deep `fsck` verification of tree entries, commit trees and parents, duplicate
+  object records, refs, HEAD, and index entries, including object-type matching
+  for tree entries, index entries, branch refs, and detached HEAD.
+- `gc` (also `prune`) removes objects unreachable from refs, HEAD, and the
+  index. `gc --dry-run` reports what would be removed without writing.
+- Lightweight tags under `refs/tags/*` with creation, listing, resolution, and
+  deletion, duplicate-name protection, and no shadowing of branch or exact
+  object-id resolution.
+- Branch creation and renaming reject duplicate names, same-name renames are
+  safe no-ops, and the current branch cannot be deleted.
+- A repository lock with a JSON owner record, stale-lease detection, dead-owner
+  recovery, and `--stale-lock-age` automatic reclaim. All mutating commands,
+  including `repair` and `fsck --repair`, honour the lock; read-only commands
+  such as `branch --list`, `tag --list`, and plain `fsck` stay lock-free.
 - A line-oriented CLI for scripting and manual inspection.
 
 ## Layout
@@ -38,6 +52,9 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_test.rb` - deterministic unit and integration tests.
 - `tests/app-git_hardening_test.rbl` - persistence, repair, locking, CLI
   completeness, and edge-case tests.
+- `tests/app-git_slice2_test.rbl` - deep integrity, duplicate detection,
+  garbage collection, dead lock recovery, tags, checkout preflight, branch/tag
+  name guards, and further CLI edge-case tests.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
@@ -86,12 +103,15 @@ has no directory-creation API.
 | `stats` | Show object database counts. |
 | `fsck [--repair]` | Verify integrity, or repair torn/duplicate object records first. |
 | `repair` | Drop corrupt and duplicate object records while keeping valid objects. |
+| `gc [--dry-run]` | Remove objects unreachable from refs, HEAD, and the index. |
 | `lock` | Show the lock path, owner pid, age, validity, and staleness. |
 | `unlock` | Remove a stale repository lock file. |
 | `refs` | List refs and HEAD. |
 | `branch [NAME]` | List branches or create one at HEAD. |
 | `branch -d NAME` | Delete a branch (the current branch is protected). |
 | `branch -m OLD NEW` | Rename a branch and retarget HEAD when it named the old branch. |
+| `tag [NAME [ID]]` | List tags or create a lightweight tag at HEAD or `ID`. |
+| `tag -d NAME` | Delete a tag. |
 | `rev-parse [--short] [--verify] NAME` | Resolve a ref, branch, HEAD, or object id. |
 | `version` | Print the app-git version. |
 | `help` | Show usage. |
@@ -144,6 +164,9 @@ Important functions:
 | `resolve_ref`, `head_ref`, `head_commit`, `set_head`, `update_head` | Resolve and move HEAD. |
 | `read_index`, `write_index` | Read or replace the index file with validated entries. |
 | `repair_repo(repo)`, `recover_repo(repo)` | Drop corrupt/duplicate object records and rewrite the database atomically. |
+| `verify_repo(repo)` | Deep integrity check of objects, references, refs, HEAD, and index. |
+| `collect_reachable(repo)` | Walk refs, HEAD, and index to find every reachable object id. |
+| `gc_repo(repo, dry_run)` | Remove unreachable objects, or report them when `dry_run` is `yes`. |
 | `lock_status(repo, stale_age)`, `lock_info(repo)` | Inspect the lock owner, age, validity, and staleness. |
 | `acquire_lock(repo)`, `acquire_lock_aged(repo, stale_age)` | Acquire the cooperative lock, optionally reclaiming an aged lease. |
 | `run_command(root, arguments)` | Run a CLI command and return `{ok, output, message, changed}`. |
@@ -175,7 +198,8 @@ the object if the stored id does not match its content.
   directories to exist.
 - The lock is cooperative and uses an existence check plus an atomic rename; it
   cannot provide a true exclusive-create primitive, so concurrent writers are
-  detected and stale leases can be reclaimed but a narrow create race remains.
+  detected and stale or dead-owner leases can be reclaimed but a narrow create
+  race remains.
 - Object appends and atomic metadata rewrites cannot call `fsync`, so recovery
   handles torn records after a process crash but power-loss durability depends on
   the operating system writeback policy.
@@ -185,4 +209,4 @@ the object if the stored id does not match its content.
   result record and stderr instead of a non-zero process status.
 
 These core limitations are recorded in `docs/ledger/app-git.md`; the shared
-ledger retains the original `GIT-001` and `GIT-002` entries.
+ledger retains the original `GIT-001` through `GIT-006` entries.

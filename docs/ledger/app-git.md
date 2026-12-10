@@ -23,3 +23,18 @@ One core semantic shaped the implementation: a function in an imported module
 must be defined before it is called directly, so `build_tree`, `atomic_write_text`,
 `index_entry_valid`, the CLI helpers, and `run_command_ex` are ordered before
 their callers.
+
+
+Slice 2 hardening also added deep object-reference verification to `fsck`,
+reachability-based `gc`, lightweight `refs/tags/*` support, and automatic
+reclaim of locks whose owner pid is no longer alive. These use only existing
+Redblue text, record, JSON, hashing, time, file, and list APIs, so they add no
+new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through GIT-006.
+
+Further edge-case hardening detects duplicate object records in `fsck`, rejects
+branch refs and detached HEAD values that do not name commits, prevalidates a
+whole checkout before writing any file, and makes branch/tag name collisions
+explicit. Mutating repair commands now honour the cooperative lock, while
+read-only listings remain lock-free, and read-only CLI commands reject
+unexpected arguments. All of this uses existing Redblue APIs and adds no new
+core blockers.

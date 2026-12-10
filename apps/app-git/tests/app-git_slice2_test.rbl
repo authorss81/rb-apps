@@ -1,0 +1,390 @@
+// Slice 2 hardening: deep integrity checking, garbage collection, crash
+// recovery for orphaned locks, lightweight tags, and CLI edge cases.
+
+test "fsck verifies that tree entries reference existing objects of the right type"
+    import AppGit
+    set root to "tests/.app_git_deep_tree"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "data").id
+    set dangling to AppGit.write_tree(repo, [{mode: "100644", name: "missing.txt", id: "deadbeef"}])
+    expect dangling.ok to be yes
+    set missing to AppGit.verify_repo(repo)
+    expect missing.ok to be no
+    expect contains(missing.message, "references missing object") to be yes
+    set wrong_type to AppGit.write_tree(repo, [{mode: "40000", name: "dir", id: blob}])
+    expect wrong_type.ok to be yes
+    set typed to AppGit.verify_repo(repo)
+    expect typed.ok to be no
+    expect contains(typed.message, "expects tree") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "fsck verifies commit tree and parent references"
+    import AppGit
+    set root to "tests/.app_git_deep_commit"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "payload").id
+    set bad_tree to AppGit.write_object(repo, {type: "commit", tree: blob, parents: [], author: {name: "Ada", email: "ada@example.test", time: 1}, committer: {name: "Ada", email: "ada@example.test", time: 1}, message: "bad tree"})
+    expect bad_tree.ok to be yes
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "a.txt", id: blob}]).id
+    set bad_parent to AppGit.write_object(repo, {type: "commit", tree: tree, parents: ["deadbeef"], author: {name: "Ada", email: "ada@example.test", time: 2}, committer: {name: "Ada", email: "ada@example.test", time: 2}, message: "bad parent"})
+    expect bad_parent.ok to be yes
+    set result to AppGit.verify_repo(repo)
+    expect result.ok to be no
+    expect contains(result.message, "tree is not a tree") to be yes
+    expect contains(result.message, "references missing parent") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "fsck verifies index entries reference existing blobs"
+    import AppGit
+    set root to "tests/.app_git_deep_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(repo.index_path, "[{\"path\":\"x.txt\",\"id\":\"deadbeef\",\"mode\":\"100644\"}]")
+    set missing to AppGit.verify_repo(repo)
+    expect missing.ok to be no
+    expect contains(missing.message, "Index entry 'x.txt' references missing object") to be yes
+    set blob to AppGit.write_blob(repo, "indexed").id
+    expect AppGit.write_index(repo, [{path: "x.txt", id: blob, mode: "100644"}]).ok to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "gc removes unreachable objects while keeping reachable history"
+    import AppGit
+    set root to "tests/.app_git_gc"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "keep"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada", "keep commit", 100).id
+    expect AppGit.update_head(repo, commit).ok to be yes
+    set orphan_blob to AppGit.write_blob(repo, "orphan").id
+    set orphan_tree to AppGit.write_tree(repo, [{mode: "100644", name: "orphan.txt", id: orphan_blob}]).id
+    set before to AppGit.object_stats(repo)
+    expect before.total to be 5
+    set dry to AppGit.gc_repo(repo, yes)
+    expect dry.ok to be yes
+    expect dry.removed to be 2
+    expect dry.after to be 3
+    expect AppGit.object_exists(repo, orphan_blob) to be yes
+    expect AppGit.object_exists(repo, orphan_tree) to be yes
+    set actual to AppGit.gc_repo(repo, no)
+    expect actual.ok to be yes
+    expect actual.removed to be 2
+    expect actual.after to be 3
+    expect AppGit.object_exists(repo, orphan_blob) to be no
+    expect AppGit.object_exists(repo, orphan_tree) to be no
+    expect AppGit.object_exists(repo, commit) to be yes
+    expect AppGit.object_exists(repo, built.id) to be yes
+    expect AppGit.read_blob(repo, built.blobs[0].id).content to be "keep"
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.object_stats(repo).total to be 3
+    AppGit.remove_repo(root)
+end
+
+test "gc keeps blobs referenced only by the index"
+    import AppGit
+    set root to "tests/.app_git_gc_index"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "staged").id
+    expect AppGit.write_index(repo, [{path: "staged.txt", id: blob, mode: "100644"}]).ok to be yes
+    set result to AppGit.gc_repo(repo, no)
+    expect result.ok to be yes
+    expect result.removed to be 0
+    expect AppGit.object_exists(repo, blob) to be yes
+    AppGit.remove_repo(root)
+end
+
+test "gc refuses unsafe runs against broken refs or corrupt databases"
+    import AppGit
+    set root to "tests/.app_git_gc_guards"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    expect AppGit.ref_set(repo, "refs/heads/broken", "deadbeef").ok to be yes
+    set broken to AppGit.gc_repo(repo, no)
+    expect broken.ok to be no
+    expect contains(broken.message, "Cannot reach object") to be yes
+    expect AppGit.ref_delete(repo, "refs/heads/broken").ok to be yes
+    set blob to AppGit.write_blob(repo, "good").id
+    files.append(repo.objects_path, "torn record\n")
+    set corrupt to AppGit.gc_repo(repo, no)
+    expect corrupt.ok to be no
+    expect contains(corrupt.message, "repair first") to be yes
+    expect AppGit.object_exists(repo, blob) to be yes
+    AppGit.remove_repo(root)
+end
+
+test "CLI gc reports dry runs and removes unreachable objects"
+    import AppGit
+    set root to "tests/.app_git_cli_gc"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "keep"}])
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada", "keep", 1).id
+    expect AppGit.update_head(repo, commit).ok to be yes
+    set orphan to AppGit.write_blob(repo, "orphan").id
+    set dry to AppGit.run_command(root, ["gc", "--dry-run"])
+    expect dry.ok to be yes
+    expect contains(dry.output, "Would remove 1 object(s)") to be yes
+    expect AppGit.object_exists(repo, orphan) to be yes
+    set pruned to AppGit.run_command(root, ["gc"])
+    expect pruned.ok to be yes
+    expect contains(pruned.output, "Removed 1 object(s)") to be yes
+    expect AppGit.object_exists(repo, orphan) to be no
+    expect AppGit.run_command(root, ["gc", "--bad"]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "locks held by dead processes are reclaimed while live locks are respected"
+    import AppGit
+    set root to "tests/.app_git_dead_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set live_pid to AppGit.current_pid("/proc")
+    expect live_pid > 0 to be yes
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test"}) + "\n")
+    set dead to AppGit.lock_status(repo, 0)
+    expect dead.exists to be yes
+    expect dead.valid to be yes
+    expect dead.alive to be no
+    expect dead.stale to be yes
+    expect AppGit.acquire_lock(repo).ok to be yes
+    AppGit.release_lock(repo)
+    files.write(repo.lock_path, json.stringify({pid: live_pid, time: floor(time_now().seconds), app: "app-git", version: "test"}) + "\n")
+    set live to AppGit.lock_status(repo, 0)
+    expect live.alive to be yes
+    expect live.stale to be no
+    set blocked to AppGit.acquire_lock(repo)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "locked") to be yes
+    expect AppGit.run_command(root, ["unlock"]).ok to be yes
+    expect AppGit.acquire_lock(repo).ok to be yes
+    AppGit.release_lock(repo)
+    AppGit.remove_repo(root)
+end
+
+test "CLI tag creates resolves lists and deletes lightweight tags"
+    import AppGit
+    set root to "tests/.app_git_tag"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["tag", "early"]).ok to be no
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "tagged.txt", content: "tagged"}])
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada", "tag base", 5).id
+    expect AppGit.update_head(repo, commit).ok to be yes
+    set tagged to AppGit.run_command(root, ["tag", "v1"])
+    expect tagged.ok to be yes
+    expect AppGit.resolve_ref(repo, "v1").id to be commit
+    expect AppGit.run_command(root, ["rev-parse", "refs/tags/v1"]).output to be commit
+    set listed to AppGit.run_command(root, ["tag", "--list"])
+    expect listed.ok to be yes
+    expect listed.output to be "v1"
+    set explicit to AppGit.run_command(root, ["tag", "v2", commit])
+    expect explicit.ok to be yes
+    expect AppGit.resolve_ref(repo, "v2").id to be commit
+    expect AppGit.run_command(root, ["tag", "-d", "v1"]).ok to be yes
+    expect AppGit.resolve_ref(repo, "v1").ok to be no
+    expect AppGit.run_command(root, ["tag", "-d", "missing"]).ok to be no
+    expect AppGit.run_command(root, ["tag", "bad..name"]).ok to be no
+    expect AppGit.run_command(root, ["tag", "--list", "extra"]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "CLI log accepts --max-count=N and -n=N forms"
+    import AppGit
+    set root to "tests/.app_git_log_equals"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set tree_one to AppGit.write_tree_from_files(repo, [{path: "f.txt", content: "one"}]).id
+    set commit_one to AppGit.write_commit(repo, tree_one, [], "Ada", "alpha", 1).id
+    expect AppGit.update_head(repo, commit_one).ok to be yes
+    set tree_two to AppGit.write_tree_from_files(repo, [{path: "f.txt", content: "two"}]).id
+    set commit_two to AppGit.write_commit(repo, tree_two, [commit_one], "Ada", "beta", 2).id
+    expect AppGit.update_head(repo, commit_two).ok to be yes
+    set limited to AppGit.run_command(root, ["log", "--max-count=1"])
+    expect limited.ok to be yes
+    expect contains(limited.output, "beta") to be yes
+    expect contains(limited.output, "alpha") to be no
+    set short_form to AppGit.run_command(root, ["log", "-n=1"])
+    expect short_form.ok to be yes
+    expect short_form.output to be limited.output
+    expect AppGit.run_command(root, ["log", "--max-count=x"]).ok to be no
+    AppGit.remove_repo(root)
+end
+
+test "gc keeps objects reachable through tags"
+    import AppGit
+    set root to "tests/.app_git_gc_tag"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "tagged object").id
+    expect AppGit.ref_set(repo, "refs/tags/keep", blob).ok to be yes
+    set kept to AppGit.gc_repo(repo, no)
+    expect kept.ok to be yes
+    expect kept.removed to be 0
+    expect AppGit.object_exists(repo, blob) to be yes
+    expect AppGit.ref_delete(repo, "refs/tags/keep").ok to be yes
+    set pruned to AppGit.gc_repo(repo, no)
+    expect pruned.ok to be yes
+    expect pruned.removed to be 1
+    expect AppGit.object_exists(repo, blob) to be no
+    AppGit.remove_repo(root)
+end
+
+test "fsck detects duplicate object records and repair removes them"
+    import AppGit
+    set root to "tests/.app_git_duplicate_records"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "duplicate me").id
+    set raw to files.read(repo.objects_path)
+    set first_line to text.split(raw, "\n")[0]
+    files.append(repo.objects_path, first_line + "\n")
+    set checked to AppGit.verify_repo(repo)
+    expect checked.ok to be no
+    expect contains(checked.message, "Duplicate object record") to be yes
+    set repaired to AppGit.repair_repo(repo)
+    expect repaired.ok to be yes
+    expect repaired.duplicates to be 1
+    expect repaired.after to be 1
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.read_blob(repo, blob).content to be "duplicate me"
+    AppGit.remove_repo(root)
+end
+
+test "fsck rejects branch refs and detached HEAD that are not commits"
+    import AppGit
+    set root to "tests/.app_git_ref_types"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "not a commit").id
+    expect AppGit.ref_set(repo, "refs/heads/notcommit", blob).ok to be yes
+    set branch_check to AppGit.verify_repo(repo)
+    expect branch_check.ok to be no
+    expect contains(branch_check.message, "Branch ref refs/heads/notcommit") to be yes
+    expect contains(branch_check.message, "instead of a commit") to be yes
+    expect AppGit.ref_delete(repo, "refs/heads/notcommit").ok to be yes
+    expect AppGit.set_head(repo, blob).ok to be yes
+    set detached_check to AppGit.verify_repo(repo)
+    expect detached_check.ok to be no
+    expect contains(detached_check.message, "Detached HEAD points to a blob") to be yes
+    expect AppGit.set_head(repo, "refs/heads/main").ok to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "checkout validates a whole tree before writing any file"
+    import AppGit
+    set root to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each name in ["preflight-a.txt", "preflight-b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "valid").id
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "preflight-a.txt", id: blob}, {mode: "100644", name: "preflight-b.txt", id: "missing-object"}])
+    expect tree.ok to be yes
+    set result to AppGit.checkout(repo, tree.id, root)
+    expect result.ok to be no
+    expect contains(result.message, "missing-object") to be yes
+    expect files.exists(root + "/preflight-a.txt") to be no
+    expect files.exists(root + "/preflight-b.txt") to be no
+    for each name in ["preflight-a.txt", "preflight-b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "CLI branch rejects duplicates and honours same-name renames"
+    import AppGit
+    set root to "tests/.app_git_branch_guard"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "a"}])
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada", "base", 1).id
+    expect AppGit.update_head(repo, commit).ok to be yes
+    expect AppGit.run_command(root, ["branch", "feature"]).ok to be yes
+    set duplicate to AppGit.run_command(root, ["branch", "feature"])
+    expect duplicate.ok to be no
+    expect contains(duplicate.message, "already exists") to be yes
+    expect AppGit.run_command(root, ["branch", "-m", "feature", "renamed"]).ok to be yes
+    set same to AppGit.run_command(root, ["branch", "-m", "renamed", "renamed"])
+    expect same.ok to be yes
+    expect AppGit.resolve_ref(repo, "renamed").id to be commit
+    set collision to AppGit.run_command(root, ["branch", "-m", "renamed", "main"])
+    expect collision.ok to be no
+    expect contains(collision.message, "already exists") to be yes
+    expect AppGit.resolve_ref(repo, "main").id to be commit
+    expect AppGit.resolve_ref(repo, "renamed").id to be commit
+    AppGit.remove_repo(root)
+end
+
+test "CLI tag refuses duplicates and exact object ids beat short tag names"
+    import AppGit
+    set root to "tests/.app_git_tag_guards"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "object wins").id
+    set tree to AppGit.write_tree_from_files(repo, [{path: "a.txt", content: "a"}]).id
+    set commit to AppGit.write_commit(repo, tree, [], "Ada", "base", 2).id
+    expect AppGit.update_head(repo, commit).ok to be yes
+    expect AppGit.run_command(root, ["tag", "v1"]).ok to be yes
+    set duplicate to AppGit.run_command(root, ["tag", "v1"])
+    expect duplicate.ok to be no
+    expect contains(duplicate.message, "already exists") to be yes
+    expect AppGit.run_command(root, ["tag", blob, commit]).ok to be yes
+    set resolved to AppGit.resolve_ref(repo, blob)
+    expect resolved.ok to be yes
+    expect resolved.id to be blob
+    expect resolved.name to be blob
+    set named to AppGit.resolve_ref(repo, "refs/tags/" + blob)
+    expect named.id to be commit
+    expect AppGit.run_command(root, ["tag", "-d", blob]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "repair commands honour a live lock while branch listing stays read-only"
+    import AppGit
+    set root to "tests/.app_git_lock_repair"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds), app: "app-git", version: "test"}) + "\n")
+    set blocked_repair to AppGit.run_command(root, ["repair"])
+    expect blocked_repair.ok to be no
+    expect contains(blocked_repair.message, "locked") to be yes
+    set blocked_fsck to AppGit.run_command(root, ["fsck", "--repair"])
+    expect blocked_fsck.ok to be no
+    expect contains(blocked_fsck.message, "locked") to be yes
+    expect AppGit.run_command(root, ["fsck"]).ok to be yes
+    expect AppGit.run_command(root, ["branch", "--list"]).ok to be yes
+    files.delete(repo.lock_path)
+    expect AppGit.run_command(root, ["repair"]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "CLI rejects extra arguments on stats refs and unlock"
+    import AppGit
+    set root to "tests/.app_git_cli_readonly_args"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["stats", "extra"]).ok to be no
+    expect AppGit.run_command(root, ["stats", "--bad"]).ok to be no
+    expect AppGit.run_command(root, ["refs", "extra"]).ok to be no
+    expect AppGit.run_command(root, ["unlock", "extra"]).ok to be no
+    expect AppGit.run_command(root, ["stats"]).ok to be yes
+    expect AppGit.run_command(root, ["refs"]).ok to be yes
+    expect AppGit.run_command(root, ["unlock"]).ok to be yes
+    AppGit.remove_repo(root)
+end
