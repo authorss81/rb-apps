@@ -1,0 +1,219 @@
+// Slice 3 production hardening: empty-repository bundle round-trips, strict
+// bundle version and HEAD validation, cat-file operand checks, non-commit
+// branch guards, rev-list -n= limits, fsck HEAD typing, and rm preflight.
+
+test "empty repository bundle round-trips through the API and CLI"
+    import AppGit
+    set source_root to "tests/.app_git_s3p_empty_src"
+    set target_root to "tests/.app_git_s3p_empty_tgt"
+    set bundle_path to "tests/.app_git_s3p_empty.bundle.json"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    if files.exists(bundle_path) then
+        files.delete(bundle_path)
+    end
+    set source to AppGit.init(source_root).repo
+    set exported to AppGit.export_bundle(source)
+    expect exported.ok to be yes
+    expect exported.objects to be 0
+    set target to AppGit.init(target_root).repo
+    set restored to AppGit.restore_bundle_text(target, exported.text, no)
+    expect restored.ok to be yes
+    expect restored.objects to be 0
+    expect restored.refs to be 0
+    expect restored.index to be 0
+    expect AppGit.head_ref(target) to be "refs/heads/main"
+    expect AppGit.verify_repo(target).ok to be yes
+    expect AppGit.run_command(source_root, ["bundle", bundle_path]).ok to be yes
+    AppGit.remove_repo(target_root)
+    expect AppGit.run_command(target_root, ["init"]).ok to be yes
+    set cli_restored to AppGit.run_command(target_root, ["restore", bundle_path])
+    expect cli_restored.ok to be yes
+    expect AppGit.run_command(target_root, ["fsck"]).ok to be yes
+    if files.exists(bundle_path) then
+        files.delete(bundle_path)
+    end
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end
+
+test "bundle validation rejects unsupported versions and malformed HEAD refs"
+    import AppGit
+    set root to "tests/.app_git_s3p_bundle_checks"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set base to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    expect AppGit.restore_bundle_text(repo, base, yes).ok to be yes
+    set fractional to json.stringify({format: "app-git-bundle", version: 1.5, objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    set bad_version to AppGit.restore_bundle_text(repo, fractional, yes)
+    expect bad_version.ok to be no
+    expect contains(bad_version.message, "version") to be yes
+    set textual to json.stringify({format: "app-git-bundle", version: "1", objects: "", refs: "[]", head: "refs/heads/main", index: "[]"})
+    set bad_type to AppGit.restore_bundle_text(repo, textual, yes)
+    expect bad_type.ok to be no
+    expect contains(bad_type.message, "version") to be yes
+    set bad_head to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/bad\nname", index: "[]"})
+    set checked_head to AppGit.restore_bundle_text(repo, bad_head, yes)
+    expect checked_head.ok to be no
+    expect contains(checked_head.message, "HEAD") to be yes
+    set detached_missing to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "deadbeef", index: "[]"})
+    set checked_detached to AppGit.restore_bundle_text(repo, detached_missing, yes)
+    expect checked_detached.ok to be no
+    expect contains(checked_detached.message, "missing object") to be yes
+    expect AppGit.head_ref(repo) to be "refs/heads/main"
+    set unborn to json.stringify({format: "app-git-bundle", version: 1, objects: "", refs: "[]", head: "refs/heads/topic", index: "[]"})
+    expect AppGit.restore_bundle_text(repo, unborn, yes).ok to be yes
+    expect AppGit.head_ref(repo) to be "refs/heads/topic"
+    AppGit.remove_repo(root)
+end
+
+test "cat-file validates operand count and unknown options"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set written to AppGit.run_command(root, ["hash-object", "-w", "--text", "hi\n"])
+    expect written.ok to be yes
+    set blob_id to trim(written.output)
+    expect AppGit.run_command(root, ["cat-file", blob_id]).output to be "hi\n"
+    expect AppGit.run_command(root, ["cat-file", "-t", blob_id]).output to be "blob"
+    expect AppGit.run_command(root, ["cat-file", "-s", blob_id]).output to be "3"
+    expect AppGit.run_command(root, ["cat-file", "-p", blob_id]).output to be "hi\n"
+    expect AppGit.run_command(root, ["cat-file", "-e", blob_id]).ok to be yes
+    expect AppGit.run_command(root, ["cat-file", blob_id, "extra"]).ok to be no
+    expect AppGit.run_command(root, ["cat-file", "-t", blob_id, "extra"]).ok to be no
+    expect AppGit.run_command(root, ["cat-file", "-p"]).ok to be no
+    set unknown to AppGit.run_command(root, ["cat-file", "-x", blob_id])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "Unknown cat-file option") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "checkout -b and branch creation require commits"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each path in [root + "/nb.txt", target + "/nb.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "nb.txt", content: "nb\n"}])
+    expect built.ok to be yes
+    set blob_id to built.blobs[0].id
+    set commit_id to AppGit.write_commit(repo, built.id, [], "Ada", "base", 1).id
+    expect AppGit.update_head(repo, commit_id).ok to be yes
+    set tree_branch to AppGit.run_command(root, ["checkout", "-b", "tree-branch", built.id, "--target", target])
+    expect tree_branch.ok to be no
+    expect contains(tree_branch.message, "Cannot create a branch") to be yes
+    expect AppGit.ref_get(repo, "refs/heads/tree-branch").id to be nothing
+    expect AppGit.head_ref(repo) to be "refs/heads/main"
+    set blob_branch to AppGit.run_command(root, ["checkout", "-b", "blob-branch", blob_id, "--target", target])
+    expect blob_branch.ok to be no
+    expect AppGit.ref_get(repo, "refs/heads/blob-branch").id to be nothing
+    expect AppGit.run_command(root, ["checkout", built.id, "--target", target]).ok to be yes
+    expect AppGit.head_ref(repo) to be "refs/heads/main"
+    expect files.read(target + "/nb.txt") to be "nb\n"
+    expect AppGit.set_head(repo, blob_id).ok to be yes
+    set detached_branch to AppGit.run_command(root, ["branch", "detached-blob"])
+    expect detached_branch.ok to be no
+    expect contains(detached_branch.message, "Cannot create a branch") to be yes
+    expect AppGit.ref_get(repo, "refs/heads/detached-blob").id to be nothing
+    expect AppGit.set_head(repo, "refs/heads/main").ok to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    for each path in [root + "/nb.txt", target + "/nb.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "rev-list accepts -n= limits and rejects malformed options"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/rv.txt") then
+        files.delete(root + "/rv.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/rv.txt", "one\n")
+    expect AppGit.run_command(root, ["add", "rv.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "one", "--time", "1"]).ok to be yes
+    files.write(root + "/rv.txt", "two\n")
+    expect AppGit.run_command(root, ["add", "rv.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "two", "--time", "2"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set head to AppGit.head_commit(repo).id
+    set one to AppGit.run_command(root, ["rev-list", "-n=1"])
+    expect one.ok to be yes
+    expect one.output to be head
+    set two to AppGit.run_command(root, ["rev-list", "-n=2"])
+    expect two.ok to be yes
+    expect length(text.split(trim(two.output), "\n")) to be 2
+    expect AppGit.run_command(root, ["rev-list", "-n=abc"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "-n=-1"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "-n=1.5"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "--max-count=1.5"]).ok to be no
+    if files.exists(root + "/rv.txt") then
+        files.delete(root + "/rv.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "fsck rejects a HEAD ref that does not point to a commit"
+    import AppGit
+    set root to "tests/.app_git_s3p_head_check"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "h.txt", content: "h\n"}])
+    set commit_id to AppGit.write_commit(repo, built.id, [], "Ada", "h", 1).id
+    expect AppGit.update_head(repo, commit_id).ok to be yes
+    set blob_id to built.blobs[0].id
+    expect AppGit.ref_set(repo, "refs/tags/blob-tag", blob_id).ok to be yes
+    files.write(repo.head_path, "refs/tags/blob-tag")
+    set checked to AppGit.verify_repo(repo)
+    expect checked.ok to be no
+    expect contains(checked.message, "HEAD") to be yes
+    files.write(repo.head_path, "refs/heads/main")
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "rm preflights directory collisions before removing any file"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    set nested to "tests/fixtures/checkout/nested"
+    set collision to root + "/rm-b.txt"
+    AppGit.remove_repo(root)
+    for each path in [root + "/rm-a.txt", root + "/rm-b.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/rm-a.txt", "a\n")
+    files.write(root + "/rm-b.txt", "b\n")
+    expect AppGit.run_command(root, ["add", "rm-a.txt", "rm-b.txt"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.delete(root + "/rm-b.txt")
+    files.rename(nested, collision)
+    set removed to AppGit.run_command(root, ["rm", "rm-a.txt", "rm-b.txt"])
+    files.rename(collision, nested)
+    set kept_a to files.exists(root + "/rm-a.txt")
+    set after_index to AppGit.read_index(repo)
+    expect removed.ok to be no
+    expect contains(removed.message, "directory") to be yes
+    expect kept_a to be yes
+    expect AppGit.index_find(after_index.entries, "rm-a.txt").path to be "rm-a.txt"
+    expect AppGit.index_find(after_index.entries, "rm-b.txt").path to be "rm-b.txt"
+    for each path in [root + "/rm-a.txt", root + "/rm-b.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end

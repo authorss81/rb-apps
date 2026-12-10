@@ -70,6 +70,17 @@ APIs and add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through GIT-006;
 the read-back narrows but does not eliminate the documented cooperative-lock
 race, which remains blocked by the lack of an exclusive-create primitive.
 
+A further slice 3 production pass makes empty repositories portable: a bundle
+with no objects and no refs may carry an unborn `refs/heads/*` HEAD, while a
+non-empty bundle still rejects a HEAD that names no ref. Bundle versions must
+match exactly, HEAD ref names are validated, branch creation (including
+`checkout -b`) requires a commit target, `fsck` rejects a HEAD ref that points
+at a non-commit, `cat-file` rejects extra operands and unknown options,
+`rev-list` accepts `-n=`, and `rm` preflights directory collisions before
+deleting any file. These checks reuse existing text, JSON, file, hashing, list,
+and time APIs and add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through
+GIT-006.
+
 A further slice 2 hardening pass rejects every control byte (not only newline,
 tab, and carriage return) in tree entries, index paths, and branch/tag names,
 validates index paths as canonical relative paths with no empty or dot

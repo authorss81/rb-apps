@@ -1,0 +1,3 @@
+2d621b67533fa5344b76d07b18a5dade68bf1bc7bce3c4708eab85a363b35732 {"type": "blob", "content": "one\n"}
+ccd29584ae3334a8d2e7ca7150e37596f30f1f50b2474eb788ca5340ae80c808 {"type": "tree", "entries": [{"mode": "100644", "name": "d.txt", "id": "2d621b67533fa5344b76d07b18a5dade68bf1bc7bce3c4708eab85a363b35732"}]}
+1f9ec4a2fb60877fd5380ad8a6415e8f0f27463ab710bc1c245d8e39b1b65930 {"type": "commit", "tree": "ccd29584ae3334a8d2e7ca7150e37596f30f1f50b2474eb788ca5340ae80c808", "parents": [], "author": {"name": "Ada", "email": "ada@example.test", "time": 1}, "committer": {"name": "Ada", "email": "ada@example.test", "time": 1}, "message": "one"}

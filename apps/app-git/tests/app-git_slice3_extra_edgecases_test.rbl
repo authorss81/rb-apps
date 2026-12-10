@@ -1,0 +1,172 @@
+// Additional slice 3 edge cases: CLI aliases, porcelain/status details,
+// detached-head updates, rm/add/reset path handling, and safe read-only guards.
+
+test "CLI aliases and help/version surfaces work"
+    import AppGit
+    set root to "tests/.app_git_s3_aliases"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["help"]).ok to be yes
+    expect contains(AppGit.run_command(root, ["help"]).output, "app-git") to be yes
+    expect AppGit.run_command(root, ["--help"]).ok to be yes
+    expect AppGit.run_command(root, ["-h"]).ok to be yes
+    expect contains(AppGit.run_command(root, ["version"]).output, "app-git") to be yes
+    expect AppGit.run_command(root, ["--version"]).ok to be yes
+    expect AppGit.run_command(root, ["-v"]).ok to be yes
+    set wrote to AppGit.run_command(root, ["hash-object", "-w", "--text", "alias\n"])
+    expect wrote.ok to be yes
+    set id to trim(wrote.output)
+    expect AppGit.run_command(root, ["show", id]).output to be "alias\n"
+    expect AppGit.run_command(root, ["count-objects"]).ok to be yes
+    expect contains(AppGit.run_command(root, ["count-objects"]).output, "objects: 1") to be yes
+    expect AppGit.run_command(root, ["verify"]).ok to be yes
+    expect AppGit.run_command(root, ["lock-info"]).ok to be yes
+    expect AppGit.run_command(root, ["lock_info"]).ok to be yes
+    expect AppGit.run_command(root, ["show-ref"]).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "detached HEAD commits advance HEAD and rev-parse resolves it"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/d.txt") then
+        files.delete(root + "/d.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "d.txt", content: "one\n"}])
+    expect built.ok to be yes
+    set c1 to AppGit.write_commit(repo, built.id, [], "Ada <ada@example.test>", "one", 1)
+    expect c1.ok to be yes
+    expect AppGit.set_head(repo, c1.id).ok to be yes
+    expect AppGit.head_ref(repo) to be c1.id
+    expect AppGit.run_command(root, ["branch", "--show-current"]).output to be ""
+    set rp to AppGit.run_command(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    expect rp.ok to be yes
+    expect rp.output to be "HEAD"
+    files.write(root + "/d.txt", "two\n")
+    expect AppGit.run_command(root, ["add", "d.txt"]).ok to be yes
+    set c2 to AppGit.run_command(root, ["commit", "-m", "two", "--time", "2"])
+    expect c2.ok to be yes
+    set head to AppGit.head_commit(repo)
+    expect head.ok to be yes
+    expect head.id is not c1.id to be yes
+    expect AppGit.head_ref(repo) to be head.id
+    set parsed to AppGit.run_command(root, ["rev-parse", "--short", "HEAD"])
+    expect parsed.ok to be yes
+    expect length(parsed.output) to be 7
+    set verify to AppGit.run_command(root, ["rev-parse", "--verify", "HEAD"])
+    expect verify.ok to be yes
+    expect verify.output to be head.id
+    set missing_verify to AppGit.run_command(root, ["rev-parse", "--verify", "deadbeef"])
+    expect missing_verify.ok to be no
+    if files.exists(root + "/d.txt") then
+        files.delete(root + "/d.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "add reset rm and ls-files handle path-scoped index updates"
+    import AppGit
+    set root to "tests/fixtures/work"
+    AppGit.remove_repo(root)
+    for each name in ["a.txt", "b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/a.txt", "a1\n")
+    files.write(root + "/b.txt", "b1\n")
+    expect AppGit.run_command(root, ["add", "a.txt", "b.txt"]).ok to be yes
+    set listed to AppGit.run_command(root, ["ls-files"])
+    expect listed.ok to be yes
+    expect contains(listed.output, "a.txt") to be yes
+    expect contains(listed.output, "b.txt") to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "base", "--time", "1"]).ok to be yes
+    files.write(root + "/a.txt", "a2\n")
+    expect AppGit.run_command(root, ["add", "a.txt"]).ok to be yes
+    set diffed to AppGit.run_command(root, ["diff", "--name-only"])
+    expect diffed.ok to be yes
+    expect contains(diffed.output, "a.txt") to be yes
+    expect AppGit.run_command(root, ["reset", "a.txt"]).ok to be yes
+    set after_reset to AppGit.run_command(root, ["status", "--porcelain"])
+    expect after_reset.ok to be yes
+    expect contains(after_reset.output, " M a.txt") to be yes
+    set cached to AppGit.run_command(root, ["rm", "--cached", "b.txt"])
+    expect cached.ok to be yes
+    expect files.exists(root + "/b.txt") to be yes
+    set after_cached to AppGit.run_command(root, ["status", "--porcelain"])
+    expect after_cached.ok to be yes
+    expect contains(after_cached.output, " D b.txt") to be yes
+    expect AppGit.run_command(root, ["add", "b.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["rm", "a.txt"]).ok to be yes
+    expect files.exists(root + "/a.txt") to be no
+    set after_rm to AppGit.run_command(root, ["status", "--porcelain"])
+    expect after_rm.ok to be yes
+    expect contains(after_rm.output, " D a.txt") to be yes
+    expect AppGit.run_command(root, ["rm", "missing.txt"]).ok to be no
+    expect AppGit.run_command(root, ["add"]).ok to be no
+    expect AppGit.run_command(root, ["reset", "--bad"]).ok to be no
+    for each name in ["a.txt", "b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "restore and lock commands handle missing inputs and no-lock state"
+    import AppGit
+    set root to "tests/.app_git_s3_lock_restore"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set lock to AppGit.run_command(root, ["lock"])
+    expect lock.ok to be yes
+    expect contains(lock.output, "locked: no") to be yes
+    set unlock to AppGit.run_command(root, ["unlock"])
+    expect unlock.ok to be yes
+    expect unlock.output to be "No lock present."
+    set missing_restore to AppGit.run_command(root, ["restore", "tests/.app_git_s3_missing.bundle.json"])
+    expect missing_restore.ok to be no
+    expect contains(missing_restore.message, "Cannot read") to be yes
+    set bad_bundle to AppGit.run_command(root, ["bundle"])
+    expect bad_bundle.ok to be no
+    expect contains(bad_bundle.message, "bundle needs one output path") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "checkout detached object and commit-tree parents are validated"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each path in [root + "/v.txt", target + "/v.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "v.txt", content: "v1\n"}])
+    expect built.ok to be yes
+    set blob_id to built.blobs[0].id
+    set bad_parent to AppGit.run_command(root, ["commit-tree", built.id, "-p", blob_id, "-m", "bad"])
+    expect bad_parent.ok to be no
+    expect contains(bad_parent.message, "Parent is not a commit") to be yes
+    set bad_tree to AppGit.run_command(root, ["commit-tree", blob_id, "-m", "bad"])
+    expect bad_tree.ok to be no
+    set commit_id to AppGit.run_command(root, ["commit-tree", built.id, "-m", "ok", "--time", "1"])
+    expect commit_id.ok to be yes
+    expect AppGit.run_command(root, ["checkout", blob_id, "--target", target]).ok to be no
+    expect AppGit.run_command(root, ["checkout", commit_id.output, "--target", target]).ok to be yes
+    expect files.read(target + "/v.txt") to be "v1\n"
+    expect AppGit.head_commit(repo).id to be commit_id.output
+    for each path in [root + "/v.txt", target + "/v.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end

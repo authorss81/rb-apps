@@ -2111,7 +2111,7 @@ module AppGit
             set vbt_empty.message to "Bundle format is not " + BUNDLE_FORMAT + "."
             give back vbt_empty
         end
-        if not is_number(vbt_parsed.version) or floor(vbt_parsed.version) is not BUNDLE_VERSION then
+        if not is_number(vbt_parsed.version) or vbt_parsed.version is not BUNDLE_VERSION then
             set vbt_empty.message to "Unsupported bundle version."
             give back vbt_empty
         end
@@ -2190,23 +2190,34 @@ module AppGit
             give back vbt_empty
         end
         if starts_with(vbt_head, "refs/") then
+            if not valid_ref_name(vbt_head) then
+                set vbt_empty.message to "Bundle HEAD is not a valid ref name: " + vbt_head
+                give back vbt_empty
+            end
             if not (vbt_head is in vbt_ref_names) then
-                set vbt_empty.message to "Bundle HEAD names a missing ref: " + vbt_head
-                give back vbt_empty
-            end
-            set vbt_head_target to nothing
-            for each vbt_ref in vbt_refs
-                if vbt_ref.name is vbt_head then
-                    set vbt_head_target to vbt_ref.id
+                // An empty repository has an unborn HEAD that names a branch
+                // with no object yet. Allow that only when the bundle carries
+                // no objects and no refs, so a non-empty bundle still cannot
+                // silently lose its HEAD target.
+                if length(vbt_ids) is not 0 or length(vbt_ref_names) is not 0 then
+                    set vbt_empty.message to "Bundle HEAD names a missing ref: " + vbt_head
+                    give back vbt_empty
                 end
-            end
-            if vbt_head_target is nothing then
-                set vbt_empty.message to "Bundle HEAD names a ref with no object: " + vbt_head
-                give back vbt_empty
-            end
-            if bundle_object_type(vbt_types, vbt_head_target) is not OBJECT_COMMIT then
-                set vbt_empty.message to "Bundle HEAD ref does not point to a commit: " + vbt_head
-                give back vbt_empty
+            else
+                set vbt_head_target to nothing
+                for each vbt_ref in vbt_refs
+                    if vbt_ref.name is vbt_head then
+                        set vbt_head_target to vbt_ref.id
+                    end
+                end
+                if vbt_head_target is nothing then
+                    set vbt_empty.message to "Bundle HEAD names a ref with no object: " + vbt_head
+                    give back vbt_empty
+                end
+                if bundle_object_type(vbt_types, vbt_head_target) is not OBJECT_COMMIT then
+                    set vbt_empty.message to "Bundle HEAD ref does not point to a commit: " + vbt_head
+                    give back vbt_empty
+                end
             end
         else if not (vbt_head is in vbt_ids) then
             set vbt_empty.message to "Bundle detached HEAD points to a missing object: " + vbt_head
@@ -2385,16 +2396,21 @@ module AppGit
             give back command_error("cat-file needs an object id.")
         end
         set ccf_mode to "pretty"
-        set ccf_id to ccf_args[0]
+        set ccf_id to ""
         if ccf_args[0] is "-t" or ccf_args[0] is "-s" or ccf_args[0] is "-p" or ccf_args[0] is "-e" then
-            if length(ccf_args) < 2 then
-                give back command_error("cat-file " + ccf_args[0] + " needs an object id.")
+            if length(ccf_args) is not 2 then
+                give back command_error("cat-file " + ccf_args[0] + " needs exactly one object id.")
             end
             set ccf_mode to ccf_args[0]
             set ccf_id to ccf_args[1]
-        end
-        if length(ccf_args) > 2 then
-            give back command_error("cat-file accepts one object id.")
+        else
+            if starts_with(ccf_args[0], "-") then
+                give back command_error("Unknown cat-file option: " + ccf_args[0])
+            end
+            if length(ccf_args) is not 1 then
+                give back command_error("cat-file accepts one object id.")
+            end
+            set ccf_id to ccf_args[0]
         end
         set ccf_read to read_object(ccf_repo, ccf_id)
         if ccf_read.ok is no then
@@ -2792,8 +2808,12 @@ module AppGit
                 end
                 set crl_limit to floor(crl_parsed)
                 set crl_index to crl_index + 2
-            else if starts_with(crl_token, "--max-count=") then
-                set crl_parsed to number_or_nothing(text.slice(crl_token, length("--max-count="), length(crl_token) - length("--max-count=")))
+            else if starts_with(crl_token, "--max-count=") or starts_with(crl_token, "-n=") then
+                set crl_prefix to "--max-count="
+                if starts_with(crl_token, "-n=") then
+                    set crl_prefix to "-n="
+                end
+                set crl_parsed to number_or_nothing(text.slice(crl_token, length(crl_prefix), length(crl_token) - length(crl_prefix)))
                 if crl_parsed is nothing then
                     give back command_error("rev-list count must be a non-negative whole number.")
                 end
@@ -2887,6 +2907,13 @@ module AppGit
             end
             if cck_start_id is nothing then
                 give back command_error("Cannot create a branch before the first commit.")
+            end
+            set cck_start_obj to read_object(cck_repo, cck_start_id)
+            if cck_start_obj.ok is no then
+                give back command_error(cck_start_obj.message)
+            end
+            if cck_start_obj.obj.type is not OBJECT_COMMIT then
+                give back command_error("Cannot create a branch at a " + cck_start_obj.obj.type + ": " + cck_start_id)
             end
             set cck_created to ref_set(cck_repo, "refs/heads/" + cck_new_branch, cck_start_id)
             if cck_created.ok is no then
@@ -3122,6 +3149,17 @@ module AppGit
             end
             if index_find(crm_entries, crm_path) is nothing then
                 give back command_error("Path is not in the index: " + crm_path)
+            end
+        end
+        // Reject every directory collision before deleting anything so a bad
+        // path cannot leave the work tree half-removed while the index stays
+        // unchanged.
+        if crm_cached is no then
+            for each crm_path in crm_paths
+                set crm_full to join_path(crm_repo.work_tree, crm_path)
+                if files.exists(crm_full) and is_directory(crm_full) then
+                    give back command_error("Path is a directory: " + crm_path)
+                end
             end
         end
         for each crm_path in crm_paths
@@ -3470,6 +3508,8 @@ module AppGit
             for each vfr_ref in vfr_refs.refs
                 if not starts_with(vfr_ref.name, "refs/") then
                     set vfr_errors to push(vfr_errors, "Ref name is not under refs/: " + vfr_ref.name)
+                else if not valid_ref_name(vfr_ref.name) then
+                    set vfr_errors to push(vfr_errors, "Ref name is invalid: " + vfr_ref.name)
                 end
                 if vfr_ref.name is in vfr_ref_names then
                     set vfr_errors to push(vfr_errors, "Duplicate ref: " + vfr_ref.name)
@@ -3492,6 +3532,11 @@ module AppGit
             if vfr_head_ref.ok is yes and vfr_head_ref.id is not nothing then
                 if not object_exists(vfr_repo, vfr_head_ref.id) then
                     set vfr_errors to push(vfr_errors, "HEAD ref points to missing object: " + vfr_head + " -> " + vfr_head_ref.id)
+                else
+                    set vfr_head_read to read_object(vfr_repo, vfr_head_ref.id)
+                    if vfr_head_read.ok is yes and vfr_head_read.obj.type is not OBJECT_COMMIT then
+                        set vfr_errors to push(vfr_errors, "HEAD ref " + vfr_head + " points to a " + vfr_head_read.obj.type + " instead of a commit: " + vfr_head_ref.id)
+                    end
                 end
             end
         else
@@ -3764,6 +3809,13 @@ module AppGit
         end
         if cbr_head.id is nothing then
             give back command_error("Cannot create a branch before the first commit.")
+        end
+        set cbr_head_obj to read_object(cbr_repo, cbr_head.id)
+        if cbr_head_obj.ok is no then
+            give back command_error(cbr_head_obj.message)
+        end
+        if cbr_head_obj.obj.type is not OBJECT_COMMIT then
+            give back command_error("Cannot create a branch at a " + cbr_head_obj.obj.type + ": " + cbr_head.id)
         end
         set cbr_saved to ref_set(cbr_repo, "refs/heads/" + cbr_name, cbr_head.id)
         if cbr_saved.ok is no then
