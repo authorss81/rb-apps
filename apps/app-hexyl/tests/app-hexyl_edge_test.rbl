@@ -1,0 +1,121 @@
+// app-hexyl edge-case hardening tests: numeric parsing boundaries, hex-pattern
+// and offset token validation, CLI option terminator handling, store parsing
+// of wrong-shaped documents, path removal safety, and deterministic statistics.
+// Every case is pure or uses no on-disk state, so the suite stays deterministic.
+
+test "hexyl edge: hex patterns reject malformed tokens and accept separators"
+    import hexyl_core as hx
+    set comma to hx.hx_parse_hex_pattern("AB,CD")
+    expect length(comma) to be 2
+    expect comma[0] to be 171
+    expect comma[1] to be 205
+    set mixed to hx.hx_parse_hex_pattern("41-42_43")
+    expect length(mixed) to be 3
+    expect mixed[0] to be 65
+    expect mixed[1] to be 66
+    expect mixed[2] to be 67
+    set single to hx.hx_parse_hex_pattern("4")
+    expect length(single) to be 1
+    expect single[0] to be 4
+    expect hx.hx_parse_hex_pattern("ABC") is nothing to be yes
+    expect hx.hx_parse_hex_pattern("0x") is nothing to be yes
+    expect hx.hx_parse_hex_pattern("0xZZ") is nothing to be yes
+    expect hx.hx_parse_hex_pattern("   ") is nothing to be yes
+end
+test "hexyl edge: offsets reject malformed separators and respect signs"
+    import hexyl_core as hx
+    expect hx.hx_parse_offset(" 0x10 ") to be 16
+    expect hx.hx_parse_offset("+0x10") to be 16
+    expect hx.hx_parse_offset("-0x10") to be -16
+    expect hx.hx_parse_offset("1_000") to be 1000
+    expect hx.hx_parse_offset("0o777") to be 511
+    expect hx.hx_parse_offset("_1") is nothing to be yes
+    expect hx.hx_parse_offset("1__2") is nothing to be yes
+    expect hx.hx_parse_offset("1_") is nothing to be yes
+    expect hx.hx_parse_offset("0x") is nothing to be yes
+    expect hx.hx_parse_offset("0b102") is nothing to be yes
+    expect hx.hx_parse_offset(" ") is nothing to be yes
+end
+test "hexyl edge: end-of-options guards literal names and stdin"
+    import hexyl_core as hx
+    set literal to hx.hx_parse_args(["--", "--json"])
+    expect length(literal.errors) to be 0
+    expect literal.path to be "--json"
+    expect literal.json to be no
+    set stdin to hx.hx_parse_args(["-", "--json"])
+    expect length(stdin.errors) to be 0
+    expect stdin.path to be "-"
+    expect stdin.json to be yes
+    set unknown to hx.hx_parse_args(["--bogus", "f"])
+    expect length(unknown.errors) to be 1
+    expect text.contains(unknown.errors[0], "unknown option") to be yes
+end
+test "hexyl edge: numeric options enforce lower and upper bounds"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--length", "0", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--width", "0", "f"]).errors) to be 1
+    expect length(hx.hx_parse_args(["--rows", "0", "f"]).errors) to be 1
+    set grouped to hx.hx_parse_args(["--group-size", "0", "f"])
+    expect length(grouped.errors) to be 0
+    expect grouped.group_size to be 0
+    set singleHex to hx.hx_parse_args(["--search-hex", "4", "f"])
+    expect length(singleHex.errors) to be 0
+    expect singleHex.search_hex to be "4"
+    expect length(hx.hx_parse_args(["--search-hex", "ABC", "f"]).errors) to be 1
+end
+test "hexyl edge: store parsing tolerates wrong-shaped documents"
+    import hexyl_store as store
+    set source to json.stringify({version: 1, bookmarks: 42, views: "nope"})
+    set parsed to store.hs_store_parse(source)
+    expect parsed.ok to be yes
+    expect length(parsed.store.bookmarks) to be 0
+    expect length(parsed.store.views) to be 0
+    expect parsed.skipped to be 0
+    set empty to store.hs_store_parse("   ")
+    expect empty.ok to be yes
+    expect empty.fresh to be yes
+    set notText to store.hs_store_parse(123)
+    expect notText.ok to be no
+    expect notText.recovered to be yes
+end
+test "hexyl edge: store path removal is safe for empty and invalid inputs"
+    import hexyl_store as store
+    set s to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "one", 1, 1).store
+    set s to store.hs_view_set(s, "/tmp/b", 0, 8, 4, "auto", 1).store
+    set unchanged to store.hs_store_remove_paths(s, [])
+    expect length(unchanged.bookmarks) to be 1
+    expect length(unchanged.views) to be 1
+    set invalid to store.hs_store_remove_paths(s, "nope")
+    expect length(invalid.bookmarks) to be 1
+    set removed to store.hs_store_remove_paths(s, ["/tmp/a"])
+    expect length(removed.bookmarks) to be 0
+    expect length(removed.views) to be 1
+    set paths to store.hs_store_paths(s)
+    expect paths[0] to be "/tmp/a"
+    expect paths[1] to be "/tmp/b"
+end
+test "hexyl edge: store json normalizes and hashes deterministically"
+    import hexyl_store as store
+    set raw to {version: 99, bookmarks: [{path: "/tmp/a", name: " x ", offset: 3, updated: 2}], views: []}
+    set compact to store.hs_store_compact(raw)
+    set body to store.hs_store_json(compact)
+    set parsed to store.hs_store_parse(body)
+    expect parsed.ok to be yes
+    expect store.hs_bookmark_get(parsed.store, "/tmp/a", "x") to be 3
+    expect store.hs_store_digest(compact) to be store.hs_store_digest(parsed.store)
+end
+test "hexyl edge: statistics are stable and deterministic for empty data"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/empty.bin"
+    set state to hx.hx_initial_state(options, [])
+    set stats to hx.hx_stats(state)
+    expect stats.size to be 0
+    expect stats.page to be 0
+    expect stats.pages to be 0
+    expect stats.classes.nul to be 0
+    expect stats.classes.total to be 0
+    expect stats.bookmarks to be 0
+    expect stats.session to be no
+    expect hx.hx_json_escape_unsafe(json.stringify(stats)) to be hx.hx_json_escape_unsafe(json.stringify(stats))
+end

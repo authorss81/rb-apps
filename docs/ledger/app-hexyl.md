@@ -27,7 +27,12 @@ and statistics edge cases. A follow-up hardening pass added `--prune-store`
 (alias `--gc-store`), which drops bookmarks and sessions whose source files no
 longer exist while keeping live entries, plus tests for idempotent merges,
 double-corrupt backups, search wrapping, wide offsets, JSON escaping of unsafe
-paths, and quoted interactive searches.
+paths, and quoted interactive searches. A second hardening pass made the offset
+clamping, page geometry, hex digit counting/formatting and store tail helpers
+defensive against non-numeric or wrong-shaped inputs (returning safe defaults
+instead of raising), and added dedicated tests for those guards, fractional
+search starts, grouping boundaries, zero-length limits and non-numeric store
+versions.
 
 These additions did not require new core features beyond HEXYL-006 to HEXYL-008:
 the hex formatter, byte classifier, ANSI styling, ASCII panel, offset/page

@@ -1,0 +1,106 @@
+// app-hexyl slice 3 hardening tests: defensive handling of malformed numeric
+// inputs, page geometry, hex formatting, group boundaries and store helpers.
+// Every case is pure, so the suite is deterministic and touches no real files.
+
+test "hexyl hardening: offset clamping tolerates non-numeric inputs"
+    import hexyl_core as hx
+    expect hx.hx_clamp_offset(-5, 10) to be 0
+    expect hx.hx_clamp_offset(5, 10) to be 5
+    expect hx.hx_clamp_offset("5", 10) to be 0
+    expect hx.hx_clamp_offset(5, nothing) to be 0
+    expect hx.hx_clamp_offset(nothing, 10) to be 0
+    expect hx.hx_clamp_offset(5, 0) to be 0
+    expect hx.hx_clamp_offset(5.9, 10) to be 5
+end
+test "hexyl hardening: page geometry tolerates non-numeric inputs"
+    import hexyl_core as hx
+    expect hx.hx_page_bytes(2, 8) to be 16
+    expect hx.hx_page_bytes("2", 8) to be 0
+    expect hx.hx_page_bytes(2, nothing) to be 0
+    expect hx.hx_page_bytes(2.9, 4.9) to be 8
+    expect hx.hx_page_count(nothing, 2, 8) to be 0
+    expect hx.hx_page_count(100, nothing, 8) to be 0
+    expect hx.hx_current_page(0, nothing, 2, 8) to be 0
+    expect hx.hx_last_page_offset("x", 2, 8) to be 0
+    expect hx.hx_next_page_offset(nothing, 10, 2, 2) to be 0
+    expect hx.hx_prev_page_offset(nothing, 10, 2, 2) to be 0
+    expect hx.hx_line_down_offset(nothing, 10, 4) to be 0
+    expect hx.hx_line_up_offset(nothing, 10, 4) to be 0
+    expect hx.hx_line_down_offset(8, 10, nothing) to be 8
+    expect hx.hx_line_up_offset(8, 10, nothing) to be 8
+end
+test "hexyl hardening: hex formatting tolerates non-numeric inputs"
+    import hexyl_core as hx
+    expect hx.hx_hex_digit_count("x") to be 1
+    expect hx.hx_hex_digit_count(nothing) to be 1
+    expect hx.hx_hex_digit_count(0) to be 1
+    expect hx.hx_hex_digit_count(255) to be 2
+    expect hx.hx_offset_field_width(nothing) to be 8
+    expect hx.hx_offset_field_width("x") to be 8
+    expect hx.hx_hex_offset(nothing, 8) to be "00000000"
+    expect hx.hx_hex_offset("x", 8) to be "00000000"
+    expect hx.hx_hex_offset(16, nothing) to be "00000010"
+    expect hx.hx_hex_offset(16, "x") to be "00000010"
+    expect hx.hx_hex_offset(16, 8) to be "00000010"
+end
+test "hexyl hardening: grouping boundary at width one stays well formed"
+    import hexyl_core as hx
+    set data to [65, 66]
+    set view to {uppercase: no, group_size: 1, show_ascii: no, squeeze: no}
+    set line to hx.hx_render_line_view(data, 0, 2, no, 2, nothing, 0, view)
+    expect line to be "00000000  41  42"
+    set wide to {uppercase: no, group_size: 64, show_ascii: no, squeeze: no}
+    set wideLine to hx.hx_render_line_view(data, 0, 2, no, 2, nothing, 0, wide)
+    expect wideLine to be "00000000  41 42"
+end
+test "hexyl hardening: store tail helpers ignore malformed inputs"
+    import hexyl_store as store
+    expect length(store.hs_tail(nothing, 5)) to be 0
+    expect length(store.hs_tail("nope", 5)) to be 0
+    expect length(store.hs_tail([1, 2, 3], nothing)) to be 0
+    expect length(store.hs_tail([1, 2, 3], "x")) to be 0
+    expect store.hs_tail([1, 2, 3], 2.9) to be [2, 3]
+    expect store.hs_tail([1, 2, 3], 99) to be [1, 2, 3]
+    expect length(store.hs_tail([1, 2, 3], 0)) to be 0
+end
+test "hexyl hardening: store merge treats missing inputs as empty stores"
+    import hexyl_store as store
+    set one to store.hs_bookmark_set(store.hs_default(), "/tmp/a", "x", 4, 1).store
+    set leftEmpty to store.hs_store_merge(nothing, one)
+    expect store.hs_store_counts(leftEmpty).bookmarks to be 1
+    expect store.hs_bookmark_get(leftEmpty, "/tmp/a", "x") to be 4
+    set rightEmpty to store.hs_store_merge(one, nothing)
+    expect store.hs_store_counts(rightEmpty).bookmarks to be 1
+    expect store.hs_store_counts(store.hs_store_merge(nothing, nothing)).bookmarks to be 0
+end
+test "hexyl hardening: store parsing rejects non-numeric versions and keeps valid data"
+    import hexyl_store as store
+    set textVersion to store.hs_store_parse("{\"version\":\"1\",\"bookmarks\":[],\"views\":[]}")
+    expect textVersion.ok to be no
+    expect textVersion.recovered to be yes
+    expect length(textVersion.store.bookmarks) to be 0
+    set valid to store.hs_store_parse("{\"version\":1,\"bookmarks\":[{\"path\":\"/tmp/a\",\"name\":\"keep\",\"offset\":2,\"updated\":1}],\"views\":[]}")
+    expect valid.ok to be yes
+    expect valid.recovered to be no
+    expect store.hs_bookmark_get(valid.store, "/tmp/a", "keep") to be 2
+end
+test "hexyl hardening: single-digit hex options and fractional search starts"
+    import hexyl_core as hx
+    set single to hx.hx_parse_args(["--search-hex=0x4", "f"])
+    expect length(single.errors) to be 0
+    expect single.search_hex to be "0x4"
+    expect hx.hx_parse_hex_pattern(single.search_hex) to be [4]
+    set data to [97, 98, 99, 97, 98, 99]
+    expect hx.hx_find_bytes(data, [97, 98], 1.9, no) to be 3
+    expect hx.hx_find_previous(data, [97, 98], 4.9, no) to be 3
+end
+test "hexyl hardening: zero-length limits render no rows but keep state coherent"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/limit.bin"
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4])
+    set state.limit to 0
+    expect hx.hx_visible_finish(state) to be 0
+    expect hx.hx_render_json(state).lines to be []
+    expect hx.hx_render_page_lines(state.data, state.offset, state.rows, state.width, no, hx.hx_visible_finish(state)) to be []
+end

@@ -23,6 +23,8 @@ apps/app-hexyl/
   modules/                          symlink used by imports from the app root
   tests/app-hexyl_test.rb           deterministic unit and integration tests
   tests/app-hexyl_test.rbl          persistence, CLI and edge-case tests
+  tests/app-hexyl_edge_test.rbl     parser, store-shape and statistics edge cases
+  tests/app-hexyl_hardening_test.rbl defensive numeric, geometry and store inputs
 ```
 
 ## Usage

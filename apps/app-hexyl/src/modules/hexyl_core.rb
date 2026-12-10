@@ -264,6 +264,9 @@ module Hexyl
         give back hx_hex_byte_case__hc_text
     end
     to hx_hex_digit_count(value)
+        if is_number(value) is no then
+            give back 1
+        end
         set hx_hex_digit_count__dc_number to math.floor(value)
         if hx_hex_digit_count__dc_number < 0 then
             set hx_hex_digit_count__dc_number to 0
@@ -276,6 +279,9 @@ module Hexyl
         give back hx_hex_digit_count__dc_count
     end
     to hx_offset_field_width(size)
+        if is_number(size) is no then
+            give back OFFSET_DIGITS
+        end
         if size <= 0 then
             give back OFFSET_DIGITS
         end
@@ -286,10 +292,16 @@ module Hexyl
         give back hx_offset_field_width__ofw_needed
     end
     to hx_hex_offset(value, width)
+        if is_number(width) is no then
+            set width to OFFSET_DIGITS
+        end
         if width <= 0 then
             give back ""
         end
-        set hx_hex_offset__ho_number to value
+        set hx_hex_offset__ho_number to 0
+        if is_number(value) is yes then
+            set hx_hex_offset__ho_number to value
+        end
         if hx_hex_offset__ho_number < 0 then
             set hx_hex_offset__ho_number to 0
         end
@@ -676,7 +688,13 @@ module Hexyl
     end
     // ---- Navigation ------------------------------------------------------
     to hx_clamp_offset(value, size)
+        if is_number(size) is no then
+            give back 0
+        end
         if size <= 0 then
+            give back 0
+        end
+        if is_number(value) is no then
             give back 0
         end
         if value < 0 then
@@ -688,15 +706,24 @@ module Hexyl
         give back math.floor(value)
     end
     to hx_page_bytes(rows, width)
+        if is_number(rows) is no then
+            give back 0
+        end
+        if is_number(width) is no then
+            give back 0
+        end
         if rows <= 0 then
             give back 0
         end
         if width <= 0 then
             give back 0
         end
-        give back rows * width
+        give back math.floor(rows) * math.floor(width)
     end
     to hx_page_count(size, rows, width)
+        if is_number(size) is no then
+            give back 0
+        end
         if size <= 0 then
             give back 0
         end
@@ -707,6 +734,9 @@ module Hexyl
         give back math.ceil(size / hx_page_count__pc_bytes)
     end
     to hx_current_page(offset, size, rows, width)
+        if is_number(size) is no then
+            give back 0
+        end
         if size <= 0 then
             give back 0
         end
@@ -717,6 +747,9 @@ module Hexyl
         give back math.floor(hx_clamp_offset(offset, size) / hx_current_page__cp_bytes) + 1
     end
     to hx_last_page_offset(size, rows, width)
+        if is_number(size) is no then
+            give back 0
+        end
         if size <= 0 then
             give back 0
         end
@@ -731,6 +764,9 @@ module Hexyl
         if hx_next_page_offset__np_bytes <= 0 then
             give back hx_clamp_offset(offset, size)
         end
+        if is_number(offset) is no or is_number(size) is no then
+            give back hx_clamp_offset(offset, size)
+        end
         set hx_next_page_offset__np_target to offset + hx_next_page_offset__np_bytes
         set hx_next_page_offset__np_last to hx_last_page_offset(size, rows, width)
         if hx_next_page_offset__np_target >= size then
@@ -742,13 +778,22 @@ module Hexyl
         give back hx_clamp_offset(hx_next_page_offset__np_target, size)
     end
     to hx_prev_page_offset(offset, size, rows, width)
+        if is_number(offset) is no then
+            give back 0
+        end
         set hx_prev_page_offset__pp_bytes to hx_page_bytes(rows, width)
         give back hx_clamp_offset(offset - hx_prev_page_offset__pp_bytes, size)
     end
     to hx_line_down_offset(offset, size, width)
+        if is_number(offset) is no or is_number(width) is no then
+            give back hx_clamp_offset(offset, size)
+        end
         give back hx_clamp_offset(offset + width, size)
     end
     to hx_line_up_offset(offset, size, width)
+        if is_number(offset) is no or is_number(width) is no then
+            give back hx_clamp_offset(offset, size)
+        end
         give back hx_clamp_offset(offset - width, size)
     end
     // ---- Row, page, and JSON rendering -----------------------------------

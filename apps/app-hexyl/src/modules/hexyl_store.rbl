@@ -240,6 +240,13 @@ module HexylStore
 
     to hs_tail(entries, limit)
         set hs_tail__tl_out to []
+        if is_list(entries) is no then
+            give back hs_tail__tl_out
+        end
+        if is_number(limit) is no then
+            give back hs_tail__tl_out
+        end
+        set limit to math.floor(limit)
         if limit <= 0 then
             give back hs_tail__tl_out
         end
