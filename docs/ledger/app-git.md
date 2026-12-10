@@ -91,3 +91,11 @@ so a bundle cannot restore objects whose internal references are missing or of
 the wrong type. These checks use only existing text, byte, JSON, file, list,
 and hashing APIs and add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001
 through GIT-006.
+
+A final slice 3 CLI-completeness pass resolves branch, tag, and `HEAD` names in
+history, `diff`, `cat-file`, and `ls-tree`, validates staged-index objects
+before `commit --staged` writes history, and lets `add` stage directories,
+`./name` forms, trailing slashes, and `.`/`./` whole-tree reconciliation while
+still rejecting `..` escapes. These reuse existing text, record, JSON, file,
+hashing, list, and time APIs and add no new `[BLOCKED_BY_CORE]` entries beyond
+GIT-001 through GIT-006.

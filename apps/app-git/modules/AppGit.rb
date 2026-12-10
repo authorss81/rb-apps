@@ -1658,6 +1658,13 @@ module AppGit
                 give back {ok: no, commits: [], message: lg_head.message}
             end
             set lg_current to lg_head.id
+        else if is_text(lg_current) and not object_exists(lg_repo, lg_current) then
+            // History callers may name a branch, tag, HEAD or abbreviated ref
+            // instead of an exact commit id, so resolve those names first.
+            set lg_resolved to resolve_ref(lg_repo, lg_current)
+            if lg_resolved.ok is yes and lg_resolved.id is not nothing then
+                set lg_current to lg_resolved.id
+            end
         end
         set lg_commits to []
         set lg_seen to []
@@ -1806,6 +1813,14 @@ module AppGit
             give back {ok: no, id: "", message: "Tree or commit id must be non-empty text."}
         end
         set dti_read to read_object(dti_repo, dti_id)
+        if dti_read.ok is no then
+            // Accept branch, tag and HEAD names in addition to raw object
+            // ids so diff works with the same specifiers as log and rev-list.
+            set dti_resolved to resolve_ref(dti_repo, dti_id)
+            if dti_resolved.ok is yes and dti_resolved.id is not nothing then
+                set dti_read to read_object(dti_repo, dti_resolved.id)
+            end
+        end
         if dti_read.ok is no then
             give back {ok: no, id: "", message: dti_read.message}
         end
@@ -2420,6 +2435,14 @@ module AppGit
         end
         set ccf_read to read_object(ccf_repo, ccf_id)
         if ccf_read.ok is no then
+            // Object viewers also accept branch, tag and HEAD names so a ref
+            // can be inspected directly instead of first running rev-parse.
+            set ccf_resolved to resolve_ref(ccf_repo, ccf_id)
+            if ccf_resolved.ok is yes and ccf_resolved.id is not nothing then
+                set ccf_read to read_object(ccf_repo, ccf_resolved.id)
+            end
+        end
+        if ccf_read.ok is no then
             give back command_error(ccf_read.message)
         end
         if ccf_mode is "-e" then
@@ -2455,6 +2478,28 @@ module AppGit
         give back command_success(cwt_written.id, yes)
     end
 
+    to resolve_treeish_id(tri_repo, tri_id)
+        set tri_read to read_object(tri_repo, tri_id)
+        if tri_read.ok is no then
+            if is_text(tri_id) then
+                set tri_resolved to resolve_ref(tri_repo, tri_id)
+                if tri_resolved.ok is yes and tri_resolved.id is not nothing then
+                    set tri_read to read_object(tri_repo, tri_resolved.id)
+                end
+            end
+        end
+        if tri_read.ok is no then
+            give back {ok: no, id: "", message: tri_read.message}
+        end
+        if tri_read.obj.type is OBJECT_TREE then
+            give back {ok: yes, id: tri_id, message: ""}
+        end
+        if tri_read.obj.type is OBJECT_COMMIT then
+            give back {ok: yes, id: tri_read.obj.tree, message: ""}
+        end
+        give back {ok: no, id: "", message: "ls-tree needs a tree or commit: " + to_text(tri_id)}
+    end
+
     to cli_ls_tree(clt_repo, clt_args)
         set clt_recursive to no
         set clt_names to no
@@ -2478,6 +2523,11 @@ module AppGit
         if clt_id is "" then
             give back command_error("ls-tree needs a tree id.")
         end
+        set clt_resolved to resolve_treeish_id(clt_repo, clt_id)
+        if clt_resolved.ok is no then
+            give back command_error(clt_resolved.message)
+        end
+        set clt_id to clt_resolved.id
         if clt_recursive is yes then
             set clt_flat to flatten_tree(clt_repo, clt_id)
             if clt_flat.ok is no then
@@ -2626,6 +2676,15 @@ module AppGit
             end
             set ccm_path_entries to []
             for each ccm_entry in ccm_saved_index.entries
+                // A staged commit must not bake a dangling or wrongly typed
+                // index object into history; validate before building a tree.
+                set ccm_entry_read to read_object(ccm_repo, ccm_entry.id)
+                if ccm_entry_read.ok is no then
+                    give back command_error("Staged index entry '" + ccm_entry.path + "' references a missing object: " + ccm_entry.id)
+                end
+                if ccm_entry_read.obj.type is not tree_kind(ccm_entry.mode) then
+                    give back command_error("Staged index entry '" + ccm_entry.path + "' expects " + tree_kind(ccm_entry.mode) + " but points to " + ccm_entry_read.obj.type + ": " + ccm_entry.id)
+                end
                 set ccm_path_entries to push(ccm_path_entries, {path: ccm_entry.path, id: ccm_entry.id, mode: ccm_entry.mode})
             end
             set ccm_staged_tree to write_tree_from_paths(ccm_repo, ccm_path_entries)
@@ -3066,6 +3125,25 @@ module AppGit
                 set cad_paths to push(cad_paths, cad_token)
             end
         end
+        // Normalize command-line paths the way a real staging command does:
+        // accept "./name", a trailing slash on directories, and "." / "./"
+        // as a request to reconcile the whole work tree.
+        set cad_normalized to []
+        for each cad_path in cad_paths
+            set cad_clean to cad_path
+            while starts_with(cad_clean, "./")
+                set cad_clean to text.slice(cad_clean, 2, length(cad_clean) - 2)
+            end
+            while ends_with(cad_clean, "/") and length(cad_clean) > 1
+                set cad_clean to text.slice(cad_clean, 0, length(cad_clean) - 1)
+            end
+            if cad_clean is "" or cad_clean is "." then
+                set cad_all to yes
+            else
+                set cad_normalized to push(cad_normalized, cad_clean)
+            end
+        end
+        set cad_paths to cad_normalized
         if cad_all is no and length(cad_paths) is 0 then
             give back command_error("add needs a path or --all.")
         end
@@ -3100,20 +3178,32 @@ module AppGit
                     give back command_error("Path does not exist: " + cad_path)
                 end
                 if is_directory(cad_full) then
-                    give back command_error("Path is a directory: " + cad_path)
+                    set cad_scan to scan_directory(cad_full, cad_path + "/", [])
+                    if cad_scan.ok is no then
+                        give back command_error(cad_scan.message)
+                    end
+                    for each cad_file in cad_scan.files
+                        set cad_blob to write_blob(cad_repo, cad_file.content)
+                        if cad_blob.ok is no then
+                            give back command_error(cad_blob.message)
+                        end
+                        set cad_entries to index_upsert(cad_entries, {path: cad_file.path, id: cad_blob.id, mode: cad_file.mode})
+                        set cad_added to cad_added + 1
+                    end
+                else
+                    set cad_content to ""
+                    try
+                        set cad_content to files.read(cad_full)
+                    catch error of Error cad_problem
+                        give back command_error("Cannot read " + cad_path + ": " + cad_problem.message)
+                    end
+                    set cad_blob to write_blob(cad_repo, cad_content)
+                    if cad_blob.ok is no then
+                        give back command_error(cad_blob.message)
+                    end
+                    set cad_entries to index_upsert(cad_entries, {path: cad_path, id: cad_blob.id, mode: MODE_FILE})
+                    set cad_added to cad_added + 1
                 end
-                set cad_content to ""
-                try
-                    set cad_content to files.read(cad_full)
-                catch error of Error cad_problem
-                    give back command_error("Cannot read " + cad_path + ": " + cad_problem.message)
-                end
-                set cad_blob to write_blob(cad_repo, cad_content)
-                if cad_blob.ok is no then
-                    give back command_error(cad_blob.message)
-                end
-                set cad_entries to index_upsert(cad_entries, {path: cad_path, id: cad_blob.id, mode: MODE_FILE})
-                set cad_added to cad_added + 1
             end
         end
         set cad_saved to write_index(cad_repo, sort(cad_entries, "path"))

@@ -1,0 +1,158 @@
+// Slice 3 production edge cases: ref/branch/tag/HEAD resolution for history,
+// diff, cat-file and ls-tree, plus staged-index validation guards.
+
+test "history log diff cat-file and ls-tree accept refs and HEAD"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/ref-r.txt") then
+        files.delete(root + "/ref-r.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(root + "/ref-r.txt", "one\n")
+    expect AppGit.run_command(root, ["add", "ref-r.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "one", "--time", "1"]).ok to be yes
+    set first to AppGit.head_commit(repo).id
+    expect AppGit.run_command(root, ["branch", "feature"]).ok to be yes
+    expect AppGit.run_command(root, ["tag", "v1"]).ok to be yes
+    files.write(root + "/ref-r.txt", "two\n")
+    expect AppGit.run_command(root, ["add", "ref-r.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "two", "--time", "2"]).ok to be yes
+    set second to AppGit.head_commit(repo).id
+
+    set by_head to AppGit.run_command(root, ["log", "--oneline", "HEAD"])
+    expect by_head.ok to be yes
+    expect contains(by_head.output, "two") to be yes
+    expect contains(by_head.output, "one") to be yes
+    set by_branch to AppGit.run_command(root, ["log", "--oneline", "feature"])
+    expect by_branch.ok to be yes
+    expect contains(by_branch.output, "one") to be yes
+    expect contains(by_branch.output, "two") to be no
+    set by_tag to AppGit.run_command(root, ["log", "--oneline", "v1"])
+    expect by_tag.ok to be yes
+    expect contains(by_tag.output, "one") to be yes
+
+    set head_history to AppGit.history(repo, "HEAD")
+    expect head_history.ok to be yes
+    expect length(head_history.commits) to be 2
+    expect head_history.commits[0].id to be second
+    set branch_history to AppGit.history(repo, "feature")
+    expect branch_history.ok to be yes
+    expect length(branch_history.commits) to be 1
+    expect branch_history.commits[0].id to be first
+    expect AppGit.history(repo, "does-not-exist").ok to be no
+
+    files.write(root + "/ref-r.txt", "three\n")
+    set work_diff to AppGit.run_command(root, ["diff", "HEAD"])
+    expect work_diff.ok to be yes
+    expect contains(work_diff.output, "modified: ref-r.txt") to be yes
+    set pair_diff to AppGit.run_command(root, ["diff", "feature", "main", "--name-status"])
+    expect pair_diff.ok to be yes
+    expect contains(pair_diff.output, "M\tref-r.txt") to be yes
+    set tag_diff to AppGit.run_command(root, ["diff", "v1", "HEAD", "--name-only"])
+    expect tag_diff.ok to be yes
+    expect contains(tag_diff.output, "ref-r.txt") to be yes
+    expect AppGit.run_command(root, ["diff", "does-not-exist"]).ok to be no
+
+    expect AppGit.run_command(root, ["cat-file", "-t", "HEAD"]).output to be "commit"
+    expect AppGit.run_command(root, ["cat-file", "-t", "feature"]).output to be "commit"
+    expect AppGit.run_command(root, ["cat-file", "-t", "v1"]).output to be "commit"
+    expect AppGit.run_command(root, ["cat-file", "-e", "HEAD"]).ok to be yes
+    expect contains(AppGit.run_command(root, ["cat-file", "-p", "feature"]).output, "tree ") to be yes
+    expect AppGit.run_command(root, ["cat-file", "-t", "does-not-exist"]).ok to be no
+
+    set head_tree to AppGit.run_command(root, ["ls-tree", "--name-only", "HEAD"])
+    expect head_tree.ok to be yes
+    expect contains(head_tree.output, "ref-r.txt") to be yes
+    set branch_tree to AppGit.run_command(root, ["ls-tree", "-r", "--name-only", "feature"])
+    expect branch_tree.ok to be yes
+    expect contains(branch_tree.output, "ref-r.txt") to be yes
+    expect contains(AppGit.run_command(root, ["ls-tree", "v1"]).output, "100644") to be yes
+    expect AppGit.run_command(root, ["ls-tree", "does-not-exist"]).ok to be no
+
+    if files.exists(root + "/ref-r.txt") then
+        files.delete(root + "/ref-r.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "staged commit rejects dangling and wrongly typed index objects"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/ref-s.txt") then
+        files.delete(root + "/ref-s.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(root + "/ref-s.txt", "safe\n")
+    expect AppGit.run_command(root, ["add", "ref-s.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "base", "--time", "1"]).ok to be yes
+    set base to AppGit.head_commit(repo).id
+    set blob to AppGit.object_id({type: "blob", content: "safe\n"})
+
+    expect AppGit.write_index(repo, [{path: "ref-s.txt", id: "deadbeef", mode: "100644"}]).ok to be yes
+    set dangling to AppGit.run_command(root, ["commit", "--staged", "-m", "dangling", "--time", "2"])
+    expect dangling.ok to be no
+    expect contains(dangling.message, "missing object") to be yes
+    expect AppGit.head_commit(repo).id to be base
+
+    expect AppGit.write_index(repo, [{path: "ref-s.txt", id: base, mode: "100644"}]).ok to be yes
+    set wrong_type to AppGit.run_command(root, ["commit", "--staged", "-m", "wrong", "--time", "3"])
+    expect wrong_type.ok to be no
+    expect contains(wrong_type.message, "expects blob") to be yes
+    expect AppGit.head_commit(repo).id to be base
+
+    expect AppGit.write_index(repo, [{path: "ref-s.txt", id: blob, mode: "100644"}]).ok to be yes
+    set good to AppGit.run_command(root, ["commit", "--staged", "-m", "staged", "--time", "4"])
+    expect good.ok to be yes
+    expect AppGit.head_commit(repo).id is not base to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+
+    if files.exists(root + "/ref-s.txt") then
+        files.delete(root + "/ref-s.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "add stages directories dot paths and trailing slashes"
+    import AppGit
+    set root to "tests/fixtures/work"
+    set nested to root + "/nested"
+    AppGit.remove_repo(root)
+    for each path in [nested + "/ref-inner.txt", nested + "/ref-slash.txt", root + "/ref-top.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(nested + "/ref-inner.txt", "inner\n")
+
+    set directory_add to AppGit.run_command(root, ["add", "nested"])
+    expect directory_add.ok to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "nested/ref-inner.txt").path to be "nested/ref-inner.txt"
+
+    files.write(root + "/ref-top.txt", "top\n")
+    expect AppGit.run_command(root, ["add", "./ref-top.txt"]).ok to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "ref-top.txt").path to be "ref-top.txt"
+
+    expect AppGit.run_command(root, ["add", "./"]).ok to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "ref-top.txt").path to be "ref-top.txt"
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "nested/ref-inner.txt").path to be "nested/ref-inner.txt"
+
+    files.write(nested + "/ref-slash.txt", "slash\n")
+    expect AppGit.run_command(root, ["add", "nested/"]).ok to be yes
+    expect AppGit.index_find(AppGit.read_index(repo).entries, "nested/ref-slash.txt").path to be "nested/ref-slash.txt"
+
+    expect AppGit.run_command(root, ["add", "../escape"]).ok to be no
+    expect AppGit.run_command(root, ["add", "nested/missing.txt"]).ok to be no
+
+    for each path in [nested + "/ref-inner.txt", nested + "/ref-slash.txt", root + "/ref-top.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end

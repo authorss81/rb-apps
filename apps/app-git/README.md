@@ -57,11 +57,13 @@ Redblue does not expose SHA-1 or zlib compression.
   HEAD, bundle versions must match exactly, and malformed HEAD ref names are
   rejected instead of being installed.
 - Index staging with `add`, `rm`, and `reset`, including `add --all` work-tree
-  reconciliation and `rm --cached` index-only removal. Index paths are validated
-  as canonical relative paths: absolute paths, empty or dot segments, control
-  characters, and duplicate entries are rejected, while ordinary names such as
-  `notes..txt` remain valid. `rm` preflights every directory collision before
-  deleting anything, so a bad path cannot leave the work tree half-removed.
+  reconciliation and `rm --cached` index-only removal. `add` also accepts
+  directories recursively, `./name` forms, trailing slashes, and `.`/`./` as
+  whole-tree reconciliation, while still rejecting `..` escapes. Index paths are
+  validated as canonical relative paths: absolute paths, empty or dot segments,
+  control characters, and duplicate entries are rejected, while ordinary names
+  such as `notes..txt` remain valid. `rm` preflights every directory collision
+  before deleting anything, so a bad path cannot leave the work tree half-removed.
 - Object and ref names reject every control byte, not only newline and tab, and
   duplicate ref records are surfaced by `fsck` instead of being silently
   resolved to the first entry.
@@ -77,7 +79,11 @@ Redblue does not expose SHA-1 or zlib compression.
 - A line-oriented CLI for scripting and manual inspection, including
   `log --oneline`, `branch --show-current`, `ls-tree --name-only`,
   `rev-parse --abbrev-ref`, and `count-objects`, with strict operand validation
-  for `cat-file` and both `-n=`/`--max-count=` limits on `rev-list`.
+  for `cat-file` and both `-n=`/`--max-count=` limits on `rev-list`. History,
+  `diff`, `cat-file`, and `ls-tree` also accept branch, tag, and `HEAD` names
+  directly. `commit --staged` validates that every saved index object exists and
+  matches its mode before writing history, so a corrupted index cannot create a
+  dangling commit.
 - Empty-repository reads (`status`, `log`, `diff`, `refs`, `fsck`, and
   `count-objects`) stay coherent before the first commit, and malformed or
   dead-owner locks are reported and recoverable without touching valid data.
@@ -112,6 +118,9 @@ Redblue does not expose SHA-1 or zlib compression.
   bundle round-trips, strict bundle versions and HEAD refs, `cat-file` operand
   checks, non-commit branch guards, `rev-list -n=` limits, fsck HEAD typing,
   and transactional `rm` preflight.
+- `tests/app-git_slice3_ref_resolution_edgecases_test.rbl` - branch/tag/HEAD
+  resolution for history, diff, cat-file, and ls-tree; staged-index object
+  validation; and recursive/dot-path `add` staging.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
