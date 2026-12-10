@@ -413,3 +413,302 @@ test "slice2 JSON-RPC errors update counters and keep server usable"
     expect s2o_live.messages[0].result to be nothing
     expect s2o_live.state.stats.requests to be 2
 end
+
+test "slice2 content length headers are strict and duplicate-safe"
+    import AppLsp
+    set s2p_lower to AppLsp.parse_frames_report("content-length: 2\r\n\r\n{}", 1024)
+    expect length(s2p_lower.bodies) to be 1
+    expect s2p_lower.bodies[0] to be "{}"
+    set s2p_spaced to AppLsp.parse_frames_report("Content-Length : 2\r\n\r\n{}", 1024)
+    expect length(s2p_spaced.bodies) to be 1
+    expect s2p_spaced.bodies[0] to be "{}"
+    set s2p_duplicate to AppLsp.parse_frames_report("Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}", 1024)
+    expect length(s2p_duplicate.bodies) to be 1
+    expect s2p_duplicate.bodies[0] to be "{}"
+    set s2p_conflict to AppLsp.parse_frames_report("Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}", 1024)
+    expect length(s2p_conflict.bodies) to be 0
+    expect s2p_conflict.errors[0].kind to be "missing-content-length"
+    set s2p_decimal to AppLsp.parse_frames_report("Content-Length: 2.5\r\n\r\n{}", 1024)
+    expect length(s2p_decimal.bodies) to be 0
+    expect s2p_decimal.errors[0].kind to be "missing-content-length"
+    set s2p_negative to AppLsp.parse_frames_report("Content-Length: -1\r\n\r\n{}", 1024)
+    expect length(s2p_negative.bodies) to be 0
+    expect s2p_negative.errors[0].kind to be "missing-content-length"
+    set s2p_zero to AppLsp.parse_frames_report("Content-Length: 0\r\n\r\n", 1024)
+    expect length(s2p_zero.bodies) to be 1
+    expect s2p_zero.bodies[0] to be ""
+end
+
+test "slice2 frame report resynchronizes after an oversized frame"
+    import AppLsp
+    set s2q_second to AppLsp.frame_message({jsonrpc: "2.0", id: 7, method: "after"})
+    set s2q_report to AppLsp.parse_frames_report("Content-Length: 200\r\n\r\nabcdefghijklmnopqrst" + s2q_second, 64)
+    expect length(s2q_report.errors) to be 1
+    expect s2q_report.errors[0].kind to be "frame-too-large"
+    expect length(s2q_report.bodies) to be 1
+    expect json.parse(s2q_report.bodies[0]).method to be "after"
+end
+
+test "slice2 CLI parses end-of-options and reports missing values"
+    import AppLsp
+    set s2r_missing_file to AppLsp.parse_args(["--check", "--state", "x"])
+    expect s2r_missing_file.ok to be no
+    expect contains(s2r_missing_file.errors[0], "needs a file path") to be yes
+    expect AppLsp.parse_args(["--state", "--check"]).ok to be no
+    expect AppLsp.parse_args(["--max-frame-bytes", "--schedule"]).ok to be no
+    expect AppLsp.parse_args(["--state="]).ok to be no
+    set s2r_literal to AppLsp.parse_args(["--check", "--", "-odd-name.rbl"])
+    expect s2r_literal.ok to be yes
+    expect s2r_literal.file to be "-odd-name.rbl"
+    set s2r_dash to AppLsp.parse_args(["--check", "-"])
+    expect s2r_dash.ok to be yes
+    expect s2r_dash.file to be "-"
+end
+
+test "slice2 state envelope rejects unsupported formats and versions"
+    import AppLsp
+    set s2s_path to "tests/.app_lsp_state_envelope.json"
+    set s2s_backup to s2s_path + ".bak"
+    if files.exists(s2s_path) then
+        files.delete(s2s_path)
+    end
+    if files.exists(s2s_backup) then
+        files.delete(s2s_backup)
+    end
+    set s2s_saved to AppLsp.save_state(s2s_path, AppLsp.new_state(4))
+    expect s2s_saved.ok to be yes
+    set s2s_envelope to json.parse(files.read(s2s_path))
+    set s2s_envelope.version to 99
+    files.write(s2s_path, json.stringify(s2s_envelope))
+    set s2s_bad_version to AppLsp.load_state(s2s_path)
+    expect s2s_bad_version.ok to be no
+    expect contains(s2s_bad_version.message, "version") to be yes
+    set s2s_envelope.version to 1
+    set s2s_envelope.format to "other-format"
+    files.write(s2s_path, json.stringify(s2s_envelope))
+    set s2s_bad_format to AppLsp.load_state(s2s_path)
+    expect s2s_bad_format.ok to be no
+    expect contains(s2s_bad_format.message, "format") to be yes
+    if files.exists(s2s_path) then
+        files.delete(s2s_path)
+    end
+    if files.exists(s2s_backup) then
+        files.delete(s2s_backup)
+    end
+end
+
+test "slice2 state backup keeps the previous valid snapshot"
+    import AppLsp
+    set s2t_path to "tests/.app_lsp_state_backup_content.json"
+    set s2t_backup to s2t_path + ".bak"
+    if files.exists(s2t_path) then
+        files.delete(s2t_path)
+    end
+    if files.exists(s2t_backup) then
+        files.delete(s2t_backup)
+    end
+    set s2t_state_first to AppLsp.new_state(0)
+    set s2t_state_first.received to 11
+    set s2t_first to AppLsp.save_state(s2t_path, s2t_state_first)
+    expect s2t_first.ok to be yes
+    set s2t_first_text to files.read(s2t_path)
+    set s2t_state_second to AppLsp.new_state(0)
+    set s2t_state_second.received to 12
+    set s2t_second to AppLsp.save_state(s2t_path, s2t_state_second)
+    expect s2t_second.ok to be yes
+    expect s2t_second.backed_up to be yes
+    expect files.read(s2t_backup) to be s2t_first_text
+    set s2t_restored to AppLsp.load_state(s2t_path)
+    expect s2t_restored.state.received to be 12
+    if files.exists(s2t_path) then
+        files.delete(s2t_path)
+    end
+    if files.exists(s2t_backup) then
+        files.delete(s2t_backup)
+    end
+end
+
+test "slice2 request queue enforces its bound"
+    import AppLsp
+    set s2u_state to AppLsp.new_state(0)
+    set s2u_index to 0
+    while s2u_index < 256
+        set s2u_queued to AppLsp.queue_request(s2u_state, {jsonrpc: "2.0", id: s2u_index, method: "workspace/symbol", params: {query: ""}})
+        expect s2u_queued.ok to be yes
+        set s2u_state to s2u_queued.state
+        set s2u_index to s2u_index + 1
+    end
+    expect length(s2u_state.pending) to be 256
+    set s2u_overflow to AppLsp.queue_request(s2u_state, {jsonrpc: "2.0", id: 999, method: "workspace/symbol", params: {query: ""}})
+    expect s2u_overflow.ok to be no
+    expect contains(s2u_overflow.message, "full") to be yes
+    expect s2u_overflow.state.stats.rejected to be 1
+end
+
+test "slice2 state save rejects snapshots over the size limit"
+    import AppLsp
+    set s2v_path to "tests/.app_lsp_state_oversize.json"
+    set s2v_backup to s2v_path + ".bak"
+    if files.exists(s2v_path) then
+        files.delete(s2v_path)
+    end
+    if files.exists(s2v_backup) then
+        files.delete(s2v_backup)
+    end
+    set s2v_seed to AppLsp.save_state(s2v_path, AppLsp.new_state(0))
+    expect s2v_seed.ok to be yes
+    set s2v_primary to files.read(s2v_path)
+    set s2v_text to "xxxxxxxxxx"
+    while length(s2v_text) < 8388608
+        set s2v_text to s2v_text + s2v_text
+    end
+    set s2v_state to AppLsp.new_state(0)
+    set s2v_state.documents to [{uri: "file:///big.rb", text: s2v_text, version: 1, language_id: "redblue"}]
+    set s2v_saved to AppLsp.save_state(s2v_path, s2v_state)
+    expect s2v_saved.ok to be no
+    expect contains(s2v_saved.message, "8 MiB") to be yes
+    expect s2v_saved.backed_up to be no
+    expect files.read(s2v_path) to be s2v_primary
+    expect files.exists(s2v_backup) to be no
+    if files.exists(s2v_path) then
+        files.delete(s2v_path)
+    end
+    if files.exists(s2v_backup) then
+        files.delete(s2v_backup)
+    end
+end
+
+test "slice2 hover returns symbol info and null for unknown"
+    import AppLsp
+    set s2u_source to "module Demo\n    to greet(name)\n        give back name\n    end\nend\n"
+    set s2u_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///hover.rb", version: 1, text: s2u_source}}}
+    set s2u_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s2u_open))
+    set s2u_hover to {jsonrpc: "2.0", id: "h1", method: "textDocument/hover", params: {textDocument: {uri: "file:///hover.rb"}, position: {line: 1, character: 8}}}
+    set s2u_result to AppLsp.serve_stream(s2u_opened.state, AppLsp.frame_message(s2u_hover))
+    expect s2u_result.messages[0].id to be "h1"
+    expect s2u_result.messages[0].result.contents.kind to be "plaintext"
+    expect contains(s2u_result.messages[0].result.contents.value, "greet") to be yes
+    set s2u_none to {jsonrpc: "2.0", id: "h2", method: "textDocument/hover", params: {textDocument: {uri: "file:///hover.rb"}, position: {line: 3, character: 0}}}
+    set s2u_none_result to AppLsp.serve_stream(s2u_opened.state, AppLsp.frame_message(s2u_none))
+    expect s2u_none_result.messages[0].result to be nothing
+end
+
+test "slice2 definition and completion requests work through serve_stream"
+    import AppLsp
+    set s2v_source to "module Nav\n    to alpha()\n    end\n    to beta()\n        give back 1\n    end\nend\n"
+    set s2v_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///nav2.rb", version: 1, text: s2v_source}}}
+    set s2v_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s2v_open))
+    set s2v_def to {jsonrpc: "2.0", id: 40, method: "textDocument/definition", params: {textDocument: {uri: "file:///nav2.rb"}, position: {line: 1, character: 8}}}
+    set s2v_def_result to AppLsp.serve_stream(s2v_opened.state, AppLsp.frame_message(s2v_def))
+    expect length(s2v_def_result.messages[0].result) to be 1
+    expect s2v_def_result.messages[0].result[0].uri to be "file:///nav2.rb"
+    set s2v_comp to {jsonrpc: "2.0", id: 41, method: "textDocument/completion", params: {textDocument: {uri: "file:///nav2.rb"}, position: {line: 1, character: 8}}}
+    set s2v_comp_result to AppLsp.serve_stream(s2v_opened.state, AppLsp.frame_message(s2v_comp))
+    expect length(s2v_comp_result.messages[0].result) to be 1
+    expect s2v_comp_result.messages[0].result[0].label to be "alpha"
+end
+
+test "slice2 shutdown rejects further requests but allows exit"
+    import AppLsp
+    set s2w_state to AppLsp.new_state(0)
+    set s2w_shutdown to {jsonrpc: "2.0", id: 1, method: "shutdown", params: nothing}
+    set s2w_stopped to AppLsp.serve_stream(s2w_state, AppLsp.frame_message(s2w_shutdown))
+    expect s2w_stopped.state.shutdown to be yes
+    set s2w_after to {jsonrpc: "2.0", id: 2, method: "textDocument/hover", params: {}}
+    set s2w_after_result to AppLsp.serve_stream(s2w_stopped.state, AppLsp.frame_message(s2w_after))
+    expect s2w_after_result.messages[0].error.code to be -32600
+    expect contains(s2w_after_result.messages[0].error.message, "shutting down") to be yes
+    expect s2w_after_result.state.stats.errors to be 1
+    set s2w_exit to {jsonrpc: "2.0", method: "exit"}
+    set s2w_exited to AppLsp.serve_stream(s2w_after_result.state, AppLsp.frame_message(s2w_exit))
+    expect s2w_exited.exit to be yes
+end
+
+test "slice2 scheduled serve reports persist failure without losing messages"
+    import AppLsp
+    set s2x_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///sched.rb", version: 1, text: "module S\nend\n"}}}
+    set s2x_result to AppLsp.serve_stream_scheduled(AppLsp.new_state(0), AppLsp.frame_message(s2x_open), {state_path: "tests/.app_lsp_missing_dir_sched/state.json"})
+    expect length(s2x_result.messages) to be 1
+    expect s2x_result.persist_error is not "" to be yes
+    expect length(s2x_result.errors) to be 1
+    expect s2x_result.errors[0].kind to be "persist-failed"
+    expect length(s2x_result.state.documents) to be 1
+end
+
+test "slice2 parse_frames_report handles mixed separators and incomplete tail"
+    import AppLsp
+    set s2y_body to "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    set s2y_frame to "Content-Length: " + to_text(AppLsp.byte_length(s2y_body)) + "\n\n" + s2y_body
+    set s2y_report to AppLsp.parse_frames_report(s2y_frame + "Content-Length: 99", 1024)
+    expect length(s2y_report.bodies) to be 1
+    expect json.parse(s2y_report.bodies[0]).method to be "ping"
+    expect length(s2y_report.errors) to be 1
+    expect s2y_report.errors[0].kind to be "incomplete-headers"
+end
+
+test "slice2 run_command serve restore missing state and max-frame-bytes option"
+    import AppLsp
+    set s2z_replay_path to "tests/.app_lsp_cli_replay2.frames"
+    set s2z_state_path to "tests/.app_lsp_cli_missing_state.json"
+    if files.exists(s2z_replay_path) then
+        files.delete(s2z_replay_path)
+    end
+    if files.exists(s2z_state_path) then
+        files.delete(s2z_state_path)
+    end
+    if files.exists(s2z_state_path + ".bak") then
+        files.delete(s2z_state_path + ".bak")
+    end
+    set s2z_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///x.rb", version: 1, text: "module X\nend\n"}}}
+    files.write(s2z_replay_path, AppLsp.frame_message(s2z_open))
+    set s2z_restore_missing to AppLsp.run_command(["--serve", s2z_replay_path, "--state", s2z_state_path, "--restore"])
+    expect s2z_restore_missing.ok to be no
+    expect contains(s2z_restore_missing.error, "cannot load state") to be yes
+    set s2z_limited to AppLsp.run_command(["--serve", s2z_replay_path, "--max-frame-bytes", "5"])
+    expect s2z_limited.ok to be no
+    expect contains(s2z_limited.error, "configured byte limit") to be yes
+    if files.exists(s2z_replay_path) then
+        files.delete(s2z_replay_path)
+    end
+end
+
+test "slice2 cancel_request without id and drain_queue limit are safe"
+    import AppLsp
+    set s2aa_state to AppLsp.new_state(0)
+    set s2aa_cancel to AppLsp.cancel_request(s2aa_state, nothing)
+    expect s2aa_cancel.ok to be no
+    set s2aa_q1 to AppLsp.queue_request(s2aa_state, {jsonrpc: "2.0", id: 1, method: "workspace/symbol", params: {query: ""}})
+    set s2aa_q2 to AppLsp.queue_request(s2aa_q1.state, {jsonrpc: "2.0", id: 2, method: "workspace/symbol", params: {query: ""}})
+    expect s2aa_q2.ok to be yes
+    set s2aa_drained to AppLsp.drain_queue(s2aa_q2.state, 1)
+    expect s2aa_drained.processed to be 1
+    expect length(s2aa_drained.state.pending) to be 1
+    expect s2aa_drained.state.pending[0].id to be 2
+    set s2aa_drained2 to AppLsp.drain_queue(s2aa_drained.state, 0)
+    expect s2aa_drained2.processed to be 1
+    expect length(s2aa_drained2.state.pending) to be 0
+end
+
+test "slice2 workspace symbol is case insensitive and unknown doc navigation is empty"
+    import AppLsp
+    set s2ab_source to "module Demo\n    to MyFunc()\n    end\nend\n"
+    set s2ab_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///case.rb", version: 1, text: s2ab_source}}}
+    set s2ab_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s2ab_open))
+    set s2ab_query to {jsonrpc: "2.0", id: 50, method: "workspace/symbol", params: {query: "myf"}}
+    set s2ab_result to AppLsp.serve_stream(s2ab_opened.state, AppLsp.frame_message(s2ab_query))
+    expect length(s2ab_result.messages[0].result) to be 1
+    expect s2ab_result.messages[0].result[0].name to be "MyFunc"
+    expect AppLsp.definition_result(s2ab_opened.state, {textDocument: {uri: "file:///missing.rb"}, position: {line: 0, character: 0}}) to be []
+    expect AppLsp.completion_result(s2ab_opened.state, {textDocument: {uri: "file:///missing.rb"}, position: {line: 0, character: 0}}) to be []
+    expect AppLsp.hover_result(s2ab_opened.state, {textDocument: {uri: "file:///missing.rb"}, position: {line: 0, character: 0}}) to be nothing
+end
+
+test "slice2 initialize advertises definition completion and hover capabilities"
+    import AppLsp
+    set s2ac_state to AppLsp.new_state(0)
+    set s2ac_init to {jsonrpc: "2.0", id: 1, method: "initialize", params: {}}
+    set s2ac_result to AppLsp.serve_stream(s2ac_state, AppLsp.frame_message(s2ac_init))
+    expect s2ac_result.messages[0].result.capabilities.definitionProvider to be yes
+    expect s2ac_result.messages[0].result.capabilities.hoverProvider to be yes
+    expect s2ac_result.messages[0].result.capabilities.completionProvider.resolveProvider to be no
+end

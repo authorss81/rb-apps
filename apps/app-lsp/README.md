@@ -19,7 +19,7 @@ request queue, definition/completion navigation, and a complete CLI.
 - `textDocument/documentSymbol` and `workspace/symbol` outline queries.
 - `textDocument/definition` and `textDocument/completion` navigation from open
   document symbols.
-- A `textDocument/hover` placeholder that returns `null`.
+- `textDocument/hover` symbol lookup (returns symbol detail/name, or `null`).
 - Diagnostics for unterminated strings, balanced delimiters, stray `end`
   keywords, and unclosed blocks.
 - CLI modes for checking diagnostics and outlines without starting a daemon.
@@ -71,7 +71,13 @@ checksummed snapshot after each processed message, and `--restore` loads it
 before serving. `--state-info` prints snapshot metadata and `--recover`
 restores a corrupt primary from its `.bak` copy. `--schedule` enables the
 cancellation-aware request scheduler, `--max-frame-bytes N` bounds frame size,
-and `--no-persist` disables writes for one run.
+and `--no-persist` disables writes for one run. Use `--` to stop option
+parsing when a file name begins with a dash, for example
+`--check -- -generated.rbl`.
+
+Snapshots larger than the 8 MiB state cap are rejected before any file is
+replaced, so an oversized state never destroys the previous snapshot or its
+backup.
 
 ## Protocol
 
@@ -84,8 +90,11 @@ Content-Length: <byte-count>\r\n
 ```
 
 The server accepts both `\r\n\r\n` and `\n\n` header terminators and ignores
-blank lines between frames. `Content-Length` counts the UTF-8 bytes of the JSON
-body, not the number of Redblue characters.
+blank lines between frames. Header names are matched case-insensitively and
+may have whitespace before the colon. `Content-Length` must be a non-negative
+decimal integer; conflicting duplicate lengths, signs, fractions, and missing
+values are reported as framing faults. `Content-Length` counts the UTF-8 bytes
+of the JSON body, not the number of Redblue characters.
 
 Example initialize request:
 

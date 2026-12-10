@@ -440,24 +440,35 @@ module AppLsp
     end
 
     to parse_content_length(pcl_headers)
+        set pcl_value to nothing
         for each pcl_line in pcl_headers
             set pcl_clean to trim(strip_cr(pcl_line))
-            if starts_with(lowercase(pcl_clean), "content-length:") then
-                set pcl_raw to trim(text.slice(pcl_clean, 15, length(pcl_clean) - 15))
-                set pcl_number to nothing
-                try
-                    set pcl_number to to_number(pcl_raw)
-                catch error
-                    set pcl_number to nothing
-                end
-                if is_number(pcl_number) then
-                    if pcl_number >= 0 then
-                        give back floor(pcl_number)
+            set pcl_colon to text.index_of(pcl_clean, ":")
+            if pcl_colon is not nothing then
+                set pcl_name to trim(text.slice(pcl_clean, 0, pcl_colon))
+                if lowercase(pcl_name) is "content-length" then
+                    set pcl_raw to trim(text.slice(pcl_clean, pcl_colon + 1, length(pcl_clean) - pcl_colon - 1))
+                    if regex.is_match(pcl_raw, "^[0-9]+$") is no then
+                        give back nothing
                     end
+                    set pcl_number to nothing
+                    try
+                        set pcl_number to to_number(pcl_raw)
+                    catch error
+                        set pcl_number to nothing
+                    end
+                    if not is_number(pcl_number) or pcl_number < 0 then
+                        give back nothing
+                    end
+                    set pcl_parsed to floor(pcl_number)
+                    if pcl_value is not nothing and pcl_value is not pcl_parsed then
+                        give back nothing
+                    end
+                    set pcl_value to pcl_parsed
                 end
             end
         end
-        give back nothing
+        give back pcl_value
     end
 
     to parse_frames(pfs_text)
@@ -791,7 +802,7 @@ module AppLsp
     // ---- LSP request handlers ----------------------------------------------
 
     to initialize_result(ini_params)
-        give back {capabilities: {textDocumentSync: {openClose: yes, change: 1, save: {includeText: yes}}, documentSymbolProvider: yes}, serverInfo: {name: SERVER_NAME, version: SERVER_VERSION}}
+        give back {capabilities: {textDocumentSync: {openClose: yes, change: 1, save: {includeText: yes}}, documentSymbolProvider: yes, definitionProvider: yes, completionProvider: {resolveProvider: no, triggerCharacters: []}, hoverProvider: yes}, serverInfo: {name: SERVER_NAME, version: SERVER_VERSION}}
     end
 
     to open_document(opd_state, opd_params)
@@ -1167,6 +1178,11 @@ module AppLsp
         if not is_text(hsv_path) or trim(hsv_path) is "" then
             give back {ok: no, path: hsv_path, bytes: 0, checksum: "", backed_up: no, message: "no state path given"}
         end
+        set hsv_snapshot to hstate_snapshot(hsv_state)
+        set hsv_text to json.stringify(hsv_snapshot) + "\n"
+        if byte_length(hsv_text) > MAX_STATE_BYTES then
+            give back {ok: no, path: hsv_path, bytes: 0, checksum: hsv_snapshot.checksum, backed_up: no, message: "state snapshot exceeds the 8 MiB limit"}
+        end
         set hsv_existing to hread_text(hsv_path)
         set hsv_backed_up to no
         set hsv_backup_message to ""
@@ -1181,8 +1197,6 @@ module AppLsp
                 end
             end
         end
-        set hsv_snapshot to hstate_snapshot(hsv_state)
-        set hsv_text to json.stringify(hsv_snapshot) + "\n"
         set hsv_write to hatomic_write(hsv_path, hsv_text)
         if hsv_write.ok is no then
             give back {ok: no, path: hsv_path, bytes: 0, checksum: hsv_snapshot.checksum, backed_up: hsv_backed_up, message: hsv_write.message}
@@ -1429,6 +1443,37 @@ module AppLsp
         give back cpr_result
     end
 
+    to hover_result(hvr_state, hvr_params)
+        if not is_record(hvr_params) then
+            give back nothing
+        end
+        set hvr_document_info to hrecord_get(hvr_params, "textDocument", nothing)
+        set hvr_position to hrecord_get(hvr_params, "position", nothing)
+        if not is_record(hvr_document_info) or not is_record(hvr_position) then
+            give back nothing
+        end
+        set hvr_uri to hrecord_get(hvr_document_info, "uri", nothing)
+        if not is_text(hvr_uri) then
+            give back nothing
+        end
+        set hvr_document to find_document(hstate_ensure(hvr_state).documents, hvr_uri)
+        if hvr_document is nothing then
+            give back nothing
+        end
+        set hvr_word to word_at_position(hvr_document.text, hrecord_get(hvr_position, "line", -1), hrecord_get(hvr_position, "character", -1))
+        if hvr_word is "" then
+            give back nothing
+        end
+        for each hvr_open in hstate_ensure(hvr_state).documents
+            for each hvr_symbol in outline_for(hvr_open.text)
+                if hvr_symbol.name is hvr_word then
+                    give back {contents: {kind: "plaintext", value: hvr_symbol.detail + " " + hvr_symbol.name}}
+                end
+            end
+        end
+        give back nothing
+    end
+
     // ---- JSON-RPC dispatch --------------------------------------------------
 
     to handle_request(hrq_state, hrq_message)
@@ -1450,6 +1495,18 @@ module AppLsp
             set hrq_next.stats to hstats_bump(hrq_next.stats, "requests", 1)
             set hrq_next.stats to hstats_bump(hrq_next.stats, "errors", 1)
             give back {state: hrq_next, messages: [error_message(hrq_id, ERROR_REQUEST_CANCELLED, "Request cancelled.")], exit: no}
+        end
+
+        if hrq_state.shutdown is yes and hrq_method is not "exit" and hrq_method is not "shutdown" then
+            if hrq_is_request then
+                set hrq_next.received to hrq_next.received + 1
+                set hrq_next.stats to hstats_bump(hrq_next.stats, "requests", 1)
+                set hrq_next.stats to hstats_bump(hrq_next.stats, "errors", 1)
+                give back {state: hrq_next, messages: [error_message(hrq_id, ERROR_INVALID_REQUEST, "Invalid Request: server is shutting down.")], exit: no}
+            end
+            set hrq_next.received to hrq_next.received + 1
+            set hrq_next.stats to hstats_bump(hrq_next.stats, "notifications", 1)
+            give back {state: hrq_next, messages: [], exit: no}
         end
 
         if hrq_method is "initialize" then
@@ -1505,7 +1562,7 @@ module AppLsp
             end
         else if hrq_method is "textDocument/hover" then
             if hrq_is_request then
-                set hrq_messages to push(hrq_messages, response_message(hrq_id, nothing))
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, hover_result(hrq_state, hrq_params)))
             end
         else if hrq_method is "$/cancelRequest" then
             set hrq_cancel_id to hrecord_get(hrq_params, "id", nothing)
@@ -1830,70 +1887,110 @@ module AppLsp
         give back floor(hcn_number)
     end
 
+    to hparse_missing_value(hmv_arg)
+        if not is_text(hmv_arg) then
+            give back yes
+        end
+        if hmv_arg is "--" then
+            give back yes
+        end
+        if length(hmv_arg) > 1 and starts_with(hmv_arg, "-") then
+            give back yes
+        end
+        give back no
+    end
+
     to parse_args(par_args)
         set par_options to {ok: yes, command: "serve", file: nothing, state_path: nothing, max_frame_bytes: MAX_FRAME_BYTES, restore: no, schedule: no, no_persist: no, verbose: no, quiet: no, help: no, version: no, errors: []}
         set par_index to 0
+        set par_literal to no
         while par_index < length(par_args)
             set par_arg to par_args[par_index]
-            if par_arg is "--help" or par_arg is "-h" then
+            if par_literal is no and par_arg is "--" then
+                set par_literal to yes
+            else if par_literal is no and (par_arg is "--help" or par_arg is "-h") then
                 set par_options.help to yes
                 set par_options.command to "help"
-            else if par_arg is "--version" or par_arg is "-V" then
+            else if par_literal is no and (par_arg is "--version" or par_arg is "-V") then
                 set par_options.version to yes
                 set par_options.command to "version"
-            else if par_arg is "--stdio" then
+            else if par_literal is no and par_arg is "--stdio" then
                 set par_options.command to "serve"
-            else if par_arg is "--restore" then
+            else if par_literal is no and par_arg is "--restore" then
                 set par_options.restore to yes
-            else if par_arg is "--schedule" then
+            else if par_literal is no and par_arg is "--schedule" then
                 set par_options.schedule to yes
-            else if par_arg is "--no-persist" then
+            else if par_literal is no and par_arg is "--no-persist" then
                 set par_options.no_persist to yes
-            else if par_arg is "--verbose" then
+            else if par_literal is no and par_arg is "--verbose" then
                 set par_options.verbose to yes
-            else if par_arg is "--quiet" or par_arg is "-q" then
+            else if par_literal is no and (par_arg is "--quiet" or par_arg is "-q") then
                 set par_options.quiet to yes
-            else if par_arg is "--recover" then
+            else if par_literal is no and par_arg is "--recover" then
                 set par_options.command to "recover"
-            else if par_arg is "--state-info" then
+            else if par_literal is no and par_arg is "--state-info" then
                 set par_options.command to "state-info"
-            else if par_arg is "--check" or par_arg is "--outline" or par_arg is "--serve" then
+            else if par_literal is no and (par_arg is "--check" or par_arg is "--outline" or par_arg is "--serve") then
                 set par_options.command to text.slice(par_arg, 2, length(par_arg) - 2)
                 if par_index + 1 < length(par_args) then
-                    set par_index to par_index + 1
-                    set par_options.file to par_args[par_index]
+                    if par_args[par_index + 1] is "--" then
+                        if par_index + 2 < length(par_args) then
+                            set par_index to par_index + 2
+                            set par_options.file to par_args[par_index]
+                        else
+                            set par_options.errors to push(par_options.errors, par_arg + " needs a file path.")
+                        end
+                    else if hparse_missing_value(par_args[par_index + 1]) is no then
+                        set par_index to par_index + 1
+                        set par_options.file to par_args[par_index]
+                    else
+                        set par_options.errors to push(par_options.errors, par_arg + " needs a file path.")
+                    end
                 else
                     set par_options.errors to push(par_options.errors, par_arg + " needs a file path.")
                 end
-            else if par_arg is "--state" then
+            else if par_literal is no and par_arg is "--state" then
                 if par_index + 1 < length(par_args) then
-                    set par_index to par_index + 1
-                    set par_options.state_path to par_args[par_index]
+                    if hparse_missing_value(par_args[par_index + 1]) is no then
+                        set par_index to par_index + 1
+                        set par_options.state_path to par_args[par_index]
+                    else
+                        set par_options.errors to push(par_options.errors, "--state needs a file path.")
+                    end
                 else
                     set par_options.errors to push(par_options.errors, "--state needs a file path.")
                 end
-            else if starts_with(par_arg, "--state=") then
-                set par_options.state_path to text.slice(par_arg, 8, length(par_arg) - 8)
-            else if par_arg is "--max-frame-bytes" then
+            else if par_literal is no and starts_with(par_arg, "--state=") then
+                set par_state_value to text.slice(par_arg, 8, length(par_arg) - 8)
+                if trim(par_state_value) is "" then
+                    set par_options.errors to push(par_options.errors, "--state needs a file path.")
+                else
+                    set par_options.state_path to par_state_value
+                end
+            else if par_literal is no and par_arg is "--max-frame-bytes" then
                 if par_index + 1 < length(par_args) then
-                    set par_index to par_index + 1
-                    set par_number to hparse_cli_number(par_args[par_index])
-                    if par_number is nothing then
-                        set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
+                    if hparse_missing_value(par_args[par_index + 1]) is no then
+                        set par_index to par_index + 1
+                        set par_number to hparse_cli_number(par_args[par_index])
+                        if par_number is nothing then
+                            set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
+                        else
+                            set par_options.max_frame_bytes to par_number
+                        end
                     else
-                        set par_options.max_frame_bytes to par_number
+                        set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
                     end
                 else
                     set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
                 end
-            else if starts_with(par_arg, "--max-frame-bytes=") then
+            else if par_literal is no and starts_with(par_arg, "--max-frame-bytes=") then
                 set par_number to hparse_cli_number(text.slice(par_arg, 18, length(par_arg) - 18))
                 if par_number is nothing then
                     set par_options.errors to push(par_options.errors, "--max-frame-bytes needs a positive integer.")
                 else
                     set par_options.max_frame_bytes to par_number
                 end
-            else if starts_with(par_arg, "-") then
+            else if par_literal is no and starts_with(par_arg, "-") then
                 set par_options.errors to push(par_options.errors, "unknown option '" + par_arg + "'")
             else
                 if par_options.file is nothing and (par_options.command is "check" or par_options.command is "outline" or par_options.command is "serve") then

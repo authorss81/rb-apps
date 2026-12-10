@@ -37,3 +37,31 @@ production module remains `src/app-lsp.rb` with identical import links at
 `modules/AppLsp.rb` and `src/modules/AppLsp.rb`. The original `.rb` test file is
 preserved and the new hardening suite lives at
 `tests/app-lsp_test.rbl`.
+
+Additional edge-case hardening keeps malformed framing from reaching the JSON
+layer: header names are case-insensitive with optional pre-colon whitespace,
+`Content-Length` must be a non-negative decimal integer, conflicting duplicate
+lengths are rejected, and an oversized frame resynchronizes to the next valid
+frame. The CLI now supports `--` end-of-options and reports a missing option
+value instead of consuming the next flag. State saves enforce the same 8 MiB
+cap as state loads before replacing the primary or backup snapshot.
+
+## Slice 2 hardening follow-up (this run)
+
+- Preserved all existing `src/` and `tests/` files and kept both original
+  `.rb` and `.rbl` test suites passing.
+- Advertised `definitionProvider`, `completionProvider`, and `hoverProvider` in
+  `initialize` capabilities (matching the already-implemented handlers).
+- Implemented `textDocument/hover` symbol lookup (returns symbol detail/name or
+  `null`) instead of a hardcoded null-only response.
+- Rejected non-exit/shutdown requests after `shutdown` with `-32600` to match
+  LSP lifecycle expectations while still allowing `exit`.
+- Added edge-case tests covering hover/definition/completion over framed
+  requests, post-shutdown rejection, scheduled persist failures, mixed frame
+  separators with incomplete tails, restore-missing-state/max-frame-bytes CLI
+  errors, queue drain limits/cancel-without-id, case-insensitive workspace
+  symbol search, and unknown-doc navigation safety.
+- Synced `src/app-lsp.rb` to module import copies (`modules/AppLsp.rb`,
+  `src/modules/AppLsp.rb`) so root and src imports resolve identically.
+- Verification: `rb test` passes for both test files; `../ops-core/verify.sh
+  app-lsp` exits 0 (2 test files).
