@@ -16,6 +16,9 @@ to is_not_empty(ine_value)
     give back ine_value is not ""
 end
 to is_digits(idg_value)
+    if is_text(idg_value) is no then
+        give back no
+    end
     give back regex.is_match(idg_value, "^[0-9]+$")
 end
 to number_or(nor_value, nor_fallback)
@@ -41,9 +44,15 @@ to is_task_counts(itc_value)
     give back regex.is_match(itc_value, "^[0-9]+/[0-9]+$")
 end
 to split_lines(sln_value)
+    if is_text(sln_value) is no then
+        give back []
+    end
     give back text.split(sln_value, "\n")
 end
 to split_words(swd_value)
+    if is_text(swd_value) is no then
+        give back []
+    end
     set swd_normalized to text.replace(swd_value, "\t", " ")
     set swd_normalized to text.replace(swd_normalized, "\r", " ")
     set swd_normalized to text.replace(swd_normalized, "\n", " ")
@@ -61,6 +70,9 @@ to has_negative_number(hnn_text)
     give back no
 end
 to split_key_value(skv_line)
+    if is_text(skv_line) is no then
+        give back {key: "", value: ""}
+    end
     set skv_separator to text.index_of(skv_line, ":")
     if skv_separator is nothing then
         give back {key: "", value: ""}
@@ -101,6 +113,12 @@ to larger(lrg_left, lrg_right)
         give back lrg_left
     end
     give back lrg_right
+end
+to refresh_limit_reached(rlr_refreshes, rlr_max)
+    if rlr_max <= 0 then
+        give back no
+    end
+    give back rlr_refreshes >= rlr_max
 end
 to drop_first(dfr_values)
     set dfr_out to []
@@ -188,6 +206,9 @@ to add_cpu(acp_left, acp_right)
     give back acp_out
 end
 to parse_cpu_lines(pcs_lines)
+    if is_list(pcs_lines) is no then
+        give back {aggregate: zero_cpu("cpu"), cores: []}
+    end
     set pcs_aggregate to nothing
     set pcs_cores to []
     for each pcs_line in pcs_lines
@@ -368,6 +389,9 @@ to read_text_status(rts_path)
     give back rts_result
 end
 to proc_root_path(prp_root)
+    if is_text(prp_root) is no then
+        give back "/proc"
+    end
     set prp_clean to text.trim(prp_root)
     if prp_clean is "" then
         set prp_clean to "/proc"
@@ -895,7 +919,13 @@ to parse_args(par_arg)
                 set par_has_next to no
             end
         end
-        if par_argument is "--once" or par_argument is "-1" then
+        if par_argument is "--" then
+            set par_index to par_index + 1
+            while par_index < length(par_arg)
+                set par_options.errors to push(par_options.errors, "unexpected argument: " + par_arg[par_index])
+                set par_index to par_index + 1
+            end
+        else if par_argument is "--once" or par_argument is "-1" then
             set par_options.once to yes
         else if par_argument is "--json" then
             set par_options.json to yes
@@ -1028,7 +1058,7 @@ to parse_args(par_arg)
     give back sanitize_options(par_options)
 end
 to help_text()
-    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rbl                 interactive monitor\n  rb run src/btop-rb.rbl --once          print one snapshot\n  rb run src/btop-rb.rbl --json          print one snapshot as JSON\n  rb run src/btop-rb.rbl --format=csv    print one snapshot as CSV\n  rb run src/btop-rb.rbl --ascii         use ASCII sparklines\n  rb run src/btop-rb.rbl --interval=2    seconds between samples\n  rb run src/btop-rb.rbl --width=60      panel width\n  rb run src/btop-rb.rbl --page-size=8   visible core rows\n  rb run src/btop-rb.rbl --capacity=60   sparkline history length\n  rb run src/btop-rb.rbl --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rbl --history FILE  persist history across runs\n  rb run src/btop-rb.rbl --persist       use .btop-rb.ckpt\n  rb run src/btop-rb.rbl --reset-history discard saved history\n  rb run src/btop-rb.rbl --repair        restore a corrupt history from backup\n  rb run src/btop-rb.rbl --no-history    disable persistence\n  rb run src/btop-rb.rbl --lock FILE     single-instance lock path\n  rb run src/btop-rb.rbl --lock-stale-age=N reclaim an old live lock\n  rb run src/btop-rb.rbl --no-lock       bypass the instance lock\n  rb run src/btop-rb.rbl --max-refreshes=N stop after N refreshes\n  rb run src/btop-rb.rbl --summary       append history summary\n  rb run src/btop-rb.rbl --dump-config   print the effective configuration\n  rb run src/btop-rb.rbl --version       print the version\n\nOptions accept both --flag=value and --flag value forms.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)\n\nHistory files are checksummed and written through a temp-file rename. The\nprevious good file is kept as FILE.bak, and a corrupt primary is quarantined\nand restored from the backup when possible."
+    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rbl                 interactive monitor\n  rb run src/btop-rb.rbl --once          print one snapshot\n  rb run src/btop-rb.rbl --json          print one snapshot as JSON\n  rb run src/btop-rb.rbl --format=csv    print one snapshot as CSV\n  rb run src/btop-rb.rbl --ascii         use ASCII sparklines\n  rb run src/btop-rb.rbl --interval=2    seconds between samples\n  rb run src/btop-rb.rbl --width=60      panel width\n  rb run src/btop-rb.rbl --page-size=8   visible core rows\n  rb run src/btop-rb.rbl --capacity=60   sparkline history length\n  rb run src/btop-rb.rbl --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rbl --history FILE  persist history across runs\n  rb run src/btop-rb.rbl --persist       use .btop-rb.ckpt\n  rb run src/btop-rb.rbl --reset-history discard saved history\n  rb run src/btop-rb.rbl --repair        restore a corrupt history from backup\n  rb run src/btop-rb.rbl --no-history    disable persistence\n  rb run src/btop-rb.rbl --lock FILE     single-instance lock path\n  rb run src/btop-rb.rbl --lock-stale-age=N reclaim an old live lock\n  rb run src/btop-rb.rbl --no-lock       bypass the instance lock\n  rb run src/btop-rb.rbl --max-refreshes=N stop after N sample refreshes\n  rb run src/btop-rb.rbl --csv           print one snapshot as CSV\n  rb run src/btop-rb.rbl --summary       append history summary\n  rb run src/btop-rb.rbl --dump-config   print the effective configuration\n  rb run src/btop-rb.rbl --version       print the version\n\nOptions accept both --flag=value and --flag value forms. A bare -- ends option\nparsing; btop-rb accepts no positional arguments, so trailing values are errors.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)\n\nHistory files are checksummed and written through a temp-file rename. The\nprevious good file is kept as FILE.bak, and a corrupt primary is quarantined\nand restored from the backup when possible."
 end
 to version_text()
     give back APP_NAME + " " + APP_VERSION
@@ -1172,7 +1202,7 @@ to config_payload(cfp_options)
     if cfp_options.ascii then
         set cfp_style to "ascii"
     end
-    give back {app: APP_NAME, version: APP_VERSION, interval: cfp_options.interval, width: cfp_options.width, page_size: cfp_options.page_size, capacity: cfp_options.capacity, ascii: cfp_options.ascii, style: cfp_style, proc_root: cfp_options.proc_root, history: cfp_options.history, no_history: cfp_options.no_history, use_lock: cfp_options.use_lock, lock_path: cfp_options.lock_path, lock_stale_age: cfp_options.lock_stale_age, max_refreshes: cfp_options.max_refreshes, format: cfp_options.format}
+    give back {app: APP_NAME, version: APP_VERSION, interval: cfp_options.interval, width: cfp_options.width, page_size: cfp_options.page_size, capacity: cfp_options.capacity, capacity_explicit: cfp_options.capacity_explicit, ascii: cfp_options.ascii, style: cfp_style, proc_root: cfp_options.proc_root, history: cfp_options.history, no_history: cfp_options.no_history, reset_history: cfp_options.reset_history, repair: cfp_options.repair, summary: cfp_options.summary, once: cfp_options.once, use_lock: cfp_options.use_lock, lock_path: cfp_options.lock_path, lock_stale_age: cfp_options.lock_stale_age, max_refreshes: cfp_options.max_refreshes, format: cfp_options.format}
 end
 to dump_config(dcf_options)
     give back json.stringify(config_payload(dcf_options))
@@ -1183,7 +1213,7 @@ to reset_history(rsh_options)
         give back {ok: yes, deleted: no, message: ""}
     end
     if is_text(rsh_options.history) is no then
-        give back {ok: yes, deleted: no, message: ""}
+        give back {ok: no, deleted: no, message: "--reset-history requires --history FILE"}
     end
     if files.exists(rsh_options.history) is no then
         BtopState.remove_file_quiet(BtopState.backup_path(rsh_options.history))
@@ -1205,8 +1235,11 @@ to repair_history(rph_options, rph_loaded)
     if is_text(rph_options.history) is no then
         give back {ok: no, restored: no, message: "--repair requires --history FILE"}
     end
-    if rph_loaded.recovered is no then
-        give back {ok: yes, restored: no, message: "primary checkpoint is valid"}
+    if files.exists(rph_options.history) is yes then
+        set rph_current to BtopState.read_checkpoint(rph_options.history)
+        if rph_current.ok is yes then
+            give back {ok: yes, restored: no, message: "primary checkpoint is valid"}
+        end
     end
     give back BtopState.restore_backup(rph_options.history)
 end
@@ -1265,18 +1298,15 @@ to run_tui(rtu_options)
         catch rtu_error
             set rtu_key to "q"
         end
-        set rtu_command to text.lowercase(text.trim(rtu_key))
         set rtu_state to apply_key(rtu_state, rtu_key, length(rtu_view.cores))
         if rtu_state.running is yes then
             if rtu_state.paused is no then
                 set rtu_view to collect_view_from(rtu_view.history, rtu_options.interval, rtu_options.proc_root)
-                if rtu_command is "r" or rtu_command is "refresh" then
-                    set rtu_refreshes to rtu_refreshes + 1
-                    BtopState.pulse_lock(rtu_options.lock_path, rtu_options.pid, rtu_options.session)
-                    if rtu_options.max_refreshes > 0 and rtu_refreshes >= rtu_options.max_refreshes then
-                        set rtu_state.running to no
-                        set rtu_state.message to "Reached refresh limit"
-                    end
+                set rtu_refreshes to rtu_refreshes + 1
+                BtopState.pulse_lock(rtu_options.lock_path, rtu_options.pid, rtu_options.session)
+                if refresh_limit_reached(rtu_refreshes, rtu_options.max_refreshes) is yes then
+                    set rtu_state.running to no
+                    set rtu_state.message to "Reached refresh limit"
                 end
             end
         end
@@ -1326,6 +1356,16 @@ to main()
                 give back nothing
             end
         end
+    end
+    set mnt_repair to repair_history(mnt_options, nothing)
+    if mnt_repair.ok is no then
+        say "Error: " + mnt_repair.message
+        if mnt_acquired is not nothing then
+            if mnt_acquired.acquired is yes then
+                BtopState.release_lock_session(mnt_options.lock_path, mnt_pid, mnt_session)
+            end
+        end
+        give back nothing
     end
     set mnt_reset to reset_history(mnt_options)
     if mnt_reset.ok is no then

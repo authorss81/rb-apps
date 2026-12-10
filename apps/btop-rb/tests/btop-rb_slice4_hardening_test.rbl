@@ -1,0 +1,95 @@
+// Btop-rb Slice 4 hardening: safe edge-case CLI/persistence behavior.
+
+test "btop slice4: once output degrades gracefully for missing proc root"
+    import btop_core
+    set options to btop_core.parse_args(["--once", "--proc-root=tests/fixtures/no-such-proc", "--no-lock", "--no-history"])
+    set output to btop_core.once_output(options)
+    expect text.contains(output, "DEGRADED") to be yes
+    expect text.contains(output, "focus cpu") to be yes
+end
+
+test "btop slice4: once json includes errors and proc_root for missing proc root"
+    import btop_core
+    set options to btop_core.parse_args(["--json", "--proc-root=tests/fixtures/no-such-proc", "--no-lock", "--no-history"])
+    set payload to json.parse(btop_core.once_output(options))
+    expect payload.degraded to be yes
+    expect payload.proc_root to be "tests/fixtures/no-such-proc"
+    expect length(payload.errors) >= 1 to be yes
+end
+
+test "btop slice4: once csv marks degraded snapshots"
+    import btop_core
+    set options to btop_core.parse_args(["--csv", "--proc-root=tests/fixtures/no-such-proc", "--no-lock", "--no-history"])
+    set output to btop_core.once_output(options)
+    expect text.contains(output, "name,cpu_percent,mem_percent,swap_percent,degraded") to be yes
+    expect text.contains(output, ",yes") to be yes
+end
+
+test "btop slice4: explicit lock colliding with backup is rejected"
+    import btop_core
+    set options to btop_core.parse_args(["--history=state.ckpt", "--lock=state.ckpt.bak"])
+    expect length(options.errors) >= 1 to be yes
+    expect text.contains(text.join(options.errors, "; "), "backup") to be yes
+end
+
+test "btop slice4: no-lock with explicit lock path keeps lock disabled"
+    import btop_core
+    set options to btop_core.parse_args(["--no-lock", "--lock=custom.lock", "--history=state.ckpt"])
+    expect options.use_lock to be no
+    expect options.lock_path to be "custom.lock"
+end
+
+test "btop slice4: empty history path is rejected"
+    import btop_core
+    set options to btop_core.parse_args(["--history="])
+    expect options.history is nothing to be yes
+    expect text.contains(text.join(options.errors, "; "), "--history must not be empty") to be yes
+end
+
+test "btop slice4: empty lock path is rejected"
+    import btop_core
+    set options to btop_core.parse_args(["--lock="])
+    expect options.lock_path is nothing to be yes
+    expect text.contains(text.join(options.errors, "; "), "--lock must not be empty") to be yes
+end
+
+test "btop slice4: save_checkpoint refuses empty path"
+    import btop_core
+    import BtopState
+    set history to btop_core.initial_history(2)
+    set saved to BtopState.save_checkpoint("", history, btop_core.parse_args(["--capacity=2"]))
+    expect saved.ok to be no
+    expect text.contains(saved.message, "no checkpoint path") to be yes
+end
+
+test "btop slice4: read_checkpoint reports missing path"
+    import BtopState
+    set loaded to BtopState.read_checkpoint("tests/fixtures/definitely-missing-btop.ckpt")
+    expect loaded.ok to be no
+    expect text.contains(loaded.message, "not found") to be yes
+end
+
+test "btop slice4: csv output escapes commas and quotes"
+    import btop_core
+    set view to {cpu_usage: 1.2, cores: [{name: "cpu,0", usage: 1.2}, {name: "cpu\"1", usage: 2.3}], memory: {used_percent: 3.4, swap_percent: 5.6}, degraded: no}
+    set csv to btop_core.render_csv(view)
+    expect text.contains(csv, "\"cpu,0\"") to be yes
+    expect text.contains(csv, "\"cpu\"\"1\"") to be yes
+end
+
+test "btop slice4: dump-config reports effective clamped values"
+    import btop_core
+    set config to json.parse(btop_core.dump_config(btop_core.parse_args(["--width=9999", "--page-size=0", "--capacity=999999", "--interval=99999", "--max-refreshes=-1"])))
+    expect config.width to be 400
+    expect config.page_size to be 1
+    expect config.capacity to be 10000
+    expect config.interval to be 3600
+    expect config.max_refreshes to be 0
+end
+
+test "btop slice4: reset-history missing file is a no-op success"
+    import btop_core
+    set result to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=tests/fixtures/nope-reset.ckpt"]))
+    expect result.ok to be yes
+    expect result.deleted to be no
+end

@@ -14,12 +14,18 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
   with optional `--summary` history statistics.
 - Durable history checkpoints written through a temp-file rename with a SHA-256
   checksum, a `FILE.bak` rollback copy, and automatic recovery when the primary
-  checkpoint is missing or corrupt. Damaged files are quarantined and pruned.
+  checkpoint is missing or corrupt. A valid backup is copied back into the
+  primary automatically, and damaged files are quarantined and pruned.
 - Stored baselines let a later run resume CPU-delta math instead of starting
   every persisted sparkline from zero.
 - Cooperative single-instance PID locking with heartbeat tracking, session
   checked release, stale-owner detection, and optional age-based takeover for a
-  live but frozen owner.
+  live but frozen owner. The interactive loop refreshes the heartbeat on every
+  sample, so a long-running monitor does not look frozen while it is active.
+- `--repair` is applied before the monitor starts: a corrupt or missing primary
+  is restored from `FILE.bak`, while a valid primary is left untouched.
+  `--reset-history` requires an explicit `--history FILE` so a mistyped flag
+  cannot silently do nothing.
 - Configurable `--proc-root` so the monitor can read a mounted or fixture proc
   tree instead of hard-coding `/proc`.
 - Defensive `/proc` parsing: corrupt counters, malformed memory fields, missing
@@ -61,8 +67,9 @@ sets the seconds between samples (fractions are allowed). `--width=N` sets the
 panel width, `--page-size=N` sets the visible per-core rows, `--capacity=N` sets
 the sparkline history length, and `--proc-root=PATH` selects the proc filesystem
 mount. Every value option accepts both `--flag=value` and `--flag value` forms.
-Invalid values are reported before the TUI starts, and sizes are clamped to safe
-bounds.
+A bare `--` ends option parsing; because btop-rb takes no positional arguments,
+any trailing value is reported as an error. Invalid values are reported before
+the TUI starts, and sizes are clamped to safe bounds.
 
 Persistence and locking flags:
 
@@ -71,12 +78,12 @@ Persistence and locking flags:
 | `--history=FILE`, `--checkpoint=FILE`, `-H FILE` | persist history in `FILE` |
 | `--persist` | use `.btop-rb.ckpt` in the current directory |
 | `--no-history` | disable persistence for this run |
-| `--reset-history` | delete the primary checkpoint and its backup |
-| `--repair` | restore a corrupt primary checkpoint from `FILE.bak` |
+| `--reset-history` | delete the primary checkpoint and its backup; requires `--history FILE` |
+| `--repair` | restore a corrupt or missing primary checkpoint from `FILE.bak` before running |
 | `--lock=FILE`, `-L FILE` | use an explicit instance lock path |
 | `--no-lock` | bypass the cooperative instance lock |
 | `--lock-stale-age=N` | reclaim a live lock whose heartbeat is older than N seconds |
-| `--max-refreshes=N` | stop the TUI after N refreshes |
+| `--max-refreshes=N` | stop the TUI after N sample refreshes |
 | `--summary` | append min/max/average history statistics |
 | `--dump-config` | print effective settings as JSON and exit |
 
@@ -123,6 +130,11 @@ edited by this app slice.
 - `tests/btop-rb_slice2_test.rbl` — deterministic checkpoint round-trip,
   corruption/backup recovery, quarantine, baseline resume, lock lifecycle, and
   one-shot persistence tests.
+- `tests/btop-rb_slice3_hardening_test.rbl` — non-text parser tolerance,
+  uneven-history summaries, self-contained `--repair` and `--reset-history`
+  paths, automatic primary restoration, schema tightening, end-of-options CLI
+  handling, option normalization, quarantine pruning, malformed-lock rejection,
+  backup rotation hygiene, and CSV escaping tests.
 - `tests/fixtures/proc` — deterministic `/proc/stat`, `/proc/meminfo`,
   `/proc/loadavg`, and `/proc/uptime` snapshots used by the collector tests.
 - `tests/fixtures/proc-partial`, `proc-corrupt`, `proc-memtotal-only`,
@@ -155,7 +167,12 @@ fixture-root collection, degraded-mode rendering, and live `/proc` collection.
 Slice 2 tests add checkpoint round-trips, checksum and trailing-data rejection,
 BOM/CRLF tolerance, backup restore, double-corruption fallback, quarantine
 pruning, baseline resume, lock blocking/stale/aged/heartbeat/error paths,
-CSV/JSON/summary output, reset/repair, and unwritable-path handling. The tests
+CSV/JSON/summary output, reset/repair, and unwritable-path handling. Slice 3
+tests add non-text and missing-input parser coverage, longest-series summary
+math, the real CLI repair/reset paths, automatic primary restore from backup,
+duplicate-core and fractional-stat schema rejection, `--` argument handling,
+repeated/alias/bounded option parsing, quarantine pruning order, malformed-lock
+rejection, backup rotation without temp-file leaks, and CSV escaping. The tests
 use fixture proc trees and temporary files and do not sleep on live data or
 assert machine-specific values.
 

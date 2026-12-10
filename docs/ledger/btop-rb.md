@@ -19,8 +19,18 @@ baseline resume, CSV/JSON/summary output, reset/repair commands, and lock
 collision checks all use existing Redblue text, record, JSON, hashing, time, and
 file APIs.
 
-Two core language semantics shaped the implementation and are recorded here for
-future slices:
+Slice 3 hardening also added no new core blockers. It makes the `--repair` and
+`--reset-history` CLI paths operate on real files before the monitor starts,
+restores a corrupt primary from a valid backup during normal recovery, updates
+the instance-lock heartbeat on every interactive sample, makes
+`--max-refreshes` count sample refreshes, rejects duplicate core names and
+fractional statistics in checkpoints, tolerates non-text parser input, handles
+`--` in argument parsing, and keeps quarantine pruning and backup rotation
+deterministic. These changes use only existing Redblue text, record, JSON,
+hashing, time, path, and file APIs.
+
+Three core language semantics shaped the implementation and are recorded here
+for future slices:
 
 1. Imported module functions may not see module functions unless the caller
    imports the module itself, so `btop_core` imports `BtopState` inside the
@@ -30,6 +40,11 @@ future slices:
    `btop_state.rbl` uses a function-specific local-name prefix. Without that,
    a nested helper such as `load_payload` could overwrite a caller's
    `write_checkpoint` text or payload mid-operation.
+3. Boolean `or`/`and` expressions may evaluate both operands before combining
+   them, so a guard such as `is_text(path) is no or text.trim(path) is ""`
+   still calls `text.trim` on a non-text value. Path and text guards in
+   `btop_state.rbl` now use separate `if` blocks; future code must not rely on
+   short-circuit evaluation to keep argument types safe.
 
 Duplicate checkpoints and lock/checkpoint path collisions are detected with
 normalized lexical paths. Canonical file identity (`lstat`, `readlink`,

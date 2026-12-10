@@ -1,0 +1,355 @@
+// Btop-rb Slice 3 hardening tests: defensive parsing, complete CLI repair and
+// reset paths, deterministic recovery, schema tightening, and lock validation.
+
+test "btop slice3: parsers tolerate missing or non-text input"
+    import btop_core
+    expect btop_core.split_words(nothing) to be []
+    expect btop_core.split_lines(nothing) to be []
+    expect btop_core.split_key_value(nothing).key to be ""
+    expect btop_core.split_key_value(nothing).value to be ""
+    expect btop_core.is_digits(nothing) to be no
+    expect btop_core.proc_root_path(nothing) to be "/proc"
+    expect btop_core.proc_root_path("") to be "/proc"
+    expect btop_core.proc_root_path("tests/fixtures/proc///") to be "tests/fixtures/proc"
+    expect btop_core.proc_root_path("/") to be "/"
+    expect btop_core.proc_file("/", "stat") to be "/stat"
+    expect btop_core.parse_meminfo(nothing).total to be 0
+    expect btop_core.parse_meminfo(nothing).used_percent to be 0
+    expect btop_core.parse_loadavg(nothing).one to be 0
+    expect btop_core.parse_loadavg(nothing).last_pid to be 0
+    expect btop_core.parse_uptime(nothing).seconds to be 0
+    expect btop_core.parse_cpu_lines(nothing).aggregate.total to be 0
+    expect btop_core.parse_cpu_lines(nothing).cores to be []
+end
+
+test "btop slice3: history summary covers uneven series and bad samples"
+    import BtopState
+    set uneven_summary to BtopState.history_summary({cpu: [10, "20", "bad"], mem: [30], swap: [5, 10, 15, 20]})
+    expect uneven_summary.samples to be 4
+    expect uneven_summary.cpu_min to be 0
+    expect uneven_summary.cpu_max to be 20
+    expect uneven_summary.cpu_avg to be 7.5
+    expect uneven_summary.mem_min to be 0
+    expect uneven_summary.mem_max to be 30
+    expect uneven_summary.mem_avg to be 7.5
+    expect uneven_summary.swap_min to be 5
+    expect uneven_summary.swap_max to be 20
+    expect uneven_summary.swap_avg to be 12.5
+    expect BtopState.history_summary({cpu: [], mem: [4], swap: []}).samples to be 1
+    expect BtopState.history_summary({cpu: [1], mem: "bad", swap: nothing}).samples to be 1
+end
+
+test "btop slice3: repair command restores a corrupt primary from backup"
+    import btop_core
+    import BtopState
+    for each rp_name in path.list("tests/fixtures")
+        if text.starts_with(rp_name, "tmp-btop-s3-repair") then
+            files.delete("tests/fixtures/" + rp_name)
+        end
+    end
+    set rp_path to "tests/fixtures/tmp-btop-s3-repair.ckpt"
+    set rp_options to btop_core.parse_args(["--capacity=3", "--history=" + rp_path, "--interval=0"])
+    set rp_first to btop_core.initial_history(3)
+    set rp_first to btop_core.update_history(rp_first, 10, 20, 30, [])
+    expect BtopState.save_checkpoint(rp_path, rp_first, rp_options).ok to be yes
+    set rp_second to btop_core.update_history(rp_first, 11, 21, 31, [])
+    expect BtopState.save_checkpoint(rp_path, rp_second, rp_options).ok to be yes
+    files.write(rp_path, "corrupt\n")
+    set rp_repair to btop_core.repair_history(btop_core.parse_args(["--history=" + rp_path, "--repair"]), nothing)
+    expect rp_repair.ok to be yes
+    expect rp_repair.restored to be yes
+    set rp_loaded to BtopState.read_checkpoint(rp_path)
+    expect rp_loaded.ok to be yes
+    expect rp_loaded.history.cpu to be [10]
+    set rp_again to btop_core.repair_history(btop_core.parse_args(["--history=" + rp_path, "--repair"]), nothing)
+    expect rp_again.ok to be yes
+    expect rp_again.restored to be no
+    expect text.contains(rp_again.message, "valid") to be yes
+    set rp_missing_path to btop_core.repair_history(btop_core.parse_args(["--repair"]), nothing)
+    expect rp_missing_path.ok to be no
+    expect text.contains(rp_missing_path.message, "requires --history") to be yes
+    set rp_no_flag to btop_core.repair_history(btop_core.parse_args(["--history=" + rp_path]), nothing)
+    expect rp_no_flag.ok to be yes
+    expect rp_no_flag.restored to be no
+    for each rp_name in path.list("tests/fixtures")
+        if text.starts_with(rp_name, "tmp-btop-s3-repair") then
+            files.delete("tests/fixtures/" + rp_name)
+        end
+    end
+end
+
+test "btop slice3: reset requires a history path and removes the backup"
+    import btop_core
+    import BtopState
+    for each rs_name in path.list("tests/fixtures")
+        if text.starts_with(rs_name, "tmp-btop-s3-reset") then
+            files.delete("tests/fixtures/" + rs_name)
+        end
+    end
+    set rs_path to "tests/fixtures/tmp-btop-s3-reset.ckpt"
+    set rs_no_history to btop_core.reset_history(btop_core.parse_args(["--reset-history"]))
+    expect rs_no_history.ok to be no
+    expect rs_no_history.deleted to be no
+    expect text.contains(rs_no_history.message, "requires --history") to be yes
+    set rs_absent to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=" + rs_path]))
+    expect rs_absent.ok to be yes
+    expect rs_absent.deleted to be no
+    set rs_options to btop_core.parse_args(["--capacity=3", "--history=" + rs_path, "--interval=0"])
+    set rs_first to btop_core.initial_history(3)
+    set rs_first to btop_core.update_history(rs_first, 10, 20, 30, [])
+    expect BtopState.save_checkpoint(rs_path, rs_first, rs_options).ok to be yes
+    set rs_second to btop_core.update_history(rs_first, 11, 21, 31, [])
+    expect BtopState.save_checkpoint(rs_path, rs_second, rs_options).ok to be yes
+    expect files.exists(rs_path + ".bak") to be yes
+    set rs_reset to btop_core.reset_history(btop_core.parse_args(["--reset-history", "--history=" + rs_path]))
+    expect rs_reset.ok to be yes
+    expect rs_reset.deleted to be yes
+    expect files.exists(rs_path) to be no
+    expect files.exists(rs_path + ".bak") to be no
+    for each rs_name in path.list("tests/fixtures")
+        if text.starts_with(rs_name, "tmp-btop-s3-reset") then
+            files.delete("tests/fixtures/" + rs_name)
+        end
+    end
+end
+
+test "btop slice3: recovery restores a corrupt primary from its backup"
+    import btop_core
+    import BtopState
+    for each rr_name in path.list("tests/fixtures")
+        if text.starts_with(rr_name, "tmp-btop-s3-restore") then
+            files.delete("tests/fixtures/" + rr_name)
+        end
+    end
+    set rr_path to "tests/fixtures/tmp-btop-s3-restore.ckpt"
+    set rr_options to btop_core.parse_args(["--capacity=3", "--history=" + rr_path, "--interval=0"])
+    set rr_first to btop_core.initial_history(3)
+    set rr_first to btop_core.update_history(rr_first, 10, 20, 30, [])
+    expect BtopState.save_checkpoint(rr_path, rr_first, rr_options).ok to be yes
+    set rr_second to btop_core.update_history(rr_first, 11, 21, 31, [])
+    expect BtopState.save_checkpoint(rr_path, rr_second, rr_options).ok to be yes
+    files.write(rr_path, "corrupt\n")
+    set rr_loaded to BtopState.load_or_recover_checkpoint(rr_path, 3)
+    expect rr_loaded.ok to be yes
+    expect rr_loaded.recovered to be yes
+    expect rr_loaded.backup_used to be yes
+    expect rr_loaded.history.cpu to be [10]
+    expect files.exists(rr_path) to be yes
+    set rr_reread to BtopState.read_checkpoint(rr_path)
+    expect rr_reread.ok to be yes
+    expect rr_reread.history.cpu to be [10]
+    for each rr_name in path.list("tests/fixtures")
+        if text.starts_with(rr_name, "tmp-btop-s3-restore") then
+            files.delete("tests/fixtures/" + rr_name)
+        end
+    end
+end
+
+test "btop slice3: checkpoint schema rejects duplicate cores and fractional stats"
+    import btop_core
+    import BtopState
+    set sc_history to btop_core.initial_history(4)
+    set sc_history to btop_core.update_history(sc_history, 25, 50, 5, [{name: "cpu0", usage: 25}])
+    set sc_options to btop_core.parse_args(["--capacity=4", "--interval=0", "--width=60", "--page-size=4"])
+    set sc_payload to BtopState.checkpoint_payload(sc_history, sc_options)
+    expect BtopState.checkpoint_valid(sc_payload) to be yes
+    set sc_duplicate to BtopState.checkpoint_payload(sc_history, sc_options)
+    set sc_duplicate_payload to sc_duplicate.payload
+    set sc_duplicate_payload.cores to [{name: "cpu0", values: [1]}, {name: "cpu0", values: [2]}]
+    set sc_duplicate.payload to sc_duplicate_payload
+    expect BtopState.checkpoint_valid(sc_duplicate) to be no
+    set sc_fractional to BtopState.checkpoint_payload(sc_history, sc_options)
+    set sc_fractional_payload to sc_fractional.payload
+    set sc_fractional_stats to sc_fractional_payload.stats
+    set sc_fractional_stats.saves to 1.5
+    set sc_fractional_payload.stats to sc_fractional_stats
+    set sc_fractional.payload to sc_fractional_payload
+    expect BtopState.checkpoint_valid(sc_fractional) to be no
+    set sc_overlong to BtopState.checkpoint_payload(sc_history, sc_options)
+    set sc_overlong_payload to sc_overlong.payload
+    set sc_overlong_payload.cpu to [1, 2, 3, 4, 5]
+    set sc_overlong.payload to sc_overlong_payload
+    expect BtopState.checkpoint_valid(sc_overlong) to be no
+end
+
+test "btop slice3: CLI accepts -- and rejects trailing positional arguments"
+    import btop_core
+    set eo_clean to btop_core.parse_args(["--once", "--"])
+    expect length(eo_clean.errors) to be 0
+    expect eo_clean.once to be yes
+    set eo_trailing to btop_core.parse_args(["--once", "--", "extra", "--json"])
+    expect length(eo_trailing.errors) >= 1 to be yes
+    expect text.contains(text.join(eo_trailing.errors, "; "), "unexpected argument: extra") to be yes
+    expect text.contains(text.join(eo_trailing.errors, "; "), "unexpected argument: --json") to be yes
+    expect eo_trailing.json to be no
+    expect eo_trailing.once to be yes
+    set eo_single to btop_core.parse_args(["--", "--json"])
+    expect eo_single.json to be no
+    expect length(eo_single.errors) to be 1
+end
+
+test "btop slice3: CLI normalization handles repeats aliases and bounds"
+    import btop_core
+    set nr_repeat to btop_core.parse_args(["--history=a.ckpt", "--history=b.ckpt", "--width=60", "--width=88"])
+    expect nr_repeat.history to be "b.ckpt"
+    expect nr_repeat.lock_path to be "b.ckpt.lock"
+    expect nr_repeat.width to be 88
+    set nr_upper to btop_core.parse_args(["--format=JSON"])
+    expect nr_upper.format to be "json"
+    expect nr_upper.json to be yes
+    expect nr_upper.once to be yes
+    set nr_text to btop_core.parse_args(["--format=text"])
+    expect nr_text.format to be "text"
+    expect nr_text.once to be yes
+    set nr_csv to btop_core.parse_args(["-f", "csv"])
+    expect nr_csv.format to be "csv"
+    expect nr_csv.once to be yes
+    set nr_checkpoint to btop_core.parse_args(["--checkpoint=a.ckpt"])
+    expect nr_checkpoint.history to be "a.ckpt"
+    expect nr_checkpoint.lock_path to be "a.ckpt.lock"
+    set nr_short to btop_core.parse_args(["-H", "c.ckpt", "-L", "custom.lock", "-w", "77", "-i", "0.25"])
+    expect nr_short.history to be "c.ckpt"
+    expect nr_short.lock_path to be "custom.lock"
+    expect nr_short.width to be 77
+    expect nr_short.interval to be 0.25
+    set nr_spaced to btop_core.parse_args(["--lock-stale-age", "30", "--max-refreshes", "2"])
+    expect nr_spaced.lock_stale_age to be 30
+    expect nr_spaced.max_refreshes to be 2
+    set nr_bounds to btop_core.parse_args(["--width=19.9", "--page-size=9999", "--capacity=0", "--interval=-5", "--max-refreshes=-2"])
+    expect nr_bounds.width to be 20
+    expect nr_bounds.page_size to be 500
+    expect nr_bounds.capacity to be 1
+    expect nr_bounds.interval to be 0
+    expect nr_bounds.max_refreshes to be 0
+    set nr_bad to btop_core.parse_args(["--interval=1e3", "--width=nan", "--capacity=1.2.3"])
+    expect length(nr_bad.errors) >= 3 to be yes
+end
+
+test "btop slice3: dump_config includes repair reset summary and once"
+    import btop_core
+    set dc_options to btop_core.parse_args(["--repair", "--reset-history", "--summary", "--dump-config", "--history=state.ckpt", "--capacity=7"])
+    set dc_config to json.parse(btop_core.dump_config(dc_options))
+    expect dc_config.repair to be yes
+    expect dc_config.reset_history to be yes
+    expect dc_config.summary to be yes
+    expect dc_config.once to be yes
+    expect dc_config.capacity_explicit to be yes
+    expect dc_config.capacity to be 7
+    expect dc_config.history to be "state.ckpt"
+    expect dc_config.lock_path to be "state.ckpt.lock"
+end
+
+test "btop slice3: quarantine pruning keeps the newest entries"
+    import BtopState
+    for each qp_name in path.list("tests/fixtures")
+        if text.starts_with(qp_name, "tmp-btop-s3-prune") then
+            files.delete("tests/fixtures/" + qp_name)
+        end
+    end
+    set qp_path to "tests/fixtures/tmp-btop-s3-prune.ckpt"
+    for each qp_epoch in [100, 200, 300, 400]
+        files.write(qp_path + ".corrupt." + to_text(qp_epoch), "quarantine\n")
+    end
+    files.write("tests/fixtures/tmp-btop-s3-other.ckpt.corrupt.999", "unrelated\n")
+    set qp_pruned to BtopState.prune_quarantine(qp_path, 2)
+    expect qp_pruned.ok to be yes
+    expect qp_pruned.removed to be 2
+    expect files.exists(qp_path + ".corrupt.100") to be no
+    expect files.exists(qp_path + ".corrupt.200") to be no
+    expect files.exists(qp_path + ".corrupt.300") to be yes
+    expect files.exists(qp_path + ".corrupt.400") to be yes
+    expect files.exists("tests/fixtures/tmp-btop-s3-other.ckpt.corrupt.999") to be yes
+    set qp_all to BtopState.prune_quarantine(qp_path, 0)
+    expect qp_all.removed to be 2
+    expect files.exists(qp_path + ".corrupt.300") to be no
+    expect BtopState.prune_quarantine(nothing, 2).ok to be no
+    for each qp_name in path.list("tests/fixtures")
+        if text.starts_with(qp_name, "tmp-btop-s3-prune") or text.starts_with(qp_name, "tmp-btop-s3-other") then
+            files.delete("tests/fixtures/" + qp_name)
+        end
+    end
+end
+
+test "btop slice3: lock validation rejects malformed owners and write failures"
+    import BtopState
+    set lv_path to "tests/fixtures/tmp-btop-s3-lock.lock"
+    set lv_root to "tests/fixtures/fake-proc"
+    BtopState.remove_file_quiet(lv_path)
+    files.write(lv_path, json.stringify({pid: 11111, session: "s", app: "other"}) + "\n")
+    expect BtopState.read_lock(lv_path).ok to be no
+    expect BtopState.lock_stale(lv_path, lv_root) to be yes
+    set lv_acquired to BtopState.acquire_lock(lv_path, 4245, "mine", lv_root)
+    expect lv_acquired.ok to be yes
+    expect lv_acquired.stale to be yes
+    BtopState.remove_file_quiet(lv_path)
+    files.write(lv_path, json.stringify({pid: 0, session: "s"}) + "\n")
+    expect BtopState.read_lock(lv_path).ok to be no
+    files.write(lv_path, json.stringify({pid: 11111, session: ""}) + "\n")
+    expect BtopState.read_lock(lv_path).ok to be no
+    files.write(lv_path, json.stringify({pid: 11111, session: "s", beats: -1}) + "\n")
+    expect BtopState.read_lock(lv_path).ok to be no
+    BtopState.remove_file_quiet(lv_path)
+    set lv_unwritable to BtopState.acquire_lock("tests/fixtures/no-such-s3-dir/x.lock", 4245, "mine", lv_root)
+    expect lv_unwritable.ok to be no
+    expect text.contains(lv_unwritable.message, "cannot write lock") to be yes
+    set lv_release to BtopState.release_lock_session(lv_path, 4245, "mine")
+    expect lv_release.ok to be yes
+    expect lv_release.released to be no
+    expect BtopState.heartbeat_lock(lv_path, 4245, "mine").ok to be no
+    BtopState.remove_file_quiet(lv_path)
+end
+
+test "btop slice3: checkpoint writes rotate backups and leave no temp files"
+    import btop_core
+    import BtopState
+    for each cw_name in path.list("tests/fixtures")
+        if text.starts_with(cw_name, "tmp-btop-s3-write") then
+            files.delete("tests/fixtures/" + cw_name)
+        end
+    end
+    set cw_path to "tests/fixtures/tmp-btop-s3-write.ckpt"
+    set cw_options to btop_core.parse_args(["--capacity=3", "--history=" + cw_path, "--interval=0"])
+    set cw_first to btop_core.initial_history(3)
+    set cw_first to btop_core.update_history(cw_first, 10, 20, 30, [])
+    set cw_first_saved to BtopState.save_checkpoint(cw_path, cw_first, cw_options)
+    expect cw_first_saved.ok to be yes
+    set cw_second to btop_core.update_history(cw_first_saved.history, 11, 21, 31, [])
+    set cw_second_saved to BtopState.save_checkpoint(cw_path, cw_second, cw_options)
+    expect cw_second_saved.ok to be yes
+    set cw_backup_before to files.read(cw_path + ".bak")
+    files.write(cw_path, "corrupt\n")
+    set cw_third to btop_core.update_history(cw_second_saved.history, 12, 22, 32, [])
+    set cw_saved to BtopState.save_checkpoint(cw_path, cw_third, cw_options)
+    expect cw_saved.ok to be yes
+    expect cw_saved.history.saves to be 3
+    expect BtopState.read_checkpoint(cw_path).ok to be yes
+    expect files.read(cw_path + ".bak") to be cw_backup_before
+    set cw_temps to 0
+    for each cw_name in path.list("tests/fixtures")
+        if text.starts_with(cw_name, "tmp-btop-s3-write.ckpt.tmp.") then
+            set cw_temps to cw_temps + 1
+        end
+    end
+    expect cw_temps to be 0
+    for each cw_name in path.list("tests/fixtures")
+        if text.starts_with(cw_name, "tmp-btop-s3-write") then
+            files.delete("tests/fixtures/" + cw_name)
+        end
+    end
+end
+
+test "btop slice3: csv escaping and degraded summary stay machine-readable"
+    import btop_core
+    expect btop_core.csv_escape("plain") to be "plain"
+    expect btop_core.csv_escape("a,b") to be "\"a,b\""
+    expect btop_core.csv_escape("a\"b") to be "\"a\"\"b\""
+    expect btop_core.csv_escape("a\nb") to be "\"a\nb\""
+    set cs_options to btop_core.parse_args(["--csv", "--interval=0", "--proc-root=tests/fixtures/proc-corrupt", "--no-history", "--summary"])
+    set cs_output to btop_core.once_output(cs_options)
+    expect text.contains(cs_output, "name,cpu_percent,mem_percent,swap_percent,degraded") to be yes
+    expect text.contains(cs_output, "# summary ") to be yes
+    set cs_marker to text.index_of(cs_output, "# summary ")
+    set cs_summary_text to text.slice(cs_output, cs_marker + 10, length(cs_output) - cs_marker - 10)
+    set cs_summary to json.parse(text.trim(cs_summary_text))
+    expect cs_summary.samples >= 1 to be yes
+end

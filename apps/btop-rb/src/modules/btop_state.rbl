@@ -325,6 +325,7 @@ module BtopState
         if is_list(cores_valid_cores) is no then
             give back no
         end
+        set cores_valid_seen to []
         for each cores_valid_core in cores_valid_cores
             if is_record(cores_valid_core) is no then
                 give back no
@@ -333,6 +334,12 @@ module BtopState
             if text.trim(cores_valid_name) is "" then
                 give back no
             end
+            for each cores_valid_known in cores_valid_seen
+                if cores_valid_known is cores_valid_name then
+                    give back no
+                end
+            end
+            set cores_valid_seen to push(cores_valid_seen, cores_valid_name)
             set cores_valid_values to field(cores_valid_core, "values", nothing)
             if values_valid(cores_valid_values) is no then
                 give back no
@@ -405,6 +412,9 @@ module BtopState
             set stats_valid_value to field(stats_valid_stats, stats_valid_name, nothing)
             if stats_valid_value is not nothing then
                 if is_number(stats_valid_value) is no then
+                    give back no
+                end
+                if math.floor(stats_valid_value) is not stats_valid_value then
                     give back no
                 end
                 if stats_valid_value < 0 then
@@ -624,6 +634,12 @@ module BtopState
             set history_summary_swap to []
         end
         set history_summary_count to length(history_summary_cpu)
+        if length(history_summary_mem) > history_summary_count then
+            set history_summary_count to length(history_summary_mem)
+        end
+        if length(history_summary_swap) > history_summary_count then
+            set history_summary_count to length(history_summary_swap)
+        end
         if history_summary_count is 0 then
             give back history_summary_summary
         end
@@ -638,7 +654,10 @@ module BtopState
         set history_summary_swap_sum to 0
         set history_summary_index to 0
         while history_summary_index < history_summary_count
-            set history_summary_cpu_value to number_or_value(history_summary_cpu[history_summary_index], 0)
+            set history_summary_cpu_value to 0
+            if history_summary_index < length(history_summary_cpu) then
+                set history_summary_cpu_value to number_or_value(history_summary_cpu[history_summary_index], 0)
+            end
             set history_summary_mem_value to 0
             if history_summary_index < length(history_summary_mem) then
                 set history_summary_mem_value to number_or_value(history_summary_mem[history_summary_index], 0)
@@ -685,7 +704,10 @@ module BtopState
     // ---- Checkpoint IO and recovery --------------------------------------
 
     to backup_checkpoint(backup_checkpoint_path)
-        if is_text(backup_checkpoint_path) is no or text.trim(backup_checkpoint_path) is "" then
+        if is_text(backup_checkpoint_path) is no then
+            give back {ok: no, message: "no checkpoint path given"}
+        end
+        if text.trim(backup_checkpoint_path) is "" then
             give back {ok: no, message: "no checkpoint path given"}
         end
         if files.exists(backup_checkpoint_path) is no then
@@ -729,7 +751,10 @@ module BtopState
     end
 
     to write_checkpoint(write_checkpoint_path, write_checkpoint_payload)
-        if is_text(write_checkpoint_path) is no or text.trim(write_checkpoint_path) is "" then
+        if is_text(write_checkpoint_path) is no then
+            give back {ok: no, message: "no checkpoint path given"}
+        end
+        if text.trim(write_checkpoint_path) is "" then
             give back {ok: no, message: "no checkpoint path given"}
         end
         set write_checkpoint_text to format_checkpoint(write_checkpoint_payload)
@@ -770,7 +795,10 @@ module BtopState
     end
 
     to save_checkpoint(save_checkpoint_path, save_checkpoint_history, save_checkpoint_options)
-        if is_text(save_checkpoint_path) is no or text.trim(save_checkpoint_path) is "" then
+        if is_text(save_checkpoint_path) is no then
+            give back {ok: no, history: save_checkpoint_history, message: "no checkpoint path given"}
+        end
+        if text.trim(save_checkpoint_path) is "" then
             give back {ok: no, history: save_checkpoint_history, message: "no checkpoint path given"}
         end
         set save_checkpoint_payload to checkpoint_payload(save_checkpoint_history, save_checkpoint_options)
@@ -791,7 +819,10 @@ module BtopState
     end
 
     to read_checkpoint(read_checkpoint_path)
-        if is_text(read_checkpoint_path) is no or text.trim(read_checkpoint_path) is "" then
+        if is_text(read_checkpoint_path) is no then
+            give back {ok: no, payload: nothing, history: nothing, message: "no checkpoint path given"}
+        end
+        if text.trim(read_checkpoint_path) is "" then
             give back {ok: no, payload: nothing, history: nothing, message: "no checkpoint path given"}
         end
         if files.exists(read_checkpoint_path) is no then
@@ -835,7 +866,10 @@ module BtopState
     end
 
     to quarantine_checkpoint(quarantine_checkpoint_path)
-        if is_text(quarantine_checkpoint_path) is no or text.trim(quarantine_checkpoint_path) is "" then
+        if is_text(quarantine_checkpoint_path) is no then
+            give back ""
+        end
+        if text.trim(quarantine_checkpoint_path) is "" then
             give back ""
         end
         if files.exists(quarantine_checkpoint_path) is no then
@@ -864,7 +898,10 @@ module BtopState
     end
 
     to prune_quarantine(prune_quarantine_path, prune_quarantine_keep)
-        if is_text(prune_quarantine_path) is no or text.trim(prune_quarantine_path) is "" then
+        if is_text(prune_quarantine_path) is no then
+            give back {ok: no, removed: 0, message: "no checkpoint path given"}
+        end
+        if text.trim(prune_quarantine_path) is "" then
             give back {ok: no, removed: 0, message: "no checkpoint path given"}
         end
         set prune_quarantine_keep_count to math.floor(clamp_value(number_or_value(prune_quarantine_keep, 0), 0, MAX_HISTORY_CAPACITY))
@@ -918,7 +955,10 @@ module BtopState
     end
 
     to restore_backup(restore_backup_path)
-        if is_text(restore_backup_path) is no or text.trim(restore_backup_path) is "" then
+        if is_text(restore_backup_path) is no then
+            give back {ok: no, restored: no, quarantined: "", message: "no checkpoint path given"}
+        end
+        if text.trim(restore_backup_path) is "" then
             give back {ok: no, restored: no, quarantined: "", message: "no checkpoint path given"}
         end
         set restore_backup_backup_path to restore_backup_path + BACKUP_SUFFIX
@@ -961,7 +1001,10 @@ module BtopState
     to load_or_recover_checkpoint(load_or_recover_checkpoint_path, load_or_recover_checkpoint_capacity)
         set load_or_recover_checkpoint_fresh_capacity to clamp_value(math.floor(number_or_value(load_or_recover_checkpoint_capacity, MIN_HISTORY_CAPACITY)), MIN_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY)
         set load_or_recover_checkpoint_fresh to {capacity: load_or_recover_checkpoint_fresh_capacity, cpu: [], mem: [], swap: [], cores: [], baseline: nothing, session: "", started_at: "", saves: 0, errors: 0, loads: 0, corruptions: 0}
-        if is_text(load_or_recover_checkpoint_path) is no or text.trim(load_or_recover_checkpoint_path) is "" then
+        if is_text(load_or_recover_checkpoint_path) is no then
+            give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, message: "no checkpoint path given"}
+        end
+        if text.trim(load_or_recover_checkpoint_path) is "" then
             give back {ok: no, history: load_or_recover_checkpoint_fresh, recovered: no, fresh: yes, backup: "", backup_used: no, message: "no checkpoint path given"}
         end
         if files.exists(load_or_recover_checkpoint_path) is no then
@@ -989,6 +1032,7 @@ module BtopState
         set load_or_recover_checkpoint_backup to quarantine_checkpoint(load_or_recover_checkpoint_path)
         prune_quarantine(load_or_recover_checkpoint_path, QUARANTINE_KEEP)
         if load_or_recover_checkpoint_backup_loaded.ok is yes then
+            recover_missing_primary(load_or_recover_checkpoint_path, load_or_recover_checkpoint_backup_path)
             set load_or_recover_checkpoint_restored to load_or_recover_checkpoint_backup_loaded.history
             set load_or_recover_checkpoint_restored.corruptions to load_or_recover_checkpoint_restored.corruptions + 1
             give back {ok: yes, history: load_or_recover_checkpoint_restored, recovered: yes, fresh: no, backup: load_or_recover_checkpoint_backup, backup_used: yes, message: load_or_recover_checkpoint_loaded.message}
@@ -1096,7 +1140,10 @@ module BtopState
     end
 
     to acquire_lock_internal(acquire_lock_internal_path, acquire_lock_internal_pid, acquire_lock_internal_session, acquire_lock_internal_root, acquire_lock_internal_max_age)
-        if is_text(acquire_lock_internal_path) is no or text.trim(acquire_lock_internal_path) is "" then
+        if is_text(acquire_lock_internal_path) is no then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
+        end
+        if text.trim(acquire_lock_internal_path) is "" then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
         end
         set acquire_lock_internal_stale to no
@@ -1181,7 +1228,10 @@ module BtopState
     end
 
     to release_lock_session(release_lock_session_path, release_lock_session_pid, release_lock_session_session)
-        if is_text(release_lock_session_path) is no or text.trim(release_lock_session_path) is "" then
+        if is_text(release_lock_session_path) is no then
+            give back {ok: no, released: no, message: "no lock path given"}
+        end
+        if text.trim(release_lock_session_path) is "" then
             give back {ok: no, released: no, message: "no lock path given"}
         end
         if files.exists(release_lock_session_path) is no then
@@ -1205,10 +1255,16 @@ module BtopState
     end
 
     to pulse_lock(pulse_lock_path, pulse_lock_pid, pulse_lock_session)
-        if is_text(pulse_lock_path) is no or text.trim(pulse_lock_path) is "" then
+        if is_text(pulse_lock_path) is no then
             give back nothing
         end
-        if is_text(pulse_lock_session) is no or pulse_lock_session is "" then
+        if text.trim(pulse_lock_path) is "" then
+            give back nothing
+        end
+        if is_text(pulse_lock_session) is no then
+            give back nothing
+        end
+        if pulse_lock_session is "" then
             give back nothing
         end
         heartbeat_lock(pulse_lock_path, pulse_lock_pid, pulse_lock_session)
