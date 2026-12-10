@@ -1124,6 +1124,14 @@ module Bandwhich
                 set rsc_lines to push(rsc_lines, "Retained short-lived connections: " + to_text(rsc_retained))
             end
         end
+        if rsc_state.show_history is yes then
+            set rsc_history_count to 0
+            set rsc_history_rows to rsc_report.history_connections
+            if rsc_history_rows is not nothing then
+                set rsc_history_count to length(rsc_history_rows)
+            end
+            set rsc_lines to push(rsc_lines, "history shown: " + to_text(rsc_history_count) + " retained connections")
+        end
         set rsc_capture to rsc_report.capture
         if rsc_capture is not nothing then
             if rsc_capture.permission_denied is yes then
