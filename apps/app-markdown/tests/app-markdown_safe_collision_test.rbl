@@ -1,0 +1,166 @@
+// app-markdown Slice 2 hardening: safe rendering and output collisions.
+//
+// Safe mode is opt-in and neutralises raw HTML plus non-web link schemes while
+// leaving ordinary Markdown rendering unchanged. Builds reject two sources
+// that would overwrite the same output instead of silently losing a page.
+test "safe mode escapes raw html and neutralises dangerous urls"
+    import AppMarkdown
+    set ss_source to join(["<script>alert(1)</script>", "", "[x](javascript:alert(1)) [ok](https://e.test/a?b=c:d) ![i](data:image/png;base64,AA) ![rel](img.png)", "", "a <span class=\"x\">b</span> c", "", "<!-- comment -->"], "\n") + "\n"
+    set ss_safe to AppMarkdown.render_safe(ss_source)
+    expect contains(ss_safe, "<script>") to be no
+    expect contains(ss_safe, "&lt;script&gt;") to be yes
+    expect contains(ss_safe, "href=\"#\"") to be yes
+    expect contains(ss_safe, "href=\"https://e.test/a?b=c:d\"") to be yes
+    expect contains(ss_safe, "src=\"#\"") to be yes
+    expect contains(ss_safe, "src=\"img.png\"") to be yes
+    expect contains(ss_safe, "&lt;span") to be yes
+    expect contains(ss_safe, "<span") to be no
+    expect contains(ss_safe, "&lt;!--") to be yes
+    set ss_raw to AppMarkdown.render(ss_source)
+    expect contains(ss_raw, "<script>alert(1)</script>") to be yes
+    expect contains(ss_raw, "href=\"javascript:alert(1)\"") to be yes
+    expect contains(ss_raw, "<span class=\"x\">b</span>") to be yes
+    expect AppMarkdown.render_safe("[a](http://x)") to be "<p><a href=\"http://x\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](HTTPS://x)") to be "<p><a href=\"HTTPS://x\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](mailto:me@x.test)") to be "<p><a href=\"mailto:me@x.test\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](/relative)") to be "<p><a href=\"/relative\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](#fragment)") to be "<p><a href=\"#fragment\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](?q=1)") to be "<p><a href=\"?q=1\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](JaVaScRiPt:alert(1))") to be "<p><a href=\"#\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](vbscript:x)") to be "<p><a href=\"#\">a</a></p>"
+    expect AppMarkdown.render_safe("[a](file:///etc/passwd)") to be "<p><a href=\"#\">a</a></p>"
+    expect AppMarkdown.render_safe("![a](data:text/html,x)") to be "<p><img src=\"#\" alt=\"a\" /></p>"
+end
+
+test "safe document cli and build keep metadata and rebuild on mode change"
+    import AppMarkdown
+    set sf_source to "tests/fixtures/safe-source"
+    set sf_output to "tests/fixtures/safe-output"
+    set sf_doc to sf_source + "/page.md"
+    set sf_out to sf_output + "/page.html"
+    set sf_cache to sf_output + "/.safe-cache.json"
+    for each sf_candidate in [sf_doc, sf_out, sf_cache, sf_cache + ".bak", sf_cache + ".corrupt", sf_cache + ".lock"]
+        if files.exists(sf_candidate) then
+            files.delete(sf_candidate)
+        end
+    end
+    files.write(sf_doc, "# Safe\n\n<div>raw</div>\n\n[x](javascript:alert(1))\n")
+    set sf_document to AppMarkdown.render_document(files.read(sf_doc), {safe: yes, title: "Safe", toc: yes})
+    expect starts_with(sf_document, "<!DOCTYPE html>") to be yes
+    expect contains(sf_document, "<h1 id=\"safe\">Safe</h1>") to be yes
+    expect contains(sf_document, "&lt;div&gt;raw&lt;/div&gt;") to be yes
+    expect contains(sf_document, "<div>raw</div>") to be no
+    expect contains(sf_document, "href=\"#\"") to be yes
+    set sf_cli_safe to AppMarkdown.run_command(["render", sf_doc, "--safe"])
+    expect sf_cli_safe.ok to be yes
+    expect contains(sf_cli_safe.output, "&lt;div&gt;raw&lt;/div&gt;") to be yes
+    expect contains(sf_cli_safe.output, "href=\"#\"") to be yes
+    set sf_cli_raw to AppMarkdown.run_command(["render", sf_doc, "--unsafe"])
+    expect sf_cli_raw.ok to be yes
+    expect contains(sf_cli_raw.output, "<div>raw</div>") to be yes
+    expect contains(sf_cli_raw.output, "href=\"javascript:alert(1)\"") to be yes
+    set sf_build to AppMarkdown.run_command(["build", "--source=" + sf_source, "--output=" + sf_output, "--cache-file=" + sf_cache, "--safe", "--no-lock"])
+    expect sf_build.ok to be yes
+    expect contains(sf_build.output, "Built 1") to be yes
+    set sf_html to files.read(sf_out)
+    expect contains(sf_html, "&lt;div&gt;raw&lt;/div&gt;") to be yes
+    expect contains(sf_html, "<div>raw</div>") to be no
+    expect contains(sf_html, "href=\"#\"") to be yes
+    set sf_again to AppMarkdown.run_command(["build", "--source=" + sf_source, "--output=" + sf_output, "--cache-file=" + sf_cache, "--safe", "--no-lock"])
+    expect sf_again.ok to be yes
+    expect contains(sf_again.output, "Built 0") to be yes
+    expect contains(sf_again.output, "skipped 1") to be yes
+    set sf_rebuild to AppMarkdown.run_command(["build", "--source=" + sf_source, "--output=" + sf_output, "--cache-file=" + sf_cache, "--unsafe", "--no-lock"])
+    expect sf_rebuild.ok to be yes
+    expect contains(sf_rebuild.output, "Built 1") to be yes
+    set sf_raw_html to files.read(sf_out)
+    expect contains(sf_raw_html, "<div>raw</div>") to be yes
+    expect contains(sf_raw_html, "href=\"javascript:alert(1)\"") to be yes
+    for each sf_candidate in [sf_doc, sf_out, sf_cache, sf_cache + ".bak", sf_cache + ".corrupt", sf_cache + ".lock"]
+        if files.exists(sf_candidate) then
+            files.delete(sf_candidate)
+        end
+    end
+end
+
+test "build refuses colliding outputs strictly and keeps the first source leniently"
+    import AppMarkdown
+    set cc_source to "tests/fixtures/collision-source"
+    set cc_output to "tests/fixtures/collision-output"
+    set cc_md to cc_source + "/dup.md"
+    set cc_markdown to cc_source + "/dup.markdown"
+    set cc_out to cc_output + "/dup.html"
+    for each cc_candidate in [cc_md, cc_markdown, cc_out]
+        if files.exists(cc_candidate) then
+            files.delete(cc_candidate)
+        end
+    end
+    files.write(cc_md, "# MD\n")
+    files.write(cc_markdown, "# Markdown\n")
+    set cc_strict to AppMarkdown.build({source: cc_source, output: cc_output, cache: no, lenient: no})
+    expect cc_strict.ok to be no
+    expect contains(cc_strict.message, "Output collision") to be yes
+    expect contains(cc_strict.message, "dup.html") to be yes
+    expect files.exists(cc_out) to be no
+    set cc_lenient to AppMarkdown.build({source: cc_source, output: cc_output, cache: no, lenient: yes})
+    expect cc_lenient.ok to be yes
+    expect cc_lenient.built to be 1
+    expect length(cc_lenient.errors) to be 1
+    expect contains(cc_lenient.errors[0], "output collision") to be yes
+    expect files.exists(cc_out) to be yes
+    expect files.read(cc_out) to be "<h1>Markdown</h1>"
+    for each cc_candidate in [cc_md, cc_markdown, cc_out]
+        if files.exists(cc_candidate) then
+            files.delete(cc_candidate)
+        end
+    end
+end
+
+test "flat builds also refuse nested output collisions"
+    import AppMarkdown
+    set fc_source to "tests/fixtures/flat-collision-source"
+    set fc_output to "tests/fixtures/flat-collision-output"
+    set fc_nested to fc_source + "/nested/deep.md"
+    set fc_flat to fc_source + "/nested-deep.md"
+    set fc_out to fc_output + "/nested-deep.html"
+    for each fc_candidate in [fc_nested, fc_flat, fc_out]
+        if files.exists(fc_candidate) then
+            files.delete(fc_candidate)
+        end
+    end
+    files.write(fc_nested, "# Deep\n")
+    files.write(fc_flat, "# Flat\n")
+    set fc_strict to AppMarkdown.build({source: fc_source, output: fc_output, cache: no, flat: yes})
+    expect fc_strict.ok to be no
+    expect contains(fc_strict.message, "Output collision") to be yes
+    expect files.exists(fc_out) to be no
+    set fc_lenient to AppMarkdown.build({source: fc_source, output: fc_output, cache: no, flat: yes, lenient: yes})
+    expect fc_lenient.ok to be yes
+    expect fc_lenient.built to be 1
+    expect length(fc_lenient.errors) to be 1
+    expect files.read(fc_out) to be "<h1>Flat</h1>"
+    for each fc_candidate in [fc_nested, fc_flat, fc_out]
+        if files.exists(fc_candidate) then
+            files.delete(fc_candidate)
+        end
+    end
+end
+
+test "parser edge cases stay deterministic for references nesting and fences"
+    import AppMarkdown
+    expect AppMarkdown.render("[A B]\n\n[a   b]: /u\n") to be "<p><a href=\"/u\">A B</a></p>"
+    expect AppMarkdown.render("***a*** **b *c*** __d__\n") to be "<p><em><strong>a</strong></em> <strong>b <em>c</em></strong> <strong>d</strong></p>"
+    expect AppMarkdown.render("````\n```\n````\n") to be "<pre><code>```\n</code></pre>"
+    expect AppMarkdown.render("1. one\n   1. two\n      1. three\n") to be "<ol>\n<li>one\n<ol>\n<li>two\n<ol>\n<li>three</li>\n</ol>\n</li>\n</ol>\n</li>\n</ol>"
+    expect AppMarkdown.render("~~~rb\nx < y\n~~~\n") to be "<pre><code class=\"language-rb\">x &lt; y\n</code></pre>"
+    expect AppMarkdown.render("Line\\\nbreak\n") to be "<p>Line<br />\nbreak</p>"
+    expect AppMarkdown.render("a\tb\n") to be "<p>a    b</p>"
+    expect AppMarkdown.render("> a\n>\n> b\n") to be "<blockquote>\n<p>a</p>\n<p>b</p>\n</blockquote>"
+    expect AppMarkdown.render("0. zero\n") to be "<ol start=\"0\">\n<li>zero</li>\n</ol>"
+    expect AppMarkdown.render("1234567890. big\n") to be "<p>1234567890. big</p>"
+    set pe_slugs to AppMarkdown.outline("# A\n\n# A\n\n# a\n")
+    expect length(pe_slugs) to be 3
+    expect pe_slugs[0].slug to be "a"
+    expect pe_slugs[1].slug to be "a-2"
+    expect pe_slugs[2].slug to be "a-3"
+end

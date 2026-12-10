@@ -6,7 +6,7 @@ Render Markdown files to HTML fragments with a pure-Redblue CommonMark-style par
 
 ```sh
 rb run src/main.rb <file.md>
-rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]
+rb run src/main.rb render <file.md> [--output <file.html>] [--standalone] [--safe]
 rb run src/main.rb build --source <dir> --output <dir> [options]
 rb run src/main.rb outline <file.md>
 rb run src/main.rb toc <file.md>
@@ -31,8 +31,15 @@ given. Builds are incremental when caching is enabled.
 - `--flat`: write every output directly into the output directory.
 - `--lenient` / `--strict`: continue past bad sources or abort on them.
 - `--max-bytes`: reject sources larger than the given byte limit.
+- `--safe` / `--unsafe`: escape raw HTML and block non-web URL schemes, or
+  restore raw rendering (default).
 - `--dry-run`: report the work without writing outputs or the cache.
 - `--report-json`: print the build result as JSON.
+
+Builds map each source to one output path. If two sources would write the same
+output (for example `a.md` and `a.markdown`, or nested files under `--flat`),
+a strict build fails before writing and a lenient build keeps the first
+deterministic source while reporting the collision as an error.
 
 ### Document and page options
 
@@ -40,6 +47,8 @@ given. Builds are incremental when caching is enabled.
 - `--title`, `--lang`, `--css`, `--style`: control document metadata.
 - `--toc` / `--no-toc`: include a heading table of contents (default off).
 - `--ids` / `--no-ids`: add deterministic heading anchors (default on).
+- `--safe` / `--sanitize`: escape raw HTML blocks and inline HTML, and replace
+  `javascript:`, `data:`, `vbscript:` and `file:` destinations with `#`.
 - `--text`, `--text-file`: document content for `doc-save`.
 - `--expected`: compare-and-swap hash for `doc-save`.
 - `--backup`: keep a `*.bak` copy when saving a document.

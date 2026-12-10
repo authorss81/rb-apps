@@ -33,6 +33,7 @@ module AppMarkdown
     set md_heading_frames to []
     set md_anchor_ids to no
     set md_anchor_used to []
+    set md_safe_mode to no
 
     // ---- Small text and list helpers -------------------------------------
     to char_at(md1_value, md1_index)
@@ -1899,6 +1900,49 @@ module AppMarkdown
         give back " title=\"" + escape_attr(md64_title) + "\""
     end
 
+    // Safe mode keeps links to ordinary destinations but neutralises script,
+    // data and other non-web schemes. Relative URLs (including fragments and
+    // query strings) are always accepted because they cannot change scheme.
+    to safe_url(mdsu_value)
+        if is_text(mdsu_value) is no then
+            give back "#"
+        end
+        set mdsu_text to trim(mdsu_value)
+        if mdsu_text is "" then
+            give back ""
+        end
+        set mdsu_lower to lowercase(mdsu_text)
+        set mdsu_colon to text.index_of(mdsu_lower, ":")
+        if mdsu_colon is nothing then
+            give back mdsu_value
+        end
+        set mdsu_slash to text.index_of(mdsu_lower, "/")
+        if mdsu_slash is not nothing then
+            if mdsu_slash < mdsu_colon then
+                give back mdsu_value
+            end
+        end
+        set mdsu_query to text.index_of(mdsu_lower, "?")
+        if mdsu_query is not nothing then
+            if mdsu_query < mdsu_colon then
+                give back mdsu_value
+            end
+        end
+        set mdsu_hash to text.index_of(mdsu_lower, "#")
+        if mdsu_hash is not nothing then
+            if mdsu_hash < mdsu_colon then
+                give back mdsu_value
+            end
+        end
+        set mdsu_scheme to text.slice(mdsu_lower, 0, mdsu_colon)
+        for each mdsu_allowed in ["http", "https", "mailto", "ftp", "ftps", "tel"]
+            if mdsu_scheme is mdsu_allowed then
+                give back mdsu_value
+            end
+        end
+        give back "#"
+    end
+
     to render_plain(md65_nodes)
         set md65_out to ""
         set md65_i to 0
@@ -1962,15 +2006,27 @@ module AppMarkdown
                 set md66_i to md66_frame.i
                 set md66_out to md66_frame.out
                 set md66_node to md66_frame.node
-                set md66_out to md66_out + "<a href=\"" + escape_attr(md66_node.url) + "\"" + render_title(md66_node.title) + ">" + md66_child + "</a>"
+                set md66_url to md66_node.url
+                if md_safe_mode is yes then
+                    set md66_url to safe_url(md66_url)
+                end
+                set md66_out to md66_out + "<a href=\"" + escape_attr(md66_url) + "\"" + render_title(md66_node.title) + ">" + md66_child + "</a>"
             else if md66_node.kind is "image" then
-                set md66_out to md66_out + "<img src=\"" + escape_attr(md66_node.url) + "\" alt=\"" + escape_attr(render_plain(md66_node.children)) + "\"" + render_title(md66_node.title) + " />"
+                set md66_url to md66_node.url
+                if md_safe_mode is yes then
+                    set md66_url to safe_url(md66_url)
+                end
+                set md66_out to md66_out + "<img src=\"" + escape_attr(md66_url) + "\" alt=\"" + escape_attr(render_plain(md66_node.children)) + "\"" + render_title(md66_node.title) + " />"
             else if md66_node.kind is "softbreak" then
                 set md66_out to md66_out + "\n"
             else if md66_node.kind is "hardbreak" then
                 set md66_out to md66_out + "<br />\n"
             else if md66_node.kind is "html" then
-                set md66_out to md66_out + md66_node.value
+                if md_safe_mode is yes then
+                    set md66_out to md66_out + escape_html(md66_node.value)
+                else
+                    set md66_out to md66_out + md66_node.value
+                end
             end
             set md66_i to md66_i + 1
         end
@@ -2064,6 +2120,9 @@ module AppMarkdown
             give back "<pre><code" + md69_attributes + ">" + md69_literal + "</code></pre>"
         end
         if md69_block.kind is "html_block" then
+            if md_safe_mode is yes then
+                give back "<p>" + escape_html(md69_block.text) + "</p>"
+            end
             give back md69_block.text
         end
         if md69_block.kind is "block_quote" then
@@ -2115,7 +2174,7 @@ module AppMarkdown
         give back mdbom_value
     end
 
-    to render(md71_source)
+    to render_mode(md71_source, md71_safe)
         set md_block_frames to []
         set md_list_frames to []
         set md_inline_frames to []
@@ -2127,6 +2186,7 @@ module AppMarkdown
         set md_heading_frames to []
         set md_anchor_ids to no
         set md_anchor_used to []
+        set md_safe_mode to md71_safe
         set md71_source to strip_bom(md71_source)
         set md71_normalized to text.replace(md71_source, "\r\n", "\n")
         set md71_normalized to text.replace(md71_normalized, "\r", "\n")
@@ -2136,7 +2196,17 @@ module AppMarkdown
             set md71_lines to list_drop_last(md71_lines)
         end
         set md71_parsed to parse_blocks(md71_lines)
-        give back render_blocks(md71_parsed.blocks, md71_parsed.defs, no)
+        set md71_rendered to render_blocks(md71_parsed.blocks, md71_parsed.defs, no)
+        set md_safe_mode to no
+        give back md71_rendered
+    end
+
+    to render(md71_source)
+        give back render_mode(md71_source, no)
+    end
+
+    to render_safe(md71_source)
+        give back render_mode(md71_source, yes)
     end
 
     to render_file(md72_path)
@@ -2409,10 +2479,13 @@ module AppMarkdown
         set adc_style to option_text(adc_options, ["style", "inline_css"], "")
         set adc_toc_on to option_bool(adc_options, ["toc"], no)
         set adc_anchor_on to option_bool(adc_options, ["anchor_ids", "anchors", "ids"], yes)
+        set adc_safe_on to option_bool(adc_options, ["safe", "sanitize", "no_html"], no)
         set adc_parsed to source_blocks(adc_source)
         set md_anchor_ids to adc_anchor_on
         set md_anchor_used to []
+        set md_safe_mode to adc_safe_on
         set adc_body to render_blocks(adc_parsed.blocks, adc_parsed.defs, no)
+        set md_safe_mode to no
         set md_anchor_ids to no
         set adc_head_parts to []
         set adc_head_parts to push(adc_head_parts, "<meta charset=\"utf-8\" />")
@@ -2519,7 +2592,7 @@ module AppMarkdown
     end
 
     to build_defaults(abd_ignored)
-        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, standalone: no, title: "", lang: "en", css: "", style: "", toc: no, anchor_ids: yes, dry_run: no, report_json: no, content: "", content_set: no, text_file: "", expected: "", backup: no, recover: no, json: no, help: no}
+        give back {source: "", output: "", cache: yes, cache_file: "", cache_backup: yes, lock: no, lock_file: "", prune: no, flat: no, lenient: no, max_bytes: MARKDOWN_MAX_BYTES, standalone: no, title: "", lang: "en", css: "", style: "", toc: no, anchor_ids: yes, safe: no, dry_run: no, report_json: no, content: "", content_set: no, text_file: "", expected: "", backup: no, recover: no, json: no, help: no}
     end
 
     to parse_build_options(apb_arguments, apb_start)
@@ -2681,6 +2754,18 @@ module AppMarkdown
                         set apb_options.toc to no
                     else
                         set apb_options.toc to yes
+                    end
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--safe" or apb_arg is "--sanitize" or apb_arg is "--no-html" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    set apb_options.safe to apb_flag.value
+                    set apb_i to apb_flag.next
+                else if apb_arg is "--unsafe" or apb_arg is "--raw-html" then
+                    set apb_flag to bool_flag(apb_arguments, apb_i)
+                    if apb_flag.value is yes then
+                        set apb_options.safe to no
+                    else
+                        set apb_options.safe to yes
                     end
                     set apb_i to apb_flag.next
                 else if apb_arg is "--ids" or apb_arg is "--anchors" or apb_arg is "--anchor-ids" then
@@ -2911,6 +2996,24 @@ module AppMarkdown
         give back {ok: yes, output: amrt_html, message: "Rendered " + amrt_source + " to " + amrt_output + ".", source_hash: amrt_doc.hash, output_hash: MarkdownStore.hash_text(amrt_html), path: amrt_output}
     end
 
+    to render_to_mode(amrtm_source, amrtm_output, amrtm_options)
+        import MarkdownStore
+        if amrtm_output is "" then
+            give back {ok: no, output: "", message: "render --output needs a file path.", source_hash: "", output_hash: "", path: ""}
+        end
+        set amrtm_doc to MarkdownStore.load_document(amrtm_source)
+        if amrtm_doc.ok is no then
+            give back {ok: no, output: "", message: amrtm_doc.error, source_hash: "", output_hash: "", path: ""}
+        end
+        set amrtm_safe to option_bool(amrtm_options, ["safe", "sanitize", "no_html"], no)
+        set amrtm_html to render_mode(amrtm_doc.text, amrtm_safe)
+        set amrtm_written to MarkdownStore.write_atomic(amrtm_output, amrtm_html)
+        if amrtm_written.ok is no then
+            give back {ok: no, output: "", message: amrtm_written.error, source_hash: amrtm_doc.hash, output_hash: "", path: ""}
+        end
+        give back {ok: yes, output: amrtm_html, message: "Rendered " + amrtm_source + " to " + amrtm_output + ".", source_hash: amrtm_doc.hash, output_hash: MarkdownStore.hash_text(amrtm_html), path: amrtm_output}
+    end
+
     to build_execute(abe_options)
         import MarkdownStore
         set abe_source to option_text(abe_options, ["source", "source_dir", "input"], "")
@@ -2929,6 +3032,7 @@ module AppMarkdown
         set abe_style to option_text(abe_options, ["style", "inline_css"], "")
         set abe_toc_on to option_bool(abe_options, ["toc"], no)
         set abe_anchor_on to option_bool(abe_options, ["anchor_ids", "anchors", "ids"], yes)
+        set abe_safe_on to option_bool(abe_options, ["safe", "sanitize", "no_html"], no)
         set abe_dry_run to option_bool(abe_options, ["dry_run"], no)
         if abe_source is "" then
             give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "build needs --source.", cache_path: "", lock_path: "", cache_status: "missing"}
@@ -2958,6 +3062,33 @@ module AppMarkdown
         else
             set abe_files to [abe_source]
         end
+        set abe_planned to []
+        set abe_collision_paths to []
+        for each abe_plan_file in abe_files
+            set abe_plan_rel to relative_to(abe_plan_file, abe_source)
+            set abe_plan_name to html_name(abe_plan_rel, abe_flat_on)
+            set abe_plan_output to abe_output
+            if abe_source_is_dir is yes then
+                set abe_plan_output to to_text(path.join(abe_output, abe_plan_name))
+            end
+            set abe_plan_duplicate to no
+            for each abe_plan_prev in abe_planned
+                if abe_plan_prev.output is abe_plan_output then
+                    set abe_plan_duplicate to yes
+                end
+            end
+            if abe_plan_duplicate is yes then
+                if contains(abe_collision_paths, abe_plan_output) is no then
+                    set abe_collision_paths to push(abe_collision_paths, abe_plan_output)
+                end
+                set abe_planned to push(abe_planned, {file: abe_plan_file, output: abe_plan_output, blocked: yes})
+            else
+                set abe_planned to push(abe_planned, {file: abe_plan_file, output: abe_plan_output, blocked: no})
+            end
+        end
+        if length(abe_collision_paths) > 0 and abe_lenient_on is no then
+            give back {ok: no, built: 0, skipped: 0, removed: 0, errors: [], message: "Output collision: multiple sources map to " + abe_collision_paths[0] + ".", cache_path: abe_cache_path, lock_path: "", cache_status: abe_cache_status, dry_run: abe_dry_run}
+        end
         set abe_seen to []
         set abe_built to 0
         set abe_skipped to 0
@@ -2967,7 +3098,17 @@ module AppMarkdown
         for each abe_file in abe_files
             if abe_abort is "" then
                 set abe_seen to push(abe_seen, abe_file)
-                set abe_doc to MarkdownStore.load_document(abe_file)
+                set abe_file_blocked to no
+                for each abe_plan in abe_planned
+                    if abe_plan.file is abe_file then
+                        set abe_file_blocked to abe_plan.blocked
+                    end
+                end
+                if abe_file_blocked is yes then
+                    set abe_doc to {ok: no, kind: "collision", text: "", hash: "", error: "output collision: " + abe_file + " maps to an output already produced by an earlier source"}
+                else
+                    set abe_doc to MarkdownStore.load_document(abe_file)
+                end
                 if abe_doc.ok is no then
                     if abe_lenient_on is yes then
                         set abe_errors to push(abe_errors, abe_doc.error)
@@ -2987,9 +3128,9 @@ module AppMarkdown
                     if abe_source_is_dir is yes then
                         set abe_out_path to to_text(path.join(abe_output, abe_out_name))
                     end
-                    set abe_render_key to "fragment"
+                    set abe_render_key to "fragment|safe=" + to_text(abe_safe_on)
                     if abe_standalone_on is yes then
-                        set abe_render_key to "document|" + abe_title + "|" + abe_lang + "|" + abe_css + "|" + abe_style + "|" + to_text(abe_toc_on) + "|" + to_text(abe_anchor_on)
+                        set abe_render_key to "document|" + abe_title + "|" + abe_lang + "|" + abe_css + "|" + abe_style + "|" + to_text(abe_toc_on) + "|" + to_text(abe_anchor_on) + "|safe=" + to_text(abe_safe_on)
                     end
                     set abe_fingerprint to MarkdownStore.hash_text("app-markdown|" + APP_VERSION + "|" + abe_render_key + "|" + abe_doc.hash + "|" + abe_out_path)
                     set abe_existing to nothing
@@ -3018,10 +3159,10 @@ module AppMarkdown
                     else
                         set abe_html to ""
                         if abe_standalone_on is yes then
-                            set abe_doc_options to {title: abe_title, lang: abe_lang, css: abe_css, style: abe_style, toc: abe_toc_on, anchor_ids: abe_anchor_on}
+                            set abe_doc_options to {title: abe_title, lang: abe_lang, css: abe_css, style: abe_style, toc: abe_toc_on, anchor_ids: abe_anchor_on, safe: abe_safe_on}
                             set abe_html to render_document(abe_doc.text, abe_doc_options)
                         else
-                            set abe_html to render(abe_doc.text)
+                            set abe_html to render_mode(abe_doc.text, abe_safe_on)
                         end
                         set abe_written to MarkdownStore.write_atomic(abe_out_path, abe_html)
                         if abe_written.ok is no then
@@ -3128,7 +3269,7 @@ module AppMarkdown
     end
 
     to usage()
-        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb outline|toc <file.md>", "  rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>", "  rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]", "  rb run src/main.rb cache-status|clean|cache-repair|cache-verify|lock-status [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes", "  --standalone, --title, --lang, --css, --style, --toc, --no-ids", "  --dry-run, --report-json, --text, --text-file, --expected, --backup", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
+        set md73_lines to ["app-markdown - a pure Redblue CommonMark parser and HTML emitter", "", "Usage:", "  rb run src/main.rb <file.md>", "  rb run src/main.rb render <file.md> [--output <file.html>] [--standalone]", "  rb run src/main.rb build --source <dir> --output <dir> [options]", "  rb run src/main.rb outline|toc <file.md>", "  rb run src/main.rb doc-status|doc-hash|doc-load|doc-backup|doc-recover <file.md>", "  rb run src/main.rb doc-save <file.md> --text <value> [--expected <hash>]", "  rb run src/main.rb cache-status|clean|cache-repair|cache-verify|lock-status [options]", "  rb run src/main.rb version", "  rb run src/main.rb --help", "", "Options:", "  --source, --output, --cache, --no-cache, --cache-file, --cache-backup", "  --lock, --lock-file, --prune, --flat, --lenient, --max-bytes", "  --standalone, --title, --lang, --css, --style, --toc, --no-ids", "  --safe, --unsafe, --dry-run, --report-json, --text, --text-file", "  --expected, --backup", "", "Reads Markdown and prints the rendered HTML fragment, or builds files."]
         give back join(md73_lines, "\n")
     end
 
@@ -3162,12 +3303,13 @@ module AppMarkdown
             set arc_source to arc_parsed.positionals[0]
             set arc_output to option_text(arc_parsed.options, ["output", "output_dir", "out"], "")
             set arc_standalone_on to option_bool(arc_parsed.options, ["standalone", "document", "html"], no)
-            set arc_doc_options to {title: option_text(arc_parsed.options, ["title"], ""), lang: option_text(arc_parsed.options, ["lang", "language"], "en"), css: option_text(arc_parsed.options, ["css", "stylesheet"], ""), style: option_text(arc_parsed.options, ["style", "inline_css"], ""), toc: option_bool(arc_parsed.options, ["toc"], no), anchor_ids: option_bool(arc_parsed.options, ["anchor_ids", "anchors", "ids"], yes)}
+            set arc_safe_on to option_bool(arc_parsed.options, ["safe", "sanitize", "no_html"], no)
+            set arc_doc_options to {title: option_text(arc_parsed.options, ["title"], ""), lang: option_text(arc_parsed.options, ["lang", "language"], "en"), css: option_text(arc_parsed.options, ["css", "stylesheet"], ""), style: option_text(arc_parsed.options, ["style", "inline_css"], ""), toc: option_bool(arc_parsed.options, ["toc"], no), anchor_ids: option_bool(arc_parsed.options, ["anchor_ids", "anchors", "ids"], yes), safe: arc_safe_on}
             if arc_output is not "" then
                 if arc_standalone_on is yes then
                     set arc_rendered to render_document_to(arc_source, arc_output, arc_doc_options)
                 else
-                    set arc_rendered to render_to(arc_source, arc_output)
+                    set arc_rendered to render_to_mode(arc_source, arc_output, arc_doc_options)
                 end
                 if arc_rendered.ok is no then
                     give back cli_error(arc_rendered.message)
@@ -3181,7 +3323,7 @@ module AppMarkdown
             if arc_standalone_on is yes then
                 give back cli_success(render_document(arc_doc.text, arc_doc_options))
             end
-            give back cli_success(render(arc_doc.text))
+            give back cli_success(render_mode(arc_doc.text, arc_safe_on))
         end
         if arc_command is "outline" or arc_command is "headings" then
             set arc_parsed to parse_build_options(arc_args, 1)

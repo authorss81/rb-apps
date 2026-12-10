@@ -17,6 +17,13 @@
 - CLI coverage for render/build/cache/lock/document commands and edge cases,
   including `--help` for every maintenance command and strict/lenient byte
   limits for builds.
+- Opt-in safe rendering (`--safe`, `--sanitize`, `--no-html`) that escapes raw
+  HTML blocks and inline HTML and replaces non-web URL schemes such as
+  `javascript:`, `data:`, `vbscript:` and `file:` with `#`, including in
+  standalone documents and cached builds.
+- Build output collision detection: strict builds fail before writing when two
+  sources map to the same output and lenient builds keep the first deterministic
+  source while reporting the collision.
 
 ## Core limitations
 

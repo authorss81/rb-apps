@@ -1,0 +1,60 @@
+test "render_file strips bom and render_safe keeps plain text semantics"
+    import AppMarkdown
+    set p to "tests/fixtures/.extra-bom.md"
+    files.write(p, bytes.text([239, 187, 191]) + "# BOM\n\n[x](javascript:alert(1))\n")
+    expect AppMarkdown.render_file(p) to be "<h1>BOM</h1>\n<p><a href=\"javascript:alert(1)\">x</a></p>"
+    expect AppMarkdown.render_safe(files.read(p)) to be "<h1>BOM</h1>\n<p><a href=\"#\">x</a></p>"
+    if files.exists(p) then
+        files.delete(p)
+    end
+end
+
+test "outline and toc on plain text return empty structures"
+    import AppMarkdown
+    expect AppMarkdown.outline("just text\n\nmore\n") to be []
+    expect AppMarkdown.toc_html("no headings here\n") to be ""
+end
+
+test "cli handles unknown command as missing file and text-file save"
+    import AppMarkdown
+    import MarkdownStore
+    set doc to "tests/fixtures/.extra-doc.md"
+    set src to "tests/fixtures/.extra-src.md"
+    set outdir to "tests/fixtures/extra-out"
+    set cache to outdir + "/.extra-cache.json"
+    for each f in [doc, doc + ".bak", src, cache, cache + ".bak", cache + ".lock", cache + ".corrupt"]
+        if files.exists(f) then
+            files.delete(f)
+        end
+    end
+    files.write(src, "# From file\n")
+    set saved to AppMarkdown.run_command(["doc-save", doc, "--text-file=" + src])
+    expect saved.ok to be yes
+    expect files.read(doc) to be "# From file\n"
+    set unknown to AppMarkdown.run_command(["wat-nope-missing.md"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "not found") to be yes
+    set json_missing to AppMarkdown.run_command(["build", "--source=tests/fixtures/nope-missing", "--output=" + outdir, "--report-json"])
+    expect json_missing.ok to be no
+    expect contains(json_missing.message, "Source not found") to be yes
+    for each f in [doc, doc + ".bak", src, cache, cache + ".bak", cache + ".lock", cache + ".corrupt"]
+        if files.exists(f) then
+            files.delete(f)
+        end
+    end
+end
+
+test "cache verify reports missing cache cleanly and lock status defaults"
+    import AppMarkdown
+    set cache to "tests/fixtures/.extra-missing-cache.json"
+    if files.exists(cache) then
+        files.delete(cache)
+    end
+    set v to AppMarkdown.cache_verify(cache)
+    expect v.ok to be no
+    expect v.healthy to be no
+    expect v.missing to be 0
+    set status to AppMarkdown.run_command(["lock-status"])
+    expect status.ok to be yes
+    expect contains(status.output, "Lock") to be yes
+end
