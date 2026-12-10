@@ -1,0 +1,361 @@
+// Slice 3 edge-case hardening: diff/rev-list CLI completeness, staged
+// commits, checkout branch creation with rollback, empty-repository reads,
+// torn-database recovery, lock recovery, and ref/head/index corruption.
+
+test "diff reports work-tree and commit changes"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each name in ["edge-a.txt", "edge-b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/edge-a.txt", "one\n")
+    expect AppGit.run_command(root, ["add", "edge-a.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "one", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set first to AppGit.head_commit(repo).id
+    files.write(root + "/edge-a.txt", "two\n")
+    files.write(root + "/edge-b.txt", "new\n")
+    set work to AppGit.run_command(root, ["diff"])
+    expect work.ok to be yes
+    expect contains(work.output, "modified: edge-a.txt") to be yes
+    expect contains(work.output, "added:    edge-b.txt") to be yes
+    set names to AppGit.run_command(root, ["diff", "--name-only"])
+    expect names.ok to be yes
+    expect contains(names.output, "edge-a.txt") to be yes
+    expect contains(names.output, "edge-b.txt") to be yes
+    expect contains(names.output, "modified:") to be no
+    set statuses to AppGit.run_command(root, ["diff", "--name-status"])
+    expect statuses.ok to be yes
+    expect contains(statuses.output, "M\tedge-a.txt") to be yes
+    expect contains(statuses.output, "A\tedge-b.txt") to be yes
+    expect AppGit.run_command(root, ["add", "--all"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "two", "--time", "2"]).ok to be yes
+    set second to AppGit.head_commit(repo).id
+    set between to AppGit.diff_tree_ids(repo, first, second)
+    expect between.ok to be yes
+    expect between.added to be 1
+    expect between.modified to be 1
+    expect between.deleted to be 0
+    expect length(between.entries) to be 2
+    set clean to AppGit.diff_work_tree(repo, second)
+    expect clean.ok to be yes
+    expect length(clean.entries) to be 0
+    files.delete(root + "/edge-b.txt")
+    set deleted to AppGit.diff_work_tree(repo, second)
+    expect deleted.ok to be yes
+    expect deleted.deleted to be 1
+    expect AppGit.run_command(root, ["diff", second, second]).output to be "no differences"
+    expect AppGit.run_command(root, ["diff", "deadbeef"]).ok to be no
+    expect AppGit.run_command(root, ["diff", first, second, "extra"]).ok to be no
+    expect AppGit.run_command(root, ["diff", "--bad"]).ok to be no
+    for each name in ["edge-a.txt", "edge-b.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "rev-list walks commits counts and limits"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/edge-r.txt") then
+        files.delete(root + "/edge-r.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(root + "/edge-r.txt", "one\n")
+    expect AppGit.run_command(root, ["add", "edge-r.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "one", "--time", "1"]).ok to be yes
+    set first to AppGit.head_commit(repo).id
+    files.write(root + "/edge-r.txt", "two\n")
+    expect AppGit.run_command(root, ["add", "edge-r.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "two", "--time", "2"]).ok to be yes
+    set second to AppGit.head_commit(repo).id
+    files.write(root + "/edge-r.txt", "three\n")
+    expect AppGit.run_command(root, ["add", "edge-r.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "three", "--time", "3"]).ok to be yes
+    set third to AppGit.head_commit(repo).id
+    set all to AppGit.run_command(root, ["rev-list"])
+    expect all.ok to be yes
+    expect contains(all.output, third) to be yes
+    expect contains(all.output, second) to be yes
+    expect contains(all.output, first) to be yes
+    set counted to AppGit.run_command(root, ["rev-list", "--count"])
+    expect counted.ok to be yes
+    expect counted.output to be "3"
+    set limited to AppGit.run_command(root, ["rev-list", "-n", "2"])
+    expect limited.ok to be yes
+    expect contains(limited.output, third) to be yes
+    expect contains(limited.output, second) to be yes
+    expect contains(limited.output, first) to be no
+    set equals to AppGit.run_command(root, ["rev-list", "--max-count=1"])
+    expect equals.ok to be yes
+    expect equals.output to be third
+    set spaced to AppGit.run_command(root, ["rev-list", "--max-count", "2"])
+    expect spaced.ok to be yes
+    expect length(text.split(trim(spaced.output), "\n")) to be 2
+    set oldest to AppGit.run_command(root, ["rev-list", first, "--count"])
+    expect oldest.ok to be yes
+    expect oldest.output to be "1"
+    set api_all to AppGit.rev_list(repo, nothing, 0)
+    expect api_all.ok to be yes
+    expect length(api_all.ids) to be 3
+    set api_limited to AppGit.rev_list(repo, second, 1)
+    expect api_limited.ok to be yes
+    expect length(api_limited.ids) to be 1
+    expect api_limited.ids[0] to be second
+    expect AppGit.run_command(root, ["rev-list", "--bad"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "-n", "abc"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "-n", "1.5"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "-n", "-1"]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", first, second]).ok to be no
+    expect AppGit.run_command(root, ["rev-list", "missing"]).ok to be no
+    if files.exists(root + "/edge-r.txt") then
+        files.delete(root + "/edge-r.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "commit staged commits index content independently of the work tree"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    for each name in ["edge-sa.txt", "edge-sb.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/edge-sa.txt", "a one\n")
+    expect AppGit.run_command(root, ["add", "edge-sa.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "--staged", "-m", "one", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set first to AppGit.head_commit(repo).id
+    set first_tree to AppGit.read_commit(repo, first).commit.tree
+    set first_flat to AppGit.flatten_tree(repo, first_tree)
+    expect first_flat.ok to be yes
+    expect AppGit.read_blob(repo, AppGit.find_entry_by_path(first_flat.entries, "edge-sa.txt").id).content to be "a one\n"
+    files.write(root + "/edge-sa.txt", "a two\n")
+    files.write(root + "/edge-sb.txt", "b one\n")
+    expect AppGit.run_command(root, ["add", "edge-sb.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "--staged", "-m", "two", "--time", "2"]).ok to be yes
+    set second to AppGit.head_commit(repo).id
+    set second_tree to AppGit.read_commit(repo, second).commit.tree
+    set second_flat to AppGit.flatten_tree(repo, second_tree)
+    expect second_flat.ok to be yes
+    expect AppGit.read_blob(repo, AppGit.find_entry_by_path(second_flat.entries, "edge-sa.txt").id).content to be "a one\n"
+    expect AppGit.read_blob(repo, AppGit.find_entry_by_path(second_flat.entries, "edge-sb.txt").id).content to be "b one\n"
+    set after to AppGit.status(repo)
+    expect after.ok to be yes
+    expect contains(after.changed, "edge-sa.txt") to be yes
+    expect contains(after.changed, "edge-sb.txt") to be no
+    expect AppGit.run_command(root, ["commit", "--staged", "-m", "bad", "--tree", second_tree]).ok to be no
+    expect AppGit.run_command(root, ["commit", "--staged"]).ok to be no
+    for each name in ["edge-sa.txt", "edge-sb.txt"]
+        if files.exists(root + "/" + name) then
+            files.delete(root + "/" + name)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "checkout branch creation switches and rolls back on failure"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    set target to "tests/fixtures/checkout"
+    AppGit.remove_repo(root)
+    for each path in [root + "/edge-c.txt", target + "/edge-c.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/edge-c.txt", "main\n")
+    expect AppGit.run_command(root, ["add", "edge-c.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "main", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set head to AppGit.head_commit(repo).id
+    set created to AppGit.run_command(root, ["checkout", "-b", "edge-branch", "--target", target])
+    expect created.ok to be yes
+    expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "edge-branch"
+    expect AppGit.resolve_ref(repo, "edge-branch").id to be head
+    expect files.read(target + "/edge-c.txt") to be "main\n"
+    expect AppGit.run_command(root, ["checkout", "main", "--target", target]).ok to be yes
+    expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "main"
+    expect AppGit.run_command(root, ["checkout", "-b", "edge-branch", "--target", target]).ok to be no
+    expect AppGit.run_command(root, ["checkout", "-b", "bad name", "--target", target]).ok to be no
+    expect AppGit.run_command(root, ["checkout", "-b", "edge-other", "deadbeef", "--target", target]).ok to be no
+    set doomed to AppGit.run_command(root, ["checkout", "-b", "edge-doomed", "--target", "tests/.app_git_s3_missing_target"])
+    expect doomed.ok to be no
+    expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "main"
+    expect AppGit.ref_get(repo, "refs/heads/edge-doomed").id to be nothing
+    for each path in [root + "/edge-c.txt", target + "/edge-c.txt"]
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+    AppGit.remove_repo(root)
+end
+
+test "empty repository read-only commands and guards are stable"
+    import AppGit
+    set root to "tests/fixtures/repo"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set status to AppGit.run_command(root, ["status"])
+    expect status.ok to be yes
+    expect status.output to be "nothing to commit, working tree clean"
+    set porcelain to AppGit.run_command(root, ["status", "--porcelain"])
+    expect porcelain.ok to be yes
+    expect porcelain.output to be ""
+    expect AppGit.run_command(root, ["log"]).output to be "No commits."
+    expect AppGit.run_command(root, ["log", "--oneline"]).output to be "No commits."
+    expect AppGit.run_command(root, ["rev-list"]).output to be ""
+    expect AppGit.run_command(root, ["rev-list", "--count"]).output to be "0"
+    expect AppGit.run_command(root, ["refs"]).output to be ""
+    expect AppGit.run_command(root, ["branch"]).output to be ""
+    expect AppGit.run_command(root, ["branch", "--show-current"]).output to be "main"
+    expect AppGit.run_command(root, ["tag"]).output to be ""
+    expect AppGit.run_command(root, ["fsck"]).output to be "ok 0 objects verified"
+    expect contains(AppGit.run_command(root, ["count-objects"]).output, "objects: 0") to be yes
+    expect AppGit.run_command(root, ["diff"]).output to be "no differences"
+    expect AppGit.run_command(root, ["checkout", "HEAD"]).ok to be no
+    expect AppGit.run_command(root, ["rev-parse", "HEAD"]).ok to be no
+    expect AppGit.run_command(root, ["rev-parse", "main"]).ok to be no
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "repair fsck and gc recover a torn object database"
+    import AppGit
+    set root to "tests/.app_git_s3_edge_recovery"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "keep.txt", content: "keep\n"}])
+    expect built.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <ada@example.test>", "base", 1).id
+    expect AppGit.update_head(repo, commit).ok to be yes
+    set valid_text to files.read(repo.objects_path)
+    set first_line to text.split(trim(valid_text), "\n")[0]
+    files.append(repo.objects_path, first_line + "\n")
+    files.append(repo.objects_path, "torn-record\n")
+    expect AppGit.list_objects(repo).ok to be no
+    expect AppGit.run_command(root, ["fsck"]).ok to be no
+    set repaired to AppGit.run_command(root, ["repair"])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "duplicates 1") to be yes
+    expect contains(repaired.output, "dropped 1") to be yes
+    expect AppGit.run_command(root, ["fsck"]).ok to be yes
+    expect length(text.split(trim(files.read(repo.objects_path)), "\n")) to be 3
+    set junk to AppGit.write_blob(repo, "junk\n")
+    expect junk.ok to be yes
+    set dry to AppGit.run_command(root, ["gc", "--dry-run"])
+    expect dry.ok to be yes
+    expect contains(dry.output, "Would remove 1") to be yes
+    set collected to AppGit.run_command(root, ["gc"])
+    expect collected.ok to be yes
+    expect contains(collected.output, "Removed 1") to be yes
+    expect AppGit.object_exists(repo, junk.id) to be no
+    expect AppGit.object_exists(repo, commit) to be yes
+    expect AppGit.verify_repo(repo).ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "malformed dead and live locks are reported and recoverable"
+    import AppGit
+    set root to "tests/.app_git_s3_edge_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    files.write(repo.lock_path, "{broken")
+    set malformed to AppGit.lock_status(repo, 0)
+    expect malformed.exists to be yes
+    expect malformed.valid to be no
+    set blocked to AppGit.acquire_lock(repo)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "unreadable lock") to be yes
+    set unlocked to AppGit.run_command(root, ["unlock"])
+    expect unlocked.ok to be yes
+    expect contains(unlocked.output, "Removed lock") to be yes
+    expect files.exists(repo.lock_path) to be no
+    files.write(repo.lock_path, json.stringify({pid: 2147483647, time: floor(time_now().seconds), app: "app-git", version: "test", token: "dead-owner"}) + "\n")
+    set dead to AppGit.acquire_lock(repo)
+    expect dead.ok to be yes
+    expect dead.stale to be yes
+    expect dead.token is not "dead-owner" to be yes
+    expect AppGit.release_lock_owned(repo, dead.token).ok to be yes
+    set live to AppGit.acquire_lock(repo)
+    expect live.ok to be yes
+    set blocked_live to AppGit.acquire_lock(repo)
+    expect blocked_live.ok to be no
+    expect contains(blocked_live.message, "locked") to be yes
+    expect AppGit.run_command(root, ["unlock", "extra"]).ok to be no
+    set released to AppGit.release_lock_owned(repo, live.token)
+    expect released.ok to be yes
+    expect released.removed to be yes
+    set idle to AppGit.run_command(root, ["lock"])
+    expect idle.ok to be yes
+    expect contains(idle.output, "locked: no") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "fsck detects ref head and index corruption without losing objects"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    if files.exists(root + "/edge-f.txt") then
+        files.delete(root + "/edge-f.txt")
+    end
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    files.write(root + "/edge-f.txt", "safe\n")
+    expect AppGit.run_command(root, ["add", "edge-f.txt"]).ok to be yes
+    expect AppGit.run_command(root, ["commit", "-m", "safe", "--time", "1"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    set head to AppGit.head_commit(repo).id
+    set blob to AppGit.object_id({type: "blob", content: "safe\n"})
+    files.write(repo.index_path, json.stringify([{path: "edge-f.txt", id: blob, mode: "100644"}, {path: "edge-f.txt", id: blob, mode: "100644"}]))
+    set bad_index to AppGit.verify_repo(repo)
+    expect bad_index.ok to be no
+    expect AppGit.run_command(root, ["ls-files"]).ok to be no
+    expect AppGit.write_index(repo, []).ok to be yes
+    files.write(repo.refs_path, json.stringify([{name: "refs/heads/bad", id: "deadbeef"}]))
+    expect AppGit.verify_repo(repo).ok to be no
+    files.write(repo.refs_path, "[]")
+    files.write(repo.head_path, "deadbeef")
+    set bad_head to AppGit.verify_repo(repo)
+    expect bad_head.ok to be no
+    files.write(repo.head_path, head)
+    expect AppGit.verify_repo(repo).ok to be yes
+    expect AppGit.object_exists(repo, head) to be yes
+    expect AppGit.object_exists(repo, blob) to be yes
+    if files.exists(root + "/edge-f.txt") then
+        files.delete(root + "/edge-f.txt")
+    end
+    AppGit.remove_repo(root)
+end
+
+test "CLI help exposes new commands and errors stay descriptive"
+    import AppGit
+    set root to "tests/.app_git_s3_edge_cli"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, []).ok to be no
+    expect AppGit.run_command(root, ["status"]).ok to be no
+    expect contains(AppGit.run_command(root, ["status"]).message, "Not an app-git repository") to be yes
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.run_command(root, ["does-not-exist"]).ok to be no
+    expect contains(AppGit.run_command(root, ["does-not-exist"]).message, "Unknown command") to be yes
+    set help to AppGit.run_command(root, ["help"])
+    expect help.ok to be yes
+    expect contains(help.output, "diff") to be yes
+    expect contains(help.output, "rev-list") to be yes
+    expect contains(help.output, "--staged") to be yes
+    expect contains(help.output, "-b BRANCH") to be yes
+    expect contains(AppGit.run_command(root, ["version"]).output, "0.3.0") to be yes
+    AppGit.remove_repo(root)
+end

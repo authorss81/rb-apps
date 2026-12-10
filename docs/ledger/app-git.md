@@ -41,12 +41,31 @@ core blockers.
 
 Slice 3 hardening adds token-owned repository leases, lease refresh, safe
 release, portable JSON bundles with preflight validation and rollback, index
-staging (`add`, `rm`, `reset`), transactional checkout rollback, and the
-`log --oneline`, `branch --show-current`, `ls-tree --name-only`,
-`rev-parse --abbrev-ref`, and `count-objects` CLI forms. Bundle restore and
+staging (`add`, `rm`, `reset`), transactional checkout rollback, staged commits
+(`commit --staged`), and the `log --oneline`, `branch --show-current`,
+`ls-tree --name-only`, `rev-parse --abbrev-ref`, and `count-objects` CLI forms.
+The same slice completes the `diff` and `rev-list` CLI/API surface, including
+work-tree, commit, and tree comparisons plus counted and limited traversal, and
+`checkout -b BRANCH` with branch/HEAD rollback when a checkout fails. Bundle restore and
 checkout rollback keep an in-memory copy of the previous metadata and rewrite it
 if a later write fails, so they use only existing text, JSON, file, hashing, and
 list APIs. They add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through
 GIT-006; true multi-file atomic commits and exclusive file creation remain
 blocked by GIT-003 and GIT-004, and the token protocol narrows but does not
 eliminate the documented create race.
+
+Additional edge-case tests cover empty repositories, malformed and dead-owner
+locks, torn-database repair followed by garbage collection, staged-commit
+isolation from unstaged work-tree edits, checkout branch rollback, and
+ref/HEAD/index corruption recovery. These use the same existing Redblue APIs
+and add no new `[BLOCKED_BY_CORE]` entries.
+
+Concurrency hardening now reads an installed lock back after the atomic rename
+and reports failure when another writer's token won the race, so a mutating
+command cannot claim success while running without its own lease. Bundle
+validation additionally checks that `refs/heads/*` and a detached HEAD name
+commits and that every index entry's object matches the type implied by its
+mode. These checks reuse existing text, JSON, file, hashing, list, and time
+APIs and add no new `[BLOCKED_BY_CORE]` entries beyond GIT-001 through GIT-006;
+the read-back narrows but does not eliminate the documented cooperative-lock
+race, which remains blocked by the lack of an exclusive-create primitive.

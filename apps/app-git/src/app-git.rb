@@ -256,6 +256,17 @@ module AppGit
             remove_if_exists(acl_temporary)
             give back {ok: no, stale: no, token: "", message: "Cannot write lock: " + acl_problem.message}
         end
+        // The existence check plus rename above still leaves a narrow window
+        // where two writers can both install a lock. Read the winner back and
+        // only report success when the record on disk carries our token, so a
+        // loser fails cleanly instead of running a mutating command unlocked.
+        set acl_verified to lock_status(acl_repo, 0)
+        if acl_verified.exists is yes and acl_verified.valid is yes and acl_verified.token is not acl_token then
+            give back {ok: no, stale: no, token: "", message: "Lost the repository lock race to another writer; retry the command."}
+        end
+        if acl_verified.exists is no then
+            give back {ok: no, stale: no, token: "", message: "Repository lock disappeared during acquisition; retry the command."}
+        end
         give back {ok: yes, stale: (acl_status.valid is yes and acl_status.stale is yes), token: acl_token, message: ""}
     end
 
@@ -1778,25 +1789,25 @@ module AppGit
         if dtt_from is not nothing then
             set dtt_from_tree to diff_tree_id(dtt_repo, dtt_from)
             if dtt_from_tree.ok is no then
-                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: dtt_to, message: dtt_from_tree.message}
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: "", tip: dtt_to, message: dtt_from_tree.message}
             end
             set dtt_from_flat to flatten_tree(dtt_repo, dtt_from_tree.id)
             if dtt_from_flat.ok is no then
-                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: dtt_to, message: dtt_from_flat.message}
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: "", tip: dtt_to, message: dtt_from_flat.message}
             end
             set dtt_from_entries to dtt_from_flat.entries
             set dtt_from_label to dtt_from
         end
         set dtt_to_tree to diff_tree_id(dtt_repo, dtt_to)
         if dtt_to_tree.ok is no then
-            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: dtt_from_label, to: dtt_to, message: dtt_to_tree.message}
+            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: dtt_from_label, tip: dtt_to, message: dtt_to_tree.message}
         end
         set dtt_to_flat to flatten_tree(dtt_repo, dtt_to_tree.id)
         if dtt_to_flat.ok is no then
-            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: dtt_from_label, to: dtt_to, message: dtt_to_flat.message}
+            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: dtt_from_label, tip: dtt_to, message: dtt_to_flat.message}
         end
         set dtt_diff to diff_flat_entries(dtt_from_entries, dtt_to_flat.entries)
-        give back {ok: yes, entries: dtt_diff.entries, added: dtt_diff.added, deleted: dtt_diff.deleted, modified: dtt_diff.modified, from: dtt_from_label, to: dtt_to, message: ""}
+        give back {ok: yes, entries: dtt_diff.entries, added: dtt_diff.added, deleted: dtt_diff.deleted, modified: dtt_diff.modified, base: dtt_from_label, tip: dtt_to, message: ""}
     end
 
     to diff_work_tree(dwt_repo, dwt_base)
@@ -1806,25 +1817,25 @@ module AppGit
         if dwt_base_id is nothing then
             set dwt_head to head_commit(dwt_repo)
             if dwt_head.ok is no then
-                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: "worktree", message: dwt_head.message}
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: "", tip: "worktree", message: dwt_head.message}
             end
             set dwt_base_id to dwt_head.id
         end
         if dwt_base_id is not nothing then
             set dwt_tree to diff_tree_id(dwt_repo, dwt_base_id)
             if dwt_tree.ok is no then
-                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: "worktree", message: dwt_tree.message}
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: "", tip: "worktree", message: dwt_tree.message}
             end
             set dwt_flat to flatten_tree(dwt_repo, dwt_tree.id)
             if dwt_flat.ok is no then
-                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: "", to: "worktree", message: dwt_flat.message}
+                give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: "", tip: "worktree", message: dwt_flat.message}
             end
             set dwt_from_entries to dwt_flat.entries
             set dwt_from_label to dwt_base_id
         end
         set dwt_scan to scan_work_tree(dwt_repo.work_tree)
         if dwt_scan.ok is no then
-            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, from: dwt_from_label, to: "worktree", message: dwt_scan.message}
+            give back {ok: no, entries: [], added: 0, deleted: 0, modified: 0, base: dwt_from_label, tip: "worktree", message: dwt_scan.message}
         end
         set dwt_to_entries to []
         for each dwt_file in dwt_scan.files
@@ -1832,7 +1843,7 @@ module AppGit
             set dwt_to_entries to push(dwt_to_entries, {path: dwt_file.path, id: dwt_blob_id, mode: dwt_file.mode, type: OBJECT_BLOB})
         end
         set dwt_diff to diff_flat_entries(dwt_from_entries, dwt_to_entries)
-        give back {ok: yes, entries: dwt_diff.entries, added: dwt_diff.added, deleted: dwt_diff.deleted, modified: dwt_diff.modified, from: dwt_from_label, to: "worktree", message: ""}
+        give back {ok: yes, entries: dwt_diff.entries, added: dwt_diff.added, deleted: dwt_diff.deleted, modified: dwt_diff.modified, base: dwt_from_label, tip: "worktree", message: ""}
     end
 
     // ---- formatting ---------------------------------------------------------
@@ -1982,6 +1993,15 @@ module AppGit
         give back {ok: yes, text: json.stringify(exb_bundle), objects: bundle_count_objects(exb_objects), message: ""}
     end
 
+    to bundle_object_type(bot_types, bot_id)
+        for each bot_item in bot_types
+            if bot_item.id is bot_id then
+                give back bot_item.type
+            end
+        end
+        give back ""
+    end
+
     to validate_bundle_text(vbt_text)
         set vbt_empty to {ok: no, bundle: nothing, ids: [], refs: [], index: [], head: "", count: 0, message: ""}
         if not is_text(vbt_text) or trim(vbt_text) is "" then
@@ -2012,6 +2032,7 @@ module AppGit
             give back vbt_empty
         end
         set vbt_ids to []
+        set vbt_types to []
         for each vbt_line in text.split(vbt_parsed.objects, "\n")
             if trim(vbt_line) is not "" then
                 set vbt_obj to parse_object_line(vbt_line)
@@ -2024,6 +2045,7 @@ module AppGit
                     give back vbt_empty
                 end
                 set vbt_ids to push(vbt_ids, vbt_obj.id)
+                set vbt_types to push(vbt_types, {id: vbt_obj.id, type: vbt_obj.obj.type})
             end
         end
         set vbt_refs to nothing
@@ -2056,6 +2078,12 @@ module AppGit
                 set vbt_empty.message to "Bundle ref points to a missing object: " + vbt_ref.name
                 give back vbt_empty
             end
+            if starts_with(vbt_ref.name, "refs/heads/") then
+                if bundle_object_type(vbt_types, vbt_ref.id) is not OBJECT_COMMIT then
+                    set vbt_empty.message to "Bundle branch ref does not point to a commit: " + vbt_ref.name
+                    give back vbt_empty
+                end
+            end
         end
         set vbt_head to trim(vbt_parsed.head)
         if vbt_head is "" then
@@ -2069,6 +2097,9 @@ module AppGit
             end
         else if not (vbt_head is in vbt_ids) then
             set vbt_empty.message to "Bundle detached HEAD points to a missing object: " + vbt_head
+            give back vbt_empty
+        else if bundle_object_type(vbt_types, vbt_head) is not OBJECT_COMMIT then
+            set vbt_empty.message to "Bundle detached HEAD does not point to a commit: " + vbt_head
             give back vbt_empty
         end
         set vbt_index to nothing
@@ -2096,6 +2127,10 @@ module AppGit
             set vbt_paths to push(vbt_paths, vbt_entry.path)
             if not (vbt_entry.id is in vbt_ids) then
                 set vbt_empty.message to "Bundle index points to a missing object: " + vbt_entry.path
+                give back vbt_empty
+            end
+            if bundle_object_type(vbt_types, vbt_entry.id) is not tree_kind(vbt_entry.mode) then
+                set vbt_empty.message to "Bundle index entry '" + vbt_entry.path + "' expects " + tree_kind(vbt_entry.mode) + " but points to " + bundle_object_type(vbt_types, vbt_entry.id) + ": " + vbt_entry.id
                 give back vbt_empty
             end
         end
@@ -2178,7 +2213,7 @@ module AppGit
     end
 
     to usage(usg_placeholder)
-        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rbl [--repo DIR] [--stale-lock-age SECONDS] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p|-e] ID        Show type, size, content, or check existence\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] [--name-only] ID    List a tree, recursively with -r\n  ls-files                         List the saved index\n  add [-A|--all] [PATH...]         Stage work-tree files in the index\n  rm [-c|--cached] PATH...         Remove paths from the index and work tree\n  reset [PATH...]                  Reset the index from HEAD\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]\n                                   Commit the work tree and move HEAD\n  log [ID] [-n COUNT] [--oneline]  Show first-parent history\n  checkout ID [--target DIR]       Write a commit or tree to a directory\n  status [--porcelain]             Compare HEAD with the work tree\n  stats | count-objects            Show object database counts\n  fsck [--repair]                  Verify or repair object database integrity\n  repair                           Drop corrupt or duplicate object records\n  gc [--dry-run]                   Remove objects unreachable from refs, HEAD or index\n  bundle PATH                      Write all metadata to a portable JSON bundle\n  restore PATH [--force]           Restore metadata from a portable bundle\n  lock                             Show the repository lock state\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  branch -d NAME                   Delete a branch\n  branch -m OLD NEW                Rename a branch\n  branch --show-current            Print the current branch name\n  tag [NAME [ID]]                  List tags or create a lightweight tag\n  tag -d NAME                      Delete a tag\n  rev-parse [--short] [--verify] [--abbrev-ref] NAME\n                                   Resolve a ref, HEAD or object id\n  version                          Print the app-git version\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
+        give back "app-git - content-addressable blob/tree/commit store\n\nUsage:\n  rb run src/app-git.rbl [--repo DIR] [--stale-lock-age SECONDS] <command> [options]\n\nCommands:\n  init [DIR]                       Create a repository\n  hash-object [-w] [--text TEXT] FILE\n                                   Hash a blob, optionally store it\n  cat-file [-t|-s|-p|-e] ID        Show type, size, content, or check existence\n  write-tree [--entry MODE NAME ID]...\n                                   Build a tree from entries\n  ls-tree [-r] [--name-only] ID    List a tree, recursively with -r\n  ls-files                         List the saved index\n  add [-A|--all] [PATH...]         Stage work-tree files in the index\n  rm [-c|--cached] PATH...         Remove paths from the index and work tree\n  reset [PATH...]                  Reset the index from HEAD\n  commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]\n                                   Create a commit without moving HEAD\n  commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID|--staged]\n                                   Commit the work tree, a tree, or the index\n  log [ID] [-n COUNT] [--oneline]  Show first-parent history\n  rev-list [ID] [-n COUNT] [--count]\n                                   List commits reachable from HEAD or an id\n  checkout [ID] [-b BRANCH] [--target DIR]\n                                   Write a commit or tree, optionally switching\n  status [--porcelain]             Compare HEAD with the work tree\n  diff [FROM [TO]] [--name-only|--name-status]\n                                   Compare commits, trees or the work tree\n  stats | count-objects            Show object database counts\n  fsck [--repair]                  Verify or repair object database integrity\n  repair                           Drop corrupt or duplicate object records\n  gc [--dry-run]                   Remove objects unreachable from refs, HEAD or index\n  bundle PATH                      Write all metadata to a portable JSON bundle\n  restore PATH [--force]           Restore metadata from a portable bundle\n  lock                             Show the repository lock state\n  unlock                           Remove a stale repository lock\n  refs                             List refs and HEAD\n  branch [NAME]                    List branches or create one at HEAD\n  branch -d NAME                   Delete a branch\n  branch -m OLD NEW                Rename a branch\n  branch --show-current            Print the current branch name\n  tag [NAME [ID]]                  List tags or create a lightweight tag\n  tag -d NAME                      Delete a tag\n  rev-parse [--short] [--verify] [--abbrev-ref] NAME\n                                   Resolve a ref, HEAD or object id\n  version                          Print the app-git version\n  help                             Show this help\n\nObjects are addressed by the SHA-256 of their canonical payload.  The store\nkeeps them in one append-only database file.  Because Redblue has no directory\ncreation call, init and checkout need their target directories to exist."
     end
 
     to cli_hash_object(cho_repo, cho_args)
@@ -2630,14 +2665,26 @@ module AppGit
                     give back command_error(crl_token + " needs a count.")
                 end
                 set crl_parsed to number_or_nothing(crl_args[crl_index + 1])
-                if crl_parsed is nothing or crl_parsed < 0 or floor(crl_parsed) is not crl_parsed then
+                if crl_parsed is nothing then
+                    give back command_error("rev-list count must be a non-negative whole number.")
+                end
+                if crl_parsed < 0 then
+                    give back command_error("rev-list count must be a non-negative whole number.")
+                end
+                if floor(crl_parsed) is not crl_parsed then
                     give back command_error("rev-list count must be a non-negative whole number.")
                 end
                 set crl_limit to floor(crl_parsed)
                 set crl_index to crl_index + 2
             else if starts_with(crl_token, "--max-count=") then
                 set crl_parsed to number_or_nothing(text.slice(crl_token, length("--max-count="), length(crl_token) - length("--max-count=")))
-                if crl_parsed is nothing or crl_parsed < 0 or floor(crl_parsed) is not crl_parsed then
+                if crl_parsed is nothing then
+                    give back command_error("rev-list count must be a non-negative whole number.")
+                end
+                if crl_parsed < 0 then
+                    give back command_error("rev-list count must be a non-negative whole number.")
+                end
+                if floor(crl_parsed) is not crl_parsed then
                     give back command_error("rev-list count must be a non-negative whole number.")
                 end
                 set crl_limit to floor(crl_parsed)
@@ -3867,6 +3914,10 @@ module AppGit
             set rcm_result to cli_commit(rcm_repo, rcm_rest)
         else if rcm_command is "log" then
             set rcm_result to cli_log(rcm_repo, rcm_rest)
+        else if rcm_command is "rev-list" or rcm_command is "revlist" then
+            set rcm_result to cli_rev_list(rcm_repo, rcm_rest)
+        else if rcm_command is "diff" then
+            set rcm_result to cli_diff(rcm_repo, rcm_rest)
         else if rcm_command is "checkout" then
             set rcm_result to cli_checkout(rcm_repo, rcm_rest)
         else if rcm_command is "status" then

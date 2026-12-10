@@ -42,19 +42,31 @@ Redblue does not expose SHA-1 or zlib compression.
   `repair` and `fsck --repair`, honour the lock; read-only commands such as
   `branch --list`, `tag --list`, and plain `fsck` stay lock-free. A process can
   only release or refresh the exact lease it acquired, so a reclaiming writer is
-  never unlocked by the previous owner.
+  never unlocked by the previous owner. Acquisition reads the installed lease
+  back and fails clearly if another writer won the check-then-rename race, so a
+  mutating command never reports success while running without its own lock.
 - Portable JSON bundles (`bundle`/`restore`) that capture objects, refs, HEAD,
   and the index. Restore validates every object, ref, HEAD, and index entry
-  before writing, refuses non-empty repositories unless `--force` is used, and
+  before writing, including type matching for branch refs, detached HEAD, and
+  index modes, refuses non-empty repositories unless `--force` is used, and
   rolls back already-written metadata if a later write fails.
 - Index staging with `add`, `rm`, and `reset`, including `add --all` work-tree
   reconciliation and `rm --cached` index-only removal.
 - Transactional checkout: every target is validated before writing, directory
   collisions are rejected up front, and a write failure restores overwritten
-  files and removes newly created ones.
+  files and removes newly created ones. `checkout -b BRANCH` creates and
+  switches to a branch, rolling the branch and HEAD back if the checkout fails.
+- Staged commits with `commit --staged` (also `--index`), which builds a commit
+  from the saved index instead of rescanning the work tree.
+- `diff` between commits, trees, or the work tree, with `--name-only` and
+  `--name-status` modes, and `rev-list` traversal with `--count`, `-n`, and
+  `--max-count` limits.
 - A line-oriented CLI for scripting and manual inspection, including
   `log --oneline`, `branch --show-current`, `ls-tree --name-only`,
   `rev-parse --abbrev-ref`, and `count-objects`.
+- Empty-repository reads (`status`, `log`, `diff`, `refs`, `fsck`, and
+  `count-objects`) stay coherent before the first commit, and malformed or
+  dead-owner locks are reported and recoverable without touching valid data.
 
 ## Layout
 
@@ -72,6 +84,12 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_slice3_test.rbl` - lock tokens and lease refresh, bundle
   export/restore validation and rollback, index staging, checkout collision
   preflight, and the expanded CLI surface.
+- `tests/app-git_slice3_hardening_edgecases_test.rbl` - diff/rev-list,
+  `commit --staged`, `checkout -b` rollback, empty-repository reads,
+  torn-database repair/gc, lock recovery, and ref/HEAD/index corruption tests.
+- `tests/app-git_slice3_concurrency_bundle_test.rbl` - on-disk lease ownership
+  verification, aged-lease reclaim through the CLI, and bundle type validation
+  for branch refs, detached HEAD, and index entries.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
@@ -119,10 +137,12 @@ has no directory-creation API.
 | `rm [-c\|--cached] PATH...` | Remove paths from the index and optionally the work tree. |
 | `reset [PATH...]` | Reset the index from HEAD, or just the named paths. |
 | `commit-tree TREE [-p PARENT]... -m MESSAGE [--author WHO] [--time SECONDS]` | Create a commit without moving HEAD. |
-| `commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID]` | Commit the work tree and move HEAD. |
+| `commit -m MESSAGE [--author WHO] [--time SECONDS] [--tree ID\|--staged]` | Commit the work tree, a supplied tree, or the saved index and move HEAD. |
 | `log [ID] [-n COUNT] [--oneline]` | Show first-parent history from HEAD or `ID`, optionally limited or summarized. |
-| `checkout ID [--target DIR]` | Write a commit or tree into an existing directory. |
+| `rev-list [ID] [-n COUNT] [--count]` | List commits reachable from HEAD or `ID`, optionally counted or limited. |
+| `checkout [ID] [-b BRANCH] [--target DIR]` | Write a commit or tree into an existing directory, optionally creating and switching to a branch. |
 | `status [--porcelain]` | Compare HEAD with the work tree. |
+| `diff [FROM [TO]] [--name-only\|--name-status]` | Compare the work tree with HEAD, or compare two commits/trees. |
 | `stats`, `count-objects` | Show object database counts. |
 | `fsck [--repair]` | Verify integrity, or repair torn/duplicate object records first. |
 | `repair` | Drop corrupt and duplicate object records while keeping valid objects. |
@@ -185,7 +205,9 @@ Important functions:
 | `commit(repo, message, author, timestamp)` | Commits the work tree and updates HEAD. |
 | `checkout(repo, id, target)` | `{ok, id, target, files, paths, entries, message}` |
 | `history(repo, start)` | `{ok, commits, message}` |
+| `rev_list(repo, start, limit)` | `{ok, ids, message}` with commits reachable from `start` (or HEAD). |
 | `status(repo)` | `{ok, head, changed, missing, untracked, clean, message}` |
+| `diff_work_tree(repo, base)`, `diff_tree_ids(repo, from, to)` | `{ok, entries, added, deleted, modified, base, tip, message}` change summaries. |
 | `ref_get`, `ref_set`, `ref_delete`, `list_refs` | Read and mutate named refs. |
 | `resolve_ref`, `head_ref`, `head_commit`, `set_head`, `update_head` | Resolve and move HEAD. |
 | `read_index`, `write_index` | Read or replace the index file with validated entries. |

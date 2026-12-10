@@ -1,0 +1,110 @@
+// Slice 3 concurrency and bundle-type hardening: acquired lease ownership is
+// verified on disk, aged leases are reclaimed through the CLI, and bundles are
+// rejected when a branch ref, detached HEAD, or index entry points at the
+// wrong kind of object.
+
+test "lock acquisition persists a unique ownership token"
+    import AppGit
+    set root to "tests/.app_git_s3_conc_lock"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set first to AppGit.acquire_lock(repo)
+    expect first.ok to be yes
+    expect first.stale to be no
+    expect length(first.token) > 0 to be yes
+    set raw to trim(files.read(repo.lock_path))
+    set payload to json.parse(raw)
+    expect payload.token to be first.token
+    expect payload.pid is AppGit.current_pid("/proc") to be yes
+    set status to AppGit.lock_status(repo, 0)
+    expect status.valid to be yes
+    expect status.token to be first.token
+    expect AppGit.release_lock_owned(repo, first.token).removed to be yes
+    set second to AppGit.acquire_lock(repo)
+    expect second.ok to be yes
+    expect second.token is not first.token to be yes
+    set refreshed to AppGit.refresh_lock(repo, second.token)
+    expect refreshed.ok to be yes
+    expect json.parse(trim(files.read(repo.lock_path))).token to be second.token
+    expect AppGit.release_lock_owned(repo, second.token).removed to be yes
+    AppGit.remove_repo(root)
+end
+
+test "CLI mutating command reclaims an aged lock when allowed"
+    import AppGit
+    set root to "tests/fixtures/hardening"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    set repo to AppGit.open_repo(root).repo
+    files.write(repo.lock_path, json.stringify({pid: AppGit.current_pid("/proc"), time: floor(time_now().seconds) - 600, app: "app-git", version: "0.3.0", token: "aged-owner"}) + "\n")
+    set aged to AppGit.lock_status(repo, 60)
+    expect aged.valid to be yes
+    expect aged.stale to be yes
+    set reclaimed to AppGit.run_command_ex(root, ["add", "--all"], 60)
+    expect reclaimed.ok to be yes
+    expect files.exists(repo.lock_path) to be no
+    set again to AppGit.run_command_ex(root, ["add", "--all"], 0)
+    expect again.ok to be yes
+    AppGit.remove_repo(root)
+end
+
+test "bundle validation rejects refs and index entries with the wrong object type"
+    import AppGit
+    set source_root to "tests/.app_git_s3_bundle_type_src"
+    set target_root to "tests/.app_git_s3_bundle_type_tgt"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    set source to AppGit.init(source_root).repo
+    set built to AppGit.write_tree_from_files(source, [{path: "blob.txt", content: "data\n"}])
+    expect built.ok to be yes
+    set blob_id to built.blobs[0].id
+    set commit to AppGit.write_commit(source, built.id, [], "Ada", "type", 1).id
+    set objects_raw to files.read(source.objects_path)
+    set target to AppGit.init(target_root).repo
+    set base to AppGit.write_tree_from_files(target, [{path: "keep.txt", content: "keep\n"}])
+    set base_commit to AppGit.write_commit(target, base.id, [], "Ada", "keep", 1).id
+    expect AppGit.update_head(target, base_commit).ok to be yes
+    set before_objects to files.read(target.objects_path)
+    set before_head to AppGit.head_commit(target).id
+
+    set bad_branch to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: json.stringify([{name: "refs/heads/main", id: blob_id}]), head: "refs/heads/main", index: "[]"}), yes)
+    expect bad_branch.ok to be no
+    expect contains(bad_branch.message, "does not point to a commit") to be yes
+
+    set bad_head to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: "[]", head: built.id, index: "[]"}), yes)
+    expect bad_head.ok to be no
+    expect contains(bad_head.message, "detached HEAD") to be yes
+
+    set bad_index to AppGit.restore_bundle_text(target, json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: "[]", head: commit, index: json.stringify([{path: "sub", id: blob_id, mode: "160000"}])}), yes)
+    expect bad_index.ok to be no
+    expect contains(bad_index.message, "expects commit") to be yes
+
+    expect files.read(target.objects_path) to be before_objects
+    expect AppGit.head_commit(target).id to be before_head
+    expect AppGit.verify_repo(target).ok to be yes
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end
+
+test "bundle allows lightweight tags to point at non-commit objects"
+    import AppGit
+    set source_root to "tests/.app_git_s3_bundle_tag_src"
+    set target_root to "tests/.app_git_s3_bundle_tag_tgt"
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+    set source to AppGit.init(source_root).repo
+    set built to AppGit.write_tree_from_files(source, [{path: "tagged.txt", content: "tagged\n"}])
+    set blob_id to built.blobs[0].id
+    set commit to AppGit.write_commit(source, built.id, [], "Ada", "tag", 1).id
+    set objects_raw to files.read(source.objects_path)
+    set target to AppGit.init(target_root).repo
+    set bundle to json.stringify({format: "app-git-bundle", version: 1, objects: objects_raw, refs: json.stringify([{name: "refs/tags/blobtag", id: blob_id}]), head: commit, index: "[]"})
+    set restored to AppGit.restore_bundle_text(target, bundle, no)
+    expect restored.ok to be yes
+    expect restored.refs to be 1
+    expect AppGit.resolve_ref(target, "blobtag").id to be blob_id
+    expect AppGit.head_commit(target).id to be commit
+    expect AppGit.verify_repo(target).ok to be yes
+    AppGit.remove_repo(source_root)
+    AppGit.remove_repo(target_root)
+end
