@@ -30,6 +30,7 @@ module AppLsp
     constant MAX_STATE_BYTES to 8388608
     constant MAX_FRAME_BYTES to 8388608
     constant MAX_PENDING_REQUESTS to 256
+    constant MAX_CANCELLED_REQUESTS to 256
     constant MAX_COMPLETIONS to 100
 
     constant ERROR_PARSE to -32700
@@ -809,6 +810,42 @@ module AppLsp
         give back hlr_out
     end
 
+    // Cancellation keys accumulate until a matching request is handled.  A
+    // client (or a foreign snapshot) can therefore name arbitrarily many ids
+    // that never arrive, so the set has to be bounded or it eventually bloats
+    // every snapshot.  Keep the most recent keys, matching the way a bounded
+    // scheduler favours recent work, and drop non-text/duplicate entries.
+    to hcancelled_trim(hct_items)
+        set hct_unique to []
+        if not is_list(hct_items) then
+            give back hct_unique
+        end
+        for each hct_item in hct_items
+            if is_text(hct_item) then
+                set hct_found to no
+                for each hct_existing in hct_unique
+                    if hct_existing is hct_item then
+                        set hct_found to yes
+                    end
+                end
+                if hct_found is no then
+                    set hct_unique to push(hct_unique, hct_item)
+                end
+            end
+        end
+        if length(hct_unique) <= MAX_CANCELLED_REQUESTS then
+            give back hct_unique
+        end
+        set hct_start to length(hct_unique) - MAX_CANCELLED_REQUESTS
+        set hct_result to []
+        set hct_index to hct_start
+        while hct_index < length(hct_unique)
+            set hct_result to push(hct_result, hct_unique[hct_index])
+            set hct_index to hct_index + 1
+        end
+        give back hct_result
+    end
+
     to hcancelled_has(hch_state, hch_id)
         set hch_key to hid_key(hch_id)
         for each hch_item in hstate_ensure(hch_state).cancelled
@@ -829,7 +866,7 @@ module AppLsp
             end
         end
         if hca_found is no then
-            set hca_next.cancelled to push(hca_next.cancelled, hca_key)
+            set hca_next.cancelled to hcancelled_trim(push(hca_next.cancelled, hca_key))
             set hca_next.stats to hstats_bump(hca_next.stats, "cancellations", 1)
         end
         give back hca_next
@@ -1237,24 +1274,10 @@ module AppLsp
     // "string:abc".  Only text entries are meaningful; duplicates and foreign
     // value types are dropped so a hand-edited snapshot cannot poison dispatch.
     to hstate_restore_cancelled(hrc_items)
-        set hrc_result to []
         if not is_list(hrc_items) then
-            give back hrc_result
+            give back []
         end
-        for each hrc_item in hrc_items
-            if is_text(hrc_item) then
-                set hrc_found to no
-                for each hrc_existing in hrc_result
-                    if hrc_existing is hrc_item then
-                        set hrc_found to yes
-                    end
-                end
-                if hrc_found is no then
-                    set hrc_result to push(hrc_result, hrc_item)
-                end
-            end
-        end
-        give back hrc_result
+        give back hcancelled_trim(hrc_items)
     end
 
     // Rebuild queued requests from a snapshot.  The id key and sequence number
@@ -1932,7 +1955,10 @@ module AppLsp
         set hrq_next to hstate_clone(hrq_state)
         set hrq_exit to no
 
-        if hrq_is_request is yes and hcancelled_has(hrq_state, hrq_id) is yes then
+        // A cancellation request may legitimately reference its own id (or an
+        // id that was cancelled earlier); it still deserves its JSON-RPC
+        // acknowledgement instead of being short-circuited as the victim.
+        if hrq_is_request is yes and hrq_method is not "$/cancelRequest" and hcancelled_has(hrq_state, hrq_id) is yes then
             set hrq_next to hcancelled_remove(hrq_next, hrq_id)
             set hrq_next.received to hrq_next.received + 1
             set hrq_next.stats to hstats_bump(hrq_next.stats, "requests", 1)
@@ -2162,6 +2188,11 @@ module AppLsp
             end
         end
         for each ssh_body in ssh_report.bodies
+            // LSP `exit` is terminal; ignore any frames that follow it instead
+            // of acting on a request the client sent after asking us to quit.
+            if ssh_exit is yes then
+                break
+            end
             set ssh_result to handle_body(ssh_next, ssh_body)
             set ssh_next to ssh_result.state
             set ssh_processed to ssh_processed + 1
@@ -2205,12 +2236,22 @@ module AppLsp
         end
         set sss_stage to []
         set sss_cancel_dirty to no
+        set sss_saw_exit to no
         for each sss_body in sss_report.bodies
+            // `exit` is terminal; do not stage or act on later frames.
+            if sss_saw_exit is yes then
+                break
+            end
             set sss_message to nothing
             try
                 set sss_message to json.parse(sss_body)
             catch error
                 set sss_message to nothing
+            end
+            if is_record(sss_message) then
+                if hrecord_get(sss_message, "method", "") is "exit" then
+                    set sss_saw_exit to yes
+                end
             end
             set sss_cancel to no
             if is_record(sss_message) then
@@ -2239,8 +2280,10 @@ module AppLsp
         set sss_exit to no
         set sss_persisted to 0
         set sss_persist_error to ""
+        set sss_processed to 0
         for each sss_entry in sss_stage
             set sss_result to handle_body(sss_next, sss_entry.body)
+            set sss_processed to sss_processed + 1
             set sss_next to sss_result.state
             for each sss_message in sss_result.messages
                 set sss_messages to push(sss_messages, sss_message)
@@ -2280,7 +2323,7 @@ module AppLsp
                 end
             end
         end
-        give back {state: sss_next, messages: sss_messages, errors: sss_errors, exit: sss_exit, output: render_messages(sss_messages), persisted: sss_persisted, persist_error: sss_persist_error, processed: length(sss_stage)}
+        give back {state: sss_next, messages: sss_messages, errors: sss_errors, exit: sss_exit, output: render_messages(sss_messages), persisted: sss_persisted, persist_error: sss_persist_error, processed: sss_processed}
     end
 
     to append_messages(apm_target, apm_items)
@@ -2652,14 +2695,17 @@ module AppLsp
 
     to run_command(rcm_arguments)
         set rcm_parsed to parse_args(rcm_arguments)
-        if length(rcm_parsed.errors) > 0 then
-            give back hrun_result(no, "", rcm_parsed.errors[0], rcm_parsed, nothing)
-        end
+        // `--help`/`--version` are informational and win over unrelated option
+        // errors, matching conventional CLI behaviour.  A malformed argument
+        // container still reports its error because neither flag is parsed.
         if rcm_parsed.help is yes then
             give back hrun_result(yes, help_text(0), "", rcm_parsed, nothing)
         end
         if rcm_parsed.version is yes then
             give back hrun_result(yes, SERVER_NAME + " " + SERVER_VERSION, "", rcm_parsed, nothing)
+        end
+        if length(rcm_parsed.errors) > 0 then
+            give back hrun_result(no, "", rcm_parsed.errors[0], rcm_parsed, nothing)
         end
         if rcm_parsed.command is "check" or rcm_parsed.command is "outline" then
             if rcm_parsed.file is nothing then

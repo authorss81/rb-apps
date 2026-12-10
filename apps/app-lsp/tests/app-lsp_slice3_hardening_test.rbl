@@ -1,0 +1,123 @@
+// app-lsp Slice 3 production-hardening tests.
+//
+// These cover three real-world failure modes that the earlier suites did not:
+// unbounded cancellation growth in persisted state, a scheduled cancellation
+// request that names its own id, and CLI/lifecycle precedence rules.  Every
+// temporary path lives below tests/ and is removed again.
+
+test "slice3 cancellation keys are bounded and keep the most recent ids"
+    import AppLsp
+    set b1_state to AppLsp.new_state(0)
+    set b1_i to 0
+    while b1_i < 300
+        set b1_cancelled to AppLsp.cancel_request(b1_state, b1_i)
+        expect b1_cancelled.ok to be yes
+        set b1_state to b1_cancelled.state
+        set b1_i to b1_i + 1
+    end
+    expect length(b1_state.cancelled) to be 256
+    expect b1_state.cancelled[0] to be "number:44"
+    expect b1_state.cancelled[255] to be "number:299"
+    expect b1_state.stats.cancellations to be 300
+
+    // The most recent cancellation still cancels its request, while the
+    // oldest id was evicted and is processed normally.
+    set b1_recent to {jsonrpc: "2.0", id: 299, method: "workspace/symbol", params: {query: ""}}
+    set b1_old to {jsonrpc: "2.0", id: 0, method: "workspace/symbol", params: {query: ""}}
+    set b1_recent_result to AppLsp.handle_body(b1_state, json.stringify(b1_recent))
+    expect b1_recent_result.messages[0].error.code to be -32800
+    set b1_old_result to AppLsp.handle_body(b1_recent_result.state, json.stringify(b1_old))
+    expect AppLsp.hrecord_get(b1_old_result.messages[0], "error", nothing) to be nothing
+
+    set b1_path to "tests/.app_lsp_slice3_cancel_budget.json"
+    for each b1_cleanup in [b1_path, b1_path + ".bak"]
+        if files.exists(b1_cleanup) then
+            files.delete(b1_cleanup)
+        end
+    end
+    set b1_saved to AppLsp.save_state(b1_path, b1_old_result.state)
+    expect b1_saved.ok to be yes
+    set b1_loaded to AppLsp.load_state(b1_path)
+    expect b1_loaded.ok to be yes
+    expect length(b1_loaded.state.cancelled) <= 256 to be yes
+    expect b1_loaded.state.cancelled[length(b1_loaded.state.cancelled) - 1] to be "number:299"
+    for each b1_cleanup in [b1_path, b1_path + ".bak"]
+        if files.exists(b1_cleanup) then
+            files.delete(b1_cleanup)
+        end
+    end
+end
+
+test "slice3 restored cancellation keys are deduplicated and bounded"
+    import AppLsp
+    set b2_items to ["number:1", 5, "number:1", "string:abc"]
+    set b2_i to 0
+    while b2_i < 300
+        set b2_items to push(b2_items, "number:" + to_text(b2_i))
+        set b2_i to b2_i + 1
+    end
+    set b2_restored to AppLsp.hstate_restore_cancelled(b2_items)
+    expect length(b2_restored) to be 256
+    expect b2_restored[length(b2_restored) - 1] to be "number:299"
+    expect contains(b2_restored, "string:abc") to be no
+    set b2_unique to yes
+    set b2_index to 0
+    while b2_index < length(b2_restored)
+        set b2_scan to b2_index + 1
+        while b2_scan < length(b2_restored)
+            if b2_restored[b2_index] is b2_restored[b2_scan] then
+                set b2_unique to no
+            end
+            set b2_scan to b2_scan + 1
+        end
+        set b2_index to b2_index + 1
+    end
+    expect b2_unique to be yes
+end
+
+test "slice3 scheduled self-cancel receives a null acknowledgement"
+    import AppLsp
+    set b3_cancel to {jsonrpc: "2.0", id: 42, method: "$/cancelRequest", params: {id: 42}}
+    set b3_result to AppLsp.serve_stream_scheduled(AppLsp.new_state(0), AppLsp.frame_message(b3_cancel), {max_frame_bytes: 8388608})
+    expect length(b3_result.errors) to be 0
+    expect length(b3_result.messages) to be 1
+    expect b3_result.messages[0].id to be 42
+    expect b3_result.messages[0].result to be nothing
+    expect AppLsp.hrecord_get(b3_result.messages[0], "error", nothing) to be nothing
+    expect b3_result.state.stats.requests to be 1
+    expect b3_result.state.stats.errors to be 0
+    expect b3_result.state.stats.cancellations to be 1
+end
+
+test "slice3 help and version win over unrelated option errors"
+    import AppLsp
+    set b4_help to AppLsp.run_command(["--help", "--bogus"])
+    expect b4_help.ok to be yes
+    expect contains(b4_help.output, "Usage:") to be yes
+    expect b4_help.error to be ""
+    set b4_version to AppLsp.run_command(["--bogus", "--version"])
+    expect b4_version.ok to be yes
+    expect b4_version.output to be "app-lsp 0.1.0"
+    expect b4_version.error to be ""
+    set b4_bad to AppLsp.run_command(["--bogus"])
+    expect b4_bad.ok to be no
+    expect contains(b4_bad.error, "unknown option") to be yes
+    set b4_container to AppLsp.run_command("not a list")
+    expect b4_container.ok to be no
+    expect contains(b4_container.error, "list of option strings") to be yes
+end
+
+test "slice3 exit terminates hardened and scheduled streams"
+    import AppLsp
+    set b5_exit to {jsonrpc: "2.0", method: "exit"}
+    set b5_after to {jsonrpc: "2.0", id: 9, method: "initialize", params: {}}
+    set b5_stream to AppLsp.frame_message(b5_exit) + AppLsp.frame_message(b5_after)
+    set b5_hardened to AppLsp.serve_stream_hardened(AppLsp.new_state(0), b5_stream, {max_frame_bytes: 8388608})
+    expect b5_hardened.exit to be yes
+    expect length(b5_hardened.messages) to be 0
+    expect b5_hardened.processed to be 1
+    set b5_scheduled to AppLsp.serve_stream_scheduled(AppLsp.new_state(0), b5_stream, {max_frame_bytes: 8388608})
+    expect b5_scheduled.exit to be yes
+    expect length(b5_scheduled.messages) to be 0
+    expect b5_scheduled.processed to be 1
+end
