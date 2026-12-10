@@ -17,15 +17,26 @@ request queue, definition/completion navigation, and a complete CLI.
 - `textDocument/didOpen`, `didChange`, `didSave`, and `didClose` notifications.
 - `textDocument/publishDiagnostics` after every open, change, and save.
 - `textDocument/documentSymbol` and `workspace/symbol` outline queries.
-- `textDocument/definition` and `textDocument/completion` navigation from open
-  document symbols.
+- `textDocument/definition`, `textDocument/references`, and
+  `textDocument/completion` navigation from open document symbols.
 - `textDocument/hover` symbol lookup (returns symbol detail/name, or `null`).
+- `textDocument/documentHighlight` highlights every whole-word occurrence of the
+  identifier under the cursor in the active document.
+- `workspace/symbol` results include a standard `location` (`uri` plus range)
+  while retaining the document-symbol fields for backward compatibility.
+- Stale out-of-order `textDocument/didChange` notifications are ignored so a
+  newer document version is never regressed by an older edit; equal versions
+  still apply.
 - Diagnostics for unterminated strings, balanced delimiters, stray `end`
   keywords, and unclosed blocks.
 - CLI modes for checking diagnostics and outlines without starting a daemon.
 - Checksummed JSON state snapshots with atomic temporary-file renames, a
   `.bak` copy of the previous valid snapshot, and automatic recovery when the
-  primary snapshot is missing or corrupt.
+  primary snapshot is missing or corrupt. Malformed persisted documents and
+  counter types are sanitized on load.
+- Optimistic-concurrency snapshot saves: read the current checksum, then write
+  only when the file still matches, so two processes cannot silently overwrite
+  each other's state.
 - A lossless frame report that distinguishes incomplete headers, missing or
   invalid `Content-Length`, oversized frames, and truncated bodies, and that
   resynchronizes to the next frame when a header is malformed.
@@ -51,6 +62,8 @@ request queue, definition/completion navigation, and a complete CLI.
   `import AppLsp` resolves from the project root and from `src/`.
 - `tests/app-lsp_test.rb` - original deterministic unit and integration tests.
 - `tests/app-lsp_test.rbl` - Slice 2 hardening and edge-case tests.
+- `tests/app-lsp_edge_test.rbl` - UTF-8, lifecycle, highlight, concurrency, and
+  CLI regression tests.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -181,8 +194,12 @@ Important functions:
 | `load_state(path)` | load a snapshot, recovering from `.bak` |
 | `state_info(path)` | compact snapshot metadata |
 | `definition_result(state, params)` | LSP definition locations |
+| `references_result(state, params)` | LSP reference locations across open documents |
+| `document_highlight_result(state, params)` | whole-word highlights in one document |
 | `completion_result(state, params)` | symbol completion items |
 | `word_at_position(text, line, character)` | identifier under a position |
+| `state_disk_checksum(path)` | current validated snapshot checksum |
+| `save_state_checked(path, state, expected)` | compare-and-swap snapshot save |
 | `parse_args(arguments)` | parsed CLI options |
 | `run_command(arguments)` | testable CLI result |
 | `new_state(received)` | initial server state |
@@ -222,7 +239,9 @@ The suite covers framing, byte-accurate content lengths, diagnostics,
 outlines, document lifecycle, ranged edits, workspace symbols, JSON-RPC
 errors, shutdown/exit, CLI help text, state round-trips, backup recovery,
 checksum rejection, frame fault classification, cancellation scheduling,
-request queueing, definition/completion, and CLI replay. It also checks missing
-primary recovery, malformed-value guards across every public helper, strict
-JSON-RPC version/id/params validation, and CLI option containers with wrong
-types.
+request queueing, definition/references/completion, document highlights,
+workspace symbol locations, stale-version edit protection,
+optimistic-concurrency saves, and CLI replay. It
+also checks missing primary recovery, malformed persisted documents and counter
+types, malformed-value guards across every public helper, strict JSON-RPC
+version/id/params validation, and CLI option containers with wrong types.

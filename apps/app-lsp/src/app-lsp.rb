@@ -943,7 +943,7 @@ module AppLsp
     // ---- LSP request handlers ----------------------------------------------
 
     to initialize_result(ini_params)
-        give back {capabilities: {textDocumentSync: {openClose: yes, change: 1, save: {includeText: yes}}, documentSymbolProvider: yes, definitionProvider: yes, completionProvider: {resolveProvider: no, triggerCharacters: []}, hoverProvider: yes}, serverInfo: {name: SERVER_NAME, version: SERVER_VERSION}}
+        give back {capabilities: {textDocumentSync: {openClose: yes, change: 1, save: {includeText: yes}}, documentSymbolProvider: yes, definitionProvider: yes, referencesProvider: yes, documentHighlightProvider: yes, completionProvider: {resolveProvider: no, triggerCharacters: []}, hoverProvider: yes}, serverInfo: {name: SERVER_NAME, version: SERVER_VERSION}}
     end
 
     to open_document(opd_state, opd_params)
@@ -990,6 +990,15 @@ module AppLsp
         set chd_existing to find_document(chd_state.documents, chd_document.uri)
         if chd_existing is nothing then
             give back {ok: no, state: chd_state, notification: nothing}
+        end
+        set chd_incoming_version to hrecord_get(chd_document, "version", nothing)
+        set chd_existing_version to hrecord_get(chd_existing, "version", nothing)
+        if is_number(chd_incoming_version) and is_number(chd_existing_version) then
+            if chd_incoming_version < chd_existing_version then
+                set chd_stale_next to hstate_clone(chd_state)
+                set chd_stale_next.received to chd_stale_next.received + 1
+                give back {ok: yes, state: chd_stale_next, notification: publish_notification(chd_document.uri, diagnostics_for(chd_existing.text), chd_existing_version), stale: yes}
+            end
         end
         set chd_text to chd_existing.text
         if is_list(chd_params.contentChanges) then
@@ -1064,10 +1073,11 @@ module AppLsp
     end
 
     to symbols_result(syr_state, syr_params)
+        set syr_safe to hstate_ensure(syr_state)
         if is_record(syr_params) then
             if is_record(syr_params.textDocument) then
                 if is_text(syr_params.textDocument.uri) then
-                    set syr_document to find_document(syr_state.documents, syr_params.textDocument.uri)
+                    set syr_document to find_document(syr_safe.documents, syr_params.textDocument.uri)
                     if syr_document is not nothing then
                         give back outline_for(syr_document.text)
                     end
@@ -1085,10 +1095,13 @@ module AppLsp
             end
         end
         set wsr_result to []
-        for each wsr_document in wsr_state.documents
-            for each wsr_symbol in outline_for(wsr_document.text)
+        set wsr_safe to hstate_ensure(wsr_state)
+        for each wsr_document in wsr_safe.documents
+            set wsr_uri to hrecord_get(wsr_document, "uri", "")
+            for each wsr_symbol in outline_for(hrecord_get(wsr_document, "text", ""))
                 if wsr_query is "" or contains(lowercase(wsr_symbol.name), wsr_query) then
-                    set wsr_result to push(wsr_result, wsr_symbol)
+                    set wsr_entry to {name: wsr_symbol.name, kind: wsr_symbol.kind, detail: wsr_symbol.detail, location: {uri: wsr_uri, range: wsr_symbol.range}, range: wsr_symbol.range, selectionRange: wsr_symbol.selectionRange}
+                    set wsr_result to push(wsr_result, wsr_entry)
                 end
             end
         end
@@ -1280,19 +1293,19 @@ module AppLsp
         if not is_record(hpt_payload) then
             give back {ok: no, state: new_state(0), version: 0, message: "state body is not a JSON object"}
         end
-        give back {ok: yes, state: hstate_restore_payload(hpt_payload), version: hpt_version, message: ""}
+        give back {ok: yes, state: hstate_restore_payload(hpt_payload), version: hpt_version, checksum: hpt_checksum, message: ""}
     end
 
     to hstate_load(hsl_path)
         if htext_present(hsl_path) is no then
-            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, message: "no state path given"}
+            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, checksum: "", message: "no state path given"}
         end
         set hsl_primary to hread_text(hsl_path)
         set hsl_primary_message to ""
         if hsl_primary.ok is yes then
             set hsl_parsed to hstate_parse_text(hsl_primary.text)
             if hsl_parsed.ok is yes then
-                give back {ok: yes, state: hsl_parsed.state, recovered: no, source: hsl_path, path: hsl_path, version: hsl_parsed.version, message: ""}
+                give back {ok: yes, state: hsl_parsed.state, recovered: no, source: hsl_path, path: hsl_path, version: hsl_parsed.version, checksum: hsl_parsed.checksum, message: ""}
             end
             set hsl_primary_message to hsl_parsed.message
         else
@@ -1302,11 +1315,11 @@ module AppLsp
         set hsl_backup_path to hsl_path + BACKUP_SUFFIX
         set hsl_backup to hread_text(hsl_backup_path)
         if hsl_backup.ok is no then
-            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, message: "cannot load state: " + hsl_primary_message}
+            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, checksum: "", message: "cannot load state: " + hsl_primary_message}
         end
         set hsl_backup_parsed to hstate_parse_text(hsl_backup.text)
         if hsl_backup_parsed.ok is no then
-            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, message: "primary state is invalid (" + hsl_primary_message + ") and backup is invalid (" + hsl_backup_parsed.message + ")"}
+            give back {ok: no, state: new_state(0), recovered: no, source: "", path: hsl_path, version: 0, checksum: "", message: "primary state is invalid (" + hsl_primary_message + ") and backup is invalid (" + hsl_backup_parsed.message + ")"}
         end
         set hsl_restore to hatomic_write(hsl_path, hsl_backup.text)
         set hsl_note to "recovered from backup"
@@ -1315,7 +1328,7 @@ module AppLsp
         end
         set hsl_recovered_state to hsl_backup_parsed.state
         set hsl_recovered_state.stats to hstats_bump(hsl_recovered_state.stats, "recovered", 1)
-        give back {ok: yes, state: hsl_recovered_state, recovered: yes, source: hsl_backup_path, path: hsl_path, version: hsl_backup_parsed.version, message: hsl_note}
+        give back {ok: yes, state: hsl_recovered_state, recovered: yes, source: hsl_backup_path, path: hsl_path, version: hsl_backup_parsed.version, checksum: hsl_backup_parsed.checksum, message: hsl_note}
     end
 
     to hstate_save(hsv_path, hsv_state)
@@ -1361,7 +1374,60 @@ module AppLsp
         if sta_loaded.ok is no then
             give back {ok: no, path: sta_path, documents: 0, received: 0, initialized: no, shutdown: no, recovered: no, stats: hstats_ensure(nothing), message: sta_loaded.message}
         end
-        give back {ok: yes, path: sta_path, documents: length(sta_loaded.state.documents), received: sta_loaded.state.received, initialized: sta_loaded.state.initialized, shutdown: sta_loaded.state.shutdown, recovered: sta_loaded.recovered, stats: sta_loaded.state.stats, message: sta_loaded.message}
+        give back {ok: yes, path: sta_path, documents: length(sta_loaded.state.documents), received: sta_loaded.state.received, initialized: sta_loaded.state.initialized, shutdown: sta_loaded.state.shutdown, recovered: sta_loaded.recovered, checksum: sta_loaded.checksum, stats: sta_loaded.state.stats, message: sta_loaded.message}
+    end
+
+    // Optimistic concurrency for snapshots: a caller reads a checksum, then
+    // asks to write only if nobody else replaced the file in the meantime.
+
+    to hstate_disk_checksum(hdc_path)
+        if htext_present(hdc_path) is no then
+            give back {ok: no, exists: no, checksum: "", message: "no state path given"}
+        end
+        if files.exists(hdc_path) is no then
+            give back {ok: yes, exists: no, checksum: "", message: "state file is absent"}
+        end
+        set hdc_read to hread_text(hdc_path)
+        if hdc_read.ok is no then
+            give back {ok: no, exists: yes, checksum: "", message: hdc_read.message}
+        end
+        set hdc_parsed to hstate_parse_text(hdc_read.text)
+        if hdc_parsed.ok is no then
+            give back {ok: no, exists: yes, checksum: "", message: hdc_parsed.message}
+        end
+        give back {ok: yes, exists: yes, checksum: hdc_parsed.checksum, message: ""}
+    end
+
+    to hstate_save_checked(hscp_path, hscp_state, hscp_expected)
+        if htext_present(hscp_path) is no then
+            give back {ok: no, conflict: no, path: hscp_path, checksum: "", backed_up: no, message: "no state path given"}
+        end
+        set hscp_expected_value to ""
+        if is_text(hscp_expected) then
+            set hscp_expected_value to hscp_expected
+        else if hscp_expected is not nothing then
+            give back {ok: no, conflict: no, path: hscp_path, checksum: "", backed_up: no, message: "expected checksum must be text"}
+        end
+        set hscp_disk to hstate_disk_checksum(hscp_path)
+        if hscp_disk.ok is no then
+            give back {ok: no, conflict: yes, path: hscp_path, checksum: "", backed_up: no, message: "cannot verify the current state: " + hscp_disk.message}
+        end
+        if hscp_disk.checksum is not hscp_expected_value then
+            give back {ok: no, conflict: yes, path: hscp_path, checksum: hscp_disk.checksum, backed_up: no, message: "state changed on disk; expected checksum " + hscp_expected_value}
+        end
+        set hscp_saved to hstate_save(hscp_path, hscp_state)
+        if hscp_saved.ok is no then
+            give back {ok: no, conflict: no, path: hscp_path, checksum: hscp_saved.checksum, backed_up: hscp_saved.backed_up, message: hscp_saved.message}
+        end
+        give back {ok: yes, conflict: no, path: hscp_path, checksum: hscp_saved.checksum, backed_up: hscp_saved.backed_up, message: hscp_saved.message}
+    end
+
+    to save_state_checked(ssc_path, ssc_state, ssc_expected)
+        give back hstate_save_checked(ssc_path, ssc_state, ssc_expected)
+    end
+
+    to state_disk_checksum(sdc_path)
+        give back hstate_disk_checksum(sdc_path)
     end
 
     // ---- lossless frame diagnostics ----------------------------------------
@@ -1596,6 +1662,104 @@ module AppLsp
         give back cpr_result
     end
 
+    to hword_occurrences(hwo_text, hwo_word)
+        set hwo_result to []
+        if not is_text(hwo_text) or not is_text(hwo_word) then
+            give back hwo_result
+        end
+        if hwo_word is "" then
+            give back hwo_result
+        end
+        set hwo_lines to text.split(hwo_text, "\n")
+        set hwo_line_index to 0
+        while hwo_line_index < length(hwo_lines)
+            set hwo_clean to clean_line(hwo_lines[hwo_line_index]).clean
+            set hwo_from to 0
+            set hwo_limit to length(hwo_clean) - length(hwo_word)
+            while hwo_from <= hwo_limit
+                set hwo_rest to text.slice(hwo_clean, hwo_from, length(hwo_clean) - hwo_from)
+                set hwo_rel to text.index_of(hwo_rest, hwo_word)
+                if hwo_rel is nothing then
+                    break
+                end
+                set hwo_pos to hwo_from + hwo_rel
+                set hwo_before to ""
+                if hwo_pos > 0 then
+                    set hwo_before to char_at(hwo_clean, hwo_pos - 1)
+                end
+                set hwo_after to ""
+                if hwo_pos + length(hwo_word) < length(hwo_clean) then
+                    set hwo_after to char_at(hwo_clean, hwo_pos + length(hwo_word))
+                end
+                if is_word_char(hwo_before) is no and is_word_char(hwo_after) is no then
+                    set hwo_result to push(hwo_result, {line: hwo_line_index, character: hwo_pos})
+                end
+                set hwo_from to hwo_pos + length(hwo_word)
+            end
+            set hwo_line_index to hwo_line_index + 1
+        end
+        give back hwo_result
+    end
+
+    to references_result(rfr_state, rfr_params)
+        set rfr_result to []
+        if not is_record(rfr_params) then
+            give back rfr_result
+        end
+        set rfr_document_info to hrecord_get(rfr_params, "textDocument", nothing)
+        set rfr_position to hrecord_get(rfr_params, "position", nothing)
+        if not is_record(rfr_document_info) or not is_record(rfr_position) then
+            give back rfr_result
+        end
+        set rfr_uri to hrecord_get(rfr_document_info, "uri", nothing)
+        if not is_text(rfr_uri) then
+            give back rfr_result
+        end
+        set rfr_safe to hstate_ensure(rfr_state)
+        set rfr_document to find_document(rfr_safe.documents, rfr_uri)
+        if rfr_document is nothing then
+            give back rfr_result
+        end
+        set rfr_word to word_at_position(hrecord_get(rfr_document, "text", ""), hrecord_get(rfr_position, "line", -1), hrecord_get(rfr_position, "character", -1))
+        if rfr_word is "" then
+            give back rfr_result
+        end
+        set rfr_include to yes
+        set rfr_context to hrecord_get(rfr_params, "context", nothing)
+        if is_record(rfr_context) then
+            if hrecord_get(rfr_context, "includeDeclaration", yes) is no then
+                set rfr_include to no
+            end
+        end
+        set rfr_declarations to []
+        if rfr_include is no then
+            for each rfr_open in rfr_safe.documents
+                for each rfr_symbol in outline_for(hrecord_get(rfr_open, "text", ""))
+                    if rfr_symbol.name is rfr_word then
+                        set rfr_declarations to push(rfr_declarations, hrecord_get(rfr_open, "uri", "") + "|" + to_text(rfr_symbol.selectionRange.start.line) + ":" + to_text(rfr_symbol.selectionRange.start.character))
+                    end
+                end
+            end
+        end
+        for each rfr_open in rfr_safe.documents
+            for each rfr_occurrence in hword_occurrences(hrecord_get(rfr_open, "text", ""), rfr_word)
+                set rfr_key to hrecord_get(rfr_open, "uri", "") + "|" + to_text(rfr_occurrence.line) + ":" + to_text(rfr_occurrence.character)
+                set rfr_skip to no
+                if rfr_include is no then
+                    for each rfr_declaration in rfr_declarations
+                        if rfr_declaration is rfr_key then
+                            set rfr_skip to yes
+                        end
+                    end
+                end
+                if rfr_skip is no then
+                    set rfr_result to push(rfr_result, {uri: hrecord_get(rfr_open, "uri", ""), range: make_span(rfr_occurrence.line, rfr_occurrence.character, rfr_occurrence.line, rfr_occurrence.character + length(rfr_word))})
+                end
+            end
+        end
+        give back rfr_result
+    end
+
     to hover_result(hvr_state, hvr_params)
         if not is_record(hvr_params) then
             give back nothing
@@ -1625,6 +1789,38 @@ module AppLsp
             end
         end
         give back nothing
+    end
+
+    // Highlight every whole-word occurrence of the identifier under the
+    // cursor in the active document.  This mirrors the reference search but is
+    // scoped to one document, as editors expect for textDocument/documentHighlight.
+    to document_highlight_result(dhr_state, dhr_params)
+        set dhr_result to []
+        if not is_record(dhr_params) then
+            give back dhr_result
+        end
+        set dhr_document_info to hrecord_get(dhr_params, "textDocument", nothing)
+        set dhr_position to hrecord_get(dhr_params, "position", nothing)
+        if not is_record(dhr_document_info) or not is_record(dhr_position) then
+            give back dhr_result
+        end
+        set dhr_uri to hrecord_get(dhr_document_info, "uri", nothing)
+        if not is_text(dhr_uri) then
+            give back dhr_result
+        end
+        set dhr_document to find_document(hstate_ensure(dhr_state).documents, dhr_uri)
+        if dhr_document is nothing then
+            give back dhr_result
+        end
+        set dhr_text to hrecord_get(dhr_document, "text", "")
+        set dhr_word to word_at_position(dhr_text, hrecord_get(dhr_position, "line", -1), hrecord_get(dhr_position, "character", -1))
+        if dhr_word is "" then
+            give back dhr_result
+        end
+        for each dhr_occurrence in hword_occurrences(dhr_text, dhr_word)
+            set dhr_result to push(dhr_result, {range: make_span(dhr_occurrence.line, dhr_occurrence.character, dhr_occurrence.line, dhr_occurrence.character + length(dhr_word)), kind: 1})
+        end
+        give back dhr_result
     end
 
     // ---- JSON-RPC dispatch --------------------------------------------------
@@ -1713,13 +1909,21 @@ module AppLsp
             if hrq_is_request then
                 set hrq_messages to push(hrq_messages, response_message(hrq_id, completion_result(hrq_state, hrq_params)))
             end
+        else if hrq_method is "textDocument/references" then
+            if hrq_is_request then
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, references_result(hrq_state, hrq_params)))
+            end
         else if hrq_method is "textDocument/hover" then
             if hrq_is_request then
                 set hrq_messages to push(hrq_messages, response_message(hrq_id, hover_result(hrq_state, hrq_params)))
             end
+        else if hrq_method is "textDocument/documentHighlight" then
+            if hrq_is_request then
+                set hrq_messages to push(hrq_messages, response_message(hrq_id, document_highlight_result(hrq_state, hrq_params)))
+            end
         else if hrq_method is "$/cancelRequest" then
             set hrq_cancel_id to hrecord_get(hrq_params, "id", nothing)
-            if hrq_cancel_id is not nothing then
+            if hrq_cancel_id is not nothing and hvalid_id(hrq_cancel_id) is yes then
                 set hrq_next to hcancelled_add(hrq_next, hrq_cancel_id)
             end
         else if hrq_method is "workspace/didChangeConfiguration" then

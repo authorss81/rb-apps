@@ -1,0 +1,266 @@
+// app-lsp Slice 2 edge-case regression tests.
+//
+// These complement app-lsp_test.rbl with production-hardening checks for
+// UTF-8 framing, multi-edit document lifecycles, cross-document navigation,
+// document highlights, cancel-id validation, lifecycle persistence, corrupt
+// primary recovery, completion bounds, CRLF sources, edit clamping, and the
+// no-persist CLI path. Every temporary path lives under tests/ and is removed.
+
+test "edge utf8 framing is byte accurate"
+    import AppLsp
+    set e1_text to "café ☃ 日本語"
+    set e1_message to {text: e1_text}
+    set e1_body to json.stringify(e1_message)
+    set e1_frame to AppLsp.frame_message(e1_message)
+    expect contains(e1_frame, "Content-Length: " + to_text(AppLsp.byte_length(e1_body))) to be yes
+    set e1_parsed to AppLsp.parse_frames(e1_frame + e1_frame)
+    expect length(e1_parsed) to be 2
+    expect json.parse(e1_parsed[0]).text to be e1_text
+    expect json.parse(e1_parsed[1]).text to be e1_text
+    set e1_report to AppLsp.parse_frames_report(e1_frame, 8388608)
+    expect length(e1_report.bodies) to be 1
+    expect length(e1_report.errors) to be 0
+    expect AppLsp.take_bytes(e1_body, AppLsp.byte_length(e1_body)) to be e1_body
+end
+
+test "edge multiple ranged changes save and close lifecycle"
+    import AppLsp
+    set e2_uri to "file:///edge-lifecycle.rb"
+    set e2_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: e2_uri, languageId: "redblue", version: 1, text: "alpha\nbeta\n"}}}
+    set e2_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(e2_open))
+    set e2_first to {range: json.parse("{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":5}}"), text: "one"}
+    set e2_second to {range: json.parse("{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":4}}"), text: "two"}
+    set e2_change to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: e2_uri, version: 2}, contentChanges: [e2_first, e2_second]}}
+    set e2_changed to AppLsp.serve_stream(e2_opened.state, AppLsp.frame_message(e2_change))
+    set e2_changed_doc to AppLsp.find_document(e2_changed.state.documents, e2_uri)
+    expect e2_changed_doc.text to be "one\ntwo\n"
+    expect e2_changed_doc.version to be 2
+    expect length(e2_changed.messages) to be 1
+    expect e2_changed.messages[0].params.version to be 2
+    set e2_save to {jsonrpc: "2.0", method: "textDocument/didSave", params: {textDocument: {uri: e2_uri, version: 3}, text: "module Saved\nend\n"}}
+    set e2_saved to AppLsp.serve_stream(e2_changed.state, AppLsp.frame_message(e2_save))
+    set e2_saved_doc to AppLsp.find_document(e2_saved.state.documents, e2_uri)
+    expect e2_saved_doc.text to be "module Saved\nend\n"
+    expect e2_saved_doc.version to be 3
+    expect length(e2_saved.messages) to be 1
+    expect length(e2_saved.messages[0].params.diagnostics) to be 0
+    set e2_close to {jsonrpc: "2.0", method: "textDocument/didClose", params: {textDocument: {uri: e2_uri}}}
+    set e2_closed to AppLsp.serve_stream(e2_saved.state, AppLsp.frame_message(e2_close))
+    expect length(e2_closed.state.documents) to be 0
+    expect length(e2_closed.messages) to be 1
+    expect length(e2_closed.messages[0].params.diagnostics) to be 0
+    expect AppLsp.hrecord_get(e2_closed.messages[0].params, "version", "absent") to be "absent"
+end
+
+test "edge open without text and unknown document edits are safe"
+    import AppLsp
+    set e3_uri to "file:///edge-empty.rb"
+    set e3_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: e3_uri, version: 1}}}
+    set e3_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(e3_open))
+    expect length(e3_opened.state.documents) to be 1
+    expect e3_opened.state.documents[0].text to be ""
+    expect length(e3_opened.messages[0].params.diagnostics) to be 0
+    set e3_change to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: "file:///edge-missing.rb", version: 2}, contentChanges: [{text: "module Missing\nend\n"}]}}
+    set e3_changed to AppLsp.serve_stream(e3_opened.state, AppLsp.frame_message(e3_change))
+    expect length(e3_changed.messages) to be 0
+    expect e3_changed.state.received to be e3_opened.state.received + 1
+    set e3_save to {jsonrpc: "2.0", method: "textDocument/didSave", params: {textDocument: {uri: "file:///edge-missing.rb", version: 3}, text: "module Missing\nend\n"}}
+    set e3_saved to AppLsp.serve_stream(e3_changed.state, AppLsp.frame_message(e3_save))
+    expect length(e3_saved.messages) to be 0
+    expect e3_saved.state.received to be e3_opened.state.received + 2
+    set e3_close to {jsonrpc: "2.0", method: "textDocument/didClose", params: {textDocument: {uri: "file:///edge-missing.rb"}}}
+    set e3_closed to AppLsp.serve_stream(e3_saved.state, AppLsp.frame_message(e3_close))
+    expect length(e3_closed.messages) to be 1
+    expect length(e3_closed.messages[0].params.diagnostics) to be 0
+    expect length(e3_closed.state.documents) to be 1
+end
+
+test "edge document highlight finds whole-word occurrences"
+    import AppLsp
+    set e4_uri to "file:///edge-highlight.rb"
+    set e4_source to "module Demo\n    to greet()\n        give back greet\n    end\nend\n"
+    set e4_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: e4_uri, version: 1, text: e4_source}}}
+    set e4_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(e4_open))
+    set e4_request to {jsonrpc: "2.0", id: 70, method: "textDocument/documentHighlight", params: {textDocument: {uri: e4_uri}, position: {line: 1, character: 8}}}
+    set e4_result to AppLsp.serve_stream(e4_opened.state, AppLsp.frame_message(e4_request))
+    expect e4_result.messages[0].id to be 70
+    expect length(e4_result.messages[0].result) to be 2
+    expect e4_result.messages[0].result[0].range.start.line to be 1
+    expect e4_result.messages[0].result[1].range.start.line to be 2
+    expect e4_result.messages[0].result[0].kind to be 1
+    expect AppLsp.document_highlight_result(e4_opened.state, nothing) to be []
+    expect AppLsp.document_highlight_result(e4_opened.state, {textDocument: {uri: "file:///edge-none.rb"}, position: {line: 0, character: 0}}) to be []
+    set e4_init to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message({jsonrpc: "2.0", id: 71, method: "initialize", params: {}}))
+    expect e4_init.messages[0].result.capabilities.documentHighlightProvider to be yes
+end
+
+test "edge invalid cancel ids are ignored while valid ids cancel"
+    import AppLsp
+    set e5_state to AppLsp.new_state(0)
+    set e5_bad to {jsonrpc: "2.0", method: "$/cancelRequest", params: {id: yes}}
+    set e5_bad_result to AppLsp.serve_stream(e5_state, AppLsp.frame_message(e5_bad))
+    expect length(e5_bad_result.state.cancelled) to be 0
+    expect e5_bad_result.state.stats.cancellations to be 0
+    set e5_good to {jsonrpc: "2.0", method: "$/cancelRequest", params: {id: "abc"}}
+    set e5_good_result to AppLsp.serve_stream(e5_bad_result.state, AppLsp.frame_message(e5_good))
+    expect length(e5_good_result.state.cancelled) to be 1
+    expect e5_good_result.state.stats.cancellations to be 1
+    set e5_dup to AppLsp.serve_stream(e5_good_result.state, AppLsp.frame_message(e5_good))
+    expect length(e5_dup.state.cancelled) to be 1
+    expect e5_dup.state.stats.cancellations to be 1
+end
+
+test "edge persistence restores lifecycle flags and counters"
+    import AppLsp
+    set e6_path to "tests/.app_lsp_edge_lifecycle.json"
+    set e6_backup to e6_path + ".bak"
+    for each e6_cleanup in [e6_path, e6_backup]
+        if files.exists(e6_cleanup) then
+            files.delete(e6_cleanup)
+        end
+    end
+    set e6_init to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message({jsonrpc: "2.0", id: 80, method: "initialize", params: {}}))
+    set e6_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///edge-persist.rb", version: 4, text: "module Persist\nend\n"}}}
+    set e6_opened to AppLsp.serve_stream(e6_init.state, AppLsp.frame_message(e6_open))
+    set e6_shutdown to AppLsp.serve_stream(e6_opened.state, AppLsp.frame_message({jsonrpc: "2.0", id: 81, method: "shutdown", params: nothing}))
+    expect e6_shutdown.state.initialized to be yes
+    expect e6_shutdown.state.shutdown to be yes
+    set e6_saved to AppLsp.save_state(e6_path, e6_shutdown.state)
+    expect e6_saved.ok to be yes
+    set e6_loaded to AppLsp.load_state(e6_path)
+    expect e6_loaded.ok to be yes
+    expect e6_loaded.recovered to be no
+    expect e6_loaded.state.initialized to be yes
+    expect e6_loaded.state.shutdown to be yes
+    expect length(e6_loaded.state.documents) to be 1
+    expect e6_loaded.state.received to be e6_shutdown.state.received
+    expect e6_loaded.state.stats.requests to be e6_shutdown.state.stats.requests
+    expect e6_loaded.state.stats.notifications to be e6_shutdown.state.stats.notifications
+    for each e6_cleanup in [e6_path, e6_backup]
+        if files.exists(e6_cleanup) then
+            files.delete(e6_cleanup)
+        end
+    end
+end
+
+test "edge saving over a corrupt primary rewrites it without a bad backup"
+    import AppLsp
+    set e7_path to "tests/.app_lsp_edge_corrupt_primary.json"
+    set e7_backup to e7_path + ".bak"
+    for each e7_cleanup in [e7_path, e7_backup]
+        if files.exists(e7_cleanup) then
+            files.delete(e7_cleanup)
+        end
+    end
+    files.write(e7_path, "{not valid json")
+    set e7_state to AppLsp.new_state(0)
+    set e7_state.received to 5
+    set e7_saved to AppLsp.save_state(e7_path, e7_state)
+    expect e7_saved.ok to be yes
+    expect e7_saved.backed_up to be no
+    expect files.exists(e7_backup) to be no
+    set e7_loaded to AppLsp.load_state(e7_path)
+    expect e7_loaded.ok to be yes
+    expect e7_loaded.recovered to be no
+    expect e7_loaded.state.received to be 5
+    for each e7_cleanup in [e7_path, e7_backup]
+        if files.exists(e7_cleanup) then
+            files.delete(e7_cleanup)
+        end
+    end
+end
+
+test "edge completion caps results at the documented limit"
+    import AppLsp
+    set e8_uri to "file:///edge-many.rb"
+    set e8_source to "module Many\n    \n"
+    set e8_index to 0
+    while e8_index < 120
+        set e8_source to e8_source + "    to func" + to_text(e8_index) + "()\n    end\n"
+        set e8_index to e8_index + 1
+    end
+    set e8_source to e8_source + "end\n"
+    set e8_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: e8_uri, version: 1, text: e8_source}}}
+    set e8_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(e8_open))
+    set e8_completion to AppLsp.completion_result(e8_opened.state, {textDocument: {uri: e8_uri}, position: {line: 1, character: 2}})
+    expect length(e8_completion) to be 100
+    expect e8_completion[0].label to be "Many"
+    set e8_prefix to AppLsp.completion_result(e8_opened.state, {textDocument: {uri: e8_uri}, position: {line: 2, character: 10}})
+    expect length(e8_prefix) to be 1
+    expect e8_prefix[0].label to be "func0"
+end
+
+test "edge crlf sources analyze without false diagnostics"
+    import AppLsp
+    set e9_text to "module Demo\r\n    to greet()\r\n        give back \"hi\"\r\n    end\r\nend\r\n"
+    expect AppLsp.diagnostics_for(e9_text) to be []
+    set e9_symbols to AppLsp.outline_for(e9_text)
+    expect length(e9_symbols) to be 2
+    expect e9_symbols[0].name to be "Demo"
+    expect e9_symbols[1].name to be "greet"
+end
+
+test "edge apply_edit clamps out-of-range and reversed positions"
+    import AppLsp
+    set e10_beyond to json.parse("{\"start\":{\"line\":99,\"character\":99},\"end\":{\"line\":99,\"character\":99}}")
+    set e10_reversed to json.parse("{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":0}}")
+    set e10_negative to json.parse("{\"start\":{\"line\":0,\"character\":-5},\"end\":{\"line\":0,\"character\":99}}")
+    set e10_line_end to json.parse("{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":2}}")
+    expect AppLsp.apply_edit("abc", e10_beyond, "!") to be "abc!"
+    expect AppLsp.apply_edit("abc", e10_reversed, "X") to be "abcX"
+    expect AppLsp.apply_edit("abc", e10_negative, "Z") to be "Z"
+    expect AppLsp.apply_edit("abc", e10_line_end, "Y") to be "abcY"
+end
+
+test "edge navigation spans multiple open documents"
+    import AppLsp
+    set e10_a to "module Alpha\n    to shared()\n    end\nend\n"
+    set e10_b to "module Beta\n    to shared()\n    end\nend\n"
+    set e10_open_a to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///edge-alpha.rb", version: 1, text: e10_a}}}
+    set e10_open_b to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///edge-beta.rb", version: 1, text: e10_b}}}
+    set e10_stream to AppLsp.frame_message(e10_open_a) + AppLsp.frame_message(e10_open_b)
+    set e10_opened to AppLsp.serve_stream(AppLsp.new_state(0), e10_stream)
+    expect length(e10_opened.state.documents) to be 2
+    set e10_query to {jsonrpc: "2.0", id: 90, method: "workspace/symbol", params: {query: "shared"}}
+    set e10_search to AppLsp.serve_stream(e10_opened.state, AppLsp.frame_message(e10_query))
+    expect length(e10_search.messages[0].result) to be 2
+    expect e10_search.messages[0].result[0].location.uri to be "file:///edge-alpha.rb"
+    expect e10_search.messages[0].result[1].location.uri to be "file:///edge-beta.rb"
+    set e10_definition to AppLsp.definition_result(e10_opened.state, {textDocument: {uri: "file:///edge-alpha.rb"}, position: {line: 1, character: 8}})
+    expect length(e10_definition) to be 2
+    expect e10_definition[0].uri to be "file:///edge-alpha.rb"
+    expect e10_definition[1].uri to be "file:///edge-beta.rb"
+end
+
+test "edge CLI serve no-persist leaves no state file"
+    import AppLsp
+    set e11_frames to "tests/.app_lsp_edge_nopersist.frames"
+    set e11_state to "tests/.app_lsp_edge_nopersist.json"
+    for each e11_cleanup in [e11_frames, e11_state, e11_state + ".bak"]
+        if files.exists(e11_cleanup) then
+            files.delete(e11_cleanup)
+        end
+    end
+    set e11_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///edge-nopersist.rb", version: 1, text: "module NoPersist\nend\n"}}}
+    files.write(e11_frames, AppLsp.frame_message(e11_open))
+    set e11_run to AppLsp.run_command(["--serve", e11_frames, "--state", e11_state, "--no-persist"])
+    expect e11_run.ok to be yes
+    expect length(e11_run.output) > 0 to be yes
+    expect files.exists(e11_state) to be no
+    for each e11_cleanup in [e11_frames, e11_state, e11_state + ".bak"]
+        if files.exists(e11_cleanup) then
+            files.delete(e11_cleanup)
+        end
+    end
+end
+
+test "edge frame report defaults a malformed max to the built-in limit"
+    import AppLsp
+    set e12_frame to AppLsp.frame_message({jsonrpc: "2.0", id: 1, method: "ping"})
+    set e12_report to AppLsp.parse_frames_report(e12_frame, "not-a-number")
+    expect length(e12_report.bodies) to be 1
+    expect length(e12_report.errors) to be 0
+    set e12_zero to AppLsp.parse_frames_report(e12_frame, 0)
+    expect length(e12_zero.bodies) to be 1
+    expect length(e12_zero.errors) to be 0
+end

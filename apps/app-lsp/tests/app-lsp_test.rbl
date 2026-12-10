@@ -898,3 +898,148 @@ test "slice2 drain_queue returns empty on non-list pending state"
     expect s2al_drained.messages to be []
     expect s2al_drained.state.pending to be []
 end
+
+test "slice3 workspace symbols carry locations and guard malformed state"
+    import AppLsp
+    expect AppLsp.symbols_result(nothing, {textDocument: {uri: "file:///none.rb"}}) to be []
+    expect AppLsp.workspace_symbols_result(nothing, {query: ""}) to be []
+    set s3a_source to "module Alpha\n    to greet()\n    end\nend\n"
+    set s3a_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///alpha.rb", version: 1, text: s3a_source}}}
+    set s3a_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s3a_open))
+    set s3a_request to {jsonrpc: "2.0", id: 60, method: "workspace/symbol", params: {query: "gre"}}
+    set s3a_result to AppLsp.serve_stream(s3a_opened.state, AppLsp.frame_message(s3a_request))
+    expect length(s3a_result.messages[0].result) to be 1
+    set s3a_symbol to s3a_result.messages[0].result[0]
+    expect s3a_symbol.name to be "greet"
+    expect s3a_symbol.kind to be 12
+    expect s3a_symbol.detail to be "function"
+    expect s3a_symbol.location.uri to be "file:///alpha.rb"
+    expect s3a_symbol.location.range.start.line to be 1
+    expect s3a_symbol.range.start.line to be 1
+end
+
+test "slice3 references finds real uses and can exclude declarations"
+    import AppLsp
+    set s3b_source to "module Demo\n    to greet(name)\n        give back name\n    end\n    to run()\n        say \"greet\" // greet comment\n        give back greet(\"x\")\n    end\nend\n"
+    set s3b_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///refs.rb", version: 1, text: s3b_source}}}
+    set s3b_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s3b_open))
+    expect s3b_opened.messages[0].result to be nothing
+    set s3b_init to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message({jsonrpc: "2.0", id: 61, method: "initialize", params: {}}))
+    expect s3b_init.messages[0].result.capabilities.referencesProvider to be yes
+    set s3b_all to AppLsp.references_result(s3b_opened.state, {textDocument: {uri: "file:///refs.rb"}, position: {line: 1, character: 8}})
+    expect length(s3b_all) to be 2
+    expect s3b_all[0].range.start.line to be 1
+    expect s3b_all[1].range.start.line to be 6
+    set s3b_no_decl to AppLsp.references_result(s3b_opened.state, {textDocument: {uri: "file:///refs.rb"}, position: {line: 1, character: 8}, context: {includeDeclaration: no}})
+    expect length(s3b_no_decl) to be 1
+    expect s3b_no_decl[0].range.start.line to be 6
+    set s3b_request to {jsonrpc: "2.0", id: 62, method: "textDocument/references", params: {textDocument: {uri: "file:///refs.rb"}, position: {line: 1, character: 8}, context: {includeDeclaration: yes}}}
+    set s3b_response to AppLsp.serve_stream(s3b_opened.state, AppLsp.frame_message(s3b_request))
+    expect s3b_response.messages[0].id to be 62
+    expect length(s3b_response.messages[0].result) to be 2
+    expect AppLsp.references_result(nothing, nothing) to be []
+    expect AppLsp.references_result(s3b_opened.state, {textDocument: {uri: "file:///missing.rb"}, position: {line: 0, character: 0}}) to be []
+    expect AppLsp.references_result(s3b_opened.state, {textDocument: {uri: 5}, position: {line: 0, character: 0}}) to be []
+end
+
+test "slice3 stale didChange is ignored while equal versions apply"
+    import AppLsp
+    set s3c_source to "module Stable\nend\n"
+    set s3c_open to {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///stable.rb", version: 5, text: s3c_source}}}
+    set s3c_opened to AppLsp.serve_stream(AppLsp.new_state(0), AppLsp.frame_message(s3c_open))
+    set s3c_stale to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: "file:///stable.rb", version: 4}, contentChanges: [{text: "module Broken\n    to oops(\nend\n"}]}}
+    set s3c_stale_result to AppLsp.serve_stream(s3c_opened.state, AppLsp.frame_message(s3c_stale))
+    set s3c_after_stale to AppLsp.find_document(s3c_stale_result.state.documents, "file:///stable.rb")
+    expect s3c_after_stale.text to be s3c_source
+    expect s3c_after_stale.version to be 5
+    expect s3c_stale_result.messages[0].params.version to be 5
+    set s3c_equal to {jsonrpc: "2.0", method: "textDocument/didChange", params: {textDocument: {uri: "file:///stable.rb", version: 5}, contentChanges: [{text: "module Equal\nend\n"}]}}
+    set s3c_equal_result to AppLsp.serve_stream(s3c_stale_result.state, AppLsp.frame_message(s3c_equal))
+    set s3c_after_equal to AppLsp.find_document(s3c_equal_result.state.documents, "file:///stable.rb")
+    expect s3c_after_equal.text to be "module Equal\nend\n"
+    expect s3c_after_equal.version to be 5
+end
+
+test "slice3 checked state saves reject concurrent writers"
+    import AppLsp
+    set s3d_path to "tests/.app_lsp_state_checked.json"
+    set s3d_backup to s3d_path + ".bak"
+    set s3d_absent to "tests/.app_lsp_state_checked_absent.json"
+    for each s3d_cleanup in [s3d_path, s3d_backup, s3d_absent, s3d_absent + ".bak"]
+        if files.exists(s3d_cleanup) then
+            files.delete(s3d_cleanup)
+        end
+    end
+    set s3d_first_state to AppLsp.new_state(0)
+    set s3d_first_state.received to 10
+    set s3d_first to AppLsp.save_state(s3d_path, s3d_first_state)
+    expect s3d_first.ok to be yes
+    set s3d_loaded to AppLsp.load_state(s3d_path)
+    expect s3d_loaded.ok to be yes
+    expect s3d_loaded.checksum is not "" to be yes
+    set s3d_external_state to AppLsp.new_state(0)
+    set s3d_external_state.received to 20
+    set s3d_external to AppLsp.save_state(s3d_path, s3d_external_state)
+    expect s3d_external.ok to be yes
+    set s3d_conflict_state to AppLsp.new_state(0)
+    set s3d_conflict_state.received to 30
+    set s3d_conflict to AppLsp.save_state_checked(s3d_path, s3d_conflict_state, s3d_loaded.checksum)
+    expect s3d_conflict.ok to be no
+    expect s3d_conflict.conflict to be yes
+    expect contains(s3d_conflict.message, "changed on disk") to be yes
+    set s3d_current to AppLsp.state_disk_checksum(s3d_path)
+    expect s3d_current.ok to be yes
+    expect s3d_current.checksum to be s3d_external.checksum
+    set s3d_success to AppLsp.save_state_checked(s3d_path, s3d_conflict_state, s3d_current.checksum)
+    expect s3d_success.ok to be yes
+    expect s3d_success.conflict to be no
+    set s3d_after to AppLsp.load_state(s3d_path)
+    expect s3d_after.state.received to be 30
+    set s3d_absent_save to AppLsp.save_state_checked(s3d_absent, s3d_conflict_state, "")
+    expect s3d_absent_save.ok to be yes
+    set s3d_bad_expected to AppLsp.save_state_checked(s3d_path, s3d_conflict_state, yes)
+    expect s3d_bad_expected.ok to be no
+    expect contains(s3d_bad_expected.message, "must be text") to be yes
+    set s3d_missing to AppLsp.state_disk_checksum(s3d_absent + ".missing")
+    expect s3d_missing.ok to be yes
+    expect s3d_missing.exists to be no
+    expect s3d_missing.checksum to be ""
+    for each s3d_cleanup in [s3d_path, s3d_backup, s3d_absent, s3d_absent + ".bak"]
+        if files.exists(s3d_cleanup) then
+            files.delete(s3d_cleanup)
+        end
+    end
+end
+
+test "slice3 malformed persisted documents and stats are sanitized on load"
+    import AppLsp
+    set s3e_path to "tests/.app_lsp_state_malformed.json"
+    set s3e_backup to s3e_path + ".bak"
+    for each s3e_cleanup in [s3e_path, s3e_backup]
+        if files.exists(s3e_cleanup) then
+            files.delete(s3e_cleanup)
+        end
+    end
+    set s3e_body_record to {documents: [{uri: "file:///ok.rb", text: "module Ok\nend\n", version: 1, language_id: "redblue"}, {uri: 5, text: "bad"}, "not a record", {uri: "file:///loose.rb", text: 7, version: "nope", language_id: no}], initialized: yes, shutdown: no, received: 2, stats: {requests: "nope", notifications: 2, errors: 3}}
+    set s3e_body to json.stringify(s3e_body_record)
+    set s3e_envelope to {format: "app-lsp-state", version: 1, server: "app-lsp", server_version: "0.1.0", saved_at: 0, checksum: hash_sha256(s3e_body), body: s3e_body}
+    files.write(s3e_path, json.stringify(s3e_envelope))
+    set s3e_loaded to AppLsp.load_state(s3e_path)
+    expect s3e_loaded.ok to be yes
+    expect s3e_loaded.recovered to be no
+    expect length(s3e_loaded.state.documents) to be 2
+    expect s3e_loaded.state.documents[0].uri to be "file:///ok.rb"
+    expect s3e_loaded.state.documents[1].uri to be "file:///loose.rb"
+    expect s3e_loaded.state.documents[1].text to be ""
+    expect s3e_loaded.state.documents[1].version to be nothing
+    expect s3e_loaded.state.documents[1].language_id to be ""
+    expect s3e_loaded.state.received to be 2
+    expect s3e_loaded.state.stats.requests to be 0
+    expect s3e_loaded.state.stats.notifications to be 2
+    expect s3e_loaded.state.stats.errors to be 3
+    for each s3e_cleanup in [s3e_path, s3e_backup]
+        if files.exists(s3e_cleanup) then
+            files.delete(s3e_cleanup)
+        end
+    end
+end
