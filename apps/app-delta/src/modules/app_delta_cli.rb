@@ -207,11 +207,11 @@ module AppDeltaCli
                         set pa_options.color to pc_mode
                         set pa_index to pa_index + 2
                     else
-                        set pa_options.color to "always"
+                        set pa_options.color to "auto"
                         set pa_index to pa_index + 1
                     end
                 else
-                    set pa_options.color to "always"
+                    set pa_options.color to "auto"
                     set pa_index to pa_index + 1
                 end
             else if text.starts_with(pa_argument, "--color=") then
@@ -223,16 +223,12 @@ module AppDeltaCli
                     if pp_mode is "auto" or pp_mode is "always" or pp_mode is "never" then
                         set pa_options.paging to pp_mode
                         set pa_index to pa_index + 2
-                    else if text.starts_with(pp_mode, "-") and pp_mode is not "-" then
-                        set pa_options.paging to "always"
-                        set pa_index to pa_index + 1
                     else
-                        set pa_options.errors to push(pa_options.errors, "invalid paging mode: " + app_delta_util.du_sanitize(app_delta_util.du_text(arguments[pa_index + 1])))
-                        set pa_options.paging to "always"
-                        set pa_index to pa_index + 2
+                        set pa_options.paging to "auto"
+                        set pa_index to pa_index + 1
                     end
                 else
-                    set pa_options.paging to "always"
+                    set pa_options.paging to "auto"
                     set pa_index to pa_index + 1
                 end
             else if text.starts_with(pa_argument, "--paging=") then

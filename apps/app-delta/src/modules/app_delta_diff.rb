@@ -6,23 +6,32 @@ module app_delta_diff
         give back {old_path: "", new_path: "", display: "", diff_header: "", is_git: no, is_binary: no, binary_message: "", is_rename: no, rename_from: "", rename_to: "", is_new: no, is_deleted: no, old_mode: "", new_mode: "", similarity: "", status: "modified", crlf: no, hunks: [], pending_hunk: nothing, adds: 0, dels: 0, old_max: 0, new_max: 0, language: nothing, meta: []}
     end
 
-    to dd_strip_path(value)
-        set sp_raw to app_delta_util.du_text(value)
-        set sp_tab to text.index_of(sp_raw, "\t")
-        if sp_tab is not nothing then
-            set sp_raw to text.slice(sp_raw, 0, sp_tab)
+    to dd_clean_path(value)
+        set cp_raw to app_delta_util.du_text(value)
+        set cp_tab to text.index_of(cp_raw, "\t")
+        if cp_tab is not nothing then
+            set cp_raw to text.slice(cp_raw, 0, cp_tab)
         end
-        set sp_raw to text.trim(sp_raw)
-        if text.starts_with(sp_raw, "\"") and text.ends_with(sp_raw, "\"") and length(sp_raw) >= 2 then
-            set sp_raw to text.slice(sp_raw, 1, length(sp_raw) - 2)
+        set cp_raw to text.trim(cp_raw)
+        if text.starts_with(cp_raw, "\"") and text.ends_with(cp_raw, "\"") and length(cp_raw) >= 2 then
+            set cp_raw to text.slice(cp_raw, 1, length(cp_raw) - 2)
         end
-        if sp_raw is "/dev/null" then
+        if cp_raw is "/dev/null" then
             give back ""
         end
-        if text.starts_with(sp_raw, "a/") or text.starts_with(sp_raw, "b/") then
-            give back text.slice(sp_raw, 2, length(sp_raw) - 2)
+        give back cp_raw
+    end
+
+    to dd_repo_path(value)
+        set rp_path to dd_clean_path(value)
+        if text.starts_with(rp_path, "a/") or text.starts_with(rp_path, "b/") then
+            give back text.slice(rp_path, 2, length(rp_path) - 2)
         end
-        give back sp_raw
+        give back rp_path
+    end
+
+    to dd_strip_path(value)
+        give back dd_repo_path(value)
     end
 
     to dd_parse_git_paths(line)
@@ -30,6 +39,10 @@ module app_delta_diff
         set gp_prefix to "diff --git "
         if text.starts_with(gp_body, gp_prefix) then
             set gp_body to text.slice(gp_body, length(gp_prefix), length(gp_body) - length(gp_prefix))
+        else if text.starts_with(gp_body, "diff --cc ") then
+            set gp_body to text.slice(gp_body, length("diff --cc "), length(gp_body) - length("diff --cc "))
+        else if text.starts_with(gp_body, "diff --combined ") then
+            set gp_body to text.slice(gp_body, length("diff --combined "), length(gp_body) - length("diff --combined "))
         end
         if text.starts_with(gp_body, "\"") then
             set gp_rest to text.slice(gp_body, 1, length(gp_body) - 1)
@@ -37,20 +50,48 @@ module app_delta_diff
             if gp_quote is not nothing then
                 set gp_old to text.slice(gp_body, 0, gp_quote + 2)
                 set gp_new to text.trim(text.slice(gp_body, gp_quote + 2, length(gp_body) - gp_quote - 2))
-                give back {old: dd_strip_path(gp_old), new: dd_strip_path(gp_new)}
+                give back {old: dd_clean_path(gp_old), new: dd_clean_path(gp_new)}
             end
         end
-        set gp_split to text.index_of(gp_body, " b/")
-        if gp_split is not nothing then
-            set gp_old to text.slice(gp_body, 0, gp_split)
-            set gp_new to text.slice(gp_body, gp_split + 1, length(gp_body) - gp_split - 1)
-            give back {old: dd_strip_path(gp_old), new: dd_strip_path(gp_new)}
+        set gp_best to nothing
+        set gp_best_score to -1
+        set gp_scan to 0
+        while gp_scan + 3 <= length(gp_body)
+            set gp_remain to text.slice(gp_body, gp_scan, length(gp_body) - gp_scan)
+            set gp_rel to text.index_of(gp_remain, " b/")
+            if gp_rel is nothing then
+                set gp_scan to length(gp_body) + 1
+            else
+                set gp_split to gp_scan + gp_rel
+                set gp_old_raw to text.slice(gp_body, 0, gp_split)
+                set gp_new_raw to text.slice(gp_body, gp_split + 1, length(gp_body) - gp_split - 1)
+                set gp_old to dd_clean_path(gp_old_raw)
+                set gp_new to dd_clean_path(gp_new_raw)
+                set gp_score to 0
+                if text.starts_with(gp_old_raw, "a/") then
+                    set gp_score to gp_score + 1
+                end
+                if text.starts_with(gp_new_raw, "b/") then
+                    set gp_score to gp_score + 2
+                end
+                if dd_repo_path(gp_old) is dd_repo_path(gp_new) then
+                    set gp_score to gp_score + 4
+                end
+                if gp_score > gp_best_score then
+                    set gp_best to {old: gp_old, new: gp_new}
+                    set gp_best_score to gp_score
+                end
+                set gp_scan to gp_split + 1
+            end
+        end
+        if gp_best is not nothing then
+            give back gp_best
         end
         set gp_space to text.index_of(gp_body, " ")
         if gp_space is not nothing then
-            give back {old: dd_strip_path(text.slice(gp_body, 0, gp_space)), new: dd_strip_path(text.slice(gp_body, gp_space + 1, length(gp_body) - gp_space - 1))}
+            give back {old: dd_clean_path(text.slice(gp_body, 0, gp_space)), new: dd_clean_path(text.slice(gp_body, gp_space + 1, length(gp_body) - gp_space - 1))}
         end
-        give back {old: dd_strip_path(gp_body), new: dd_strip_path(gp_body)}
+        give back {old: dd_clean_path(gp_body), new: dd_clean_path(gp_body)}
     end
 
     to dd_parse_range_token(token)
@@ -123,14 +164,14 @@ module app_delta_diff
         set ff_file to file
         set ff_old_raw to ff_file.old_path
         set ff_new_raw to ff_file.new_path
-        set ff_old to dd_strip_path(ff_old_raw)
-        set ff_new to dd_strip_path(ff_new_raw)
+        set ff_old to dd_repo_path(ff_old_raw)
+        set ff_new to dd_repo_path(ff_new_raw)
         if ff_file.is_rename is yes then
             if ff_file.rename_from is not "" then
-                set ff_old to dd_strip_path(ff_file.rename_from)
+                set ff_old to dd_clean_path(ff_file.rename_from)
             end
             if ff_file.rename_to is not "" then
-                set ff_new to dd_strip_path(ff_file.rename_to)
+                set ff_new to dd_clean_path(ff_file.rename_to)
             end
         end
         if ff_old is "" and ff_new is not "" then
@@ -220,13 +261,13 @@ module app_delta_diff
         set hn_old to ""
         set hn_new to ""
         if text.starts_with(hn_old_text, "--- ") then
-            set hn_old to dd_strip_path(text.slice(hn_old_text, 4, length(hn_old_text) - 4))
+            set hn_old to dd_repo_path(text.slice(hn_old_text, 4, length(hn_old_text) - 4))
         end
         if text.starts_with(hn_new_text, "+++ ") then
-            set hn_new to dd_strip_path(text.slice(hn_new_text, 4, length(hn_new_text) - 4))
+            set hn_new to dd_repo_path(text.slice(hn_new_text, 4, length(hn_new_text) - 4))
         end
         set hn_candidates to []
-        set hn_paths to [dd_strip_path(file.old_path), dd_strip_path(file.new_path), dd_strip_path(file.rename_from), dd_strip_path(file.rename_to)]
+        set hn_paths to [dd_repo_path(file.old_path), dd_repo_path(file.new_path), dd_clean_path(file.rename_from), dd_clean_path(file.rename_to)]
         for each hn_path in hn_paths
             if hn_path is not "" then
                 set hn_candidates to push(hn_candidates, hn_path)
@@ -329,16 +370,16 @@ module app_delta_diff
                     set pd_current.similarity to text.slice(pd_line, 17, length(pd_line) - 17)
                 else if text.starts_with(pd_line, "rename from ") then
                     set pd_current.is_rename to yes
-                    set pd_current.rename_from to text.slice(pd_line, 12, length(pd_line) - 12)
+                    set pd_current.rename_from to dd_clean_path(text.slice(pd_line, 12, length(pd_line) - 12))
                 else if text.starts_with(pd_line, "rename to ") then
                     set pd_current.is_rename to yes
-                    set pd_current.rename_to to text.slice(pd_line, 10, length(pd_line) - 10)
+                    set pd_current.rename_to to dd_clean_path(text.slice(pd_line, 10, length(pd_line) - 10))
                 else if text.starts_with(pd_line, "copy from ") then
                     set pd_current.is_rename to yes
-                    set pd_current.rename_from to text.slice(pd_line, 10, length(pd_line) - 10)
+                    set pd_current.rename_from to dd_clean_path(text.slice(pd_line, 10, length(pd_line) - 10))
                 else if text.starts_with(pd_line, "copy to ") then
                     set pd_current.is_rename to yes
-                    set pd_current.rename_to to text.slice(pd_line, 8, length(pd_line) - 8)
+                    set pd_current.rename_to to dd_clean_path(text.slice(pd_line, 8, length(pd_line) - 8))
                 else if text.starts_with(pd_line, "Binary files ") then
                     set pd_current.is_binary to yes
                     set pd_current.binary_message to pd_line

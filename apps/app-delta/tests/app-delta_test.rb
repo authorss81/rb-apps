@@ -886,3 +886,93 @@ test "delta: adjacent added sections split even when both start at dev null"
     expect parsed.files[1].new_path to be "b.txt"
     expect parsed.files[1].adds to be 1
 end
+
+test "delta: paths under a and b directories keep their real directories"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git a/a/foo.txt b/a/foo.txt\n--- a/a/foo.txt\n+++ b/a/foo.txt\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/a/new.txt b/a/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a/new.txt\n@@ -0,0 +1 @@\n+one\ndiff --git a/a/old.txt b/b/new.txt\nsimilarity index 100%\nrename from a/old.txt\nrename to b/new.txt\n"
+    set parsed to app_delta_diff.dd_parse_diff(sample)
+    expect parsed.ok to be yes
+    expect length(parsed.files) to be 3
+    expect parsed.files[0].old_path to be "a/foo.txt"
+    expect parsed.files[0].new_path to be "a/foo.txt"
+    expect parsed.files[0].status to be "modified"
+    expect parsed.files[0].adds to be 1
+    expect parsed.files[1].status to be "added"
+    expect parsed.files[1].new_path to be "a/new.txt"
+    expect length(parsed.files[1].hunks) to be 1
+    expect parsed.files[2].status to be "renamed"
+    expect parsed.files[2].old_path to be "a/old.txt"
+    expect parsed.files[2].new_path to be "b/new.txt"
+    expect parsed.files[2].display to be "a/old.txt -> b/new.txt"
+end
+
+test "delta: git header paths containing b slash segments stay on one file"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git a/foo b/bar.txt b/foo b/bar.txt\n--- a/foo b/bar.txt\n+++ b/foo b/bar.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    set parsed to app_delta_diff.dd_parse_diff(sample)
+    expect parsed.ok to be yes
+    expect length(parsed.files) to be 1
+    expect parsed.files[0].old_path to be "foo b/bar.txt"
+    expect parsed.files[0].new_path to be "foo b/bar.txt"
+    expect parsed.files[0].adds to be 1
+    expect parsed.files[0].dels to be 1
+    expect length(parsed.files[0].hunks) to be 1
+end
+
+test "delta: quoted and spaced rename metadata is unquoted for display"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set sample to "diff --git \"a/old name.txt\" \"b/new name.txt\"\nsimilarity index 100%\nrename from \"old name.txt\"\nrename to \"new name.txt\"\n"
+    set parsed to app_delta_diff.dd_parse_diff(sample)
+    expect parsed.ok to be yes
+    expect length(parsed.files) to be 1
+    set file to parsed.files[0]
+    expect file.status to be "renamed"
+    expect file.rename_from to be "old name.txt"
+    expect file.rename_to to be "new name.txt"
+    expect file.display to be "old name.txt -> new name.txt"
+    set options to app_delta_cli.dc_default_options()
+    set options.mode to "unified"
+    set options.color to "never"
+    set env to {term: "dumb", colorterm: "", colorfgbg: "", bat_theme: "", delta_theme: "", no_color: "", force_color: "", columns: "", home: ""}
+    set result to app_delta_cli.dc_process(sample, options, env, no)
+    expect text.contains(result.output, "renamed from old name.txt to new name.txt") to be yes
+    expect text.contains(result.output, "\"") to be no
+end
+
+test "delta: optional color and paging values do not consume file paths"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    set options to app_delta_cli.dc_parse_args(["--paging", "changes.diff", "--color", "other.diff"])
+    expect options.paging to be "auto"
+    expect options.color to be "auto"
+    expect options.paths to be ["changes.diff", "other.diff"]
+    expect length(options.errors) to be 0
+    set explicit to app_delta_cli.dc_parse_args(["--paging=always", "--color=256", "changes.diff"])
+    expect explicit.paging to be "always"
+    expect explicit.color to be "256"
+    expect explicit.paths to be ["changes.diff"]
+    expect length(explicit.errors) to be 0
+    set invalid to app_delta_cli.dc_parse_args(["--paging=bogus", "--color=bogus"])
+    expect length(invalid.errors) to be 2
+end
+
+test "delta: tab stops follow terminal columns for wide and combining characters"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    expect app_delta_util.du_expand_tabs("中\tb", 4) to be "中  b"
+    expect app_delta_util.du_expand_tabs("e\u0301\tb", 4) to be "e\u0301   b"
+    expect app_delta_util.du_display_width(app_delta_util.du_expand_tabs("中\tb", 4)) to be 5
+end

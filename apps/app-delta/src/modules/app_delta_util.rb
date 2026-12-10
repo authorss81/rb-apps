@@ -624,7 +624,7 @@ module app_delta_util
                 set et_column to et_column + et_spaces
             else
                 append("et_parts", et_char)
-                set et_column to et_column + 1
+                set et_column to et_column + du_char_display_width(et_char)
             end
             set et_index to et_index + 1
         end
@@ -992,7 +992,7 @@ module app_delta_util
 
     to du_languages()
         give back [
-            du_lang("Redblue", ["rb"], [], ["//"], [du_block("/*", "*/")], ["module", "constant", "to", "set", "give", "back", "if", "then", "else", "end", "while", "for", "each", "in", "return", "try", "catch", "error", "of", "import", "export", "all", "say", "print", "test", "expect", "is", "not", "and", "or", "yes", "no", "nothing", "push", "pop", "length"], ["Error"], ["yes", "no", "nothing"]),
+            du_lang("Redblue", ["rb", "rbl"], [], ["//"], [du_block("/*", "*/")], ["module", "constant", "to", "set", "give", "back", "if", "then", "else", "end", "while", "for", "each", "in", "return", "try", "catch", "error", "of", "import", "export", "all", "say", "print", "test", "expect", "is", "not", "and", "or", "yes", "no", "nothing", "push", "pop", "length"], ["Error"], ["yes", "no", "nothing"]),
             du_lang("Python", ["py", "pyw", "pyi"], [], ["#"], [], ["and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"], ["int", "str", "float", "bool", "list", "dict", "tuple", "set", "bytes", "object", "Exception", "ValueError", "TypeError", "NoneType"], ["True", "False", "None", "self", "cls"]),
             du_lang("JavaScript", ["js", "jsx", "mjs", "cjs"], [], ["//"], [du_block("/*", "*/")], ["async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "finally", "for", "from", "function", "if", "import", "in", "instanceof", "let", "new", "of", "return", "static", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield"], ["Array", "Object", "String", "Number", "Boolean", "Promise", "Map", "Set", "Date", "RegExp", "Error"], ["true", "false", "null", "undefined", "NaN", "Infinity"]),
             du_lang("TypeScript", ["ts", "tsx", "mts", "cts"], [], ["//"], [du_block("/*", "*/")], ["abstract", "any", "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "declare", "default", "delete", "do", "else", "enum", "export", "extends", "finally", "for", "from", "function", "if", "implements", "import", "in", "instanceof", "interface", "keyof", "let", "module", "namespace", "new", "of", "private", "protected", "public", "readonly", "return", "static", "super", "switch", "this", "throw", "try", "type", "typeof", "var", "void", "while", "yield"], ["Array", "Object", "String", "Number", "Boolean", "Promise", "Map", "Set", "Date", "RegExp", "Error", "Partial", "Record"], ["true", "false", "null", "undefined", "NaN", "Infinity"]),
