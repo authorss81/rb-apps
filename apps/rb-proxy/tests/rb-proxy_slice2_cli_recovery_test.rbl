@@ -1,0 +1,82 @@
+// rb-proxy Slice 2 CLI recovery edge tests.
+//
+// Verifies the CLI exposes resilient journal replay and combined recovery so
+// operators can recover state without dropping working behavior.
+
+test "slice2 cli recovery: resilient journal replay skips corrupt middle records"
+    import RbProxy
+    set path to "tests/.rb_proxy_s2cli_journal_resilient"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbProxy.journal_append(path, {kind: "upstream", url: "http://a.test:1"}).ok to be yes
+    files.append(path, "corrupt record\n")
+    expect RbProxy.journal_append(path, {kind: "upstream", url: "http://b.test:2"}).ok to be yes
+    set strict to RbProxy.run_command(["--journal", path, "--list-upstreams"])
+    expect strict.ok to be yes
+    set strict_value to json.parse(strict.output)
+    expect length(strict_value.upstreams) to be 1
+    set resilient to RbProxy.run_command(["--journal-resilient", path, "--list-upstreams"])
+    expect resilient.ok to be yes
+    set resilient_value to json.parse(resilient.output)
+    expect length(resilient_value.upstreams) to be 2
+    files.delete(path)
+end
+
+test "slice2 cli recovery: recover-resilient falls back to journal when snapshot is missing"
+    import RbProxy
+    set snapshot to "tests/.rb_proxy_s2cli_missing_state"
+    set journal to "tests/.rb_proxy_s2cli_recover_journal"
+    for each stale in [snapshot, snapshot + ".bak", snapshot + ".tmp", journal, journal + ".bak", journal + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbProxy.journal_append(journal, {kind: "upstream", url: "http://a.test:1"}).ok to be yes
+    expect RbProxy.journal_append(journal, {kind: "upstream", url: "http://b.test:2"}).ok to be yes
+    set strict to RbProxy.run_command(["--recover-snapshot", snapshot, "--recover-journal", journal, "--recover"])
+    expect strict.ok to be no
+    expect contains(strict.message, "snapshot not found") to be yes
+    set resilient to RbProxy.run_command(["--recover-snapshot", snapshot, "--recover-journal", journal, "--recover-resilient"])
+    expect resilient.ok to be yes
+    set value to json.parse(resilient.output)
+    expect value.ok to be yes
+    expect value.snapshot to be no
+    expect value.journal to be yes
+    expect value.degraded to be yes
+    expect value.applied to be 2
+    expect value.upstreams to be 2
+    files.delete(journal)
+end
+
+test "slice2 cli recovery: recover validates source arguments and reports status"
+    import RbProxy
+    expect RbProxy.run_command(["--recover"]).ok to be no
+    expect contains(RbProxy.run_command(["--recover"]).message, "needs") to be yes
+    set bad to RbProxy.run_command(["--recover-snapshot", "tests/.rb_proxy_s2cli_absent_state", "--recover"])
+    expect bad.ok to be no
+    expect contains(bad.message, "snapshot not found") to be yes
+    set snapshot to "tests/.rb_proxy_s2cli_state"
+    set journal to "tests/.rb_proxy_s2cli_journal"
+    for each stale in [snapshot, snapshot + ".bak", snapshot + ".tmp", journal, journal + ".bak", journal + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    expect RbProxy.save_snapshot(proxy, snapshot).ok to be yes
+    expect RbProxy.journal_append(journal, {kind: "request", target: "/after"}).ok to be yes
+    set recovered to RbProxy.run_command(["--recover-snapshot", snapshot, "--recover-journal", journal, "--recover"])
+    expect recovered.ok to be yes
+    set value to json.parse(recovered.output)
+    expect value.ok to be yes
+    expect value.snapshot to be yes
+    expect value.journal to be yes
+    expect value.upstreams to be 1
+    expect value.applied to be 1
+    files.delete(snapshot)
+    files.delete(journal)
+end

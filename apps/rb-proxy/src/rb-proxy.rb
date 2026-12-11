@@ -183,6 +183,38 @@ module RbProxy
         give back pxrt_fallback
     end
 
+    to record_bool(pxrb_record, pxrb_name, pxrb_fallback)
+        if not is_record(pxrb_record) then
+            give back pxrb_fallback
+        end
+        for each pxrb_key in keys(pxrb_record)
+            if pxrb_key is pxrb_name then
+                set pxrb_value to collections.field(pxrb_record, pxrb_key)
+                if pxrb_value is yes or pxrb_value is no then
+                    give back pxrb_value
+                end
+                give back pxrb_fallback
+            end
+        end
+        give back pxrb_fallback
+    end
+
+    to record_list(pxrl_record, pxrl_name)
+        if not is_record(pxrl_record) then
+            give back []
+        end
+        for each pxrl_key in keys(pxrl_record)
+            if pxrl_key is pxrl_name then
+                set pxrl_value to collections.field(pxrl_record, pxrl_key)
+                if is_list(pxrl_value) then
+                    give back pxrl_value
+                end
+                give back []
+            end
+        end
+        give back []
+    end
+
     to parse_int(pxpi_text)
         if not is_text(pxpi_text) then
             give back nothing
@@ -2884,10 +2916,18 @@ module RbProxy
         end
         set pxcf_proxy_state to pxcf_proxy
         if is_text(pxcf_config.health_path) then
-            set pxcf_proxy_state.health_path to pxcf_config.health_path
+            set pxcf_health_path to trim(pxcf_config.health_path)
+            if pxcf_health_path is "" then
+                set pxcf_health_path to DEFAULT_HEALTH_PATH
+            end
+            set pxcf_proxy_state.health_path to pxcf_health_path
         end
         if is_text(pxcf_config.health_method) then
-            set pxcf_proxy_state.health_method to uppercase(trim(pxcf_config.health_method))
+            set pxcf_health_method to uppercase(trim(pxcf_config.health_method))
+            if pxcf_health_method is "" then
+                set pxcf_health_method to "GET"
+            end
+            set pxcf_proxy_state.health_method to pxcf_health_method
         end
         if is_number(pxcf_config.healthy_after) then
             set pxcf_proxy_state.healthy_after to positive_count(pxcf_config.healthy_after, 2)
@@ -3363,20 +3403,48 @@ module RbProxy
             give back {ok: no, path: pxja_path, bytes: 0, message: "journal event is not an object"}
         end
         set pxja_line to journal_encode(pxja_event)
+        set pxja_prefix to ""
+        set pxja_recovered to no
+        set pxja_dropped to 0
+        set pxja_append_only to yes
+        set pxja_temporary to pxja_path + TEMP_SUFFIX
         try
             if files.exists(pxja_path) is yes then
                 set pxja_existing to files.read(pxja_path)
                 if length(pxja_existing) > 0 then
-                    if not ends_with(pxja_existing, "\n") then
-                        files.append(pxja_path, "\n")
+                    if ends_with(pxja_existing, "\n") then
+                        set pxja_prefix to pxja_existing
+                    else
+                        set pxja_tail_start to 0
+                        set pxja_last_newline to text.last_index_of(pxja_existing, "\n")
+                        if pxja_last_newline is not nothing then
+                            set pxja_tail_start to pxja_last_newline + 1
+                            set pxja_prefix to slice_safe(pxja_existing, 0, pxja_tail_start)
+                        end
+                        set pxja_tail to slice_safe(pxja_existing, pxja_tail_start, length(pxja_existing) - pxja_tail_start)
+                        set pxja_tail_decoded to journal_decode(pxja_tail)
+                        if pxja_tail_decoded.ok is yes then
+                            set pxja_prefix to pxja_existing + "\n"
+                            set pxja_append_only to no
+                        else
+                            set pxja_recovered to yes
+                            set pxja_dropped to byte_length(pxja_tail)
+                            set pxja_append_only to no
+                        end
                     end
                 end
             end
-            files.append(pxja_path, pxja_line)
+            if pxja_append_only is yes then
+                files.append(pxja_path, pxja_line)
+            else
+                files.write(pxja_temporary, pxja_prefix + pxja_line)
+                files.rename(pxja_temporary, pxja_path)
+            end
         catch error of Error pxja_problem
-            give back {ok: no, path: pxja_path, bytes: 0, message: "cannot append to journal: " + pxja_problem.message}
+            remove_quiet(pxja_temporary)
+            give back {ok: no, path: pxja_path, bytes: 0, recovered: no, dropped: 0, message: "cannot append to journal: " + pxja_problem.message}
         end
-        give back {ok: yes, path: pxja_path, bytes: byte_length(pxja_line), message: ""}
+        give back {ok: yes, path: pxja_path, bytes: byte_length(pxja_line), recovered: pxja_recovered, dropped: pxja_dropped, message: ""}
     end
 
     to journal_replay(pxjrp_proxy, pxjrp_path)
@@ -3468,7 +3536,7 @@ module RbProxy
         if pxrcv_snapshot_ok is yes then
             set pxrcv_loaded_result to load_snapshot(pxrcv_state, pxrcv_snapshot)
             if pxrcv_loaded_result.ok is no then
-                give back {ok: no, proxy: pxrcv_state, snapshot: no, journal: no, message: pxrcv_loaded_result.message}
+                give back {ok: no, proxy: pxrcv_state, snapshot: no, journal: no, applied: 0, skipped: 0, message: pxrcv_loaded_result.message}
             end
             set pxrcv_state to pxrcv_loaded_result.proxy
             set pxrcv_loaded to yes
@@ -3484,10 +3552,14 @@ module RbProxy
             set pxrcv_journal_result to journal_replay(pxrcv_state, pxrcv_journal)
             set pxrcv_state to pxrcv_journal_result.proxy
             if pxrcv_journal_result.ok is no then
-                give back {ok: no, proxy: pxrcv_state, snapshot: pxrcv_loaded, journal: no, message: "cannot replay journal: " + pxrcv_journal_result.message}
+                give back {ok: no, proxy: pxrcv_state, snapshot: pxrcv_loaded, journal: no, applied: pxrcv_journal_result.applied, skipped: 0, message: "cannot replay journal: " + pxrcv_journal_result.message}
             end
         end
-        give back {ok: yes, proxy: pxrcv_state, snapshot: pxrcv_loaded, journal: pxrcv_journal_result is not nothing, message: ""}
+        set pxrcv_applied to 0
+        if pxrcv_journal_result is not nothing then
+            set pxrcv_applied to pxrcv_journal_result.applied
+        end
+        give back {ok: yes, proxy: pxrcv_state, snapshot: pxrcv_loaded, journal: pxrcv_journal_result is not nothing, applied: pxrcv_applied, skipped: 0, message: ""}
     end
 
     // ---- slice 3 persistence verification ----------------------------------
@@ -4130,6 +4202,7 @@ module RbProxy
             "  --check-config FILE validate a configuration object and print a summary",
             "  --events FILE       replay a JSON list of proxy events",
             "  --journal FILE      replay a checksummed append-only journal first",
+            "  --journal-resilient FILE replay a journal and skip corrupt middle records",
             "  --load FILE         load a checksummed state snapshot before running",
             "  --snapshot FILE     alias for --load",
             "  --state FILE        alias for --load",
@@ -4140,6 +4213,10 @@ module RbProxy
             "  --verify-journal FILE validate journal records and byte offsets",
             "  --repair-journal FILE drop a corrupt or truncated journal tail",
             "  --compact-journal FILE replace a journal with a replayable checkpoint",
+            "  --recover           recover from --recover-snapshot/--recover-journal",
+            "  --recover-resilient recover and degrade to any usable source",
+            "  --recover-snapshot FILE snapshot source for --recover",
+            "  --recover-journal FILE  journal source for --recover",
             "  --scheduler         print the request scheduler status",
             "  --print-config      print the effective tuning configuration",
             "  --check-request FILE parse and validate a raw HTTP request",
@@ -4317,6 +4394,10 @@ module RbProxy
         set pxrc_repair_journal to nothing
         set pxrc_compact_journal to nothing
         set pxrc_check_request to nothing
+        set pxrc_recover_snapshot to nothing
+        set pxrc_recover_journal to nothing
+        set pxrc_recover_resilient to no
+        set pxrc_recover_requested to no
         set pxrc_scheduler to no
         set pxrc_print_config to no
         set pxrc_expire to no
@@ -4425,6 +4506,30 @@ module RbProxy
                 end
                 set pxrc_compact_journal to pxrc_text_result.value
                 set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--recover" then
+                set pxrc_recover_requested to yes
+                set pxrc_recover_resilient to no
+                set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--recover-resilient" then
+                set pxrc_recover_requested to yes
+                set pxrc_recover_resilient to yes
+                set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--recover-snapshot" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_recover_snapshot to pxrc_text_result.value
+                set pxrc_recover_requested to yes
+                set pxrc_i to pxrc_i + 2
+            else if pxrc_option is "--recover-journal" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_recover_journal to pxrc_text_result.value
+                set pxrc_recover_requested to yes
+                set pxrc_i to pxrc_i + 2
             else if pxrc_option is "--check-request" then
                 set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
                 if pxrc_text_result.ok is no then
@@ -4450,14 +4555,18 @@ module RbProxy
             else if pxrc_option is "--expire" then
                 set pxrc_expire to yes
                 set pxrc_i to pxrc_i + 1
-            else if pxrc_option is "--journal" then
+            else if pxrc_option is "--journal" or pxrc_option is "--journal-resilient" then
                 if pxrc_i + 1 >= length(pxrc_arguments) then
-                    give back {ok: no, output: "", message: "--journal needs a file"}
+                    give back {ok: no, output: "", message: pxrc_option + " needs a file"}
                 end
                 set pxrc_journal_path to pxrc_arguments[pxrc_i + 1]
                 set pxrc_journal_replayed to no
                 if files.exists(pxrc_journal_path) is yes then
-                    set pxrc_journal_run to journal_replay(pxrc_proxy, pxrc_journal_path)
+                    if pxrc_option is "--journal-resilient" then
+                        set pxrc_journal_run to journal_replay_resilient(pxrc_proxy, pxrc_journal_path)
+                    else
+                        set pxrc_journal_run to journal_replay(pxrc_proxy, pxrc_journal_path)
+                    end
                     set pxrc_proxy to pxrc_journal_run.proxy
                     if pxrc_journal_run.ok is no then
                         give back {ok: no, output: "", message: pxrc_journal_run.message}
@@ -4590,6 +4699,60 @@ module RbProxy
             set pxrc_proxy to pxrc_compacted.proxy
             set pxrc_compact_summary to {ok: pxrc_compacted.ok, path: pxrc_compacted.path, records: pxrc_compacted.records, bytes: pxrc_compacted.bytes, upstreams: pxrc_compacted.upstreams, backup: pxrc_compacted.backup, message: pxrc_compacted.message}
             give back {ok: pxrc_compacted.ok, output: json.stringify(pxrc_compact_summary), message: pxrc_compacted.message}
+        end
+        if pxrc_recover_requested is yes then
+            set pxrc_snapshot_source to pxrc_recover_snapshot
+            set pxrc_journal_source to pxrc_recover_journal
+            if pxrc_snapshot_source is nothing then
+                set pxrc_snapshot_source to pxrc_save_path
+            end
+            if pxrc_journal_source is nothing then
+                set pxrc_journal_source to pxrc_proxy.journal_path
+            end
+            set pxrc_snapshot_source_ok to no
+            if is_text(pxrc_snapshot_source) then
+                if trim(pxrc_snapshot_source) is not "" then
+                    set pxrc_snapshot_source_ok to yes
+                end
+            end
+            set pxrc_journal_source_ok to no
+            if is_text(pxrc_journal_source) then
+                if trim(pxrc_journal_source) is not "" then
+                    set pxrc_journal_source_ok to yes
+                end
+            end
+            if pxrc_snapshot_source_ok is no and pxrc_journal_source_ok is no then
+                give back {ok: no, output: "", message: "--recover needs --recover-snapshot or --recover-journal"}
+            end
+            if pxrc_snapshot_source_ok is no then
+                set pxrc_snapshot_source to nothing
+            end
+            if pxrc_journal_source_ok is no then
+                set pxrc_journal_source to nothing
+            end
+            if pxrc_recover_resilient is yes then
+                set pxrc_recovered to recover_proxy_resilient(pxrc_proxy, pxrc_snapshot_source, pxrc_journal_source)
+            else
+                set pxrc_recovered to recover_proxy(pxrc_proxy, pxrc_snapshot_source, pxrc_journal_source)
+            end
+            set pxrc_proxy to pxrc_recovered.proxy
+            set pxrc_recover_summary to {
+                ok: pxrc_recovered.ok,
+                snapshot: pxrc_recovered.snapshot,
+                journal: pxrc_recovered.journal,
+                degraded: record_bool(pxrc_recovered, "degraded", no),
+                warnings: record_list(pxrc_recovered, "warnings"),
+                applied: record_number(pxrc_recovered, "applied", 0),
+                skipped: record_number(pxrc_recovered, "skipped", 0),
+                upstreams: length(pxrc_recovered.proxy.upstreams),
+                message: pxrc_recovered.message
+            }
+            if pxrc_recovered.ok is no then
+                give back {ok: no, output: json.stringify(pxrc_recover_summary), message: pxrc_recovered.message}
+            end
+            if pxrc_save_path is nothing and pxrc_check_request is nothing and pxrc_request_path is nothing and pxrc_route is nothing and pxrc_events_path is nothing and pxrc_health is no and pxrc_health_round is no and pxrc_stats is no and pxrc_list is no and pxrc_select is no and pxrc_scheduler is no and pxrc_print_config is no and pxrc_expire is no and pxrc_tick_report is nothing then
+                give back {ok: yes, output: json.stringify(pxrc_recover_summary), message: ""}
+            end
         end
         if pxrc_print_config is yes then
             set pxrc_config_summary to {

@@ -59,8 +59,9 @@ Slice 3 adds production hardening:
   truncated tail from mid-file corruption.
 - `journal_repair` keeps the valid prefix, moves the original journal to
   `.bak`, and drops corrupt or incomplete records atomically.
-- `journal_append` normalizes a missing trailing newline before appending so a
-  truncated tail cannot merge into the next record.
+- `journal_append` normalizes a valid final record that lacks a trailing newline
+  and drops a torn, non-decoding tail before appending, so a crashed write can
+  never merge into or invalidate the next record.
 - `journal_compact` replaces a journal with one replayable checksummed
   checkpoint event, rotating the previous journal to `.bak`.
 - `journal_replay_resilient` skips corrupt middle records and continues, while
@@ -88,6 +89,9 @@ apps/rb-proxy/
   tests/rb-proxy_test.rb     deterministic unit and integration tests
   tests/rb-proxy_slice2_hardening_test.rbl
                              persistence, scheduler, failover, CLI edge cases
+  tests/rb-proxy_slice2_edge_test.rbl
+                             torn journal tails, corrupt-primary saves,
+                             config normalization, scheduler and CLI edges
   tests/rb-proxy_slice3_hardening_test.rbl
                              snapshot/journal verification, repair, compaction
   tests/rb-proxy_slice3_hardening_test.rb

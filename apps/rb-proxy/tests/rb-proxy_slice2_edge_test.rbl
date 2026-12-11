@@ -1,0 +1,229 @@
+// rb-proxy Slice 2 edge-case tests.
+//
+// These deterministic tests exercise the hardening paths that protect a real
+// deployment: recovering a torn journal tail before the next append, rotating a
+// corrupt primary snapshot while saving, normalizing hostile configuration
+// fields, shrinking the scheduler under load, and rejecting malformed CLI
+// input. Every temporary file lives below tests/ and is removed afterwards.
+
+test "slice2 edge: journal append drops a torn tail before appending"
+    import RbProxy
+    set path to "tests/.rb_proxy_s2e_journal_torn"
+    for each stale in [path, path + ".tmp", path + ".bak", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbProxy.journal_append(path, {kind: "upstream", url: "http://a.test:1"}).ok to be yes
+    files.append(path, "torn half record")
+    set torn to RbProxy.journal_verify(path)
+    expect torn.ok to be yes
+    expect torn.truncated to be yes
+    expect torn.invalid to be no
+    expect torn.records to be 1
+    set appended to RbProxy.journal_append(path, {kind: "upstream", url: "http://b.test:2"})
+    expect appended.ok to be yes
+    expect appended.recovered to be yes
+    expect appended.dropped > 0 to be yes
+    set after to RbProxy.journal_verify(path)
+    expect after.ok to be yes
+    expect after.truncated to be no
+    expect after.invalid to be no
+    expect after.records to be 2
+    set replayed to RbProxy.journal_replay(RbProxy.new_proxy(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 2
+    expect length(replayed.proxy.upstreams) to be 2
+    expect RbProxy.journal_append(path, {kind: "request", target: "/after"}).ok to be yes
+    set more to RbProxy.journal_replay(RbProxy.new_proxy(0), path)
+    expect more.ok to be yes
+    expect more.applied to be 3
+    expect more.proxy.stats.requests to be 1
+    files.delete(path)
+end
+
+test "slice2 edge: journal append normalizes only a valid unterminated record"
+    import RbProxy
+    set path to "tests/.rb_proxy_s2e_journal_newline"
+    for each stale in [path, path + ".tmp", path + ".bak", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set first_line to RbProxy.journal_encode({kind: "upstream", url: "http://a.test:1"})
+    files.write(path, trim(first_line))
+    set appended to RbProxy.journal_append(path, {kind: "upstream", url: "http://b.test:2"})
+    expect appended.ok to be yes
+    expect appended.recovered to be no
+    expect appended.dropped to be 0
+    set verified to RbProxy.journal_verify(path)
+    expect verified.records to be 2
+    expect verified.invalid to be no
+    set replayed to RbProxy.journal_replay(RbProxy.new_proxy(0), path)
+    expect replayed.applied to be 2
+    expect length(replayed.proxy.upstreams) to be 2
+    files.write(path, "only a torn tail")
+    set recovered to RbProxy.journal_append(path, {kind: "upstream", url: "http://c.test:3"})
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.dropped > 0 to be yes
+    set after to RbProxy.journal_verify(path)
+    expect after.records to be 1
+    expect after.invalid to be no
+    expect after.truncated to be no
+    files.delete(path)
+end
+
+test "slice2 edge: saving over a corrupt primary rotates it into the backup"
+    import RbProxy
+    set path to "tests/.rb_proxy_s2e_save_corrupt"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp", path + ".corrupt"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    expect RbProxy.save_snapshot(proxy, path).ok to be yes
+    files.write(path, "corrupt primary\n")
+    set saved to RbProxy.save_snapshot(proxy, path)
+    expect saved.ok to be yes
+    expect files.exists(path + ".bak") to be yes
+    expect contains(files.read(path + ".bak"), "corrupt primary") to be yes
+    expect RbProxy.snapshot_verify(path).ok to be yes
+    set loaded to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be no
+    expect loaded.upstreams to be 1
+    set repaired to RbProxy.snapshot_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be no
+    expect repaired.source to be "primary"
+    files.delete(path)
+    files.delete(path + ".bak")
+end
+
+test "slice2 edge: configuration normalizes blank health fields and limits"
+    import RbProxy
+    set configured to RbProxy.proxy_from_config({
+        health_path: "   ",
+        health_method: "   ",
+        healthy_after: 0,
+        unhealthy_after: -2,
+        check_interval: -3,
+        max_frame: 100,
+        max_input: 16,
+        max_inflight: 0,
+        queue_limit: -4,
+        retry_limit: -1,
+        retry_backoff: -1
+    })
+    expect configured.ok to be yes
+    set proxy to configured.proxy
+    expect proxy.health_path to be "/health"
+    expect proxy.health_method to be "GET"
+    expect proxy.healthy_after to be 1
+    expect proxy.unhealthy_after to be 1
+    expect proxy.check_interval to be 0
+    expect proxy.max_frame to be 16
+    expect proxy.max_input to be 16
+    expect proxy.max_inflight to be 1
+    expect proxy.queue_limit to be 0
+    expect proxy.retry_limit to be 0
+    expect proxy.retry_backoff to be 0
+    set tuned to RbProxy.apply_config(proxy, {health_path: " /ready ", health_method: " post "})
+    expect tuned.ok to be yes
+    expect tuned.proxy.health_path to be "/ready"
+    expect tuned.proxy.health_method to be "POST"
+    set decoded to RbProxy.snapshot_decode(RbProxy.snapshot_encode(tuned.proxy).text)
+    expect decoded.ok to be yes
+    expect decoded.proxy.health_path to be "/ready"
+    expect decoded.proxy.health_method to be "POST"
+    expect decoded.proxy.max_frame to be 16
+end
+
+test "slice2 edge: scheduler survives a shrink and ignores unknown ids"
+    import RbProxy
+    set tuned to RbProxy.apply_config(RbProxy.new_proxy(0), {max_inflight: 3, queue_limit: 3})
+    set one to RbProxy.begin_request(tuned.proxy, "a")
+    set two to RbProxy.begin_request(one.proxy, "b")
+    set three to RbProxy.begin_request(two.proxy, "c")
+    set four to RbProxy.begin_request(three.proxy, "d")
+    set five to RbProxy.begin_request(four.proxy, "e")
+    expect length(five.proxy.inflight) to be 3
+    expect length(five.proxy.waiting) to be 2
+    set shrunk to RbProxy.set_concurrency(five.proxy, 1, 0)
+    expect shrunk.ok to be yes
+    expect shrunk.proxy.max_inflight to be 1
+    expect shrunk.proxy.queue_limit to be 0
+    expect length(shrunk.proxy.inflight) to be 3
+    expect length(shrunk.proxy.waiting) to be 2
+    expect RbProxy.scheduler_status(shrunk.proxy).available to be 0
+    set first_done to RbProxy.finish_request(shrunk.proxy, one.ticket.id)
+    expect first_done.ok to be yes
+    expect first_done.promoted to be nothing
+    set second_done to RbProxy.finish_request(first_done.proxy, two.ticket.id)
+    expect second_done.ok to be yes
+    expect second_done.promoted to be nothing
+    set third_done to RbProxy.finish_request(second_done.proxy, three.ticket.id)
+    expect third_done.ok to be yes
+    expect third_done.promoted.id to be four.ticket.id
+    set fourth_done to RbProxy.finish_request(third_done.proxy, four.ticket.id)
+    expect fourth_done.promoted.id to be five.ticket.id
+    set fifth_done to RbProxy.finish_request(fourth_done.proxy, five.ticket.id)
+    expect fifth_done.ok to be yes
+    expect length(fifth_done.proxy.inflight) to be 0
+    expect length(fifth_done.proxy.waiting) to be 0
+    set before_cancel to fifth_done.proxy.stats.cancelled
+    expect RbProxy.cancel_request(fifth_done.proxy, 999).ok to be no
+    expect RbProxy.cancel_client(fifth_done.proxy, "missing").ok to be no
+    expect fifth_done.proxy.stats.cancelled to be before_cancel
+    expect RbProxy.finish_request(fifth_done.proxy, 999).ok to be no
+end
+
+test "slice2 edge: CLI rejects malformed input and distinguishes journal damage"
+    import RbProxy
+    set events_path to "tests/.rb_proxy_s2e_events.json"
+    set config_path to "tests/.rb_proxy_s2e_config.json"
+    set request_path to "tests/.rb_proxy_s2e_request.txt"
+    set journal_path to "tests/.rb_proxy_s2e_cli_journal"
+    for each stale in [events_path, config_path, request_path, journal_path, journal_path + ".bak", journal_path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(events_path, "{not json")
+    expect RbProxy.run_command(["--events", events_path]).ok to be no
+    files.write(events_path, json.stringify({kind: "stats"}))
+    expect RbProxy.run_command(["--events", events_path]).ok to be no
+    expect RbProxy.run_command(["--events", "tests/.rb_proxy_s2e_absent_events"]).ok to be no
+    files.write(config_path, "{bad")
+    expect RbProxy.run_command(["--config", config_path]).ok to be no
+    expect RbProxy.run_command(["--config", "tests/.rb_proxy_s2e_absent_config"]).ok to be no
+    files.write(request_path, "GET /only HTTP/1.1\r\nHost: example.test\r\n")
+    expect RbProxy.run_command(["--check-request", request_path]).ok to be no
+    files.write(request_path, "NOT A REQUEST\r\n\r\n")
+    expect RbProxy.run_command(["--check-request", request_path]).ok to be no
+    expect RbProxy.run_command(["--request", request_path]).ok to be no
+    expect RbProxy.run_command(["--route", "/nowhere"]).ok to be no
+    expect RbProxy.run_command(["--unknown-option"]).ok to be no
+    expect contains(RbProxy.run_command(["--unknown-option"]).message, "unknown option") to be yes
+    expect RbProxy.journal_append(journal_path, {kind: "upstream", url: "http://a.test:1"}).ok to be yes
+    expect RbProxy.journal_append(journal_path, {kind: "upstream", url: "http://b.test:2"}).ok to be yes
+    files.append(journal_path, "corrupt record\n")
+    expect RbProxy.journal_append(journal_path, {kind: "upstream", url: "http://c.test:3"}).ok to be yes
+    set damaged to RbProxy.run_command(["--verify-journal", journal_path])
+    expect damaged.ok to be no
+    expect contains(damaged.message, "invalid journal record") to be yes
+    set repaired to RbProxy.run_command(["--repair-journal", journal_path])
+    expect repaired.ok to be yes
+    set repaired_value to json.parse(repaired.output)
+    expect repaired_value.repaired to be yes
+    expect repaired_value.records to be 2
+    expect RbProxy.journal_verify(journal_path).invalid to be no
+    for each stale in [events_path, config_path, request_path, journal_path, journal_path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

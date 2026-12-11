@@ -32,3 +32,14 @@ time, and file APIs. Durability is still bounded by PROXY-004 (no `fsync`), and
 real listener/threading limits remain PROXY-001/PROXY-003. The new
 `src/rb-proxy.rbl` tests exist as `.rbl` sources plus `.rb` mirrors so both
 `rb test` discovery paths exercise them.
+
+A later Slice 2 edge pass added no new blocked item. `journal_append` now
+drops a torn, non-decoding final record before writing the next checksummed
+record (a valid unterminated record is merely normalized), so a crashed append
+can no longer leave an invalid mid-file record that `journal_repair` would
+discard together with newer data. Configuration loading now normalizes blank
+health path/method fields to their defaults, matching snapshot decoding.
+`tests/rb-proxy_slice2_edge_test.rbl` covers torn-tail recovery, corrupt
+primary rotation while saving, configuration normalization, scheduler shrinking
+under load, and malformed CLI/journal input. Durability is still bounded by
+PROXY-004 and the lack of a live listener/threads by PROXY-001/PROXY-003.
