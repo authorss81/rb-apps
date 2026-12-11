@@ -1301,12 +1301,15 @@ module CaddyLite
                 give back {handled: yes, response: make_response(412, header_add([], "Content-Type", CL_TEXT_TYPE), "Precondition Failed\n")}
             end
         end
-        set ec_ius_values to header_values(ec_request.headers, "if-unmodified-since")
-        if length(ec_ius_values) > 0 and is_number(ec_last_modified) then
-            set ec_ius to parse_http_date(ec_ius_values[0])
-            if ec_ius is not nothing then
-                if ec_last_modified > ec_ius then
-                    give back {handled: yes, response: make_response(412, header_add([], "Content-Type", CL_TEXT_TYPE), "Precondition Failed\n")}
+        // If-Match takes precedence over If-Unmodified-Since (RFC 7232 3.4).
+        if length(ec_match_values) is 0 then
+            set ec_ius_values to header_values(ec_request.headers, "if-unmodified-since")
+            if length(ec_ius_values) > 0 and is_number(ec_last_modified) then
+                set ec_ius to parse_http_date(ec_ius_values[0])
+                if ec_ius is not nothing then
+                    if ec_last_modified > ec_ius then
+                        give back {handled: yes, response: make_response(412, header_add([], "Content-Type", CL_TEXT_TYPE), "Precondition Failed\n")}
+                    end
                 end
             end
         end
@@ -1361,6 +1364,14 @@ module CaddyLite
             give back "text/markdown; charset=utf-8"
         else if mt_ext is "xml" then
             give back "application/xml; charset=utf-8"
+        else if mt_ext is "csv" then
+            give back "text/csv; charset=utf-8"
+        else if mt_ext is "yaml" or mt_ext is "yml" then
+            give back "application/yaml; charset=utf-8"
+        else if mt_ext is "map" then
+            give back "application/json; charset=utf-8"
+        else if mt_ext is "webmanifest" then
+            give back "application/manifest+json; charset=utf-8"
         else if mt_ext is "svg" then
             give back "image/svg+xml"
         else if mt_ext is "png" then
@@ -1371,6 +1382,10 @@ module CaddyLite
             give back "image/gif"
         else if mt_ext is "webp" then
             give back "image/webp"
+        else if mt_ext is "avif" then
+            give back "image/avif"
+        else if mt_ext is "bmp" then
+            give back "image/bmp"
         else if mt_ext is "ico" then
             give back "image/x-icon"
         else if mt_ext is "woff" then
@@ -1381,10 +1396,24 @@ module CaddyLite
             give back "font/ttf"
         else if mt_ext is "otf" then
             give back "font/otf"
+        else if mt_ext is "eot" then
+            give back "application/vnd.ms-fontobject"
         else if mt_ext is "pdf" then
             give back "application/pdf"
         else if mt_ext is "wasm" then
             give back "application/wasm"
+        else if mt_ext is "zip" then
+            give back "application/zip"
+        else if mt_ext is "mp4" then
+            give back "video/mp4"
+        else if mt_ext is "webm" then
+            give back "video/webm"
+        else if mt_ext is "mp3" then
+            give back "audio/mpeg"
+        else if mt_ext is "wav" then
+            give back "audio/wav"
+        else if mt_ext is "ogg" then
+            give back "audio/ogg"
         end
         give back CL_OCTET_TYPE
     end
@@ -2162,14 +2191,16 @@ module CaddyLite
                                             set pcfg_config to add_config_route(pcfg_config, pcfg_new)
                                         else if pcfg_action is "respond" then
                                             set pcfg_status to 200
+                                            set pcfg_body_start to pcfg_arg_start
                                             if pcfg_arg_start < length(pcfg_route_tokens) then
                                                 set pcfg_status_parse to parse_int(pcfg_route_tokens[pcfg_arg_start])
                                                 if pcfg_status_parse is not nothing then
                                                     set pcfg_status to pcfg_status_parse
+                                                    set pcfg_body_start to pcfg_arg_start + 1
                                                 end
                                             end
                                             set pcfg_body_tokens to []
-                                            set pcfg_k to pcfg_arg_start + 1
+                                            set pcfg_k to pcfg_body_start
                                             while pcfg_k < length(pcfg_route_tokens)
                                                 set pcfg_body_tokens to push(pcfg_body_tokens, pcfg_route_tokens[pcfg_k])
                                                 set pcfg_k to pcfg_k + 1
@@ -2266,14 +2297,16 @@ module CaddyLite
                                 end
                             end
                             set pcfg_status to 200
+                            set pcfg_body_start to pcfg_arg_start
                             if pcfg_arg_start < length(pcfg_tokens) then
                                 set pcfg_status_parse to parse_int(pcfg_tokens[pcfg_arg_start])
                                 if pcfg_status_parse is not nothing then
                                     set pcfg_status to pcfg_status_parse
+                                    set pcfg_body_start to pcfg_arg_start + 1
                                 end
                             end
                             set pcfg_body_tokens to []
-                            set pcfg_k to pcfg_arg_start + 1
+                            set pcfg_k to pcfg_body_start
                             while pcfg_k < length(pcfg_tokens)
                                 set pcfg_body_tokens to push(pcfg_body_tokens, pcfg_tokens[pcfg_k])
                                 set pcfg_k to pcfg_k + 1

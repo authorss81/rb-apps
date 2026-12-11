@@ -416,3 +416,176 @@ test "HEAD requests preserve range and conditional metadata without a body"
     expect conditional_response.status to be 304
     expect conditional_response.body to be ""
 end
+
+test "range edge cases reject invalid units clamp suffixes and bound range counts"
+    import CaddyLite
+    set config to CaddyLite.default_config("tests/fixtures/root")
+    set invalid to CaddyLite.parse_request("GET /range.txt HTTP/1.1\r\nHost: example.test\r\nRange: items=0-1\r\n\r\n").request
+    set invalid_response to CaddyLite.handle_request(config, invalid, {})
+    expect invalid_response.status to be 200
+    expect invalid_response.body to be "0123456789"
+    set large_suffix to CaddyLite.parse_request("GET /range.txt HTTP/1.1\r\nHost: example.test\r\nRange: bytes=-99\r\n\r\n").request
+    set large_suffix_response to CaddyLite.handle_request(config, large_suffix, {})
+    expect large_suffix_response.status to be 206
+    expect large_suffix_response.body to be "0123456789"
+    expect CaddyLite.header_get(large_suffix_response.headers, "Content-Range") to be "bytes 0-9/10"
+    set clamped to CaddyLite.parse_request("GET /range.txt HTTP/1.1\r\nHost: example.test\r\nRange: bytes=0-999\r\n\r\n").request
+    set clamped_response to CaddyLite.handle_request(config, clamped, {})
+    expect clamped_response.status to be 206
+    expect clamped_response.body to be "0123456789"
+    set zero_suffix to CaddyLite.parse_request("GET /range.txt HTTP/1.1\r\nHost: example.test\r\nRange: bytes=-0\r\n\r\n").request
+    set zero_suffix_response to CaddyLite.handle_request(config, zero_suffix, {})
+    expect zero_suffix_response.status to be 416
+    expect CaddyLite.header_get(zero_suffix_response.headers, "Content-Range") to be "bytes */10"
+    set split_headers to CaddyLite.parse_request("GET /range.txt HTTP/1.1\r\nHost: example.test\r\nRange: bytes=0-1\r\nRange: bytes=4-5\r\n\r\n").request
+    set split_response to CaddyLite.handle_request(config, split_headers, {})
+    expect split_response.status to be 206
+    expect contains(CaddyLite.header_get(split_response.headers, "Content-Type"), "multipart/byteranges") to be yes
+    expect contains(split_response.body, "01") to be yes
+    expect contains(split_response.body, "45") to be yes
+    set many_parts to []
+    set many_i to 0
+    while many_i < 65
+        set many_parts to push(many_parts, "0-0")
+        set many_i to many_i + 1
+    end
+    set many to CaddyLite.parse_request("GET /range.txt HTTP/1.1\r\nHost: example.test\r\nRange: bytes=" + join(many_parts, ",") + "\r\n\r\n").request
+    set many_response to CaddyLite.handle_request(config, many, {})
+    expect many_response.status to be 200
+    expect many_response.body to be "0123456789"
+end
+
+test "conditional precedence follows RFC validator ordering"
+    import CaddyLite
+    set config to CaddyLite.default_config("tests/fixtures/root")
+    set initial to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\n\r\n").request
+    set initial_response to CaddyLite.handle_request(config, initial, {})
+    set etag to CaddyLite.header_get(initial_response.headers, "ETag")
+    set wildcard to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\nIf-None-Match: *\r\n\r\n").request
+    expect CaddyLite.handle_request(config, wildcard, {}).status to be 304
+    set weak_match to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\nIf-Match: W/" + etag + "\r\n\r\n").request
+    expect CaddyLite.handle_request(config, weak_match, {}).status to be 412
+    set match_with_stale_date to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\nIf-Match: " + etag + "\r\nIf-Unmodified-Since: Sun, 31 Dec 2023 23:59:59 GMT\r\n\r\n").request
+    expect CaddyLite.handle_request(config, match_with_stale_date, {}).status to be 200
+    set stale_ius to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\nIf-Unmodified-Since: Sun, 31 Dec 2023 23:59:59 GMT\r\n\r\n").request
+    expect CaddyLite.handle_request(config, stale_ius, {}).status to be 412
+    set none_wins to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\nIf-None-Match: \"other\"\r\nIf-Modified-Since: Mon, 01 Jan 2024 00:00:00 GMT\r\n\r\n").request
+    expect CaddyLite.handle_request(config, none_wins, {}).status to be 200
+    set invalid_date to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\nIf-Modified-Since: not-a-date\r\n\r\n").request
+    expect CaddyLite.handle_request(config, invalid_date, {}).status to be 200
+    set conditional_range to CaddyLite.parse_request("GET /index.html HTTP/1.1\r\nHost: example.test\r\nRange: bytes=0-3\r\nIf-None-Match: " + etag + "\r\n\r\n").request
+    set conditional_range_response to CaddyLite.handle_request(config, conditional_range, {})
+    expect conditional_range_response.status to be 304
+    set wire to CaddyLite.serialize_response(conditional_range_response, "GET")
+    expect contains(wire, "HTTP/1.1 304 Not Modified") to be yes
+    expect contains(wire, "Content-Length") to be no
+    expect ends_with(wire, "\r\n\r\n") to be yes
+end
+
+test "config body-first respond directives and extended MIME mappings"
+    import CaddyLite
+    set config to CaddyLite.parse_config("example.test {\n    respond hello world\n}\n")
+    expect config.ok to be yes
+    set selected to CaddyLite.select_route(config.routes, "GET", "example.test", "/")
+    expect selected.route.status to be 200
+    expect selected.route.body to be "hello world"
+    set status_config to CaddyLite.parse_config("example.test {\n    respond 418 short and stout\n}\n")
+    set status_route to CaddyLite.select_route(status_config.routes, "GET", "example.test", "/")
+    expect status_route.route.status to be 418
+    expect status_route.route.body to be "short and stout"
+    expect CaddyLite.mime_type("table.csv") to be "text/csv; charset=utf-8"
+    expect CaddyLite.mime_type("config.yaml") to be "application/yaml; charset=utf-8"
+    expect CaddyLite.mime_type("app.js.map") to be "application/json; charset=utf-8"
+    expect CaddyLite.mime_type("site.webmanifest") to be "application/manifest+json; charset=utf-8"
+    expect CaddyLite.mime_type("clip.mp4") to be "video/mp4"
+    expect CaddyLite.mime_type("sound.ogg") to be "audio/ogg"
+end
+
+test "encoded traversal variants and absolute dotted paths stay confined"
+    import CaddyLite
+    set config to CaddyLite.default_config("tests/fixtures/root")
+    set variants to ["/..%2foutside/secret.txt", "/%2e%2e%2foutside/secret.txt", "/..%5coutside/secret.txt", "/%2e%2e%5coutside/secret.txt", "/%2e%2e/%2e%2e/outside/secret.txt", "/./../outside/secret.txt"]
+    for each variant in variants
+        set request to CaddyLite.parse_request("GET " + variant + " HTTP/1.1\r\nHost: example.test\r\n\r\n").request
+        set response to CaddyLite.handle_request(config, request, {})
+        expect response.status to be 403
+        expect contains(response.body, "secret") to be no
+    end
+    set absolute to CaddyLite.parse_request("GET //etc/passwd HTTP/1.1\r\nHost: example.test\r\n\r\n").request
+    set absolute_response to CaddyLite.handle_request(config, absolute, {})
+    expect absolute_response.status to be 404
+    set absolute_uri to CaddyLite.parse_request("GET http://example.test/..%2foutside/secret.txt HTTP/1.1\r\nHost: example.test\r\n\r\n").request
+    expect absolute_uri.raw_path to be "/../outside/secret.txt"
+    expect CaddyLite.handle_request(config, absolute_uri, {}).status to be 403
+    set absolute_root to CaddyLite.default_config("tests/fixtures/root/escape-abs")
+    set absolute_root_request to CaddyLite.parse_request("GET /passwd HTTP/1.1\r\nHost: example.test\r\n\r\n").request
+    expect CaddyLite.handle_request(absolute_root, absolute_root_request, {}).status to be 403
+    set relative_root to CaddyLite.default_config("tests/fixtures/root/escape-rel")
+    set relative_root_request to CaddyLite.parse_request("GET /secret.txt HTTP/1.1\r\nHost: example.test\r\n\r\n").request
+    expect CaddyLite.handle_request(relative_root, relative_root_request, {}).status to be 403
+end
+
+test "overlapping matchers resolve exact prefix param then catch-all"
+    import CaddyLite
+    set text to "example.test {\n"
+    set text to text + "    handle /users/:id {\n"
+    set text to text + "        respond 200 param-route\n"
+    set text to text + "    }\n"
+    set text to text + "    handle /api/* {\n"
+    set text to text + "        respond 200 prefix-route\n"
+    set text to text + "    }\n"
+    set text to text + "    handle /api/special {\n"
+    set text to text + "        respond 200 exact-route\n"
+    set text to text + "    }\n"
+    set text to text + "    handle / {\n"
+    set text to text + "        respond 200 root-route\n"
+    set text to text + "    }\n"
+    set text to text + "}\n"
+    set text to text + "* {\n"
+    set text to text + "    respond 200 wildcard-host\n"
+    set text to text + "}\n"
+    set config to CaddyLite.parse_config(text)
+    expect config.ok to be yes
+    set exact to CaddyLite.handle_request(config, CaddyLite.parse_request("GET /api/special HTTP/1.1\r\nHost: example.test\r\n\r\n").request, {})
+    expect exact.body to be "exact-route"
+    set prefix to CaddyLite.handle_request(config, CaddyLite.parse_request("GET /api/other HTTP/1.1\r\nHost: example.test\r\n\r\n").request, {})
+    expect prefix.body to be "prefix-route"
+    set param to CaddyLite.handle_request(config, CaddyLite.parse_request("GET /users/7 HTTP/1.1\r\nHost: example.test\r\n\r\n").request, {})
+    expect param.body to be "param-route"
+    set root to CaddyLite.handle_request(config, CaddyLite.parse_request("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n").request, {})
+    expect root.body to be "root-route"
+    set other_host to CaddyLite.handle_request(config, CaddyLite.parse_request("GET /anything HTTP/1.1\r\nHost: other.test\r\n\r\n").request, {})
+    expect other_host.body to be "wildcard-host"
+end
+
+test "configured graceful timeout drains alternate signals and forces at deadline"
+    import CaddyLite
+    set text to "example.test {\n"
+    set text to text + "    root tests/fixtures/root\n"
+    set text to text + "    graceful_timeout 2\n"
+    set text to text + "    file_server\n"
+    set text to text + "}\n"
+    set config to CaddyLite.parse_config(text)
+    expect config.ok to be yes
+    expect config.options.graceful_timeout to be 2
+    set server to CaddyLite.new_server(config, {})
+    expect server.options.graceful_timeout to be 2
+    set accepted to CaddyLite.server_accept(server, {method: "GET", path: "/slow"})
+    set signalled to CaddyLite.server_signal(accepted.server, "sigint")
+    expect signalled.ok to be yes
+    expect signalled.server.signal to be "SIGINT"
+    expect signalled.server.accepting to be no
+    set before to CaddyLite.server_tick(signalled.server, 1)
+    expect before.state.stopped to be no
+    expect before.state.waiting to be yes
+    set after to CaddyLite.server_tick(before.server, 1)
+    expect after.state.forced to be yes
+    expect after.state.timed_out to be yes
+    expect after.state.exit_code to be 1
+    set clean to CaddyLite.new_server(config, {})
+    set quit to CaddyLite.server_signal(clean, "SIGQUIT")
+    expect quit.server.signal to be "SIGQUIT"
+    set clean_drain to CaddyLite.server_drain(quit.server)
+    expect clean_drain.stopped to be yes
+    expect clean_drain.exit_code to be 0
+end
