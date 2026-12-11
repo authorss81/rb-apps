@@ -1,0 +1,4 @@
+[package]
+name = "app-vegeta"
+version = "0.1.0"
+description = "HTTP load-testing CLI with constant-rate attacks, latency histograms and report export"

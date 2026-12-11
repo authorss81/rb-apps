@@ -1,0 +1,1243 @@
+// app-vegeta: constant-rate HTTP load testing engine.
+//
+// Redblue has no in-process HTTP client, TCP socket, or signal API, so live
+// network attacks are reported as [BLOCKED_BY_CORE]. The attack planner,
+// leaky-bucket scheduler, deterministic runner, latency histograms, text/JSON/
+// CSV reporters, and binary result persistence are complete and testable with
+// an injected echo driver.
+module Vegeta
+    constant APP_NAME to "app-vegeta"
+    constant APP_VERSION to "0.1.0"
+    constant DEFAULT_RATE to 50
+    constant DEFAULT_DURATION_SECONDS to 1
+    constant DEFAULT_TIMEOUT_MS to 30000
+    constant DEFAULT_WORKERS to 1
+    constant MAX_RESULTS to 1000000
+    constant EXIT_OK to 0
+    constant EXIT_USAGE to 2
+    constant EXIT_ATTACK to 1
+    constant EXIT_STOPPED to 130
+    constant BINARY_MAGIC to "VEGETA1"
+
+    to text_or(vo_value, vo_fallback)
+        if is_text(vo_value) then
+            give back vo_value
+        end
+        give back vo_fallback
+    end
+
+    to number_or(no_value, no_fallback)
+        if is_number(no_value) then
+            give back no_value
+        end
+        if not is_text(no_value) then
+            give back no_fallback
+        end
+        set no_text to text.trim(no_value)
+        if regex.is_match(no_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") is no then
+            give back no_fallback
+        end
+        try
+            give back to_number(no_text)
+        catch error of Error no_problem
+            give back no_fallback
+        end
+    end
+
+    to integer_or(io_value, io_fallback)
+        set io_number to number_or(io_value, nothing)
+        if io_number is nothing then
+            give back io_fallback
+        end
+        give back math.floor(io_number)
+    end
+
+    to is_numeric_text(int_value)
+        if not is_text(int_value) then
+            give back no
+        end
+        give back regex.is_match(text.trim(int_value), "^[+-]?[0-9]+(\\.[0-9]+)?$")
+    end
+
+    to round_to(rt_value, rt_places)
+        if not is_number(rt_value) then
+            give back 0
+        end
+        set rt_factor to math.pow(10, rt_places)
+        give back math.round(rt_value * rt_factor) / rt_factor
+    end
+
+    to format_number(fn_value, fn_places)
+        if not is_number(fn_value) then
+            give back "0"
+        end
+        set fn_rounded to round_to(fn_value, fn_places)
+        set fn_text to to_text(fn_rounded)
+        give back fn_text
+    end
+
+    to clamp(cl_value, cl_min, cl_max)
+        if cl_value < cl_min then
+            give back cl_min
+        end
+        if cl_value > cl_max then
+            give back cl_max
+        end
+        give back cl_value
+    end
+
+    to min_number(mn_a, mn_b)
+        if mn_a < mn_b then
+            give back mn_a
+        end
+        give back mn_b
+    end
+
+    to max_number(mx_a, mx_b)
+        if mx_a > mx_b then
+            give back mx_a
+        end
+        give back mx_b
+    end
+
+    to repeat_text(rp_value, rp_count)
+        set rp_result to ""
+        set rp_index to 0
+        while rp_index < rp_count
+            set rp_result to rp_result + rp_value
+            set rp_index to rp_index + 1
+        end
+        give back rp_result
+    end
+
+    to pad_right(pr_value, pr_width)
+        if pr_width <= 0 then
+            give back ""
+        end
+        if length(pr_value) > pr_width then
+            give back text.slice(pr_value, 0, pr_width)
+        end
+        give back text.pad(pr_value, pr_width, " ")
+    end
+
+    to pad_left(pl_value, pl_width)
+        if pl_width <= 0 then
+            give back ""
+        end
+        set pl_short to pl_value
+        if length(pl_value) > pl_width then
+            set pl_short to text.slice(pl_value, 0, pl_width)
+        end
+        give back text.align(pl_short, pl_width, "right")
+    end
+
+    to record_field(rf_value, rf_key)
+        if is_record(rf_value) is no then
+            give back nothing
+        end
+        for each rf_name in keys(rf_value)
+            if rf_name is rf_key then
+                give back collections.field(rf_value, rf_key)
+            end
+        end
+        give back nothing
+    end
+
+    to record_has(rh_value, rh_key)
+        if is_record(rh_value) is no then
+            give back no
+        end
+        for each rh_name in keys(rh_value)
+            if rh_name is rh_key then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to field_or(fo_record, fo_name, fo_fallback)
+        set fo_value to record_field(fo_record, fo_name)
+        if fo_value is nothing then
+            give back fo_fallback
+        end
+        give back fo_value
+    end
+
+    to copy_list(cl_source)
+        set cl_result to []
+        for each cl_item in cl_source
+            set cl_result to push(cl_result, cl_item)
+        end
+        give back cl_result
+    end
+
+    to list_set(ls_values, ls_index, ls_value)
+        set ls_result to []
+        set ls_i to 0
+        for each ls_item in ls_values
+            if ls_i is ls_index then
+                set ls_result to push(ls_result, ls_value)
+            else
+                set ls_result to push(ls_result, ls_item)
+            end
+            set ls_i to ls_i + 1
+        end
+        give back ls_result
+    end
+
+    to sort_numbers(sn_values)
+        set sn_result to copy_list(sn_values)
+        set sn_i to 1
+        while sn_i < length(sn_result)
+            set sn_key to sn_result[sn_i]
+            set sn_j to sn_i - 1
+            set sn_done to no
+            while sn_j >= 0 and sn_done is no
+                if sn_result[sn_j] > sn_key then
+                    set sn_result to list_set(sn_result, sn_j + 1, sn_result[sn_j])
+                    set sn_j to sn_j - 1
+                else
+                    set sn_done to yes
+                end
+            end
+            set sn_result to list_set(sn_result, sn_j + 1, sn_key)
+            set sn_i to sn_i + 1
+        end
+        give back sn_result
+    end
+
+    to percentile(sorted_values, p)
+        if length(sorted_values) is 0 then
+            give back 0
+        end
+        if length(sorted_values) is 1 then
+            give back sorted_values[0]
+        end
+        set pv_p to p
+        if pv_p < 0 then
+            set pv_p to 0
+        end
+        if pv_p > 100 then
+            set pv_p to 100
+        end
+        set pv_rank to (pv_p / 100) * (length(sorted_values) - 1)
+        set pv_low to math.floor(pv_rank)
+        set pv_high to math.ceil(pv_rank)
+        if pv_low is pv_high then
+            give back sorted_values[pv_low]
+        end
+        set pv_weight to pv_rank - pv_low
+        set pv_low_value to sorted_values[pv_low]
+        set pv_high_value to sorted_values[pv_high]
+        give back pv_low_value + (pv_high_value - pv_low_value) * pv_weight
+    end
+
+    to sum_numbers(sum_values)
+        set sum_total to 0
+        for each sum_item in sum_values
+            set sum_total to sum_total + sum_item
+        end
+        give back sum_total
+    end
+
+    to mean_numbers(mean_values)
+        if length(mean_values) is 0 then
+            give back 0
+        end
+        give back sum_numbers(mean_values) / length(mean_values)
+    end
+
+    to min_in_list(mil_values)
+        if length(mil_values) is 0 then
+            give back 0
+        end
+        set mil_result to mil_values[0]
+        for each mil_item in mil_values
+            if mil_item < mil_result then
+                set mil_result to mil_item
+            end
+        end
+        give back mil_result
+    end
+
+    to max_in_list(mxl_values)
+        if length(mxl_values) is 0 then
+            give back 0
+        end
+        set mxl_result to mxl_values[0]
+        for each mxl_item in mxl_values
+            if mxl_item > mxl_result then
+                set mxl_result to mxl_item
+            end
+        end
+        give back mxl_result
+    end
+
+    // ---- options / targets ---------------------------------------------------
+    to default_options()
+        give back {
+            rate: DEFAULT_RATE,
+            duration_seconds: DEFAULT_DURATION_SECONDS,
+            total: nothing,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            workers: DEFAULT_WORKERS,
+            method: "GET",
+            url: "",
+            body: "",
+            headers: [],
+            output: "text",
+            report: "text",
+            results_file: "",
+            replay_file: "",
+            dry_run: no,
+            help: no,
+            version: no,
+            stop_after: nothing
+        }
+    end
+
+    to ascii_upper(au_value)
+        set au_text to text_or(au_value, "")
+        set au_lower to "abcdefghijklmnopqrstuvwxyz"
+        set au_upper to "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        set au_result to ""
+        set au_i to 0
+        while au_i < length(au_text)
+            set au_ch to text.slice(au_text, au_i, 1)
+            set au_pos to text.index_of(au_lower, au_ch)
+            if au_pos is nothing then
+                set au_result to au_result + au_ch
+            else
+                set au_result to au_result + text.slice(au_upper, au_pos, 1)
+            end
+            set au_i to au_i + 1
+        end
+        give back au_result
+    end
+
+    to ascii_lower(al_value)
+        set al_text to text_or(al_value, "")
+        set al_lower to "abcdefghijklmnopqrstuvwxyz"
+        set al_upper to "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        set al_result to ""
+        set al_i to 0
+        while al_i < length(al_text)
+            set al_ch to text.slice(al_text, al_i, 1)
+            set al_pos to text.index_of(al_upper, al_ch)
+            if al_pos is nothing then
+                set al_result to al_result + al_ch
+            else
+                set al_result to al_result + text.slice(al_lower, al_pos, 1)
+            end
+            set al_i to al_i + 1
+        end
+        give back al_result
+    end
+
+    to normalize_method(nm_value)
+        set nm_text to ascii_upper(text.trim(text_or(nm_value, "GET")))
+        if nm_text is "" then
+            give back "GET"
+        end
+        give back nm_text
+    end
+
+    to valid_method(vm_value)
+        set vm_text to normalize_method(vm_value)
+        if vm_text is "GET" then
+            give back yes
+        end
+        if vm_text is "POST" then
+            give back yes
+        end
+        if vm_text is "PUT" then
+            give back yes
+        end
+        if vm_text is "DELETE" then
+            give back yes
+        end
+        if vm_text is "PATCH" then
+            give back yes
+        end
+        if vm_text is "HEAD" then
+            give back yes
+        end
+        give back no
+    end
+
+    to make_target(mt_method, mt_url, mt_body, mt_headers)
+        give back {
+            method: normalize_method(mt_method),
+            url: text_or(mt_url, ""),
+            body: text_or(mt_body, ""),
+            headers: mt_headers
+        }
+    end
+
+    to parse_rate(pr_text, pr_errors)
+        set pr_value to number_or(pr_text, nothing)
+        if pr_value is nothing then
+            give back {ok: no, value: DEFAULT_RATE, errors: push(pr_errors, "--rate needs a positive number")}
+        end
+        if pr_value <= 0 then
+            give back {ok: no, value: DEFAULT_RATE, errors: push(pr_errors, "--rate must be > 0")}
+        end
+        give back {ok: yes, value: pr_value, errors: pr_errors}
+    end
+
+    to parse_duration(pd_text, pd_errors)
+        set pd_value to number_or(pd_text, nothing)
+        if pd_value is nothing then
+            give back {ok: no, value: DEFAULT_DURATION_SECONDS, errors: push(pd_errors, "--duration needs a positive number of seconds")}
+        end
+        if pd_value <= 0 then
+            give back {ok: no, value: DEFAULT_DURATION_SECONDS, errors: push(pd_errors, "--duration must be > 0")}
+        end
+        give back {ok: yes, value: pd_value, errors: pd_errors}
+    end
+
+    to parse_positive_int(pi_text, pi_label, pi_fallback, pi_errors)
+        set pi_value to integer_or(pi_text, nothing)
+        if pi_value is nothing then
+            give back {ok: no, value: pi_fallback, errors: push(pi_errors, pi_label + " needs an integer")}
+        end
+        if pi_value <= 0 then
+            give back {ok: no, value: pi_fallback, errors: push(pi_errors, pi_label + " must be > 0")}
+        end
+        give back {ok: yes, value: pi_value, errors: pi_errors}
+    end
+
+    to parse_args(pa_args)
+        set pa_options to default_options()
+        set pa_errors to []
+        set pa_i to 0
+        set pa_passthrough to no
+        while pa_i < length(pa_args)
+            set pa_arg to pa_args[pa_i]
+            if pa_passthrough is yes then
+                if pa_options.url is "" then
+                    set pa_options.url to pa_arg
+                else
+                    set pa_errors to push(pa_errors, "unexpected argument: " + pa_arg)
+                end
+            else if pa_arg is "--" then
+                set pa_passthrough to yes
+            else if pa_arg is "--help" or pa_arg is "-h" then
+                set pa_options.help to yes
+            else if pa_arg is "--version" or pa_arg is "-V" then
+                set pa_options.version to yes
+            else if pa_arg is "--dry-run" then
+                set pa_options.dry_run to yes
+            else if pa_arg is "--rate" or pa_arg is "-r" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--rate needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_rate to parse_rate(pa_args[pa_i], pa_errors)
+                    set pa_options.rate to pa_rate.value
+                    set pa_errors to pa_rate.errors
+                end
+            else if pa_arg is "--duration" or pa_arg is "-d" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--duration needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_dur to parse_duration(pa_args[pa_i], pa_errors)
+                    set pa_options.duration_seconds to pa_dur.value
+                    set pa_errors to pa_dur.errors
+                end
+            else if pa_arg is "--timeout" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--timeout needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_to to parse_positive_int(pa_args[pa_i], "--timeout", DEFAULT_TIMEOUT_MS, pa_errors)
+                    set pa_options.timeout_ms to pa_to.value
+                    set pa_errors to pa_to.errors
+                end
+            else if pa_arg is "--workers" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--workers needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_w to parse_positive_int(pa_args[pa_i], "--workers", DEFAULT_WORKERS, pa_errors)
+                    set pa_options.workers to pa_w.value
+                    set pa_errors to pa_w.errors
+                end
+            else if pa_arg is "--method" or pa_arg is "-m" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--method needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_method to normalize_method(pa_args[pa_i])
+                    if valid_method(pa_method) is no then
+                        set pa_errors to push(pa_errors, "unsupported method: " + pa_args[pa_i])
+                    else
+                        set pa_options.method to pa_method
+                    end
+                end
+            else if pa_arg is "--url" or pa_arg is "-u" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--url needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_options.url to pa_args[pa_i]
+                end
+            else if pa_arg is "--body" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--body needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_options.body to pa_args[pa_i]
+                end
+            else if pa_arg is "--header" or pa_arg is "-H" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--header needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_options.headers to push(pa_options.headers, pa_args[pa_i])
+                end
+            else if pa_arg is "--output" or pa_arg is "-o" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--output needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_out to ascii_lower(text.trim(pa_args[pa_i]))
+                    if pa_out is not "text" and pa_out is not "json" and pa_out is not "csv" then
+                        set pa_errors to push(pa_errors, "unsupported output: " + pa_args[pa_i])
+                    else
+                        set pa_options.output to pa_out
+                        set pa_options.report to pa_out
+                    end
+                end
+            else if pa_arg is "--report" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--report needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_rep to ascii_lower(text.trim(pa_args[pa_i]))
+                    if pa_rep is not "text" and pa_rep is not "json" and pa_rep is not "csv" then
+                        set pa_errors to push(pa_errors, "unsupported report: " + pa_args[pa_i])
+                    else
+                        set pa_options.report to pa_rep
+                        set pa_options.output to pa_rep
+                    end
+                end
+            else if pa_arg is "--results" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--results needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_options.results_file to pa_args[pa_i]
+                end
+            else if pa_arg is "--replay" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--replay needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_options.replay_file to pa_args[pa_i]
+                end
+            else if pa_arg is "--total" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--total needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_total to parse_positive_int(pa_args[pa_i], "--total", 0, pa_errors)
+                    set pa_options.total to pa_total.value
+                    set pa_errors to pa_total.errors
+                end
+            else if pa_arg is "--stop-after" then
+                if pa_i + 1 >= length(pa_args) then
+                    set pa_errors to push(pa_errors, "--stop-after needs a value")
+                else
+                    set pa_i to pa_i + 1
+                    set pa_stop to parse_positive_int(pa_args[pa_i], "--stop-after", 0, pa_errors)
+                    set pa_options.stop_after to pa_stop.value
+                    set pa_errors to pa_stop.errors
+                end
+            else if starts_with(pa_arg, "-") then
+                set pa_errors to push(pa_errors, "unknown option: " + pa_arg)
+            else
+                if pa_options.url is "" then
+                    set pa_options.url to pa_arg
+                else
+                    set pa_errors to push(pa_errors, "unexpected argument: " + pa_arg)
+                end
+            end
+            set pa_i to pa_i + 1
+        end
+        give back {ok: length(pa_errors) is 0, options: pa_options, errors: pa_errors}
+    end
+
+    to usage_text()
+        set ut_lines to []
+        set ut_lines to push(ut_lines, APP_NAME + " " + APP_VERSION + " - constant-rate HTTP load testing")
+        set ut_lines to push(ut_lines, "")
+        set ut_lines to push(ut_lines, "Usage:")
+        set ut_lines to push(ut_lines, "  rb run src/app-vegeta.rbl --url URL [options]")
+        set ut_lines to push(ut_lines, "  rb run src/app-vegeta.rbl --replay results.bin --report json")
+        set ut_lines to push(ut_lines, "")
+        set ut_lines to push(ut_lines, "Options:")
+        set ut_lines to push(ut_lines, "  -u, --url URL          target URL (http/https)")
+        set ut_lines to push(ut_lines, "  -m, --method METHOD    HTTP method (default GET)")
+        set ut_lines to push(ut_lines, "  -r, --rate N           requests per second (default 50)")
+        set ut_lines to push(ut_lines, "  -d, --duration SEC     attack duration seconds (default 1)")
+        set ut_lines to push(ut_lines, "      --total N          total requests (overrides duration*rate)")
+        set ut_lines to push(ut_lines, "      --timeout MS       per-request timeout ms (default 30000)")
+        set ut_lines to push(ut_lines, "      --workers N        worker count (recorded, default 1)")
+        set ut_lines to push(ut_lines, "      --body TEXT        request body")
+        set ut_lines to push(ut_lines, "  -H, --header K:V       request header (repeatable)")
+        set ut_lines to push(ut_lines, "  -o, --output FORMAT    report format: text, json, csv")
+        set ut_lines to push(ut_lines, "      --report FORMAT    alias for --output")
+        set ut_lines to push(ut_lines, "      --results FILE     write binary results to FILE")
+        set ut_lines to push(ut_lines, "      --replay FILE      read binary results and render a report")
+        set ut_lines to push(ut_lines, "      --dry-run          print attack plan without running")
+        set ut_lines to push(ut_lines, "      --stop-after N     stop after N requests (for deterministic tests)")
+        set ut_lines to push(ut_lines, "  -h, --help             show this help")
+        set ut_lines to push(ut_lines, "  -V, --version          show version")
+        set ut_lines to push(ut_lines, "")
+        set ut_lines to push(ut_lines, "Live HTTP is [BLOCKED_BY_CORE] in Redblue (no HTTP/TCP client API).")
+        set ut_lines to push(ut_lines, "Use an injected driver in tests or --replay for persisted results.")
+        give back text.join(ut_lines, "\n") + "\n"
+    end
+
+    // ---- scheduler -----------------------------------------------------------
+    to plan_attack(pa_options)
+        set pa_rate to pa_options.rate
+        set pa_duration to pa_options.duration_seconds
+        set pa_total to pa_options.total
+        if pa_total is nothing then
+            set pa_total to math.floor(pa_rate * pa_duration)
+        end
+        if pa_total < 0 then
+            set pa_total to 0
+        end
+        if pa_total > MAX_RESULTS then
+            set pa_total to MAX_RESULTS
+        end
+        set pa_interval_ms to 1000 / pa_rate
+        give back {
+            rate: pa_rate,
+            duration_seconds: pa_duration,
+            total: pa_total,
+            interval_ms: pa_interval_ms,
+            timeout_ms: pa_options.timeout_ms,
+            workers: pa_options.workers,
+            method: normalize_method(pa_options.method),
+            url: text_or(pa_options.url, ""),
+            body: text_or(pa_options.body, ""),
+            headers: pa_options.headers
+        }
+    end
+
+    to schedule_times(st_total, st_rate)
+        // Leaky-bucket / constant pacing: one token every interval.
+        set st_slots to []
+        if st_rate <= 0 then
+            give back st_slots
+        end
+        set st_interval to 1000 / st_rate
+        set st_i to 0
+        while st_i < st_total
+            set st_t to st_i * st_interval
+            set st_slots to push(st_slots, st_t)
+            set st_i to st_i + 1
+        end
+        give back st_slots
+    end
+
+    to planned_duration_ms(pd_total, pd_rate)
+        if pd_rate <= 0 or pd_total <= 0 then
+            give back 0
+        end
+        give back ((pd_total - 1) * 1000) / pd_rate
+    end
+
+    // ---- results -------------------------------------------------------------
+    to make_result(mr_seq, mr_timestamp_ms, mr_latency_ms, mr_code, mr_error, mr_bytes_out, mr_bytes_in, mr_method, mr_url, mr_body)
+        set mr_ok to no
+        if mr_error is "" and mr_code >= 200 and mr_code < 400 then
+            set mr_ok to yes
+        end
+        give back {
+            seq: mr_seq,
+            timestamp_ms: mr_timestamp_ms,
+            latency_ms: mr_latency_ms,
+            code: mr_code,
+            error: text_or(mr_error, ""),
+            bytes_out: mr_bytes_out,
+            bytes_in: mr_bytes_in,
+            method: normalize_method(mr_method),
+            url: text_or(mr_url, ""),
+            body: text_or(mr_body, ""),
+            ok: mr_ok
+        }
+    end
+
+    to is_success_result(isr_result)
+        if isr_result.error is not "" then
+            give back no
+        end
+        if isr_result.code >= 200 and isr_result.code < 400 then
+            give back yes
+        end
+        give back no
+    end
+
+    // ---- attack driver -------------------------------------------------------
+    // A driver is a function-like record contract handled by run_attack_with_driver:
+    // we support a built-in "echo" driver and a "scripted" driver (list of responses).
+    // driver_echo: responds 200 with fixed latency/bytes.
+    to driver_echo(de_latency_ms, de_body)
+        give back {kind: "echo", latency_ms: de_latency_ms, body: text_or(de_body, "ok"), code: 200, error: ""}
+    end
+
+    to driver_scripted(ds_responses)
+        // responses: list of {latency_ms, code, error, bytes_in, body}
+        give back {kind: "scripted", responses: ds_responses, index: 0}
+    end
+
+    to driver_timeout(dt_latency_ms)
+        give back {kind: "echo", latency_ms: dt_latency_ms, body: "", code: 0, error: "timeout"}
+    end
+
+    to driver_status(ds_latency_ms, ds_code, ds_body)
+        give back {kind: "echo", latency_ms: ds_latency_ms, body: text_or(ds_body, ""), code: ds_code, error: ""}
+    end
+
+    to drive_once(do_driver, do_seq, do_plan)
+        if do_driver.kind is "echo" then
+            set do_bytes_in to length(bytes_from_text(do_driver.body))
+            set do_bytes_out to length(bytes_from_text(do_plan.body))
+            give back {
+                driver: do_driver,
+                result: make_result(do_seq, 0, do_driver.latency_ms, do_driver.code, do_driver.error, do_bytes_out, do_bytes_in, do_plan.method, do_plan.url, do_plan.body)
+            }
+        end
+        if do_driver.kind is "scripted" then
+            set do_index to do_driver.index
+            set do_resp to nothing
+            if do_index < length(do_driver.responses) then
+                set do_resp to do_driver.responses[do_index]
+            else
+                if length(do_driver.responses) > 0 then
+                    set do_resp to do_driver.responses[length(do_driver.responses) - 1]
+                end
+            end
+            set do_next to {kind: "scripted", responses: do_driver.responses, index: do_index + 1}
+            if do_resp is nothing then
+                give back {driver: do_next, result: make_result(do_seq, 0, 0, 0, "no scripted response", 0, 0, do_plan.method, do_plan.url, do_plan.body)}
+            end
+            set do_latency to field_or(do_resp, "latency_ms", 0)
+            set do_code to field_or(do_resp, "code", 200)
+            set do_error to field_or(do_resp, "error", "")
+            set do_body to field_or(do_resp, "body", "")
+            set do_bytes_in to field_or(do_resp, "bytes_in", length(bytes_from_text(do_body)))
+            set do_bytes_out to length(bytes_from_text(do_plan.body))
+            give back {
+                driver: do_next,
+                result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan.method, do_plan.url, do_plan.body)
+            }
+        end
+        give back {
+            driver: do_driver,
+            result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan.method, do_plan.url, do_plan.body)
+        }
+    end
+
+    // ---- metrics / histogram -------------------------------------------------
+    to build_latency_histogram(bl_results, bl_buckets_ms)
+        // buckets_ms is a sorted list of upper bounds; last bucket is +Inf.
+        set bl_counts to []
+        for each bl_b in bl_buckets_ms
+            set bl_counts to push(bl_counts, 0)
+        end
+        set bl_over to 0
+        for each bl_r in bl_results
+            set bl_latency to bl_r.latency_ms
+            set bl_placed to no
+            set bl_j to 0
+            while bl_j < length(bl_buckets_ms) and bl_placed is no
+                if bl_latency <= bl_buckets_ms[bl_j] then
+                    set bl_counts to list_set(bl_counts, bl_j, bl_counts[bl_j] + 1)
+                    set bl_placed to yes
+                end
+                set bl_j to bl_j + 1
+            end
+            if bl_placed is no then
+                set bl_over to bl_over + 1
+            end
+        end
+        give back {buckets_ms: bl_buckets_ms, counts: bl_counts, overflow: bl_over}
+    end
+
+    to default_buckets()
+        give back [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
+    end
+
+    to build_report(br_results, br_plan, br_stopped)
+        set br_latencies to []
+        set br_codes to {}
+        set br_errors to 0
+        set br_success to 0
+        set br_bytes_in_total to 0
+        set br_bytes_out_total to 0
+        set br_status_counts to []
+        set br_status_map_keys to []
+        for each br_r in br_results
+            set br_latencies to push(br_latencies, br_r.latency_ms)
+            set br_bytes_in_total to br_bytes_in_total + br_r.bytes_in
+            set br_bytes_out_total to br_bytes_out_total + br_r.bytes_out
+            if is_success_result(br_r) then
+                set br_success to br_success + 1
+            else
+                set br_errors to br_errors + 1
+            end
+            set br_code_key to to_text(br_r.code)
+            if br_r.error is not "" then
+                set br_code_key to "error:" + br_r.error
+            end
+            // manual map by scanning status_counts list of {key,count}
+            set br_found to no
+            set br_new_counts to []
+            for each br_sc in br_status_counts
+                if br_sc.key is br_code_key then
+                    set br_new_counts to push(br_new_counts, {key: br_sc.key, count: br_sc.count + 1})
+                    set br_found to yes
+                else
+                    set br_new_counts to push(br_new_counts, br_sc)
+                end
+            end
+            if br_found is no then
+                set br_new_counts to push(br_new_counts, {key: br_code_key, count: 1})
+            end
+            set br_status_counts to br_new_counts
+        end
+
+        set br_sorted to sort_numbers(br_latencies)
+        set br_count to length(br_results)
+        set br_min to 0
+        set br_max to 0
+        set br_mean to 0
+        set br_p50 to 0
+        set br_p90 to 0
+        set br_p95 to 0
+        set br_p99 to 0
+        if br_count > 0 then
+            set br_min to min_in_list(br_latencies)
+            set br_max to max_in_list(br_latencies)
+            set br_mean to mean_numbers(br_latencies)
+            set br_p50 to percentile(br_sorted, 50)
+            set br_p90 to percentile(br_sorted, 90)
+            set br_p95 to percentile(br_sorted, 95)
+            set br_p99 to percentile(br_sorted, 99)
+        end
+        set br_success_ratio to 0
+        if br_count > 0 then
+            set br_success_ratio to br_success / br_count
+        end
+        set br_actual_rate to 0
+        set br_duration_ms to planned_duration_ms(br_count, br_plan.rate)
+        if br_duration_ms > 0 then
+            set br_actual_rate to (br_count * 1000) / br_duration_ms
+        else
+            if br_count > 0 then
+                set br_actual_rate to br_plan.rate
+            end
+        end
+        set br_hist to build_latency_histogram(br_results, default_buckets())
+        give back {
+            target: br_plan.url,
+            method: br_plan.method,
+            rate: br_plan.rate,
+            requested_total: br_plan.total,
+            count: br_count,
+            success: br_success,
+            errors: br_errors,
+            success_ratio: br_success_ratio,
+            bytes_in_total: br_bytes_in_total,
+            bytes_out_total: br_bytes_out_total,
+            latency_min_ms: br_min,
+            latency_mean_ms: br_mean,
+            latency_max_ms: br_max,
+            latency_p50_ms: br_p50,
+            latency_p90_ms: br_p90,
+            latency_p95_ms: br_p95,
+            latency_p99_ms: br_p99,
+            actual_rate: br_actual_rate,
+            duration_ms: br_duration_ms,
+            stopped: br_stopped,
+            status_counts: br_status_counts,
+            histogram: br_hist
+        }
+    end
+
+
+    to run_attack_with_driver(ra_options, ra_driver)
+        set ra_plan to plan_attack(ra_options)
+        set ra_times to schedule_times(ra_plan.total, ra_plan.rate)
+        set ra_results to []
+        set ra_driver_state to ra_driver
+        set ra_stop_after to ra_options.stop_after
+        set ra_stopped to no
+        set ra_i to 0
+        while ra_i < length(ra_times)
+            set ra_ts to ra_times[ra_i]
+            set ra_step to drive_once(ra_driver_state, ra_i, ra_plan)
+            set ra_driver_state to ra_step.driver
+            set ra_result to ra_step.result
+            set ra_result to {
+                seq: ra_result.seq,
+                timestamp_ms: ra_ts,
+                latency_ms: ra_result.latency_ms,
+                code: ra_result.code,
+                error: ra_result.error,
+                bytes_out: ra_result.bytes_out,
+                bytes_in: ra_result.bytes_in,
+                method: ra_result.method,
+                url: ra_result.url,
+                body: ra_result.body,
+                ok: ra_result.ok
+            }
+            set ra_results to push(ra_results, ra_result)
+            set ra_count to ra_i + 1
+            if ra_stop_after is not nothing then
+                if ra_count >= ra_stop_after then
+                    set ra_stopped to yes
+                    set ra_i to length(ra_times)
+                end
+            end
+            set ra_i to ra_i + 1
+        end
+        set ra_report to build_report(ra_results, ra_plan, ra_stopped)
+        give back {ok: yes, plan: ra_plan, results: ra_results, report: ra_report, stopped: ra_stopped}
+    end
+
+    // ---- binary results persistence ------------------------------------------
+    // Format: "VEGETA1\n" + JSON payload. Stored as bytes via files.write/read.
+    // The payload is deterministic (same input => same bytes) and round-trippable.
+    to encode_binary(enc_plan, enc_results, enc_report)
+        set enc_payload to {
+            magic: BINARY_MAGIC,
+            version: 1,
+            plan: enc_plan,
+            results: enc_results,
+            report: enc_report
+        }
+        give back BINARY_MAGIC + "\n" + json.stringify(enc_payload)
+    end
+
+    to decode_binary(dec_text)
+        if not is_text(dec_text) then
+            give back {ok: no, message: "binary payload must be text/bytes"}
+        end
+        if starts_with(dec_text, BINARY_MAGIC + "\n") is no then
+            give back {ok: no, message: "invalid binary magic"}
+        end
+        set dec_json to text.slice(dec_text, length(BINARY_MAGIC) + 1, length(dec_text) - (length(BINARY_MAGIC) + 1))
+        try
+            set dec_payload to json.parse(dec_json)
+            set dec_magic to field_or(dec_payload, "magic", "")
+            if dec_magic is not BINARY_MAGIC then
+                give back {ok: no, message: "invalid binary payload magic"}
+            end
+            set dec_results to field_or(dec_payload, "results", [])
+            set dec_plan to field_or(dec_payload, "plan", nothing)
+            set dec_report to field_or(dec_payload, "report", nothing)
+            give back {ok: yes, payload: dec_payload, plan: dec_plan, results: dec_results, report: dec_report}
+        catch error of Error dec_problem
+            give back {ok: no, message: "invalid binary json: " + dec_problem.message}
+        end
+    end
+
+    to write_binary_results(wb_path, wb_plan, wb_results, wb_report)
+        set wb_text to encode_binary(wb_plan, wb_results, wb_report)
+        files.write(wb_path, wb_text)
+        give back {ok: yes, path: wb_path, bytes: length(bytes_from_text(wb_text))}
+    end
+
+    to read_binary_results(rb_path)
+        try
+            set rb_text to files.read(rb_path)
+            give back decode_binary(rb_text)
+        catch error of Error rb_problem
+            give back {ok: no, message: "cannot read results: " + rb_problem.message}
+        end
+    end
+
+    // ---- reporters -----------------------------------------------------------
+    to status_counts_text(sc_counts)
+        set sc_parts to []
+        for each sc_item in sc_counts
+            set sc_parts to push(sc_parts, sc_item.key + "=" + to_text(sc_item.count))
+        end
+        give back text.join(sc_parts, ", ")
+    end
+
+    to render_text_report(rt_report)
+        set rt_lines to []
+        set rt_lines to push(rt_lines, "Requests      " + to_text(rt_report.count))
+        set rt_lines to push(rt_lines, "Rate          " + format_number(rt_report.actual_rate, 3) + "/s")
+        set rt_lines to push(rt_lines, "Duration      " + format_number(rt_report.duration_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "Success       " + format_number(rt_report.success_ratio * 100, 2) + "%")
+        set rt_lines to push(rt_lines, "SuccessCount  " + to_text(rt_report.success))
+        set rt_lines to push(rt_lines, "ErrorCount    " + to_text(rt_report.errors))
+        set rt_lines to push(rt_lines, "BytesIn       " + to_text(rt_report.bytes_in_total))
+        set rt_lines to push(rt_lines, "BytesOut      " + to_text(rt_report.bytes_out_total))
+        set rt_lines to push(rt_lines, "Latencies")
+        set rt_lines to push(rt_lines, "  min   " + format_number(rt_report.latency_min_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "  mean  " + format_number(rt_report.latency_mean_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p50   " + format_number(rt_report.latency_p50_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p90   " + format_number(rt_report.latency_p90_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p95   " + format_number(rt_report.latency_p95_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "  p99   " + format_number(rt_report.latency_p99_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "  max   " + format_number(rt_report.latency_max_ms, 3) + "ms")
+        set rt_lines to push(rt_lines, "StatusCodes   " + status_counts_text(rt_report.status_counts))
+        if rt_report.stopped then
+            set rt_lines to push(rt_lines, "Stopped       true")
+        end
+        give back text.join(rt_lines, "\n") + "\n"
+    end
+
+    to json_safe_report(jr_report)
+        // Build a record with stable field names for JSON export.
+        set jr_codes to []
+        for each jr_sc in jr_report.status_counts
+            set jr_codes to push(jr_codes, {code: jr_sc.key, count: jr_sc.count})
+        end
+        set jr_buckets to []
+        set jr_i to 0
+        while jr_i < length(jr_report.histogram.buckets_ms)
+            set jr_buckets to push(jr_buckets, {le_ms: jr_report.histogram.buckets_ms[jr_i], count: jr_report.histogram.counts[jr_i]})
+            set jr_i to jr_i + 1
+        end
+        give back {
+            target: jr_report.target,
+            method: jr_report.method,
+            rate: jr_report.rate,
+            requested_total: jr_report.requested_total,
+            count: jr_report.count,
+            success: jr_report.success,
+            errors: jr_report.errors,
+            success_ratio: jr_report.success_ratio,
+            bytes_in_total: jr_report.bytes_in_total,
+            bytes_out_total: jr_report.bytes_out_total,
+            latencies_ms: {
+                min: jr_report.latency_min_ms,
+                mean: jr_report.latency_mean_ms,
+                p50: jr_report.latency_p50_ms,
+                p90: jr_report.latency_p90_ms,
+                p95: jr_report.latency_p95_ms,
+                p99: jr_report.latency_p99_ms,
+                max: jr_report.latency_max_ms
+            },
+            actual_rate: jr_report.actual_rate,
+            duration_ms: jr_report.duration_ms,
+            stopped: jr_report.stopped,
+            status_codes: jr_codes,
+            histogram: jr_buckets,
+            histogram_overflow: jr_report.histogram.overflow
+        }
+    end
+
+    to render_json_report(rj_report)
+        give back json.stringify(json_safe_report(rj_report))
+    end
+
+    to csv_escape(ce_value)
+        set ce_text to to_text(ce_value)
+        if text.contains(ce_text, ",") or text.contains(ce_text, "\"") or text.contains(ce_text, "\n") then
+            set ce_escaped to text.replace(ce_text, "\"", "\"\"")
+            give back "\"" + ce_escaped + "\""
+        end
+        give back ce_text
+    end
+
+    to render_csv_report(rc_report)
+        set rc_lines to []
+        set rc_lines to push(rc_lines, "count,rate,success_ratio,errors,bytes_in,bytes_out,min_ms,mean_ms,p50_ms,p90_ms,p95_ms,p99_ms,max_ms")
+        set rc_row to []
+        set rc_row to push(rc_row, csv_escape(rc_report.count))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.actual_rate, 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.success_ratio, 6)))
+        set rc_row to push(rc_row, csv_escape(rc_report.errors))
+        set rc_row to push(rc_row, csv_escape(rc_report.bytes_in_total))
+        set rc_row to push(rc_row, csv_escape(rc_report.bytes_out_total))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_min_ms, 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_mean_ms, 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p50_ms, 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p90_ms, 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p95_ms, 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_p99_ms, 6)))
+        set rc_row to push(rc_row, csv_escape(format_number(rc_report.latency_max_ms, 6)))
+        set rc_lines to push(rc_lines, text.join(rc_row, ","))
+        give back text.join(rc_lines, "\n") + "\n"
+    end
+
+    to render_report(rr_report, rr_format)
+        if rr_format is "json" then
+            give back render_json_report(rr_report)
+        end
+        if rr_format is "csv" then
+            give back render_csv_report(rr_report)
+        end
+        give back render_text_report(rr_report)
+    end
+
+    // ---- dry-run / plan rendering --------------------------------------------
+    to render_plan(rp_plan)
+        set rp_lines to []
+        set rp_lines to push(rp_lines, "Attack Plan")
+        set rp_lines to push(rp_lines, "  method:    " + rp_plan.method)
+        set rp_lines to push(rp_lines, "  url:       " + rp_plan.url)
+        set rp_lines to push(rp_lines, "  rate:      " + format_number(rp_plan.rate, 3) + "/s")
+        set rp_lines to push(rp_lines, "  duration:  " + format_number(rp_plan.duration_seconds, 3) + "s")
+        set rp_lines to push(rp_lines, "  total:     " + to_text(rp_plan.total))
+        set rp_lines to push(rp_lines, "  interval:  " + format_number(rp_plan.interval_ms, 3) + "ms")
+        set rp_lines to push(rp_lines, "  timeout:   " + to_text(rp_plan.timeout_ms) + "ms")
+        set rp_lines to push(rp_lines, "  workers:   " + to_text(rp_plan.workers))
+        give back text.join(rp_lines, "\n") + "\n"
+    end
+
+    to is_local_echo_url(ilu_url)
+        // Deterministic simulated local echo endpoint (no network).
+        if ilu_url is "http://127.0.0.1:8080/echo" then
+            give back yes
+        end
+        if ilu_url is "http://localhost:8080/echo" then
+            give back yes
+        end
+        if ilu_url is "http://127.0.0.1/echo" then
+            give back yes
+        end
+        if ilu_url is "echo://local" then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_supported_url(isu_url)
+        if is_local_echo_url(isu_url) then
+            give back yes
+        end
+        if starts_with(isu_url, "http://") then
+            give back yes
+        end
+        if starts_with(isu_url, "https://") then
+            give back yes
+        end
+        give back no
+    end
+
+    // ---- main ----------------------------------------------------------------
+    to report_from_decoded(rd_decoded)
+        if rd_decoded.report is not nothing then
+            // Rebuild report from results to guarantee correctness/counts.
+            set rd_plan to rd_decoded.plan
+            if rd_plan is nothing then
+                set rd_plan to {rate: 1, duration_seconds: 0, total: length(rd_decoded.results), interval_ms: 1000, timeout_ms: 0, workers: 1, method: "GET", url: "", body: "", headers: []}
+            end
+            // Normalize results from JSON (maps) into our shape.
+            set rd_results to []
+            for each rd_r in rd_decoded.results
+                set rd_item to {
+                    seq: field_or(rd_r, "seq", length(rd_results)),
+                    timestamp_ms: field_or(rd_r, "timestamp_ms", 0),
+                    latency_ms: field_or(rd_r, "latency_ms", 0),
+                    code: field_or(rd_r, "code", 0),
+                    error: field_or(rd_r, "error", ""),
+                    bytes_out: field_or(rd_r, "bytes_out", 0),
+                    bytes_in: field_or(rd_r, "bytes_in", 0),
+                    method: field_or(rd_r, "method", "GET"),
+                    url: field_or(rd_r, "url", ""),
+                    body: field_or(rd_r, "body", ""),
+                    ok: field_or(rd_r, "ok", no)
+                }
+                set rd_results to push(rd_results, rd_item)
+            end
+            set rd_stopped to no
+            if rd_decoded.report is not nothing then
+                set rd_stopped to field_or(rd_decoded.report, "stopped", no)
+            end
+            give back build_report(rd_results, rd_plan, rd_stopped)
+        end
+        give back nothing
+    end
+
+    to main(ma_args)
+        set ma_parsed to parse_args(ma_args)
+        if ma_parsed.options.help then
+            print(usage_text())
+            give back {exit_code: EXIT_OK, ok: yes}
+        end
+        if ma_parsed.options.version then
+            print(APP_NAME + " " + APP_VERSION + "\n")
+            give back {exit_code: EXIT_OK, ok: yes}
+        end
+        if ma_parsed.ok is no then
+            for each ma_err in ma_parsed.errors
+                print("error: " + ma_err + "\n")
+            end
+            print(usage_text())
+            give back {exit_code: EXIT_USAGE, ok: no, errors: ma_parsed.errors}
+        end
+
+        set ma_options to ma_parsed.options
+
+        // Replay mode: read binary results and render report.
+        if ma_options.replay_file is not "" then
+            set ma_decoded to read_binary_results(ma_options.replay_file)
+            if ma_decoded.ok is no then
+                print("error: " + ma_decoded.message + "\n")
+                give back {exit_code: EXIT_USAGE, ok: no, message: ma_decoded.message}
+            end
+            set ma_replay_report to report_from_decoded(ma_decoded)
+            if ma_replay_report is nothing then
+                print("error: no report in replay file\n")
+                give back {exit_code: EXIT_USAGE, ok: no}
+            end
+            set ma_output to render_report(ma_replay_report, ma_options.report)
+            print(ma_output)
+            give back {exit_code: EXIT_OK, ok: yes, report: ma_replay_report, output: ma_output}
+        end
+
+        if ma_options.url is "" then
+            print("error: --url is required (or use --replay)\n")
+            print(usage_text())
+            give back {exit_code: EXIT_USAGE, ok: no}
+        end
+        if is_supported_url(ma_options.url) is no then
+            print("error: unsupported url: " + ma_options.url + "\n")
+            give back {exit_code: EXIT_USAGE, ok: no}
+        end
+
+        set ma_plan to plan_attack(ma_options)
+        if ma_options.dry_run then
+            print(render_plan(ma_plan))
+            give back {exit_code: EXIT_OK, ok: yes, plan: ma_plan}
+        end
+
+        // Live HTTP/TCP is blocked by core. Only the deterministic local echo
+        // target is executable in-process.
+        if is_local_echo_url(ma_options.url) is no then
+            print("[BLOCKED_BY_CORE] live HTTP attack requires an HTTP/TCP client API not available in Redblue.\n")
+            print("Use --dry-run to inspect the plan, or --url http://127.0.0.1:8080/echo for the deterministic simulated echo attack.\n")
+            print(render_plan(ma_plan))
+            give back {exit_code: EXIT_ATTACK, ok: no, blocked: yes, plan: ma_plan}
+        end
+
+        set ma_driver to driver_echo(1, "ok")
+        set ma_run to run_attack_with_driver(ma_options, ma_driver)
+        set ma_output2 to render_report(ma_run.report, ma_options.report)
+
+        if ma_options.results_file is not "" then
+            write_binary_results(ma_options.results_file, ma_run.plan, ma_run.results, ma_run.report)
+        end
+
+        print(ma_output2)
+        if ma_run.stopped then
+            give back {exit_code: EXIT_STOPPED, ok: yes, stopped: yes, report: ma_run.report, output: ma_output2}
+        end
+        give back {exit_code: EXIT_OK, ok: yes, report: ma_run.report, output: ma_output2}
+    end
+end

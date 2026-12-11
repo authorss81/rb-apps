@@ -1,0 +1,3 @@
+// app-vegeta entry point. Implementation in src/modules/vegeta_core.rbl.
+import vegeta_core
+vegeta_core.main(sys.argv())
