@@ -1,0 +1,150 @@
+// rb-proxy Slice 2 framing and CLI edge tests.
+//
+// These deterministic tests harden the request parser against ambiguous or
+// malformed framing that a reverse proxy must reject before forwarding:
+// invalid method/header tokens, obsolete line folding, non-decimal
+// content-length values, unsupported or repeated transfer codings, and chunks
+// that are not terminated by CRLF. They also cover the upstream lifecycle CLI
+// commands so operators can drain, restore, and remove backends without writing
+// a custom event file. Every test is pure or uses no temporary files.
+
+test "slice2 framing: request line and header tokens are validated"
+    import RbProxy
+    set valid_method to RbProxy.parse_http_request("M-SEARCH /x HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    expect valid_method.ok to be yes
+    expect valid_method.request.method to be "M-SEARCH"
+    set request_10 to RbProxy.parse_http_request("GET /x HTTP/1.0\r\nHost: example.test\r\n\r\n")
+    expect request_10.ok to be yes
+    expect request_10.request.version to be "HTTP/1.0"
+    expect RbProxy.parse_http_request("GE@T /x HTTP/1.1\r\nHost: example.test\r\n\r\n").ok to be no
+    expect RbProxy.parse_http_request("GET /x HTTP/1.10\r\nHost: example.test\r\n\r\n").ok to be no
+    expect RbProxy.parse_http_request("GET /x HTTP/1.2\r\nHost: example.test\r\n\r\n").ok to be no
+    set folded to RbProxy.parse_http_request("GET /x HTTP/1.1\r\nX-Trace: one\r\n two\r\n\r\n")
+    expect folded.ok to be no
+    expect contains(folded.message, "folding") to be yes
+    set spaced_name to RbProxy.parse_http_request("GET /x HTTP/1.1\r\nX Bad: one\r\n\r\n")
+    expect spaced_name.ok to be no
+    expect contains(spaced_name.message, "header name") to be yes
+    set colon_space to RbProxy.parse_http_request("GET /x HTTP/1.1\r\nX : one\r\n\r\n")
+    expect colon_space.ok to be no
+    set valid_header to RbProxy.parse_http_request("GET /x HTTP/1.1\r\nX_Trace-1: one\r\n\r\n")
+    expect valid_header.ok to be yes
+    expect RbProxy.header_get(valid_header.request.headers, "x_trace-1") to be "one"
+end
+
+test "slice2 framing: content-length accepts only decimal digits"
+    import RbProxy
+    set plus to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc")
+    expect plus.ok to be no
+    expect contains(plus.message, "content-length") to be yes
+    expect RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length: 3e0\r\n\r\nabc").ok to be no
+    expect RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length: 3.0\r\n\r\nabc").ok to be no
+    expect RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length: -1\r\n\r\n").ok to be no
+    expect RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length: 3x\r\n\r\nabc").ok to be no
+    set leading_raw to "POST /x HTTP/1.1\r\nContent-Length: 003\r\n\r\nabc"
+    set leading to RbProxy.parse_http_request(leading_raw)
+    expect leading.ok to be yes
+    expect leading.request.body to be "abc"
+    expect leading.consumed to be length(leading_raw)
+    set padded to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length:  3 \r\n\r\nabc")
+    expect padded.ok to be yes
+    expect padded.request.body to be "abc"
+    set repeated to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length: 03, 3\r\n\r\nabc")
+    expect repeated.ok to be yes
+    expect repeated.request.body to be "abc"
+    set conflict to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nContent-Length: 03\r\nContent-Length: 4\r\n\r\nabcd")
+    expect conflict.ok to be no
+    expect contains(conflict.message, "conflicting content-length") to be yes
+    expect RbProxy.parse_decimal(" 0042 ") to be 42
+    expect RbProxy.parse_decimal("+42") to be nothing
+    expect RbProxy.parse_decimal("42e0") to be nothing
+end
+
+test "slice2 framing: transfer-encoding accepts exactly one chunked coding"
+    import RbProxy
+    set upper to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    expect upper.ok to be yes
+    expect upper.request.body to be "hello"
+    set padded to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding:  chunked \r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    expect padded.ok to be yes
+    expect padded.request.body to be "hello"
+    set unsupported to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\nhello")
+    expect unsupported.ok to be no
+    expect contains(lowercase(unsupported.message), "transfer-encoding") to be yes
+    set trailing to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    expect trailing.ok to be no
+    set not_final to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    expect not_final.ok to be no
+    set repeated to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    expect repeated.ok to be no
+    expect contains(repeated.message, "repeated") to be yes
+    set empty to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding:\r\n\r\nhello")
+    expect empty.ok to be no
+    set both to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    expect both.ok to be no
+    expect contains(lowercase(both.message), "transfer-encoding") to be yes
+end
+
+test "slice2 framing: chunk data requires a complete terminator"
+    import RbProxy
+    set lf_only to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\n0\n\n")
+    expect lf_only.ok to be yes
+    expect lf_only.request.body to be "abc"
+    set extension to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nabc\r\n0\r\n\r\n")
+    expect extension.ok to be yes
+    expect extension.request.body to be "abc"
+    set missing to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc0\r\n\r\n")
+    expect missing.ok to be no
+    expect contains(missing.message, "terminator") to be yes
+    set incomplete to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc")
+    expect incomplete.ok to be no
+    expect incomplete.need_more to be yes
+    expect contains(incomplete.message, "terminator") to be yes
+    set partial_cr to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r")
+    expect partial_cr.ok to be no
+    expect partial_cr.need_more to be yes
+    set bad_cr to RbProxy.parse_http_request("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\rX")
+    expect bad_cr.ok to be no
+    expect bad_cr.need_more to be no
+    expect contains(bad_cr.message, "terminator") to be yes
+end
+
+test "slice2 framing: upstream lifecycle CLI commands compose in order"
+    import RbProxy
+    set deactivated to RbProxy.run_command(["--upstream", "http://a.test:1", "--upstream", "http://b.test:2", "--deactivate", "2", "--list-upstreams"])
+    expect deactivated.ok to be yes
+    set deactivated_value to json.parse(deactivated.output)
+    expect length(deactivated_value.upstreams) to be 2
+    expect deactivated_value.upstreams[0].active to be yes
+    expect deactivated_value.upstreams[1].active to be no
+    set toggled to RbProxy.run_command(["--upstream", "http://a.test:1", "--deactivate", "1", "--activate", "1", "--list-upstreams"])
+    expect toggled.ok to be yes
+    expect json.parse(toggled.output).upstreams[0].active to be yes
+    set reset to RbProxy.run_command(["--upstream", "http://a.test:1", "--reset-health", "1", "--list-upstreams"])
+    expect reset.ok to be yes
+    set reset_value to json.parse(reset.output)
+    expect reset_value.upstreams[0].healthy to be yes
+    expect reset_value.upstreams[0].failures to be 0
+    set removed to RbProxy.run_command(["--upstream", "http://a.test:1", "--upstream", "http://b.test:2", "--remove-upstream", "1", "--list-upstreams"])
+    expect removed.ok to be yes
+    set removed_value to json.parse(removed.output)
+    expect length(removed_value.upstreams) to be 1
+    expect removed_value.upstreams[0].id to be 2
+    set by_url to RbProxy.run_command(["--upstream", "http://a.test:1", "--remove-upstream", "http://a.test:1", "--list-upstreams"])
+    expect by_url.ok to be yes
+    expect length(json.parse(by_url.output).upstreams) to be 0
+    set terminal to RbProxy.run_command(["--upstream", "http://a.test:1", "--deactivate", "1"])
+    expect terminal.ok to be yes
+    set terminal_value to json.parse(terminal.output)
+    expect terminal_value.ok to be yes
+    expect terminal_value.upstreams[0].active to be no
+    expect RbProxy.run_command(["--remove-upstream", "99"]).ok to be no
+    expect RbProxy.run_command(["--activate"]).ok to be no
+    expect RbProxy.run_command(["--deactivate"]).ok to be no
+    expect RbProxy.run_command(["--reset-health"]).ok to be no
+    set help to RbProxy.run_command(["--help"])
+    expect contains(help.output, "--remove-upstream ID") to be yes
+    expect contains(help.output, "--activate ID") to be yes
+    expect contains(help.output, "--deactivate ID") to be yes
+    expect contains(help.output, "--reset-health ID") to be yes
+end

@@ -1,0 +1,127 @@
+// rb-proxy Slice 2 CLI completeness and persistence edge tests.
+//
+// These deterministic tests close the remaining CLI gaps around upstream
+// lifecycle operations: mutations must persist when composed with --save,
+// numeric strings and canonical URLs must resolve to the same upstream, and
+// increasing the admission limit must promote waiters that are already queued.
+// Every temporary file lives below tests/ and is removed afterwards.
+
+test "slice2 completeness: lifecycle actions persist when composed with save"
+    import RbProxy
+    set path to "tests/.rb_proxy_s2c_lifecycle_state"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set deactivated to RbProxy.run_command([
+        "--upstream", "http://a.test:1",
+        "--upstream", "http://b.test:2",
+        "--deactivate", "2",
+        "--save", path,
+        "--list-upstreams"
+    ])
+    expect deactivated.ok to be yes
+    set deactivated_value to json.parse(deactivated.output)
+    expect length(deactivated_value.upstreams) to be 2
+    expect deactivated_value.upstreams[1].active to be no
+    set loaded to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect loaded.ok to be yes
+    expect length(loaded.proxy.upstreams) to be 2
+    expect loaded.proxy.upstreams[1].active to be no
+    set activated to RbProxy.run_command(["--load", path, "--activate", "2", "--save", path])
+    expect activated.ok to be yes
+    set activated_state to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect activated_state.proxy.upstreams[1].active to be yes
+    set reset to RbProxy.run_command(["--load", path, "--reset-health", "1", "--save", path])
+    expect reset.ok to be yes
+    set reset_state to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect reset_state.proxy.upstreams[0].healthy to be yes
+    expect reset_state.proxy.upstreams[0].failures to be 0
+    set removed to RbProxy.run_command(["--load", path, "--remove-upstream", "http://b.test:2", "--save", path])
+    expect removed.ok to be yes
+    set removed_state to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect removed_state.ok to be yes
+    expect length(removed_state.proxy.upstreams) to be 1
+    expect removed_state.proxy.upstreams[0].id to be 1
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "slice2 completeness: lifecycle lookup accepts numeric strings and canonical URLs"
+    import RbProxy
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "HTTP://A.Test:9000/api/").proxy
+    expect RbProxy.find_upstream(proxy, "1").id to be 1
+    expect RbProxy.find_upstream(proxy, "http://a.test:9000/api").id to be 1
+    expect RbProxy.find_upstream(proxy, "HTTP://A.TEST:9000/api/").id to be 1
+    expect RbProxy.find_upstream(proxy, "2") to be nothing
+    expect RbProxy.find_upstream(proxy, "http://a.test:9000/missing") to be nothing
+    set deactivated to RbProxy.deactivate_upstream(proxy, "http://a.test:9000/api")
+    expect deactivated.ok to be yes
+    expect deactivated.upstream.active to be no
+    set activated to RbProxy.activate_upstream(deactivated.proxy, "1")
+    expect activated.ok to be yes
+    expect activated.upstream.active to be yes
+    expect RbProxy.reset_upstream_health(activated.proxy, "http://A.Test:9000/api/").ok to be yes
+    set removed to RbProxy.remove_upstream(activated.proxy, "http://a.test:9000/api")
+    expect removed.ok to be yes
+    expect length(removed.proxy.upstreams) to be 0
+end
+
+test "slice2 completeness: raising concurrency promotes queued waiters"
+    import RbProxy
+    set tuned to RbProxy.apply_config(RbProxy.new_proxy(0), {max_inflight: 1, queue_limit: 3})
+    set one to RbProxy.begin_request(tuned.proxy, "a")
+    set two to RbProxy.begin_request(one.proxy, "b")
+    set three to RbProxy.begin_request(two.proxy, "c")
+    set four to RbProxy.begin_request(three.proxy, "d")
+    expect length(four.proxy.inflight) to be 1
+    expect length(four.proxy.waiting) to be 3
+    set raised to RbProxy.apply_config(four.proxy, {max_inflight: 3})
+    expect raised.ok to be yes
+    expect length(raised.proxy.inflight) to be 3
+    expect length(raised.proxy.waiting) to be 1
+    expect raised.proxy.inflight[0].state to be "inflight"
+    expect raised.proxy.waiting[0].state to be "waiting"
+    expect RbProxy.scheduler_status(raised.proxy).available to be 0
+end
+
+test "slice2 completeness: reporting flags persist prior mutations"
+    import RbProxy
+    set path to "tests/.rb_proxy_s2c_report_state"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set listed to RbProxy.run_command(["--upstream", "http://a.test:1", "--save", path, "--list-upstreams"])
+    expect listed.ok to be yes
+    expect length(json.parse(listed.output).upstreams) to be 1
+    set listed_state to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect listed_state.ok to be yes
+    expect length(listed_state.proxy.upstreams) to be 1
+    set statistic to RbProxy.run_command(["--load", path, "--stats", "--save", path])
+    expect statistic.ok to be yes
+    expect json.parse(statistic.output).loads > 0 to be yes
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "slice2 completeness: CLI method override rejects non-token methods"
+    import RbProxy
+    expect RbProxy.run_command(["--upstream", "http://a.test:1", "--method", "GE T", "--route", "/"]).ok to be no
+    expect RbProxy.run_command(["--upstream", "http://a.test:1", "--method", "", "--route", "/"]).ok to be no
+    set routed to RbProxy.run_command(["--upstream", "http://a.test:1", "--method", "m-search", "--route", "/x"])
+    expect routed.ok to be yes
+    set summary to json.parse(routed.output)
+    expect summary.ok to be yes
+    expect summary.action to be "forward"
+    expect summary.target to be "/x"
+end

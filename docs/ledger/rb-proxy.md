@@ -54,3 +54,26 @@ that classification, missing-primary backup repair, hostile snapshot metadata,
 multibyte torn journal tails, waiting-only deadline expiry, client cancellation
 ordering, and CLI recovery aliases and failures. Durability remains bounded by
 PROXY-004, and the listener/threading gaps remain PROXY-001/PROXY-003.
+
+A later Slice 2 framing and CLI edge pass added no new blocked item. Request
+parsing now rejects non-token methods and header names, obsolete line folding,
+non-decimal `Content-Length` values (including signs and exponent notation),
+unsupported or repeated transfer codings, and chunk data that is not followed
+by a complete CRLF/LF terminator; LF-only chunked framing remains supported.
+The CLI now exposes `--remove-upstream`, `--activate`, `--deactivate`, and
+`--reset-health`, each accepting a numeric id or URL and composing in argument
+order. `tests/rb-proxy_slice2_http_framing_test.rbl` covers those framing and
+lifecycle paths. Durability remains bounded by PROXY-004, and the listener and
+real-threading gaps remain PROXY-001/PROXY-003.
+
+A later Slice 2 CLI completeness pass added no new blocked item. Upstream
+lifecycle commands now persist their mutation whenever `--save` is present,
+including when the final flag is `--list-upstreams`, `--stats`, or another
+report. `find_upstream` resolves a numeric id, a numeric string, an exact URL,
+or a canonical scheme/host/port/base-path URL, so `--remove-upstream` and the
+activation flags work with the same URL spelling used by configuration.
+`apply_config` promotes queued admission tickets when the effective
+`max_inflight` rises, matching `set_concurrency`. `tests/rb-proxy_slice2_completeness_test.rbl`
+covers those paths plus invalid CLI method tokens. Durability remains bounded
+by PROXY-004, and the listener and real-threading gaps remain
+PROXY-001/PROXY-003.

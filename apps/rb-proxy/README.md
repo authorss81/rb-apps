@@ -12,6 +12,9 @@ without a network or a timer.
 - HTTP/1.1 request parser for the request line, headers, query string, and
   body.
 - `Content-Length` and `Transfer-Encoding: chunked` bodies.
+- Strict request framing: decimal-only `Content-Length`, at most one
+  `Transfer-Encoding: chunked` coding, token-valid method and header names, no
+  obsolete line folding, and a required CRLF/LF terminator after every chunk.
 - Header helpers that are case-insensitive and token-aware.
 - URL parsing with scheme, host, port, user info, and base path; only
   `http`, `https`, `ws`, and `wss` are accepted and query/fragment URLs are
@@ -75,6 +78,11 @@ Slice 3 adds production hardening:
 - The CLI adds `--verify-snapshot`, `--snapshot-info`, `--repair-snapshot`,
   `--verify-journal`, `--repair-journal`, `--compact-journal`, `--scheduler`,
   `--print-config`, `--check-request`, `--tick`, and `--expire`.
+- Upstream lifecycle CLI commands `--remove-upstream ID`, `--activate ID`,
+  `--deactivate ID`, and `--reset-health ID` accept a numeric id, numeric
+  string, or canonical URL and compose with `--load`, `--save`, and the
+  reporting flags. A mutation is persisted whenever `--save` is present, even
+  when the final flag is a report such as `--list-upstreams`.
 
 ## Layout
 
@@ -93,6 +101,12 @@ apps/rb-proxy/
   tests/rb-proxy_slice2_edge_test.rbl
                              torn journal tails, corrupt-primary saves,
                              config normalization, scheduler and CLI edges
+  tests/rb-proxy_slice2_http_framing_test.rbl
+                             method/header token, content-length, transfer-
+                             encoding, chunk terminator, and upstream CLI edges
+  tests/rb-proxy_slice2_completeness_test.rbl
+                             lifecycle save composition, canonical URL lookup,
+                             scheduler promotion on capacity growth, method tokens
   tests/rb-proxy_slice3_hardening_test.rbl
                              snapshot/journal verification, repair, compaction
   tests/rb-proxy_slice3_hardening_test.rb
@@ -133,6 +147,7 @@ rb run src/rb-proxy.rbl --check-request request.http
 rb run src/rb-proxy.rbl --scheduler
 rb run src/rb-proxy.rbl --print-config
 rb run src/rb-proxy.rbl --upstream http://127.0.0.1:8081 --tick 30
+rb run src/rb-proxy.rbl --upstream http://127.0.0.1:8081 --deactivate 1 --list-upstreams
 ```
 
 Example route output:

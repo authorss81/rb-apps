@@ -26,6 +26,7 @@ module RbProxy
     constant TEMP_SUFFIX to ".tmp"
     constant DEFAULT_MAX_INFLIGHT to 8
     constant DEFAULT_QUEUE_LIMIT to 64
+    constant TOKEN_CHARS to "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
     // ---- small text helpers -------------------------------------------------
 
@@ -236,6 +237,41 @@ module RbProxy
             give back nothing
         end
         give back pxpi_value
+    end
+
+    to parse_decimal(pxpd_text)
+        if not is_text(pxpd_text) then
+            give back nothing
+        end
+        set pxpd_clean to trim(pxpd_text)
+        if pxpd_clean is "" then
+            give back nothing
+        end
+        set pxpd_i to 0
+        while pxpd_i < length(pxpd_clean)
+            if text.index_of("0123456789", char_at(pxpd_clean, pxpd_i)) is nothing then
+                give back nothing
+            end
+            set pxpd_i to pxpd_i + 1
+        end
+        give back parse_int(pxpd_clean)
+    end
+
+    to is_token_text(pxto_value)
+        if not is_text(pxto_value) then
+            give back no
+        end
+        if pxto_value is "" then
+            give back no
+        end
+        set pxto_i to 0
+        while pxto_i < length(pxto_value)
+            if text.index_of(TOKEN_CHARS, char_at(pxto_value, pxto_i)) is nothing then
+                give back no
+            end
+            set pxto_i to pxto_i + 1
+        end
+        give back yes
     end
 
     to find_header_end(pxfh_text)
@@ -504,25 +540,34 @@ module RbProxy
             give back {ok: no, message: "malformed request line"}
         end
         set pxrl_method to uppercase(pxrl_tokens[0])
-        if pxrl_method is "" then
+        if not is_token_text(pxrl_method) then
             give back {ok: no, message: "invalid method"}
         end
         set pxrl_version to pxrl_tokens[2]
-        if not starts_with(pxrl_version, "HTTP/1.") then
+        if pxrl_version is not "HTTP/1.0" and pxrl_version is not "HTTP/1.1" then
             give back {ok: no, message: "unsupported HTTP version"}
         end
         give back {ok: yes, method: pxrl_method, target: pxrl_tokens[1], version: pxrl_version}
     end
 
     to parse_header_line(pxhl_line)
+        if not is_text(pxhl_line) then
+            give back {ok: no, message: "malformed header"}
+        end
+        if starts_with(pxhl_line, " ") or starts_with(pxhl_line, "\t") then
+            give back {ok: no, message: "obsolete line folding is not supported"}
+        end
         set pxhl_colon to text.index_of(pxhl_line, ":")
         if pxhl_colon is nothing then
             give back {ok: no, message: "malformed header"}
         end
-        set pxhl_name to trim(slice_safe(pxhl_line, 0, pxhl_colon))
+        set pxhl_name to slice_safe(pxhl_line, 0, pxhl_colon)
         set pxhl_value to trim(slice_safe(pxhl_line, pxhl_colon + 1, length(pxhl_line) - pxhl_colon - 1))
         if pxhl_name is "" then
             give back {ok: no, message: "empty header name"}
+        end
+        if not is_token_text(pxhl_name) then
+            give back {ok: no, message: "invalid header name"}
         end
         give back {ok: yes, header: {name: pxhl_name, value: pxhl_value}}
     end
@@ -571,10 +616,17 @@ module RbProxy
             set pxdc_chunk to take_bytes(pxdc_rest, pxdc_size)
             set pxdc_body to pxdc_body + pxdc_chunk
             set pxdc_pos to pxdc_data_start + length(pxdc_chunk)
+            if pxdc_pos >= length(pxdc_text) then
+                give back {ok: no, need_more: yes, body: pxdc_body, consumed: pxdc_pos, message: "incomplete chunk terminator"}
+            end
             if slice_safe(pxdc_text, pxdc_pos, 2) is "\r\n" then
                 set pxdc_pos to pxdc_pos + 2
             else if char_at(pxdc_text, pxdc_pos) is "\n" then
                 set pxdc_pos to pxdc_pos + 1
+            else if char_at(pxdc_text, pxdc_pos) is "\r" and pxdc_pos + 1 >= length(pxdc_text) then
+                give back {ok: no, need_more: yes, body: pxdc_body, consumed: pxdc_pos, message: "incomplete chunk terminator"}
+            else
+                give back {ok: no, need_more: no, body: pxdc_body, consumed: pxdc_pos, message: "invalid chunk terminator"}
             end
         end
     end
@@ -621,16 +673,33 @@ module RbProxy
         set pxrq_consumed to pxrq_body_start
         set pxrq_transfer_values to header_values(pxrq_headers, "transfer-encoding")
         set pxrq_transfer to nothing
-        set pxrq_chunked to no
+        if length(pxrq_transfer_values) > 0 then
+            set pxrq_transfer to pxrq_transfer_values[0]
+        end
+        set pxrq_transfer_tokens to []
+        set pxrq_transfer_bad to no
         for each pxrq_transfer_value in pxrq_transfer_values
-            if pxrq_transfer is nothing then
-                set pxrq_transfer to pxrq_transfer_value
-            end
-            if is_text(pxrq_transfer_value) then
-                if contains(lowercase(pxrq_transfer_value), "chunked") then
-                    set pxrq_chunked to yes
+            if not is_text(pxrq_transfer_value) then
+                set pxrq_transfer_bad to yes
+            else
+                for each pxrq_transfer_part in text.split(pxrq_transfer_value, ",")
+                    set pxrq_transfer_token to lowercase(trim(pxrq_transfer_part))
+                    if pxrq_transfer_token is not "chunked" then
+                        set pxrq_transfer_bad to yes
+                    end
+                    set pxrq_transfer_tokens to push(pxrq_transfer_tokens, pxrq_transfer_token)
                 end
             end
+        end
+        if pxrq_transfer_bad is yes then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding"}
+        end
+        if length(pxrq_transfer_tokens) > 1 then
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, message: "invalid transfer-encoding: repeated coding"}
+        end
+        set pxrq_chunked to no
+        if length(pxrq_transfer_tokens) is 1 then
+            set pxrq_chunked to yes
         end
         set pxrq_content_lengths to header_values(pxrq_headers, "content-length")
         set pxrq_length to 0
@@ -638,7 +707,7 @@ module RbProxy
         set pxrq_length_values to []
         for each pxrq_length_header in pxrq_content_lengths
             for each pxrq_length_part in text.split(pxrq_length_header, ",")
-                set pxrq_length_number to parse_int(trim(pxrq_length_part))
+                set pxrq_length_number to parse_decimal(pxrq_length_part)
                 if pxrq_length_number is nothing then
                     give back {ok: no, need_more: no, consumed: 0, request: nothing, message: "invalid content-length"}
                 end
@@ -1956,9 +2025,33 @@ module RbProxy
         if not is_list(pxf_proxy.upstreams) then
             give back nothing
         end
+        set pxf_want to pxf_id
+        if is_text(pxf_id) then
+            set pxf_number to parse_int(pxf_id)
+            if pxf_number is not nothing then
+                if floor(pxf_number) is pxf_number then
+                    set pxf_want to pxf_number
+                end
+            end
+        end
         for each pxf_upstream in pxf_proxy.upstreams
-            if pxf_upstream.id is pxf_id or pxf_upstream.url is pxf_id then
+            if pxf_upstream.id is pxf_want or pxf_upstream.url is pxf_id then
                 give back pxf_upstream
+            end
+        end
+        set pxf_key to nothing
+        if is_text(pxf_id) then
+            set pxf_parsed to parse_url(pxf_id)
+            if pxf_parsed.ok is yes then
+                set pxf_key to lowercase(pxf_parsed.scheme) + "://" + lowercase(pxf_parsed.host) + ":" + to_text(pxf_parsed.port) + pxf_parsed.base_path
+            end
+        end
+        if pxf_key is not nothing then
+            for each pxf_upstream in pxf_proxy.upstreams
+                set pxf_upstream_key to lowercase(to_text(pxf_upstream.scheme)) + "://" + lowercase(to_text(pxf_upstream.host)) + ":" + to_text(pxf_upstream.port) + to_text(pxf_upstream.base_path)
+                if pxf_upstream_key is pxf_key then
+                    give back pxf_upstream
+                end
             end
         end
         give back nothing
@@ -2980,6 +3073,12 @@ module RbProxy
                 end
                 set pxcf_proxy_state to pxcf_added.proxy
             end
+        end
+        while length(pxcf_proxy_state.waiting) > 0 and length(pxcf_proxy_state.inflight) < pxcf_proxy_state.max_inflight
+            set pxcf_promoted_ticket to pxcf_proxy_state.waiting[0]
+            set pxcf_promoted_ticket.state to "inflight"
+            set pxcf_proxy_state.waiting to skip(pxcf_proxy_state.waiting, 1)
+            set pxcf_proxy_state.inflight to push(pxcf_proxy_state.inflight, pxcf_promoted_ticket)
         end
         give back {ok: yes, proxy: pxcf_proxy_state, message: ""}
     end
@@ -4237,6 +4336,10 @@ module RbProxy
             "  --stats             print the proxy statistics object",
             "  --list-upstreams    print every upstream and its health counters",
             "  --select            print the next round-robin upstream selection",
+            "  --remove-upstream ID remove an upstream by id or URL",
+            "  --activate ID       mark an upstream active and due",
+            "  --deactivate ID     drain an upstream from rotation",
+            "  --reset-health ID   clear an upstream's health counters",
             "  --accept KEY        print Sec-WebSocket-Accept for a client key",
             "  --max-inflight N    set the concurrent request admission limit",
             "  --queue-limit N     set the waiting request queue limit",
@@ -4339,6 +4442,16 @@ module RbProxy
         give back {ok: yes, proxy: pxsi_saved.proxy, saved: yes, message: ""}
     end
 
+    to complete_command(pxccom_proxy, pxccom_path, pxccom_ok, pxccom_output, pxccom_message)
+        if pxccom_path is not nothing then
+            set pxccom_saved to save_if_requested(pxccom_proxy, pxccom_path)
+            if pxccom_saved.ok is no then
+                give back {ok: no, output: "", message: pxccom_saved.message}
+            end
+        end
+        give back {ok: pxccom_ok, output: pxccom_output, message: pxccom_message}
+    end
+
     to append_journal_events(pxaj_proxy, pxaj_path, pxaj_events)
         set pxaj_path_ok to no
         if is_text(pxaj_path) then
@@ -4415,6 +4528,7 @@ module RbProxy
         set pxrc_stats to no
         set pxrc_list to no
         set pxrc_select to no
+        set pxrc_operation_done to no
         set pxrc_version to no
         set pxrc_i to 0
         while pxrc_i < length(pxrc_arguments)
@@ -4608,6 +4722,9 @@ module RbProxy
                     give back {ok: no, output: "", message: pxrc_method_result.message}
                 end
                 set pxrc_method to uppercase(trim(pxrc_method_result.value))
+                if not is_token_text(pxrc_method) then
+                    give back {ok: no, output: "", message: "--method needs a valid HTTP token"}
+                end
                 set pxrc_i to pxrc_i + 2
             else if pxrc_option is "--accept" then
                 if pxrc_i + 1 >= length(pxrc_arguments) then
@@ -4630,6 +4747,31 @@ module RbProxy
             else if pxrc_option is "--select" then
                 set pxrc_select to yes
                 set pxrc_i to pxrc_i + 1
+            else if pxrc_option is "--remove-upstream" or pxrc_option is "--activate" or pxrc_option is "--deactivate" or pxrc_option is "--reset-health" then
+                set pxrc_text_result to command_text(pxrc_arguments, pxrc_i, pxrc_option)
+                if pxrc_text_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_text_result.message}
+                end
+                set pxrc_operation_id to parse_int(pxrc_text_result.value)
+                if pxrc_operation_id is nothing then
+                    set pxrc_operation_id to pxrc_text_result.value
+                end
+                set pxrc_operation_result to {ok: no, proxy: pxrc_proxy, message: "unknown upstream operation"}
+                if pxrc_option is "--remove-upstream" then
+                    set pxrc_operation_result to remove_upstream(pxrc_proxy, pxrc_operation_id)
+                else if pxrc_option is "--activate" then
+                    set pxrc_operation_result to activate_upstream(pxrc_proxy, pxrc_operation_id)
+                else if pxrc_option is "--deactivate" then
+                    set pxrc_operation_result to deactivate_upstream(pxrc_proxy, pxrc_operation_id)
+                else if pxrc_option is "--reset-health" then
+                    set pxrc_operation_result to reset_upstream_health(pxrc_proxy, pxrc_operation_id)
+                end
+                set pxrc_proxy to pxrc_operation_result.proxy
+                if pxrc_operation_result.ok is no then
+                    give back {ok: no, output: "", message: pxrc_operation_result.message}
+                end
+                set pxrc_operation_done to yes
+                set pxrc_i to pxrc_i + 2
             else if pxrc_option is "--max-inflight" or pxrc_option is "--queue-limit" or pxrc_option is "--retry-limit" or pxrc_option is "--retry-backoff" or pxrc_option is "--healthy-after" or pxrc_option is "--unhealthy-after" or pxrc_option is "--check-interval" or pxrc_option is "--max-frame" or pxrc_option is "--max-input" then
                 set pxrc_number to command_number(pxrc_arguments, pxrc_i, pxrc_option)
                 if pxrc_number.ok is no then
@@ -4705,7 +4847,7 @@ module RbProxy
             set pxrc_compacted to journal_compact(pxrc_proxy, pxrc_compact_journal)
             set pxrc_proxy to pxrc_compacted.proxy
             set pxrc_compact_summary to {ok: pxrc_compacted.ok, path: pxrc_compacted.path, records: pxrc_compacted.records, bytes: pxrc_compacted.bytes, upstreams: pxrc_compacted.upstreams, backup: pxrc_compacted.backup, message: pxrc_compacted.message}
-            give back {ok: pxrc_compacted.ok, output: json.stringify(pxrc_compact_summary), message: pxrc_compacted.message}
+            give back complete_command(pxrc_compacted.proxy, pxrc_save_path, pxrc_compacted.ok, json.stringify(pxrc_compact_summary), pxrc_compacted.message)
         end
         if pxrc_recover_requested is yes then
             set pxrc_snapshot_source to pxrc_recover_snapshot
@@ -4777,16 +4919,16 @@ module RbProxy
                 retry_backoff: pxrc_proxy.retry_backoff,
                 upstreams: length(pxrc_proxy.upstreams)
             }
-            give back {ok: yes, output: json.stringify(pxrc_config_summary), message: ""}
+            give back complete_command(pxrc_proxy, pxrc_save_path, yes, json.stringify(pxrc_config_summary), "")
         end
         if pxrc_scheduler is yes then
-            give back {ok: yes, output: json.stringify(scheduler_status(pxrc_proxy)), message: ""}
+            give back complete_command(pxrc_proxy, pxrc_save_path, yes, json.stringify(scheduler_status(pxrc_proxy)), "")
         end
         if pxrc_expire is yes then
             set pxrc_expired to expire_requests(pxrc_proxy)
             set pxrc_proxy to pxrc_expired.proxy
             set pxrc_expire_summary to {ok: pxrc_expired.ok, expired: pxrc_expired.expired, promoted: pxrc_expired.promoted, message: pxrc_expired.message}
-            give back {ok: pxrc_expired.ok, output: json.stringify(pxrc_expire_summary), message: pxrc_expired.message}
+            give back complete_command(pxrc_expired.proxy, pxrc_save_path, pxrc_expired.ok, json.stringify(pxrc_expire_summary), pxrc_expired.message)
         end
         if pxrc_check_request is not nothing then
             if files.exists(pxrc_check_request) is no then
@@ -4838,7 +4980,7 @@ module RbProxy
             give back {ok: yes, output: json.stringify(pxrc_check_summary), message: ""}
         end
         if pxrc_list is yes then
-            give back {ok: yes, output: json.stringify({ok: yes, upstreams: upstream_statuses(pxrc_proxy)}), message: ""}
+            give back complete_command(pxrc_proxy, pxrc_save_path, yes, json.stringify({ok: yes, upstreams: upstream_statuses(pxrc_proxy)}), "")
         end
         if pxrc_select is yes then
             set pxrc_selected to select_upstream(pxrc_proxy)
@@ -4848,7 +4990,7 @@ module RbProxy
                 set pxrc_selected_id to pxrc_selected.upstream.id
                 set pxrc_selected_url to pxrc_selected.upstream.url
             end
-            give back {ok: pxrc_selected.ok, output: json.stringify({ok: pxrc_selected.ok, id: pxrc_selected_id, url: pxrc_selected_url, message: pxrc_selected.message}), message: pxrc_selected.message}
+            give back complete_command(pxrc_selected.proxy, pxrc_save_path, pxrc_selected.ok, json.stringify({ok: pxrc_selected.ok, id: pxrc_selected_id, url: pxrc_selected_url, message: pxrc_selected.message}), pxrc_selected.message)
         end
         if pxrc_accept is not nothing then
             give back {ok: yes, output: websocket_accept_key(pxrc_accept), message: ""}
@@ -4858,14 +5000,14 @@ module RbProxy
             if pxrc_check.ok is no then
                 give back {ok: no, output: "", message: pxrc_check.message}
             end
-            give back {ok: yes, output: json.stringify(pxrc_check.check), message: ""}
+            give back complete_command(pxrc_check.proxy, pxrc_save_path, yes, json.stringify(pxrc_check.check), "")
         end
         if pxrc_health_round is yes then
             set pxrc_round to health_check_round(pxrc_proxy)
-            give back {ok: pxrc_round.ok, output: json.stringify(pxrc_round.checks), message: pxrc_round.message}
+            give back complete_command(pxrc_round.proxy, pxrc_save_path, pxrc_round.ok, json.stringify(pxrc_round.checks), pxrc_round.message)
         end
         if pxrc_stats is yes then
-            give back {ok: yes, output: json.stringify(pxrc_proxy.stats), message: ""}
+            give back complete_command(pxrc_proxy, pxrc_save_path, yes, json.stringify(pxrc_proxy.stats), "")
         end
         if pxrc_route is not nothing then
             set pxrc_parsed_target to parse_target(pxrc_route)
@@ -4944,7 +5086,10 @@ module RbProxy
             give back {ok: yes, output: json.stringify({ok: yes, path: pxrc_save_path, upstreams: length(pxrc_saved.proxy.upstreams)}), message: ""}
         end
         if pxrc_tick_report is not nothing then
-            give back {ok: yes, output: json.stringify(pxrc_tick_report), message: ""}
+            give back complete_command(pxrc_proxy, pxrc_save_path, yes, json.stringify(pxrc_tick_report), "")
+        end
+        if pxrc_operation_done is yes then
+            give back complete_command(pxrc_proxy, pxrc_save_path, yes, json.stringify({ok: yes, upstreams: upstream_statuses(pxrc_proxy)}), "")
         end
         give back {ok: yes, output: usage(0), message: ""}
     end
