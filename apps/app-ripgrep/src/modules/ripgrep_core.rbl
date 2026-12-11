@@ -1,0 +1,1495 @@
+module RipgrepCore
+    constant RG_APP_NAME to "app-ripgrep"
+    constant RG_APP_VERSION to "0.1.0"
+    constant RG_MAX_WORKERS to 256
+    constant RG_MAX_WALK_DEPTH to 256
+    constant RG_MAX_GLOB_EXPANSIONS to 4096
+    constant RG_MAX_SAFE_INTEGER to 9007199254740991
+    constant RG_REGEX_SPECIALS to "\\.^$|()[]{}+*?"
+    constant RG_NUL to bytes.text([0])
+
+    // ---- Small helpers ---------------------------------------------------
+
+    to rg_text(value)
+        if value is nothing then
+            give back ""
+        end
+        give back to_text(value)
+    end
+
+    to rg_char(value, index)
+        if index < 0 then
+            give back ""
+        end
+        if index >= length(value) then
+            give back ""
+        end
+        give back text.slice(value, index, 1)
+    end
+
+    to rg_option(options, key, fallback)
+        if is_record(options) is no then
+            give back fallback
+        end
+        if contains(keys(options), key) is no then
+            give back fallback
+        end
+        set rg_option__value to collections.field(options, key)
+        if rg_option__value is nothing then
+            give back fallback
+        end
+        give back rg_option__value
+    end
+
+    to rg_has_upper(value)
+        set rg_has_upper__index to 0
+        while rg_has_upper__index < length(value)
+            set rg_has_upper__char to rg_char(value, rg_has_upper__index)
+            if text.uppercase(rg_has_upper__char) is rg_has_upper__char and text.lowercase(rg_has_upper__char) is not rg_has_upper__char then
+                give back yes
+            end
+            set rg_has_upper__index to rg_has_upper__index + 1
+        end
+        give back no
+    end
+
+    to rg_is_digit_text(value)
+        if length(value) is 0 then
+            give back no
+        end
+        set rg_is_digit_text__index to 0
+        while rg_is_digit_text__index < length(value)
+            if text.contains("0123456789", rg_char(value, rg_is_digit_text__index)) is no then
+                give back no
+            end
+            set rg_is_digit_text__index to rg_is_digit_text__index + 1
+        end
+        give back yes
+    end
+
+    to rg_parse_uint(value)
+        set rg_parse_uint__clean to text.trim(rg_text(value))
+        if rg_is_digit_text(rg_parse_uint__clean) is no then
+            give back nothing
+        end
+        set rg_parse_uint__number to to_number(rg_parse_uint__clean)
+        if rg_parse_uint__number > RG_MAX_SAFE_INTEGER then
+            give back nothing
+        end
+        give back rg_parse_uint__number
+    end
+
+    to rg_escape_literal(value)
+        set rg_escape_literal__result to ""
+        set rg_escape_literal__index to 0
+        while rg_escape_literal__index < length(value)
+            set rg_escape_literal__char to rg_char(value, rg_escape_literal__index)
+            if text.contains(RG_REGEX_SPECIALS, rg_escape_literal__char) then
+                set rg_escape_literal__result to rg_escape_literal__result + "\\" + rg_escape_literal__char
+            else
+                set rg_escape_literal__result to rg_escape_literal__result + rg_escape_literal__char
+            end
+            set rg_escape_literal__index to rg_escape_literal__index + 1
+        end
+        give back rg_escape_literal__result
+    end
+
+    to rg_normalize(value)
+        give back to_text(path.normalize(rg_text(value)))
+    end
+
+    to rg_join(left, right)
+        give back to_text(path.join(rg_text(left), rg_text(right)))
+    end
+
+    to rg_basename(value)
+        set rg_basename__result to path.filename(rg_text(value))
+        if rg_basename__result is nothing then
+            give back rg_text(value)
+        end
+        give back to_text(rg_basename__result)
+    end
+
+    to rg_parent(value)
+        set rg_parent__result to path.parent(rg_text(value))
+        if rg_parent__result is nothing then
+            give back "."
+        end
+        give back to_text(rg_parent__result)
+    end
+
+    to rg_relative_from(base, full)
+        set rg_relative_from__base to rg_normalize(base)
+        set rg_relative_from__full to rg_normalize(full)
+        if rg_relative_from__base is rg_relative_from__full then
+            give back ""
+        end
+        if rg_relative_from__base is "." then
+            give back rg_relative_from__full
+        end
+        if rg_relative_from__base is "/" then
+            if text.starts_with(rg_relative_from__full, "/") then
+                give back text.slice(rg_relative_from__full, 1, length(rg_relative_from__full) - 1)
+            end
+        end
+        if text.starts_with(rg_relative_from__full, rg_relative_from__base + "/") then
+            give back text.slice(rg_relative_from__full, length(rg_relative_from__base) + 1, length(rg_relative_from__full) - length(rg_relative_from__base) - 1)
+        end
+        give back rg_relative_from__full
+    end
+
+    to rg_hidden_name(name)
+        if name is "." or name is ".." then
+            give back no
+        end
+        give back text.starts_with(name, ".")
+    end
+
+    to rg_vcs_name(name)
+        if name is ".git" or name is ".hg" or name is ".svn" then
+            give back yes
+        end
+        give back no
+    end
+
+    to rg_index_of(values, wanted)
+        set rg_index_of__index to 0
+        while rg_index_of__index < length(values)
+            if values[rg_index_of__index] is wanted then
+                give back rg_index_of__index
+            end
+            set rg_index_of__index to rg_index_of__index + 1
+        end
+        give back 0 - 1
+    end
+
+    to rg_append_ignore_rules(current, extra)
+        set rg_append_ignore_rules__result to current
+        for each rg_append_ignore_rules__rule in extra
+            set rg_append_ignore_rules__result to push(rg_append_ignore_rules__result, rg_append_ignore_rules__rule)
+        end
+        give back rg_append_ignore_rules__result
+    end
+
+    // ---- Glob and gitignore matching ------------------------------------
+
+    to rg_brace_end(pattern, start)
+        set rg_brace_end__index to start
+        set rg_brace_end__depth to 0
+        while rg_brace_end__index < length(pattern)
+            set rg_brace_end__char to rg_char(pattern, rg_brace_end__index)
+            if rg_brace_end__char is "\\" then
+                set rg_brace_end__index to rg_brace_end__index + 2
+            else if rg_brace_end__char is "{" then
+                set rg_brace_end__depth to rg_brace_end__depth + 1
+                set rg_brace_end__index to rg_brace_end__index + 1
+            else if rg_brace_end__char is "}" then
+                set rg_brace_end__depth to rg_brace_end__depth - 1
+                if rg_brace_end__depth is 0 then
+                    give back rg_brace_end__index
+                end
+                set rg_brace_end__index to rg_brace_end__index + 1
+            else
+                set rg_brace_end__index to rg_brace_end__index + 1
+            end
+        end
+        give back 0 - 1
+    end
+
+    to rg_first_brace(pattern)
+        set rg_first_brace__index to 0
+        while rg_first_brace__index < length(pattern)
+            set rg_first_brace__char to rg_char(pattern, rg_first_brace__index)
+            if rg_first_brace__char is "\\" then
+                set rg_first_brace__index to rg_first_brace__index + 2
+            else if rg_first_brace__char is "{" then
+                set rg_first_brace__end to rg_brace_end(pattern, rg_first_brace__index)
+                if rg_first_brace__end >= 0 then
+                    give back {open: rg_first_brace__index, close: rg_first_brace__end}
+                end
+                set rg_first_brace__index to rg_first_brace__index + 1
+            else
+                set rg_first_brace__index to rg_first_brace__index + 1
+            end
+        end
+        give back nothing
+    end
+
+    to rg_split_brace_content(content)
+        set rg_split_brace_content__parts to []
+        set rg_split_brace_content__current to ""
+        set rg_split_brace_content__index to 0
+        set rg_split_brace_content__depth to 0
+        while rg_split_brace_content__index < length(content)
+            set rg_split_brace_content__char to rg_char(content, rg_split_brace_content__index)
+            if rg_split_brace_content__char is "\\" then
+                set rg_split_brace_content__current to rg_split_brace_content__current + rg_split_brace_content__char
+                if rg_split_brace_content__index + 1 < length(content) then
+                    set rg_split_brace_content__current to rg_split_brace_content__current + rg_char(content, rg_split_brace_content__index + 1)
+                end
+                set rg_split_brace_content__index to rg_split_brace_content__index + 2
+            else if rg_split_brace_content__char is "{" then
+                set rg_split_brace_content__depth to rg_split_brace_content__depth + 1
+                set rg_split_brace_content__current to rg_split_brace_content__current + rg_split_brace_content__char
+                set rg_split_brace_content__index to rg_split_brace_content__index + 1
+            else if rg_split_brace_content__char is "}" then
+                set rg_split_brace_content__depth to rg_split_brace_content__depth - 1
+                set rg_split_brace_content__current to rg_split_brace_content__current + rg_split_brace_content__char
+                set rg_split_brace_content__index to rg_split_brace_content__index + 1
+            else if rg_split_brace_content__char is "," and rg_split_brace_content__depth is 0 then
+                set rg_split_brace_content__parts to push(rg_split_brace_content__parts, rg_split_brace_content__current)
+                set rg_split_brace_content__current to ""
+                set rg_split_brace_content__index to rg_split_brace_content__index + 1
+            else
+                set rg_split_brace_content__current to rg_split_brace_content__current + rg_split_brace_content__char
+                set rg_split_brace_content__index to rg_split_brace_content__index + 1
+            end
+        end
+        set rg_split_brace_content__parts to push(rg_split_brace_content__parts, rg_split_brace_content__current)
+        give back rg_split_brace_content__parts
+    end
+
+    to rg_expand_braces_bounded(pattern, generated, generated_bytes)
+        set rg_expand_braces_bounded__brace to rg_first_brace(pattern)
+        if rg_expand_braces_bounded__brace is nothing then
+            give back {ok: yes, patterns: [pattern], generated: generated, bytes: generated_bytes, error: ""}
+        end
+        set rg_expand_braces_bounded__prefix to text.slice(pattern, 0, rg_expand_braces_bounded__brace.open)
+        set rg_expand_braces_bounded__suffix to text.slice(pattern, rg_expand_braces_bounded__brace.close + 1, length(pattern) - rg_expand_braces_bounded__brace.close - 1)
+        set rg_expand_braces_bounded__content to text.slice(pattern, rg_expand_braces_bounded__brace.open + 1, rg_expand_braces_bounded__brace.close - rg_expand_braces_bounded__brace.open - 1)
+        set rg_expand_braces_bounded__result to []
+        set rg_expand_braces_bounded__generated to generated
+        set rg_expand_braces_bounded__bytes to generated_bytes
+        for each rg_expand_braces_bounded__part in rg_split_brace_content(rg_expand_braces_bounded__content)
+            set rg_expand_braces_bounded__candidate to rg_expand_braces_bounded__prefix + rg_expand_braces_bounded__part + rg_expand_braces_bounded__suffix
+            set rg_expand_braces_bounded__generated to rg_expand_braces_bounded__generated + 1
+            if rg_expand_braces_bounded__generated > RG_MAX_GLOB_EXPANSIONS then
+                give back {ok: no, patterns: [], generated: rg_expand_braces_bounded__generated, bytes: rg_expand_braces_bounded__bytes, error: "glob expansion exceeds " + to_text(RG_MAX_GLOB_EXPANSIONS) + " alternatives"}
+            end
+            set rg_expand_braces_bounded__bytes to rg_expand_braces_bounded__bytes + length(rg_expand_braces_bounded__candidate)
+            if rg_expand_braces_bounded__bytes > 262144 then
+                give back {ok: no, patterns: [], generated: rg_expand_braces_bounded__generated, bytes: rg_expand_braces_bounded__bytes, error: "glob expansion exceeds 262144 bytes"}
+            end
+            set rg_expand_braces_bounded__inner to rg_expand_braces_bounded(rg_expand_braces_bounded__candidate, rg_expand_braces_bounded__generated, rg_expand_braces_bounded__bytes)
+            if rg_expand_braces_bounded__inner.ok is no then
+                give back rg_expand_braces_bounded__inner
+            end
+            set rg_expand_braces_bounded__generated to rg_expand_braces_bounded__inner.generated
+            set rg_expand_braces_bounded__bytes to rg_expand_braces_bounded__inner.bytes
+            for each rg_expand_braces_bounded__expanded in rg_expand_braces_bounded__inner.patterns
+                set rg_expand_braces_bounded__result to push(rg_expand_braces_bounded__result, rg_expand_braces_bounded__expanded)
+            end
+        end
+        give back {ok: yes, patterns: rg_expand_braces_bounded__result, generated: rg_expand_braces_bounded__generated, bytes: rg_expand_braces_bounded__bytes, error: ""}
+    end
+
+    to rg_expand_braces(pattern)
+        set rg_expand_braces__expanded to rg_expand_braces_bounded(pattern, 0, 0)
+        if rg_expand_braces__expanded.ok is no then
+            give back []
+        end
+        give back rg_expand_braces__expanded.patterns
+    end
+
+    to rg_glob_fragment(pattern)
+        set rg_glob_fragment__result to ""
+        set rg_glob_fragment__index to 0
+        while rg_glob_fragment__index < length(pattern)
+            set rg_glob_fragment__char to rg_char(pattern, rg_glob_fragment__index)
+            if rg_glob_fragment__char is "*" then
+                if rg_char(pattern, rg_glob_fragment__index + 1) is "*" then
+                    set rg_glob_fragment__end to rg_glob_fragment__index
+                    while rg_char(pattern, rg_glob_fragment__end) is "*"
+                        set rg_glob_fragment__end to rg_glob_fragment__end + 1
+                    end
+                    if rg_char(pattern, rg_glob_fragment__end) is "/" then
+                        set rg_glob_fragment__result to rg_glob_fragment__result + "(?:.*/)?"
+                        set rg_glob_fragment__index to rg_glob_fragment__end + 1
+                    else
+                        set rg_glob_fragment__result to rg_glob_fragment__result + ".*"
+                        set rg_glob_fragment__index to rg_glob_fragment__end
+                    end
+                else
+                    set rg_glob_fragment__result to rg_glob_fragment__result + "[^/]*"
+                    set rg_glob_fragment__index to rg_glob_fragment__index + 1
+                end
+            else if rg_glob_fragment__char is "?" then
+                set rg_glob_fragment__result to rg_glob_fragment__result + "[^/]"
+                set rg_glob_fragment__index to rg_glob_fragment__index + 1
+            else if rg_glob_fragment__char is "[" then
+                set rg_glob_fragment__end to rg_glob_fragment__index + 1
+                if rg_glob_fragment__end < length(pattern) and (rg_char(pattern, rg_glob_fragment__end) is "!" or rg_char(pattern, rg_glob_fragment__end) is "^") then
+                    set rg_glob_fragment__end to rg_glob_fragment__end + 1
+                end
+                if rg_glob_fragment__end < length(pattern) and rg_char(pattern, rg_glob_fragment__end) is "]" then
+                    set rg_glob_fragment__end to rg_glob_fragment__end + 1
+                end
+                while rg_glob_fragment__end < length(pattern) and rg_char(pattern, rg_glob_fragment__end) is not "]"
+                    set rg_glob_fragment__end to rg_glob_fragment__end + 1
+                end
+                if rg_glob_fragment__end >= length(pattern) then
+                    set rg_glob_fragment__result to rg_glob_fragment__result + "\\["
+                    set rg_glob_fragment__index to rg_glob_fragment__index + 1
+                else
+                    set rg_glob_fragment__content to text.slice(pattern, rg_glob_fragment__index + 1, rg_glob_fragment__end - rg_glob_fragment__index - 1)
+                    if text.starts_with(rg_glob_fragment__content, "!") then
+                        set rg_glob_fragment__content to "^" + text.slice(rg_glob_fragment__content, 1, length(rg_glob_fragment__content) - 1)
+                    end
+                    set rg_glob_fragment__result to rg_glob_fragment__result + "[" + rg_glob_fragment__content + "]"
+                    set rg_glob_fragment__index to rg_glob_fragment__end + 1
+                end
+            else if rg_glob_fragment__char is "\\" then
+                if rg_glob_fragment__index + 1 < length(pattern) then
+                    set rg_glob_fragment__result to rg_glob_fragment__result + rg_escape_literal(rg_char(pattern, rg_glob_fragment__index + 1))
+                    set rg_glob_fragment__index to rg_glob_fragment__index + 2
+                else
+                    set rg_glob_fragment__result to rg_glob_fragment__result + "\\\\"
+                    set rg_glob_fragment__index to rg_glob_fragment__index + 1
+                end
+            else
+                set rg_glob_fragment__result to rg_glob_fragment__result + rg_escape_literal(rg_glob_fragment__char)
+                set rg_glob_fragment__index to rg_glob_fragment__index + 1
+            end
+        end
+        give back rg_glob_fragment__result
+    end
+
+    to rg_glob_regex(pattern)
+        set rg_glob_regex__expanded to rg_expand_braces(pattern)
+        if length(rg_glob_regex__expanded) is 0 then
+            give back {ok: no, regex: "", error: "invalid glob expansion"}
+        end
+        if length(rg_glob_regex__expanded) is 1 then
+            give back {ok: yes, regex: "^" + rg_glob_fragment(rg_glob_regex__expanded[0]) + "$", error: ""}
+        end
+        set rg_glob_regex__group to ""
+        for each rg_glob_regex__branch in rg_glob_regex__expanded
+            if rg_glob_regex__group is not "" then
+                set rg_glob_regex__group to rg_glob_regex__group + "|"
+            end
+            set rg_glob_regex__group to rg_glob_regex__group + rg_glob_fragment(rg_glob_regex__branch)
+        end
+        give back {ok: yes, regex: "^(?:" + rg_glob_regex__group + ")$", error: ""}
+    end
+
+    to rg_compile_glob(pattern, sensitive)
+        set rg_compile_glob__regex to rg_glob_regex(pattern)
+        if rg_compile_glob__regex.ok is no then
+            give back {ok: no, regex: "", error: rg_compile_glob__regex.error}
+        end
+        set rg_compile_glob__body to rg_compile_glob__regex.regex
+        if sensitive is no then
+            set rg_compile_glob__body to "(?i)" + rg_compile_glob__body
+        end
+        try
+            regex.is_match("", rg_compile_glob__body)
+        catch rg_compile_glob__problem
+            give back {ok: no, regex: "", error: to_text(rg_compile_glob__problem)}
+        end
+        give back {ok: yes, regex: rg_compile_glob__body, error: ""}
+    end
+
+    to rg_glob_match_matcher(matcher, value)
+        if matcher.ok is no then
+            give back no
+        end
+        try
+            give back regex.is_match(value, matcher.regex)
+        catch rg_glob_match_matcher__problem
+            give back no
+        end
+    end
+
+    to rg_parse_ignore(text_value, base)
+        set rg_parse_ignore__rules to []
+        for each rg_parse_ignore__line in text.split(rg_text(text_value), "\n")
+            set rg_parse_ignore__rule to text.trim(rg_parse_ignore__line)
+            if text.ends_with(rg_parse_ignore__rule, "\r") then
+                set rg_parse_ignore__rule to text.slice(rg_parse_ignore__rule, 0, length(rg_parse_ignore__rule) - 1)
+            end
+            if rg_parse_ignore__rule is not "" and text.starts_with(rg_parse_ignore__rule, "#") is no then
+                set rg_parse_ignore__negate to no
+                if text.starts_with(rg_parse_ignore__rule, "!") then
+                    set rg_parse_ignore__negate to yes
+                    set rg_parse_ignore__rule to text.slice(rg_parse_ignore__rule, 1, length(rg_parse_ignore__rule) - 1)
+                end
+                if text.starts_with(rg_parse_ignore__rule, "\\#") or text.starts_with(rg_parse_ignore__rule, "\\!") then
+                    set rg_parse_ignore__rule to text.slice(rg_parse_ignore__rule, 1, length(rg_parse_ignore__rule) - 1)
+                end
+                set rg_parse_ignore__dir_only to no
+                if text.ends_with(rg_parse_ignore__rule, "/") then
+                    set rg_parse_ignore__dir_only to yes
+                    set rg_parse_ignore__rule to text.slice(rg_parse_ignore__rule, 0, length(rg_parse_ignore__rule) - 1)
+                end
+                set rg_parse_ignore__anchored to no
+                if text.starts_with(rg_parse_ignore__rule, "/") then
+                    set rg_parse_ignore__anchored to yes
+                    set rg_parse_ignore__rule to text.slice(rg_parse_ignore__rule, 1, length(rg_parse_ignore__rule) - 1)
+                end
+                set rg_parse_ignore__has_slash to text.contains(rg_parse_ignore__rule, "/")
+                if rg_parse_ignore__rule is not "" then
+                    set rg_parse_ignore__matcher to rg_compile_glob(rg_parse_ignore__rule, yes)
+                    if rg_parse_ignore__matcher.ok is yes then
+                        set rg_parse_ignore__rules to push(rg_parse_ignore__rules, {pattern: rg_parse_ignore__rule, base: rg_normalize(base), negate: rg_parse_ignore__negate, dir_only: rg_parse_ignore__dir_only, anchored: rg_parse_ignore__anchored, has_slash: rg_parse_ignore__has_slash, matcher: rg_parse_ignore__matcher})
+                    end
+                end
+            end
+        end
+        give back rg_parse_ignore__rules
+    end
+
+    to rg_ignore_rule_matches(rule, candidate_path, is_dir)
+        set rg_ignore_rule_matches__rel to rg_relative_from(rule.base, candidate_path)
+        if rg_ignore_rule_matches__rel is "" then
+            give back no
+        end
+        set rg_ignore_rule_matches__segments to text.split(rg_ignore_rule_matches__rel, "/")
+        if rule.dir_only is yes and is_dir is no then
+            if length(rg_ignore_rule_matches__segments) <= 1 then
+                give back no
+            end
+        end
+        if rule.anchored is yes or rule.has_slash is yes then
+            if rg_glob_match_matcher(rule.matcher, rg_ignore_rule_matches__rel) then
+                give back yes
+            end
+            if rule.dir_only is yes then
+                set rg_ignore_rule_matches__index to 1
+                while rg_ignore_rule_matches__index < length(rg_ignore_rule_matches__segments)
+                    set rg_ignore_rule_matches__prefix to text.join(text.slice(rg_ignore_rule_matches__segments, 0, rg_ignore_rule_matches__index), "/")
+                    if rg_glob_match_matcher(rule.matcher, rg_ignore_rule_matches__prefix) then
+                        give back yes
+                    end
+                    set rg_ignore_rule_matches__index to rg_ignore_rule_matches__index + 1
+                end
+            end
+            give back no
+        end
+        set rg_ignore_rule_matches__index to 0
+        while rg_ignore_rule_matches__index < length(rg_ignore_rule_matches__segments)
+            set rg_ignore_rule_matches__segment to rg_ignore_rule_matches__segments[rg_ignore_rule_matches__index]
+            if rg_glob_match_matcher(rule.matcher, rg_ignore_rule_matches__segment) then
+                if rule.dir_only is no then
+                    give back yes
+                end
+                if rg_ignore_rule_matches__index < length(rg_ignore_rule_matches__segments) - 1 then
+                    give back yes
+                end
+                if is_dir is yes then
+                    give back yes
+                end
+            end
+            set rg_ignore_rule_matches__index to rg_ignore_rule_matches__index + 1
+        end
+        give back no
+    end
+
+    to rg_is_ignored(candidate_path, is_dir, rules)
+        set rg_is_ignored__state to no
+        for each rg_is_ignored__rule in rules
+            if rg_ignore_rule_matches(rg_is_ignored__rule, candidate_path, is_dir) then
+                if rg_is_ignored__rule.negate is yes then
+                    set rg_is_ignored__state to no
+                else
+                    set rg_is_ignored__state to yes
+                end
+            end
+        end
+        give back rg_is_ignored__state
+    end
+
+    to rg_read_ignore_file(file_path)
+        if files.exists(file_path) is no then
+            give back {ok: no, skipped: yes, content: "", error: ""}
+        end
+        if files.exists(file_path + "/") is yes then
+            give back {ok: no, skipped: yes, content: "", error: ""}
+        end
+        try
+            give back {ok: yes, skipped: no, content: files.read(file_path), error: ""}
+        catch rg_read_ignore_file__problem
+            give back {ok: no, skipped: no, content: "", error: to_text(rg_read_ignore_file__problem)}
+        end
+    end
+
+    to rg_load_ignore_rules(directory, inherited, options)
+        set rg_load_ignore_rules__rules to inherited
+        set rg_load_ignore_rules__errors to []
+        if rg_option(options, "no_ignore", no) is yes then
+            give back {rules: rg_load_ignore_rules__rules, errors: rg_load_ignore_rules__errors}
+        end
+        for each rg_load_ignore_rules__name in [".gitignore", ".ignore", ".rgignore"]
+            set rg_load_ignore_rules__skip_vcs to no
+            if rg_load_ignore_rules__name is ".gitignore" and rg_option(options, "no_ignore_vcs", no) is yes then
+                set rg_load_ignore_rules__skip_vcs to yes
+            end
+            if rg_load_ignore_rules__skip_vcs is no then
+                set rg_load_ignore_rules__path to rg_join(directory, rg_load_ignore_rules__name)
+                set rg_load_ignore_rules__read to rg_read_ignore_file(rg_load_ignore_rules__path)
+                if rg_load_ignore_rules__read.ok is yes then
+                    set rg_load_ignore_rules__rules to rg_append_ignore_rules(rg_load_ignore_rules__rules, rg_parse_ignore(rg_load_ignore_rules__read.content, directory))
+                else if rg_load_ignore_rules__read.skipped is no then
+                    set rg_load_ignore_rules__errors to push(rg_load_ignore_rules__errors, {path: rg_load_ignore_rules__path, message: "cannot read ignore file: " + rg_load_ignore_rules__read.error})
+                end
+            end
+        end
+        give back {rules: rg_load_ignore_rules__rules, errors: rg_load_ignore_rules__errors}
+    end
+
+    to rg_find_git_root(start)
+        set rg_find_git_root__current to to_text(path.resolve(rg_text(start)))
+        if files.exists(rg_find_git_root__current + "/") is no then
+            set rg_find_git_root__current to rg_parent(rg_find_git_root__current)
+        end
+        set rg_find_git_root__steps to 0
+        while rg_find_git_root__steps < RG_MAX_WALK_DEPTH
+            if files.exists(rg_find_git_root__current + "/.git") is yes then
+                give back rg_find_git_root__current
+            end
+            set rg_find_git_root__parent to rg_parent(rg_find_git_root__current)
+            if rg_find_git_root__parent is rg_find_git_root__current or rg_find_git_root__parent is "." then
+                give back ""
+            end
+            set rg_find_git_root__current to rg_find_git_root__parent
+            set rg_find_git_root__steps to rg_find_git_root__steps + 1
+        end
+        give back ""
+    end
+
+    to rg_global_ignore_rules(paths, options)
+        set rg_global_ignore_rules__rules to []
+        set rg_global_ignore_rules__errors to []
+        if rg_option(options, "no_ignore", no) is yes then
+            give back {rules: rg_global_ignore_rules__rules, errors: rg_global_ignore_rules__errors}
+        end
+        if rg_option(options, "no_ignore_vcs", no) is no then
+            set rg_global_ignore_rules__seen to []
+            for each rg_global_ignore_rules__target in paths
+                set rg_global_ignore_rules__root to rg_find_git_root(rg_global_ignore_rules__target)
+                if rg_global_ignore_rules__root is not "" then
+                    set rg_global_ignore_rules__exclude to rg_join(rg_global_ignore_rules__root, ".git/info/exclude")
+                    if contains(rg_global_ignore_rules__seen, rg_global_ignore_rules__exclude) is no then
+                        set rg_global_ignore_rules__seen to push(rg_global_ignore_rules__seen, rg_global_ignore_rules__exclude)
+                        set rg_global_ignore_rules__read to rg_read_ignore_file(rg_global_ignore_rules__exclude)
+                        if rg_global_ignore_rules__read.ok is yes then
+                            set rg_global_ignore_rules__rules to rg_append_ignore_rules(rg_global_ignore_rules__rules, rg_parse_ignore(rg_global_ignore_rules__read.content, rg_global_ignore_rules__root))
+                        end
+                    end
+                end
+            end
+        end
+        give back {rules: rg_global_ignore_rules__rules, errors: rg_global_ignore_rules__errors}
+    end
+
+    to rg_list_directory(directory, options)
+        set rg_list_directory__lister to rg_option(options, "list_directory", nothing)
+        if rg_list_directory__lister is not nothing then
+            give back rg_list_directory__lister(directory)
+        end
+        give back path.list(directory)
+    end
+
+    // ---- Regex matcher --------------------------------------------------
+
+    to rg_compile_matcher(pattern, options)
+        set rg_compile_matcher__pattern to rg_text(pattern)
+        set rg_compile_matcher__case to rg_option(options, "case_mode", "smart")
+        set rg_compile_matcher__sensitive to yes
+        if rg_compile_matcher__case is "ignore" then
+            set rg_compile_matcher__sensitive to no
+        else if rg_compile_matcher__case is "smart" then
+            if rg_has_upper(rg_compile_matcher__pattern) is no then
+                set rg_compile_matcher__sensitive to no
+            end
+        end
+        set rg_compile_matcher__body to rg_compile_matcher__pattern
+        if rg_option(options, "fixed", no) is yes then
+            set rg_compile_matcher__body to rg_escape_literal(rg_compile_matcher__pattern)
+        end
+        if rg_option(options, "word", no) is yes then
+            set rg_compile_matcher__body to "\\b(?:" + rg_compile_matcher__body + ")\\b"
+        end
+        if rg_compile_matcher__sensitive is no then
+            set rg_compile_matcher__body to "(?i)" + rg_compile_matcher__body
+        end
+        try
+            regex.is_match("", rg_compile_matcher__body)
+        catch rg_compile_matcher__problem
+            give back {ok: no, pattern: rg_compile_matcher__pattern, regex: "", sensitive: rg_compile_matcher__sensitive, fixed: rg_option(options, "fixed", no), error: to_text(rg_compile_matcher__problem)}
+        end
+        give back {ok: yes, pattern: rg_compile_matcher__pattern, regex: rg_compile_matcher__body, sensitive: rg_compile_matcher__sensitive, fixed: rg_option(options, "fixed", no), error: ""}
+    end
+
+    to rg_line_has_match(line, matcher)
+        if matcher.ok is no then
+            give back no
+        end
+        try
+            give back regex.is_match(line, matcher.regex)
+        catch rg_line_has_match__problem
+            give back no
+        end
+    end
+
+    to rg_line_match_start(line, matcher)
+        try
+            set rg_line_match_start__match to regex.match(line, matcher.regex)
+            if rg_line_match_start__match is nothing then
+                give back 0
+            end
+            give back rg_line_match_start__match.start
+        catch rg_line_match_start__problem
+            give back 0
+        end
+    end
+
+    // ---- Line splitting and binary detection ---------------------------
+
+    to rg_split_lines(content)
+        set rg_split_lines__lines to []
+        set rg_split_lines__parts to text.split(content, "\n")
+        set rg_split_lines__count to length(rg_split_lines__parts)
+        if rg_split_lines__count > 0 then
+            if rg_split_lines__parts[rg_split_lines__count - 1] is "" then
+                set rg_split_lines__count to rg_split_lines__count - 1
+            end
+        end
+        set rg_split_lines__offset to 0
+        set rg_split_lines__index to 0
+        while rg_split_lines__index < rg_split_lines__count
+            set rg_split_lines__raw to rg_split_lines__parts[rg_split_lines__index]
+            set rg_split_lines__text to rg_split_lines__raw
+            set rg_split_lines__crlf to no
+            if text.ends_with(rg_split_lines__text, "\r") then
+                set rg_split_lines__text to text.slice(rg_split_lines__text, 0, length(rg_split_lines__text) - 1)
+                set rg_split_lines__crlf to yes
+            end
+            set rg_split_lines__lines to push(rg_split_lines__lines, {line_number: rg_split_lines__index + 1, text: rg_split_lines__text, offset: rg_split_lines__offset, crlf: rg_split_lines__crlf})
+            set rg_split_lines__offset to rg_split_lines__offset + length(rg_split_lines__raw) + 1
+            set rg_split_lines__index to rg_split_lines__index + 1
+        end
+        give back rg_split_lines__lines
+    end
+
+    to rg_binary_check(content)
+        set rg_binary_check__bytes to bytes.from_text(content)
+        set rg_binary_check__size to length(rg_binary_check__bytes)
+        if text.contains(content, RG_NUL) then
+            give back {binary: yes, size: rg_binary_check__size, controls: rg_binary_check__size, reason: "NUL byte"}
+        end
+        set rg_binary_check__controls to 0
+        set rg_binary_check__index to 0
+        while rg_binary_check__index < rg_binary_check__size
+            set rg_binary_check__byte to rg_binary_check__bytes[rg_binary_check__index]
+            if rg_binary_check__byte < 9 then
+                set rg_binary_check__controls to rg_binary_check__controls + 1
+            else if rg_binary_check__byte > 13 and rg_binary_check__byte < 32 then
+                set rg_binary_check__controls to rg_binary_check__controls + 1
+            end
+            set rg_binary_check__index to rg_binary_check__index + 1
+        end
+        if rg_binary_check__size > 0 and rg_binary_check__controls * 20 > rg_binary_check__size then
+            give back {binary: yes, size: rg_binary_check__size, controls: rg_binary_check__controls, reason: "control characters"}
+        end
+        give back {binary: no, size: rg_binary_check__size, controls: rg_binary_check__controls, reason: ""}
+    end
+
+    // ---- Match scanning -------------------------------------------------
+
+    to rg_scan_content(file_path, content, options, matcher)
+        set rg_scan_content__binary to rg_binary_check(content)
+        set rg_scan_content__mode to rg_option(options, "binary_mode", "skip")
+        set rg_scan_content__text_mode to no
+        if rg_scan_content__mode is "text" then
+            set rg_scan_content__text_mode to yes
+        end
+        if rg_scan_content__binary.binary is yes and rg_scan_content__text_mode is no then
+            give back {ok: yes, path: file_path, matches: [], lines: [], binary: yes, invalid_utf8: no, skipped: yes, match_count: 0, lines_scanned: 0, truncated: no, decode_error: "", binary_reason: rg_scan_content__binary.reason, size: rg_scan_content__binary.size}
+        end
+        set rg_scan_content__lines to rg_split_lines(content)
+        set rg_scan_content__matches to []
+        set rg_scan_content__max to rg_option(options, "max_count", nothing)
+        set rg_scan_content__want_files to rg_option(options, "files_with_matches", no)
+        set rg_scan_content__want_without to rg_option(options, "files_without_match", no)
+        set rg_scan_content__index to 0
+        set rg_scan_content__match_count to 0
+        set rg_scan_content__truncated to no
+        set rg_scan_content__scanned to 0
+        while rg_scan_content__index < length(rg_scan_content__lines)
+            set rg_scan_content__line to rg_scan_content__lines[rg_scan_content__index]
+            set rg_scan_content__scanned to rg_scan_content__scanned + 1
+            set rg_scan_content__is_match to no
+            if rg_line_has_match(rg_scan_content__line.text, matcher) then
+                set rg_scan_content__is_match to yes
+            end
+            if rg_scan_content__is_match is yes then
+                if rg_scan_content__want_without is no then
+                    if rg_scan_content__max is nothing or rg_scan_content__match_count < rg_scan_content__max then
+                        set rg_scan_content__matches to push(rg_scan_content__matches, {kind: "match", path: file_path, line_number: rg_scan_content__line.line_number, column: rg_line_match_start(rg_scan_content__line.text, matcher) + 1, text: rg_scan_content__line.text, offset: rg_scan_content__line.offset, is_match: yes, crlf: rg_scan_content__line.crlf})
+                        set rg_scan_content__match_count to rg_scan_content__match_count + 1
+                    else
+                        set rg_scan_content__truncated to yes
+                    end
+                end
+                if rg_scan_content__want_files is yes or rg_scan_content__want_without is yes then
+                    set rg_scan_content__index to length(rg_scan_content__lines)
+                end
+                if rg_scan_content__max is not nothing and rg_scan_content__match_count >= rg_scan_content__max then
+                    set rg_scan_content__index to length(rg_scan_content__lines)
+                end
+            end
+            set rg_scan_content__index to rg_scan_content__index + 1
+        end
+        give back {ok: yes, path: file_path, matches: rg_scan_content__matches, lines: rg_scan_content__lines, binary: rg_scan_content__binary.binary, invalid_utf8: no, skipped: no, match_count: rg_scan_content__match_count, lines_scanned: rg_scan_content__scanned, truncated: rg_scan_content__truncated, decode_error: "", binary_reason: rg_scan_content__binary.reason, size: rg_scan_content__binary.size}
+    end
+
+    to rg_scan_file(file_path, options, matcher)
+        set rg_scan_file__content to ""
+        try
+            set rg_scan_file__content to files.read(file_path)
+        catch rg_scan_file__problem
+            set rg_scan_file__message to to_text(rg_scan_file__problem)
+            set rg_scan_file__lower to text.lowercase(rg_scan_file__message)
+            if text.contains(rg_scan_file__lower, "utf-8") is yes or text.contains(rg_scan_file__lower, "utf8") is yes then
+                give back {ok: no, path: file_path, matches: [], lines: [], binary: yes, invalid_utf8: yes, skipped: yes, match_count: 0, lines_scanned: 0, truncated: no, decode_error: rg_scan_file__message, binary_reason: "invalid UTF-8", size: 0}
+            end
+            if text.contains(rg_scan_file__lower, "is a directory") is yes then
+                give back {ok: no, path: file_path, matches: [], lines: [], binary: no, invalid_utf8: no, skipped: yes, match_count: 0, lines_scanned: 0, truncated: no, decode_error: rg_scan_file__message, binary_reason: "", size: 0}
+            end
+            give back {ok: no, path: file_path, matches: [], lines: [], binary: no, invalid_utf8: no, skipped: no, match_count: 0, lines_scanned: 0, truncated: no, decode_error: rg_scan_file__message, binary_reason: "", size: 0}
+        end
+        give back rg_scan_content(file_path, rg_scan_file__content, options, matcher)
+    end
+
+    // ---- File discovery -------------------------------------------------
+
+    to rg_compile_file_globs(options)
+        set rg_compile_file_globs__result to []
+        for each rg_compile_file_globs__glob in rg_option(options, "globs", [])
+            set rg_compile_file_globs__negate to no
+            set rg_compile_file_globs__pattern to rg_compile_file_globs__glob
+            if text.starts_with(rg_compile_file_globs__pattern, "!") then
+                set rg_compile_file_globs__negate to yes
+                set rg_compile_file_globs__pattern to text.slice(rg_compile_file_globs__pattern, 1, length(rg_compile_file_globs__pattern) - 1)
+            end
+            set rg_compile_file_globs__matcher to rg_compile_glob(rg_compile_file_globs__pattern, yes)
+            set rg_compile_file_globs__result to push(rg_compile_file_globs__result, {negate: rg_compile_file_globs__negate, matcher: rg_compile_file_globs__matcher, pattern: rg_compile_file_globs__pattern})
+        end
+        give back rg_compile_file_globs__result
+    end
+
+    to rg_glob_allows_file(file_path, options, compiled)
+        if length(compiled) is 0 then
+            give back yes
+        end
+        set rg_glob_allows_file__name to rg_basename(file_path)
+        set rg_glob_allows_file__allowed to yes
+        set rg_glob_allows_file__has_positive to no
+        for each rg_glob_allows_file__entry in compiled
+            if rg_glob_allows_file__entry.negate is no then
+                set rg_glob_allows_file__has_positive to yes
+            end
+        end
+        if rg_glob_allows_file__has_positive is yes then
+            set rg_glob_allows_file__allowed to no
+        end
+        for each rg_glob_allows_file__entry in compiled
+            set rg_glob_allows_file__hit to no
+            if rg_glob_match_matcher(rg_glob_allows_file__entry.matcher, rg_glob_allows_file__name) then
+                set rg_glob_allows_file__hit to yes
+            end
+            if rg_glob_match_matcher(rg_glob_allows_file__entry.matcher, file_path) then
+                set rg_glob_allows_file__hit to yes
+            end
+            if rg_glob_allows_file__hit is yes then
+                if rg_glob_allows_file__entry.negate is yes then
+                    set rg_glob_allows_file__allowed to no
+                else
+                    set rg_glob_allows_file__allowed to yes
+                end
+            end
+        end
+        give back rg_glob_allows_file__allowed
+    end
+
+    to rg_walk_failure_message(frame, problem)
+        set rg_walk_failure_message__text to to_text(problem)
+        set rg_walk_failure_message__lower to text.lowercase(rg_walk_failure_message__text)
+        set rg_walk_failure_message__missing to no
+        if files.exists(frame.path) is no then
+            set rg_walk_failure_message__missing to yes
+        end
+        if text.contains(rg_walk_failure_message__lower, "no such file") is yes or text.contains(rg_walk_failure_message__lower, "not found") is yes then
+            set rg_walk_failure_message__missing to yes
+        end
+        if rg_walk_failure_message__missing is yes then
+            if frame.depth is 0 then
+                give back "search root disappeared during traversal: " + frame.path
+            end
+            give back "directory disappeared during traversal: " + frame.path
+        end
+        if text.contains(rg_walk_failure_message__lower, "permission") is yes or text.contains(rg_walk_failure_message__lower, "denied") is yes or text.contains(rg_walk_failure_message__lower, "access") is yes then
+            give back "permission denied while reading directory: " + rg_walk_failure_message__text
+        end
+        if frame.depth is 0 then
+            give back "cannot read search root: " + rg_walk_failure_message__text
+        end
+        give back "cannot read directory: " + rg_walk_failure_message__text
+    end
+
+    to rg_collect_files(options)
+        set rg_collect_files__files to []
+        set rg_collect_files__errors to []
+        set rg_collect_files__roots to rg_option(options, "paths", ["."])
+        if length(rg_collect_files__roots) is 0 then
+            set rg_collect_files__roots to ["."]
+        end
+        set rg_collect_files__global to rg_global_ignore_rules(rg_collect_files__roots, options)
+        for each rg_collect_files__global_error in rg_collect_files__global.errors
+            set rg_collect_files__errors to push(rg_collect_files__errors, rg_collect_files__global_error)
+        end
+        set rg_collect_files__compiled_globs to rg_compile_file_globs(options)
+        set rg_collect_files__queue to []
+        set rg_collect_files__queue_index to 0
+        set rg_collect_files__visited to []
+        for each rg_collect_files__root in rg_collect_files__roots
+            set rg_collect_files__normalized to rg_normalize(rg_collect_files__root)
+            if files.exists(rg_collect_files__normalized) is no then
+                set rg_collect_files__errors to push(rg_collect_files__errors, {path: rg_collect_files__root, message: "no such file or directory"})
+            else if files.exists(rg_collect_files__normalized + "/") is yes then
+                set rg_collect_files__rules to rg_collect_files__global.rules
+                if rg_option(options, "no_ignore", no) is no then
+                    set rg_collect_files__loaded to rg_load_ignore_rules(rg_collect_files__normalized, rg_collect_files__rules, options)
+                    set rg_collect_files__rules to rg_collect_files__loaded.rules
+                    for each rg_collect_files__ignore_error in rg_collect_files__loaded.errors
+                        set rg_collect_files__errors to push(rg_collect_files__errors, rg_collect_files__ignore_error)
+                    end
+                end
+                set rg_collect_files__queue to push(rg_collect_files__queue, {path: rg_collect_files__normalized, depth: 0, rules: rg_collect_files__rules})
+            else
+                if rg_glob_allows_file(rg_collect_files__normalized, options, rg_collect_files__compiled_globs) is yes then
+                    set rg_collect_files__files to push(rg_collect_files__files, rg_collect_files__normalized)
+                end
+            end
+        end
+        while rg_collect_files__queue_index < length(rg_collect_files__queue)
+            set rg_collect_files__frame to rg_collect_files__queue[rg_collect_files__queue_index]
+            set rg_collect_files__queue_index to rg_collect_files__queue_index + 1
+            set rg_collect_files__resolved to to_text(path.resolve(rg_collect_files__frame.path))
+            if contains(rg_collect_files__visited, rg_collect_files__resolved) is no then
+                set rg_collect_files__visited to push(rg_collect_files__visited, rg_collect_files__resolved)
+                set rg_collect_files__listing to nothing
+                try
+                    set rg_collect_files__listing to rg_list_directory(rg_collect_files__frame.path, options)
+                catch rg_collect_files__problem
+                    set rg_collect_files__errors to push(rg_collect_files__errors, {path: rg_collect_files__frame.path, message: rg_walk_failure_message(rg_collect_files__frame, rg_collect_files__problem)})
+                end
+                if rg_collect_files__listing is not nothing then
+                    set rg_collect_files__rules to rg_collect_files__frame.rules
+                    if rg_option(options, "no_ignore", no) is no then
+                        set rg_collect_files__loaded to rg_load_ignore_rules(rg_collect_files__frame.path, rg_collect_files__rules, options)
+                        set rg_collect_files__rules to rg_collect_files__loaded.rules
+                        for each rg_collect_files__ignore_error in rg_collect_files__loaded.errors
+                            set rg_collect_files__errors to push(rg_collect_files__errors, rg_collect_files__ignore_error)
+                        end
+                    end
+                    for each rg_collect_files__name in rg_collect_files__listing
+                        set rg_collect_files__skip to no
+                        if rg_collect_files__name is "." or rg_collect_files__name is ".." then
+                            set rg_collect_files__skip to yes
+                        end
+                        if rg_collect_files__skip is no and rg_hidden_name(rg_collect_files__name) is yes and rg_option(options, "hidden", no) is no then
+                            set rg_collect_files__skip to yes
+                        end
+                        if rg_collect_files__skip is no then
+                            set rg_collect_files__child to rg_normalize(rg_join(rg_collect_files__frame.path, rg_collect_files__name))
+                            set rg_collect_files__is_dir to files.exists(rg_collect_files__child + "/")
+                            if rg_collect_files__is_dir is yes and rg_vcs_name(rg_collect_files__name) is yes and rg_option(options, "no_ignore", no) is no then
+                                set rg_collect_files__skip to yes
+                            end
+                            if rg_collect_files__skip is no and rg_option(options, "no_ignore", no) is no and rg_is_ignored(rg_collect_files__child, rg_collect_files__is_dir, rg_collect_files__rules) is yes then
+                                set rg_collect_files__skip to yes
+                            end
+                            if rg_collect_files__skip is no then
+                                if rg_collect_files__is_dir is yes then
+                                    set rg_collect_files__max_depth to rg_option(options, "max_depth", nothing)
+                                    set rg_collect_files__descend to yes
+                                    if rg_collect_files__max_depth is not nothing and rg_collect_files__frame.depth >= rg_collect_files__max_depth then
+                                        set rg_collect_files__descend to no
+                                    end
+                                    if rg_collect_files__frame.depth >= RG_MAX_WALK_DEPTH then
+                                        set rg_collect_files__errors to push(rg_collect_files__errors, {path: rg_collect_files__child, message: "maximum walk depth reached"})
+                                        set rg_collect_files__descend to no
+                                    end
+                                    if rg_collect_files__descend is yes then
+                                        set rg_collect_files__queue to push(rg_collect_files__queue, {path: rg_collect_files__child, depth: rg_collect_files__frame.depth + 1, rules: rg_collect_files__rules})
+                                    end
+                                else
+                                    if rg_glob_allows_file(rg_collect_files__child, options, rg_collect_files__compiled_globs) is yes then
+                                        set rg_collect_files__files to push(rg_collect_files__files, rg_collect_files__child)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        give back {files: rg_collect_files__files, errors: rg_collect_files__errors}
+    end
+
+    // ---- Worker planning and ordering -----------------------------------
+
+    to rg_worker_count(options)
+        set rg_worker_count__count to rg_option(options, "threads", 1)
+        if is_number(rg_worker_count__count) is no then
+            set rg_worker_count__count to 1
+        end
+        if rg_worker_count__count < 1 then
+            set rg_worker_count__count to 1
+        end
+        if rg_worker_count__count > RG_MAX_WORKERS then
+            set rg_worker_count__count to RG_MAX_WORKERS
+        end
+        give back rg_worker_count__count
+    end
+
+    to rg_worker_pool_create(size)
+        set rg_worker_pool_create__size to size
+        if is_number(rg_worker_pool_create__size) is no then
+            set rg_worker_pool_create__size to 1
+        end
+        if rg_worker_pool_create__size < 1 then
+            set rg_worker_pool_create__size to 1
+        end
+        if rg_worker_pool_create__size > RG_MAX_WORKERS then
+            set rg_worker_pool_create__size to RG_MAX_WORKERS
+        end
+        give back {size: rg_worker_pool_create__size, batches: 0, tasks: 0, completed: 0}
+    end
+
+    to rg_worker_batches(items, size)
+        set rg_worker_batches__size to size
+        if is_number(rg_worker_batches__size) is no or rg_worker_batches__size < 1 then
+            set rg_worker_batches__size to 1
+        end
+        set rg_worker_batches__result to []
+        set rg_worker_batches__index to 0
+        while rg_worker_batches__index < length(items)
+            set rg_worker_batches__end to rg_worker_batches__index + rg_worker_batches__size
+            if rg_worker_batches__end > length(items) then
+                set rg_worker_batches__end to length(items)
+            end
+            set rg_worker_batches__batch to []
+            set rg_worker_batches__item to rg_worker_batches__index
+            while rg_worker_batches__item < rg_worker_batches__end
+                set rg_worker_batches__batch to push(rg_worker_batches__batch, items[rg_worker_batches__item])
+                set rg_worker_batches__item to rg_worker_batches__item + 1
+            end
+            set rg_worker_batches__result to push(rg_worker_batches__result, rg_worker_batches__batch)
+            set rg_worker_batches__index to rg_worker_batches__end
+        end
+        give back rg_worker_batches__result
+    end
+
+    to rg_worker_pool_plan(pool, items)
+        set rg_worker_pool_plan__size to 1
+        if is_record(pool) is yes then
+            set rg_worker_pool_plan__size to rg_option(pool, "size", 1)
+        else if is_number(pool) is yes then
+            set rg_worker_pool_plan__size to pool
+        end
+        give back rg_worker_batches(items, rg_worker_pool_plan__size)
+    end
+
+    to rg_sort_file_results(results, options)
+        if rg_option(options, "sort", "none") is "path" then
+            give back sort(results, "path")
+        end
+        give back results
+    end
+
+    // ---- Context and output assembly ------------------------------------
+
+    to rg_context_rows(result, options)
+        set rg_context_rows__rows to []
+        set rg_context_rows__before to rg_option(options, "context_before", 0)
+        set rg_context_rows__after to rg_option(options, "context_after", 0)
+        set rg_context_rows__lines to result.lines
+        if length(rg_context_rows__lines) is 0 then
+            give back result.matches
+        end
+        set rg_context_rows__wanted to []
+        for each rg_context_rows__match in result.matches
+            set rg_context_rows__start to rg_context_rows__match.line_number - rg_context_rows__before
+            if rg_context_rows__start < 1 then
+                set rg_context_rows__start to 1
+            end
+            set rg_context_rows__finish to rg_context_rows__match.line_number + rg_context_rows__after
+            if rg_context_rows__finish > length(rg_context_rows__lines) then
+                set rg_context_rows__finish to length(rg_context_rows__lines)
+            end
+            set rg_context_rows__line_number to rg_context_rows__start
+            while rg_context_rows__line_number <= rg_context_rows__finish
+                if contains(rg_context_rows__wanted, rg_context_rows__line_number) is no then
+                    set rg_context_rows__wanted to push(rg_context_rows__wanted, rg_context_rows__line_number)
+                end
+                set rg_context_rows__line_number to rg_context_rows__line_number + 1
+            end
+        end
+        set rg_context_rows__wanted to sort(rg_context_rows__wanted)
+        set rg_context_rows__previous to 0
+        for each rg_context_rows__number in rg_context_rows__wanted
+            if rg_context_rows__previous > 0 and rg_context_rows__number > rg_context_rows__previous + 1 then
+                set rg_context_rows__rows to push(rg_context_rows__rows, {kind: "separator", path: result.path, line_number: 0, column: 0, text: "--", is_match: no, offset: 0})
+            end
+            set rg_context_rows__line to rg_context_rows__lines[rg_context_rows__number - 1]
+            set rg_context_rows__is_match to no
+            for each rg_context_rows__match in result.matches
+                if rg_context_rows__match.line_number is rg_context_rows__number then
+                    set rg_context_rows__is_match to yes
+                end
+            end
+            set rg_context_rows__rows to push(rg_context_rows__rows, {kind: "match", path: result.path, line_number: rg_context_rows__number, column: 1, text: rg_context_rows__line.text, is_match: rg_context_rows__is_match, offset: rg_context_rows__line.offset})
+            set rg_context_rows__previous to rg_context_rows__number
+        end
+        give back rg_context_rows__rows
+    end
+
+    to rg_file_rows(result, options)
+        if result.binary is yes and rg_option(options, "binary_mode", "skip") is "report" then
+            give back [{kind: "binary", path: result.path, line_number: 0, column: 0, text: "binary file: " + result.path, is_match: no, offset: 0}]
+        end
+        if rg_option(options, "files_with_matches", no) is yes then
+            if result.match_count > 0 then
+                give back [{kind: "file", path: result.path, line_number: 0, column: 0, text: result.path, is_match: yes, offset: 0}]
+            end
+            give back []
+        end
+        if rg_option(options, "files_without_match", no) is yes then
+            if result.match_count is 0 and result.ok is yes and result.skipped is no then
+                give back [{kind: "file", path: result.path, line_number: 0, column: 0, text: result.path, is_match: yes, offset: 0}]
+            end
+            give back []
+        end
+        if rg_option(options, "count_only", no) is yes then
+            give back [{kind: "count", path: result.path, line_number: 0, column: 0, text: to_text(result.match_count), is_match: result.match_count > 0, offset: 0}]
+        end
+        set rg_file_rows__context to no
+        if rg_option(options, "context_before", 0) > 0 or rg_option(options, "context_after", 0) > 0 then
+            set rg_file_rows__context to yes
+        end
+        if rg_file_rows__context is yes then
+            give back rg_context_rows(result, options)
+        end
+        give back result.matches
+    end
+
+    to rg_render_rows(rows, options)
+        set rg_render_rows__lines to []
+        set rg_render_rows__last_path to ""
+        for each rg_render_rows__row in rows
+            if rg_render_rows__row.kind is "separator" then
+                set rg_render_rows__lines to push(rg_render_rows__lines, "--")
+            else if rg_render_rows__row.kind is "binary" then
+                set rg_render_rows__lines to push(rg_render_rows__lines, rg_render_rows__row.text)
+            else if rg_render_rows__row.kind is "count" then
+                set rg_render_rows__lines to push(rg_render_rows__lines, rg_render_rows__row.path + ":" + rg_render_rows__row.text)
+            else if rg_render_rows__row.kind is "file" then
+                set rg_render_rows__lines to push(rg_render_rows__lines, rg_render_rows__row.path)
+            else
+                set rg_render_rows__prefix to rg_render_rows__row.path
+                if rg_option(options, "heading", no) is yes then
+                    if rg_render_rows__row.path is not rg_render_rows__last_path then
+                        if length(rg_render_rows__lines) > 0 then
+                            set rg_render_rows__lines to push(rg_render_rows__lines, "")
+                        end
+                        set rg_render_rows__lines to push(rg_render_rows__lines, rg_render_rows__row.path)
+                        set rg_render_rows__last_path to rg_render_rows__row.path
+                    end
+                    set rg_render_rows__prefix to ""
+                end
+                set rg_render_rows__separator to ":"
+                if rg_render_rows__row.is_match is no then
+                    set rg_render_rows__separator to "-"
+                end
+                set rg_render_rows__line to rg_render_rows__prefix
+                if rg_render_rows__prefix is not "" then
+                    set rg_render_rows__line to rg_render_rows__line + rg_render_rows__separator
+                end
+                if rg_option(options, "line_number", yes) is yes then
+                    set rg_render_rows__line to rg_render_rows__line + to_text(rg_render_rows__row.line_number) + rg_render_rows__separator
+                end
+                set rg_render_rows__line to rg_render_rows__line + rg_render_rows__row.text
+                set rg_render_rows__lines to push(rg_render_rows__lines, rg_render_rows__line)
+            end
+        end
+        if length(rg_render_rows__lines) is 0 then
+            give back ""
+        end
+        give back text.join(rg_render_rows__lines, "\n") + "\n"
+    end
+
+    to rg_assemble_results(file_results, options)
+        set rg_assemble_results__ordered to rg_sort_file_results(file_results, options)
+        set rg_assemble_results__rows to []
+        set rg_assemble_results__last_path to ""
+        for each rg_assemble_results__result in rg_assemble_results__ordered
+            set rg_assemble_results__rows_for_file to rg_file_rows(rg_assemble_results__result, options)
+            if length(rg_assemble_results__rows_for_file) > 0 then
+                if rg_option(options, "context_before", 0) > 0 or rg_option(options, "context_after", 0) > 0 then
+                    if length(rg_assemble_results__rows) > 0 then
+                        set rg_assemble_results__first to rg_assemble_results__rows_for_file[0]
+                        if rg_assemble_results__first.kind is "match" then
+                            if rg_assemble_results__first.path is not rg_assemble_results__last_path then
+                                set rg_assemble_results__rows to push(rg_assemble_results__rows, {kind: "separator", path: "", line_number: 0, column: 0, text: "--", is_match: no, offset: 0})
+                            end
+                        end
+                    end
+                end
+                for each rg_assemble_results__row in rg_assemble_results__rows_for_file
+                    set rg_assemble_results__rows to push(rg_assemble_results__rows, rg_assemble_results__row)
+                    if rg_assemble_results__row.line_number > 0 then
+                        set rg_assemble_results__last_path to rg_assemble_results__row.path
+                    end
+                end
+            end
+        end
+        give back {rows: rg_assemble_results__rows, output: rg_render_rows(rg_assemble_results__rows, options)}
+    end
+
+    // ---- Search orchestration -------------------------------------------
+
+    to rg_search_stream(options, emit)
+        set rg_search_stream__matcher to rg_compile_matcher(rg_option(options, "pattern", ""), options)
+        if rg_search_stream__matcher.ok is no then
+            give back {ok: no, exit_code: 2, output: "", matches: [], file_results: [], errors: [{path: "pattern", message: "invalid regular expression: " + rg_search_stream__matcher.error}], files: [], binary_files: [], workers: rg_worker_count(options), pool: rg_worker_pool_create(rg_worker_count(options)), streamed: 0, match_count: 0, matcher: rg_search_stream__matcher}
+        end
+        set rg_search_stream__workers to rg_worker_count(options)
+        set rg_search_stream__pool to rg_worker_pool_create(rg_search_stream__workers)
+        set rg_search_stream__collected to rg_collect_files(options)
+        set rg_search_stream__files to rg_search_stream__collected.files
+        if rg_option(options, "sort", "none") is "path" then
+            set rg_search_stream__files to sort(rg_search_stream__files)
+        end
+        set rg_search_stream__errors to rg_search_stream__collected.errors
+        set rg_search_stream__file_results to []
+        set rg_search_stream__matches to []
+        set rg_search_stream__binary_files to []
+        set rg_search_stream__streamed to 0
+        set rg_search_stream__match_count to 0
+        set rg_search_stream__quiet to rg_option(options, "quiet", no)
+        set rg_search_stream__plan to rg_worker_pool_plan(rg_search_stream__pool, rg_search_stream__files)
+        set rg_search_stream__batch_index to 0
+        while rg_search_stream__batch_index < length(rg_search_stream__plan)
+            set rg_search_stream__batch to rg_search_stream__plan[rg_search_stream__batch_index]
+            set rg_search_stream__batch_index to rg_search_stream__batch_index + 1
+            for each rg_search_stream__file in rg_search_stream__batch
+                set rg_search_stream__result to rg_scan_file(rg_search_stream__file, options, rg_search_stream__matcher)
+                set rg_search_stream__file_results to push(rg_search_stream__file_results, rg_search_stream__result)
+                if rg_search_stream__result.ok is no and rg_search_stream__result.skipped is no then
+                    set rg_search_stream__errors to push(rg_search_stream__errors, {path: rg_search_stream__file, message: rg_search_stream__result.decode_error})
+                end
+                if rg_search_stream__result.binary is yes then
+                    set rg_search_stream__binary_files to push(rg_search_stream__binary_files, rg_search_stream__file)
+                end
+                if rg_search_stream__result.match_count > 0 then
+                    set rg_search_stream__match_count to rg_search_stream__match_count + rg_search_stream__result.match_count
+                    for each rg_search_stream__match in rg_search_stream__result.matches
+                        set rg_search_stream__matches to push(rg_search_stream__matches, rg_search_stream__match)
+                    end
+                end
+                if rg_option(options, "sort", "none") is not "path" and emit is not nothing then
+                    set rg_search_stream__single to rg_assemble_results([rg_search_stream__result], options)
+                    if rg_search_stream__single.output is not "" then
+                        emit(rg_search_stream__single.rows)
+                        set rg_search_stream__streamed to rg_search_stream__streamed + length(rg_search_stream__single.rows)
+                    end
+                end
+                if rg_search_stream__quiet is yes and rg_search_stream__match_count > 0 then
+                    set rg_search_stream__batch_index to length(rg_search_stream__plan)
+                    break
+                end
+            end
+        end
+        set rg_search_stream__assembly to rg_assemble_results(rg_search_stream__file_results, options)
+        if emit is not nothing and rg_option(options, "sort", "none") is "path" then
+            if rg_search_stream__assembly.output is not "" then
+                emit(rg_search_stream__assembly.rows)
+                set rg_search_stream__streamed to length(rg_search_stream__assembly.rows)
+            end
+        end
+        set rg_search_stream__exit to 1
+        if rg_search_stream__match_count > 0 then
+            set rg_search_stream__exit to 0
+        end
+        if length(rg_search_stream__errors) > 0 then
+            set rg_search_stream__exit to 2
+        end
+        set rg_search_stream__ok to yes
+        if rg_search_stream__exit is 2 then
+            set rg_search_stream__ok to no
+        end
+        give back {ok: rg_search_stream__ok, exit_code: rg_search_stream__exit, output: rg_search_stream__assembly.output, matches: rg_search_stream__matches, file_results: rg_sort_file_results(rg_search_stream__file_results, options), errors: rg_search_stream__errors, files: rg_search_stream__files, binary_files: rg_search_stream__binary_files, workers: rg_search_stream__workers, pool: rg_search_stream__pool, streamed: rg_search_stream__streamed, match_count: rg_search_stream__match_count, matcher: rg_search_stream__matcher}
+    end
+
+    to rg_search(options)
+        give back rg_search_stream(options, nothing)
+    end
+
+    to rg_tail(values)
+        set rg_tail__result to []
+        set rg_tail__index to 1
+        while rg_tail__index < length(values)
+            set rg_tail__result to push(rg_tail__result, values[rg_tail__index])
+            set rg_tail__index to rg_tail__index + 1
+        end
+        give back rg_tail__result
+    end
+
+    // ---- Command line ---------------------------------------------------
+
+    to rg_default_options()
+        give back {help: no, version: no, pattern: "", pattern_set: no, paths: [], case_mode: "smart", fixed: no, word: no, hidden: no, no_ignore: no, no_ignore_vcs: no, globs: [], max_count: nothing, files_with_matches: no, files_without_match: no, count_only: no, context_before: 0, context_after: 0, line_number: yes, heading: no, sort: "none", threads: 1, binary_mode: "skip", quiet: no, max_depth: nothing, list_directory: nothing, errors: []}
+    end
+
+    to rg_option_value(arguments, index)
+        if index + 1 >= length(arguments) then
+            give back nothing
+        end
+        set rg_option_value__next to arguments[index + 1]
+        if text.starts_with(rg_option_value__next, "-") and rg_is_digit_text(text.slice(rg_option_value__next, 1, length(rg_option_value__next) - 1)) is no then
+            give back nothing
+        end
+        give back rg_option_value__next
+    end
+
+    to rg_apply_uint_option(options, arguments, index, flag, field_name)
+        set rg_apply_uint_option__value to rg_option_value(arguments, index)
+        if rg_apply_uint_option__value is nothing then
+            set options.errors to push(options.errors, flag + " needs a value")
+            give back {options: options, index: index, consumed: no}
+        end
+        set rg_apply_uint_option__number to rg_parse_uint(rg_apply_uint_option__value)
+        if rg_apply_uint_option__number is nothing then
+            set options.errors to push(options.errors, "invalid value for " + flag + ": " + rg_apply_uint_option__value)
+            give back {options: options, index: index, consumed: yes}
+        end
+        if field_name is "context_before" then
+            set options.context_before to rg_apply_uint_option__number
+        else if field_name is "context_after" then
+            set options.context_after to rg_apply_uint_option__number
+        else if field_name is "context_both" then
+            set options.context_before to rg_apply_uint_option__number
+            set options.context_after to rg_apply_uint_option__number
+        else if field_name is "max_count" then
+            set options.max_count to rg_apply_uint_option__number
+        else if field_name is "threads" then
+            set options.threads to rg_apply_uint_option__number
+        else if field_name is "max_depth" then
+            set options.max_depth to rg_apply_uint_option__number
+        end
+        give back {options: options, index: index, consumed: yes}
+    end
+
+    to rg_parse_args(arguments)
+        set rg_parse_args__options to rg_default_options()
+        set rg_parse_args__positionals to []
+        set rg_parse_args__index to 0
+        set rg_parse_args__stop to no
+        while rg_parse_args__index < length(arguments)
+            set rg_parse_args__argument to arguments[rg_parse_args__index]
+            if rg_parse_args__stop is yes then
+                set rg_parse_args__positionals to push(rg_parse_args__positionals, rg_parse_args__argument)
+            else if rg_parse_args__argument is "--" then
+                set rg_parse_args__stop to yes
+            else if rg_parse_args__argument is "--help" or rg_parse_args__argument is "-h" then
+                set rg_parse_args__options.help to yes
+            else if rg_parse_args__argument is "--version" or rg_parse_args__argument is "-V" then
+                set rg_parse_args__options.version to yes
+            else if rg_parse_args__argument is "--hidden" then
+                set rg_parse_args__options.hidden to yes
+            else if rg_parse_args__argument is "--no-hidden" then
+                set rg_parse_args__options.hidden to no
+            else if rg_parse_args__argument is "--no-ignore" then
+                set rg_parse_args__options.no_ignore to yes
+            else if rg_parse_args__argument is "--ignore" then
+                set rg_parse_args__options.no_ignore to no
+            else if rg_parse_args__argument is "--no-ignore-vcs" then
+                set rg_parse_args__options.no_ignore_vcs to yes
+            else if rg_parse_args__argument is "--ignore-vcs" then
+                set rg_parse_args__options.no_ignore_vcs to no
+            else if rg_parse_args__argument is "--ignore-case" or rg_parse_args__argument is "-i" then
+                set rg_parse_args__options.case_mode to "ignore"
+            else if rg_parse_args__argument is "--case-sensitive" or rg_parse_args__argument is "-s" then
+                set rg_parse_args__options.case_mode to "sensitive"
+            else if rg_parse_args__argument is "--smart-case" or rg_parse_args__argument is "-S" then
+                set rg_parse_args__options.case_mode to "smart"
+            else if rg_parse_args__argument is "--fixed-strings" or rg_parse_args__argument is "-F" then
+                set rg_parse_args__options.fixed to yes
+            else if rg_parse_args__argument is "--word-regexp" or rg_parse_args__argument is "-w" then
+                set rg_parse_args__options.word to yes
+            else if rg_parse_args__argument is "--line-number" or rg_parse_args__argument is "-n" then
+                set rg_parse_args__options.line_number to yes
+            else if rg_parse_args__argument is "--no-line-number" or rg_parse_args__argument is "-N" then
+                set rg_parse_args__options.line_number to no
+            else if rg_parse_args__argument is "--heading" then
+                set rg_parse_args__options.heading to yes
+            else if rg_parse_args__argument is "--no-heading" then
+                set rg_parse_args__options.heading to no
+            else if rg_parse_args__argument is "--with-filename" or rg_parse_args__argument is "-H" then
+                set rg_parse_args__options.heading to no
+            else if rg_parse_args__argument is "--files-with-matches" or rg_parse_args__argument is "-l" then
+                set rg_parse_args__options.files_with_matches to yes
+                set rg_parse_args__options.files_without_match to no
+            else if rg_parse_args__argument is "--files-without-match" then
+                set rg_parse_args__options.files_without_match to yes
+                set rg_parse_args__options.files_with_matches to no
+            else if rg_parse_args__argument is "--count" or rg_parse_args__argument is "-c" then
+                set rg_parse_args__options.count_only to yes
+            else if rg_parse_args__argument is "--text" or rg_parse_args__argument is "-a" then
+                set rg_parse_args__options.binary_mode to "text"
+            else if rg_parse_args__argument is "--binary" then
+                set rg_parse_args__options.binary_mode to "report"
+            else if rg_parse_args__argument is "--quiet" or rg_parse_args__argument is "-q" then
+                set rg_parse_args__options.quiet to yes
+            else if rg_parse_args__argument is "--sort" then
+                set rg_parse_args__value to rg_option_value(arguments, rg_parse_args__index)
+                if rg_parse_args__value is nothing then
+                    set rg_parse_args__options.errors to push(rg_parse_args__options.errors, "--sort needs a value")
+                else
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                    set rg_parse_args__options.sort to text.lowercase(rg_parse_args__value)
+                end
+            else if text.starts_with(rg_parse_args__argument, "--sort=") then
+                set rg_parse_args__options.sort to text.lowercase(text.slice(rg_parse_args__argument, 7, length(rg_parse_args__argument) - 7))
+            else if rg_parse_args__argument is "--threads" or rg_parse_args__argument is "-j" then
+                set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "threads")
+                set rg_parse_args__options to rg_parse_args__applied.options
+                if rg_parse_args__applied.consumed is yes then
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                end
+            else if text.starts_with(rg_parse_args__argument, "--threads=") then
+                set rg_parse_args__options.threads to rg_parse_uint(text.slice(rg_parse_args__argument, 10, length(rg_parse_args__argument) - 10))
+            else if rg_parse_args__argument is "--max-count" or rg_parse_args__argument is "-m" then
+                set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "max_count")
+                set rg_parse_args__options to rg_parse_args__applied.options
+                if rg_parse_args__applied.consumed is yes then
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                end
+            else if text.starts_with(rg_parse_args__argument, "--max-count=") then
+                set rg_parse_args__options.max_count to rg_parse_uint(text.slice(rg_parse_args__argument, 12, length(rg_parse_args__argument) - 12))
+            else if rg_parse_args__argument is "--max-depth" then
+                set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "max_depth")
+                set rg_parse_args__options to rg_parse_args__applied.options
+                if rg_parse_args__applied.consumed is yes then
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                end
+            else if text.starts_with(rg_parse_args__argument, "--max-depth=") then
+                set rg_parse_args__options.max_depth to rg_parse_uint(text.slice(rg_parse_args__argument, 12, length(rg_parse_args__argument) - 12))
+            else if rg_parse_args__argument is "--context" or rg_parse_args__argument is "-C" then
+                set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "context_both")
+                set rg_parse_args__options to rg_parse_args__applied.options
+                if rg_parse_args__applied.consumed is yes then
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                end
+            else if rg_parse_args__argument is "--after-context" or rg_parse_args__argument is "-A" then
+                set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "context_after")
+                set rg_parse_args__options to rg_parse_args__applied.options
+                if rg_parse_args__applied.consumed is yes then
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                end
+            else if rg_parse_args__argument is "--before-context" or rg_parse_args__argument is "-B" then
+                set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "context_before")
+                set rg_parse_args__options to rg_parse_args__applied.options
+                if rg_parse_args__applied.consumed is yes then
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                end
+            else if rg_parse_args__argument is "--glob" or rg_parse_args__argument is "-g" then
+                set rg_parse_args__value to rg_option_value(arguments, rg_parse_args__index)
+                if rg_parse_args__value is nothing then
+                    set rg_parse_args__options.errors to push(rg_parse_args__options.errors, "--glob needs a value")
+                else
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                    set rg_parse_args__options.globs to push(rg_parse_args__options.globs, rg_parse_args__value)
+                end
+            else if text.starts_with(rg_parse_args__argument, "--glob=") then
+                set rg_parse_args__options.globs to push(rg_parse_args__options.globs, text.slice(rg_parse_args__argument, 7, length(rg_parse_args__argument) - 7))
+            else if rg_parse_args__argument is "--regexp" or rg_parse_args__argument is "-e" then
+                set rg_parse_args__value to rg_option_value(arguments, rg_parse_args__index)
+                if rg_parse_args__value is nothing then
+                    set rg_parse_args__options.errors to push(rg_parse_args__options.errors, "--regexp needs a value")
+                else
+                    set rg_parse_args__index to rg_parse_args__index + 1
+                    set rg_parse_args__options.pattern to rg_parse_args__value
+                    set rg_parse_args__options.pattern_set to yes
+                end
+            else if rg_parse_args__argument is "--color" or rg_parse_args__argument is "--no-color" or rg_parse_args__argument is "--colors" then
+            else if text.starts_with(rg_parse_args__argument, "-") and rg_parse_args__argument is not "-" then
+                set rg_parse_args__options.errors to push(rg_parse_args__options.errors, "unknown option: " + rg_parse_args__argument)
+            else
+                set rg_parse_args__positionals to push(rg_parse_args__positionals, rg_parse_args__argument)
+            end
+            set rg_parse_args__index to rg_parse_args__index + 1
+        end
+        if rg_parse_args__options.pattern_set is no and length(rg_parse_args__positionals) > 0 then
+            set rg_parse_args__options.pattern to rg_parse_args__positionals[0]
+            set rg_parse_args__options.pattern_set to yes
+            set rg_parse_args__positionals to rg_tail(rg_parse_args__positionals)
+        end
+        if length(rg_parse_args__options.paths) is 0 then
+            set rg_parse_args__options.paths to rg_parse_args__positionals
+        else
+            for each rg_parse_args__extra_path in rg_parse_args__positionals
+                set rg_parse_args__options.paths to push(rg_parse_args__options.paths, rg_parse_args__extra_path)
+            end
+        end
+        if length(rg_parse_args__options.paths) is 0 then
+            set rg_parse_args__options.paths to ["."]
+        end
+        if rg_parse_args__options.help is no and rg_parse_args__options.version is no and rg_parse_args__options.pattern_set is no then
+            set rg_parse_args__options.errors to push(rg_parse_args__options.errors, "a search pattern is required")
+        end
+        give back rg_parse_args__options
+    end
+
+    to rg_help_text()
+        give back RG_APP_NAME + " " + RG_APP_VERSION + " - recursive parallel regex search\n\nUsage:\n  rb run src/app-ripgrep.rbl [options] PATTERN [PATH...]\n\nMatching:\n  -i, --ignore-case      case-insensitive matching\n  -s, --case-sensitive   case-sensitive matching\n  -S, --smart-case       insensitive unless the pattern has uppercase (default)\n  -F, --fixed-strings    treat the pattern as a literal string\n  -w, --word-regexp      match whole words\n  -e, --regexp PATTERN   explicit pattern (repeatable; last wins)\n\nFile selection:\n      --hidden           include hidden files and directories\n      --no-ignore        do not read .gitignore/.ignore/.rgignore\n      --no-ignore-vcs    ignore .gitignore (keep .ignore and .rgignore)\n  -g, --glob GLOB        include or exclude files (prefix ! to exclude)\n      --max-depth N      maximum directory depth\n\nOutput:\n  -m, --max-count N      stop each file after N matching lines\n  -l, --files-with-matches\n      --files-without-match\n  -c, --count            print a per-file match count\n  -A, --after-context N  trailing context lines\n  -B, --before-context N leading context lines\n  -C, --context N        both context sizes\n  -n, --no-line-number   toggle line numbers\n      --heading          group matches by file\n      --sort path        deterministic path ordering\n  -j, --threads N        bounded worker count (1-256)\n  -q, --quiet            stop at the first match\n\nBinary files:\n      --binary           report binary files instead of searching them\n  -a, --text             search binary files as text\n\nOther:\n  -h, --help             show this help\n  -V, --version          show the version\n\nRegex matching uses smart case, CRLF is treated as a single line boundary, and\n.gitignore files are honoured recursively. The runtime has no public byte-read\nbuiltin, so invalid UTF-8 files are classified as binary; see\ndocs/ledger/app-ripgrep.md for the core limitation.\n"
+    end
+
+    to rg_error_records(errors)
+        set rg_error_records__result to []
+        for each rg_error_records__error in errors
+            set rg_error_records__result to push(rg_error_records__result, {path: "", message: rg_error_records__error})
+        end
+        give back rg_error_records__result
+    end
+
+    to rg_run_command(arguments)
+        set rg_run_command__options to rg_parse_args(arguments)
+        if rg_run_command__options.help is yes then
+            give back {ok: yes, output: rg_help_text(), errors: [], results: [], file_results: [], matches: [], options: rg_run_command__options, exit_code: 0, help: yes, version: no, files: [], binary_files: [], streamed: 0, workers: 0, match_count: 0}
+        end
+        if rg_run_command__options.version is yes then
+            give back {ok: yes, output: RG_APP_NAME + " " + RG_APP_VERSION, errors: [], results: [], file_results: [], matches: [], options: rg_run_command__options, exit_code: 0, help: no, version: yes, files: [], binary_files: [], streamed: 0, workers: 0, match_count: 0}
+        end
+        if length(rg_run_command__options.errors) > 0 then
+            give back {ok: no, output: "", errors: rg_error_records(rg_run_command__options.errors), results: [], file_results: [], matches: [], options: rg_run_command__options, exit_code: 2, help: no, version: no, files: [], binary_files: [], streamed: 0, workers: 0, match_count: 0}
+        end
+        set rg_run_command__search to rg_search(rg_run_command__options)
+        give back {ok: rg_run_command__search.ok, output: rg_run_command__search.output, errors: rg_run_command__search.errors, results: rg_run_command__search.matches, file_results: rg_run_command__search.file_results, matches: rg_run_command__search.matches, options: rg_run_command__options, exit_code: rg_run_command__search.exit_code, help: no, version: no, files: rg_run_command__search.files, binary_files: rg_run_command__search.binary_files, streamed: rg_run_command__search.streamed, workers: rg_run_command__search.workers, match_count: rg_run_command__search.match_count}
+    end
+
+    to main(arguments)
+        set rg_main__result to rg_run_command(arguments)
+        if rg_main__result.output is not "" then
+            print(rg_main__result.output)
+        end
+        for each rg_main__error in rg_main__result.errors
+            console.error(RG_APP_NAME + ": " + rg_main__error.path + ": " + rg_main__error.message)
+        end
+        give back rg_main__result
+    end
+
+    export all
+end

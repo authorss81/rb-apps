@@ -1,0 +1,4 @@
+Alpha first
+beta second
+ALPHA third
+gamma target

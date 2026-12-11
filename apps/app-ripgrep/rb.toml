@@ -1,0 +1,4 @@
+[package]
+name = "app-ripgrep"
+version = "0.1.0"
+description = "Recursive parallel regex search with gitignore filtering, smart-case matching, context lines and binary handling"

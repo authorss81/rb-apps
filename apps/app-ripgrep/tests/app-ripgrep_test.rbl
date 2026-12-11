@@ -1,0 +1,278 @@
+test "ripgrep args: smart-case, threads, globs and help parse without errors"
+    import ripgrep_core
+    set options to ripgrep_core.rg_parse_args(["--ignore-case", "--threads", "2", "--glob", "*.txt", "Alpha", "tests/fixtures/tree"])
+    expect options.case_mode to be "ignore"
+    expect options.threads to be 2
+    expect options.pattern to be "Alpha"
+    expect options.pattern_set to be yes
+    expect options.paths[0] to be "tests/fixtures/tree"
+    expect options.globs[0] to be "*.txt"
+    expect length(options.errors) to be 0
+    set help to ripgrep_core.rg_run_command(["--help"])
+    expect help.ok to be yes
+    expect help.exit_code to be 0
+    expect text.contains(help.output, "Usage:") to be yes
+    set version to ripgrep_core.rg_run_command(["--version"])
+    expect text.contains(version.output, "app-ripgrep") to be yes
+end
+test "ripgrep smart case: lowercase patterns ignore case and uppercase patterns do not"
+    import ripgrep_core
+    set insensitive to ripgrep_core.rg_run_command(["--sort", "path", "alpha", "tests/fixtures/tree/a.txt"])
+    expect insensitive.match_count to be 2
+    expect insensitive.matches[0].line_number to be 1
+    expect insensitive.matches[1].line_number to be 3
+    set sensitive to ripgrep_core.rg_run_command(["--sort", "path", "Alpha", "tests/fixtures/tree/a.txt"])
+    expect sensitive.match_count to be 1
+    expect sensitive.matches[0].line_number to be 1
+    set forced to ripgrep_core.rg_run_command(["--sort", "path", "--ignore-case", "GAMMA", "tests/fixtures/tree/a.txt"])
+    expect forced.match_count to be 1
+    expect forced.matches[0].text to be "gamma target"
+end
+test "ripgrep gitignore: nested rules, negations, hidden files and no-ignore overrides"
+    import ripgrep_core
+    set base to ripgrep_core.rg_run_command(["--sort", "path", "target", "tests/fixtures/tree"])
+    expect base.ok to be yes
+    set paths to []
+    for each match in base.matches
+        set paths to push(paths, match.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/sub/nested.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/sub/keep.tmp") to be yes
+    expect contains(paths, "tests/fixtures/tree/ignored.log") to be no
+    expect contains(paths, "tests/fixtures/tree/build/out.txt") to be no
+    expect contains(paths, "tests/fixtures/tree/sub/drop.tmp") to be no
+    expect contains(paths, "tests/fixtures/tree/hidden/.secret.txt") to be no
+    expect base.match_count to be 4
+    set hidden to ripgrep_core.rg_run_command(["--sort", "path", "--hidden", "target", "tests/fixtures/tree"])
+    set hidden_paths to []
+    for each match in hidden.matches
+        set hidden_paths to push(hidden_paths, match.path)
+    end
+    expect contains(hidden_paths, "tests/fixtures/tree/hidden/.secret.txt") to be yes
+    set open to ripgrep_core.rg_run_command(["--sort", "path", "--no-ignore", "target", "tests/fixtures/tree"])
+    set open_paths to []
+    for each match in open.matches
+        set open_paths to push(open_paths, match.path)
+    end
+    expect contains(open_paths, "tests/fixtures/tree/ignored.log") to be yes
+    expect contains(open_paths, "tests/fixtures/tree/build/out.txt") to be yes
+    expect contains(open_paths, "tests/fixtures/tree/sub/drop.tmp") to be yes
+end
+test "ripgrep glob include: only selected file names are searched"
+    import ripgrep_core
+    set result to ripgrep_core.rg_run_command(["--sort", "path", "--glob", "*.txt", "target", "tests/fixtures/tree"])
+    expect result.match_count to be 3
+    set paths to []
+    for each match in result.matches
+        set paths to push(paths, match.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/sub/nested.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/sub/keep.tmp") to be no
+end
+test "ripgrep CRLF: carriage returns are stripped from logical lines"
+    import ripgrep_core
+    set crlf_path to "tests/fixtures/.rg_crlf.txt"
+    files.write(crlf_path, "first line\r\ntarget here\r\nlast line\r\n")
+    set result to ripgrep_core.rg_run_command(["--sort", "path", "target", crlf_path])
+    expect result.match_count to be 1
+    expect result.matches[0].line_number to be 2
+    expect result.matches[0].text to be "target here"
+    expect result.matches[0].crlf to be yes
+    expect text.contains(result.output, ":2:target here\n") to be yes
+    files.delete(crlf_path)
+end
+test "ripgrep binary: NUL files are skipped by default, reported with --binary and searched with --text"
+    import ripgrep_core
+    set binary_path to "tests/fixtures/.rg_binary.bin"
+    bytes.write(binary_path, [65, 66, 0, 67, 10, 116, 97, 114, 103, 101, 116, 10])
+    set skipped to ripgrep_core.rg_run_command(["target", binary_path])
+    expect skipped.match_count to be 0
+    expect length(skipped.binary_files) to be 1
+    expect skipped.output to be ""
+    expect skipped.ok to be yes
+    set reported to ripgrep_core.rg_run_command(["--binary", "target", binary_path])
+    expect reported.match_count to be 0
+    expect length(reported.binary_files) to be 1
+    expect text.contains(reported.output, "binary file:") to be yes
+    expect text.contains(reported.output, binary_path) to be yes
+    set searched to ripgrep_core.rg_run_command(["--text", "target", binary_path])
+    expect searched.match_count to be 1
+    expect searched.matches[0].line_number to be 2
+    expect searched.matches[0].text to be "target"
+    files.delete(binary_path)
+end
+test "ripgrep invalid UTF-8: classified as binary and reported without aborting"
+    import ripgrep_core
+    set bad_path to "tests/fixtures/.rg_invalid_utf8.bin"
+    bytes.write(bad_path, [255, 254, 10, 116, 97, 114, 103, 101, 116, 10])
+    set skipped to ripgrep_core.rg_run_command(["target", bad_path])
+    expect skipped.match_count to be 0
+    expect length(skipped.binary_files) to be 1
+    expect skipped.ok to be yes
+    set reported to ripgrep_core.rg_run_command(["--binary", "target", bad_path])
+    expect length(reported.binary_files) to be 1
+    expect text.contains(reported.output, "binary file:") to be yes
+    set forced to ripgrep_core.rg_run_command(["--text", "target", bad_path])
+    expect forced.ok to be no
+    expect length(forced.errors) > 0 to be yes
+    expect text.contains(forced.errors[0].message, "UTF-8") to be yes
+    files.delete(bad_path)
+end
+test "ripgrep max-count: each file stops after the requested matching lines"
+    import ripgrep_core
+    set path to "tests/fixtures/.rg_max_count.txt"
+    files.write(path, "target one\ntarget two\ntarget three\ntarget four\n")
+    set result to ripgrep_core.rg_run_command(["--max-count", "2", "target", path])
+    expect result.match_count to be 2
+    expect length(result.matches) to be 2
+    expect result.matches[0].line_number to be 1
+    expect result.matches[1].line_number to be 2
+    expect result.file_results[0].lines_scanned to be 2
+    expect result.file_results[0].truncated to be no
+    set unlimited to ripgrep_core.rg_run_command(["target", path])
+    expect unlimited.match_count to be 4
+    expect unlimited.file_results[0].lines_scanned to be 4
+    files.delete(path)
+end
+test "ripgrep files-with-matches: scan short-circuits after the first matching line"
+    import ripgrep_core
+    set result to ripgrep_core.rg_run_command(["--files-with-matches", "--sort", "path", "target", "tests/fixtures/tree"])
+    expect result.ok to be yes
+    expect length(result.file_results) to be 3
+    for each file_result in result.file_results
+        expect file_result.lines_scanned to be 1
+    end
+    set lines to text.split(text.trim(result.output), "\n")
+    expect length(lines) to be 3
+    expect lines[0] to be "tests/fixtures/tree/a.txt"
+    expect lines[1] to be "tests/fixtures/tree/sub/keep.tmp"
+    expect lines[2] to be "tests/fixtures/tree/sub/nested.txt"
+end
+test "ripgrep count and files-without-match output short forms"
+    import ripgrep_core
+    set counted to ripgrep_core.rg_run_command(["--count", "--sort", "path", "target", "tests/fixtures/tree"])
+    expect text.contains(counted.output, "tests/fixtures/tree/a.txt:1") to be yes
+    expect text.contains(counted.output, "tests/fixtures/tree/sub/nested.txt:2") to be yes
+    set without to ripgrep_core.rg_run_command(["--files-without-match", "--sort", "path", "target", "tests/fixtures/tree"])
+    expect text.contains(without.output, "a.txt") to be no
+    expect text.contains(without.output, "nested.txt") to be no
+end
+test "ripgrep context: before and after rows merge and separated groups use a separator"
+    import ripgrep_core
+    set path to "tests/fixtures/.rg_context.txt"
+    files.write(path, "zero\none target\ntwo\nthree\nfour\nfive\nsix target\nseven\n")
+    set merged to ripgrep_core.rg_run_command(["-A", "1", "-B", "1", "target", path])
+    expect merged.match_count to be 2
+    expect text.contains(merged.output, ":2:one target") to be yes
+    expect text.contains(merged.output, "-1-zero") to be yes
+    expect text.contains(merged.output, "-3-two") to be yes
+    expect text.contains(merged.output, "-6-five") to be yes
+    expect text.contains(merged.output, "-7-six target") to be no
+    set separated to ripgrep_core.rg_run_command(["-C", "1", "target", path])
+    expect text.contains(separated.output, "--") to be yes
+    set heading to ripgrep_core.rg_run_command(["--heading", "target", path])
+    expect text.contains(heading.output, path + "\n") to be yes
+    files.delete(path)
+end
+test "ripgrep sort: output is byte-identical across worker counts"
+    import ripgrep_core
+    set first to ripgrep_core.rg_run_command(["--sort", "path", "--threads", "1", "target", "tests/fixtures/tree"])
+    expect first.match_count > 0 to be yes
+    for each count in ["2", "4", "8", "32"]
+        set result to ripgrep_core.rg_run_command(["--sort", "path", "--threads", count, "target", "tests/fixtures/tree"])
+        expect result.output to be first.output
+        expect result.workers to be to_number(count)
+        expect result.match_count to be first.match_count
+    end
+end
+test "ripgrep worker pool: sizes clamp and batches are stable"
+    import ripgrep_core
+    expect ripgrep_core.rg_worker_count({threads: 0}) to be 1
+    expect ripgrep_core.rg_worker_count({threads: 3}) to be 3
+    expect ripgrep_core.rg_worker_count({threads: 999}) to be 256
+    expect ripgrep_core.rg_worker_pool_create(0).size to be 1
+    expect ripgrep_core.rg_worker_pool_create(999).size to be 256
+    set batches to ripgrep_core.rg_worker_pool_plan(ripgrep_core.rg_worker_pool_create(3), ["a", "b", "c", "d", "e", "f", "g"])
+    expect length(batches) to be 3
+    expect batches[0] to be ["a", "b", "c"]
+    expect batches[1] to be ["d", "e", "f"]
+    expect batches[2] to be ["g"]
+end
+test "ripgrep scanners: line splitting, binary detection and matcher compilation"
+    import ripgrep_core
+    set lines to ripgrep_core.rg_split_lines("a\r\nb\r\n")
+    expect length(lines) to be 2
+    expect lines[0].text to be "a"
+    expect lines[1].text to be "b"
+    expect lines[1].crlf to be yes
+    expect ripgrep_core.rg_binary_check("plain text").binary to be no
+    expect ripgrep_core.rg_binary_check("a" + bytes.text([0]) + "b").binary to be yes
+    set smart to ripgrep_core.rg_compile_matcher("alpha", ripgrep_core.rg_default_options())
+    expect smart.ok to be yes
+    expect smart.sensitive to be no
+    set sensitive to ripgrep_core.rg_compile_matcher("Alpha", ripgrep_core.rg_default_options())
+    expect sensitive.sensitive to be yes
+    set fixed to ripgrep_core.rg_compile_matcher("a.b", {case_mode: "sensitive", fixed: yes})
+    expect fixed.ok to be yes
+    expect ripgrep_core.rg_line_has_match("a.b", fixed) to be yes
+    expect ripgrep_core.rg_line_has_match("axb", fixed) to be no
+    set invalid to ripgrep_core.rg_compile_matcher("(", ripgrep_core.rg_default_options())
+    expect invalid.ok to be no
+end
+test "ripgrep unreadable directories: error is isolated and sibling matches survive"
+    import ripgrep_core
+    set state to {calls: 0}
+    set lister to to(directory)
+        if text.ends_with(directory, "/sub") then
+            give back path.list("tests/fixtures/__rg_missing_directory__")
+        end
+        give back path.list(directory)
+    end
+    set options to ripgrep_core.rg_default_options()
+    set options.pattern to "target"
+    set options.paths to ["tests/fixtures/tree"]
+    set options.sort to "path"
+    set options.list_directory to lister
+    set result to ripgrep_core.rg_search(options)
+    expect length(result.errors) > 0 to be yes
+    expect text.contains(result.errors[0].message, "directory") to be yes
+    expect result.exit_code to be 2
+    set paths to []
+    for each match in result.matches
+        set paths to push(paths, match.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+end
+test "ripgrep ignore parsing: anchored, directory-only and negation rules"
+    import ripgrep_core
+    set rules to ripgrep_core.rg_parse_ignore("*.log\n/build/\n!keep.log\nnotes.txt\n", "tests/fixtures/tree")
+    expect length(rules) to be 4
+    expect ripgrep_core.rg_is_ignored("tests/fixtures/tree/a.log", no, rules) to be yes
+    expect ripgrep_core.rg_is_ignored("tests/fixtures/tree/sub/a.log", no, rules) to be yes
+    expect ripgrep_core.rg_is_ignored("tests/fixtures/tree/keep.log", no, rules) to be no
+    expect ripgrep_core.rg_is_ignored("tests/fixtures/tree/build/out.txt", no, rules) to be yes
+    expect ripgrep_core.rg_is_ignored("tests/fixtures/tree/notes.txt", no, rules) to be yes
+    set anchored to ripgrep_core.rg_parse_ignore("/root.txt\n", "tests/fixtures/tree")
+    expect ripgrep_core.rg_is_ignored("tests/fixtures/tree/root.txt", no, anchored) to be yes
+    expect ripgrep_core.rg_is_ignored("tests/fixtures/tree/sub/root.txt", no, anchored) to be no
+end
+test "ripgrep output: sorted rows order files by path then line number"
+    import ripgrep_core
+    set result to ripgrep_core.rg_run_command(["--sort", "path", "target", "tests/fixtures/tree"])
+    set lines to text.split(text.trim(result.output), "\n")
+    expect length(lines) > 1 to be yes
+    set previous_path to ""
+    set previous_line to 0
+    for each line in lines
+        set pieces to text.split(line, ":")
+        set line_path to pieces[0]
+        set line_number to to_number(pieces[1])
+        if line_path is previous_path then
+            expect line_number > previous_line to be yes
+        end
+        set previous_path to line_path
+        set previous_line to line_number
+    end
+end

@@ -1,0 +1,2 @@
+import ripgrep_core
+ripgrep_core.main(sys.argv())
