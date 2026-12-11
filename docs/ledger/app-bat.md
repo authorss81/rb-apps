@@ -13,6 +13,8 @@ edited by this slice.
 | BAT-005 | [BLOCKED_BY_CORE] | app-bat / CLI exit status | Redblue exposes no process-exit or status-code API. | `bat_main` prints diagnostics and returns a result; the entry point raises a runtime error when the result is a failure so the process exits non-zero. |
 | BAT-006 | [BLOCKED_BY_CORE] | app-bat / stdlib files and text | Binary signatures containing non-ASCII bytes (PNG, gzip, JPEG, xz, 7z, Mach-O, Java class, OLE) cannot be represented as Redblue text or tested with raw byte fixtures, because `files.read` rejects invalid UTF-8 and text literals encode high bytes as UTF-8. | Match only ASCII-safe signatures and hardened ASCII prefixes (`BMP` with validated reserved/DIB fields, `BZh` with a 1-9 block-size digit, `Rar!` with its control-byte marker); treat the remaining formats as unsupported rather than accepting false positives from UTF-8 lookalikes. |
 
+| BAT-007 | [BLOCKED_BY_CORE] | app-bat / runtime limits | The default Redblue step budget (32,000,000 instructions) is reached before a 200 MiB stdin stream finishes, because every input line costs interpreter steps even on the plain fast path. There is no in-language API to raise the budget. | Render stdin line by line with a plain fast path that avoids sanitising, highlighting, and binary rescanning when the line is safe; operators running multi-hundred-megabyte streams set `REDBLUE_MAX_STEPS` (for example `REDBLUE_MAX_STEPS=300000000`). Measured peak RSS for a 200 MiB pipe is about 20 MiB. |
+
 Slice hardening did not require additional core features. The tokenizers, LCS
 diff, app-git JSONL reader, colour profiles, ANSI fallbacks, line-range parser,
 binary classifier, sanitizer, renderer, pager, and CLI parser all use existing

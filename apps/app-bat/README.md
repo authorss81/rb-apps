@@ -17,7 +17,8 @@ apps/app-bat/
   README.md
   rb.toml
   redblue.manifest
-  src/app-bat.rb                    entry point
+  src/app-bat.rbl                   canonical entry point
+  src/app-bat.rb                    legacy-compatible entry point
   src/modules/app_bat_core.rb       detection, highlighting, diff, renderer, CLI
   modules/                          symlink used by imports from the app root
   tests/app-bat_test.rb             deterministic unit and integration tests
@@ -68,7 +69,7 @@ cat FILE | rb run src/app-bat.rb -
 | `--git`, `--no-git` | Enable or disable the change gutter. |
 | `--diff-base FILE` | Compare against an explicit text baseline. |
 | `--binary MODE` | `summary` (default), `refuse`, or `text`. |
-| `--force-text` | Display files that look binary. |
+| `--force-text`, `--force` | Display files that look binary. |
 | `--max-bytes N` | Refuse files larger than `N` bytes (default 67108864). |
 | `--tty`, `--no-tty` | Override terminal detection. |
 | `--list-languages` | Print supported languages. |
@@ -99,19 +100,25 @@ cat FILE | rb run src/app-bat.rb -
   characters, or common magic headers (PDF, GIF, ELF, ZIP, BMP, TIFF, WebP,
   SQLite, bzip2, RAR) are summarised instead of dumped. Use `--force-text` to
   override. Invalid UTF-8 is reported, not rendered.
-- **Bounded memory.** Redblue has no stat or streaming API, so input is read
-  before its size is checked; files above `--max-bytes` are then refused.
-  Baselines from `.app-git-*` and `--diff-base` use the same byte cap before
-  parsing. Exact diffs are skipped above line/cell caps and replaced with a safe
-  fallback gutter.
+- **Bounded memory.** Standard input is rendered line by line through the
+  runtime's line reader, so a 200 MiB pipe is not buffered as one string and
+  peak memory stays flat. Because the line reader cannot distinguish a final
+  blank line from end-of-file, trailing blank lines are dropped. File arguments
+  still use the whole-file reader and are refused above `--max-bytes`; baselines
+  from `.app-git-*` and `--diff-base` use the same byte cap before parsing.
+  Exact diffs are skipped above line/cell caps and replaced with a safe fallback
+  gutter. The runtime's default step budget is 32 million instructions; very
+  large streams need `REDBLUE_MAX_STEPS` raised (see the ledger).
 - **Terminal behaviour.** Colour and paging default to the terminal state:
   piped output is plain and unpaged, a terminal gets numbers, gutter, header,
   and a `-- more --` pager. `--tty`/`--no-tty` and `--color`/`--paging` override
   this; a bare `--paging` selects `always`. The separated form only consumes a
   value when it is `auto`, `always`, or `never`; a path-like value is kept as an
   input file, while any other separated value is rejected as a paging typo. Use
-  `--paging=MODE` when the value is attached. `NO_COLOR` disables auto colour,
-  `FORCE_COLOR` restores it, and `TERM=dumb` disables auto colour unless forced.
+  `--paging=MODE` when the value is attached. `NO_COLOR` disables ANSI styling
+  in every colour mode while keeping line numbers, headers, and gutter marks;
+  `FORCE_COLOR` restores automatic colour when `NO_COLOR` is absent, and
+  `TERM=dumb` disables auto colour unless forced.
   Output is sanitised so control characters cannot alter the display.
 
 ## Testing

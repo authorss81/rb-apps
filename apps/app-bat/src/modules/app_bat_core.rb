@@ -16,6 +16,9 @@ module AppBat
     constant MAX_TABS to 16
     constant DEFAULT_ROWS to 24
     constant DEFAULT_MAX_BYTES to 67108864
+    constant STREAM_PROBE_BYTES to 65536
+    constant STREAM_CHUNK to 900000
+    constant STREAM_EOF_BLANKS to 8
     constant MAX_RANGE to 9007199254740991
     constant MAX_DIGITS to 16
     constant MAX_DIFF_LINES to 2000
@@ -523,6 +526,9 @@ module AppBat
     to bat_color_profile(mode, env, tty)
         set cp_mode to text.lowercase(text.trim(bat_text(mode)))
         if cp_mode is "never" then
+            give back "none"
+        end
+        if env.no_color is not "" and env.no_color is not "0" then
             give back "none"
         end
         if cp_mode is "16" then
@@ -2491,6 +2497,265 @@ module AppBat
         give back {ok: yes, path: file_path, content: li_clean, lines: bat_split_lines(li_clean), size: li_check.size, binary: li_check.binary, too_large: no, message: ""}
     end
 
+    // ---- Incremental stdin rendering ----------------------------------------
+
+    to bat_stream_strip_cr(value)
+        set sc_text to bat_text(value)
+        if text.ends_with(sc_text, "\r") then
+            give back text.slice(sc_text, 0, length(sc_text) - 1)
+        end
+        give back sc_text
+    end
+
+    to bat_stream_new(options, language, theme, profile)
+        give back {options: options, language: language, theme: theme, profile: profile, detected: no, number: 0, number_width: 3, highlight: bat_initial_highlight_state(), selected: 0, phase: "probe", probe_lines: [], probe_text: "", probe_bytes: 0, bytes: 0, binary: no, summary: ""}
+    end
+
+    to bat_stream_render_line(state, raw_line)
+        set sr_line to bat_stream_strip_cr(raw_line)
+        set sr_number to state.number + 1
+        set state.number to sr_number
+        set sr_width to length(to_text(sr_number))
+        if sr_width < 3 then
+            set sr_width to 3
+        end
+        set state.number_width to sr_width
+        set state.bytes to state.bytes + bat_byte_size(sr_line) + 1
+        if state.detected is no then
+            if state.language is nothing then
+                if state.options.language is not nothing then
+                    set state.language to bat_language_by_name(state.options.language)
+                else
+                    set sr_detected to bat_language_for_path("-", sr_line)
+                    if sr_detected is not nothing then
+                        if sr_detected.name is "Plain Text" then
+                            set sr_detected to nothing
+                        end
+                    end
+                    set state.language to sr_detected
+                end
+            end
+            set state.detected to yes
+        end
+        set sr_expanded to bat_expand_tabs(bat_sanitize(sr_line), state.options.tabs)
+        set sr_highlighted to bat_highlight_line(sr_expanded, state.language, state.highlight)
+        set state.highlight to sr_highlighted.state
+        if bat_in_ranges(sr_number, state.options.ranges) is no then
+            give back {emit: no, text: "", state: state}
+        end
+        set state.selected to state.selected + 1
+        set sr_prefix to ""
+        if state.options.style_changes is yes or state.options.style_number is yes then
+            set sr_prefix to bat_prefix(sr_number, state.options, "same", 0, state.number_width, state.theme, state.profile)
+        end
+        set sr_body to bat_render_tokens(sr_highlighted.tokens, state.theme, state.profile)
+        if bat_contains(state.options.highlight_lines, sr_number) is yes and state.profile is not "none" then
+            set sr_body to "\u001b[7m" + sr_body + RESET
+        end
+        give back {emit: yes, text: sr_prefix + sr_body, state: state}
+    end
+
+    to bat_stream_flush_probe(state)
+        set fp_texts to []
+        for each fp_line in state.probe_lines
+            set fp_result to bat_stream_render_line(state, fp_line)
+            if fp_result.emit is yes then
+                append("fp_texts", fp_result.text)
+            end
+            set state to fp_result.state
+        end
+        set state.probe_lines to []
+        set state.probe_text to ""
+        set state.phase to "stream"
+        give back {emit: length(fp_texts) > 0, texts: fp_texts, state: state}
+    end
+
+    to bat_stream_binary(state, raw_line)
+        set sb_size to state.bytes + bat_byte_size(bat_stream_strip_cr(raw_line)) + 1
+        set sb_check to bat_binary_check(raw_line)
+        set sb_kind to sb_check.reason
+        if sb_kind is "" then
+            set sb_kind to "binary data"
+        end
+        set state.binary to yes
+        set state.summary to "Binary file <stdin> (" + to_text(sb_size) + " bytes, " + sb_kind + ") not shown; use --force to display it"
+        set state.phase to "done"
+        give back state
+    end
+
+    to bat_stream_fast_text(state, raw_line)
+        if state.profile is not "none" then
+            give back no
+        end
+        if state.options.style_number is yes or state.options.style_changes is yes then
+            give back no
+        end
+        if length(state.options.ranges) > 0 or length(state.options.highlight_lines) > 0 then
+            give back no
+        end
+        if state.language is not nothing then
+            if state.language.name is not "Plain Text" then
+                give back no
+            end
+        end
+        if text.contains(raw_line, "\t") then
+            give back no
+        end
+        if text.contains(raw_line, NUL) then
+            give back no
+        end
+        if regex_is_match(raw_line, "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]") is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to bat_stream_feed(state, raw_line)
+        if state.phase is "done" then
+            give back {emit: no, texts: [], state: state}
+        end
+        if state.phase is "probe" then
+            if state.options.force_text is no then
+                set pp_check to bat_binary_check(raw_line)
+                if pp_check.binary is yes then
+                    set state to bat_stream_binary(state, raw_line)
+                    give back {emit: no, texts: [], state: state}
+                end
+            end
+            set state.probe_lines to push(state.probe_lines, bat_stream_strip_cr(raw_line))
+            set state.probe_text to state.probe_text + bat_stream_strip_cr(raw_line) + "\n"
+            set state.probe_bytes to state.probe_bytes + bat_byte_size(raw_line) + 1
+            if state.probe_bytes >= STREAM_PROBE_BYTES then
+                give back bat_stream_flush_probe(state)
+            end
+            give back {emit: no, texts: [], state: state}
+        end
+        set ff_line to bat_stream_strip_cr(raw_line)
+        if state.detected is yes and bat_stream_fast_text(state, ff_line) is yes then
+            set state.number to state.number + 1
+            set state.bytes to state.bytes + bat_byte_size(ff_line) + 1
+            give back {emit: yes, texts: [ff_line], state: state}
+        end
+        if state.options.force_text is no then
+            set ff_check to bat_binary_check(raw_line)
+            if ff_check.binary is yes then
+                set state to bat_stream_binary(state, raw_line)
+                give back {emit: no, texts: [], state: state}
+            end
+        end
+        set ff_result to bat_stream_render_line(state, raw_line)
+        set ff_texts to []
+        if ff_result.emit is yes then
+            append("ff_texts", ff_result.text)
+        end
+        give back {emit: ff_result.emit, texts: ff_texts, state: ff_result.state}
+    end
+
+    to bat_stream_finish(state)
+        if state.binary is yes or state.phase is "done" then
+            give back {emit: no, texts: [], state: state}
+        end
+        if state.phase is "probe" then
+            give back bat_stream_flush_probe(state)
+        end
+        give back {emit: no, texts: [], state: state}
+    end
+
+    to bat_stream_stdin(options, theme, profile, first_output)
+        set si_state to bat_stream_new(options, nothing, theme, profile)
+        set si_had_error to no
+        if options.style_header is yes then
+            if first_output is no then
+                console.log("")
+            end
+            if profile is "none" then
+                console.log("File: -")
+            else
+                console.log(bat_ansi(bat_theme_style(theme, "accent"), profile) + "File: -" + RESET)
+            end
+        else if first_output is no then
+            console.log("")
+        end
+        set si_blank_run to 0
+        set si_done to no
+        set si_outer to yes
+        while si_outer is yes
+            set si_inner to 0
+            while si_inner < STREAM_CHUNK and si_done is no
+                set si_read_ok to yes
+                set si_raw to ""
+                try
+                    set si_raw to input()
+                catch error
+                    set si_read_ok to no
+                end
+                if si_read_ok is no then
+                    set si_done to yes
+                    if si_blank_run >= STREAM_EOF_BLANKS then
+                        set si_had_error to no
+                    else
+                        set si_had_error to yes
+                    end
+                else if si_raw is "" then
+                    set si_blank_run to si_blank_run + 1
+                    if si_blank_run >= STREAM_EOF_BLANKS then
+                        set si_done to yes
+                    end
+                else
+                    set si_flush to 0
+                    while si_flush < si_blank_run
+                        set si_fed to bat_stream_feed(si_state, "")
+                        set si_state to si_fed.state
+                        if si_state.binary is yes then
+                            console.error(bat_sanitize(si_state.summary))
+                            if options.binary is "refuse" then
+                                set si_had_error to yes
+                            end
+                            set si_done to yes
+                            set si_flush to si_blank_run
+                        else
+                            for each si_blank_text in si_fed.texts
+                                console.log(si_blank_text)
+                            end
+                            set si_flush to si_flush + 1
+                        end
+                    end
+                    set si_blank_run to 0
+                    if si_done is no then
+                        set si_fed to bat_stream_feed(si_state, si_raw)
+                        set si_state to si_fed.state
+                        if si_state.binary is yes then
+                            console.error(bat_sanitize(si_state.summary))
+                            if options.binary is "refuse" then
+                                set si_had_error to yes
+                            end
+                            set si_done to yes
+                        else
+                            for each si_text in si_fed.texts
+                                console.log(si_text)
+                            end
+                        end
+                    end
+                end
+                set si_inner to si_inner + 1
+            end
+            if si_done is yes then
+                set si_outer to no
+            end
+        end
+        if si_state.binary is no then
+            set si_finish to bat_stream_finish(si_state)
+            set si_state to si_finish.state
+            for each si_tail in si_finish.texts
+                console.log(si_tail)
+            end
+        end
+        if si_had_error is yes then
+            give back {ok: no, status: 1, message: "cannot read standard input", first_output: no, bytes: si_state.bytes, selected: si_state.selected}
+        end
+        give back {ok: yes, status: 0, message: "", first_output: no, bytes: si_state.bytes, selected: si_state.selected}
+    end
+
     // ---- Command line --------------------------------------------------------
 
     to bat_default_options()
@@ -2823,7 +3088,7 @@ module AppBat
             else if pa_argument is "--no-tty" then
                 set pa_options.tty to "no"
                 set pa_index to pa_index + 1
-            else if pa_argument is "--force-text" then
+            else if pa_argument is "--force-text" or pa_argument is "--force" then
                 set pa_options.force_text to yes
                 set pa_index to pa_index + 1
             else if text.starts_with(pa_argument, "-") and pa_argument is not "-" then
@@ -2863,7 +3128,7 @@ module AppBat
     // ---- Help, diagnostics and entry point ----------------------------------
 
     to bat_help_text()
-        give back APP_NAME + " " + APP_VERSION + " - syntax-highlighted file pager with line ranges and a git change gutter\n\nUsage:\n  rb run src/app-bat.rb [options] FILE...\n  rb run src/app-bat.rb - [options] < input\n  command | rb run src/app-bat.rb -\n\nOptions:\n  -n, --number, --line-numbers   show line numbers\n      --style LIST               full, plain, numbers, changes, header or none\n      --theme NAME               auto (default), ansi-dark, ansi-light, monokai,\n                                 dracula, solarized-dark, solarized-light, github\n      --color[=MODE]             auto, always, never, 16, 256 or truecolor\n      --paging[=MODE]            auto, always or never\n  -l, --language NAME            override language detection\n  -r, --line-range A:B           show only lines A through B (repeatable, comma lists allowed)\n  -H, --highlight-line N         reverse-highlight line N (repeatable)\n      --tabs N                   expand tabs to N columns (default 4, max 16)\n      --rows N                   pager rows per page (default 24)\n      --git, --no-git            enable or disable the git change gutter\n      --diff-base FILE           compare against an explicit text baseline\n      --binary MODE              summary (default), refuse or text\n      --force-text               display files that look binary\n      --max-bytes N              refuse files larger than N bytes (default 67108864)\n      --tty, --no-tty            override terminal detection\n      --list-languages           print supported languages\n      --list-themes              print supported themes\n  -p, --plain, --no-color        plain, unpaged output with no decorations\n  -h, --help                     show this help\n  -V, --version                  show the version\n\nInteractive paging prints a prompt between pages.  A blank line continues and\nq quits.  When stdout is not a terminal the app never pages and auto colour is\ndisabled, so piped output is byte-for-byte plain text.  See\nREADME.md and docs/ledger/app-bat.md for the core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - syntax-highlighted file pager with line ranges and a git change gutter\n\nUsage:\n  rb run src/app-bat.rb [options] FILE...\n  rb run src/app-bat.rb - [options] < input\n  command | rb run src/app-bat.rb -\n\nOptions:\n  -n, --number, --line-numbers   show line numbers\n      --style LIST               full, plain, numbers, changes, header or none\n      --theme NAME               auto (default), ansi-dark, ansi-light, monokai,\n                                 dracula, solarized-dark, solarized-light, github\n      --color[=MODE]             auto, always, never, 16, 256 or truecolor\n      --paging[=MODE]            auto, always or never\n  -l, --language NAME            override language detection\n  -r, --line-range A:B           show only lines A through B (repeatable, comma lists allowed)\n  -H, --highlight-line N         reverse-highlight line N (repeatable)\n      --tabs N                   expand tabs to N columns (default 4, max 16)\n      --rows N                   pager rows per page (default 24)\n      --git, --no-git            enable or disable the git change gutter\n      --diff-base FILE           compare against an explicit text baseline\n      --binary MODE              summary (default), refuse or text\n      --force-text, --force      display files that look binary\n      --max-bytes N              refuse files larger than N bytes (default 67108864)\n      --tty, --no-tty            override terminal detection\n      --list-languages           print supported languages\n      --list-themes              print supported themes\n  -p, --plain, --no-color        plain, unpaged output with no decorations\n  -h, --help                     show this help\n  -V, --version                  show the version\n\nInteractive paging prints a prompt between pages.  A blank line continues and\nq quits.  When stdout is not a terminal the app never pages and auto colour is\ndisabled, so piped output is byte-for-byte plain text.  See\nREADME.md and docs/ledger/app-bat.md for the core limitations."
     end
 
     to bat_main(arguments)
@@ -2909,6 +3174,13 @@ module AppBat
         set mn_had_error to no
         set mn_first_output to yes
         for each mn_path in mn_paths
+            if mn_path is "-" then
+                set mn_stream to bat_stream_stdin(mn_options, mn_theme, mn_profile, mn_first_output)
+                if mn_stream.ok is no then
+                    set mn_had_error to yes
+                end
+                set mn_first_output to mn_stream.first_output
+            else
             set mn_loaded to bat_load_input(mn_path, mn_options)
             if mn_loaded.ok is no then
                 if mn_loaded.binary is yes or mn_loaded.too_large is yes then
@@ -2965,6 +3237,7 @@ module AppBat
                     say text.join(mn_output, "\n")
                 end
                 set mn_first_output to no
+            end
             end
         end
         if mn_had_error is yes then

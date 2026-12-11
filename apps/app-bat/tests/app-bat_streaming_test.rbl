@@ -1,0 +1,150 @@
+// Streaming, terminal-policy, and edge-case tests for app-bat.
+// The incremental helpers are pure so a 200 MiB stdin stream can be modelled
+// without a terminal or a large fixture.
+
+test "bat stream: --force is an alias for --force-text"
+    import app_bat_core
+    set opts to app_bat_core.bat_parse_args(["--force", "file.txt"])
+    expect length(opts.errors) to be 0
+    expect opts.force_text to be yes
+    set help to app_bat_core.bat_help_text()
+    expect text.contains(help, "--force-text, --force") to be yes
+end
+
+test "bat stream: NO_COLOR wins over every colour mode"
+    import app_bat_core
+    set env to {term: "xterm-256color", colorterm: "truecolor", colorfgbg: "", bat_theme: "", no_color: "1", force_color: "", home: ""}
+    expect app_bat_core.bat_color_profile("auto", env, yes) to be "none"
+    expect app_bat_core.bat_color_profile("always", env, yes) to be "none"
+    expect app_bat_core.bat_color_profile("truecolor", env, yes) to be "none"
+    expect app_bat_core.bat_color_profile("never", env, yes) to be "none"
+    set off to {term: "xterm-256color", colorterm: "", colorfgbg: "", bat_theme: "", no_color: "0", force_color: "", home: ""}
+    expect app_bat_core.bat_color_profile("always", off, no) to be "ansi256"
+end
+
+test "bat stream: numbered lines preserve CRLF stripping and tabs"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set opts.style_number to yes
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set first to app_bat_core.bat_stream_feed(state, "one\r")
+    set first_done to app_bat_core.bat_stream_finish(first.state)
+    expect first_done.texts to be ["  1 one"]
+    set second to app_bat_core.bat_stream_feed(first_done.state, "a\tb")
+    expect second.emit to be yes
+    expect second.texts to be ["  2 a   b"]
+    expect second.state.number to be 2
+    expect second.state.number_width to be 3
+end
+
+test "bat stream: line ranges skip rendering but keep counting"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set opts.ranges to [{start: 2, finish: 2}]
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set one to app_bat_core.bat_stream_feed(state, "one")
+    set two to app_bat_core.bat_stream_feed(one.state, "two")
+    set three to app_bat_core.bat_stream_feed(two.state, "three")
+    set done to app_bat_core.bat_stream_finish(three.state)
+    expect done.texts to be ["two"]
+    expect done.state.number to be 3
+    expect done.state.selected to be 1
+end
+
+test "bat stream: binary probes are summarised and force bypasses them"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set hit to app_bat_core.bat_stream_feed(state, "a\u0000b")
+    expect hit.state.binary to be yes
+    expect text.contains(hit.state.summary, "NUL byte") to be yes
+    expect text.contains(hit.state.summary, "--force") to be yes
+    expect hit.texts to be []
+    set forced_opts to app_bat_core.bat_default_options()
+    set forced_opts.force_text to yes
+    set forced_state to app_bat_core.bat_stream_new(forced_opts, nothing, theme, "none")
+    set forced_feed to app_bat_core.bat_stream_feed(forced_state, "a\u0000b")
+    set forced_done to app_bat_core.bat_stream_finish(forced_feed.state)
+    expect forced_done.texts to be ["a?b"]
+end
+
+test "bat stream: binary is also caught after the probe window"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set state.phase to "stream"
+    set state.detected to yes
+    set state.language to nothing
+    set first to app_bat_core.bat_stream_feed(state, "ok")
+    expect first.emit to be yes
+    expect first.texts to be ["ok"]
+    set bad to app_bat_core.bat_stream_feed(first.state, "\u0001bad")
+    expect bad.state.binary to be yes
+    expect text.contains(bad.state.summary, "control characters") to be yes
+    expect bad.texts to be []
+end
+
+test "bat stream: very long lines are not truncated"
+    import app_bat_core
+    set parts to []
+    set index to 0
+    while index < 12000
+        append("parts", "z")
+        set index to index + 1
+    end
+    set long_line to text.join(parts, "")
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set feed to app_bat_core.bat_stream_feed(state, long_line)
+    set done to app_bat_core.bat_stream_finish(feed.state)
+    expect length(done.texts[0]) to be 12000
+    expect done.texts[0] to be long_line
+    expect done.state.bytes to be 12001
+end
+
+test "bat stream: styled ANSI is produced only for a colour profile"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set plain_state to app_bat_core.bat_stream_new(opts, app_bat_core.bat_language_by_name("Python"), theme, "none")
+    set plain_feed to app_bat_core.bat_stream_feed(plain_state, "x = 1")
+    set plain_done to app_bat_core.bat_stream_finish(plain_feed.state)
+    expect text.contains(plain_done.texts[0], "\u001b[") to be no
+    set colour_state to app_bat_core.bat_stream_new(opts, app_bat_core.bat_language_by_name("Python"), theme, "ansi16")
+    set colour_feed to app_bat_core.bat_stream_feed(colour_state, "x = 1")
+    set colour_done to app_bat_core.bat_stream_finish(colour_feed.state)
+    expect text.contains(colour_done.texts[0], "\u001b[") to be yes
+end
+
+test "bat stream: shebang detection still applies to the first stdin line"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "ansi16")
+    set feed to app_bat_core.bat_stream_feed(state, "#!/usr/bin/env python3")
+    set done to app_bat_core.bat_stream_finish(feed.state)
+    expect done.state.language.name to be "Python"
+    expect text.contains(done.texts[0], "\u001b[") to be yes
+end
+
+test "bat stream: probe window flushes incrementally after the byte cap"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set big_part to ""
+    set index to 0
+    while index < 7000
+        set big_part to big_part + "abcdefghij"
+        set index to index + 1
+    end
+    set feed to app_bat_core.bat_stream_feed(state, big_part)
+    expect feed.emit to be yes
+    expect feed.texts[0] to be big_part
+    expect feed.state.phase to be "stream"
+end
