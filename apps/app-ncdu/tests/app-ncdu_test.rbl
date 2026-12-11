@@ -1,0 +1,341 @@
+// app-ncdu unit and integration tests.  Fixtures live under tests/fixtures
+// and the delete test writes then removes its own temporary file, so the suite
+// is deterministic and repeatable.
+
+test "ncdu: format_size uses binary units and clamps negatives"
+    import ncdu_core
+    expect ncdu_core.format_size(0) to be "0 B"
+    expect ncdu_core.format_size(512) to be "512 B"
+    expect ncdu_core.format_size(1023) to be "1023 B"
+    expect ncdu_core.format_size(1024) to be "1 kB"
+    expect ncdu_core.format_size(1536) to be "1.5 kB"
+    expect ncdu_core.format_size(1048576) to be "1 MB"
+    expect ncdu_core.format_size(0 - 8) to be "0 B"
+end
+
+test "ncdu: size bars and percentages are proportional and clamped"
+    import ncdu_core
+    expect ncdu_core.size_bar(50, 100, 10) to be "[#####     ]"
+    expect ncdu_core.size_bar(0, 100, 10) to be "[          ]"
+    expect ncdu_core.size_bar(1, 1000, 10) to be "[#         ]"
+    expect ncdu_core.size_bar(1000, 100, 10) to be "[##########]"
+    expect ncdu_core.size_bar(10, 100, 0) to be ""
+    expect ncdu_core.percent_of(25, 100) to be 25
+    expect ncdu_core.percent_of(0, 0) to be 0
+    expect ncdu_core.format_percent(33.333) to be "33.3%"
+    expect ncdu_core.format_percent(0) to be "0.0%"
+end
+
+test "ncdu: default options and argument parsing are safe"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    expect options.target to be "."
+    expect options.hidden to be yes
+    expect options.one_file_system to be no
+    expect options.queue_limit to be 64
+    expect options.bars to be yes
+    expect options.width to be 100
+    expect options.height to be 24
+    expect options.errors to be []
+    set parsed to ncdu_core.parse_args(["--one-file-system", "--concurrency", "99", "--queue-limit=3", "--bar-width", "8", "--width=40", "--height=10", "--no-bars", "--no-hidden", "--mount-table", "/tmp/mounts", "tests/fixtures/tree"])
+    expect parsed.target to be "tests/fixtures/tree"
+    expect parsed.one_file_system to be yes
+    expect parsed.concurrency to be 32
+    expect parsed.queue_limit to be 3
+    expect parsed.bar_width to be 8
+    expect parsed.width to be 40
+    expect parsed.height to be 10
+    expect parsed.bars to be no
+    expect parsed.hidden to be no
+    expect parsed.mount_table to be "/tmp/mounts"
+    expect parsed.errors to be []
+end
+
+test "ncdu: argument parsing reports bad and missing values"
+    import ncdu_core
+    set parsed to ncdu_core.parse_args(["--bogus", "--concurrency=x", "--queue-limit", "--bar-width", "--min-size=no", "--width=2", "--height=999"])
+    expect length(parsed.errors) to be 4
+    expect parsed.width to be 20
+    expect parsed.height to be 200
+    set keys to ncdu_core.parse_args(["--keys=down,right,left,delete,y", "--once", "tests/fixtures/tree"])
+    expect keys.keys to be ["down", "right", "left", "delete", "y"]
+    expect keys.once to be yes
+    expect keys.tui to be yes
+end
+
+test "ncdu: scan aggregates sizes and sorts children descending"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set tree to ncdu_core.scan_tree("tests/fixtures/tree", options)
+    expect tree.name to be "tree"
+    expect tree.is_dir to be yes
+    expect tree.size to be 49
+    expect tree.files to be 7
+    expect tree.dirs to be 6
+    expect length(tree.children) to be 6
+    expect tree.children[0].name to be "dir1"
+    expect tree.children[0].size to be 25
+    expect tree.children[1].name to be "b.txt"
+    expect tree.children[2].name to be ".hidden"
+    expect tree.children[3].name to be "a.txt"
+    expect tree.children[4].name to be "dir2"
+    expect tree.children[5].name to be "empty"
+    expect tree.children[0].children[0].name to be "c.txt"
+    expect tree.children[0].children[0].size to be 15
+    expect length(tree.errors) to be 0
+end
+
+test "ncdu: entries expose descending percentages and bars"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set tree to ncdu_core.scan_tree("tests/fixtures/tree", options)
+    set entries to ncdu_core.entries_for(tree, options)
+    expect length(entries) to be 6
+    expect entries[0].name to be "dir1"
+    expect entries[0].path to be "tests/fixtures/tree/dir1"
+    expect entries[0].percent to be 25 * 100 / 49
+    expect entries[0].bar to be ncdu_core.size_bar(25, 49, 20)
+    expect entries[5].name to be "empty"
+    expect entries[5].percent to be 0
+    set options.min_size to 6
+    set filtered to ncdu_core.entries_for(tree, options)
+    expect length(filtered) to be 3
+    expect filtered[0].name to be "dir1"
+    expect filtered[1].name to be "b.txt"
+    expect filtered[2].name to be ".hidden"
+end
+
+test "ncdu: scanner feeds a bounded queue with backpressure"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.queue_limit to 2
+    set scanner to ncdu_core.scanner_new("tests/fixtures/tree", options)
+    set scanner to ncdu_core.scanner_pump(scanner, 100)
+    expect length(scanner.queue) to be 2
+    expect scanner.done to be no
+    expect scanner.queue_limit to be 2
+    set drained to ncdu_core.scanner_drain(scanner)
+    expect length(drained.scanner.queue) to be 0
+    expect drained.scanner.done to be yes
+    expect drained.scanner.root.size to be 49
+    expect drained.scanner.nodes_visited to be 13
+    expect length(drained.events) > 0 to be yes
+    expect drained.events[length(drained.events) - 1].done to be yes
+end
+
+test "ncdu: unreadable directories are warnings and do not abort scanning"
+    import ncdu_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/denied") then
+            give back {exists: yes, is_dir: yes, readable: yes}
+        end
+        if text.ends_with(candidate, "/ok.txt") then
+            give back {exists: yes, is_file: yes, size: 4}
+        end
+        give back {exists: yes, is_dir: yes}
+    end
+    set lister to to (candidate)
+        if text.ends_with(candidate, "/denied") then
+            files.read("tests/fixtures/does-not-exist")
+        end
+        if candidate is "perm-root" then
+            give back ["ok.txt", "denied"]
+        end
+        give back []
+    end
+    set options to ncdu_core.default_options()
+    set options.metadata to probe
+    set options.list_directory to lister
+    set result to ncdu_core.scan_result("perm-root", options)
+    expect result.tree.size to be 4
+    expect result.tree.files to be 1
+    expect length(result.tree.errors) to be 1
+    expect contains(result.tree.errors[0].message, "cannot read directory") to be yes
+    expect result.tree.errors[0].kind to be "permission_denied"
+    expect result.tree.children[0].name to be "ok.txt"
+    expect result.tree.children[1].name to be "denied"
+    expect result.tree.children[1].error_node to be yes
+end
+
+test "ncdu: repeated directory signatures terminate symlink-style loops"
+    import ncdu_core
+    set probe to to (candidate)
+        give back {exists: yes, is_dir: yes}
+    end
+    set lister to to (candidate)
+        give back ["next"]
+    end
+    set options to ncdu_core.default_options()
+    set options.metadata to probe
+    set options.list_directory to lister
+    set result to ncdu_core.scan_result("cycle-root", options)
+    expect length(result.tree.errors) > 0 to be yes
+    expect contains(result.tree.errors[0].message, "cycle") to be yes
+    expect result.scanner.done to be yes
+    expect result.tree.truncated to be yes
+end
+
+test "ncdu: one-file-system stops at mount boundaries"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.one_file_system to yes
+    set options.mount_table to [path.resolve("tests/fixtures/tree/dir1")]
+    set tree to ncdu_core.scan_tree("tests/fixtures/tree", options)
+    expect tree.size to be 24
+    set boundary to nothing
+    for each child in tree.children
+        if child.name is "dir1" then
+            set boundary to child
+        end
+    end
+    expect boundary is not nothing to be yes
+    expect boundary.mount_boundary to be yes
+    expect boundary.children to be []
+    expect boundary.truncated to be yes
+    expect contains(boundary.errors[0].message, "mount") to be yes
+end
+
+test "ncdu: arrow keys navigate into directories and back"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set state to ncdu_core.tui_open("tests/fixtures/tree", options)
+    expect length(state.entries) to be 6
+    expect state.entries[0].name to be "dir1"
+    set state to ncdu_core.tui_apply_key(state, "down")
+    expect state.selected to be 1
+    set state to ncdu_core.tui_apply_key(state, "up")
+    expect state.selected to be 0
+    set state to ncdu_core.tui_apply_key(state, "right")
+    expect state.current_path to be "tests/fixtures/tree/dir1"
+    expect state.entries[0].name to be "c.txt"
+    set state to ncdu_core.tui_apply_key(state, "down")
+    expect state.entries[state.selected].name to be "nested"
+    set state to ncdu_core.tui_apply_key(state, "left")
+    expect state.current_path to be "tests/fixtures/tree"
+    expect state.entries[state.selected].name to be "dir1"
+end
+
+test "ncdu: terminal resize keeps the path and clips every rendered line"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set state to ncdu_core.tui_open("tests/fixtures/tree", options)
+    set state to ncdu_core.tui_apply_key(state, "right")
+    set selected_path to state.entries[state.selected].path
+    set state to ncdu_core.tui_apply_key(state, "resize 40 10")
+    expect state.width to be 40
+    expect state.height to be 10
+    expect state.current_path to be "tests/fixtures/tree/dir1"
+    expect state.entries[state.selected].path to be selected_path
+    expect contains(state.message, "resized") to be yes
+    set frame to ncdu_core.tui_render(state)
+    set lines to text.split(frame, "\n")
+    expect length(lines) <= 10 to be yes
+    for each line in lines
+        expect length(line) <= 40 to be yes
+    end
+    set state to ncdu_core.tui_apply_key(state, "resize 2 2")
+    expect state.width to be 20
+    expect state.height to be 5
+end
+
+test "ncdu: delete requires confirmation and rescans the parent"
+    import ncdu_core
+    set temporary to "tests/fixtures/tree/zz-delete.tmp"
+    files.write(temporary, "remove me")
+    expect files.exists(temporary) to be yes
+    set options to ncdu_core.default_options()
+    set state to ncdu_core.tui_open("tests/fixtures/tree", options)
+    set state to ncdu_core.tui_select_path(state, temporary)
+    expect state.entries[state.selected].path to be temporary
+    set state to ncdu_core.tui_apply_key(state, "delete")
+    expect state.pending_delete is not nothing to be yes
+    expect state.pending_delete.path to be temporary
+    expect files.exists(temporary) to be yes
+    set state to ncdu_core.tui_apply_key(state, "n")
+    expect state.pending_delete is nothing to be yes
+    expect files.exists(temporary) to be yes
+    expect contains(state.message, "cancelled") to be yes
+    set state to ncdu_core.tui_select_path(state, temporary)
+    set state to ncdu_core.tui_apply_key(state, "d")
+    set state to ncdu_core.tui_apply_key(state, "y")
+    expect files.exists(temporary) to be no
+    expect state.pending_delete is nothing to be yes
+    expect state.current_path to be "tests/fixtures/tree"
+    expect state.deleted to be 1
+    expect contains(state.message, "deleted") to be yes
+    expect contains(state.message, "rescanned parent") to be yes
+    set still_listed to no
+    for each entry in state.entries
+        if entry.path is temporary then
+            set still_listed to yes
+        end
+    end
+    expect still_listed to be no
+end
+
+test "ncdu: delete_node reports failures instead of throwing"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set result to ncdu_core.delete_node({path: "tests/fixtures/no-such-file", is_dir: no, children: [], name: "no-such-file"}, options)
+    expect result.ok to be no
+    expect length(result.errors) to be 1
+    expect result.deleted to be []
+end
+
+test "ncdu: JSON and one-frame command output are complete"
+    import ncdu_core
+    set json_result to ncdu_core.run_command(["--json", "tests/fixtures/tree"])
+    expect json_result.ok to be yes
+    set report to json.parse(json_result.output)
+    expect report.app to be "app-ncdu"
+    expect report.total to be 49
+    expect report.files to be 7
+    expect report.entries[0].name to be "dir1"
+    expect report.entries[0].percent to be 25 * 100 / 49
+    set once to ncdu_core.run_command(["--once", "tests/fixtures/tree"])
+    expect once.ok to be yes
+    expect contains(once.output, "app-ncdu") to be yes
+    expect contains(once.output, "dir1/") to be yes
+    expect contains(once.output, "[") to be yes
+    expect contains(once.output, "keys:") to be yes
+    set help to ncdu_core.run_command(["--help"])
+    expect help.ok to be yes
+    expect contains(help.output, "Usage:") to be yes
+    set version to ncdu_core.run_command(["--version"])
+    expect version.output to be "app-ncdu 0.1.0"
+    set bad to ncdu_core.run_command(["--bogus", "--concurrency", "x"])
+    expect bad.ok to be no
+    expect length(bad.errors) to be 2
+end
+
+test "ncdu: key replay supports scripted navigation and rescan"
+    import ncdu_core
+    set result to ncdu_core.run_command(["--keys", "right,left,r", "tests/fixtures/tree"])
+    expect result.ok to be yes
+    expect result.state.rescan_count to be 1
+    expect result.state.current_path to be "tests/fixtures/tree"
+    expect result.state.entries[result.state.selected].name to be "dir1"
+    expect contains(result.output, "rescanned") to be yes
+end
+
+test "ncdu: directory deletion recurses after a safe unlink attempt"
+    import ncdu_core
+    set attempts to {directory: 0}
+    set hook to to (candidate)
+        if candidate is "/virtual/dir" then
+            set attempts.directory to attempts.directory + 1
+            if attempts.directory is 1 then
+                files.read("tests/fixtures/does-not-exist")
+            end
+        end
+    end
+    set leaf to {path: "/virtual/dir/a.txt", name: "a.txt", is_dir: no, children: []}
+    set directory to {path: "/virtual/dir", name: "dir", is_dir: yes, children: [leaf]}
+    set options to ncdu_core.default_options()
+    set options.delete_hook to hook
+    set result to ncdu_core.delete_node(directory, options)
+    expect result.ok to be yes
+    expect result.deleted to be ["/virtual/dir/a.txt", "/virtual/dir"]
+    expect attempts.directory to be 2
+    expect result.errors to be []
+end

@@ -1,0 +1,5 @@
+// app-ncdu canonical entry point. The scanner and TUI live in
+// src/modules/ncdu_core.rbl.
+import ncdu_core
+
+ncdu_core.main(sys.argv())

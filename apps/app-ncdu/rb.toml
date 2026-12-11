@@ -1,0 +1,4 @@
+[package]
+name = "app-ncdu"
+version = "0.1.0"
+description = "Interactive disk-usage TUI with incremental scanning, drill-down navigation and safe deletion"
