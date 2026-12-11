@@ -12,6 +12,7 @@ module Hyperfine
     constant DEFAULT_RUNS to 10
     constant DEFAULT_WARMUP to 3
     constant MAX_PARAMETER_VALUES to 10000
+    constant MAX_REPLAY_BYTES to 16777216
     constant ADAPTIVE_THRESHOLD to 0.02
     constant TABLE_WIDTH to 100
     constant STORE_HISTORY_LIMIT to 200
@@ -1338,6 +1339,14 @@ module Hyperfine
         end
         give back parse_replay_lines(hpr_body)
     end
+    to parse_replay_limited(hprl2_text, hprl2_limit)
+        if is_text(hprl2_text) is yes and is_number(hprl2_limit) is yes then
+            if length(hprl2_text) > hprl2_limit then
+                give back {ok: no, flat: [], by_name: map_new(), message: "replay input exceeds " + to_text(hprl2_limit) + " bytes"}
+            end
+        end
+        give back parse_replay(hprl2_text)
+    end
     to load_replay(hlr_path)
         if not is_text(hlr_path) or hlr_path is "" then
             give back {ok: no, flat: [], by_name: map_new(), message: "no replay file given"}
@@ -1352,7 +1361,7 @@ module Hyperfine
         catch error of Error hlr_problem
             give back {ok: no, flat: [], by_name: map_new(), message: "cannot read replay " + hlr_path + ": " + hlr_problem.message}
         end
-        give back parse_replay(hlr_content)
+        give back parse_replay_limited(hlr_content, MAX_REPLAY_BYTES)
     end
     // ---- CLI argument parsing ------------------------------------------------
     to default_options()
@@ -2166,13 +2175,13 @@ module Hyperfine
                 end
             end
             set mna_content to export_report(mna_result.report, mna_format)
-            try
-                files.write(mna_options.export_path, mna_content)
+            set mna_written to hyperfine_store.write_atomic_fresh(mna_options.export_path, mna_content)
+            if mna_written.ok is yes then
                 if mna_options.quiet is no then
                     say "Exported " + mna_format + " report to " + mna_options.export_path
                 end
-            catch error of Error mna_problem
-                set mna_export_error to "cannot write " + mna_options.export_path + ": " + mna_problem.message
+            else
+                set mna_export_error to "cannot write " + mna_options.export_path + ": " + mna_written.error
                 console.error("Error: " + mna_export_error)
                 set mna_result.ok to no
                 set mna_result.message to mna_export_error

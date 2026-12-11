@@ -43,3 +43,20 @@
 - Added `tests/app-hyperfine_slice3_hardening_test.rbl` covering checksums,
   legacy migration, tamper recovery, lock heartbeat/age, retention, health
   checks, and lock administration.
+
+## Slice 3 recovery and CLI-completeness notes (no new core blockers)
+
+- `--baseline` now accepts a checksummed state envelope: the checksum is
+  verified, the payload decoded, and the latest run extracted. A tampered or
+  truncated baseline state is rejected with a descriptive error instead of
+  silently producing an empty or misleading comparison.
+- State loading validates each run and result record, rejecting non-object
+  runs, non-list `results`, and non-numeric or negative durations so a damaged
+  cache resets safely instead of being normalized into empty history.
+- Replay input is bounded to 16 MiB before JSON or line parsing, and export
+  reports are written through `write_atomic_fresh` (unique temporary sibling
+  plus atomic rename) so partial writes cannot replace a prior report.
+- Added `tests/app-hyperfine_slice3_recovery_test.rbl` covering checksummed
+  baselines, tampered baseline rejection, malformed run records, replay byte
+  budgets, atomic exports, lock waiting/reclaim, corrupt-primary health, reset
+  history rendering, and help/version/terminator/alias CLI completeness.

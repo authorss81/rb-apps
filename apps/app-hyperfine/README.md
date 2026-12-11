@@ -36,6 +36,8 @@ apps/app-hyperfine/
   tests/app-hyperfine_slice2_hardening_test.rbl  backup-first persistence, lock waiting, and CLI edge cases
   tests/app-hyperfine_slice3_hardening_test.rbl  checksummed state, lock heartbeat, health checks, and retention
   tests/app-hyperfine_slice3_edge_test.rbl  fractional lock waits, envelope rejection, and lock admin edge cases
+  tests/app-hyperfine_slice3_recovery_test.rbl  checksummed baselines, stricter state validation,
+                                                bounded replay reads, atomic exports, and CLI completeness
 ```
 
 ## Requirements
@@ -174,6 +176,11 @@ Older plain-JSON state files are still accepted. The store keeps the most recent
 `--check-state` reports the state status, format (`checksummed`, `plain`,
 `backup`, `missing`, or `unreadable`), run count, byte size, and checksum without
 running a benchmark, which makes it suitable for scripts and CI health checks.
+Loaded history is validated run by run: non-object runs, non-list `results`,
+and non-numeric or negative durations reset the cache instead of trusting it.
+Replay input is capped at 16 MiB, and exports are written through a unique
+temporary file plus an atomic rename so a partial report never replaces the
+previous one.
 
 If the primary state file cannot be parsed, `load_state` falls back to
 `FILE.bak`; if the primary is missing entirely but a backup exists, the backup
@@ -197,7 +204,9 @@ replay failures. `--dry-run` plans also display recorded `--shell`, `--setup`,
 
 
 With `--baseline FILE` the current run is compared against a saved state file or
-a JSON report. Without an explicit file, `--fail-on-regression` and
+a JSON report. A checksummed state envelope is verified and decoded before its
+latest run is used, so a tampered baseline is rejected instead of producing a
+misleading comparison. Without an explicit file, `--fail-on-regression` and
 `--max-regression` compare against the most recent run in `--state`. Baseline
 entries are matched by benchmark name and then by command. Regressions are
 reported in text and JSON output, and `--fail-on-regression` sets the result's
@@ -248,9 +257,10 @@ CLI entry points, state round-trips, backup-first persistence, missing-primary
 recovery, corrupt-state quarantine, checksummed-state tamper detection,
 legacy-state migration, configurable retention, state health checks, bounded
 history retention, lock conflicts, lock heartbeat and pid-reuse protection,
-lock waiting and stale takeover, history rendering, baseline comparison,
-regression gating, retries, export format detection, non-fatal persistence and
-export failures, and negative-duration rejection.
+lock waiting and stale takeover, history rendering, baseline comparison from
+plain and checksummed state, regression gating, retries, bounded replay reads,
+atomic export replacement, stricter state validation, non-fatal persistence and
+export failures, reset-history rendering, and negative-duration rejection.
 
 ## Out-of-scope core findings
 

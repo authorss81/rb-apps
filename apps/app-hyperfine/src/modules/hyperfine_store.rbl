@@ -241,6 +241,35 @@ module HyperfineStore
         give back {ok: yes, path: hwa_path, backup: hwa_backup, error: ""}
     end
 
+    to write_atomic_fresh(hwaf_path, hwaf_content)
+        if is_blank_text(hwaf_path) then
+            give back {ok: no, path: "", error: "no output path given"}
+        end
+        set hwaf_parent to nothing
+        try
+            set hwaf_parent to path.parent(hwaf_path)
+        catch error of Error hwaf_problem
+            set hwaf_parent to nothing
+        end
+        if hwaf_parent is not nothing then
+            if to_text(hwaf_parent) is not "" and files.exists(to_text(hwaf_parent)) is no then
+                give back {ok: no, path: hwaf_path, error: "output directory does not exist: " + to_text(hwaf_parent)}
+            end
+        end
+        set hwaf_temporary to unique_sidecar(hwaf_path + ".tmp")
+        if hwaf_temporary is nothing then
+            give back {ok: no, path: hwaf_path, error: "cannot choose a temporary path for " + hwaf_path}
+        end
+        try
+            files.write(hwaf_temporary, to_text(hwaf_content))
+            files.rename(hwaf_temporary, hwaf_path)
+        catch error of Error hwaf_problem2
+            remove_quiet(hwaf_temporary)
+            give back {ok: no, path: hwaf_path, error: "cannot write " + hwaf_path + ": " + to_text(hwaf_problem2.message)}
+        end
+        give back {ok: yes, path: hwaf_path, error: ""}
+    end
+
     to read_bounded(hrb_path, hrb_limit)
         if is_blank_text(hrb_path) then
             give back {ok: no, text: "", error: "no file path given"}
@@ -745,6 +774,53 @@ module HyperfineStore
         give back validate_state(dcp_parsed)
     end
 
+    to valid_duration_list(hvdl_value)
+        if is_list(hvdl_value) is no then
+            give back no
+        end
+        for each hvdl_item in hvdl_value
+            if is_number(hvdl_item) is no then
+                give back no
+            end
+            if hvdl_item < 0 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to validate_run(hvr_run, hvr_index)
+        if is_record(hvr_run) is no then
+            give back {ok: no, message: "state run " + to_text(hvr_index) + " is not an object"}
+        end
+        set hvr_results to field_of(hvr_run, "results", nothing)
+        if hvr_results is not nothing then
+            if is_list(hvr_results) is no then
+                give back {ok: no, message: "state run " + to_text(hvr_index) + " results is not a list"}
+            end
+            set hvr_result_index to 0
+            for each hvr_result in hvr_results
+                if is_record(hvr_result) is no then
+                    give back {ok: no, message: "state run " + to_text(hvr_index) + " result " + to_text(hvr_result_index) + " is not an object"}
+                end
+                set hvr_durations to field_of(hvr_result, "durations", nothing)
+                if hvr_durations is not nothing then
+                    if valid_duration_list(hvr_durations) is no then
+                        give back {ok: no, message: "state run " + to_text(hvr_index) + " result " + to_text(hvr_result_index) + " has invalid durations"}
+                    end
+                end
+                set hvr_stats to field_of(hvr_result, "stats", nothing)
+                if hvr_stats is not nothing then
+                    if is_record(hvr_stats) is no then
+                        give back {ok: no, message: "state run " + to_text(hvr_index) + " result " + to_text(hvr_result_index) + " stats is not an object"}
+                    end
+                end
+                set hvr_result_index to hvr_result_index + 1
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to validate_state(hvs_raw)
         if is_record(hvs_raw) is no then
             give back {ok: no, state: state_new(), message: "state is not a JSON object"}
@@ -772,6 +848,14 @@ module HyperfineStore
         end
         if is_list(hvs_runs) is no then
             give back {ok: no, state: state_new(), message: "state runs is not a list"}
+        end
+        set hvs_run_index to 0
+        for each hvs_run in hvs_runs
+            set hvs_run_check to validate_run(hvs_run, hvs_run_index)
+            if hvs_run_check.ok is no then
+                give back {ok: no, state: state_new(), message: hvs_run_check.message}
+            end
+            set hvs_run_index to hvs_run_index + 1
         end
         give back {ok: yes, state: normalize_state(hvs_raw), message: ""}
     end
@@ -1078,6 +1162,19 @@ module HyperfineStore
             give back {ok: no, entries: [], message: "baseline is not valid JSON: " + to_text(hbp_problem.message)}
         end
         set hbp_entries to []
+        if is_record(hbp_parsed) is yes then
+            if has_field(hbp_parsed, "payload") is yes and has_field(hbp_parsed, "checksum") is yes then
+                set hbp_checked to parse_state_text(hbp_body)
+                if hbp_checked.ok is no then
+                    give back {ok: no, entries: [], message: "baseline state is unusable: " + hbp_checked.message}
+                end
+                set hbp_entries to baseline_from_state(hbp_checked.state)
+                if length(hbp_entries) is 0 then
+                    give back {ok: no, entries: [], message: "baseline has no comparable results"}
+                end
+                give back {ok: yes, entries: hbp_entries, message: ""}
+            end
+        end
         if is_list(hbp_parsed) then
             set hbp_entries to entries_from_list(hbp_parsed)
         else if is_record(hbp_parsed) then
