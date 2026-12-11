@@ -26,6 +26,10 @@ module LazyGit
 
     constant APP_METADATA_NAMES to [".app-lazygit-objects", ".app-lazygit-refs", ".app-lazygit-head", ".app-lazygit-index", ".app-lazygit-rebase"]
 
+    constant BACKUP_SUFFIX to ".bak"
+    constant LOCK_STALE_AGE to 300
+    constant QUARANTINE_MARKER to ".corrupt."
+
     constant PANELS to ["status", "commits", "branches", "rebase"]
     constant REBASE_ACTIONS to ["pick", "reword", "edit", "squash", "fixup", "drop"]
 
@@ -128,6 +132,28 @@ module LazyGit
         give back join_path__left + "/" + join_path__right
     end
 
+    to path_parent(path_parent__value)
+        if not is_text(path_parent__value) then
+            give back ""
+        end
+        set path_parent__parts to text.split(path_parent__value, "/")
+        if length(path_parent__parts) <= 1 then
+            give back ""
+        end
+        give back join(take(path_parent__parts, length(path_parent__parts) - 1), "/")
+    end
+
+    to path_name(path_name__value)
+        if not is_text(path_name__value) then
+            give back ""
+        end
+        set path_name__parts to text.split(path_name__value, "/")
+        if length(path_name__parts) is 0 then
+            give back ""
+        end
+        give back path_name__parts[length(path_name__parts) - 1]
+    end
+
     to is_directory(is_directory__candidate)
         if not is_text(is_directory__candidate) then
             give back no
@@ -141,6 +167,92 @@ module LazyGit
         catch error
             give back no
         end
+    end
+
+    to current_pid(current_pid__root)
+        set current_pid__text to ""
+        try
+            set current_pid__text to files.read(current_pid__root + "/self/stat")
+        catch error of Error current_pid__problem
+            give back 0
+        end
+        set current_pid__space to text.index_of(current_pid__text, " ")
+        if current_pid__space is nothing then
+            give back 0
+        end
+        set current_pid__value to 0
+        try
+            set current_pid__value to to_number(text.slice(current_pid__text, 0, current_pid__space))
+        catch error of Error current_pid__error
+            give back 0
+        end
+        if floor(current_pid__value) is not current_pid__value then
+            give back 0
+        end
+        if current_pid__value <= 0 then
+            give back 0
+        end
+        give back current_pid__value
+    end
+
+    // A lock is reclaimable when its owner is gone even if the timestamp is
+    // still young, for example after a crash or SIGKILL. When the process table
+    // is unavailable we fall back to the age-based check only.
+    to process_alive(process_alive__pid, process_alive__root)
+        if not is_number(process_alive__pid) then
+            give back yes
+        end
+        set process_alive__value to floor(process_alive__pid)
+        if process_alive__value <= 0 then
+            give back yes
+        end
+        if current_pid(process_alive__root) <= 0 then
+            give back yes
+        end
+        give back files.exists(process_alive__root + "/" + to_text(process_alive__value))
+    end
+
+    to unique_temp_path(unique_temp_path__base, unique_temp_path__tag)
+        if not is_text(unique_temp_path__base) or trim(unique_temp_path__base) is "" then
+            give back ""
+        end
+        set unique_temp_path__now to time.now()
+        set unique_temp_path__pid to current_pid("/proc")
+        set unique_temp_path__seed to to_text(unique_temp_path__pid) + "." + to_text(unique_temp_path__now.seconds) + "." + to_text(unique_temp_path__now.nanoseconds)
+        set unique_temp_path__counter to 0
+        set unique_temp_path__candidate to unique_temp_path__base + "." + to_text(unique_temp_path__tag) + "." + unique_temp_path__seed
+        while files.exists(unique_temp_path__candidate) and unique_temp_path__counter < 100
+            set unique_temp_path__counter to unique_temp_path__counter + 1
+            set unique_temp_path__candidate to unique_temp_path__base + "." + to_text(unique_temp_path__tag) + "." + unique_temp_path__seed + "." + to_text(unique_temp_path__counter)
+        end
+        if files.exists(unique_temp_path__candidate) then
+            give back ""
+        end
+        give back unique_temp_path__candidate
+    end
+
+    to remove_if_exists(remove_if_exists__path)
+        if not files.exists(remove_if_exists__path) then
+            give back no
+        end
+        try
+            files.delete(remove_if_exists__path)
+            give back yes
+        catch error of Error remove_if_exists__problem
+            give back no
+        end
+    end
+
+    to has_control_char(has_control_char__value)
+        if not is_text(has_control_char__value) then
+            give back no
+        end
+        for each has_control_char__byte in bytes_from_text(has_control_char__value)
+            if has_control_char__byte < 32 or has_control_char__byte is 127 then
+                give back yes
+            end
+        end
+        give back no
     end
 
     to fit(fit__value, fit__width)
@@ -227,7 +339,7 @@ module LazyGit
         else
             set store_paths__base to store_paths__root + ".app-lazygit"
         end
-        give back {root: store_paths__root, base: store_paths__base, objects_path: store_paths__base + "-objects", refs_path: store_paths__base + "-refs", head_path: store_paths__base + "-head", index_path: store_paths__base + "-index", rebase_path: store_paths__base + "-rebase"}
+        give back {root: store_paths__root, base: store_paths__base, objects_path: store_paths__base + "-objects", refs_path: store_paths__base + "-refs", head_path: store_paths__base + "-head", index_path: store_paths__base + "-index", rebase_path: store_paths__base + "-rebase", lock_path: store_paths__base + "-lock"}
     end
 
     to inactive_rebase()
@@ -356,6 +468,9 @@ module LazyGit
         set safe_repo_path__clean to trim(safe_repo_path__value)
         if safe_repo_path__clean is "" then
             give back {ok: no, path: "", message: "Path must not be empty."}
+        end
+        if has_control_char(safe_repo_path__clean) then
+            give back {ok: no, path: safe_repo_path__clean, message: "Path must not contain control characters: " + safe_repo_path__clean}
         end
         if starts_with(safe_repo_path__clean, "/") or ends_with(safe_repo_path__clean, "/") then
             give back {ok: no, path: safe_repo_path__clean, message: "Path must be relative and file-like: " + safe_repo_path__clean}
@@ -778,8 +893,23 @@ module LazyGit
         if should_ignore__name is in APP_METADATA_NAMES then
             give back yes
         end
-        if starts_with(should_ignore__name, ".app-lazygit") and ends_with(should_ignore__name, ".tmp") then
-            give back yes
+        // Ignore every companion artifact the persistence layer writes next to
+        // the metadata: temporary files, rollback copies, quarantined corrupt
+        // records, and the cooperative lock. They must never be staged as user
+        // content.
+        if starts_with(should_ignore__name, ".app-lazygit") then
+            if ends_with(should_ignore__name, ".tmp") then
+                give back yes
+            end
+            if ends_with(should_ignore__name, BACKUP_SUFFIX) then
+                give back yes
+            end
+            if contains(should_ignore__name, QUARANTINE_MARKER) then
+                give back yes
+            end
+            if should_ignore__name is ".app-lazygit-lock" then
+                give back yes
+            end
         end
         give back no
     end
@@ -1273,24 +1403,409 @@ module LazyGit
         give back join(serialize_objects__lines, "\n")
     end
 
+    to atomic_write_text(atomic_write_text__path, atomic_write_text__data)
+        if is_blank_text(atomic_write_text__path) then
+            give back {ok: no, message: "Atomic write needs a target path."}
+        end
+        set atomic_write_text__temporary to unique_temp_path(atomic_write_text__path, "tmp")
+        if atomic_write_text__temporary is "" then
+            give back {ok: no, message: "Cannot reserve a temporary path for " + atomic_write_text__path}
+        end
+        try
+            files.write(atomic_write_text__temporary, atomic_write_text__data)
+            files.rename(atomic_write_text__temporary, atomic_write_text__path)
+        catch error of Error atomic_write_text__problem
+            remove_if_exists(atomic_write_text__temporary)
+            give back {ok: no, message: "Cannot write " + atomic_write_text__path + ": " + atomic_write_text__problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    // Keep the historical helper name for callers inside the app while routing
+    // every durable write through the unique-temporary-path implementation.
     to write_atomic(write_atomic__path, write_atomic__data)
-        set write_atomic__temporary to write_atomic__path + ".tmp"
-        files.write(write_atomic__temporary, write_atomic__data)
-        files.rename(write_atomic__temporary, write_atomic__path)
+        give back atomic_write_text(write_atomic__path, write_atomic__data)
+    end
+
+    to metadata_targets(metadata_targets__paths)
+        give back [{kind: "objects", path: metadata_targets__paths.objects_path}, {kind: "refs", path: metadata_targets__paths.refs_path}, {kind: "head", path: metadata_targets__paths.head_path}, {kind: "index", path: metadata_targets__paths.index_path}, {kind: "rebase", path: metadata_targets__paths.rebase_path}]
+    end
+
+    to metadata_valid(metadata_valid__kind, metadata_valid__text)
+        if metadata_valid__kind is "objects" then
+            if trim(metadata_valid__text) is "" then
+                give back yes
+            end
+            for each metadata_valid__line in text.split(metadata_valid__text, "\n")
+                if trim(metadata_valid__line) is not "" then
+                    set metadata_valid__parsed to parse_object_line(metadata_valid__line)
+                    if metadata_valid__parsed.ok is no then
+                        give back no
+                    end
+                end
+            end
+            give back yes
+        end
+        if metadata_valid__kind is "refs" then
+            if trim(metadata_valid__text) is "" then
+                give back yes
+            end
+            try
+                set metadata_valid__refs to json.parse(trim(metadata_valid__text))
+            catch error
+                give back no
+            end
+            set metadata_valid__refs_checked to validate_refs(metadata_valid__refs)
+            give back metadata_valid__refs_checked.ok
+        end
+        if metadata_valid__kind is "head" then
+            give back trim(metadata_valid__text) is not ""
+        end
+        if metadata_valid__kind is "index" then
+            if trim(metadata_valid__text) is "" then
+                give back yes
+            end
+            try
+                set metadata_valid__index to json.parse(trim(metadata_valid__text))
+            catch error
+                give back no
+            end
+            set metadata_valid__index_checked to validate_index(metadata_valid__index)
+            give back metadata_valid__index_checked.ok
+        end
+        if metadata_valid__kind is "rebase" then
+            if trim(metadata_valid__text) is "" then
+                give back yes
+            end
+            try
+                json.parse(trim(metadata_valid__text))
+            catch error
+                give back no
+            end
+            give back yes
+        end
+        give back no
+    end
+
+    to read_existing_text(read_existing_text__path)
+        if not files.exists(read_existing_text__path) then
+            give back {ok: yes, exists: no, text: "", message: ""}
+        end
+        try
+            set read_existing_text__text to files.read(read_existing_text__path)
+        catch error of Error read_existing_text__problem
+            give back {ok: no, exists: yes, text: "", message: read_existing_text__problem.message}
+        end
+        give back {ok: yes, exists: yes, text: read_existing_text__text, message: ""}
+    end
+
+    to snapshot_for(snapshot_for__snapshots, snapshot_for__path)
+        for each snapshot_for__item in snapshot_for__snapshots
+            if snapshot_for__item.path is snapshot_for__path then
+                give back snapshot_for__item
+            end
+        end
+        give back nothing
     end
 
     to save_repo(save_repo__repo)
         set save_repo__paths to save_repo__repo.paths
-        try
-            write_atomic(save_repo__paths.objects_path, serialize_objects(save_repo__repo))
-            write_atomic(save_repo__paths.refs_path, json.stringify(save_repo__repo.refs))
-            write_atomic(save_repo__paths.head_path, head_ref(save_repo__repo))
-            write_atomic(save_repo__paths.index_path, json.stringify(save_repo__repo.index))
-            write_atomic(save_repo__paths.rebase_path, json.stringify(save_repo__repo.rebase))
-        catch error of Error save_repo__problem
-            give back {ok: no, message: "Cannot save repository: " + save_repo__problem.message}
+        set save_repo__targets to metadata_targets(save_repo__paths)
+        set save_repo__contents to map_put([], save_repo__paths.objects_path, serialize_objects(save_repo__repo))
+        set save_repo__contents to map_put(save_repo__contents, save_repo__paths.refs_path, json.stringify(save_repo__repo.refs))
+        set save_repo__contents to map_put(save_repo__contents, save_repo__paths.head_path, head_ref(save_repo__repo))
+        set save_repo__contents to map_put(save_repo__contents, save_repo__paths.index_path, json.stringify(save_repo__repo.index))
+        set save_repo__contents to map_put(save_repo__contents, save_repo__paths.rebase_path, json.stringify(save_repo__repo.rebase))
+        set save_repo__snapshots to []
+        for each save_repo__target in save_repo__targets
+            set save_repo__existing to read_existing_text(save_repo__target.path)
+            if save_repo__existing.ok is no then
+                give back {ok: no, message: "Cannot snapshot existing metadata " + save_repo__target.path + ": " + save_repo__existing.message}
+            end
+            set save_repo__snapshots to push(save_repo__snapshots, {path: save_repo__target.path, kind: save_repo__target.kind, exists: save_repo__existing.exists, text: save_repo__existing.text})
+            if save_repo__existing.exists is yes and metadata_valid(save_repo__target.kind, save_repo__existing.text) is yes then
+                // Rollback copies are best effort: the primary save must still
+                // proceed if a backup cannot be written.
+                atomic_write_text(save_repo__target.path + BACKUP_SUFFIX, save_repo__existing.text)
+            end
+        end
+        set save_repo__staged to []
+        for each save_repo__target in save_repo__targets
+            set save_repo__temporary to unique_temp_path(save_repo__target.path, "tmp")
+            if save_repo__temporary is "" then
+                for each save_repo__cleanup in save_repo__staged
+                    remove_if_exists(save_repo__cleanup.temp)
+                end
+                give back {ok: no, message: "Cannot reserve a temporary path for " + save_repo__target.path}
+            end
+            try
+                files.write(save_repo__temporary, map_get(save_repo__contents, save_repo__target.path))
+            catch error of Error save_repo__write_problem
+                remove_if_exists(save_repo__temporary)
+                for each save_repo__cleanup in save_repo__staged
+                    remove_if_exists(save_repo__cleanup.temp)
+                end
+                give back {ok: no, message: "Cannot stage metadata " + save_repo__target.path + ": " + save_repo__write_problem.message}
+            end
+            set save_repo__staged to push(save_repo__staged, {path: save_repo__target.path, temp: save_repo__temporary})
+        end
+        set save_repo__committed to []
+        for each save_repo__item in save_repo__staged
+            try
+                files.rename(save_repo__item.temp, save_repo__item.path)
+            catch error of Error save_repo__rename_problem
+                for each save_repo__done in save_repo__committed
+                    set save_repo__original to snapshot_for(save_repo__snapshots, save_repo__done.path)
+                    if save_repo__original is nothing then
+                        remove_if_exists(save_repo__done.path)
+                    else if save_repo__original.exists is yes then
+                        atomic_write_text(save_repo__done.path, save_repo__original.text)
+                    else
+                        remove_if_exists(save_repo__done.path)
+                    end
+                end
+                for each save_repo__leftover in save_repo__staged
+                    remove_if_exists(save_repo__leftover.temp)
+                end
+                give back {ok: no, message: "Cannot commit metadata " + save_repo__item.path + ": " + save_repo__rename_problem.message}
+            end
+            set save_repo__committed to push(save_repo__committed, save_repo__item)
+        end
+        // Once every primary file is in place, refresh the rollback copies so
+        // they track the newest known-good snapshot rather than lagging one
+        // save behind. Backup failures never fail the primary save.
+        for each save_repo__target in save_repo__targets
+            set save_repo__fresh to map_get(save_repo__contents, save_repo__target.path)
+            if metadata_valid(save_repo__target.kind, save_repo__fresh) is yes then
+                atomic_write_text(save_repo__target.path + BACKUP_SUFFIX, save_repo__fresh)
+            end
         end
         give back {ok: yes, message: ""}
+    end
+
+    to restore_invalid_backups(restore_invalid_backups__root, restore_invalid_backups__include_objects)
+        set restore_invalid_backups__paths to store_paths(restore_invalid_backups__root)
+        set restore_invalid_backups__restored to []
+        for each restore_invalid_backups__target in metadata_targets(restore_invalid_backups__paths)
+            set restore_invalid_backups__handle to yes
+            if restore_invalid_backups__target.kind is "objects" and restore_invalid_backups__include_objects is no then
+                set restore_invalid_backups__handle to no
+            end
+            if restore_invalid_backups__handle is yes then
+                set restore_invalid_backups__primary to read_existing_text(restore_invalid_backups__target.path)
+                if restore_invalid_backups__primary.ok is yes and restore_invalid_backups__primary.exists is yes then
+                    if metadata_valid(restore_invalid_backups__target.kind, restore_invalid_backups__primary.text) is no then
+                        set restore_invalid_backups__backup to read_existing_text(restore_invalid_backups__target.path + BACKUP_SUFFIX)
+                        if restore_invalid_backups__backup.ok is yes and restore_invalid_backups__backup.exists is yes then
+                            if metadata_valid(restore_invalid_backups__target.kind, restore_invalid_backups__backup.text) is yes then
+                                set restore_invalid_backups__written to atomic_write_text(restore_invalid_backups__target.path, restore_invalid_backups__backup.text)
+                                if restore_invalid_backups__written.ok is yes then
+                                    set restore_invalid_backups__restored to push(restore_invalid_backups__restored, restore_invalid_backups__target.kind)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        give back restore_invalid_backups__restored
+    end
+
+    to repair_root(repair_root__root)
+        set repair_root__paths to store_paths(repair_root__root)
+        if not files.exists(repair_root__paths.objects_path) then
+            give back {ok: no, repaired: no, before: 0, after: 0, dropped: 0, message: "Not an app-lazygit repository: " + repair_root__root}
+        end
+        set repair_root__existing to read_existing_text(repair_root__paths.objects_path)
+        if repair_root__existing.ok is no then
+            give back {ok: no, repaired: no, before: 0, after: 0, dropped: 0, message: "Cannot read object database: " + repair_root__existing.message}
+        end
+        set repair_root__lines to []
+        set repair_root__quarantine to []
+        set repair_root__seen to []
+        set repair_root__before to 0
+        set repair_root__dropped to 0
+        for each repair_root__raw in text.split(repair_root__existing.text, "\n")
+            if trim(repair_root__raw) is not "" then
+                set repair_root__before to repair_root__before + 1
+                set repair_root__parsed to parse_object_line(trim(repair_root__raw))
+                if repair_root__parsed.ok is no then
+                    set repair_root__dropped to repair_root__dropped + 1
+                    set repair_root__quarantine to push(repair_root__quarantine, repair_root__raw)
+                else if repair_root__parsed.id is in repair_root__seen then
+                    set repair_root__dropped to repair_root__dropped + 1
+                    set repair_root__quarantine to push(repair_root__quarantine, repair_root__raw)
+                else
+                    set repair_root__seen to push(repair_root__seen, repair_root__parsed.id)
+                    set repair_root__lines to push(repair_root__lines, repair_root__parsed.id + " " + json.stringify(repair_root__parsed.obj))
+                end
+            end
+        end
+        set repair_root__after to length(repair_root__lines)
+        if repair_root__dropped is 0 then
+            give back {ok: yes, repaired: no, before: repair_root__before, after: repair_root__after, dropped: 0, message: ""}
+        end
+        if length(repair_root__quarantine) > 0 then
+            set repair_root__stamp to to_text(time.now().seconds)
+            set repair_root__qpath to repair_root__paths.objects_path + QUARANTINE_MARKER + repair_root__stamp
+            atomic_write_text(repair_root__qpath, join(repair_root__quarantine, "\n"))
+        end
+        set repair_root__written to atomic_write_text(repair_root__paths.objects_path, join(repair_root__lines, "\n"))
+        if repair_root__written.ok is no then
+            give back {ok: no, repaired: no, before: repair_root__before, after: repair_root__after, dropped: repair_root__dropped, message: repair_root__written.message}
+        end
+        give back {ok: yes, repaired: yes, before: repair_root__before, after: repair_root__after, dropped: repair_root__dropped, message: ""}
+    end
+
+    to restore_all_backups(restore_all_backups__root)
+        set restore_all_backups__paths to store_paths(restore_all_backups__root)
+        set restore_all_backups__restored to []
+        for each restore_all_backups__target in metadata_targets(restore_all_backups__paths)
+            set restore_all_backups__backup to read_existing_text(restore_all_backups__target.path + BACKUP_SUFFIX)
+            if restore_all_backups__backup.ok is yes and restore_all_backups__backup.exists is yes then
+                if metadata_valid(restore_all_backups__target.kind, restore_all_backups__backup.text) is yes then
+                    set restore_all_backups__written to atomic_write_text(restore_all_backups__target.path, restore_all_backups__backup.text)
+                    if restore_all_backups__written.ok is yes then
+                        set restore_all_backups__restored to push(restore_all_backups__restored, restore_all_backups__target.kind)
+                    end
+                end
+            end
+        end
+        give back restore_all_backups__restored
+    end
+
+    to merge_kind_lists(merge_kind_lists__base, merge_kind_lists__extra)
+        set merge_kind_lists__merged to merge_kind_lists__base
+        for each merge_kind_lists__kind in merge_kind_lists__extra
+            if not (merge_kind_lists__kind is in merge_kind_lists__merged) then
+                set merge_kind_lists__merged to push(merge_kind_lists__merged, merge_kind_lists__kind)
+            end
+        end
+        give back merge_kind_lists__merged
+    end
+
+    // ---- cooperative repository lock ---------------------------------------
+
+    to new_lock_token(new_lock_token__repo)
+        set new_lock_token__now to time.now()
+        set new_lock_token__seed to ""
+        if is_record(new_lock_token__repo) and is_record(new_lock_token__repo.paths) then
+            set new_lock_token__seed to new_lock_token__repo.paths.base
+        end
+        give back "pid-" + to_text(current_pid("/proc")) + "-" + to_text(new_lock_token__now.seconds) + "-" + to_text(new_lock_token__now.nanoseconds) + "-" + new_lock_token__seed
+    end
+
+    to lock_status(lock_status__repo, lock_status__stale_age)
+        set lock_status__path to ""
+        if is_record(lock_status__repo) and is_record(lock_status__repo.paths) then
+            set lock_status__path to lock_status__repo.paths.lock_path
+        end
+        if lock_status__path is "" or not files.exists(lock_status__path) then
+            give back {locked: no, stale: no, corrupt: no, age: 0, payload: nothing, message: "No lock present."}
+        end
+        set lock_status__raw to read_existing_text(lock_status__path)
+        if lock_status__raw.ok is no then
+            give back {locked: yes, stale: yes, corrupt: yes, age: 0, payload: nothing, message: "Lock is unreadable: " + lock_status__raw.message}
+        end
+        set lock_status__payload to nothing
+        try
+            set lock_status__payload to json.parse(trim(lock_status__raw.text))
+        catch error
+            give back {locked: yes, stale: yes, corrupt: yes, age: 0, payload: nothing, message: "Lock is not valid JSON."}
+        end
+        if not is_record(lock_status__payload) then
+            give back {locked: yes, stale: yes, corrupt: yes, age: 0, payload: nothing, message: "Lock payload is not an object."}
+        end
+        if not is_number(lock_status__payload.pid) or not is_text(lock_status__payload.token) or not is_number(lock_status__payload.time) then
+            give back {locked: yes, stale: yes, corrupt: yes, age: 0, payload: lock_status__payload, message: "Lock payload is missing required fields."}
+        end
+        set lock_status__threshold to LOCK_STALE_AGE
+        if is_number(lock_status__stale_age) and lock_status__stale_age > 0 then
+            set lock_status__threshold to floor(lock_status__stale_age)
+        end
+        set lock_status__age to time.now().seconds - floor(lock_status__payload.time)
+        if lock_status__age < 0 then
+            set lock_status__age to 0
+        end
+        set lock_status__stale to lock_status__age >= lock_status__threshold
+        set lock_status__message to ""
+        if process_alive(lock_status__payload.pid, "/proc") is no then
+            set lock_status__stale to yes
+            set lock_status__message to "Lock owner process " + to_text(floor(lock_status__payload.pid)) + " is no longer running."
+        end
+        give back {locked: yes, stale: lock_status__stale, corrupt: no, age: lock_status__age, payload: lock_status__payload, message: lock_status__message}
+    end
+
+    to lock_info(lock_info__repo)
+        give back lock_status(lock_info__repo, LOCK_STALE_AGE)
+    end
+
+    to acquire_lock_aged(acquire_lock_aged__repo, acquire_lock_aged__stale_age)
+        set acquire_lock_aged__status to lock_status(acquire_lock_aged__repo, acquire_lock_aged__stale_age)
+        if acquire_lock_aged__status.locked is yes then
+            if acquire_lock_aged__status.stale is no then
+                set acquire_lock_aged__owner to acquire_lock_aged__status.payload
+                if is_record(acquire_lock_aged__owner) then
+                    give back {ok: no, token: "", status: acquire_lock_aged__status, message: "Repository is locked by process " + to_text(acquire_lock_aged__owner.pid) + " (age " + to_text(acquire_lock_aged__status.age) + "s)."}
+                end
+                give back {ok: no, token: "", status: acquire_lock_aged__status, message: "Repository is locked."}
+            end
+        end
+        set acquire_lock_aged__token to new_lock_token(acquire_lock_aged__repo)
+        set acquire_lock_aged__payload to {pid: current_pid("/proc"), token: acquire_lock_aged__token, time: time.now().seconds}
+        set acquire_lock_aged__written to atomic_write_text(acquire_lock_aged__repo.paths.lock_path, json.stringify(acquire_lock_aged__payload))
+        if acquire_lock_aged__written.ok is no then
+            give back {ok: no, token: "", status: acquire_lock_aged__status, message: "Cannot acquire repository lock: " + acquire_lock_aged__written.message}
+        end
+        set acquire_lock_aged__verify to lock_status(acquire_lock_aged__repo, acquire_lock_aged__stale_age)
+        if not is_record(acquire_lock_aged__verify.payload) then
+            give back {ok: no, token: "", status: acquire_lock_aged__verify, message: "Cannot verify repository lock."}
+        end
+        if acquire_lock_aged__verify.payload.token is not acquire_lock_aged__token then
+            give back {ok: no, token: "", status: acquire_lock_aged__verify, message: "Repository lock was taken by another process."}
+        end
+        give back {ok: yes, token: acquire_lock_aged__token, status: acquire_lock_aged__verify, message: ""}
+    end
+
+    to acquire_lock(acquire_lock__repo)
+        give back acquire_lock_aged(acquire_lock__repo, LOCK_STALE_AGE)
+    end
+
+    to release_lock(release_lock__repo)
+        if not is_record(release_lock__repo) or not is_record(release_lock__repo.paths) then
+            give back no
+        end
+        give back remove_if_exists(release_lock__repo.paths.lock_path)
+    end
+
+    to release_lock_owned(release_lock_owned__repo, release_lock_owned__token)
+        set release_lock_owned__status to lock_status(release_lock_owned__repo, LOCK_STALE_AGE)
+        if release_lock_owned__status.locked is no then
+            give back no
+        end
+        if not is_record(release_lock_owned__status.payload) then
+            give back no
+        end
+        if release_lock_owned__status.payload.token is not release_lock_owned__token then
+            give back no
+        end
+        give back remove_if_exists(release_lock_owned__repo.paths.lock_path)
+    end
+
+    to refresh_lock(refresh_lock__repo, refresh_lock__token)
+        set refresh_lock__status to lock_status(refresh_lock__repo, LOCK_STALE_AGE)
+        if refresh_lock__status.locked is no then
+            give back no
+        end
+        if not is_record(refresh_lock__status.payload) then
+            give back no
+        end
+        if refresh_lock__status.payload.token is not refresh_lock__token then
+            give back no
+        end
+        set refresh_lock__payload to {pid: current_pid("/proc"), token: refresh_lock__token, time: time.now().seconds}
+        set refresh_lock__written to atomic_write_text(refresh_lock__repo.paths.lock_path, json.stringify(refresh_lock__payload))
+        give back refresh_lock__written.ok
     end
 
     to load_repo(load_repo__root)
@@ -1447,12 +1962,24 @@ module LazyGit
 
     to remove_repo(remove_repo__root)
         set remove_repo__paths to store_paths(remove_repo__root)
-        for each remove_repo__target in [remove_repo__paths.objects_path, remove_repo__paths.refs_path, remove_repo__paths.head_path, remove_repo__paths.index_path, remove_repo__paths.rebase_path]
-            if files.exists(remove_repo__target) then
-                try
-                    files.delete(remove_repo__target)
-                catch error
-                    set remove_repo__ignored to yes
+        for each remove_repo__target in [remove_repo__paths.objects_path, remove_repo__paths.refs_path, remove_repo__paths.head_path, remove_repo__paths.index_path, remove_repo__paths.rebase_path, remove_repo__paths.lock_path]
+            remove_if_exists(remove_repo__target)
+            remove_if_exists(remove_repo__target + BACKUP_SUFFIX)
+        end
+        set remove_repo__parent to path_parent(remove_repo__paths.base)
+        set remove_repo__prefix to path_name(remove_repo__paths.base)
+        set remove_repo__parent_text to to_text(remove_repo__parent)
+        set remove_repo__prefix_text to to_text(remove_repo__prefix)
+        if remove_repo__parent_text is not "" and remove_repo__prefix_text is not "" then
+            try
+                set remove_repo__names to path.list(remove_repo__parent_text)
+            catch error of Error remove_repo__list_problem
+                set remove_repo__names to []
+            end
+            for each remove_repo__name in remove_repo__names
+                set remove_repo__name_text to to_text(remove_repo__name)
+                if remove_repo__name_text is remove_repo__prefix_text or starts_with(remove_repo__name_text, remove_repo__prefix_text + "-") or starts_with(remove_repo__name_text, remove_repo__prefix_text + ".") then
+                    remove_if_exists(join_path(remove_repo__parent_text, remove_repo__name_text))
                 end
             end
         end
@@ -1512,6 +2039,9 @@ module LazyGit
                     set fsck_repo__issues to push(fsck_repo__issues, "Duplicate ref name: " + fsck_repo__ref.name)
                 end
                 set fsck_repo__ref_names to push(fsck_repo__ref_names, fsck_repo__ref.name)
+                if not starts_with(fsck_repo__ref.name, "refs/") then
+                    set fsck_repo__issues to push(fsck_repo__issues, "Ref name is not under refs/: " + fsck_repo__ref.name)
+                end
                 if not object_is_type(fsck_repo__repo, fsck_repo__ref.id, OBJ_COMMIT) then
                     set fsck_repo__issues to push(fsck_repo__issues, "Ref " + fsck_repo__ref.name + " points to a missing commit: " + short_id(fsck_repo__ref.id))
                 end
@@ -1564,11 +2094,28 @@ module LazyGit
                     end
                 end
                 if is_list(fsck_repo__repo.rebase.todo) then
+                    set fsck_repo__todo_ids to []
                     for each fsck_repo__command in fsck_repo__repo.rebase.todo
                         if not is_record(fsck_repo__command) then
                             set fsck_repo__issues to push(fsck_repo__issues, "Rebase todo entry must be an object.")
                         else if not object_is_type(fsck_repo__repo, fsck_repo__command.id, OBJ_COMMIT) then
                             set fsck_repo__issues to push(fsck_repo__issues, "Rebase todo references a missing commit: " + short_id(fsck_repo__command.id))
+                        else
+                            if fsck_repo__command.id is in fsck_repo__todo_ids then
+                                set fsck_repo__issues to push(fsck_repo__issues, "Rebase todo lists a duplicate commit: " + short_id(fsck_repo__command.id))
+                            end
+                            set fsck_repo__todo_ids to push(fsck_repo__todo_ids, fsck_repo__command.id)
+                        end
+                    end
+                end
+                if is_list(fsck_repo__repo.rebase.mapping) then
+                    for each fsck_repo__mapping in fsck_repo__repo.rebase.mapping
+                        if not is_record(fsck_repo__mapping) then
+                            set fsck_repo__issues to push(fsck_repo__issues, "Rebase mapping entry must be an object.")
+                        else if is_text(fsck_repo__mapping.value) and fsck_repo__mapping.value is not "" then
+                            if not object_is_type(fsck_repo__repo, fsck_repo__mapping.value, OBJ_COMMIT) then
+                                set fsck_repo__issues to push(fsck_repo__issues, "Rebase mapping references a missing commit: " + short_id(fsck_repo__mapping.value))
+                            end
                         end
                     end
                 end
@@ -1579,6 +2126,128 @@ module LazyGit
             set fsck_repo__message to fsck_repo__issues[0]
         end
         give back {ok: length(fsck_repo__issues) is 0, issues: fsck_repo__issues, objects: length(fsck_repo__repo.objects), refs: length(fsck_repo__repo.refs), index: length(fsck_repo__repo.index), message: fsck_repo__message}
+    end
+
+    to collect_reachable(collect_reachable__repo)
+        set collect_reachable__pending to []
+        set collect_reachable__head to head_commit(collect_reachable__repo)
+        if collect_reachable__head.id is not nothing then
+            set collect_reachable__pending to push(collect_reachable__pending, collect_reachable__head.id)
+        end
+        for each collect_reachable__ref in collect_reachable__repo.refs
+            if is_text(collect_reachable__ref.id) and collect_reachable__ref.id is not "" then
+                set collect_reachable__pending to push(collect_reachable__pending, collect_reachable__ref.id)
+            end
+        end
+        for each collect_reachable__entry in collect_reachable__repo.index
+            if is_text(collect_reachable__entry.id) and collect_reachable__entry.id is not "" then
+                set collect_reachable__pending to push(collect_reachable__pending, collect_reachable__entry.id)
+            end
+        end
+        set collect_reachable__seen to []
+        set collect_reachable__missing to []
+        while length(collect_reachable__pending) > 0
+            set collect_reachable__current to collect_reachable__pending[length(collect_reachable__pending) - 1]
+            set collect_reachable__pending to take(collect_reachable__pending, length(collect_reachable__pending) - 1)
+            if not (collect_reachable__current is in collect_reachable__seen) then
+                set collect_reachable__seen to push(collect_reachable__seen, collect_reachable__current)
+                set collect_reachable__read to read_object(collect_reachable__repo, collect_reachable__current)
+                if collect_reachable__read.ok is no then
+                    set collect_reachable__missing to push(collect_reachable__missing, collect_reachable__current)
+                else if collect_reachable__read.obj.type is OBJ_COMMIT then
+                    set collect_reachable__pending to push(collect_reachable__pending, collect_reachable__read.obj.tree)
+                    for each collect_reachable__parent in collect_reachable__read.obj.parents
+                        set collect_reachable__pending to push(collect_reachable__pending, collect_reachable__parent)
+                    end
+                else if collect_reachable__read.obj.type is OBJ_TREE then
+                    for each collect_reachable__tree_entry in collect_reachable__read.obj.entries
+                        set collect_reachable__pending to push(collect_reachable__pending, collect_reachable__tree_entry.id)
+                    end
+                end
+            end
+        end
+        set collect_reachable__message to ""
+        if length(collect_reachable__missing) > 0 then
+            set collect_reachable__message to "Cannot reach object: " + short_id(collect_reachable__missing[0])
+        end
+        give back {ok: length(collect_reachable__missing) is 0, ids: collect_reachable__seen, missing: collect_reachable__missing, message: collect_reachable__message}
+    end
+
+    to gc_repo(gc_repo__repo, gc_repo__dry_run)
+        set gc_repo__reachable to collect_reachable(gc_repo__repo)
+        if gc_repo__reachable.ok is no then
+            give back {ok: no, repo: gc_repo__repo, dry_run: gc_repo__dry_run, before: length(gc_repo__repo.objects), after: length(gc_repo__repo.objects), removed: 0, removed_ids: [], message: "Refusing to collect garbage: " + gc_repo__reachable.message}
+        end
+        set gc_repo__kept to []
+        set gc_repo__keep_seen to []
+        set gc_repo__removed_ids to []
+        for each gc_repo__item in gc_repo__repo.objects
+            if (gc_repo__item.id is in gc_repo__reachable.ids) and not (gc_repo__item.id is in gc_repo__keep_seen) then
+                set gc_repo__keep_seen to push(gc_repo__keep_seen, gc_repo__item.id)
+                set gc_repo__kept to push(gc_repo__kept, gc_repo__item)
+            else
+                set gc_repo__removed_ids to push(gc_repo__removed_ids, gc_repo__item.id)
+            end
+        end
+        set gc_repo__before to length(gc_repo__repo.objects)
+        set gc_repo__after to length(gc_repo__kept)
+        if gc_repo__dry_run is yes then
+            give back {ok: yes, repo: gc_repo__repo, dry_run: yes, before: gc_repo__before, after: gc_repo__after, removed: gc_repo__before - gc_repo__after, removed_ids: gc_repo__removed_ids, message: ""}
+        end
+        set gc_repo__next to gc_repo__repo
+        set gc_repo__next.objects to gc_repo__kept
+        set gc_repo__saved to save_repo(gc_repo__next)
+        if gc_repo__saved.ok is no then
+            give back {ok: no, repo: gc_repo__repo, dry_run: no, before: gc_repo__before, after: gc_repo__after, removed: 0, removed_ids: gc_repo__removed_ids, message: gc_repo__saved.message}
+        end
+        give back {ok: yes, repo: gc_repo__next, dry_run: no, before: gc_repo__before, after: gc_repo__after, removed: gc_repo__before - gc_repo__after, removed_ids: gc_repo__removed_ids, message: ""}
+    end
+
+    to load_repo_recovering(load_repo_recovering__root)
+        set load_repo_recovering__first to load_repo(load_repo_recovering__root)
+        set load_repo_recovering__first_message to load_repo_recovering__first.message
+        if load_repo_recovering__first.ok is yes then
+            set load_repo_recovering__first_checked to fsck_repo(load_repo_recovering__first.repo)
+            if load_repo_recovering__first_checked.ok is yes then
+                give back {ok: yes, repo: load_repo_recovering__first.repo, recovered: no, repaired: no, restored: [], message: ""}
+            end
+            set load_repo_recovering__first_message to load_repo_recovering__first_checked.message
+        end
+        set load_repo_recovering__restored to restore_invalid_backups(load_repo_recovering__root, no)
+        set load_repo_recovering__repaired to {ok: yes, repaired: no, before: 0, after: 0, dropped: 0, message: ""}
+        set load_repo_recovering__paths to store_paths(load_repo_recovering__root)
+        set load_repo_recovering__objects to read_existing_text(load_repo_recovering__paths.objects_path)
+        if load_repo_recovering__objects.ok is yes and load_repo_recovering__objects.exists is yes then
+            if metadata_valid("objects", load_repo_recovering__objects.text) is no then
+                set load_repo_recovering__repaired to repair_root(load_repo_recovering__root)
+            end
+        end
+        set load_repo_recovering__second to load_repo(load_repo_recovering__root)
+        if load_repo_recovering__second.ok is yes then
+            set load_repo_recovering__second_checked to fsck_repo(load_repo_recovering__second.repo)
+            if load_repo_recovering__second_checked.ok is yes then
+                give back {ok: yes, repo: load_repo_recovering__second.repo, recovered: yes, repaired: load_repo_recovering__repaired.repaired, restored: load_repo_recovering__restored, message: load_repo_recovering__first_message}
+            end
+        end
+        set load_repo_recovering__forced to restore_all_backups(load_repo_recovering__root)
+        set load_repo_recovering__restored to merge_kind_lists(load_repo_recovering__restored, load_repo_recovering__forced)
+        set load_repo_recovering__third to load_repo(load_repo_recovering__root)
+        if load_repo_recovering__third.ok is yes then
+            set load_repo_recovering__third_checked to fsck_repo(load_repo_recovering__third.repo)
+            if load_repo_recovering__third_checked.ok is yes then
+                give back {ok: yes, repo: load_repo_recovering__third.repo, recovered: yes, repaired: load_repo_recovering__repaired.repaired, restored: load_repo_recovering__restored, message: load_repo_recovering__first_message}
+            end
+        end
+        if load_repo_recovering__third.ok is yes then
+            give back {ok: yes, repo: load_repo_recovering__third.repo, recovered: yes, repaired: load_repo_recovering__repaired.repaired, restored: load_repo_recovering__restored, message: load_repo_recovering__third_checked.message}
+        end
+        if load_repo_recovering__second.ok is yes then
+            give back {ok: yes, repo: load_repo_recovering__second.repo, recovered: yes, repaired: load_repo_recovering__repaired.repaired, restored: load_repo_recovering__restored, message: load_repo_recovering__second_checked.message}
+        end
+        if load_repo_recovering__first.ok is yes then
+            give back {ok: yes, repo: load_repo_recovering__first.repo, recovered: no, repaired: load_repo_recovering__repaired.repaired, restored: load_repo_recovering__restored, message: load_repo_recovering__first_message}
+        end
+        give back {ok: no, repo: nothing, recovered: no, repaired: load_repo_recovering__repaired.repaired, restored: load_repo_recovering__restored, message: load_repo_recovering__third.message}
     end
 
     // ---- commit graph -------------------------------------------------------
@@ -1903,6 +2572,9 @@ module LazyGit
         set valid_branch_name__clean to trim(valid_branch_name__value)
         if valid_branch_name__clean is "" then
             give back {ok: no, name: "", message: "Branch name must be non-empty text."}
+        end
+        if has_control_char(valid_branch_name__clean) then
+            give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
         end
         if starts_with(valid_branch_name__clean, "-") or starts_with(valid_branch_name__clean, "/") or ends_with(valid_branch_name__clean, "/") then
             give back {ok: no, name: valid_branch_name__clean, message: "Invalid branch name: " + valid_branch_name__clean}
@@ -3393,11 +4065,11 @@ module LazyGit
     // ---- CLI ----------------------------------------------------------------
 
     to usage()
-        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph                      Render the commit graph\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch-delete NAME [--force]     Delete a branch\n  checkout NAME                    Move HEAD to a branch or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit status or graph JSON\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md."
+        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph [--oneline]          Render the commit graph\n  cat-file | show TARGET           Print an object body (id, prefix, or ref)\n  rev-parse TARGET [--short]       Resolve a ref or object prefix to an id\n  diff [PATH]                      Show line diffs for PATH or changed paths\n  ls-files | index [PATH...]       List indexed paths\n  count-objects | stats            Count objects, refs and index entries\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch --show-current            Print the current branch\n  branch-delete NAME [--force]     Delete a branch\n  checkout NAME                    Move HEAD to a branch or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  repair                           Drop corrupt or duplicate object records\n  recover                          Restore metadata from backups and repairs\n  gc [--dry-run]                   Remove unreachable objects\n  lock | unlock                    Inspect or remove the repository lock\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit structured JSON where supported\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n  --short              Print short object ids\n  --oneline            One line per commit for log\n  --show-current       Print the checked out branch name\n  --dry-run, -n        Report changes without writing them\n  --repair             Repair the object database before continuing\n  --stale-lock-age N   Treat locks older than N seconds as stale\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-002.\n"
     end
 
     to default_options()
-        give back {command: "tui", has_command: no, repo: ".", once: no, json: no, help: no, version: no, amend: no, force: no, message: "", author: DEFAULT_AUTHOR, base: "", todo_file: "", ref: "", page_size: DEFAULT_PAGE_SIZE, positional: [], unknown: [], errors: []}
+        give back {command: "tui", has_command: no, repo: ".", once: no, json: no, help: no, version: no, amend: no, force: no, short: no, dry_run: no, repair: no, name_only: no, oneline: no, show_current: no, message: "", author: DEFAULT_AUTHOR, base: "", todo_file: "", ref: "", stale_lock_age: 0, page_size: DEFAULT_PAGE_SIZE, positional: [], unknown: [], errors: []}
     end
 
     to parse_value_option(parse_value_option__options, parse_value_option__name, parse_value_option__value)
@@ -3424,6 +4096,18 @@ module LazyGit
                 set parse_value_option__options.errors to push(parse_value_option__options.errors, "invalid value for --page-size: " + parse_value_option__value)
             else
                 set parse_value_option__options.page_size to floor(parse_value_option__parsed)
+            end
+        else if parse_value_option__name is "stale-lock-age" then
+            set parse_value_option__parsed to 0
+            try
+                set parse_value_option__parsed to to_number(parse_value_option__value)
+            catch error
+                set parse_value_option__parsed to 0
+            end
+            if parse_value_option__parsed <= 0 then
+                set parse_value_option__options.errors to push(parse_value_option__options.errors, "invalid value for --stale-lock-age: " + parse_value_option__value)
+            else
+                set parse_value_option__options.stale_lock_age to floor(parse_value_option__parsed)
             end
         else
             set parse_value_option__options.unknown to push(parse_value_option__options.unknown, "--" + parse_value_option__name)
@@ -3454,7 +4138,25 @@ module LazyGit
             else if parse_args__token is "--force" or parse_args__token is "-f" then
                 set parse_args__options.force to yes
                 set parse_args__idx to parse_args__idx + 1
-            else if parse_args__token is "--repo" or parse_args__token is "-C" or parse_args__token is "--message" or parse_args__token is "-m" or parse_args__token is "--author" or parse_args__token is "--base" or parse_args__token is "--todo" or parse_args__token is "--ref" or parse_args__token is "--page-size" then
+            else if parse_args__token is "--short" then
+                set parse_args__options.short to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--dry-run" or parse_args__token is "-n" then
+                set parse_args__options.dry_run to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--repair" then
+                set parse_args__options.repair to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--name-only" then
+                set parse_args__options.name_only to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--oneline" then
+                set parse_args__options.oneline to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--show-current" then
+                set parse_args__options.show_current to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--repo" or parse_args__token is "-C" or parse_args__token is "--message" or parse_args__token is "-m" or parse_args__token is "--author" or parse_args__token is "--base" or parse_args__token is "--todo" or parse_args__token is "--ref" or parse_args__token is "--page-size" or parse_args__token is "--stale-lock-age" then
                 if parse_args__idx + 1 >= length(parse_args__arguments) then
                     set parse_args__options.errors to push(parse_args__options.errors, parse_args__token + " needs a value")
                     set parse_args__idx to parse_args__idx + 1
@@ -3501,7 +4203,288 @@ module LazyGit
         end
     end
 
-    to run_cli(run_cli__options)
+    to cli_resolve_object(cli_resolve_object__repo, cli_resolve_object__target)
+        if is_blank_text(cli_resolve_object__target) then
+            give back {ok: no, id: "", message: "Object target must be non-empty text."}
+        end
+        set cli_resolve_object__clean to trim(cli_resolve_object__target)
+        if object_exists(cli_resolve_object__repo, cli_resolve_object__clean) then
+            give back {ok: yes, id: cli_resolve_object__clean, message: ""}
+        end
+        set cli_resolve_object__ref to resolve_ref(cli_resolve_object__repo, cli_resolve_object__clean)
+        if cli_resolve_object__ref.id is not nothing then
+            if object_exists(cli_resolve_object__repo, cli_resolve_object__ref.id) then
+                give back {ok: yes, id: cli_resolve_object__ref.id, message: ""}
+            end
+        end
+        set cli_resolve_object__matches to []
+        for each cli_resolve_object__item in cli_resolve_object__repo.objects
+            if starts_with(cli_resolve_object__item.id, cli_resolve_object__clean) then
+                set cli_resolve_object__matches to push(cli_resolve_object__matches, cli_resolve_object__item.id)
+            end
+        end
+        if length(cli_resolve_object__matches) is 0 then
+            give back {ok: no, id: "", message: "Unknown object: " + cli_resolve_object__clean}
+        end
+        if length(cli_resolve_object__matches) > 1 then
+            give back {ok: no, id: "", message: "Ambiguous object prefix: " + cli_resolve_object__clean}
+        end
+        give back {ok: yes, id: cli_resolve_object__matches[0], message: ""}
+    end
+
+    to cli_cat_file(cli_cat_file__repo, cli_cat_file__options)
+        if length(cli_cat_file__options.positional) is not 1 then
+            give back {ok: no, output: "", changed: no, message: "cat-file needs exactly one object id, prefix, or ref"}
+        end
+        set cli_cat_file__resolved to cli_resolve_object(cli_cat_file__repo, cli_cat_file__options.positional[0])
+        if cli_cat_file__resolved.ok is no then
+            give back {ok: no, output: "", changed: no, message: cli_cat_file__resolved.message}
+        end
+        set cli_cat_file__read to read_object(cli_cat_file__repo, cli_cat_file__resolved.id)
+        if cli_cat_file__read.ok is no then
+            give back {ok: no, output: "", changed: no, message: cli_cat_file__read.message}
+        end
+        if cli_cat_file__options.json is yes then
+            give back {ok: yes, output: json.stringify(cli_cat_file__read.obj), changed: no, message: ""}
+        end
+        give back {ok: yes, output: object_body(cli_cat_file__read.obj), changed: no, message: ""}
+    end
+
+    to cli_rev_parse(cli_rev_parse__repo, cli_rev_parse__options)
+        if length(cli_rev_parse__options.positional) is not 1 then
+            give back {ok: no, output: "", changed: no, message: "rev-parse needs exactly one object id, prefix, or ref"}
+        end
+        set cli_rev_parse__resolved to cli_resolve_object(cli_rev_parse__repo, cli_rev_parse__options.positional[0])
+        if cli_rev_parse__resolved.ok is no then
+            give back {ok: no, output: "", changed: no, message: cli_rev_parse__resolved.message}
+        end
+        if cli_rev_parse__options.json is yes then
+            give back {ok: yes, output: json.stringify({id: cli_rev_parse__resolved.id, short: short_id(cli_rev_parse__resolved.id)}), changed: no, message: ""}
+        end
+        if cli_rev_parse__options.short is yes then
+            give back {ok: yes, output: short_id(cli_rev_parse__resolved.id), changed: no, message: ""}
+        end
+        give back {ok: yes, output: cli_rev_parse__resolved.id, changed: no, message: ""}
+    end
+
+    to cli_ls_files(cli_ls_files__repo, cli_ls_files__options)
+        set cli_ls_files__filters to []
+        for each cli_ls_files__arg in cli_ls_files__options.positional
+            set cli_ls_files__safe to safe_repo_path(cli_ls_files__arg)
+            if cli_ls_files__safe.ok is no then
+                give back {ok: no, output: "", changed: no, message: cli_ls_files__safe.message}
+            end
+            set cli_ls_files__filters to push(cli_ls_files__filters, cli_ls_files__safe.path)
+        end
+        set cli_ls_files__entries to []
+        for each cli_ls_files__entry in sort(cli_ls_files__repo.index, "path")
+            set cli_ls_files__include to no
+            if length(cli_ls_files__filters) is 0 then
+                set cli_ls_files__include to yes
+            else
+                for each cli_ls_files__filter in cli_ls_files__filters
+                    if cli_ls_files__entry.path is cli_ls_files__filter or starts_with(cli_ls_files__entry.path, cli_ls_files__filter + "/") then
+                        set cli_ls_files__include to yes
+                    end
+                end
+            end
+            if cli_ls_files__include is yes then
+                set cli_ls_files__entries to push(cli_ls_files__entries, cli_ls_files__entry)
+            end
+        end
+        if cli_ls_files__options.json is yes then
+            give back {ok: yes, output: json.stringify(cli_ls_files__entries), changed: no, message: ""}
+        end
+        set cli_ls_files__lines to []
+        for each cli_ls_files__entry in cli_ls_files__entries
+            set cli_ls_files__lines to push(cli_ls_files__lines, cli_ls_files__entry.path)
+        end
+        give back {ok: yes, output: join(cli_ls_files__lines, "\n"), changed: no, message: ""}
+    end
+
+    to cli_diff(cli_diff__repo, cli_diff__options)
+        if length(cli_diff__options.positional) > 1 then
+            give back {ok: no, output: "", changed: no, message: "diff accepts at most one path"}
+        end
+        set cli_diff__paths to []
+        if length(cli_diff__options.positional) is 1 then
+            set cli_diff__safe to safe_repo_path(cli_diff__options.positional[0])
+            if cli_diff__safe.ok is no then
+                give back {ok: no, output: "", changed: no, message: cli_diff__safe.message}
+            end
+            set cli_diff__paths to push(cli_diff__paths, cli_diff__safe.path)
+        else
+            set cli_diff__current to status(cli_diff__repo)
+            for each cli_diff__item in cli_diff__current.staged
+                if not (cli_diff__item.path is in cli_diff__paths) then
+                    set cli_diff__paths to push(cli_diff__paths, cli_diff__item.path)
+                end
+            end
+            for each cli_diff__item in cli_diff__current.unstaged
+                if not (cli_diff__item.path is in cli_diff__paths) then
+                    set cli_diff__paths to push(cli_diff__paths, cli_diff__item.path)
+                end
+            end
+            for each cli_diff__path in cli_diff__current.untracked
+                if not (cli_diff__path is in cli_diff__paths) then
+                    set cli_diff__paths to push(cli_diff__paths, cli_diff__path)
+                end
+            end
+        end
+        set cli_diff__paths to sort(cli_diff__paths)
+        set cli_diff__records to []
+        set cli_diff__lines to []
+        for each cli_diff__path in cli_diff__paths
+            set cli_diff__diff to diff_for_path(cli_diff__repo, cli_diff__path)
+            set cli_diff__records to push(cli_diff__records, {path: cli_diff__path, lines: cli_diff__diff})
+            if length(cli_diff__paths) > 1 then
+                set cli_diff__lines to push(cli_diff__lines, "--- " + cli_diff__path + " ---")
+            end
+            for each cli_diff__line in cli_diff__diff
+                set cli_diff__lines to push(cli_diff__lines, cli_diff__line)
+            end
+        end
+        if cli_diff__options.json is yes then
+            give back {ok: yes, output: json.stringify(cli_diff__records), changed: no, message: ""}
+        end
+        if length(cli_diff__lines) is 0 then
+            give back {ok: yes, output: "(no changes)", changed: no, message: ""}
+        end
+        give back {ok: yes, output: join(cli_diff__lines, "\n"), changed: no, message: ""}
+    end
+
+    to cli_count_objects(cli_count_objects__repo)
+        set cli_count_objects__blobs to 0
+        set cli_count_objects__trees to 0
+        set cli_count_objects__commits to 0
+        for each cli_count_objects__item in cli_count_objects__repo.objects
+            if cli_count_objects__item.obj.type is OBJ_BLOB then
+                set cli_count_objects__blobs to cli_count_objects__blobs + 1
+            else if cli_count_objects__item.obj.type is OBJ_TREE then
+                set cli_count_objects__trees to cli_count_objects__trees + 1
+            else if cli_count_objects__item.obj.type is OBJ_COMMIT then
+                set cli_count_objects__commits to cli_count_objects__commits + 1
+            end
+        end
+        give back {objects: length(cli_count_objects__repo.objects), blobs: cli_count_objects__blobs, trees: cli_count_objects__trees, commits: cli_count_objects__commits, refs: length(cli_count_objects__repo.refs), index: length(cli_count_objects__repo.index), head: head_commit(cli_count_objects__repo).id}
+    end
+
+    to cli_count_objects_text(cli_count_objects_text__repo)
+        set cli_count_objects_text__counts to cli_count_objects(cli_count_objects_text__repo)
+        give back join(["objects " + to_text(cli_count_objects_text__counts.objects), "blobs " + to_text(cli_count_objects_text__counts.blobs), "trees " + to_text(cli_count_objects_text__counts.trees), "commits " + to_text(cli_count_objects_text__counts.commits), "refs " + to_text(cli_count_objects_text__counts.refs), "index " + to_text(cli_count_objects_text__counts.index)], "\n")
+    end
+
+    to cli_lock_text(cli_lock_text__repo)
+        set cli_lock_text__status to lock_info(cli_lock_text__repo)
+        if cli_lock_text__status.locked is no then
+            give back "No lock present."
+        end
+        if cli_lock_text__status.corrupt is yes then
+            give back "Lock is corrupt or unreadable. Run 'unlock' to remove it."
+        end
+        set cli_lock_text__stale to "fresh"
+        if cli_lock_text__status.stale is yes then
+            set cli_lock_text__stale to "stale"
+        end
+        give back "Lock held by pid " + to_text(cli_lock_text__status.payload.pid) + " for " + to_text(cli_lock_text__status.age) + "s (" + cli_lock_text__stale + ")."
+    end
+
+    to cli_repair(cli_repair__root)
+        set cli_repair__result to repair_root(cli_repair__root)
+        if cli_repair__result.ok is no then
+            give back {ok: no, output: "", changed: no, message: cli_repair__result.message}
+        end
+        set cli_repair__loaded to load_repo(cli_repair__root)
+        if cli_repair__loaded.ok is no then
+            give back {ok: no, output: "", changed: cli_repair__result.dropped > 0, message: cli_repair__loaded.message}
+        end
+        set cli_repair__checked to fsck_repo(cli_repair__loaded.repo)
+        set cli_repair__text to "Repaired object database: " + to_text(cli_repair__result.before) + " -> " + to_text(cli_repair__result.after) + " records, dropped " + to_text(cli_repair__result.dropped) + "."
+        if cli_repair__checked.ok is no then
+            set cli_repair__text to cli_repair__text + " Remaining issue: " + cli_repair__checked.message
+        end
+        give back {ok: cli_repair__checked.ok, output: cli_repair__text, changed: cli_repair__result.dropped > 0, message: cli_repair__checked.message}
+    end
+
+    to cli_recover(cli_recover__root)
+        set cli_recover__result to load_repo_recovering(cli_recover__root)
+        if cli_recover__result.ok is no then
+            give back {ok: no, output: "", changed: no, message: cli_recover__result.message}
+        end
+        set cli_recover__checked to fsck_repo(cli_recover__result.repo)
+        set cli_recover__parts to ["Recovered repository."]
+        set cli_recover__parts to push(cli_recover__parts, "repaired=" + to_text(cli_recover__result.repaired) + " restored=" + to_text(length(cli_recover__result.restored)))
+        if length(cli_recover__result.restored) > 0 then
+            set cli_recover__parts to push(cli_recover__parts, "restored: " + join(cli_recover__result.restored, ", "))
+        end
+        if cli_recover__checked.ok is no then
+            set cli_recover__parts to push(cli_recover__parts, "remaining issue: " + cli_recover__checked.message)
+        end
+        set cli_recover__output to join(cli_recover__parts, "\n")
+        if cli_recover__result.recovered is no then
+            set cli_recover__output to "Repository loaded without recovery.\n" + cli_recover__output
+        end
+        give back {ok: cli_recover__checked.ok, output: cli_recover__output, changed: cli_recover__result.recovered, message: cli_recover__checked.message}
+    end
+
+    to cli_gc(cli_gc__repo, cli_gc__options)
+        set cli_gc__result to gc_repo(cli_gc__repo, cli_gc__options.dry_run)
+        if cli_gc__result.ok is no then
+            give back {ok: no, output: "", changed: no, message: cli_gc__result.message}
+        end
+        if cli_gc__options.json is yes then
+            give back {ok: yes, output: json.stringify({before: cli_gc__result.before, after: cli_gc__result.after, removed: cli_gc__result.removed, dry_run: cli_gc__result.dry_run, removed_ids: cli_gc__result.removed_ids}), changed: cli_gc__result.dry_run is no and cli_gc__result.removed > 0, message: ""}
+        end
+        set cli_gc__prefix to "Collected"
+        if cli_gc__result.dry_run is yes then
+            set cli_gc__prefix to "Would collect"
+        end
+        give back {ok: yes, output: cli_gc__prefix + " " + to_text(cli_gc__result.removed) + " objects (" + to_text(cli_gc__result.before) + " -> " + to_text(cli_gc__result.after) + ").", changed: cli_gc__result.dry_run is no and cli_gc__result.removed > 0, message: ""}
+    end
+
+    to cli_branch_current(cli_branch_current__repo, cli_branch_current__options)
+        set cli_branch_current__target to head_ref(cli_branch_current__repo)
+        set cli_branch_current__branch to cli_branch_current__target
+        if starts_with(cli_branch_current__target, "refs/heads/") then
+            set cli_branch_current__branch to text.slice(cli_branch_current__target, 11, length(cli_branch_current__target) - 11)
+        end
+        if cli_branch_current__options.json is yes then
+            give back {ok: yes, output: json.stringify({head: cli_branch_current__target, branch: cli_branch_current__branch}), changed: no, message: ""}
+        end
+        give back {ok: yes, output: cli_branch_current__branch, changed: no, message: ""}
+    end
+
+    to cli_log_oneline(cli_log_oneline__repo)
+        set cli_log_oneline__graph to build_graph(cli_log_oneline__repo)
+        set cli_log_oneline__lines to []
+        for each cli_log_oneline__node in cli_log_oneline__graph.nodes
+            set cli_log_oneline__lines to push(cli_log_oneline__lines, cli_log_oneline__node.short + " " + cli_log_oneline__node.subject)
+        end
+        give back join(cli_log_oneline__lines, "\n")
+    end
+
+    to cli_is_mutating(cli_is_mutating__options)
+        set cli_is_mutating__command to cli_is_mutating__options.command
+        if cli_is_mutating__command is "stage" or cli_is_mutating__command is "unstage" or cli_is_mutating__command is "stage-all" or cli_is_mutating__command is "unstage-all" then
+            give back yes
+        end
+        if cli_is_mutating__command is "commit" or cli_is_mutating__command is "branch" or cli_is_mutating__command is "branch-delete" or cli_is_mutating__command is "checkout" then
+            give back yes
+        end
+        if cli_is_mutating__command is "rebase" or cli_is_mutating__command is "continue" or cli_is_mutating__command is "abort" then
+            give back yes
+        end
+        if cli_is_mutating__command is "repair" or cli_is_mutating__command is "recover" then
+            give back yes
+        end
+        if cli_is_mutating__command is "gc" and cli_is_mutating__options.dry_run is no then
+            give back yes
+        end
+        give back no
+    end
+
+    to run_cli_command(run_cli_command__options)
+        set run_cli__options to run_cli_command__options
         if run_cli__options.help is yes then
             give back {ok: yes, output: usage(), changed: no, message: ""}
         end
@@ -3529,7 +4512,35 @@ module LazyGit
             end
             give back {ok: yes, output: "Repository already exists at " + run_cli__target + ".", changed: no, message: ""}
         end
-        set run_cli__loaded to load_repo(run_cli__options.repo)
+        // Lock inspection, recovery and unlock operate on metadata paths rather
+        // than a fully loaded repository, so they still work when metadata is
+        // corrupt or absent.
+        if run_cli__options.command is "lock" then
+            set run_cli__lock_view to {root: run_cli__options.repo, paths: store_paths(run_cli__options.repo)}
+            if run_cli__options.json is yes then
+                give back {ok: yes, output: json.stringify(lock_info(run_cli__lock_view)), changed: no, message: ""}
+            end
+            give back {ok: yes, output: cli_lock_text(run_cli__lock_view), changed: no, message: ""}
+        end
+        if run_cli__options.command is "unlock" then
+            set run_cli__lock_view to {root: run_cli__options.repo, paths: store_paths(run_cli__options.repo)}
+            set run_cli__removed to release_lock(run_cli__lock_view)
+            if run_cli__removed is yes then
+                give back {ok: yes, output: "Removed repository lock.", changed: yes, message: ""}
+            end
+            give back {ok: yes, output: "No lock present.", changed: no, message: ""}
+        end
+        if run_cli__options.command is "repair" then
+            give back cli_repair(run_cli__options.repo)
+        end
+        if run_cli__options.command is "recover" then
+            give back cli_recover(run_cli__options.repo)
+        end
+        if run_cli__options.repair is yes then
+            set run_cli__loaded to load_repo_recovering(run_cli__options.repo)
+        else
+            set run_cli__loaded to load_repo(run_cli__options.repo)
+        end
         if run_cli__loaded.ok is no then
             give back {ok: no, output: "", changed: no, message: run_cli__loaded.message}
         end
@@ -3545,7 +4556,28 @@ module LazyGit
             if run_cli__options.json is yes then
                 give back {ok: yes, output: graph_json(run_cli__repo), changed: no, message: ""}
             end
+            if run_cli__options.oneline is yes then
+                give back {ok: yes, output: cli_log_oneline(run_cli__repo), changed: no, message: ""}
+            end
             give back {ok: yes, output: graph_text(run_cli__repo), changed: no, message: ""}
+        end
+        if run_cli__command is "cat-file" or run_cli__command is "show" then
+            give back cli_cat_file(run_cli__repo, run_cli__options)
+        end
+        if run_cli__command is "rev-parse" then
+            give back cli_rev_parse(run_cli__repo, run_cli__options)
+        end
+        if run_cli__command is "diff" then
+            give back cli_diff(run_cli__repo, run_cli__options)
+        end
+        if run_cli__command is "ls-files" or run_cli__command is "index" then
+            give back cli_ls_files(run_cli__repo, run_cli__options)
+        end
+        if run_cli__command is "count-objects" or run_cli__command is "stats" then
+            if run_cli__options.json is yes then
+                give back {ok: yes, output: json.stringify(cli_count_objects(run_cli__repo)), changed: no, message: ""}
+            end
+            give back {ok: yes, output: cli_count_objects_text(run_cli__repo), changed: no, message: ""}
         end
         if run_cli__command is "stage" then
             if length(run_cli__options.positional) is 0 then
@@ -3609,6 +4641,9 @@ module LazyGit
             give back {ok: yes, output: format_branches(run_cli__repo), changed: no, message: ""}
         end
         if run_cli__command is "branch" then
+            if run_cli__options.show_current is yes then
+                give back cli_branch_current(run_cli__repo, run_cli__options)
+            end
             if length(run_cli__options.positional) is 0 then
                 give back {ok: no, output: "", changed: no, message: "branch needs a name"}
             end
@@ -3679,6 +4714,9 @@ module LazyGit
             set run_cli__saved to save_repo(run_cli__result.repo)
             give back {ok: run_cli__result.ok and run_cli__saved.ok, output: run_cli__result.message, changed: run_cli__result.ok, message: run_cli__saved.message}
         end
+        if run_cli__command is "gc" then
+            give back cli_gc(run_cli__repo, run_cli__options)
+        end
         if run_cli__command is "fsck" then
             set run_cli__checked to fsck_repo(run_cli__repo)
             if run_cli__checked.ok is no then
@@ -3690,6 +4728,36 @@ module LazyGit
             give back {ok: yes, output: usage(), changed: no, message: ""}
         end
         give back {ok: no, output: "", changed: no, message: "Unknown command '" + run_cli__command + "'. Try 'help'."}
+    end
+
+    to run_cli(run_cli__options)
+        if run_cli__options.help is yes or run_cli__options.version is yes then
+            give back run_cli_command(run_cli__options)
+        end
+        if length(run_cli__options.errors) > 0 or length(run_cli__options.unknown) > 0 then
+            give back run_cli_command(run_cli__options)
+        end
+        if run_cli__options.command is "init" or cli_is_mutating(run_cli__options) is no then
+            give back run_cli_command(run_cli__options)
+        end
+        set run_cli__paths to store_paths(run_cli__options.repo)
+        if not files.exists(run_cli__paths.objects_path) then
+            give back run_cli_command(run_cli__options)
+        end
+        set run_cli__lock_repo to {root: run_cli__options.repo, paths: run_cli__paths}
+        set run_cli__locked to acquire_lock_aged(run_cli__lock_repo, run_cli__options.stale_lock_age)
+        if run_cli__locked.ok is no then
+            give back {ok: no, output: "", changed: no, message: run_cli__locked.message}
+        end
+        set run_cli__result to nothing
+        try
+            set run_cli__result to run_cli_command(run_cli__options)
+        catch error of Error run_cli__problem
+            release_lock_owned(run_cli__lock_repo, run_cli__locked.token)
+            give back {ok: no, output: "", changed: no, message: run_cli__problem.message}
+        end
+        release_lock_owned(run_cli__lock_repo, run_cli__locked.token)
+        give back run_cli__result
     end
 
     to run_once(run_once__repo, run_once__options)

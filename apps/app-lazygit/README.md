@@ -36,13 +36,22 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   paused rebase state, including duplicate ref names/index paths and malformed
   entries.
 - Metadata loading rejects corrupt or duplicate refs and index entries with a
-  descriptive error, and normalizes missing rebase fields to an inactive state.
-- Atomic metadata saves through temporary files and renames.
+  descriptive error, normalizes missing rebase fields to an inactive state, and
+  can repair or recover corrupt object databases from quarantined records and
+  refreshed `.bak` snapshots.
+- Transactional metadata saves through temporary files and renames, with
+  rollback when a later write fails and `.bak` copies refreshed after every
+  successful save.
+- A cooperative repository lock records pid, token, and timestamp; stale or
+  dead-owner locks can be reclaimed, and `lock`/`unlock` expose the state.
+- Object database maintenance with reachability-based `gc`, object inspection,
+  revision resolution, path diffs, index listing, and object counts.
 - Line-oriented TUI panels for status, commits, branches, and rebase, with
   page-sized windows that keep the selected row visible and a bounded diff
   viewport that scrolls one page at a time without overshooting the file.
-- CLI commands for init, status, log/graph, stage, unstage, commit, amend,
-  branches, checkout, todo, rebase, fsck, and a one-frame TUI.
+- CLI commands for init, status, log/graph, object inspection, stage, unstage,
+  commit, amend, branches, checkout, todo, rebase, fsck, repair, recover, gc,
+  locking, and a one-frame TUI.
 
 ## Layout
 
@@ -51,6 +60,12 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   branches, rebase, TUI, and CLI.
 - `modules -> src/modules` - import link used by tests and the CLI.
 - `tests/app-lazygit_test.rb` - deterministic unit and integration tests.
+- `tests/app-lazygit_slice2_hardening_test.rbl` - persistence, locking,
+  repair/recovery, and garbage-collection tests.
+- `tests/app-lazygit_slice2_cli_test.rbl` - object, diff, stats, revision, and
+  maintenance CLI tests.
+- `tests/app-lazygit_slice2_edge_test.rbl` - dead-owner lock reclamation,
+  HEAD/index backup recovery, merge-aware gc, and global CLI flag tests.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Run
@@ -69,14 +84,22 @@ rb run src/app-lazygit.rb checkout feature
 rb run src/app-lazygit.rb todo --base <commit>
 rb run src/app-lazygit.rb rebase --base <commit>
 rb run src/app-lazygit.rb fsck
+rb run src/app-lazygit.rb count-objects
+rb run src/app-lazygit.rb cat-file HEAD
+rb run src/app-lazygit.rb diff README.md
+rb run src/app-lazygit.rb log --oneline
+rb run src/app-lazygit.rb gc --dry-run
+rb run src/app-lazygit.rb lock
 rb run src/app-lazygit.rb --once
 ```
 
 Use `--repo DIR` or `-C DIR` to choose the repository root. When the root is an
 existing directory, metadata is stored as `.app-lazygit-objects`,
-`.app-lazygit-refs`, `.app-lazygit-head`, `.app-lazygit-index`, and
-`.app-lazygit-rebase`. When the root does not exist, the same names are used as
-a path prefix.
+`.app-lazygit-refs`, `.app-lazygit-head`, `.app-lazygit-index`,
+`.app-lazygit-rebase`, and `.app-lazygit-lock`, with `.bak` backups beside the
+metadata files. When the root does not exist, the same names are used as a path
+prefix. Corrupt object records are written to `*-objects.corrupt.<seconds>`
+until `repair` or `recover` resolves the database.
 
 Run the tests with:
 
@@ -124,8 +147,23 @@ line-oriented input. Press Enter after each key or command.
 | `rebase --base ID [--todo FILE]` | Run an interactive rebase. |
 | `continue` / `abort` | Resume or abort a paused rebase. |
 | `fsck` | Verify object, ref, index, and rebase integrity. |
+| `cat-file` / `show TARGET` | Print an object body by id, prefix, or ref. |
+| `rev-parse TARGET [--short]` | Resolve a ref or object prefix to an id. |
+| `diff [PATH]` | Show line diffs for one path or all changed paths. |
+| `ls-files` / `index [PATH...]` | List indexed paths. |
+| `count-objects` / `stats` | Count objects, refs, and index entries. |
+| `branch --show-current` | Print the checked-out branch name. |
+| `log --oneline` | Render one line per commit. |
+| `repair` | Drop corrupt or duplicate object records into quarantine. |
+| `recover` | Restore metadata from backups and repair the object database. |
+| `gc [--dry-run]` | Remove unreachable objects; `--dry-run` reports only. |
+| `lock` / `unlock` | Inspect or remove the repository lock. |
 | `tui` | Start the terminal interface (default). |
 | `help` | Show usage. |
+
+Global options include `--repo`/`-C`, `--repair` (repair before loading),
+`--stale-lock-age N` (reclaim older locks), `--dry-run`/`-n`, `--short`,
+`--oneline`, and `--show-current`.
 
 ## Module API
 
@@ -133,7 +171,8 @@ The core module exports all functions. Common entry points include
 `init_repo`, `load_repo`, `save_repo`, `stage_file`, `stage_all`,
 `unstage_path`, `commit_index`, `amend_index`, `build_graph`, `create_branch`,
 `delete_branch`, `checkout_ref`, `default_todo`, `execute_rebase`,
-`rebase_continue`, `rebase_abort`, `fsck_repo`, `initial_state`, `apply_key`,
-`apply_line`, `render_screen`, `parse_args`, and `run_cli`. Helpers such as
-`first_parent_range`, `plan_rebase_from`, and `scroll_window` are exported for
-deterministic testing and embedding.
+`rebase_continue`, `rebase_abort`, `fsck_repo`, `repair_root`,
+`load_repo_recovering`, `gc_repo`, `acquire_lock`, `release_lock`,
+`initial_state`, `apply_key`, `apply_line`, `render_screen`, `parse_args`, and
+`run_cli`. Helpers such as `first_parent_range`, `plan_rebase_from`, and
+`scroll_window` are exported for deterministic testing and embedding.

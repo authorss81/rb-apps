@@ -1,0 +1,139 @@
+// Slice 2 edge cases: dead-owner lock reclamation, backup recovery for HEAD
+// and index, merge-aware garbage collection, and scriptable global CLI flags.
+
+test "app-lazygit: locks reclaim dead owners before the age threshold"
+    import app_lazygit_core
+    set dl_root to "tests/.app_lazygit_edge_deadlock"
+    app_lazygit_core.remove_repo(dl_root)
+    set dl_repo to app_lazygit_core.init_repo(dl_root).repo
+    set dl_now to floor(time.now().seconds)
+    files.write(dl_repo.paths.lock_path, json.stringify({pid: 2147483646, token: "dead", time: dl_now}))
+    set dl_status to app_lazygit_core.lock_status(dl_repo, 600)
+    expect dl_status.locked to be yes
+    expect dl_status.stale to be yes
+    expect dl_status.corrupt to be no
+    expect contains(dl_status.message, "no longer running") to be yes
+    set dl_acquired to app_lazygit_core.acquire_lock_aged(dl_repo, 600)
+    expect dl_acquired.ok to be yes
+    expect app_lazygit_core.release_lock_owned(dl_repo, dl_acquired.token) to be yes
+    expect files.exists(dl_repo.paths.lock_path) to be no
+    files.write(dl_repo.paths.lock_path, json.stringify({pid: app_lazygit_core.current_pid("/proc"), token: "live", time: dl_now}))
+    set dl_live to app_lazygit_core.lock_status(dl_repo, 600)
+    expect dl_live.stale to be no
+    expect app_lazygit_core.acquire_lock_aged(dl_repo, 600).ok to be no
+    app_lazygit_core.release_lock(dl_repo)
+    app_lazygit_core.remove_repo(dl_root)
+end
+
+test "app-lazygit: recovery restores corrupted head and index from backups"
+    import app_lazygit_core
+    set rh_root to "tests/.app_lazygit_edge_recover"
+    app_lazygit_core.remove_repo(rh_root)
+    set rh_repo to app_lazygit_core.init_repo(rh_root).repo
+    set rh_staged to app_lazygit_core.stage_blob(rh_repo, "a.txt", "one\n", "100644")
+    set rh_committed to app_lazygit_core.commit_index(rh_staged.repo, "first", "Ada", 10)
+    set rh_repo to rh_committed.repo
+    expect app_lazygit_core.save_repo(rh_repo).ok to be yes
+    files.write(rh_repo.paths.head_path, "garbage-head")
+    set rh_head_loaded to app_lazygit_core.load_repo_recovering(rh_root)
+    expect rh_head_loaded.ok to be yes
+    expect rh_head_loaded.recovered to be yes
+    expect "head" is in rh_head_loaded.restored to be yes
+    expect app_lazygit_core.head_commit(rh_head_loaded.repo).id to be rh_committed.id
+    expect app_lazygit_core.fsck_repo(rh_head_loaded.repo).ok to be yes
+    files.write(rh_repo.paths.index_path, "not json")
+    set rh_index_loaded to app_lazygit_core.load_repo_recovering(rh_root)
+    expect rh_index_loaded.ok to be yes
+    expect rh_index_loaded.recovered to be yes
+    expect "index" is in rh_index_loaded.restored to be yes
+    expect length(rh_index_loaded.repo.index) to be 1
+    expect rh_index_loaded.repo.index[0].path to be "a.txt"
+    expect app_lazygit_core.fsck_repo(rh_index_loaded.repo).ok to be yes
+    app_lazygit_core.remove_repo(rh_root)
+end
+
+test "app-lazygit: gc keeps merge parents and refuses broken references"
+    import app_lazygit_core
+    set gm_root to "tests/.app_lazygit_edge_gc"
+    app_lazygit_core.remove_repo(gm_root)
+    set gm_repo to app_lazygit_core.init_repo(gm_root).repo
+    set gm_base_blob to app_lazygit_core.write_blob(gm_repo, "base\n")
+    set gm_repo to gm_base_blob.repo
+    set gm_base_tree to app_lazygit_core.write_tree(gm_repo, [{path: "base.txt", mode: "100644", id: gm_base_blob.id}])
+    set gm_repo to gm_base_tree.repo
+    set gm_base to app_lazygit_core.write_commit(gm_repo, gm_base_tree.id, [], "Ada", "base", 1000)
+    set gm_repo to gm_base.repo
+    set gm_side_blob to app_lazygit_core.write_blob(gm_repo, "side\n")
+    set gm_repo to gm_side_blob.repo
+    set gm_side_tree to app_lazygit_core.write_tree(gm_repo, [{path: "side.txt", mode: "100644", id: gm_side_blob.id}])
+    set gm_repo to gm_side_tree.repo
+    set gm_side to app_lazygit_core.write_commit(gm_repo, gm_side_tree.id, [gm_base.id], "Ada", "side", 2000)
+    set gm_repo to gm_side.repo
+    set gm_merge to app_lazygit_core.write_commit(gm_repo, gm_base_tree.id, [gm_base.id, gm_side.id], "Ada", "merge", 3000)
+    set gm_repo to gm_merge.repo
+    set gm_repo to app_lazygit_core.ref_set(gm_repo, "refs/heads/main", gm_merge.id).repo
+    set gm_repo to app_lazygit_core.update_head(gm_repo, gm_merge.id).repo
+    set gm_orphan_blob to app_lazygit_core.write_blob(gm_repo, "orphan\n")
+    set gm_repo to gm_orphan_blob.repo
+    set gm_orphan_tree to app_lazygit_core.write_tree(gm_repo, [{path: "orphan.txt", mode: "100644", id: gm_orphan_blob.id}])
+    set gm_repo to gm_orphan_tree.repo
+    set gm_orphan to app_lazygit_core.write_commit(gm_repo, gm_orphan_tree.id, [gm_base.id], "Ada", "orphan", 4000)
+    set gm_repo to gm_orphan.repo
+    expect app_lazygit_core.fsck_repo(gm_repo).ok to be yes
+    set gm_dry to app_lazygit_core.gc_repo(gm_repo, yes)
+    expect gm_dry.ok to be yes
+    expect gm_dry.removed to be 3
+    set gm_gc to app_lazygit_core.gc_repo(gm_repo, no)
+    expect gm_gc.ok to be yes
+    expect gm_gc.removed to be 3
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_base_blob.id) to be yes
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_base.id) to be yes
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_side_blob.id) to be yes
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_side_tree.id) to be yes
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_side.id) to be yes
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_merge.id) to be yes
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_orphan.id) to be no
+    expect app_lazygit_core.object_exists(gm_gc.repo, gm_orphan_blob.id) to be no
+    set gm_broken to app_lazygit_core.new_repo(gm_root)
+    set gm_broken.objects to gm_gc.repo.objects
+    set gm_broken.refs to [{name: "refs/heads/main", id: "deadbeef"}]
+    set gm_broken.head to "refs/heads/main"
+    set gm_broken.index to []
+    set gm_refused to app_lazygit_core.gc_repo(gm_broken, yes)
+    expect gm_refused.ok to be no
+    expect contains(gm_refused.message, "Refusing") to be yes
+    expect length(gm_broken.objects) to be length(gm_gc.repo.objects)
+    app_lazygit_core.remove_repo(gm_root)
+end
+
+test "app-lazygit: CLI global options and json views stay scriptable"
+    import app_lazygit_core
+    set cg_root to "tests/.app_lazygit_edge_cli"
+    app_lazygit_core.remove_repo(cg_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo=" + cg_root, "init"])).ok to be yes
+    set cg_repo to app_lazygit_core.load_repo(cg_root).repo
+    set cg_staged to app_lazygit_core.stage_blob(cg_repo, "a.txt", "one\n", "100644")
+    set cg_committed to app_lazygit_core.commit_index(cg_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(cg_committed.repo).ok to be yes
+    set cg_status to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "--json", "status"]))
+    expect cg_status.ok to be yes
+    expect json.parse(cg_status.output).clean to be yes
+    expect json.parse(cg_status.output).branch to be "refs/heads/main"
+    set cg_log to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "--json", "log"]))
+    expect length(json.parse(cg_log.output).nodes) to be 1
+    set cg_diff to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "--json", "diff", "a.txt"]))
+    expect cg_diff.ok to be yes
+    expect json.parse(cg_diff.output)[0].path to be "a.txt"
+    expect length(json.parse(cg_diff.output)[0].lines) to be 0
+    set cg_blob to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "cat-file", cg_staged.id]))
+    expect cg_blob.ok to be yes
+    expect cg_blob.output to be "one\n"
+    set cg_help to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--help"]))
+    expect cg_help.ok to be yes
+    expect contains(cg_help.output, "--stale-lock-age") to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--version"])).output to be "app-lazygit 0.1.0"
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "--bogus", "status"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cg_root, "bogus"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo"])).ok to be no
+    app_lazygit_core.remove_repo(cg_root)
+end

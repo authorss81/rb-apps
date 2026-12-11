@@ -1,0 +1,131 @@
+// Slice 2 CLI completeness: object inspection, revision resolution, index and
+// stats commands, oneline log, branch display, diff, gc dry-run, lock display,
+// and argument error handling.
+
+test "app-lazygit: CLI object index stats and revision commands"
+    import app_lazygit_core
+    set cl_root to "tests/.app_lazygit_hard_cli"
+    app_lazygit_core.remove_repo(cl_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "init"])).ok to be yes
+    set cl_repo to app_lazygit_core.load_repo(cl_root).repo
+    set cl_staged to app_lazygit_core.stage_blob(cl_repo, "a.txt", "one\n", "100644")
+    set cl_committed to app_lazygit_core.commit_index(cl_staged.repo, "first commit", "Ada <ada@example.test>", 10)
+    expect app_lazygit_core.save_repo(cl_committed.repo).ok to be yes
+    set cl_id to cl_committed.id
+    set cl_cat to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "cat-file", cl_id]))
+    expect cl_cat.ok to be yes
+    expect contains(cl_cat.output, "first commit") to be yes
+    set cl_show to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "show", cl_id]))
+    expect cl_show.ok to be yes
+    expect contains(cl_show.output, "tree ") to be yes
+    set cl_cat_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "--json", "cat-file", cl_id]))
+    expect cl_cat_json.ok to be yes
+    expect json.parse(cl_cat_json.output).type to be "commit"
+    set cl_rev to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "rev-parse", "HEAD"]))
+    expect cl_rev.ok to be yes
+    expect cl_rev.output to be cl_id
+    set cl_short to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "rev-parse", "--short", "HEAD"]))
+    expect cl_short.ok to be yes
+    expect length(cl_short.output) to be 7
+    expect starts_with(cl_id, cl_short.output) to be yes
+    set cl_rev_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "--json", "rev-parse", "HEAD"]))
+    expect json.parse(cl_rev_json.output).id to be cl_id
+    set cl_prefix to text.slice(cl_id, 0, 8)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "rev-parse", cl_prefix])).output to be cl_id
+    set cl_ls to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "ls-files"]))
+    expect cl_ls.ok to be yes
+    expect contains(cl_ls.output, "a.txt") to be yes
+    set cl_index to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "index"]))
+    expect contains(cl_index.output, "a.txt") to be yes
+    set cl_ls_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "--json", "ls-files"]))
+    expect length(json.parse(cl_ls_json.output)) to be 1
+    set cl_counts to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "count-objects"]))
+    expect cl_counts.ok to be yes
+    expect contains(cl_counts.output, "objects ") to be yes
+    set cl_stats to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "--json", "stats"]))
+    expect json.parse(cl_stats.output).objects >= 3 to be yes
+    expect json.parse(cl_stats.output).refs to be 1
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cl_root, "ls-files", "missing"])).output to be ""
+    app_lazygit_core.remove_repo(cl_root)
+end
+
+test "app-lazygit: CLI branch log diff gc lock and oneline views"
+    import app_lazygit_core
+    set cv_root to "tests/.app_lazygit_hard_cli_views"
+    app_lazygit_core.remove_repo(cv_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "init"])).ok to be yes
+    set cv_repo to app_lazygit_core.load_repo(cv_root).repo
+    set cv_staged to app_lazygit_core.stage_blob(cv_repo, "a.txt", "one\n", "100644")
+    set cv_committed to app_lazygit_core.commit_index(cv_staged.repo, "first commit", "Ada", 10)
+    expect app_lazygit_core.save_repo(cv_committed.repo).ok to be yes
+    set cv_branch to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "branch", "--show-current"]))
+    expect cv_branch.ok to be yes
+    expect cv_branch.output to be "main"
+    set cv_branch_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "--json", "branch", "--show-current"]))
+    expect json.parse(cv_branch_json.output).branch to be "main"
+    set cv_log to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "log", "--oneline"]))
+    expect cv_log.ok to be yes
+    expect contains(cv_log.output, "first commit") to be yes
+    expect contains(cv_log.output, app_lazygit_core.short_id(cv_committed.id)) to be yes
+    set cv_diff to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "diff"]))
+    expect cv_diff.ok to be yes
+    expect cv_diff.output to be "(no changes)"
+    set cv_diff_path to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "diff", "a.txt"]))
+    expect cv_diff_path.ok to be yes
+    set cv_gc to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "gc", "--dry-run"]))
+    expect cv_gc.ok to be yes
+    expect contains(cv_gc.output, "Would collect") to be yes
+    set cv_gc_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "--json", "gc", "--dry-run"]))
+    expect cv_gc_json.ok to be yes
+    expect json.parse(cv_gc_json.output).dry_run to be yes
+    set cv_lock to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "lock"]))
+    expect cv_lock.ok to be yes
+    expect contains(cv_lock.output, "No lock present") to be yes
+    set cv_unlock to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cv_root, "unlock"]))
+    expect cv_unlock.ok to be yes
+    expect cv_unlock.changed to be no
+    expect contains(cv_unlock.output, "No lock present") to be yes
+    app_lazygit_core.remove_repo(cv_root)
+end
+
+test "app-lazygit: CLI repair flag recovers before a read-only command"
+    import app_lazygit_core
+    set cf_root to "tests/.app_lazygit_hard_cli_repair"
+    app_lazygit_core.remove_repo(cf_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cf_root, "init"])).ok to be yes
+    set cf_repo to app_lazygit_core.load_repo(cf_root).repo
+    set cf_staged to app_lazygit_core.stage_blob(cf_repo, "a.txt", "one\n", "100644")
+    set cf_committed to app_lazygit_core.commit_index(cf_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(cf_committed.repo).ok to be yes
+    files.write(cf_committed.repo.paths.objects_path, "broken\n")
+    set cf_status to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cf_root, "--repair", "status"]))
+    expect cf_status.ok to be yes
+    set cf_loaded to app_lazygit_core.load_repo(cf_root)
+    expect cf_loaded.ok to be yes
+    expect app_lazygit_core.fsck_repo(cf_loaded.repo).ok to be yes
+    expect app_lazygit_core.head_commit(cf_loaded.repo).id to be cf_committed.id
+    app_lazygit_core.remove_repo(cf_root)
+end
+
+test "app-lazygit: CLI new commands validate arity and targets"
+    import app_lazygit_core
+    set ce_root to "tests/.app_lazygit_hard_cli_errors"
+    app_lazygit_core.remove_repo(ce_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "init"])).ok to be yes
+    set ce_repo to app_lazygit_core.load_repo(ce_root).repo
+    set ce_staged to app_lazygit_core.stage_blob(ce_repo, "a.txt", "one\n", "100644")
+    set ce_committed to app_lazygit_core.commit_index(ce_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(ce_committed.repo).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "cat-file"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "cat-file", "missing"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "rev-parse"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "rev-parse", "missing"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "diff", "a.txt", "b.txt"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "diff", "../escape"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "ls-files", "../escape"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "repair"])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "recover"])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "--stale-lock-age", "nope", "status"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ce_root, "branch", "--show-current"])).output to be "main"
+    app_lazygit_core.remove_repo(ce_root)
+end

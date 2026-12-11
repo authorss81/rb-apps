@@ -1,0 +1,239 @@
+// Slice 2 hardening: atomic persistence, rollback copies, cooperative locks,
+// repair/recover, reachability-based gc, and integrity edge cases.
+
+test "app-lazygit: atomic saves refresh rollback copies and leave no temporaries"
+    import app_lazygit_core
+    set at_root to "tests/.app_lazygit_hard_atomic"
+    app_lazygit_core.remove_repo(at_root)
+    set at_repo to app_lazygit_core.init_repo(at_root).repo
+    set at_staged to app_lazygit_core.stage_blob(at_repo, "a.txt", "one\n", "100644")
+    expect at_staged.ok to be yes
+    set at_committed to app_lazygit_core.commit_index(at_staged.repo, "first", "Ada <ada@example.test>", 10)
+    expect at_committed.ok to be yes
+    set at_saved to app_lazygit_core.save_repo(at_committed.repo)
+    expect at_saved.ok to be yes
+    set at_paths to at_committed.repo.paths
+    for each at_path in [at_paths.objects_path, at_paths.refs_path, at_paths.head_path, at_paths.index_path, at_paths.rebase_path]
+        expect files.exists(at_path) to be yes
+        expect files.exists(at_path + ".bak") to be yes
+    end
+    expect files.exists(at_paths.lock_path) to be no
+    set at_leftovers to []
+    for each at_name in path.list("tests")
+        if starts_with(at_name, ".app_lazygit_hard_atomic.app-lazygit-") and text.contains(at_name, ".tmp") then
+            set at_leftovers to push(at_leftovers, at_name)
+        end
+    end
+    expect length(at_leftovers) to be 0
+    app_lazygit_core.remove_repo(at_root)
+    expect files.exists(at_paths.objects_path) to be no
+    expect files.exists(at_paths.objects_path + ".bak") to be no
+end
+
+test "app-lazygit: lock status detects ownership staleness and corruption"
+    import app_lazygit_core
+    set lk_root to "tests/.app_lazygit_hard_lock"
+    app_lazygit_core.remove_repo(lk_root)
+    set lk_repo to app_lazygit_core.init_repo(lk_root).repo
+    set lk_staged to app_lazygit_core.stage_blob(lk_repo, "a.txt", "one\n", "100644")
+    set lk_committed to app_lazygit_core.commit_index(lk_staged.repo, "first", "Ada", 10)
+    set lk_repo to lk_committed.repo
+    expect app_lazygit_core.save_repo(lk_repo).ok to be yes
+    set lk_now to floor(time.now().seconds)
+    files.write(lk_repo.paths.lock_path, json.stringify({pid: app_lazygit_core.current_pid("/proc"), token: "other", time: lk_now}))
+    set lk_fresh to app_lazygit_core.lock_status(lk_repo, 60)
+    expect lk_fresh.locked to be yes
+    expect lk_fresh.stale to be no
+    expect lk_fresh.corrupt to be no
+    expect lk_fresh.payload.token to be "other"
+    set lk_blocked to app_lazygit_core.acquire_lock_aged(lk_repo, 60)
+    expect lk_blocked.ok to be no
+    expect contains(lk_blocked.message, "locked") to be yes
+    files.write(lk_repo.paths.lock_path, json.stringify({pid: 999999, token: "old", time: lk_now - 1000}))
+    set lk_stale to app_lazygit_core.lock_status(lk_repo, 60)
+    expect lk_stale.stale to be yes
+    expect lk_stale.age >= 1000 to be yes
+    set lk_reclaimed to app_lazygit_core.acquire_lock_aged(lk_repo, 60)
+    expect lk_reclaimed.ok to be yes
+    expect files.exists(lk_repo.paths.lock_path) to be yes
+    expect app_lazygit_core.release_lock_owned(lk_repo, "wrong-token") to be no
+    expect files.exists(lk_repo.paths.lock_path) to be yes
+    expect app_lazygit_core.release_lock_owned(lk_repo, lk_reclaimed.token) to be yes
+    expect files.exists(lk_repo.paths.lock_path) to be no
+    files.write(lk_repo.paths.lock_path, "not json")
+    set lk_corrupt to app_lazygit_core.lock_status(lk_repo, 60)
+    expect lk_corrupt.locked to be yes
+    expect lk_corrupt.corrupt to be yes
+    expect lk_corrupt.stale to be yes
+    set lk_replaced to app_lazygit_core.acquire_lock_aged(lk_repo, 60)
+    expect lk_replaced.ok to be yes
+    expect app_lazygit_core.refresh_lock(lk_repo, lk_replaced.token) to be yes
+    app_lazygit_core.release_lock(lk_repo)
+    app_lazygit_core.remove_repo(lk_root)
+end
+
+test "app-lazygit: mutating CLI commands respect fresh and stale locks"
+    import app_lazygit_core
+    set lc_root to "tests/.app_lazygit_hard_lock_cli"
+    app_lazygit_core.remove_repo(lc_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lc_root, "init"])).ok to be yes
+    set lc_repo to app_lazygit_core.load_repo(lc_root).repo
+    set lc_staged to app_lazygit_core.stage_blob(lc_repo, "a.txt", "one\n", "100644")
+    set lc_committed to app_lazygit_core.commit_index(lc_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(lc_committed.repo).ok to be yes
+    set lc_now to floor(time.now().seconds)
+    files.write(lc_committed.repo.paths.lock_path, json.stringify({pid: app_lazygit_core.current_pid("/proc"), token: "manual", time: lc_now}))
+    set lc_blocked to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lc_root, "unstage-all"]))
+    expect lc_blocked.ok to be no
+    expect contains(lc_blocked.message, "locked") to be yes
+    files.write(lc_committed.repo.paths.lock_path, json.stringify({pid: 999999, token: "manual", time: lc_now - 1000}))
+    set lc_reclaimed to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lc_root, "--stale-lock-age", "60", "unstage-all"]))
+    expect lc_reclaimed.ok to be yes
+    expect files.exists(lc_committed.repo.paths.lock_path) to be no
+    set lc_unlock_root to "tests/.app_lazygit_hard_unlock_corrupt"
+    app_lazygit_core.remove_repo(lc_unlock_root)
+    set lc_unlock_paths to app_lazygit_core.store_paths(lc_unlock_root)
+    files.write(lc_unlock_paths.objects_path, "broken\n")
+    files.write(lc_unlock_paths.lock_path, "not json")
+    set lc_unlock to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lc_unlock_root, "unlock"]))
+    expect lc_unlock.ok to be yes
+    expect lc_unlock.changed to be yes
+    expect files.exists(lc_unlock_paths.lock_path) to be no
+    app_lazygit_core.remove_repo(lc_root)
+    app_lazygit_core.remove_repo(lc_unlock_root)
+end
+
+test "app-lazygit: repair drops corrupt and duplicate object records"
+    import app_lazygit_core
+    set rp_root to "tests/.app_lazygit_hard_repair"
+    app_lazygit_core.remove_repo(rp_root)
+    set rp_repo to app_lazygit_core.init_repo(rp_root).repo
+    set rp_staged to app_lazygit_core.stage_blob(rp_repo, "a.txt", "one\n", "100644")
+    set rp_committed to app_lazygit_core.commit_index(rp_staged.repo, "first", "Ada", 10)
+    set rp_repo to rp_committed.repo
+    expect app_lazygit_core.save_repo(rp_repo).ok to be yes
+    set rp_before to length(rp_repo.objects)
+    set rp_objects to files.read(rp_repo.paths.objects_path)
+    set rp_first_line to text.split(rp_objects, "\n")[0]
+    files.write(rp_repo.paths.objects_path, rp_objects + "\nnot a valid record\n" + rp_first_line)
+    set rp_repaired to app_lazygit_core.repair_root(rp_root)
+    expect rp_repaired.ok to be yes
+    expect rp_repaired.repaired to be yes
+    expect rp_repaired.dropped to be 2
+    expect rp_repaired.after to be rp_before
+    set rp_loaded to app_lazygit_core.load_repo(rp_root)
+    expect rp_loaded.ok to be yes
+    expect app_lazygit_core.fsck_repo(rp_loaded.repo).ok to be yes
+    set rp_quarantine to []
+    for each rp_name in path.list("tests")
+        if starts_with(rp_name, ".app_lazygit_hard_repair.app-lazygit-objects.corrupt.") then
+            set rp_quarantine to push(rp_quarantine, rp_name)
+        end
+    end
+    expect length(rp_quarantine) > 0 to be yes
+    app_lazygit_core.remove_repo(rp_root)
+    for each rp_name in path.list("tests")
+        expect starts_with(rp_name, ".app_lazygit_hard_repair.app-lazygit-objects.corrupt.") to be no
+    end
+end
+
+test "app-lazygit: recovering objects and refs restores the latest backup"
+    import app_lazygit_core
+    set rc_root to "tests/.app_lazygit_hard_recover"
+    app_lazygit_core.remove_repo(rc_root)
+    set rc_repo to app_lazygit_core.init_repo(rc_root).repo
+    set rc_staged to app_lazygit_core.stage_blob(rc_repo, "a.txt", "one\n", "100644")
+    set rc_committed to app_lazygit_core.commit_index(rc_staged.repo, "first", "Ada", 10)
+    set rc_repo to rc_committed.repo
+    set rc_commit_id to rc_committed.id
+    expect app_lazygit_core.save_repo(rc_repo).ok to be yes
+    files.write(rc_repo.paths.objects_path, "broken\n")
+    set rc_objects to app_lazygit_core.load_repo_recovering(rc_root)
+    expect rc_objects.ok to be yes
+    expect rc_objects.recovered to be yes
+    set rc_objects_restored to no
+    for each rc_kind in rc_objects.restored
+        if rc_kind is "objects" then
+            set rc_objects_restored to yes
+        end
+    end
+    expect rc_objects_restored to be yes
+    expect app_lazygit_core.fsck_repo(rc_objects.repo).ok to be yes
+    expect app_lazygit_core.head_commit(rc_objects.repo).id to be rc_commit_id
+    files.write(rc_repo.paths.refs_path, "not json")
+    set rc_refs to app_lazygit_core.load_repo_recovering(rc_root)
+    expect rc_refs.ok to be yes
+    expect rc_refs.recovered to be yes
+    set rc_refs_restored to no
+    for each rc_kind in rc_refs.restored
+        if rc_kind is "refs" then
+            set rc_refs_restored to yes
+        end
+    end
+    expect rc_refs_restored to be yes
+    expect app_lazygit_core.fsck_repo(rc_refs.repo).ok to be yes
+    expect app_lazygit_core.head_commit(rc_refs.repo).id to be rc_commit_id
+    app_lazygit_core.remove_repo(rc_root)
+end
+
+test "app-lazygit: gc removes only unreachable objects and respects dry-run"
+    import app_lazygit_core
+    set gc_root to "tests/.app_lazygit_hard_gc"
+    app_lazygit_core.remove_repo(gc_root)
+    set gc_repo to app_lazygit_core.init_repo(gc_root).repo
+    set gc_keep to app_lazygit_core.stage_blob(gc_repo, "keep.txt", "keep\n", "100644")
+    set gc_committed to app_lazygit_core.commit_index(gc_keep.repo, "keep", "Ada", 10)
+    set gc_repo to gc_committed.repo
+    set gc_garbage to app_lazygit_core.stage_blob(gc_repo, "garbage.txt", "garbage\n", "100644")
+    set gc_unstaged to app_lazygit_core.unstage_path(gc_garbage.repo, "garbage.txt")
+    set gc_repo to gc_unstaged.repo
+    expect app_lazygit_core.save_repo(gc_repo).ok to be yes
+    set gc_before to length(gc_repo.objects)
+    set gc_dry to app_lazygit_core.gc_repo(gc_repo, yes)
+    expect gc_dry.ok to be yes
+    expect gc_dry.dry_run to be yes
+    expect gc_dry.removed >= 1 to be yes
+    expect length(app_lazygit_core.load_repo(gc_root).repo.objects) to be gc_before
+    set gc_real to app_lazygit_core.gc_repo(gc_repo, no)
+    expect gc_real.ok to be yes
+    expect gc_real.removed >= 1 to be yes
+    expect length(gc_real.repo.objects) < gc_before to be yes
+    set gc_loaded to app_lazygit_core.load_repo(gc_root)
+    expect gc_loaded.ok to be yes
+    expect app_lazygit_core.fsck_repo(gc_loaded.repo).ok to be yes
+    expect app_lazygit_core.object_exists(gc_loaded.repo, gc_keep.id) to be yes
+    expect app_lazygit_core.object_exists(gc_loaded.repo, gc_garbage.id) to be no
+    app_lazygit_core.remove_repo(gc_root)
+end
+
+test "app-lazygit: fsck and path validation reject control characters and bad refs"
+    import app_lazygit_core
+    expect app_lazygit_core.has_control_char("plain") to be no
+    expect app_lazygit_core.has_control_char("bad\tname") to be yes
+    expect app_lazygit_core.has_control_char("bad\nname") to be yes
+    expect app_lazygit_core.has_control_char(7) to be no
+    set fv_path to app_lazygit_core.safe_repo_path("bad\tname")
+    expect fv_path.ok to be no
+    expect contains(fv_path.message, "control") to be yes
+    set fv_branch to app_lazygit_core.valid_branch_name("bad\nname")
+    expect fv_branch.ok to be no
+    set fv_root to "tests/.app_lazygit_hard_fsck"
+    app_lazygit_core.remove_repo(fv_root)
+    set fv_repo to app_lazygit_core.init_repo(fv_root).repo
+    set fv_staged to app_lazygit_core.stage_blob(fv_repo, "a.txt", "one\n", "100644")
+    set fv_committed to app_lazygit_core.commit_index(fv_staged.repo, "first", "Ada", 10)
+    set fv_repo to fv_committed.repo
+    set fv_refs to fv_repo.refs
+    set fv_refs to push(fv_refs, {name: "main", id: fv_committed.id})
+    set fv_repo.refs to fv_refs
+    set fv_checked to app_lazygit_core.fsck_repo(fv_repo)
+    expect fv_checked.ok to be no
+    expect contains(join(fv_checked.issues, "\n"), "not under refs/") to be yes
+    set fv_rebase to {active: yes, ref: "refs/heads/main", original_head: fv_committed.id, base: "", head: fv_committed.id, paused: no, step: 1, mapping: [{key: fv_committed.id, value: "missing-commit"}], todo: [{action: "pick", id: fv_committed.id, message: "first"}, {action: "pick", id: fv_committed.id, message: "first"}], message: ""}
+    set fv_repo.rebase to fv_rebase
+    set fv_rebase_checked to app_lazygit_core.fsck_repo(fv_repo)
+    expect fv_rebase_checked.ok to be no
+    expect contains(join(fv_rebase_checked.issues, "\n"), "duplicate commit") to be yes
+    expect contains(join(fv_rebase_checked.issues, "\n"), "mapping references a missing commit") to be yes
+    app_lazygit_core.remove_repo(fv_root)
+end
