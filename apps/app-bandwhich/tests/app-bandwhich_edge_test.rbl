@@ -59,6 +59,15 @@ test "bandwhich edge: DNS enrichment with no connections keeps pending bounded"
     expect result.pending to be 0
     expect result.requested to be 0
 end
+test "bandwhich edge: DNS enrichment prunes expired cache entries each refresh"
+    import bandwhich_protocol as bp
+    set dns to bp.bp_empty_dns(8, 10, 5, 8)
+    set dns to bp.bp_dns_complete(dns, "1.1.1.1", "one.example", 1, 10)
+    expect length(dns.entries) to be 1
+    set result to bp.bp_dns_enrich(dns, [], 100, 8, [])
+    expect length(result.state.entries) to be 0
+    expect result.state.expired to be 1
+end
 // ---- short-lived connection history --------------------------------------
 test "bandwhich edge: duplicate live connections merge instead of multiplying rows"
     import bandwhich_protocol as bp
@@ -70,6 +79,18 @@ test "bandwhich edge: duplicate live connections merge instead of multiplying ro
     expect history.entries[0].rx_total to be 4
     expect history.entries[0].tx_total to be 8
     expect history.entries[0].rx_rate to be 2
+end
+test "bandwhich edge: duplicate live connections refresh host and state metadata"
+    import bandwhich_protocol as bp
+    set before to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "", pid: 10, inode: 5, state_text: "SYN_SENT", rx_rate: 1, tx_rate: 1}
+    set after to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "dns.example", pid: 10, inode: 5, state_text: "ESTABLISHED", rx_rate: 2, tx_rate: 3}
+    set history to bp.bp_empty_history(30, 8)
+    set history to bp.bp_track_connections(history, [before, after], 1, 1)
+    expect length(history.entries) to be 1
+    expect history.entries[0].host to be "dns.example"
+    expect history.entries[0].state_text to be "ESTABLISHED"
+    expect history.entries[0].rx_total to be 3
+    expect history.entries[0].tx_total to be 4
 end
 test "bandwhich edge: retired connection reactivates without losing totals"
     import bandwhich_protocol as bp
@@ -261,6 +282,21 @@ test "bandwhich edge: net device and socket table parsers skip malformed rows"
     expect connections[0].state_text to be "LISTEN"
 end
 // ---- packet and pcap hardening -------------------------------------------
+test "bandwhich edge: TCP flags derive connection state for replayed captures"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    expect bp.bp_tcp_state(2) to be "SYN_SENT"
+    expect bp.bp_tcp_state(18) to be "SYN_RECV"
+    expect bp.bp_tcp_state(4) to be "RESET"
+    expect bp.bp_tcp_state(1) to be "CLOSING"
+    expect bp.bp_tcp_state(24) to be "ESTABLISHED"
+    set syn to bp.bp_parse_packet(BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 0, 2))
+    expect syn.state_text to be "SYN_SENT"
+    set syn_ack to bp.bp_parse_packet(BwFixtures.ipv4_tcp(BwFixtures.public_net(), BwFixtures.private_net(), 443, 5000, 0, 18))
+    expect syn_ack.state_text to be "SYN_RECV"
+    set reset to bp.bp_parse_packet(BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 5000, 443, 0, 4))
+    expect reset.state_text to be "RESET"
+end
 test "bandwhich edge: truncated transport headers never crash"
     import bandwhich_protocol as bp
     import bandwhich_testkit as BwFixtures

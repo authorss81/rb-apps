@@ -396,6 +396,25 @@ module bandwhich_protocol
         end
         give back text.join(b20_parts, "|")
     end
+    to bp_tcp_state(b21b_flags)
+        set b21b_rst to math.floor(b21b_flags / 4) % 2
+        set b21b_syn to math.floor(b21b_flags / 2) % 2
+        set b21b_fin to math.floor(b21b_flags / 1) % 2
+        set b21b_ack to math.floor(b21b_flags / 16) % 2
+        if b21b_rst is 1 then
+            give back "RESET"
+        end
+        if b21b_fin is 1 then
+            give back "CLOSING"
+        end
+        if b21b_syn is 1 then
+            if b21b_ack is 1 then
+                give back "SYN_RECV"
+            end
+            give back "SYN_SENT"
+        end
+        give back "ESTABLISHED"
+    end
     to bp_decode_tcp(b21_data, b21_offset, b21_available)
         if b21_offset + 20 > length(b21_data) then
             give back {ok: no, reason: "truncated TCP header"}
@@ -409,7 +428,7 @@ module bandwhich_protocol
             set b21_payload_length to 0
         end
         set b21_flags to bp_byte(b21_data, b21_offset + 13, 0)
-        give back {ok: yes, reason: "", src_port: bp_u16(b21_data, b21_offset), dst_port: bp_u16(b21_data, b21_offset + 2), seq: bp_u32(b21_data, b21_offset + 4), ack: bp_u32(b21_data, b21_offset + 8), header_length: b21_header_length, tcp_flags: b21_flags, tcp_flags_text: bp_flag_text(b21_flags), payload_length: b21_payload_length, state_text: "ESTABLISHED"}
+        give back {ok: yes, reason: "", src_port: bp_u16(b21_data, b21_offset), dst_port: bp_u16(b21_data, b21_offset + 2), seq: bp_u32(b21_data, b21_offset + 4), ack: bp_u32(b21_data, b21_offset + 8), header_length: b21_header_length, tcp_flags: b21_flags, tcp_flags_text: bp_flag_text(b21_flags), payload_length: b21_payload_length, state_text: bp_tcp_state(b21_flags)}
     end
     to bp_decode_udp(b22_data, b22_offset, b22_available)
         if b22_offset + 8 > length(b22_data) then
@@ -1196,7 +1215,7 @@ module bandwhich_protocol
         give back {state: b53_work, resolved: b53_resolved, unresolved: b53_unresolved}
     end
     to bp_dns_enrich(b54_state, b54_connections, b54_now, b54_limit, b54_hosts_entries)
-        set b54_work to b54_state
+        set b54_work to bp_dns_prune(b54_state, b54_now)
         set b54_enriched to []
         set b54_requests to []
         set b54_resolved_now to 0
@@ -1337,6 +1356,9 @@ module bandwhich_protocol
                         set b62_copy.tx_rate to b62_copy.tx_rate + b62_tx_rate
                         set b62_copy.rx_total to b62_copy.rx_total + b62_rx_rate * b62_seconds
                         set b62_copy.tx_total to b62_copy.tx_total + b62_tx_rate * b62_seconds
+                        set b62_copy.process to b62_connection.process
+                        set b62_copy.host to b62_connection.host
+                        set b62_copy.state_text to b62_connection.state_text
                         set b62_copy.samples to b62_copy.samples + 1
                         set b62_copy.last_seen to b62_now
                         set b62_merged to push(b62_merged, b62_copy)

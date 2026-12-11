@@ -21,9 +21,12 @@ per-process, and per-connection usage with an ANSI terminal UI.
 - Keyboard-driven navigation, paging, sorting, live filtering, pause, help,
   and an idle/all connection toggle.
 - Classic pcap replay for Ethernet, raw IP, Linux SLL/SLL2, and loopback
-  captures, including VLAN, IPv4, IPv6, TCP, UDP, and ICMP decoding.
+  captures, including VLAN, IPv4, IPv6, TCP, UDP, and ICMP decoding. Replayed
+  TCP flags derive connection states such as `SYN_SENT`, `SYN_RECV`, `RESET`,
+  and `CLOSING` instead of reporting every flow as established.
 - A bounded, deduplicating DNS queue with positive and negative TTLs. Lookups
-  advance cooperatively between samples and never block capture.
+  advance cooperatively between samples and never block capture. Expired
+  entries are pruned on every refresh so the cache cannot grow stale.
 - Bounded short-lived connection history with TTL and entry caps so retired
   sockets remain visible without unbounded memory growth. Duplicate live rows
   are merged and retired sockets can reactivate without losing their totals.

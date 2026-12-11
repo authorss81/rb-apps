@@ -4,6 +4,7 @@
 - Production-hardening implementation exists in `src/modules/bandwhich_core.rb` and `src/modules/bandwhich_protocol.rbl`.
 - Canonical entry: `src/app-bandwhich.rbl` (`.rb` kept for compatibility).
 - Deterministic tests cover parsing, packet/pcap decoding, DNS queue, history bounds, filtering/sorting, interface-change detection, permission diagnostics, rendering, CLI, and live `/proc` integration.
+- Replayed TCP captures derive connection state from SYN/ACK/FIN/RST flags, and the bounded DNS cache expires entries on every refresh.
 
 ## [BLOCKED_BY_CORE]
 - Raw packet capture / BPF / AF_PACKET socket API is not available in Redblue stdlib. Live collection uses `/proc/net/dev` and `/proc/net/{tcp,tcp6,udp,udp6}` on Linux; pcap replay is supported for offline/cross-platform capture analysis.
