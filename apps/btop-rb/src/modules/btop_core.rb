@@ -943,7 +943,7 @@ to sanitize_options(sop_options)
     give back sop_options
 end
 to parse_args(par_arg)
-    set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, errors: []}
+    set par_options to {once: no, json: no, help: no, version: no, interval: 1, width: 52, page_size: 8, capacity: 60, capacity_explicit: no, ascii: no, proc_root: "/proc", history: nothing, no_history: no, reset_history: no, use_lock: yes, lock_path: nothing, lock_explicit: no, lock_stale_age: 0, max_refreshes: 0, format: "text", format_explicit: no, format_choice: "", format_conflict: no, summary: no, dump_config: no, repair: no, check_state: no, clean_temps: no, errors: []}
     set par_index to 0
     while par_index < length(par_arg)
         set par_argument to par_arg[par_index]
@@ -989,6 +989,12 @@ to parse_args(par_arg)
             set par_options.summary to yes
         else if par_argument is "--dump-config" then
             set par_options.dump_config to yes
+            set par_options.once to yes
+        else if par_argument is "--check-state" or par_argument is "--status" then
+            set par_options.check_state to yes
+            set par_options.once to yes
+        else if par_argument is "--clean-temps" then
+            set par_options.clean_temps to yes
             set par_options.once to yes
         else if par_argument is "--repair" then
             set par_options.repair to yes
@@ -1094,7 +1100,7 @@ to parse_args(par_arg)
     give back sanitize_options(par_options)
 end
 to help_text()
-    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rbl                 interactive monitor\n  rb run src/btop-rb.rbl --once          print one snapshot\n  rb run src/btop-rb.rbl --json          print one snapshot as JSON\n  rb run src/btop-rb.rbl --format=csv    print one snapshot as CSV\n  rb run src/btop-rb.rbl --ascii         use ASCII sparklines\n  rb run src/btop-rb.rbl --interval=2    seconds between samples\n  rb run src/btop-rb.rbl --width=60      panel width\n  rb run src/btop-rb.rbl --page-size=8   visible core rows\n  rb run src/btop-rb.rbl --capacity=60   sparkline history length\n  rb run src/btop-rb.rbl --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rbl --history FILE  persist history across runs\n  rb run src/btop-rb.rbl --persist       use .btop-rb.ckpt\n  rb run src/btop-rb.rbl --reset-history discard saved history\n  rb run src/btop-rb.rbl --repair        restore a corrupt history from backup\n  rb run src/btop-rb.rbl --no-history    disable persistence\n  rb run src/btop-rb.rbl --lock FILE     single-instance lock path\n  rb run src/btop-rb.rbl --lock-stale-age=N reclaim an old live lock\n  rb run src/btop-rb.rbl --no-lock       bypass the instance lock\n  rb run src/btop-rb.rbl --max-refreshes=N stop after N sample refreshes\n  rb run src/btop-rb.rbl --csv           print one snapshot as CSV\n  rb run src/btop-rb.rbl --summary       append history summary\n  rb run src/btop-rb.rbl --dump-config   print the effective configuration\n  rb run src/btop-rb.rbl --version       print the version\n\nOptions accept both --flag=value and --flag value forms. A bare -- ends option\nparsing; btop-rb accepts no positional arguments, so trailing values are errors.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)\n\nHistory files are checksummed and written through a temp-file rename. The\nprevious good file is kept as FILE.bak, and a corrupt primary is quarantined\nand restored from the backup when possible."
+    give back "btop-rb - a Redblue multi-panel resource monitor\n\nUsage:\n  rb run src/btop-rb.rbl                 interactive monitor\n  rb run src/btop-rb.rbl --once          print one snapshot\n  rb run src/btop-rb.rbl --json          print one snapshot as JSON\n  rb run src/btop-rb.rbl --format=csv    print one snapshot as CSV\n  rb run src/btop-rb.rbl --ascii         use ASCII sparklines\n  rb run src/btop-rb.rbl --interval=2    seconds between samples\n  rb run src/btop-rb.rbl --width=60      panel width\n  rb run src/btop-rb.rbl --page-size=8   visible core rows\n  rb run src/btop-rb.rbl --capacity=60   sparkline history length\n  rb run src/btop-rb.rbl --proc-root=/proc alternate proc mount\n  rb run src/btop-rb.rbl --history FILE  persist history across runs\n  rb run src/btop-rb.rbl --persist       use .btop-rb.ckpt\n  rb run src/btop-rb.rbl --reset-history discard saved history\n  rb run src/btop-rb.rbl --repair        restore a corrupt history from backup\n  rb run src/btop-rb.rbl --no-history    disable persistence\n  rb run src/btop-rb.rbl --lock FILE     single-instance lock path\n  rb run src/btop-rb.rbl --lock-stale-age=N reclaim an old live lock\n  rb run src/btop-rb.rbl --no-lock       bypass the instance lock\n  rb run src/btop-rb.rbl --max-refreshes=N stop after N sample refreshes\n  rb run src/btop-rb.rbl --csv           print one snapshot as CSV\n  rb run src/btop-rb.rbl --summary       append history summary\n  rb run src/btop-rb.rbl --dump-config   print the effective configuration\n  rb run src/btop-rb.rbl --check-state   validate checkpoint, backup and lock\n  rb run src/btop-rb.rbl --clean-temps   remove orphaned write temp files\n  rb run src/btop-rb.rbl --version       print the version\n\nOptions accept both --flag=value and --flag value forms. A bare -- ends option\nparsing; btop-rb accepts no positional arguments, so trailing values are errors.\n\nKeys:\n  tab             cycle CPU, MEM, SYS panels\n  j/down, k/up    scroll the per-core rows\n  g/home, end     first or last core page\n  p               pause or resume sampling\n  a               toggle ASCII and block sparklines\n  h/?             toggle help\n  c               clear the status message\n  r               take a fresh sample\n  q               quit (a blank line also quits on EOF)\n\nHistory files are checksummed and written through a temp-file rename. The\nprevious good file is kept as FILE.bak, and a corrupt primary is quarantined\nand restored from the backup when possible."
 end
 to version_text()
     give back APP_NAME + " " + APP_VERSION
@@ -1238,7 +1244,7 @@ to config_payload(cfp_options)
     if cfp_options.ascii then
         set cfp_style to "ascii"
     end
-    give back {app: APP_NAME, version: APP_VERSION, interval: cfp_options.interval, width: cfp_options.width, page_size: cfp_options.page_size, capacity: cfp_options.capacity, capacity_explicit: cfp_options.capacity_explicit, ascii: cfp_options.ascii, style: cfp_style, proc_root: cfp_options.proc_root, history: cfp_options.history, no_history: cfp_options.no_history, reset_history: cfp_options.reset_history, repair: cfp_options.repair, summary: cfp_options.summary, once: cfp_options.once, use_lock: cfp_options.use_lock, lock_path: cfp_options.lock_path, lock_stale_age: cfp_options.lock_stale_age, max_refreshes: cfp_options.max_refreshes, format: cfp_options.format}
+    give back {app: APP_NAME, version: APP_VERSION, interval: cfp_options.interval, width: cfp_options.width, page_size: cfp_options.page_size, capacity: cfp_options.capacity, capacity_explicit: cfp_options.capacity_explicit, ascii: cfp_options.ascii, style: cfp_style, proc_root: cfp_options.proc_root, history: cfp_options.history, no_history: cfp_options.no_history, reset_history: cfp_options.reset_history, repair: cfp_options.repair, check_state: cfp_options.check_state, clean_temps: cfp_options.clean_temps, summary: cfp_options.summary, once: cfp_options.once, use_lock: cfp_options.use_lock, lock_path: cfp_options.lock_path, lock_stale_age: cfp_options.lock_stale_age, max_refreshes: cfp_options.max_refreshes, format: cfp_options.format}
 end
 to dump_config(dcf_options)
     give back json.stringify(config_payload(dcf_options))
@@ -1262,6 +1268,106 @@ to reset_history(rsh_options)
     end
     BtopState.remove_file_quiet(BtopState.backup_path(rsh_options.history))
     give back {ok: yes, deleted: yes, message: ""}
+end
+to cleanup_state_temps(cst_options)
+    import BtopState
+    set cst_result to {ok: yes, removed: 0, skipped: 0, messages: []}
+    if is_text(cst_options.history) then
+        set cst_checkpoint to BtopState.cleanup_checkpoint_temps(cst_options.history, cst_options.proc_root)
+        set cst_result.removed to cst_result.removed + cst_checkpoint.removed
+        set cst_result.skipped to cst_result.skipped + cst_checkpoint.skipped
+        if cst_checkpoint.ok is no then
+            set cst_result.ok to no
+            set cst_result.messages to push(cst_result.messages, cst_checkpoint.message)
+        end
+    end
+    if is_text(cst_options.lock_path) then
+        set cst_lock to BtopState.cleanup_lock_temps(cst_options.lock_path, cst_options.proc_root)
+        set cst_result.removed to cst_result.removed + cst_lock.removed
+        set cst_result.skipped to cst_result.skipped + cst_lock.skipped
+        if cst_lock.ok is no then
+            set cst_result.ok to no
+            set cst_result.messages to push(cst_result.messages, cst_lock.message)
+        end
+    end
+    give back cst_result
+end
+to check_state_report(csr_options, csr_cleanup)
+    import BtopState
+    set csr_report to {app: APP_NAME, version: APP_VERSION, checkpoint: nothing, lock: nothing, cleanup: csr_cleanup}
+    if is_text(csr_options.history) then
+        set csr_report.checkpoint to BtopState.checkpoint_health(csr_options.history)
+    end
+    if is_text(csr_options.lock_path) then
+        set csr_report.lock to BtopState.lock_status(csr_options.lock_path, csr_options.proc_root)
+    end
+    give back csr_report
+end
+to check_state_text(cst_options, cst_report)
+    import BtopState
+    set cst_lines to ["btop-rb state check"]
+    if cst_report.checkpoint is not nothing then
+        set cst_health to cst_report.checkpoint
+        set cst_state to "missing"
+        if cst_health.found is yes then
+            if cst_health.valid is yes then
+                set cst_state to "valid"
+            else
+                set cst_state to "invalid"
+            end
+        end
+        set cst_line to "checkpoint " + cst_health.path + ": " + cst_state
+        if cst_health.valid is yes then
+            set cst_line to cst_line + " (" + to_text(cst_health.samples) + " samples, " + to_text(cst_health.loads) + " loads)"
+        else if cst_health.message is not "" then
+            set cst_line to cst_line + " (" + cst_health.message + ")"
+        end
+        set cst_lines to push(cst_lines, cst_line)
+        set cst_backup_state to "missing"
+        if cst_health.backup_found is yes then
+            if cst_health.backup_valid is yes then
+                set cst_backup_state to "valid"
+            else
+                set cst_backup_state to "invalid"
+            end
+        end
+        set cst_lines to push(cst_lines, "backup " + cst_health.backup_path + ": " + cst_backup_state)
+        if cst_health.quarantined > 0 then
+            set cst_lines to push(cst_lines, "quarantined files: " + to_text(cst_health.quarantined))
+        end
+    end
+    if cst_report.lock is not nothing then
+        set cst_lock to cst_report.lock
+        set cst_lock_state to "missing"
+        if cst_lock.present is yes then
+            if cst_lock.valid is yes then
+                if cst_lock.stale is yes then
+                    set cst_lock_state to "stale"
+                else
+                    set cst_lock_state to "live"
+                end
+            else
+                set cst_lock_state to "invalid"
+            end
+        end
+        set cst_lock_line to "lock " + cst_lock.path + ": " + cst_lock_state
+        if cst_lock.valid is yes then
+            set cst_lock_line to cst_lock_line + " (pid " + to_text(cst_lock.pid) + ")"
+        else if cst_lock.message is not "" then
+            set cst_lock_line to cst_lock_line + " (" + cst_lock.message + ")"
+        end
+        set cst_lines to push(cst_lines, cst_lock_line)
+    end
+    if cst_report.checkpoint is nothing and cst_report.lock is nothing then
+        set cst_lines to push(cst_lines, "no checkpoint or lock path configured; use --history FILE or --lock FILE")
+    end
+    if cst_report.cleanup is not nothing then
+        set cst_lines to push(cst_lines, "cleanup removed " + to_text(cst_report.cleanup.removed) + " orphan temp file(s), skipped " + to_text(cst_report.cleanup.skipped))
+        for each cst_message in BtopState.field(cst_report.cleanup, "messages", [])
+            set cst_lines to push(cst_lines, "cleanup error: " + cst_message)
+        end
+    end
+    give back text.join(cst_lines, "\n")
 end
 to repair_history(rph_options, rph_loaded)
     import BtopState
@@ -1373,6 +1479,19 @@ to main()
     end
     if mnt_options.dump_config then
         say dump_config(mnt_options)
+        give back nothing
+    end
+    if mnt_options.check_state is yes or mnt_options.clean_temps is yes then
+        set mnt_cleanup to nothing
+        if mnt_options.clean_temps is yes then
+            set mnt_cleanup to cleanup_state_temps(mnt_options)
+        end
+        set mnt_report to check_state_report(mnt_options, mnt_cleanup)
+        if mnt_options.json is yes or mnt_options.format is "json" then
+            say json.stringify(mnt_report)
+        else
+            say check_state_text(mnt_options, mnt_report)
+        end
         give back nothing
     end
     set mnt_pid to BtopState.current_pid(mnt_options.proc_root)

@@ -1292,4 +1292,192 @@ module BtopState
         give back nothing
     end
 
+    // ---- State health inspection ------------------------------------------
+
+    to quarantine_count(quarantine_count_path)
+        if is_text(quarantine_count_path) is no then
+            give back 0
+        end
+        if text.trim(quarantine_count_path) is "" then
+            give back 0
+        end
+        set quarantine_count_directory to parent_dir(quarantine_count_path)
+        set quarantine_count_prefix to base_name(quarantine_count_path) + QUARANTINE_MARK
+        set quarantine_count_names to []
+        try
+            set quarantine_count_names to path.list(quarantine_count_directory)
+        catch quarantine_count_error
+            give back 0
+        end
+        set quarantine_count_total to 0
+        for each quarantine_count_name in quarantine_count_names
+            if text.starts_with(quarantine_count_name, quarantine_count_prefix) then
+                set quarantine_count_total to quarantine_count_total + 1
+            end
+        end
+        give back quarantine_count_total
+    end
+
+    to checkpoint_health(checkpoint_health_path)
+        set checkpoint_health_result to {path: "", found: no, valid: no, samples: 0, loads: 0, backup_path: "", backup_found: no, backup_valid: no, backup_message: "", quarantined: 0, message: ""}
+        if is_text(checkpoint_health_path) is no then
+            set checkpoint_health_result.message to "no checkpoint path given"
+            give back checkpoint_health_result
+        end
+        if text.trim(checkpoint_health_path) is "" then
+            set checkpoint_health_result.message to "no checkpoint path given"
+            give back checkpoint_health_result
+        end
+        set checkpoint_health_result.path to checkpoint_health_path
+        set checkpoint_health_result.found to files.exists(checkpoint_health_path)
+        if checkpoint_health_result.found is yes then
+            set checkpoint_health_loaded to read_checkpoint(checkpoint_health_path)
+            if checkpoint_health_loaded.ok is yes then
+                set checkpoint_health_result.valid to yes
+                set checkpoint_health_result.samples to length(field(checkpoint_health_loaded.history, "cpu", []))
+                set checkpoint_health_result.loads to number_field(checkpoint_health_loaded.history, "loads", 0)
+            else
+                set checkpoint_health_result.message to checkpoint_health_loaded.message
+            end
+        else
+            set checkpoint_health_result.message to "checkpoint not found"
+        end
+        set checkpoint_health_result.backup_path to checkpoint_health_path + BACKUP_SUFFIX
+        set checkpoint_health_result.backup_found to files.exists(checkpoint_health_result.backup_path)
+        if checkpoint_health_result.backup_found is yes then
+            set checkpoint_health_backup to read_checkpoint(checkpoint_health_result.backup_path)
+            set checkpoint_health_result.backup_valid to checkpoint_health_backup.ok
+            if checkpoint_health_backup.ok is no then
+                set checkpoint_health_result.backup_message to checkpoint_health_backup.message
+            end
+        end
+        set checkpoint_health_result.quarantined to quarantine_count(checkpoint_health_path)
+        give back checkpoint_health_result
+    end
+
+    to lock_status(lock_status_path, lock_status_root)
+        set lock_status_result to {path: "", present: no, valid: no, owner: nothing, pid: 0, alive: no, stale: yes, has_heartbeat: no, heartbeat_age: 0, message: ""}
+        if is_text(lock_status_path) is no then
+            set lock_status_result.message to "no lock path given"
+            give back lock_status_result
+        end
+        if text.trim(lock_status_path) is "" then
+            set lock_status_result.message to "no lock path given"
+            give back lock_status_result
+        end
+        set lock_status_result.path to lock_status_path
+        set lock_status_result.present to files.exists(lock_status_path)
+        if lock_status_result.present is no then
+            set lock_status_result.message to "lock not found"
+            give back lock_status_result
+        end
+        set lock_status_current to read_lock(lock_status_path)
+        if lock_status_current.ok is no then
+            set lock_status_result.message to lock_status_current.message
+            give back lock_status_result
+        end
+        set lock_status_result.valid to yes
+        set lock_status_result.owner to lock_status_current.owner
+        set lock_status_result.pid to number_field(lock_status_current.owner, "pid", 0)
+        set lock_status_result.alive to pid_alive(lock_status_result.pid, lock_status_root)
+        if lock_status_result.alive is yes then
+            set lock_status_result.stale to no
+        end
+        set lock_status_heartbeat to number_field(lock_status_current.owner, "heartbeat", nothing)
+        if lock_status_heartbeat is not nothing then
+            set lock_status_result.has_heartbeat to yes
+            set lock_status_result.heartbeat_age to time.now().seconds - lock_status_heartbeat
+            if lock_status_result.heartbeat_age < 0 then
+                set lock_status_result.heartbeat_age to 0
+            end
+        end
+        give back lock_status_result
+    end
+
+    // ---- Orphan temporary-file cleanup ------------------------------------
+
+    to temp_file_pid(temp_file_pid_name, temp_file_pid_prefix)
+        if is_text(temp_file_pid_name) is no then
+            give back nothing
+        end
+        if not text.starts_with(temp_file_pid_name, temp_file_pid_prefix) then
+            give back nothing
+        end
+        set temp_file_pid_rest to text.slice(temp_file_pid_name, length(temp_file_pid_prefix), length(temp_file_pid_name) - length(temp_file_pid_prefix))
+        set temp_file_pid_dot to text.index_of(temp_file_pid_rest, ".")
+        set temp_file_pid_digits to temp_file_pid_rest
+        if temp_file_pid_dot is not nothing then
+            set temp_file_pid_digits to text.slice(temp_file_pid_rest, 0, temp_file_pid_dot)
+        end
+        if not regex.is_match(temp_file_pid_digits, "^[0-9]+$") then
+            give back nothing
+        end
+        set temp_file_pid_value to number_or_value(temp_file_pid_digits, 0)
+        if temp_file_pid_value <= 0 then
+            give back nothing
+        end
+        give back math.floor(temp_file_pid_value)
+    end
+
+    to cleanup_orphan_prefixes(cleanup_orphan_prefixes_path, cleanup_orphan_prefixes_prefixes, cleanup_orphan_prefixes_root)
+        set cleanup_orphan_prefixes_result to {ok: no, removed: 0, skipped: 0, message: ""}
+        if is_text(cleanup_orphan_prefixes_path) is no then
+            set cleanup_orphan_prefixes_result.message to "no path given"
+            give back cleanup_orphan_prefixes_result
+        end
+        if text.trim(cleanup_orphan_prefixes_path) is "" then
+            set cleanup_orphan_prefixes_result.message to "no path given"
+            give back cleanup_orphan_prefixes_result
+        end
+        set cleanup_orphan_prefixes_directory to parent_dir(cleanup_orphan_prefixes_path)
+        set cleanup_orphan_prefixes_names to []
+        try
+            set cleanup_orphan_prefixes_names to path.list(cleanup_orphan_prefixes_directory)
+        catch error of Error cleanup_orphan_prefixes_problem
+            set cleanup_orphan_prefixes_result.message to "cannot list " + cleanup_orphan_prefixes_directory + ": " + cleanup_orphan_prefixes_problem.message
+            give back cleanup_orphan_prefixes_result
+        end
+        for each cleanup_orphan_prefixes_name in cleanup_orphan_prefixes_names
+            for each cleanup_orphan_prefixes_prefix in cleanup_orphan_prefixes_prefixes
+                set cleanup_orphan_prefixes_pid to temp_file_pid(cleanup_orphan_prefixes_name, cleanup_orphan_prefixes_prefix)
+                if cleanup_orphan_prefixes_pid is not nothing then
+                    if pid_alive(cleanup_orphan_prefixes_pid, cleanup_orphan_prefixes_root) is yes then
+                        set cleanup_orphan_prefixes_result.skipped to cleanup_orphan_prefixes_result.skipped + 1
+                    else
+                        try
+                            files.delete(path.join(cleanup_orphan_prefixes_directory, cleanup_orphan_prefixes_name))
+                            set cleanup_orphan_prefixes_result.removed to cleanup_orphan_prefixes_result.removed + 1
+                        catch cleanup_orphan_prefixes_error
+                            set cleanup_orphan_prefixes_result.skipped to cleanup_orphan_prefixes_result.skipped + 1
+                        end
+                    end
+                end
+            end
+        end
+        set cleanup_orphan_prefixes_result.ok to yes
+        give back cleanup_orphan_prefixes_result
+    end
+
+    to cleanup_checkpoint_temps(cleanup_checkpoint_temps_path, cleanup_checkpoint_temps_root)
+        if is_text(cleanup_checkpoint_temps_path) is no then
+            give back {ok: no, removed: 0, skipped: 0, message: "no checkpoint path given"}
+        end
+        if text.trim(cleanup_checkpoint_temps_path) is "" then
+            give back {ok: no, removed: 0, skipped: 0, message: "no checkpoint path given"}
+        end
+        set cleanup_checkpoint_temps_base to base_name(cleanup_checkpoint_temps_path)
+        give back cleanup_orphan_prefixes(cleanup_checkpoint_temps_path, [cleanup_checkpoint_temps_base + ".tmp.", cleanup_checkpoint_temps_base + BACKUP_SUFFIX + ".tmp.", cleanup_checkpoint_temps_base + ".restore."], cleanup_checkpoint_temps_root)
+    end
+
+    to cleanup_lock_temps(cleanup_lock_temps_path, cleanup_lock_temps_root)
+        if is_text(cleanup_lock_temps_path) is no then
+            give back {ok: no, removed: 0, skipped: 0, message: "no lock path given"}
+        end
+        if text.trim(cleanup_lock_temps_path) is "" then
+            give back {ok: no, removed: 0, skipped: 0, message: "no lock path given"}
+        end
+        set cleanup_lock_temps_base to base_name(cleanup_lock_temps_path)
+        give back cleanup_orphan_prefixes(cleanup_lock_temps_path, [cleanup_lock_temps_base + LOCK_SUFFIX + "."], cleanup_lock_temps_root)
+    end
+
 end

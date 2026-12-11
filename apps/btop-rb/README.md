@@ -26,6 +26,11 @@ memory, swap, load, and uptime panels with Unicode block sparklines.
   is restored from `FILE.bak`, while a valid primary is left untouched.
   `--reset-history` requires an explicit `--history FILE` so a mistyped flag
   cannot silently do nothing.
+- `--check-state` (alias `--status`) validates the checkpoint, its backup, the
+  quarantine count, and the cooperative lock without sampling `/proc`; text or
+  JSON output makes it usable from health checks. `--clean-temps` removes only
+  temporary files whose writer PID is no longer alive, so a crashed run cannot
+  leave unbounded `.tmp.`/`.restore.` debris behind.
 - Configurable `--proc-root` so the monitor can read a mounted or fixture proc
   tree instead of hard-coding `/proc`.
 - Defensive `/proc` parsing: corrupt counters, malformed memory fields, missing
@@ -57,6 +62,8 @@ rb run src/btop-rb.rbl --width=72 --page-size=8
 rb run src/btop-rb.rbl --history=/var/tmp/btop-rb.ckpt
 rb run src/btop-rb.rbl --persist --summary
 rb run src/btop-rb.rbl --proc-root=/host/proc
+rb run src/btop-rb.rbl --history=/var/tmp/btop-rb.ckpt --check-state
+rb run src/btop-rb.rbl --history=/var/tmp/btop-rb.ckpt --clean-temps
 rb run src/btop-rb.rbl --version
 ```
 
@@ -86,6 +93,8 @@ Persistence and locking flags:
 | `--max-refreshes=N` | stop the TUI after N sample refreshes |
 | `--summary` | append min/max/average history statistics |
 | `--dump-config` | print effective settings as JSON and exit |
+| `--check-state`, `--status` | validate checkpoint, backup and lock health, then exit |
+| `--clean-temps` | remove orphaned checkpoint/lock temp files from dead writers |
 
 When history is enabled the default lock path is `FILE.lock`. Lock paths that
 resolve to the checkpoint or its backup are rejected.
@@ -135,6 +144,10 @@ edited by this app slice.
   paths, automatic primary restoration, schema tightening, end-of-options CLI
   handling, option normalization, quarantine pruning, malformed-lock rejection,
   backup rotation hygiene, and CSV escaping tests.
+- `tests/btop-rb_slice3_state_health_test.rbl` — checkpoint/backup health
+  inspection, lock live/stale/invalid diagnostics, state report text/JSON,
+  dead-writer orphan cleanup (including live-writer preservation), and the
+  `--check-state`/`--clean-temps` CLI tests.
 - `tests/fixtures/proc` — deterministic `/proc/stat`, `/proc/meminfo`,
   `/proc/loadavg`, and `/proc/uptime` snapshots used by the collector tests.
 - `tests/fixtures/proc-partial`, `proc-corrupt`, `proc-memtotal-only`,
@@ -172,7 +185,9 @@ tests add non-text and missing-input parser coverage, longest-series summary
 math, the real CLI repair/reset paths, automatic primary restore from backup,
 duplicate-core and fractional-stat schema rejection, `--` argument handling,
 repeated/alias/bounded option parsing, quarantine pruning order, malformed-lock
-rejection, backup rotation without temp-file leaks, and CSV escaping. The tests
+rejection, backup rotation without temp-file leaks, CSV escaping, checkpoint
+and lock health reports, and dead-writer temp cleanup that preserves live
+writers. The tests
 use fixture proc trees and temporary files and do not sleep on live data or
 assert machine-specific values.
 

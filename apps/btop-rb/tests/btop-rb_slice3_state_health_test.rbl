@@ -1,0 +1,227 @@
+// Btop-rb Slice 3 hardening: state health inspection, lock diagnostics, and
+// crash-orphan cleanup for checkpoint and lock temporary files.
+
+test "btop slice3 health: CLI exposes state inspection and temp cleanup"
+    import btop_core
+    set hc_check to btop_core.parse_args(["--check-state", "--history=state.ckpt", "--json"])
+    expect hc_check.check_state to be yes
+    expect hc_check.json to be yes
+    expect hc_check.once to be yes
+    expect hc_check.history to be "state.ckpt"
+    expect hc_check.lock_path to be "state.ckpt.lock"
+    set hc_status to btop_core.parse_args(["--status"])
+    expect hc_status.check_state to be yes
+    expect hc_status.once to be yes
+    set hc_clean to btop_core.parse_args(["--clean-temps", "--history=c.ckpt"])
+    expect hc_clean.clean_temps to be yes
+    expect hc_clean.once to be yes
+    set hc_config to json.parse(btop_core.dump_config(btop_core.parse_args(["--check-state", "--clean-temps", "--history=c.ckpt"])))
+    expect hc_config.check_state to be yes
+    expect hc_config.clean_temps to be yes
+end
+
+test "btop slice3 health: checkpoint health reports valid and corrupt state"
+    import btop_core
+    import BtopState
+    for each ch_name in path.list("tests/fixtures")
+        if text.starts_with(ch_name, "tmp-btop-s3-health.ckpt") then
+            files.delete("tests/fixtures/" + ch_name)
+        end
+    end
+    set ch_path to "tests/fixtures/tmp-btop-s3-health.ckpt"
+    set ch_options to btop_core.parse_args(["--capacity=3", "--history=" + ch_path, "--interval=0"])
+    set ch_first to btop_core.initial_history(3)
+    set ch_first to btop_core.update_history(ch_first, 10, 20, 30, [])
+    expect BtopState.save_checkpoint(ch_path, ch_first, ch_options).ok to be yes
+    set ch_second to btop_core.update_history(ch_first, 11, 21, 31, [])
+    expect BtopState.save_checkpoint(ch_path, ch_second, ch_options).ok to be yes
+    set ch_health to BtopState.checkpoint_health(ch_path)
+    expect ch_health.found to be yes
+    expect ch_health.valid to be yes
+    expect ch_health.samples to be 2
+    expect ch_health.loads to be 1
+    expect ch_health.backup_found to be yes
+    expect ch_health.backup_valid to be yes
+    expect ch_health.quarantined to be 0
+    files.write(ch_path + ".corrupt.111", "damaged\n")
+    files.write(ch_path + ".corrupt.112", "damaged\n")
+    expect BtopState.checkpoint_health(ch_path).quarantined to be 2
+    files.write(ch_path, "corrupt\n")
+    set ch_corrupt to BtopState.checkpoint_health(ch_path)
+    expect ch_corrupt.found to be yes
+    expect ch_corrupt.valid to be no
+    expect ch_corrupt.backup_valid to be yes
+    expect text.contains(ch_corrupt.message, "checksum") to be yes
+    set ch_missing to BtopState.checkpoint_health("tests/fixtures/tmp-btop-s3-health-missing.ckpt")
+    expect ch_missing.found to be no
+    expect ch_missing.message to be "checkpoint not found"
+    expect BtopState.checkpoint_health(nothing).message to be "no checkpoint path given"
+    for each ch_name in path.list("tests/fixtures")
+        if text.starts_with(ch_name, "tmp-btop-s3-health") then
+            files.delete("tests/fixtures/" + ch_name)
+        end
+    end
+end
+
+test "btop slice3 health: lock status distinguishes live stale and invalid owners"
+    import BtopState
+    set ls_root to "tests/fixtures/fake-proc"
+    set ls_path to "tests/fixtures/tmp-btop-s3-health.lock"
+    BtopState.remove_file_quiet(ls_path)
+    set ls_missing to BtopState.lock_status(ls_path, ls_root)
+    expect ls_missing.present to be no
+    expect ls_missing.stale to be yes
+    expect ls_missing.message to be "lock not found"
+    files.write(ls_path, json.stringify(BtopState.lock_payload(11111, "live-session")) + "\n")
+    set ls_live to BtopState.lock_status(ls_path, ls_root)
+    expect ls_live.present to be yes
+    expect ls_live.valid to be yes
+    expect ls_live.pid to be 11111
+    expect ls_live.alive to be yes
+    expect ls_live.stale to be no
+    expect ls_live.has_heartbeat to be yes
+    expect ls_live.heartbeat_age >= 0 to be yes
+    files.write(ls_path, json.stringify(BtopState.lock_payload(99999999, "dead-session")) + "\n")
+    set ls_dead to BtopState.lock_status(ls_path, ls_root)
+    expect ls_dead.valid to be yes
+    expect ls_dead.alive to be no
+    expect ls_dead.stale to be yes
+    files.write(ls_path, "not json\n")
+    set ls_invalid to BtopState.lock_status(ls_path, ls_root)
+    expect ls_invalid.present to be yes
+    expect ls_invalid.valid to be no
+    expect ls_invalid.stale to be yes
+    expect text.contains(ls_invalid.message, "JSON") to be yes
+    expect BtopState.lock_status(nothing, ls_root).message to be "no lock path given"
+    BtopState.remove_file_quiet(ls_path)
+end
+
+test "btop slice3 health: orphan temp cleanup removes only dead writers"
+    import BtopState
+    for each ot_name in path.list("tests/fixtures")
+        if text.starts_with(ot_name, "tmp-btop-s3-health") or text.starts_with(ot_name, "tmp-btop-s3-other") then
+            files.delete("tests/fixtures/" + ot_name)
+        end
+    end
+    set ot_root to "tests/fixtures/fake-proc"
+    set ot_path to "tests/fixtures/tmp-btop-s3-health.ckpt"
+    set ot_dead to 99999999
+    set ot_live to 11111
+    set ot_dead_names to [ot_path + ".tmp." + to_text(ot_dead) + ".1.1", ot_path + ".bak.tmp." + to_text(ot_dead) + ".1.1", ot_path + ".restore." + to_text(ot_dead) + ".1.1"]
+    for each ot_name in ot_dead_names
+        files.write(ot_name, "orphan\n")
+    end
+    set ot_live_name to ot_path + ".tmp." + to_text(ot_live) + ".1.1"
+    set ot_bad_name to ot_path + ".tmp.not-a-pid.1.1"
+    set ot_other_name to "tests/fixtures/tmp-btop-s3-other.ckpt.tmp." + to_text(ot_dead) + ".1.1"
+    files.write(ot_live_name, "active\n")
+    files.write(ot_bad_name, "unrelated\n")
+    files.write(ot_other_name, "unrelated\n")
+    set ot_cleaned to BtopState.cleanup_checkpoint_temps(ot_path, ot_root)
+    expect ot_cleaned.ok to be yes
+    expect ot_cleaned.removed to be 3
+    expect ot_cleaned.skipped to be 1
+    for each ot_name in ot_dead_names
+        expect files.exists(ot_name) to be no
+    end
+    expect files.exists(ot_live_name) to be yes
+    expect files.exists(ot_bad_name) to be yes
+    expect files.exists(ot_other_name) to be yes
+    set ot_lock to ot_path + ".lock"
+    set ot_lock_temp to ot_lock + ".lock." + to_text(ot_dead) + ".1.1"
+    set ot_live_lock_temp to ot_lock + ".lock." + to_text(ot_live) + ".1.1"
+    files.write(ot_lock_temp, "orphan\n")
+    files.write(ot_live_lock_temp, "active\n")
+    set ot_lock_cleaned to BtopState.cleanup_lock_temps(ot_lock, ot_root)
+    expect ot_lock_cleaned.ok to be yes
+    expect ot_lock_cleaned.removed to be 1
+    expect ot_lock_cleaned.skipped to be 1
+    expect files.exists(ot_lock_temp) to be no
+    expect files.exists(ot_live_lock_temp) to be yes
+    expect BtopState.cleanup_checkpoint_temps(nothing, ot_root).ok to be no
+    expect BtopState.cleanup_lock_temps("", ot_root).ok to be no
+    for each ot_name in path.list("tests/fixtures")
+        if text.starts_with(ot_name, "tmp-btop-s3-health") or text.starts_with(ot_name, "tmp-btop-s3-other") then
+            files.delete("tests/fixtures/" + ot_name)
+        end
+    end
+end
+
+test "btop slice3 health: text and JSON reports expose checkpoint and lock state"
+    import btop_core
+    import BtopState
+    for each hr_name in path.list("tests/fixtures")
+        if text.starts_with(hr_name, "tmp-btop-s3-report") then
+            files.delete("tests/fixtures/" + hr_name)
+        end
+    end
+    set hr_path to "tests/fixtures/tmp-btop-s3-report.ckpt"
+    set hr_lock to "tests/fixtures/tmp-btop-s3-report.lock"
+    set hr_options to btop_core.parse_args(["--capacity=3", "--history=" + hr_path, "--interval=0"])
+    set hr_history to btop_core.initial_history(3)
+    set hr_history to btop_core.update_history(hr_history, 10, 20, 30, [])
+    expect BtopState.save_checkpoint(hr_path, hr_history, hr_options).ok to be yes
+    files.write(hr_lock, json.stringify(BtopState.lock_payload(11111, "report-session")) + "\n")
+    set hr_check to btop_core.parse_args(["--check-state", "--history=" + hr_path, "--lock=" + hr_lock, "--proc-root=tests/fixtures/fake-proc"])
+    set hr_report to btop_core.check_state_report(hr_check, nothing)
+    expect hr_report.checkpoint.valid to be yes
+    expect hr_report.lock.valid to be yes
+    expect hr_report.lock.stale to be no
+    set hr_text to btop_core.check_state_text(hr_check, hr_report)
+    expect text.contains(hr_text, "btop-rb state check") to be yes
+    expect text.contains(hr_text, "checkpoint " + hr_path + ": valid") to be yes
+    expect text.contains(hr_text, "backup " + hr_path + ".bak: missing") to be yes
+    expect text.contains(hr_text, "lock " + hr_lock + ": live (pid 11111)") to be yes
+    set hr_json to json.parse(json.stringify(hr_report))
+    expect hr_json.checkpoint.valid to be yes
+    expect hr_json.checkpoint.samples to be 1
+    expect hr_json.lock.pid to be 11111
+    expect hr_json.lock.stale to be no
+    set hr_empty to btop_core.parse_args(["--check-state", "--no-lock"])
+    set hr_empty_report to btop_core.check_state_report(hr_empty, nothing)
+    expect text.contains(btop_core.check_state_text(hr_empty, hr_empty_report), "no checkpoint or lock path configured") to be yes
+    BtopState.remove_file_quiet(hr_lock)
+    for each hr_name in path.list("tests/fixtures")
+        if text.starts_with(hr_name, "tmp-btop-s3-report") then
+            files.delete("tests/fixtures/" + hr_name)
+        end
+    end
+end
+
+test "btop slice3 health: cleanup report supports dry diagnostics and safe removal"
+    import btop_core
+    import BtopState
+    for each cr_name in path.list("tests/fixtures")
+        if text.starts_with(cr_name, "tmp-btop-s3-clean") then
+            files.delete("tests/fixtures/" + cr_name)
+        end
+    end
+    set cr_path to "tests/fixtures/tmp-btop-s3-clean.ckpt"
+    set cr_options to btop_core.parse_args(["--capacity=3", "--history=" + cr_path, "--interval=0", "--proc-root=tests/fixtures/fake-proc"])
+    set cr_history to btop_core.initial_history(3)
+    set cr_history to btop_core.update_history(cr_history, 10, 20, 30, [])
+    expect BtopState.save_checkpoint(cr_path, cr_history, cr_options).ok to be yes
+    set cr_orphan to cr_path + ".tmp.99999999.1.1"
+    set cr_live to cr_path + ".tmp.11111.1.1"
+    files.write(cr_orphan, "orphan\n")
+    files.write(cr_live, "active\n")
+    set cr_clean to btop_core.cleanup_state_temps(cr_options)
+    expect cr_clean.ok to be yes
+    expect cr_clean.removed to be 1
+    expect cr_clean.skipped to be 1
+    expect files.exists(cr_orphan) to be no
+    expect files.exists(cr_live) to be yes
+    set cr_report to btop_core.check_state_report(cr_options, cr_clean)
+    set cr_text to btop_core.check_state_text(cr_options, cr_report)
+    expect text.contains(cr_text, "cleanup removed 1 orphan temp file(s), skipped 1") to be yes
+    expect text.contains(cr_text, "checkpoint " + cr_path + ": valid") to be yes
+    set cr_empty_options to btop_core.parse_args(["--clean-temps", "--no-lock", "--history=" + cr_path + ".nothing", "--proc-root=tests/fixtures/fake-proc"])
+    set cr_empty_clean to btop_core.cleanup_state_temps(cr_empty_options)
+    expect cr_empty_clean.ok to be yes
+    expect cr_empty_clean.removed to be 0
+    for each cr_name in path.list("tests/fixtures")
+        if text.starts_with(cr_name, "tmp-btop-s3-clean") then
+            files.delete("tests/fixtures/" + cr_name)
+        end
+    end
+end
