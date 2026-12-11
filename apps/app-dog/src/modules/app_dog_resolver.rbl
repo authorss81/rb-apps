@@ -243,7 +243,7 @@ module app_dog_resolver
             give back {ok: yes, message: ""}
         end
         set dh_labels to dh_host
-        while text.ends_with(dh_labels, ".") and length(dh_labels) > 1
+        if text.ends_with(dh_labels, ".") and length(dh_labels) > 1 then
             set dh_labels to text.slice(dh_labels, 0, length(dh_labels) - 1)
         end
         for each dh_label in text.split(dh_labels, ".")
@@ -343,6 +343,9 @@ module app_dog_resolver
             catch rv_error
                 give back {ok: no, message: "resolver port '" + rv_port_text + "' is not a number"}
             end
+        end
+        if text.ends_with(rv_host, ".") and length(rv_host) > 1 then
+            set rv_host to text.slice(rv_host, 0, length(rv_host) - 1)
         end
         if length(bytes.from_text(rv_host)) > 253 then
             give back {ok: no, message: "resolver host is longer than 253 bytes"}

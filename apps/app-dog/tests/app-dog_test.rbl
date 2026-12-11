@@ -955,3 +955,94 @@ test "json: truncated udp fallback reports tcp and the full answer"
     expect parsed.records[0].data to be "192.0.2.52"
     expect parsed.retry_delays to be []
 end
+
+test "resolver: fqdn trailing dots and port boundaries are validated"
+    import app_dog_resolver
+    expect app_dog_resolver.dr_resolver_valid("udp", "dns.example.test.:53").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("tcp", "dns.example.test.").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("udp", "dns.example.test:65535").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("udp", "dns.example.test:65536").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("udp", "dns.example.test..:53").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns.example.test./resolve").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns.example.test../resolve").ok to be no
+end
+
+test "cli: multi-type nxdomain keeps an ordered json envelope and exit 3"
+    import app_dog_fixtures
+    set run to app_dog_fixtures.fx_cli(["missing.example.test", "A", "AAAA", "--json"])
+    expect run.exit_code to be 3
+    set parsed to json.parse(run.output)
+    expect parsed.schema to be "app-dog/v1"
+    expect length(parsed.results) to be 2
+    expect parsed.results[0].query.type to be "A"
+    expect parsed.results[1].query.type to be "AAAA"
+    expect parsed.results[0].status to be "nxdomain"
+    expect parsed.results[1].exit_code to be 3
+    expect length(parsed.results[1].sections.authority) to be 1
+end
+
+test "json: color flags never contaminate machine-readable output"
+    import app_dog_fixtures
+    set run to app_dog_fixtures.fx_cli(["net.example.test", "A", "--json", "--color=always"])
+    expect run.exit_code to be 0
+    expect contains(run.output, "\u001b[") to be no
+    set parsed to json.parse(run.output)
+    expect parsed.records[0].ttl to be 300
+    expect parsed.records[0].data to be "192.0.2.10"
+end
+
+test "resolver: doh records normalize names default ttl and unknown types"
+    import app_dog_resolver
+    set ns to app_dog_resolver.dr_rr_from_json({name: "ns.example.test", type: "NS", data: "ns1.example.test"}, "authority")
+    expect ns.data to be "ns1.example.test."
+    expect ns.ttl to be 0
+    expect ns.section to be "authority"
+    set cname to app_dog_resolver.dr_rr_from_json({name: "www.example.test", type: "CNAME", TTL: 30, data: "alias.example.test"}, "answer")
+    expect cname.data to be "alias.example.test."
+    expect cname.ttl to be 30
+    set txt to app_dog_resolver.dr_rr_from_json({name: "txt.example.test", type: "TXT", TTL: 5, data: "plain text"}, "answer")
+    expect txt.txt to be ["plain text"]
+    set unknown to app_dog_resolver.dr_rr_from_json({name: "raw.example.test", type: "TYPE99", TTL: 5, data: "\\# 2 0102"}, "answer")
+    expect unknown.type to be "TYPE99"
+    expect unknown.type_num to be 99
+    expect unknown.data to be "\\# 2 0102"
+end
+
+test "wire: numeric type aliases and zero retry delays are bounded"
+    import app_dog_wire
+    import app_dog_resolver
+    expect app_dog_wire.dw_type_number("99").ok to be yes
+    expect app_dog_wire.dw_type_number("99").value to be 99
+    expect app_dog_wire.dw_type_number("65535").value to be 65535
+    expect app_dog_wire.dw_type_number("0").ok to be no
+    expect app_dog_wire.dw_type_number("65536").ok to be no
+    set options to {retry_delay_ms: 0, max_backoff_ms: 0}
+    expect app_dog_resolver.dr_retry_delay(options, 1) to be 0
+    expect app_dog_resolver.dr_retry_delay(options, 4) to be 0
+    set negative to {retry_delay_ms: -5, max_backoff_ms: -1}
+    expect app_dog_resolver.dr_retry_delay(negative, 1) to be 0
+    expect app_dog_resolver.dr_retry_delay(negative, 2) >= 0 to be yes
+end
+
+test "wire: tcp prefix stripping requires the declared frame length"
+    import app_dog_wire
+    import app_dog_resolver
+    set build to app_dog_wire.dw_build_query("frame.example.test", 1, 1, 31, yes)
+    set response to app_dog_wire.dw_build_response(build.wire, 0, {}, [], [], [])
+    set prefixed to app_dog_wire.dw_prepend_tcp_length(response.wire)
+    expect app_dog_resolver.dr_strip_tcp_prefix("tcp", prefixed) to be response.wire
+    expect app_dog_resolver.dr_strip_tcp_prefix("udp", prefixed) to be prefixed
+    set framed to []
+    set framed to push(framed, 0)
+    set framed to push(framed, 2)
+    set framed to push(framed, 1)
+    set framed to push(framed, 2)
+    expect app_dog_resolver.dr_strip_tcp_prefix("tcp", framed) to be [1, 2]
+    set oversized to []
+    set oversized to push(oversized, 0)
+    set oversized to push(oversized, 4)
+    set oversized to push(oversized, 1)
+    set oversized to push(oversized, 2)
+    expect app_dog_resolver.dr_strip_tcp_prefix("tcp", oversized) to be oversized
+    expect app_dog_resolver.dr_strip_tcp_prefix("tcp", [0]) to be [0]
+end
