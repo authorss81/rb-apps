@@ -54,6 +54,11 @@ timing-dependent sleeps.
   skipping reads, failed writes, and aborted transactions. Relative expiry
   arguments are rewritten to absolute `EXAT`/`PXAT`/`EXPIREAT`/`PEXPIREAT`
   deadlines before logging, so a delayed restart cannot extend TTLs.
+- CLI `--aof FILE` reuses that same write filter for `--command`,
+  `--command-file`, and `--events` runs: only replies that actually changed
+  the keyspace reach the log, reads and failed writes are skipped, and
+  relative expiry options are normalized exactly as in automatic mode.
+  `--appendonly no` replays an existing log without appending new writes.
 - AOF verification and repair (`aof_verify`, `aof_repair`) detect truncated or
   corrupt frames, preserve the original file as `FILE.bak`, and retain the
   valid prefix for recovery.
@@ -92,12 +97,21 @@ apps/rb-redis/
                                and restored-server client admission edges
   tests/rb-redis_edge_test.rbl additional atomic-write, recovery, metadata,
                                and CLI boundary edge cases
+  tests/rb-redis_slice2_recovery_edge_test.rbl
+                               int64 boundaries, conditional expiry modes,
+                               malformed RESP, multibyte snapshots, AOF repair
+                               prefixes, TTL-preserving mutations, and CLI limits
   tests/rb-redis_slice3_hardening_test.rbl
                                automatic AOF, verify/repair, CONFIG,
                                CLIENT SETINFO, COMMAND GETKEYS, and CLI modes
   tests/rb-redis_slice3_edge_test.rbl
                                SETEX/PSETEX, absolute AOF deadlines, delayed
                                restart expiry, and mixed durable writes
+  tests/rb-redis_slice2_cli_durability_test.rbl
+                               CLI write-only AOF logging for commands, command
+                               files, and events, replay-only mode, relative
+                               expiry normalization, event error recovery, and
+                               clean-log repair idempotence
 ```
 
 ## Run
@@ -379,6 +393,13 @@ validation, and the `--appendonly`, `--print-config`, `--verify-aof`,
 Slice 3 edge coverage adds `SETEX`/`PSETEX`, absolute-deadline rewriting for
 relative expiry writes, delayed-restart expiry behavior, and mixed
 `SETEX`/`COPY`/`RENAME`/`DEL` AOF replay.
+
+Slice 2 CLI durability coverage verifies that `--aof` appends only successful
+writes from `--command`, `--command-file`, and `--events` runs, that
+`--appendonly no` is replay-only, that relative `EX`/`PX` writes survive a
+delayed restart as absolute deadlines, that `run_events` reports every failing
+step while continuing to apply valid events, and that repairing an already
+clean AOF is a no-op that leaves the original prefix intact.
 
 ## Core limitations
 

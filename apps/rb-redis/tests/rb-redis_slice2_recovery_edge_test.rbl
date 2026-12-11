@@ -1,0 +1,206 @@
+test "slice2 recovery edge: signed counters stop at both int64 boundaries"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET top 9223372036854775807\r\nSET bottom -9223372036854775808\r\n").server
+    expect contains(RbRedis.execute_text(server, 1, "INCR top\r\n").response, "overflow") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "DECR bottom\r\n").response, "overflow") to be yes
+    expect RbRedis.store_get(server.store, "top").value to be "9223372036854775807"
+    expect RbRedis.store_get(server.store, "bottom").value to be "-9223372036854775808"
+    expect RbRedis.execute_text(server, 1, "INCRBY top 0\r\n").response to be ":9223372036854775807\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "DECRBY bottom -9223372036854775808\r\n").response, "overflow") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "INCRBY bottom -1\r\n").response, "overflow") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET padded 01\r\nINCR padded\r\n").response, "not an integer") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET negzero -0\r\nINCR negzero\r\n").response, "not an integer") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SET huge 9223372036854775808\r\nINCR huge\r\n").response, "not an integer") to be yes
+end
+test "slice2 recovery edge: conditional expiry modes respect existing deadlines"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET gt v\r\nEXPIRE gt 100\r\n").server
+    set granted to RbRedis.execute_text(server, 1, "EXPIRE gt 200 GT\r\n")
+    expect granted.response to be ":1\r\n"
+    set server to granted.server
+    expect RbRedis.execute_text(server, 1, "TTL gt\r\n").response to be ":200\r\n"
+    set denied to RbRedis.execute_text(server, 1, "EXPIRE gt 50 GT\r\n")
+    expect denied.response to be ":0\r\n"
+    set server to denied.server
+    expect RbRedis.execute_text(server, 1, "TTL gt\r\n").response to be ":200\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET lt v\r\nEXPIRE lt 100\r\n").server
+    set shortened to RbRedis.execute_text(server, 1, "EXPIRE lt 50 LT\r\n")
+    expect shortened.response to be ":1\r\n"
+    set server to shortened.server
+    expect RbRedis.execute_text(server, 1, "TTL lt\r\n").response to be ":50\r\n"
+    set rejected to RbRedis.execute_text(server, 1, "EXPIRE lt 200 LT\r\n")
+    expect rejected.response to be ":0\r\n"
+    set server to rejected.server
+    set server to RbRedis.execute_text(server, 1, "SET nx v\r\nEXPIRE nx 100\r\n").server
+    set nx_failed to RbRedis.execute_text(server, 1, "EXPIRE nx 10 NX\r\n")
+    expect nx_failed.response to be ":0\r\n"
+    set server to nx_failed.server
+    set xx_ok to RbRedis.execute_text(server, 1, "EXPIRE nx 10 XX\r\n")
+    expect xx_ok.response to be ":1\r\n"
+    set server to xx_ok.server
+    set persisted to RbRedis.execute_text(server, 1, "PERSIST nx\r\nPERSIST nx\r\n")
+    expect persisted.response to be ":1\r\n:0\r\n"
+    set server to persisted.server
+    set xx_missing to RbRedis.execute_text(server, 1, "EXPIRE nx 10 XX\r\n")
+    expect xx_missing.response to be ":0\r\n"
+    set server to xx_missing.server
+    set nx_fresh to RbRedis.execute_text(server, 1, "EXPIRE nx 10 NX\r\n")
+    expect nx_fresh.response to be ":1\r\n"
+    set server to nx_fresh.server
+    set server to RbRedis.execute_text(server, 1, "SET forever v\r\n").server
+    set gt_forever to RbRedis.execute_text(server, 1, "EXPIRE forever 10 GT\r\n")
+    expect gt_forever.response to be ":0\r\n"
+    set server to gt_forever.server
+    set lt_forever to RbRedis.execute_text(server, 1, "EXPIRE forever 10 LT\r\n")
+    expect lt_forever.response to be ":1\r\n"
+    set server to lt_forever.server
+    set zero to RbRedis.execute_text(server, 1, "EXPIRE forever 0\r\n")
+    expect zero.response to be ":1\r\n"
+    set server to zero.server
+    expect RbRedis.execute_text(server, 1, "EXISTS forever\r\n").response to be ":0\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET gone v\r\nPEXPIRE gone -1\r\n").server
+    expect RbRedis.execute_text(server, 1, "EXISTS gone\r\n").response to be ":0\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET gone2 v\r\nEXPIREAT gone2 0\r\n").server
+    expect RbRedis.execute_text(server, 1, "EXISTS gone2\r\n").response to be ":0\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET gone3 v\r\nPEXPIREAT gone3 0\r\n").server
+    expect RbRedis.execute_text(server, 1, "EXISTS gone3\r\n").response to be ":0\r\n"
+end
+test "slice2 recovery edge: malformed RESP frames and inline quoting"
+    import RbRedis
+    expect RbRedis.parse_command("*1\r\n$-2\r\n").ok to be no
+    expect contains(RbRedis.parse_command("*1\r\n$-2\r\n").message, "invalid bulk length") to be yes
+    expect RbRedis.parse_command("*-2\r\n").ok to be no
+    expect contains(RbRedis.parse_command("*-2\r\n").message, "invalid array length") to be yes
+    expect RbRedis.parse_command("*2\r\n$4\r\nPING\r\n$1\r\nx\r\n").ok to be yes
+    expect RbRedis.parse_command("*2\r\n$4\r\nPING\r\n$-1\r\n").command[1] is nothing to be yes
+    expect contains(RbRedis.parse_command("*1025\r\n").message, "too many arguments") to be yes
+    set quoted to RbRedis.parse_command("SET \"a b\" \"c\\td\"\r\n")
+    expect quoted.ok to be yes
+    expect quoted.command[1] to be "a b"
+    expect quoted.command[2] to be "c\td"
+    set escaped to RbRedis.parse_command("SET \"k\\\"x\" \"line\\nvalue\"\r\n")
+    expect escaped.ok to be yes
+    expect escaped.command[1] to be "k\"x"
+    expect escaped.command[2] to be "line\nvalue"
+    set unbalanced to RbRedis.parse_command("SET \"a b\r\n")
+    expect unbalanced.ok to be no
+    expect contains(unbalanced.message, "unbalanced") to be yes
+    expect RbRedis.parse_command("SET k v").need_more to be yes
+    expect RbRedis.execute_text(RbRedis.new_server(0), 1, "PING\r\n").response to be "+PONG\r\n"
+end
+test "slice2 recovery edge: multibyte keys and quoted payloads survive snapshots"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "*3\r\n$3\r\nSET\r\n$4\r\n🔑\r\n$6\r\nok🙂\r\n").server
+    expect RbRedis.execute_text(server, 1, "GET 🔑\r\n").response to be "$6\r\nok🙂\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET \"quote\\\"key\" \"line\\nvalue\"\r\n").server
+    set encoded to RbRedis.snapshot_encode(server)
+    set decoded to RbRedis.snapshot_decode(encoded.text)
+    expect decoded.ok to be yes
+    expect length(decoded.store) to be 2
+    expect RbRedis.store_get(decoded.store, "quote\"key").value to be "line\nvalue"
+    expect RbRedis.store_get(decoded.store, "🔑").value to be "ok🙂"
+    set empty to RbRedis.new_server(0)
+    set encoded_empty to RbRedis.snapshot_encode(empty)
+    set decoded_empty to RbRedis.snapshot_decode(encoded_empty.text)
+    expect decoded_empty.ok to be yes
+    expect length(decoded_empty.store) to be 0
+    expect contains(RbRedis.snapshot_decode("bad " + encoded_empty.text).message, "checksum") to be yes
+end
+test "slice2 recovery edge: aof repair truncates at the first malformed middle frame"
+    import RbRedis
+    set path to "tests/.rb_redis_slice2_recovery_middle.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(path, "")
+    set empty to RbRedis.aof_verify(path)
+    expect empty.ok to be yes
+    expect empty.frames to be 0
+    files.write(path, "SET a 1\r\n*1\r\n$-2\r\nSET c 3\r\n")
+    set bad to RbRedis.aof_verify(path)
+    expect bad.ok to be no
+    expect bad.invalid to be yes
+    expect bad.frames to be 1
+    set repaired to RbRedis.aof_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.frames to be 1
+    expect files.exists(path + ".bak") to be yes
+    expect files.read(path) to be "SET a 1\r\n"
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 1
+    expect RbRedis.store_get(replayed.server.store, "a").value to be "1"
+    expect RbRedis.store_get(replayed.server.store, "c").found to be no
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice2 recovery edge: ttl survives string mutations and clears on replacement"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET n 1\r\nEXPIRE n 100\r\nINCR n\r\nAPPEND n 0\r\nSETRANGE n 0 5\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL n\r\n").response to be ":100\r\n"
+    expect RbRedis.execute_text(server, 1, "GET n\r\n").response to be "$2\r\n50\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET n fresh\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL n\r\n").response to be ":-1\r\n"
+    set server to RbRedis.execute_text(server, 1, "EXPIRE n 100\r\nGETSET n other\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL n\r\n").response to be ":-1\r\n"
+    set server to RbRedis.execute_text(server, 1, "EXPIRE n 100\r\nMSET n m\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL n\r\n").response to be ":-1\r\n"
+end
+test "slice2 recovery edge: copy replace rename and glob character classes"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET src v\r\nEXPIRE src 100\r\nCOPY src dst\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL dst\r\n").response to be ":100\r\n"
+    expect RbRedis.execute_text(server, 1, "COPY src dst\r\n").response to be ":0\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET dst old\r\n").server
+    set replaced to RbRedis.execute_text(server, 1, "COPY src dst REPLACE\r\n")
+    expect replaced.response to be ":1\r\n"
+    set server to replaced.server
+    expect RbRedis.execute_text(server, 1, "GET dst\r\n").response to be "$1\r\nv\r\n"
+    set rename_failed to RbRedis.execute_text(server, 1, "RENAMENX src dst\r\n")
+    expect rename_failed.response to be ":0\r\n"
+    set server to rename_failed.server
+    set renamed to RbRedis.execute_text(server, 1, "RENAME src moved\r\n")
+    expect renamed.response to be "+OK\r\n"
+    set server to renamed.server
+    expect RbRedis.execute_text(server, 1, "TTL moved\r\n").response to be ":100\r\n"
+    expect RbRedis.execute_text(server, 1, "EXISTS src\r\n").response to be ":0\r\n"
+    set server to RbRedis.execute_text(server, 1, "MSET alpha 1 beta 2 bait 3\r\n").server
+    expect RbRedis.execute_text(server, 1, "KEYS a*\r\n").response to be "*1\r\n$5\r\nalpha\r\n"
+    expect RbRedis.execute_text(server, 1, "KEYS b[ae]*\r\n").response to be "*2\r\n$4\r\nbait\r\n$4\r\nbeta\r\n"
+    expect RbRedis.execute_text(server, 1, "KEYS b[^e]*\r\n").response to be "*1\r\n$4\r\nbait\r\n"
+    expect RbRedis.execute_text(server, 1, "KEYS b?ta\r\n").response to be "*1\r\n$4\r\nbeta\r\n"
+end
+test "slice2 recovery edge: cli rejects malformed and missing option values"
+    import RbRedis
+    expect RbRedis.run_command(["--version"]).ok to be yes
+    expect contains(RbRedis.run_command(["--version"]).output, "rb-redis") to be yes
+    expect RbRedis.run_command(["--help"]).ok to be yes
+    expect contains(RbRedis.run_command(["--help"]).output, "--verify-aof") to be yes
+    set unknown to RbRedis.run_command(["--definitely-unknown"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "unknown option") to be yes
+    expect RbRedis.run_command(["--max-input", "nope", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--max-output", "nope", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--idle-timeout", "-1", "--command", "PING"]).ok to be no
+    expect RbRedis.run_command(["--now", "-1", "--command", "PING"]).ok to be no
+    expect contains(RbRedis.run_command(["--max-input"]).message, "needs a value") to be yes
+    expect RbRedis.run_command(["--command"]).ok to be no
+    expect RbRedis.run_command(["--listen", "70000"]).ok to be no
+    expect RbRedis.run_command(["--verify-aof"]).ok to be no
+end

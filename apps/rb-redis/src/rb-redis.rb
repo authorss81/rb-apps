@@ -4215,11 +4215,14 @@ module RbRedis
             end
             set clb_server to clb_replayed.server
         end
-        if clb_state.appendonly is yes then
-            if clb_state.aof_path is nothing then
-                give back {ok: no, server: clb_server, message: "--appendonly requires --aof FILE"}
+        if clb_state.appendonly is yes and clb_state.aof_path is nothing then
+            give back {ok: no, server: clb_server, message: "--appendonly requires --aof FILE"}
+        end
+        if clb_state.aof_path is not nothing then
+            set clb_server.aof_path to clb_state.aof_path
+            if clb_state.appendonly is not no then
+                set clb_server.aof_auto to yes
             end
-            set clb_server.aof_auto to yes
         end
         give back {ok: yes, server: clb_server, message: ""}
     end
@@ -4298,9 +4301,9 @@ module RbRedis
             end
             if rmc_state.aof_path is not nothing then
                 set rpc_server.aof_path to rmc_state.aof_path
-            end
-            if rmc_state.appendonly is yes then
-                set rpc_server.aof_auto to yes
+                if rmc_state.appendonly is not no then
+                    set rpc_server.aof_auto to yes
+                end
             end
             give back {ok: yes, output: cli_config_text(rpc_server), message: "", server: rpc_server, transcript: []}
         end
@@ -4376,21 +4379,7 @@ module RbRedis
             set rcf_server to rcf_accepted.server
             set rcf_aof_before to rcf_server.stats.aof_appends
             set rcf_ran to execute_text(rcf_server, 1, rcf_payload)
-            set rcf_aof_written to 0
-            if rcf_ran.ok is yes and rmc_state.appendonly is yes then
-                set rcf_aof_written to rcf_ran.server.stats.aof_appends - rcf_aof_before
-            else if rcf_ran.ok is yes and rmc_state.aof_path is not nothing then
-                for each rcf_command in aof_commands_from_chunk([rcf_payload])
-                    set rcf_aof_step to aof_append(rmc_state.aof_path, rcf_command)
-                    if rcf_aof_step.ok is no then
-                        give back {ok: no, output: rcf_ran.response, message: rcf_aof_step.message, server: rcf_ran.server, transcript: []}
-                    end
-                    set rcf_aof_written to rcf_aof_written + 1
-                end
-                set rcf_aof_server to rcf_ran.server
-                set rcf_aof_server.aof_path to rmc_state.aof_path
-                set rcf_ran.server to rcf_aof_server
-            end
+            set rcf_aof_written to rcf_ran.server.stats.aof_appends - rcf_aof_before
             if rcf_ran.ok is yes and rmc_state.save_path is not nothing then
                 set rcf_saved to save_snapshot(rcf_ran.server, rmc_state.save_path)
                 if rcf_saved.ok is no then
@@ -4468,23 +4457,7 @@ module RbRedis
             end
             set rmc_aof_before to rmc_server.stats.aof_appends
             set rmc_ran to execute_text(rmc_server, 1, rmc_payload)
-            set rmc_aof_written to 0
-            if rmc_ran.ok is yes and rmc_state.appendonly is yes then
-                set rmc_aof_written to rmc_ran.server.stats.aof_appends - rmc_aof_before
-            else if rmc_ran.ok is yes and rmc_state.aof_path is not nothing then
-                for each rmc_chunk in rmc_chunks
-                    for each rmc_command in aof_commands_from_chunk(rmc_chunk)
-                        set rmc_aof_step to aof_append(rmc_state.aof_path, rmc_command)
-                        if rmc_aof_step.ok is no then
-                            give back {ok: no, output: rmc_ran.response, message: rmc_aof_step.message, server: rmc_ran.server, transcript: []}
-                        end
-                        set rmc_aof_written to rmc_aof_written + 1
-                    end
-                end
-                set rmc_aof_server to rmc_ran.server
-                set rmc_aof_server.aof_path to rmc_state.aof_path
-                set rmc_ran.server to rmc_aof_server
-            end
+            set rmc_aof_written to rmc_ran.server.stats.aof_appends - rmc_aof_before
             if rmc_ran.ok is yes and rmc_state.save_path is not nothing then
                 set rmc_saved to save_snapshot(rmc_ran.server, rmc_state.save_path)
                 if rmc_saved.ok is no then
@@ -4533,10 +4506,7 @@ module RbRedis
                 set rmc_output to rmc_output + rmc_chunk.data
             end
             set rmc_run_server to rmc_run.server
-            set rmc_aof_written to 0
-            if rmc_state.appendonly is yes then
-                set rmc_aof_written to rmc_run.server.stats.aof_appends - rmc_built.server.stats.aof_appends
-            end
+            set rmc_aof_written to rmc_run.server.stats.aof_appends - rmc_built.server.stats.aof_appends
             if rmc_state.save_path is not nothing then
                 set rmc_saved to save_snapshot(rmc_run_server, rmc_state.save_path)
                 if rmc_saved.ok is no then
