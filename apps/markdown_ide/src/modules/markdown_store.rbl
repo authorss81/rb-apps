@@ -525,6 +525,11 @@ module MarkdownStore
         if MarkdownStore.blank(m31_file_path) then
             give back {ok: no, acquired: no, stale: no, owner: nothing, error: "no lock path given"}
         end
+        if m31_session is nothing then
+            set m31_session to ""
+        else if is_text(m31_session) is no then
+            set m31_session to to_text(m31_session)
+        end
         if MarkdownStore.path_is_special(m31_file_path) is yes then
             give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_file_path + " is not a regular file"}
         end
@@ -838,20 +843,36 @@ module MarkdownStore
         if m44_loaded.ok is no then
             give back {ok: no, path: "", error: "cannot back up session: " + m44_loaded.error}
         end
-        set m44_read to MarkdownStore.read_regular(m44_file_path, MAX_SESSION_BYTES)
-        if m44_read.ok is no then
-            give back {ok: no, path: "", error: "cannot back up session: " + m44_read.error}
+        give back MarkdownStore.backup_session_raw(m44_file_path)
+    end
+
+    to backup_session_raw(m44r_file_path)
+        if MarkdownStore.blank(m44r_file_path) then
+            give back {ok: no, path: "", error: "no session path given"}
         end
-        set m44_destination to m44_file_path + BACKUP_SUFFIX
-        set m44_written to MarkdownStore.write_atomic(m44_destination, m44_read.text)
-        if m44_written.ok is no then
-            give back {ok: no, path: "", error: m44_written.error}
+        if files.exists(m44r_file_path) is no then
+            give back {ok: yes, path: "", error: ""}
         end
-        give back {ok: yes, path: m44_destination, error: ""}
+        if MarkdownStore.path_is_directory(m44r_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot back up session: path is a directory"}
+        end
+        if MarkdownStore.path_is_special(m44r_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot back up session: path is not a regular file"}
+        end
+        set m44r_read to MarkdownStore.read_regular(m44r_file_path, MAX_SESSION_BYTES)
+        if m44r_read.ok is no then
+            give back {ok: no, path: "", error: "cannot back up session: " + m44r_read.error}
+        end
+        set m44r_destination to m44r_file_path + BACKUP_SUFFIX
+        set m44r_written to MarkdownStore.write_atomic(m44r_destination, m44r_read.text)
+        if m44r_written.ok is no then
+            give back {ok: no, path: "", error: m44r_written.error}
+        end
+        give back {ok: yes, path: m44r_destination, error: ""}
     end
 
     to save_session_with_backup(m45_state, m45_file_path)
-        set m45_backup to MarkdownStore.backup_session(m45_file_path)
+        set m45_backup to MarkdownStore.backup_session_raw(m45_file_path)
         if m45_backup.ok is no then
             give back {ok: no, path: "", backup: "", error: m45_backup.error}
         end
@@ -1112,7 +1133,11 @@ module MarkdownStore
                 give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock session does not match the current owner"}
             end
         end
-        set rl_payload to MarkdownStore.lock_payload(rl_pid, rl_session)
+        set rl_payload_session to ""
+        if rl_session is not nothing then
+            set rl_payload_session to to_text(rl_session)
+        end
+        set rl_payload to MarkdownStore.lock_payload(rl_pid, rl_payload_session)
         set rl_written to MarkdownStore.write_atomic(rl_file_path, json.stringify(rl_payload) + "\n")
         if rl_written.ok is no then
             give back {ok: no, refreshed: no, owner: rl_payload, error: rl_written.error}
@@ -1124,11 +1149,14 @@ module MarkdownStore
         if MarkdownStore.blank(ct_file_path) then
             give back {ok: no, removed: 0, error: "no path given"}
         end
-        set ct_parent to ""
+        set ct_parent to "."
         try
-            set ct_parent to to_text(path.parent(ct_file_path))
+            set ct_parent_value to path.parent(ct_file_path)
+            if ct_parent_value is not nothing then
+                set ct_parent to to_text(ct_parent_value)
+            end
         catch error
-            set ct_parent to ""
+            set ct_parent to "."
         end
         if ct_parent is "" then
             set ct_parent to "."

@@ -34,6 +34,53 @@ module MarkdownInline
         give back f1_start + f1_found
     end
 
+    to is_escaped_at(f1_source, f1_index)
+        set ie_odd to no
+        set ie_i to f1_index - 1
+        while ie_i >= 0 and MarkdownInline.safe_slice(f1_source, ie_i, 1) is "\\"
+            if ie_odd is yes then
+                set ie_odd to no
+            else
+                set ie_odd to yes
+            end
+            set ie_i to ie_i - 1
+        end
+        give back ie_odd
+    end
+
+    to find_unescaped(f1_haystack, f1_needle, f1_start)
+        if f1_needle is "" then
+            give back nothing
+        end
+        set fu_i to f1_start
+        if fu_i < 0 then
+            set fu_i to 0
+        end
+        while fu_i < length(f1_haystack)
+            if MarkdownInline.safe_slice(f1_haystack, fu_i, length(f1_needle)) is f1_needle then
+                if MarkdownInline.is_escaped_at(f1_haystack, fu_i) is no then
+                    give back fu_i
+                end
+                set fu_i to fu_i + length(f1_needle)
+            else
+                set fu_i to fu_i + 1
+            end
+        end
+        give back nothing
+    end
+
+    to opens_emphasis(oe_source, oe_index, oe_length)
+        set oe_next to oe_index + oe_length
+        if oe_next >= length(oe_source) then
+            give back no
+        end
+        set oe_ch to MarkdownInline.safe_slice(oe_source, oe_next, 1)
+        if oe_ch is " " or oe_ch is "\t" or oe_ch is "\n" then
+            give back no
+        end
+        give back yes
+    end
+
     to add_text(f2_nodes, f2_buffer)
         if f2_buffer is "" then
             give back f2_nodes
@@ -97,7 +144,7 @@ module MarkdownInline
     end
 
     to parse_link(f3_source, f3_open_index, f3_image)
-        set f3_label_end to MarkdownInline.find_from(f3_source, "]", f3_open_index + 1)
+        set f3_label_end to MarkdownInline.find_unescaped(f3_source, "]", f3_open_index + 1)
         if f3_label_end is nothing then
             give back {ok: no, node: nothing, next: f3_open_index + 1}
         end
@@ -176,6 +223,27 @@ module MarkdownInline
             give back {ok: yes, node: {type: "link", text: al_inside, href: "mailto:" + al_inside, title: nothing, children: [{type: "text", text: al_inside}]}, next: al_close_index + 1}
         end
         give back {ok: no, node: nothing, next: al_open_index + 1}
+    end
+
+    to flush_frames(fl_frames)
+        set fl_work to fl_frames
+        while length(fl_work) > 1
+            set fl_top_index to length(fl_work) - 1
+            set fl_frame to fl_work[fl_top_index]
+            set fl_frame.nodes to MarkdownInline.add_text(fl_frame.nodes, fl_frame.buffer)
+            set fl_frame.buffer to ""
+            set fl_parent to fl_work[fl_top_index - 1]
+            if fl_frame.close is not "" then
+                set fl_parent.nodes to push(fl_parent.nodes, {type: "text", text: fl_frame.close})
+            end
+            for each fl_child in fl_frame.nodes
+                set fl_parent.nodes to push(fl_parent.nodes, fl_child)
+            end
+            set fl_work to MarkdownInline.set_last(MarkdownInline.drop_last(fl_work), fl_parent)
+        end
+        set fl_root to fl_work[0]
+        set fl_root.nodes to MarkdownInline.add_text(fl_root.nodes, fl_root.buffer)
+        give back fl_root.nodes
     end
 
     to parse(f4_source)
@@ -261,8 +329,8 @@ module MarkdownInline
                         set ip_i to ip_i + 1
                     end
                 else if MarkdownInline.safe_slice(f4_source, ip_i, 2) is "~~" then
-                    set ip_strike_close to MarkdownInline.find_from(f4_source, "~~", ip_i + 2)
-                    if ip_strike_close is nothing or ip_strike_close is ip_i + 2 then
+                    set ip_strike_close to MarkdownInline.find_unescaped(f4_source, "~~", ip_i + 2)
+                    if ip_strike_close is nothing or ip_strike_close is ip_i + 2 or MarkdownInline.opens_emphasis(f4_source, ip_i, 2) is no then
                         set ip_frame.buffer to ip_frame.buffer + "~~"
                         set ip_i to ip_i + 2
                     else
@@ -274,8 +342,8 @@ module MarkdownInline
                         set ip_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(f4_source, ip_i, 3) is "***" then
-                    set ip_close_at to MarkdownInline.find_from(f4_source, "***", ip_i + 3)
-                    if ip_close_at is nothing or ip_close_at is ip_i + 3 then
+                    set ip_close_at to MarkdownInline.find_unescaped(f4_source, "***", ip_i + 3)
+                    if ip_close_at is nothing or ip_close_at is ip_i + 3 or MarkdownInline.opens_emphasis(f4_source, ip_i, 3) is no then
                         set ip_frame.buffer to ip_frame.buffer + "***"
                         set ip_i to ip_i + 3
                     else
@@ -287,8 +355,8 @@ module MarkdownInline
                         set ip_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(f4_source, ip_i, 2) is "**" then
-                    set ip_close_at to MarkdownInline.find_from(f4_source, "**", ip_i + 2)
-                    if ip_close_at is nothing or ip_close_at is ip_i + 2 then
+                    set ip_close_at to MarkdownInline.find_unescaped(f4_source, "**", ip_i + 2)
+                    if ip_close_at is nothing or ip_close_at is ip_i + 2 or MarkdownInline.opens_emphasis(f4_source, ip_i, 2) is no then
                         set ip_frame.buffer to ip_frame.buffer + "**"
                         set ip_i to ip_i + 2
                     else
@@ -300,8 +368,8 @@ module MarkdownInline
                         set ip_pushed to yes
                     end
                 else if ip_ch is "*" or ip_ch is "_" then
-                    set ip_close_at to MarkdownInline.find_from(f4_source, ip_ch, ip_i + 1)
-                    if ip_close_at is nothing or ip_close_at is ip_i + 1 then
+                    set ip_close_at to MarkdownInline.find_unescaped(f4_source, ip_ch, ip_i + 1)
+                    if ip_close_at is nothing or ip_close_at is ip_i + 1 or MarkdownInline.opens_emphasis(f4_source, ip_i, 1) is no then
                         set ip_frame.buffer to ip_frame.buffer + ip_ch
                         set ip_i to ip_i + 1
                     else
@@ -321,9 +389,7 @@ module MarkdownInline
                 end
             end
         end
-        set ip_root to ip_frames[0]
-        set ip_root.nodes to MarkdownInline.add_text(ip_root.nodes, ip_root.buffer)
-        give back ip_root.nodes
+        give back MarkdownInline.flush_frames(ip_frames)
     end
 
     to parse_simple(is_source)
@@ -387,8 +453,8 @@ module MarkdownInline
                         set is_i to is_close_at + is_run
                     end
                 else if MarkdownInline.safe_slice(is_source, is_i, 2) is "~~" then
-                    set is_strike_close to MarkdownInline.find_from(is_source, "~~", is_i + 2)
-                    if is_strike_close is nothing or is_strike_close is is_i + 2 then
+                    set is_strike_close to MarkdownInline.find_unescaped(is_source, "~~", is_i + 2)
+                    if is_strike_close is nothing or is_strike_close is is_i + 2 or MarkdownInline.opens_emphasis(is_source, is_i, 2) is no then
                         set is_frame.buffer to is_frame.buffer + "~~"
                         set is_i to is_i + 2
                     else
@@ -400,8 +466,8 @@ module MarkdownInline
                         set is_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(is_source, is_i, 3) is "***" then
-                    set is_close_at to MarkdownInline.find_from(is_source, "***", is_i + 3)
-                    if is_close_at is nothing or is_close_at is is_i + 3 then
+                    set is_close_at to MarkdownInline.find_unescaped(is_source, "***", is_i + 3)
+                    if is_close_at is nothing or is_close_at is is_i + 3 or MarkdownInline.opens_emphasis(is_source, is_i, 3) is no then
                         set is_frame.buffer to is_frame.buffer + "***"
                         set is_i to is_i + 3
                     else
@@ -413,8 +479,8 @@ module MarkdownInline
                         set is_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(is_source, is_i, 2) is "**" then
-                    set is_close_at to MarkdownInline.find_from(is_source, "**", is_i + 2)
-                    if is_close_at is nothing or is_close_at is is_i + 2 then
+                    set is_close_at to MarkdownInline.find_unescaped(is_source, "**", is_i + 2)
+                    if is_close_at is nothing or is_close_at is is_i + 2 or MarkdownInline.opens_emphasis(is_source, is_i, 2) is no then
                         set is_frame.buffer to is_frame.buffer + "**"
                         set is_i to is_i + 2
                     else
@@ -426,8 +492,8 @@ module MarkdownInline
                         set is_pushed to yes
                     end
                 else if is_ch is "*" or is_ch is "_" then
-                    set is_close_at to MarkdownInline.find_from(is_source, is_ch, is_i + 1)
-                    if is_close_at is nothing or is_close_at is is_i + 1 then
+                    set is_close_at to MarkdownInline.find_unescaped(is_source, is_ch, is_i + 1)
+                    if is_close_at is nothing or is_close_at is is_i + 1 or MarkdownInline.opens_emphasis(is_source, is_i, 1) is no then
                         set is_frame.buffer to is_frame.buffer + is_ch
                         set is_i to is_i + 1
                     else
@@ -447,9 +513,7 @@ module MarkdownInline
                 end
             end
         end
-        set is_root to is_frames[0]
-        set is_root.nodes to MarkdownInline.add_text(is_root.nodes, is_root.buffer)
-        give back is_root.nodes
+        give back MarkdownInline.flush_frames(is_frames)
     end
 
     to escape_html(f5_value)

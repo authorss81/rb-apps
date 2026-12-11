@@ -1,0 +1,237 @@
+test "slice2 production: escaped inline delimiters never swallow document content"
+    import MarkdownInline
+    expect MarkdownInline.render(MarkdownInline.parse("*a \\* b*")) to be "<em>a * b</em>"
+    expect MarkdownInline.render(MarkdownInline.parse("**a \\**")) to be "**a **"
+    expect MarkdownInline.render(MarkdownInline.parse("**a \\** b**")) to be "<strong>a ** b</strong>"
+    expect MarkdownInline.render(MarkdownInline.parse("~~a \\~~")) to be "~~a ~~"
+    expect MarkdownInline.render(MarkdownInline.parse("* emphasis*")) to be "* emphasis*"
+    set escaped_label to MarkdownInline.render(MarkdownInline.parse("[a\\]b](x)"))
+    expect contains(escaped_label, "<a href=\"x\">a]b</a>") to be yes
+    set recovered to MarkdownInline.render(MarkdownInline.parse("**a \\* b"))
+    expect length(recovered) > 0 to be yes
+    expect contains(recovered, "a") to be yes
+    expect contains(recovered, "b") to be yes
+    expect MarkdownInline.render(MarkdownInline.parse("plain **text")) to be "plain **text"
+end
+
+test "slice2 production: cleanup finds artifacts for bare current-directory paths"
+    import MarkdownStore
+    set path to ".markdown_ide_s2p_bare.md"
+    set doc_temp to path + ".tmp.101"
+    set lock_temp to path + ".lock.tmp.102"
+    set backup_temp to path + ".bak.tmp.103"
+    set keep_temp to path + ".keep.tmp"
+    for each candidate in [path, doc_temp, lock_temp, backup_temp, keep_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "# Bare\n")
+    files.write(doc_temp, "doc temp")
+    files.write(lock_temp, "lock temp")
+    files.write(backup_temp, "backup temp")
+    files.write(keep_temp, "keep")
+    set cleaned to MarkdownStore.cleanup_temporary_files(path)
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be 3
+    expect files.exists(doc_temp) to be no
+    expect files.exists(lock_temp) to be no
+    expect files.exists(backup_temp) to be no
+    expect files.exists(keep_temp) to be yes
+    files.write(doc_temp, "again")
+    set second to MarkdownStore.cleanup_temporary_files(path)
+    expect second.ok to be yes
+    expect second.removed to be 1
+    expect files.exists(doc_temp) to be no
+    for each candidate in [path, keep_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 production: corrupt session bytes can be backed up before a safe overwrite"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.markdown_ide_s2p_session.json"
+    set backup to session_path + ".bak"
+    set lock_path to session_path + ".lock"
+    for each candidate in [session_path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(session_path, "{broken session")
+    set rejected to MarkdownStore.backup_session(session_path)
+    expect rejected.ok to be no
+    expect files.exists(backup) to be no
+    set state to MarkdownEditor.new_editor("fresh session", "doc.md")
+    set saved to MarkdownStore.save_session_with_backup(state, session_path)
+    expect saved.ok to be yes
+    expect saved.backup to be backup
+    expect files.read(backup) to be "{broken session"
+    set loaded to MarkdownStore.load_session(session_path)
+    expect loaded.ok to be yes
+    expect MarkdownEditor.text_of(loaded.state) to be "fresh session"
+    expect MarkdownStore.backup_session("tests").ok to be no
+    expect MarkdownStore.backup_session("/dev/null").ok to be no
+    for each candidate in [session_path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 production: lock sessions normalize to text and release cleanly"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2p_lock.md"
+    set lock_path to MarkdownStore.default_lock_path(path)
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to MarkdownStore.current_pid()
+    expect pid > 0 to be yes
+    set acquired to MarkdownStore.acquire_lock(lock_path, pid, nothing)
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    expect acquired.owner.session is "" to be yes
+    set status to MarkdownStore.lock_status(path)
+    expect status.ok to be yes
+    expect status.present to be yes
+    expect status.stale to be no
+    expect status.session to be ""
+    expect MarkdownStore.refresh_lock(lock_path, pid, nothing).ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, nothing).ok to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownStore.acquire_lock(lock_path, pid, "").ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "").ok to be yes
+    expect files.exists(lock_path) to be no
+end
+
+test "slice2 production: CLI mutations refuse an active lock without changing bytes"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2p_cli_lock.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Locked"]).ok to be yes
+    set original to MarkdownStore.load_document(path).text
+    set pid to MarkdownStore.current_pid()
+    set held to MarkdownStore.acquire_lock(lock_path, pid, "held-by-test")
+    expect held.ok to be yes
+    set refused_append to MarkdownIde.run(["--append", path, "tail"])
+    expect refused_append.ok to be no
+    expect contains(refused_append.message, "already using") to be yes
+    expect MarkdownStore.load_document(path).text is original to be yes
+    expect MarkdownIde.run(["--set-line", path, "1", "# Changed"]).ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    expect MarkdownIde.run(["--insert", path, "1", "1", "X"]).ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    expect MarkdownIde.run(["--delete-line", path, "1"]).ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "held-by-test").ok to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownIde.run(["--append", path, "tail"]).ok to be yes
+    expect contains(MarkdownStore.load_document(path).text, "tail") to be yes
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 production: CLI append rejects unsafe targets and still creates missing files"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2p_append.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--append", "tests", "x"]).ok to be no
+    expect MarkdownIde.run(["--append", "/dev/null", "x"]).ok to be no
+    set created to MarkdownIde.run(["--append", path, "created", "here"])
+    expect created.ok to be yes
+    expect MarkdownStore.load_document(path).text to be "created here"
+    expect MarkdownIde.run(["--append", path, "next"]).ok to be yes
+    expect MarkdownStore.load_document(path).text to be "created here\nnext"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 production: document recovery quarantines corrupt bytes and is idempotent"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2p_recover.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "# Good\n").ok to be yes
+    expect MarkdownStore.backup_document(path).ok to be yes
+    set chunk to text.pad("", 1000000, "x")
+    set oversized to ""
+    set piece to 0
+    while piece < 17
+        set oversized to oversized + chunk
+        set piece to piece + 1
+    end
+    files.write(path, oversized)
+    set recovered to MarkdownStore.load_document_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.source to be "backup"
+    expect recovered.text to be "# Good\n"
+    expect recovered.quarantine is not "" to be yes
+    expect files.exists(recovered.quarantine) to be yes
+    expect MarkdownStore.load_document(recovered.quarantine).kind to be "too_large"
+    expect MarkdownStore.load_document(path).text to be "# Good\n"
+    set healthy to MarkdownStore.load_document_with_recovery(path)
+    expect healthy.ok to be yes
+    expect healthy.recovered to be no
+    expect healthy.source to be "primary"
+    if files.exists(recovered.quarantine) then
+        files.delete(recovered.quarantine)
+    end
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 production: out-of-range session cursors clamp during restore"
+    import MarkdownStore
+    set session_path to "tests/.markdown_ide_s2p_cursor.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set core to {path: "doc.md", cursor_line: 999, cursor_col: 999, dirty: no, text: "one\ntwo"}
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: core.cursor_line, cursor_col: core.cursor_col, dirty: core.dirty, text: core.text, integrity: MarkdownStore.session_integrity(core)}
+    files.write(session_path, json.stringify(payload))
+    set loaded to MarkdownStore.load_session(session_path)
+    expect loaded.ok to be yes
+    expect loaded.state.cursor_line to be 1
+    expect loaded.state.cursor_col to be 3
+    expect MarkdownStore.read_session_integrity(session_path).ok to be yes
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

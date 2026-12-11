@@ -714,18 +714,24 @@ module MarkdownIde
         import MarkdownHtml
         import MarkdownEditor
         import MarkdownStore
-        set f19_loaded to MarkdownEditor.open_file(f19_path)
-        if f19_loaded.ok is no then
-            give back MarkdownIde.error_result(f19_loaded.message)
+        set f19_loaded to MarkdownStore.load_document(f19_path)
+        set f19_state to nothing
+        set f19_expected to nothing
+        if f19_loaded.ok is yes then
+            set f19_state to MarkdownEditor.new_editor(f19_loaded.text, f19_path)
+            set f19_expected to f19_loaded.hash
+        else if f19_loaded.kind is "missing" then
+            set f19_state to MarkdownEditor.new_editor("", f19_path)
+        else
+            give back MarkdownIde.error_result(f19_loaded.error)
         end
-        set f19_state to f19_loaded.state
         set f19_state.cursor_line to length(f19_state.lines) - 1
         set f19_state.cursor_col to length(f19_state.lines[f19_state.cursor_line])
         if MarkdownEditor.text_of(f19_state) is not "" then
             set f19_state to MarkdownEditor.insert_newline(f19_state)
         end
         set f19_state to MarkdownEditor.insert_text(f19_state, f19_value)
-        set f19_saved to MarkdownStore.save_document_locked(f19_path, MarkdownEditor.text_of(f19_state), {})
+        set f19_saved to MarkdownStore.save_document_locked(f19_path, MarkdownEditor.text_of(f19_state), {expected_hash: f19_expected})
         if f19_saved.ok is no then
             give back MarkdownIde.error_result(f19_saved.error)
         end
@@ -1133,7 +1139,7 @@ module MarkdownIde
             else
                 set f20_state to MarkdownEditor.delete_line(f20_state)
             end
-            set f20_saved to MarkdownStore.save_document_locked(f20_path, MarkdownEditor.text_of(f20_state), {})
+            set f20_saved to MarkdownStore.save_document_locked(f20_path, MarkdownEditor.text_of(f20_state), {expected_hash: f20_document.hash})
             if f20_saved.ok is no then
                 give back MarkdownIde.error_result(f20_saved.error)
             end
@@ -1172,7 +1178,7 @@ module MarkdownIde
             end
             set f20_state to MarkdownEditor.goto_position(f20_state, f20_line_number, f20_column_number)
             set f20_state to MarkdownEditor.insert_text(f20_state, join(skip(f20_arguments, 4), " "))
-            set f20_saved to MarkdownStore.save_document_locked(f20_path, MarkdownEditor.text_of(f20_state), {})
+            set f20_saved to MarkdownStore.save_document_locked(f20_path, MarkdownEditor.text_of(f20_state), {expected_hash: f20_document.hash})
             if f20_saved.ok is no then
                 give back MarkdownIde.error_result(f20_saved.error)
             end

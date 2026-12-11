@@ -1,0 +1,226 @@
+test "slice2 cli edge: missing args and unknown options"
+    import MarkdownIde
+    expect MarkdownIde.run([]).ok to be yes
+    expect MarkdownIde.run(["--help"]).ok to be yes
+    expect MarkdownIde.run(["-h"]).ok to be yes
+    expect MarkdownIde.run(["help"]).ok to be yes
+    expect MarkdownIde.run(["--version"]).output to be "markdown_ide 0.1.0"
+    set bad to MarkdownIde.run(["--wat"])
+    expect bad.ok to be no
+    expect contains(bad.message, "Unknown option") to be yes
+    expect MarkdownIde.run(["--init"]).ok to be no
+    expect MarkdownIde.run(["--set-line"]).ok to be no
+    expect MarkdownIde.run(["--set-line", "x.md", "1"]).ok to be no
+    expect MarkdownIde.run(["--delete-line"]).ok to be no
+    expect MarkdownIde.run(["--delete-line", "x.md"]).ok to be no
+    expect MarkdownIde.run(["--insert"]).ok to be no
+    expect MarkdownIde.run(["--get-line"]).ok to be no
+    expect MarkdownIde.run(["--get-line", "x.md"]).ok to be no
+    expect MarkdownIde.run(["--verify"]).ok to be no
+    expect MarkdownIde.run(["--hash"]).ok to be no
+    expect MarkdownIde.run(["--backup"]).ok to be no
+    expect MarkdownIde.run(["--recover"]).ok to be no
+    expect MarkdownIde.run(["--session-save"]).ok to be no
+    expect MarkdownIde.run(["--session-load"]).ok to be no
+    expect MarkdownIde.run(["--session-restore"]).ok to be no
+    expect MarkdownIde.run(["--lock-acquire"]).ok to be no
+    expect MarkdownIde.run(["--lock-refresh"]).ok to be no
+    expect MarkdownIde.run(["--lock-release"]).ok to be no
+    expect MarkdownIde.run(["--lock-remove-stale"]).ok to be no
+end
+
+test "slice2 cli edge: numeric validation and missing file diagnostics"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2edge_cli.md"
+    set missing to "tests/.markdown_ide_s2edge_missing.md"
+    for each candidate in [path, path + ".bak", path + ".lock", missing, missing + ".bak", missing + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Edge"]).ok to be yes
+    set bad_line to MarkdownIde.run(["--set-line", path, "abc", "x"])
+    expect bad_line.ok to be no
+    expect contains(bad_line.message, "whole number") to be yes
+    set zero_line to MarkdownIde.run(["--set-line", path, "0", "x"])
+    expect zero_line.ok to be no
+    expect contains(zero_line.message, "at least 1") to be yes
+    set bad_get to MarkdownIde.run(["--get-line", path, "2"])
+    expect bad_get.ok to be no
+    expect contains(bad_get.message, "out of range") to be yes
+    set bad_insert_line to MarkdownIde.run(["--insert", path, "a", "1", "x"])
+    expect bad_insert_line.ok to be no
+    set bad_insert_col to MarkdownIde.run(["--insert", path, "1", "0", "x"])
+    expect bad_insert_col.ok to be no
+    set bad_insert_range to MarkdownIde.run(["--insert", path, "1", "99", "x"])
+    expect bad_insert_range.ok to be no
+    expect contains(bad_insert_range.message, "Column") to be yes
+    set bad_insert_line_range to MarkdownIde.run(["--insert", path, "9", "1", "x"])
+    expect bad_insert_line_range.ok to be no
+    expect contains(bad_insert_line_range.message, "Line") to be yes
+    expect MarkdownIde.run(["--get-line", missing, "1"]).ok to be no
+    expect MarkdownIde.run(["--hash", missing]).ok to be no
+    expect MarkdownIde.run(["--backup", missing]).ok to be no
+    expect MarkdownIde.run(["--search", missing, "x"]).ok to be no
+    expect MarkdownIde.run(["--replace", missing, "x", "y"]).ok to be no
+    expect MarkdownIde.run(["--replace", path, "", "y"]).ok to be no
+    expect MarkdownIde.run(["--search", path, ""]).ok to be no
+    set recover_no_need to MarkdownIde.run(["--recover", path])
+    expect recover_no_need.ok to be yes
+    expect contains(recover_no_need.output, "No recovery needed") to be yes
+    for each candidate in [path, path + ".bak", path + ".lock", missing, missing + ".bak", missing + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 cli edge: lock and session command flows"
+    import MarkdownIde
+    import MarkdownStore
+    import MarkdownEditor
+    set path to "tests/.markdown_ide_s2edge_lock.md"
+    set session_path to "tests/.markdown_ide_s2edge_session.json"
+    set lock_path to path + ".lock"
+    for each candidate in [path, path + ".bak", lock_path, session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Lock"]).ok to be yes
+    set acquired to MarkdownIde.run(["--lock-acquire", path, "s1"])
+    expect acquired.ok to be yes
+    expect MarkdownIde.run(["--lock-acquire", path, "s2"]).ok to be no
+    set refreshed to MarkdownIde.run(["--lock-refresh", path, "s1"])
+    expect refreshed.ok to be yes
+    expect MarkdownIde.run(["--lock-refresh", path, "s2"]).ok to be no
+    expect MarkdownIde.run(["--lock-release", path, "s2"]).ok to be no
+    set released to MarkdownIde.run(["--lock-release", path, "s1"])
+    expect released.ok to be yes
+    set no_stale to MarkdownIde.run(["--lock-remove-stale", path])
+    expect no_stale.ok to be yes
+    expect contains(no_stale.output, "No stale lock") to be yes
+    files.write(lock_path, json.stringify(MarkdownStore.lock_payload(999999, "dead")))
+    set stale_status to MarkdownIde.run(["--lock-status", path])
+    expect stale_status.ok to be yes
+    expect contains(stale_status.output, "stale") to be yes
+    set removed to MarkdownIde.run(["--lock-remove-stale", path])
+    expect removed.ok to be yes
+    expect contains(removed.output, "Removed stale lock") to be yes
+    set saved_session to MarkdownIde.run(["--session-save", path, session_path])
+    expect saved_session.ok to be yes
+    expect contains(saved_session.output, "Saved session") to be yes
+    set loaded_session to MarkdownIde.run(["--session-load", session_path])
+    expect loaded_session.ok to be yes
+    expect contains(loaded_session.output, "SESSION") to be yes
+    set restored_session to MarkdownIde.run(["--session-restore", session_path])
+    expect restored_session.ok to be no
+    set cleared to MarkdownIde.run(["--session-clear", session_path])
+    expect cleared.ok to be yes
+    expect files.exists(session_path) to be no
+    for each candidate in [path, path + ".bak", lock_path, session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 apply_command edge: validation, dirty-quit and stateful info commands"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownStore
+    set state to MarkdownEditor.new_editor("# T\n\nbody", "doc.md")
+    expect MarkdownIde.apply_command(state, ":search").ok to be no
+    expect MarkdownIde.apply_command(state, ":replace").ok to be no
+    expect MarkdownIde.apply_command(state, ":goto").ok to be no
+    expect MarkdownIde.apply_command(state, ":goto nope").ok to be no
+    expect MarkdownIde.apply_command(state, ":goto 1 nope").ok to be no
+    expect MarkdownIde.apply_command(state, ":dedent nope").ok to be no
+    expect MarkdownIde.apply_command(state, ":dedent 0").ok to be no
+    expect MarkdownIde.apply_command(state, ":o").ok to be no
+    set default_session to MarkdownStore.default_session_path("doc.md")
+    set session_saved to MarkdownIde.apply_command(state, ":session")
+    expect session_saved.ok to be yes
+    expect files.exists(default_session) to be yes
+    expect MarkdownStore.clear_session(default_session).ok to be yes
+    expect MarkdownIde.apply_command(state, ":restore").ok to be no
+    expect MarkdownIde.apply_command(state, ":unknown").ok to be no
+    set dirty to MarkdownEditor.new_editor("x", nothing)
+    set dirty to MarkdownEditor.insert_text(dirty, "y")
+    set quit_dirty to MarkdownIde.apply_command(dirty, ":q")
+    expect quit_dirty.ok to be no
+    expect contains(quit_dirty.message, "Unsaved changes") to be yes
+    set forced to MarkdownIde.apply_command(dirty, ":q!")
+    expect forced.ok to be yes
+    expect forced.quit to be yes
+    set help_result to MarkdownIde.apply_command(state, ":help")
+    expect help_result.ok to be yes
+    expect help_result.state is not nothing to be yes
+    set outline to MarkdownIde.apply_command(state, ":outline")
+    expect outline.ok to be yes
+    expect contains(outline.output, "OUTLINE") to be yes
+    set preview to MarkdownIde.apply_command(state, ":preview")
+    expect preview.ok to be yes
+    expect contains(preview.output, "PREVIEW") to be yes
+    set html to MarkdownIde.apply_command(state, ":html")
+    expect html.ok to be yes
+    expect contains(html.output, "<h1") to be yes
+    set status to MarkdownIde.apply_command(state, ":status")
+    expect status.ok to be yes
+    expect contains(status.output, "markdown_ide") to be yes
+    set stats to MarkdownIde.apply_command(state, ":stats")
+    expect stats.ok to be yes
+    expect contains(stats.output, "lines") to be yes
+end
+
+test "slice2 apply_command edge: file-backed commands and recovery guards"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2edge_live.md"
+    set session_path to "tests/.markdown_ide_s2edge_live.session.json"
+    for each candidate in [path, path + ".bak", path + ".lock", session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "# Start\n").ok to be yes
+    set state to MarkdownEditor.new_editor("# Start\n", path)
+    set lock_status to MarkdownIde.apply_command(state, ":lock")
+    expect lock_status.ok to be yes
+    expect contains(lock_status.output, "No lock file") to be yes
+    set cleaned to MarkdownIde.apply_command(state, ":clean")
+    expect cleaned.ok to be yes
+    expect contains(cleaned.output, "Cleaned") to be yes
+    set backed to MarkdownIde.apply_command(state, ":backup")
+    expect backed.ok to be yes
+    expect files.exists(path + ".bak") to be yes
+    set verified to MarkdownIde.apply_command(state, ":verify")
+    expect verified.ok to be yes
+    expect contains(verified.output, "sha256:") to be yes
+    set saved to MarkdownIde.apply_command(state, ":w")
+    expect saved.ok to be yes
+    expect saved.state.dirty to be no
+    set session_saved to MarkdownIde.apply_command(saved.state, ":session " + session_path)
+    expect session_saved.ok to be yes
+    set restored to MarkdownIde.apply_command(saved.state, ":restore " + session_path)
+    expect restored.ok to be yes
+    expect MarkdownEditor.text_of(restored.state) to be "# Start"
+    set untitled to MarkdownEditor.new_editor("x", nothing)
+    expect MarkdownIde.apply_command(untitled, ":lock").ok to be no
+    expect MarkdownIde.apply_command(untitled, ":clean").ok to be no
+    expect MarkdownIde.apply_command(untitled, ":recover").ok to be no
+    expect MarkdownIde.apply_command(untitled, ":backup").ok to be no
+    expect MarkdownIde.apply_command(untitled, ":session").ok to be no
+    set dirty to MarkdownEditor.new_editor("x", path)
+    set dirty to MarkdownEditor.insert_text(dirty, "y")
+    set recover_dirty to MarkdownIde.apply_command(dirty, ":recover")
+    expect recover_dirty.ok to be no
+    expect contains(recover_dirty.message, "Save or discard") to be yes
+    for each candidate in [path, path + ".bak", path + ".lock", session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
