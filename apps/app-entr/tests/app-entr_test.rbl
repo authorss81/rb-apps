@@ -1,0 +1,388 @@
+// app-entr tests: deterministic coverage for path parsing, option validation,
+// content fingerprint polling, debounce coalescing, deletion/recreation,
+// child supervision, signal forwarding, grace escalation and the engine loop.
+test "app-entr: newline paths are trimmed, unique and CRLF-safe"
+    import entr_watch
+    set paths to entr_watch.watch_split_paths("  src/a.rbl  \r\n\nsrc/b.rbl\nsrc/a.rbl\nsrc/c.rbl/\r\n")
+    expect paths to be ["src/a.rbl", "src/b.rbl", "src/c.rbl"]
+    expect entr_watch.watch_split_paths("") to be []
+    expect entr_watch.watch_unique_paths(["a", "a/", " b ", "b", "", "a"]) to be ["a", "b"]
+    expect entr_watch.watch_path("/") to be "/"
+    expect entr_watch.watch_path("dir///") to be "dir"
+end
+
+test "app-entr: options parse defaults inline values and command boundary"
+    import app_entr_core
+    set defaults to app_entr_core.ae_parse_args(["--", "make", "test"])
+    expect defaults.command to be ["make", "test"]
+    expect defaults.command_text to be "make test"
+    expect defaults.debounce to be 0.25
+    expect defaults.poll_interval to be 0.1
+    expect defaults.grace to be 2
+    expect defaults.once to be no
+    expect defaults.error to be ""
+    set custom to app_entr_core.ae_parse_args(["--debounce=0.5", "--poll-interval", "0.05", "--grace=3", "--max-runs", "4", "--run-initial", "--once", "--json", "--quiet", "--", "echo", "--help"])
+    expect custom.debounce to be 0.5
+    expect custom.poll_interval to be 0.05
+    expect custom.grace to be 3
+    expect custom.max_runs to be 4
+    expect custom.run_initial to be yes
+    expect custom.once to be yes
+    expect custom.json to be yes
+    expect custom.quiet to be yes
+    expect custom.command to be ["echo", "--help"]
+    set direct to app_entr_core.ae_parse_args(["-q", "echo", "-n", "value"])
+    expect direct.command to be ["echo", "-n", "value"]
+    expect direct.quiet to be yes
+    set help to app_entr_core.ae_parse_args(["--help"])
+    expect help.help to be yes
+    expect help.error to be ""
+    set version to app_entr_core.ae_parse_args(["-V"])
+    expect version.version to be yes
+    expect version.error to be ""
+end
+
+test "app-entr: invalid options report actionable errors"
+    import app_entr_core
+    expect text.contains(app_entr_core.ae_parse_args(["--bogus"]).error, "unknown option") to be yes
+    expect text.contains(app_entr_core.ae_parse_args(["--debounce"]).error, "missing value") to be yes
+    expect text.contains(app_entr_core.ae_parse_args(["--debounce", "nope", "--", "x"]).error, "invalid number") to be yes
+    expect text.contains(app_entr_core.ae_parse_args(["--debounce=-1", "--", "x"]).error, "negative") to be yes
+    expect text.contains(app_entr_core.ae_parse_args(["--poll-interval", "0", "--", "x"]).error, "greater than zero") to be yes
+    expect text.contains(app_entr_core.ae_parse_args(["--grace", "99999", "--", "x"]).error, "too large") to be yes
+    expect text.contains(app_entr_core.ae_parse_args(["--max-runs", "x", "--", "x"]).error, "invalid number") to be yes
+    expect text.contains(app_entr_core.ae_parse_args(["--"]).error, "no command") to be yes
+    expect text.contains(app_entr_core.ae_parse_args([]).error, "no command") to be yes
+end
+
+test "app-entr: rapid writes coalesce into one debounced run"
+    import entr_watch
+    set path to "tests/.app_entr_burst.txt"
+    files.write(path, "zero")
+    set watcher to entr_watch.watch_new([path], 0.5)
+    set watcher to entr_watch.watch_prime(watcher)
+    files.write(path, "one")
+    set first to entr_watch.watch_scan(watcher, 1)
+    expect length(first.events) to be 1
+    expect first.events[0].kind to be "modified"
+    set watcher to first.watcher
+    files.write(path, "two")
+    set second to entr_watch.watch_scan(watcher, 1.2)
+    set watcher to second.watcher
+    files.write(path, "three")
+    set third to entr_watch.watch_scan(watcher, 1.4)
+    set watcher to third.watcher
+    expect watcher.pending_count >= 3 to be yes
+    expect length(watcher.pending_paths) to be 1
+    expect entr_watch.watch_due(watcher, 1.6) to be no
+    expect entr_watch.watch_due(watcher, 1.9) to be yes
+    set claimed to entr_watch.watch_claim(watcher, 1.95)
+    expect claimed.ok to be yes
+    expect claimed.run.seq to be 1
+    expect claimed.run.paths to be [path]
+    expect claimed.run.event_count >= 3 to be yes
+    expect claimed.watcher.pending_count to be 0
+    expect claimed.watcher.runs to be 1
+    expect entr_watch.watch_claim(claimed.watcher, 2).ok to be no
+    files.delete(path)
+end
+
+test "app-entr: zero debounce and clock skew are handled"
+    import entr_watch
+    set path to "tests/.app_entr_zero.txt"
+    files.write(path, "a")
+    set watcher to entr_watch.watch_new([path], 0)
+    set watcher to entr_watch.watch_prime(watcher)
+    files.write(path, "b")
+    set scan to entr_watch.watch_scan(watcher, 10)
+    set watcher to scan.watcher
+    expect entr_watch.watch_due(watcher, 10) to be yes
+    set watcher2 to entr_watch.watch_new([path], 5)
+    set watcher2 to entr_watch.watch_prime(watcher2)
+    files.write(path, "c")
+    set scan2 to entr_watch.watch_scan(watcher2, 20)
+    expect entr_watch.watch_due(scan2.watcher, 19.9) to be no
+    expect entr_watch.watch_ignore(scan2.watcher, 3).ignored_events to be 3
+    files.delete(path)
+end
+
+test "app-entr: deleted files keep their watch and are re-added on recreation"
+    import entr_watch
+    set path to "tests/.app_entr_recreate.txt"
+    files.write(path, "first")
+    set watcher to entr_watch.watch_new([path], 0.1)
+    set watcher to entr_watch.watch_prime(watcher)
+    files.delete(path)
+    set gone to entr_watch.watch_scan(watcher, 1)
+    expect length(gone.events) to be 1
+    expect gone.events[0].kind to be "deleted"
+    expect length(gone.watcher.files) to be 1
+    expect gone.watcher.files[0].exists to be no
+    expect gone.watcher.files[0].generation to be 1
+    files.write(path, "second")
+    set recreated to entr_watch.watch_scan(gone.watcher, 2)
+    expect length(recreated.events) to be 1
+    expect recreated.events[0].kind to be "created"
+    expect recreated.watcher.files[0].exists to be yes
+    expect recreated.watcher.files[0].generation to be 2
+    expect recreated.watcher.files[0].changes to be 2
+    set added to entr_watch.watch_add_path(recreated.watcher, "tests/.app_entr_extra.txt")
+    expect length(added.files) to be 2
+    expect length(entr_watch.watch_add_path(added, path).files) to be 2
+    expect length(entr_watch.watch_remove_path(added, path).files) to be 1
+    files.delete(path)
+end
+
+test "app-entr: unchanged content produces no events"
+    import entr_watch
+    set path to "tests/.app_entr_stable.txt"
+    files.write(path, "stable")
+    set watcher to entr_watch.watch_new([path], 0.1)
+    set watcher to entr_watch.watch_prime(watcher)
+    set scan to entr_watch.watch_scan(watcher, 1)
+    expect length(scan.events) to be 0
+    expect scan.watcher.pending_count to be 0
+    set missing to entr_watch.watch_new(["tests/.app_entr_missing.txt"], 0.1)
+    set missing to entr_watch.watch_prime(missing)
+    set missing_scan to entr_watch.watch_scan(missing, 2)
+    expect length(missing_scan.events) to be 0
+    expect missing_scan.watcher.files[0].exists to be no
+    files.delete(path)
+end
+
+test "app-entr: supervisor refuses a second child and records clean exits"
+    import entr_supervisor
+    set supervisor to entr_supervisor.sup_new()
+    set started to entr_supervisor.sup_start(supervisor, {seq: 1, command: "make test"}, 1)
+    expect started.ok to be yes
+    expect started.child.pid to be 10000
+    expect started.child.group to be started.child.pid
+    expect started.child.status to be "running"
+    set supervisor to started.supervisor
+    set rejected to entr_supervisor.sup_start(supervisor, {seq: 2, command: "make again"}, 2)
+    expect rejected.ok to be no
+    expect rejected.supervisor.rejected to be 1
+    expect rejected.supervisor.active to be yes
+    expect rejected.supervisor.child.pid to be 10000
+    set finished to entr_supervisor.sup_finish(supervisor, 0, "", 3)
+    expect finished.ok to be yes
+    expect finished.supervisor.active to be no
+    expect finished.supervisor.completed to be 1
+    expect finished.supervisor.failed to be 0
+    expect finished.supervisor.history[0].reaped to be yes
+    expect finished.supervisor.history[0].exit_code to be 0
+    expect entr_supervisor.sup_finish(finished.supervisor, 0, "", 4).ok to be no
+    set failed to entr_supervisor.sup_start(finished.supervisor, {seq: 2, command: "false"}, 5)
+    set failed_done to entr_supervisor.sup_finish(failed.supervisor, 2, "", 6)
+    expect failed_done.supervisor.failed to be 1
+    expect failed_done.supervisor.completed to be 1
+end
+
+test "app-entr: shutdown signals are forwarded to the process group"
+    import entr_supervisor
+    set supervisor to entr_supervisor.sup_new()
+    set started to entr_supervisor.sup_start(supervisor, {seq: 1, command: "server"}, 10)
+    set supervisor to started.supervisor
+    set forwarded to entr_supervisor.sup_request_termination(supervisor, "TERM", 11)
+    expect forwarded.ok to be yes
+    expect forwarded.signal to be "SIGTERM"
+    expect forwarded.supervisor.terminate_requested to be yes
+    expect forwarded.supervisor.terminate_signal to be "SIGTERM"
+    expect length(forwarded.supervisor.child.forwarded) to be 1
+    expect forwarded.supervisor.child.forwarded[0].pid to be supervisor.child.pid
+    expect forwarded.supervisor.child.forwarded[0].group to be supervisor.child.group
+    expect forwarded.supervisor.child.status to be "signaled"
+    expect entr_supervisor.sup_should_stop(forwarded.supervisor) to be no
+    set done to entr_supervisor.sup_finish(forwarded.supervisor, 0, "SIGTERM", 12)
+    expect done.supervisor.active to be no
+    expect done.supervisor.last_signal to be "SIGTERM"
+    expect entr_supervisor.sup_should_stop(done.supervisor) to be yes
+    set idle to entr_supervisor.sup_request_termination(entr_supervisor.sup_new(), "SIGINT", 13)
+    expect idle.ok to be yes
+    expect idle.supervisor.terminate_signal to be "SIGINT"
+    expect entr_supervisor.sup_should_stop(idle.supervisor) to be yes
+    expect entr_supervisor.sup_signal_name(2) to be "SIGINT"
+    expect entr_supervisor.sup_signal_name(15) to be "SIGTERM"
+    expect entr_supervisor.sup_signal_name("int") to be "SIGINT"
+    expect entr_supervisor.sup_signal_name("") to be ""
+end
+
+test "app-entr: ignored shutdown is escalated to SIGKILL after the grace period"
+    import entr_supervisor
+    set supervisor to entr_supervisor.sup_new()
+    set started to entr_supervisor.sup_start(supervisor, {seq: 1, command: "stubborn"}, 100)
+    set supervisor to started.supervisor
+    set signaled to entr_supervisor.sup_signal(supervisor, "SIGTERM", 101)
+    set supervisor to signaled.supervisor
+    expect entr_supervisor.sup_grace_due(supervisor, 102, 2) to be no
+    expect entr_supervisor.sup_reap_if_due(supervisor, 102, 2).killed to be no
+    set reaped to entr_supervisor.sup_reap_if_due(supervisor, 103, 2)
+    expect reaped.ok to be yes
+    expect reaped.killed to be yes
+    expect reaped.supervisor.active to be no
+    expect reaped.supervisor.orphan_prevented to be 1
+    expect reaped.supervisor.history[0].signal to be "SIGKILL"
+    expect reaped.supervisor.history[0].reaped to be yes
+    expect entr_supervisor.sup_should_stop(reaped.supervisor) to be yes
+    set forced to entr_supervisor.sup_new()
+    set forced_started to entr_supervisor.sup_start(forced, {seq: 1, command: "stubborn"}, 1)
+    set forced_kill to entr_supervisor.sup_force_kill(forced_started.supervisor, 2)
+    expect forced_kill.killed to be yes
+    expect forced_kill.supervisor.active to be no
+    expect forced_kill.supervisor.orphan_prevented to be 1
+    expect entr_supervisor.sup_force_kill(forced_kill.supervisor, 3).ok to be no
+end
+
+test "app-entr: supervisor history stays bounded across many children"
+    import entr_supervisor
+    set supervisor to entr_supervisor.sup_new()
+    set index to 0
+    while index < 40
+        set started to entr_supervisor.sup_start(supervisor, {seq: index + 1, command: "job"}, index)
+        set supervisor to started.supervisor
+        set finished to entr_supervisor.sup_finish(supervisor, 0, "", index + 0.5)
+        set supervisor to finished.supervisor
+        set index to index + 1
+    end
+    expect length(supervisor.history) to be 32
+    expect supervisor.completed to be 40
+    expect supervisor.active to be no
+end
+
+test "app-entr: engine runs once for a burst and does not spin on failure"
+    import app_entr_core
+    set path to "tests/.app_entr_engine.txt"
+    files.write(path, "a")
+    set options to app_entr_core.ae_parse_args(["--debounce", "0.2", "--", "sh", "build.sh"])
+    set engine to app_entr_core.ae_engine_new_at([path], options, 50)
+    set first to app_entr_core.ae_engine_tick(engine, 50.1, {outcomes: [{exit_code: 0}]})
+    expect first.engine.runs to be 0
+    files.write(path, "b")
+    set scan to app_entr_core.ae_engine_tick(first.engine, 50.2, {outcomes: [{exit_code: 0}]})
+    expect length(scan.events) to be 1
+    expect scan.engine.runs to be 0
+    files.write(path, "c")
+    set second to app_entr_core.ae_engine_tick(scan.engine, 50.3, {outcomes: [{exit_code: 2, error: "build broke"}]})
+    expect second.engine.runs to be 0
+    set run to app_entr_core.ae_engine_tick(second.engine, 50.6, {outcomes: [{exit_code: 2, error: "build broke"}]})
+    expect run.engine.runs to be 1
+    expect run.engine.failures to be 1
+    expect run.outcome.ok to be no
+    expect run.outcome.error to be "build broke"
+    expect run.engine.supervisor.active to be no
+    set quiet to app_entr_core.ae_engine_tick(run.engine, 51, {outcomes: [{exit_code: 0}]})
+    expect quiet.engine.runs to be 1
+    expect length(quiet.events) to be 0
+    files.write(path, "d")
+    set again_scan to app_entr_core.ae_engine_tick(quiet.engine, 51.1, {outcomes: [{exit_code: 0}, {exit_code: 0}]})
+    expect again_scan.engine.runs to be 1
+    set again to app_entr_core.ae_engine_tick(again_scan.engine, 51.4, {outcomes: [{exit_code: 0}, {exit_code: 0}]})
+    expect again.engine.runs to be 2
+    expect again.engine.failures to be 1
+    files.delete(path)
+end
+
+test "app-entr: changes during a child run are queued for the next debounce window"
+    import app_entr_core
+    set path to "tests/.app_entr_active.txt"
+    files.write(path, "a")
+    set options to app_entr_core.ae_parse_args(["--run-initial", "--debounce", "0.2", "--", "server"])
+    set engine to app_entr_core.ae_engine_new_at([path], options, 10)
+    set started to app_entr_core.ae_engine_tick(engine, 10.3, nothing)
+    expect started.engine.runs to be 1
+    expect started.engine.supervisor.active to be yes
+    expect started.engine.supervisor.child.command to be "server"
+    files.write(path, "b")
+    set queued to app_entr_core.ae_engine_tick(started.engine, 10.4, nothing)
+    expect length(queued.events) to be 1
+    expect queued.engine.runs to be 1
+    expect queued.engine.watcher.pending_count to be 1
+    expect queued.engine.supervisor.active to be yes
+    set finished to app_entr_core.ae_engine_finish(queued.engine, {ok: yes, exit_code: 0}, 10.5)
+    expect finished.engine.supervisor.active to be no
+    expect finished.engine.runs to be 1
+    set next_run to app_entr_core.ae_engine_tick(finished.engine, 10.75, {outcomes: [{exit_code: 0}, {exit_code: 0}]})
+    expect next_run.engine.runs to be 2
+    expect next_run.engine.supervisor.active to be no
+    files.delete(path)
+end
+
+test "app-entr: engine shutdown forwards the signal and finishes without orphans"
+    import app_entr_core
+    set path to "tests/.app_entr_shutdown.txt"
+    files.write(path, "a")
+    set options to app_entr_core.ae_parse_args(["--run-initial", "--", "long-job"])
+    set engine to app_entr_core.ae_engine_new_at([path], options, 20)
+    set started to app_entr_core.ae_engine_tick(engine, 20.3, nothing)
+    expect started.engine.supervisor.active to be yes
+    set pid to started.engine.supervisor.child.pid
+    set shutdown to app_entr_core.ae_engine_shutdown(started.engine, "SIGINT", 21)
+    expect shutdown.ok to be yes
+    expect shutdown.engine.supervisor.terminate_requested to be yes
+    expect shutdown.engine.supervisor.child.forwarded[0].pid to be pid
+    expect shutdown.engine.stopped to be no
+    set finished to app_entr_core.ae_engine_finish(shutdown.engine, {ok: yes, exit_code: 0}, 22)
+    expect finished.engine.stopped to be yes
+    expect finished.engine.supervisor.active to be no
+    expect finished.engine.supervisor.history[0].reaped to be yes
+    expect app_entr_core.ae_engine_summary(finished.engine).supervisor.history_count to be 1
+    expect app_entr_core.ae_engine_summary(finished.engine).supervisor.terminate_signal to be "SIGINT"
+    files.delete(path)
+end
+
+test "app-entr: engine reaps a child that ignores shutdown after grace"
+    import app_entr_core
+    set path to "tests/.app_entr_grace.txt"
+    files.write(path, "a")
+    set options to app_entr_core.ae_parse_args(["--run-initial", "--grace", "1", "--", "stubborn"])
+    set engine to app_entr_core.ae_engine_new_at([path], options, 30)
+    set started to app_entr_core.ae_engine_tick(engine, 30.3, nothing)
+    set shutdown to app_entr_core.ae_engine_shutdown(started.engine, "SIGTERM", 31)
+    set early to app_entr_core.ae_engine_reap(shutdown.engine, 31.5)
+    expect early.killed to be no
+    expect early.engine.supervisor.active to be yes
+    set late to app_entr_core.ae_engine_reap(shutdown.engine, 32)
+    expect late.killed to be yes
+    expect late.engine.supervisor.active to be no
+    expect late.engine.supervisor.orphan_prevented to be 1
+    expect late.engine.stopped to be yes
+    expect late.engine.failures to be 1
+    files.delete(path)
+end
+
+test "app-entr: once and max-runs bounds stop the engine"
+    import app_entr_core
+    set path to "tests/.app_entr_bounds.txt"
+    files.write(path, "a")
+    set once_options to app_entr_core.ae_parse_args(["--once", "--", "true"])
+    set once_engine to app_entr_core.ae_engine_new_at([path], once_options, 40)
+    set once_run to app_entr_core.ae_engine_tick(once_engine, 40.3, {outcomes: [{exit_code: 0}]})
+    expect once_run.engine.runs to be 1
+    expect once_run.engine.stopped to be yes
+    set bounded_options to app_entr_core.ae_parse_args(["--run-initial", "--max-runs", "1", "--", "true"])
+    set bounded_engine to app_entr_core.ae_engine_new_at([path], bounded_options, 41)
+    set bounded_run to app_entr_core.ae_engine_tick(bounded_engine, 41.3, {outcomes: [{exit_code: 0}]})
+    expect bounded_run.engine.runs to be 1
+    expect bounded_run.engine.stopped to be yes
+    files.delete(path)
+end
+
+test "app-entr: run_once and engine summary expose a complete state snapshot"
+    import app_entr_core
+    set path to "tests/.app_entr_once.txt"
+    files.write(path, "a")
+    set options to app_entr_core.ae_parse_args(["--debounce", "0.1", "--", "echo", "ready"])
+    set result to app_entr_core.ae_run_once([path], options, {outcomes: [{exit_code: 0, stdout: "ready\n"}]}, 60)
+    expect result.engine.runs to be 1
+    expect result.outcome.ok to be yes
+    expect result.outcome.stdout to be "ready\n"
+    set summary to app_entr_core.ae_engine_summary(result.engine)
+    expect summary.app to be "app-entr"
+    expect summary.command to be "echo ready"
+    expect summary.files to be 1
+    expect summary.runs to be 1
+    expect summary.failures to be 0
+    expect summary.stopped to be no
+    expect summary.supervisor.active to be no
+    files.delete(path)
+end

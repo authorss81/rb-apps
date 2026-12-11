@@ -1,0 +1,285 @@
+// File watch bookkeeping for app-entr.
+//
+// Redblue has no inotify/kqueue or stat/mtime API, so the watcher polls the
+// contents of each path and compares a SHA-256 fingerprint. Missing paths keep
+// their watch entry, which lets a later poll detect a recreated file and resume
+// normal event dispatch without rebuilding the whole watch list. Every helper
+// takes an explicit clock so debounce behavior is deterministic in tests.
+module EntrWatch
+    constant WATCH_DEFAULT_DEBOUNCE to 0.25
+    constant WATCH_MAX_FILES to 100000
+    constant WATCH_MAX_PENDING_PATHS to 4096
+    constant WATCH_UNREADABLE to "!unreadable"
+    constant WATCH_EVENT_CREATED to "created"
+    constant WATCH_EVENT_MODIFIED to "modified"
+    constant WATCH_EVENT_DELETED to "deleted"
+
+    to watch_number(wt_num, wt_fallback)
+        if is_number(wt_num) then
+            give back wt_num
+        end
+        if is_text(wt_num) is no then
+            give back wt_fallback
+        end
+        try
+            give back to_number(text.trim(wt_num))
+        catch error of Error wt_problem
+            give back wt_fallback
+        end
+    end
+
+    to watch_text(wt_value, wt_fallback)
+        if is_text(wt_value) then
+            give back wt_value
+        end
+        give back wt_fallback
+    end
+
+    to watch_path(path)
+        set wp_clean to text.trim(path)
+        while text.ends_with(wp_clean, "/") and length(wp_clean) > 1
+            set wp_clean to text.slice(wp_clean, 0, length(wp_clean) - 1)
+        end
+        give back wp_clean
+    end
+
+    to watch_has_path(paths, path)
+        set wh_clean to watch_path(path)
+        for each wh_path in paths
+            if watch_path(wh_path) is wh_clean then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to watch_unique_paths(paths)
+        set wu_out to []
+        if is_list(paths) is no then
+            give back wu_out
+        end
+        for each wu_path in paths
+            if is_text(wu_path) then
+                set wu_clean to watch_path(wu_path)
+                if wu_clean is not "" and watch_has_path(wu_out, wu_clean) is no then
+                    if length(wu_out) < WATCH_MAX_FILES then
+                        set wu_out to push(wu_out, wu_clean)
+                    end
+                end
+            end
+        end
+        give back wu_out
+    end
+
+    to watch_split_paths(text_value)
+        set ws_out to []
+        if is_text(text_value) is no then
+            give back ws_out
+        end
+        set ws_clean to text.replace(text_value, "\r\n", "\n")
+        set ws_clean to text.replace(ws_clean, "\r", "\n")
+        for each ws_line in text.split(ws_clean, "\n")
+            set ws_path to watch_path(ws_line)
+            if ws_path is not "" and watch_has_path(ws_out, ws_path) is no then
+                if length(ws_out) < WATCH_MAX_FILES then
+                    set ws_out to push(ws_out, ws_path)
+                end
+            end
+        end
+        give back ws_out
+    end
+
+    to watch_fingerprint(path)
+        set wf_path to watch_path(path)
+        if wf_path is "" then
+            give back {exists: no, digest: "", readable: no, bytes: 0, error: "empty path"}
+        end
+        if files.exists(wf_path) is no then
+            give back {exists: no, digest: "", readable: no, bytes: 0, error: ""}
+        end
+        try
+            set wf_text to files.read(wf_path)
+            give back {exists: yes, digest: hash.sha256(wf_text), readable: yes, bytes: length(wf_text), error: ""}
+        catch error of Error wf_problem
+            give back {exists: yes, digest: WATCH_UNREADABLE, readable: no, bytes: 0, error: to_text(wf_problem)}
+        end
+    end
+
+    to watch_file_new(path)
+        set wfn_print to watch_fingerprint(path)
+        give back {path: watch_path(path), digest: wfn_print.digest, exists: wfn_print.exists, readable: wfn_print.readable, generation: 0, changes: 0, last_kind: "", error: wfn_print.error}
+    end
+
+    to watch_file_updated(file, current)
+        set wfu_kind to ""
+        if file.exists is no and current.exists is yes then
+            set wfu_kind to WATCH_EVENT_CREATED
+        else if file.exists is yes and current.exists is no then
+            set wfu_kind to WATCH_EVENT_DELETED
+        else if file.exists is yes and current.exists is yes and file.digest is not current.digest then
+            set wfu_kind to WATCH_EVENT_MODIFIED
+        end
+        set wfu_changes to file.changes
+        set wfu_generation to file.generation
+        set wfu_last to file.last_kind
+        if wfu_kind is not "" then
+            set wfu_changes to wfu_changes + 1
+            set wfu_generation to wfu_generation + 1
+            set wfu_last to wfu_kind
+        end
+        give back {path: file.path, digest: current.digest, exists: current.exists, readable: current.readable, generation: wfu_generation, changes: wfu_changes, last_kind: wfu_last, error: current.error}
+    end
+
+    to watch_pending_clear(watcher)
+        give back {files: watcher.files, debounce: watcher.debounce, runs: watcher.runs, pending_count: 0, pending_paths: [], pending_kinds: [], pending_first: 0, pending_last: 0, last_run: watcher.last_run, ignored_events: watcher.ignored_events, error: watcher.error}
+    end
+
+    to watch_new(paths, debounce)
+        set wn_debounce to watch_number(debounce, WATCH_DEFAULT_DEBOUNCE)
+        if wn_debounce < 0 then
+            set wn_debounce to 0
+        end
+        set wn_files to []
+        for each wn_path in watch_unique_paths(paths)
+            set wn_files to push(wn_files, watch_file_new(wn_path))
+        end
+        give back {files: wn_files, debounce: wn_debounce, runs: 0, pending_count: 0, pending_paths: [], pending_kinds: [], pending_first: 0, pending_last: 0, last_run: nothing, ignored_events: 0, error: ""}
+    end
+
+    to watch_prime(watcher)
+        set wp_files to []
+        for each wp_file in watcher.files
+            set wp_files to push(wp_files, watch_file_new(wp_file.path))
+        end
+        set wp_watcher to watcher
+        set wp_watcher.files to wp_files
+        set wp_watcher.pending_count to 0
+        set wp_watcher.pending_paths to []
+        set wp_watcher.pending_kinds to []
+        set wp_watcher.pending_first to 0
+        set wp_watcher.pending_last to 0
+        give back wp_watcher
+    end
+
+    to watch_add_path(watcher, path)
+        set wap_clean to watch_path(path)
+        if wap_clean is "" then
+            give back watcher
+        end
+        for each wap_file in watcher.files
+            if wap_file.path is wap_clean then
+                give back watcher
+            end
+        end
+        set wap_files to watcher.files
+        if length(wap_files) < WATCH_MAX_FILES then
+            set wap_files to push(wap_files, watch_file_new(wap_clean))
+        end
+        set wap_watcher to watcher
+        set wap_watcher.files to wap_files
+        give back wap_watcher
+    end
+
+    to watch_remove_path(watcher, path)
+        set wrp_clean to watch_path(path)
+        set wrp_files to []
+        for each wrp_file in watcher.files
+            if wrp_file.path is not wrp_clean then
+                set wrp_files to push(wrp_files, wrp_file)
+            end
+        end
+        set wrp_watcher to watcher
+        set wrp_watcher.files to wrp_files
+        give back wrp_watcher
+    end
+
+    to watch_pending_path_append(paths, path)
+        set wpp_out to paths
+        if watch_has_path(wpp_out, path) is no and length(wpp_out) < WATCH_MAX_PENDING_PATHS then
+            set wpp_out to push(wpp_out, path)
+        end
+        give back wpp_out
+    end
+
+    to watch_pending_paths(watcher)
+        give back watcher.pending_paths
+    end
+
+    to watch_pending_count(watcher)
+        give back watcher.pending_count
+    end
+
+    to watch_scan(watcher, now)
+        set ws_now to watch_number(now, 0)
+        set ws_files to []
+        set ws_events to []
+        set ws_pending_paths to watcher.pending_paths
+        set ws_pending_kinds to watcher.pending_kinds
+        set ws_pending_count to watcher.pending_count
+        set ws_pending_first to watcher.pending_first
+        set ws_pending_last to watcher.pending_last
+        for each ws_file in watcher.files
+            set ws_current to watch_fingerprint(ws_file.path)
+            set ws_updated to watch_file_updated(ws_file, ws_current)
+            set ws_files to push(ws_files, ws_updated)
+            if ws_updated.last_kind is not ws_file.last_kind or ws_updated.changes is not ws_file.changes then
+                set ws_event_kind to ws_updated.last_kind
+                set ws_events to push(ws_events, {path: ws_updated.path, kind: ws_event_kind, at: ws_now, digest: ws_updated.digest})
+                set ws_pending_paths to watch_pending_path_append(ws_pending_paths, ws_updated.path)
+                if watch_has_path(ws_pending_kinds, ws_event_kind) is no then
+                    set ws_pending_kinds to push(ws_pending_kinds, ws_event_kind)
+                end
+                set ws_pending_count to ws_pending_count + 1
+                if ws_pending_first is 0 then
+                    set ws_pending_first to ws_now
+                end
+                set ws_pending_last to ws_now
+            end
+        end
+        set ws_watcher to watcher
+        set ws_watcher.files to ws_files
+        set ws_watcher.pending_count to ws_pending_count
+        set ws_watcher.pending_paths to ws_pending_paths
+        set ws_watcher.pending_kinds to ws_pending_kinds
+        set ws_watcher.pending_first to ws_pending_first
+        set ws_watcher.pending_last to ws_pending_last
+        give back {watcher: ws_watcher, events: ws_events}
+    end
+
+    to watch_due(watcher, now)
+        if watcher.pending_count is 0 then
+            give back no
+        end
+        set wd_now to watch_number(now, 0)
+        if wd_now < watcher.pending_last then
+            give back no
+        end
+        set wd_elapsed to wd_now - watcher.pending_last
+        give back wd_elapsed >= watcher.debounce
+    end
+
+    to watch_claim(watcher, now)
+        set wc_now to watch_number(now, 0)
+        if watch_due(watcher, wc_now) is no then
+            give back {ok: no, watcher: watcher, run: nothing, message: "debounce window has not elapsed"}
+        end
+        set wc_seq to watcher.runs + 1
+        set wc_run to {seq: wc_seq, paths: watcher.pending_paths, kinds: watcher.pending_kinds, event_count: watcher.pending_count, first: watcher.pending_first, last: watcher.pending_last, at: wc_now, command: ""}
+        set wc_watcher to watch_pending_clear(watcher)
+        set wc_watcher.runs to wc_seq
+        set wc_watcher.last_run to wc_run
+        give back {ok: yes, watcher: wc_watcher, run: wc_run, message: ""}
+    end
+
+    to watch_ignore(watcher, amount)
+        set wi_amount to watch_number(amount, 1)
+        if wi_amount < 0 then
+            set wi_amount to 0
+        end
+        set wi_watcher to watcher
+        set wi_watcher.ignored_events to watcher.ignored_events + wi_amount
+        give back wi_watcher
+    end
+
+    export all
+end

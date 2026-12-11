@@ -1,0 +1,279 @@
+// Child supervision state machine for app-entr.
+//
+// The state machine owns the lifetime of exactly one child at a time. Starting
+// while a child is active is refused instead of allocating a second process.
+// Signals are recorded against both the child and its process group so a host
+// adapter can forward them to the whole tree. A shutdown signal marks the
+// supervisor for termination; after a grace period the host escalates to
+// SIGKILL and reaps the child, which keeps the watch loop from waiting forever
+// on a child that ignores SIGTERM.
+module EntrSupervisor
+    constant SUP_PID_BASE to 10000
+    constant SUP_DEFAULT_GRACE to 2
+    constant SUP_MAX_HISTORY to 32
+    constant SUP_STATUS_RUNNING to "running"
+    constant SUP_STATUS_SIGNALED to "signaled"
+    constant SUP_STATUS_EXITED to "exited"
+    constant SUP_STATUS_FAILED to "failed"
+    constant SUP_STATUS_KILLED to "killed"
+    constant SUP_SIGNAL_INT to "SIGINT"
+    constant SUP_SIGNAL_TERM to "SIGTERM"
+    constant SUP_SIGNAL_KILL to "SIGKILL"
+    constant SUP_SIGNAL_HUP to "SIGHUP"
+    constant SUP_SIGNAL_QUIT to "SIGQUIT"
+
+    to sup_number(sn_value, sn_fallback)
+        if is_number(sn_value) then
+            give back sn_value
+        end
+        if is_text(sn_value) is no then
+            give back sn_fallback
+        end
+        try
+            give back to_number(text.trim(sn_value))
+        catch error of Error sn_problem
+            give back sn_fallback
+        end
+    end
+
+    to sup_text(st_value, st_fallback)
+        if is_text(st_value) then
+            give back st_value
+        end
+        give back st_fallback
+    end
+
+    to sup_signal_name(sig)
+        if is_number(sig) then
+            if sig is 1 then
+                give back SUP_SIGNAL_HUP
+            else if sig is 2 then
+                give back SUP_SIGNAL_INT
+            else if sig is 3 then
+                give back SUP_SIGNAL_QUIT
+            else if sig is 9 then
+                give back SUP_SIGNAL_KILL
+            else if sig is 15 then
+                give back SUP_SIGNAL_TERM
+            else
+                give back "SIG" + to_text(math.floor(sig))
+            end
+        end
+        if is_text(sig) is no then
+            give back ""
+        end
+        set ss_clean to text.uppercase(text.trim(sig))
+        if ss_clean is "" then
+            give back ""
+        end
+        if text.starts_with(ss_clean, "SIG") is no then
+            if regex.is_match(ss_clean, "^[0-9]+$") is yes then
+                give back sup_signal_name(to_number(ss_clean))
+            end
+            set ss_clean to "SIG" + ss_clean
+        end
+        give back ss_clean
+    end
+
+    to sup_is_termination(sig)
+        set st_signal to sup_signal_name(sig)
+        if st_signal is SUP_SIGNAL_INT or st_signal is SUP_SIGNAL_TERM then
+            give back yes
+        end
+        if st_signal is SUP_SIGNAL_QUIT or st_signal is SUP_SIGNAL_HUP then
+            give back yes
+        end
+        give back no
+    end
+
+    to sup_new()
+        give back {next_pid: SUP_PID_BASE, active: no, child: nothing, forwarded: [], history: [], completed: 0, failed: 0, signaled: 0, orphan_prevented: 0, rejected: 0, terminate_requested: no, terminate_signal: "", last_exit_code: 0, last_signal: "", started: 0, error: ""}
+    end
+
+    to sup_run_command(run)
+        if is_record(run) then
+            if is_text(run.command) then
+                give back run.command
+            end
+            if is_list(run.command) then
+                give back text.join(run.command, " ")
+            end
+            give back ""
+        end
+        if is_text(run) then
+            give back run
+        end
+        give back ""
+    end
+
+    to sup_run_seq(run)
+        if is_record(run) then
+            if is_number(run.seq) then
+                give back run.seq
+            end
+        end
+        give back 0
+    end
+
+    to sup_history_push(supervisor, child)
+        set hp_history to push(supervisor.history, child)
+        while length(hp_history) > SUP_MAX_HISTORY
+            set hp_trimmed to []
+            set hp_index to 0
+            while hp_index < length(hp_history)
+                if hp_index > 0 then
+                    set hp_trimmed to push(hp_trimmed, hp_history[hp_index])
+                end
+                set hp_index to hp_index + 1
+            end
+            set hp_history to hp_trimmed
+        end
+        give back hp_history
+    end
+
+    to sup_start(supervisor, run, now)
+        if supervisor.active is yes then
+            set sr_supervisor to supervisor
+            set sr_supervisor.rejected to supervisor.rejected + 1
+            set sr_supervisor.error to "a child is already running"
+            give back {ok: no, supervisor: sr_supervisor, child: supervisor.child, message: "a child is already running"}
+        end
+        set st_pid to supervisor.next_pid
+        set st_child to {pid: st_pid, group: st_pid, command: sup_run_command(run), seq: sup_run_seq(run), status: SUP_STATUS_RUNNING, started_at: sup_number(now, 0), signaled_at: 0, finished_at: 0, signal: "", forwarded: [], exit_code: nothing, reaped: no}
+        set st_supervisor to supervisor
+        set st_supervisor.active to yes
+        set st_supervisor.child to st_child
+        set st_supervisor.next_pid to st_pid + 1
+        set st_supervisor.started to st_supervisor.started + 1
+        set st_supervisor.terminate_requested to no
+        set st_supervisor.terminate_signal to ""
+        set st_supervisor.error to ""
+        give back {ok: yes, supervisor: st_supervisor, child: st_child, message: ""}
+    end
+
+    to sup_signal(supervisor, sig, now)
+        if supervisor.active is no then
+            give back {ok: no, supervisor: supervisor, child: nothing, signal: sup_signal_name(sig), message: "no child to signal"}
+        end
+        set sg_signal to sup_signal_name(sig)
+        if sg_signal is "" then
+            give back {ok: no, supervisor: supervisor, child: supervisor.child, signal: "", message: "empty signal"}
+        end
+        set sg_now to sup_number(now, 0)
+        set sg_child to supervisor.child
+        set sg_child.status to SUP_STATUS_SIGNALED
+        set sg_child.signal to sg_signal
+        set sg_child.signaled_at to sg_now
+        set sg_child.forwarded to push(sg_child.forwarded, {signal: sg_signal, at: sg_now, pid: sg_child.pid, group: sg_child.group})
+        set sg_supervisor to supervisor
+        set sg_supervisor.child to sg_child
+        set sg_supervisor.forwarded to push(supervisor.forwarded, {signal: sg_signal, at: sg_now, pid: sg_child.pid, group: sg_child.group})
+        set sg_supervisor.signaled to supervisor.signaled + 1
+        if sup_is_termination(sg_signal) is yes then
+            set sg_supervisor.terminate_requested to yes
+            set sg_supervisor.terminate_signal to sg_signal
+        end
+        give back {ok: yes, supervisor: sg_supervisor, child: sg_child, signal: sg_signal, message: ""}
+    end
+
+    to sup_request_termination(supervisor, sig, now)
+        if supervisor.active is no then
+            set rt_supervisor to supervisor
+            set rt_supervisor.terminate_requested to yes
+            set rt_supervisor.terminate_signal to sup_signal_name(sig)
+            give back {ok: yes, supervisor: rt_supervisor, child: nothing, signal: rt_supervisor.terminate_signal, message: ""}
+        end
+        give back sup_signal(supervisor, sig, now)
+    end
+
+    to sup_finish(supervisor, exit_code, sig, now)
+        if supervisor.active is no then
+            give back {ok: no, supervisor: supervisor, child: nothing, message: "no child is running"}
+        end
+        set sf_code to math.floor(sup_number(exit_code, 0))
+        set sf_signal to sup_signal_name(sig)
+        set sf_now to sup_number(now, 0)
+        set sf_child to supervisor.child
+        set sf_child.exit_code to sf_code
+        set sf_child.finished_at to sf_now
+        set sf_child.reaped to yes
+        if sf_signal is not "" then
+            set sf_child.signal to sf_signal
+        end
+        set sf_status to SUP_STATUS_EXITED
+        if sf_code is not 0 then
+            set sf_status to SUP_STATUS_FAILED
+        end
+        if sf_child.signal is SUP_SIGNAL_KILL then
+            set sf_status to SUP_STATUS_KILLED
+        end
+        set sf_child.status to sf_status
+        set sf_supervisor to supervisor
+        set sf_supervisor.active to no
+        set sf_supervisor.child to nothing
+        set sf_supervisor.last_exit_code to sf_code
+        set sf_supervisor.last_signal to sf_child.signal
+        set sf_supervisor.history to sup_history_push(supervisor, sf_child)
+        if sf_status is SUP_STATUS_EXITED then
+            set sf_supervisor.completed to supervisor.completed + 1
+        else
+            set sf_supervisor.failed to supervisor.failed + 1
+        end
+        give back {ok: yes, supervisor: sf_supervisor, child: sf_child, message: ""}
+    end
+
+    to sup_grace_due(supervisor, now, grace)
+        if supervisor.active is no then
+            give back no
+        end
+        if supervisor.terminate_requested is no then
+            give back no
+        end
+        set gd_grace to sup_number(grace, SUP_DEFAULT_GRACE)
+        if gd_grace < 0 then
+            set gd_grace to 0
+        end
+        set gd_now to sup_number(now, 0)
+        set gd_elapsed to gd_now - supervisor.child.signaled_at
+        give back gd_elapsed >= gd_grace
+    end
+
+    to sup_reap_if_due(supervisor, now, grace)
+        if sup_grace_due(supervisor, now, grace) is no then
+            give back {ok: no, supervisor: supervisor, child: supervisor.child, killed: no, message: "grace period has not elapsed"}
+        end
+        set rk_signal to sup_signal(supervisor, SUP_SIGNAL_KILL, now)
+        set rk_supervisor to rk_signal.supervisor
+        set rk_supervisor.orphan_prevented to rk_supervisor.orphan_prevented + 1
+        set rk_finish to sup_finish(rk_supervisor, 137, SUP_SIGNAL_KILL, now)
+        give back {ok: yes, supervisor: rk_finish.supervisor, child: rk_finish.child, killed: yes, message: ""}
+    end
+
+    to sup_force_kill(supervisor, now)
+        if supervisor.active is no then
+            give back {ok: no, supervisor: supervisor, child: nothing, killed: no, message: "no child is running"}
+        end
+        set fk_signal to sup_signal(supervisor, SUP_SIGNAL_KILL, now)
+        set fk_supervisor to fk_signal.supervisor
+        set fk_supervisor.orphan_prevented to fk_supervisor.orphan_prevented + 1
+        set fk_finish to sup_finish(fk_supervisor, 137, SUP_SIGNAL_KILL, now)
+        give back {ok: yes, supervisor: fk_finish.supervisor, child: fk_finish.child, killed: yes, message: ""}
+    end
+
+    to sup_should_stop(supervisor)
+        if supervisor.terminate_requested is yes and supervisor.active is no then
+            give back yes
+        end
+        give back no
+    end
+
+    to sup_summary(supervisor)
+        set ss_child to nothing
+        if supervisor.child is not nothing then
+            set ss_child to {pid: supervisor.child.pid, group: supervisor.child.group, command: supervisor.child.command, seq: supervisor.child.seq, status: supervisor.child.status, signal: supervisor.child.signal, exit_code: supervisor.child.exit_code, reaped: supervisor.child.reaped}
+        end
+        give back {active: supervisor.active, child: ss_child, next_pid: supervisor.next_pid, completed: supervisor.completed, failed: supervisor.failed, signaled: supervisor.signaled, orphan_prevented: supervisor.orphan_prevented, rejected: supervisor.rejected, terminate_requested: supervisor.terminate_requested, terminate_signal: supervisor.terminate_signal, last_exit_code: supervisor.last_exit_code, last_signal: supervisor.last_signal, history_count: length(supervisor.history)}
+    end
+
+    export all
+end

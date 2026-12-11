@@ -1,0 +1,3 @@
+// app-entr canonical entry point. The implementation lives in src/modules.
+import app_entr_core
+app_entr_core.ae_main(sys.argv())
