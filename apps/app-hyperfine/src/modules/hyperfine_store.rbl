@@ -851,20 +851,24 @@ module HyperfineStore
         set hsh_checksum to ""
         if is_blank_text(hsh_path) is no then
             if files.exists(hsh_path) is yes then
-                try
-                    set hsh_raw to files.read(hsh_path)
-                    set hsh_bytes to length(hsh_raw)
-                    set hsh_parsed to json.parse(text.trim(hsh_raw))
-                    if is_record(hsh_parsed) is yes then
-                        if has_field(hsh_parsed, "payload") is yes and has_field(hsh_parsed, "checksum") is yes then
-                            set hsh_format to "checksummed"
-                            set hsh_checksum to text.lowercase(to_text(field_of(hsh_parsed, "checksum", "")))
-                        else
-                            set hsh_format to "plain"
-                        end
-                    end
-                catch error of Error hsh_problem
+                set hsh_read to read_bounded(hsh_path, MAX_STATE_BYTES)
+                if hsh_read.ok is no then
                     set hsh_format to "unreadable"
+                else
+                    set hsh_bytes to length(hsh_read.text)
+                    try
+                        set hsh_parsed to json.parse(text.trim(hsh_read.text))
+                        if is_record(hsh_parsed) is yes then
+                            if has_field(hsh_parsed, "payload") is yes and has_field(hsh_parsed, "checksum") is yes then
+                                set hsh_format to "checksummed"
+                                set hsh_checksum to text.lowercase(to_text(field_of(hsh_parsed, "checksum", "")))
+                            else
+                                set hsh_format to "plain"
+                            end
+                        end
+                    catch error of Error hsh_problem
+                        set hsh_format to "unreadable"
+                    end
                 end
             else if files.exists(hsh_path + BACKUP_SUFFIX) is yes then
                 set hsh_format to "backup"

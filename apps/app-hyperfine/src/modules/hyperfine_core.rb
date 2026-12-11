@@ -1501,7 +1501,7 @@ module Hyperfine
         if pha_argument is "--lock-timeout" then
             if pha_index + 1 < length(pha_arguments) then
                 set pha_index to pha_index + 1
-                set pha_parsed to parse_integer_option(pha_arguments[pha_index], pha_options.lock_timeout, pha_options.errors, "--lock-timeout")
+                set pha_parsed to parse_number_option(pha_arguments[pha_index], pha_options.lock_timeout, pha_options.errors, "--lock-timeout")
                 set pha_options.lock_timeout to pha_parsed.value
                 set pha_options.errors to pha_parsed.errors
             else
@@ -1510,7 +1510,7 @@ module Hyperfine
             give back {handled: yes, options: pha_options, index: pha_index}
         end
         if text.starts_with(pha_argument, "--lock-timeout=") then
-            set pha_parsed to parse_integer_option(text.slice(pha_argument, 15, length(pha_argument) - 15), pha_options.lock_timeout, pha_options.errors, "--lock-timeout")
+            set pha_parsed to parse_number_option(text.slice(pha_argument, 15, length(pha_argument) - 15), pha_options.lock_timeout, pha_options.errors, "--lock-timeout")
             set pha_options.lock_timeout to pha_parsed.value
             set pha_options.errors to pha_parsed.errors
             give back {handled: yes, options: pha_options, index: pha_index}

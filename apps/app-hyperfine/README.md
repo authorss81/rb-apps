@@ -35,6 +35,7 @@ apps/app-hyperfine/
   tests/app-hyperfine_hardening_test.rbl  persistence, recovery, locking and regression tests
   tests/app-hyperfine_slice2_hardening_test.rbl  backup-first persistence, lock waiting, and CLI edge cases
   tests/app-hyperfine_slice3_hardening_test.rbl  checksummed state, lock heartbeat, health checks, and retention
+  tests/app-hyperfine_slice3_edge_test.rbl  fractional lock waits, envelope rejection, and lock admin edge cases
 ```
 
 ## Requirements
@@ -105,7 +106,7 @@ Quote commands that contain spaces so they arrive as one command argument.
 | `--fail-on-regression` | Mark the result as failed when it is slower than the baseline. |
 | `--max-regression PCT` | Allowed slowdown before a regression (default 0) and implies gating. |
 | `--no-lock` | Skip the advisory state lock. |
-| `--lock-timeout N` | Seconds to wait for a busy state lock (default 0). |
+| `--lock-timeout N` | Seconds to wait for a busy state lock (default 0); fractional values are accepted. |
 | `-q, --quiet` | Suppress report output; state is still saved. |
 | `-n, --name NAME` | Name for the corresponding command. |
 | `--command-name NAME` | Alias for `--name`. |

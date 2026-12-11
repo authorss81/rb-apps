@@ -1,0 +1,164 @@
+// app-hyperfine slice 3 edge tests: fractional lock waits, envelope rejection,
+// backup-first health reporting, corrupt-lock administration, and validation
+// limits that scripts rely on.
+
+test "hyperfine slice3 edge: fractional lock timeouts parse and validate"
+    import hyperfine_core as hf
+    set options to hf.parse_args(["--lock-timeout", "0.25", "cmd"])
+    expect length(options.errors) to be 0
+    expect options.lock_timeout to be 0.25
+    expect length(options.commands) to be 1
+    set inline to hf.parse_args(["--lock-timeout=1.5", "cmd"])
+    expect length(inline.errors) to be 0
+    expect inline.lock_timeout to be 1.5
+    set negative to hf.parse_args(["--lock-timeout", "-0.5", "cmd"])
+    expect text.contains(text.join(negative.errors, "; "), "cannot be negative") to be yes
+    set invalid to hf.parse_args(["--lock-timeout", "soon", "cmd"])
+    expect text.contains(text.join(invalid.errors, "; "), "needs a number") to be yes
+    set missing to hf.parse_args(["--lock-timeout"])
+    expect text.contains(text.join(missing.errors, "; "), "needs a value") to be yes
+end
+
+test "hyperfine slice3 edge: unsupported state envelopes are rejected safely"
+    import hyperfine_store as store
+    import hyperfine_core as hf
+    import json
+    set path to "/tmp/app-hyperfine-slice3-edge-envelope.json"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 1, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1], stats: {count: 1, min: 0.1, max: 0.1, mean: 0.1, median: 0.1, stddev: 0, mad: 0, p90: 0.1, p95: 0.1, p99: 0.1, relative_stddev: 0}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.state_add_run(store.state_new(), report, 1, "one")
+    expect store.save_state(path, state).ok to be yes
+    set raw to json.parse(files.read(path))
+    set raw.format to "other-format"
+    files.write(path, json.stringify(raw))
+    set wrong_format to store.load_state(path)
+    expect wrong_format.status to be "reset"
+    expect text.contains(wrong_format.message, "not supported") to be yes
+    set raw.format to "hyperfine-state"
+    set raw.format_version to 99
+    files.write(path, json.stringify(raw))
+    set newer to store.load_state(path)
+    expect newer.status to be "reset"
+    expect text.contains(newer.message, "newer than supported") to be yes
+    files.write(path, json.stringify({format: "hyperfine-state", format_version: 1, payload: "{}"}))
+    set incomplete to store.load_state(path)
+    expect incomplete.status to be "reset"
+    expect text.contains(incomplete.message, "missing") to be yes
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice3 edge: health reports recovered checksummed backups"
+    import hyperfine_store as store
+    import hyperfine_core as hf
+    import json
+    set path to "/tmp/app-hyperfine-slice3-edge-health.json"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 1, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1], stats: {count: 1, min: 0.1, max: 0.1, mean: 0.1, median: 0.1, stddev: 0, mad: 0, p90: 0.1, p95: 0.1, p99: 0.1, relative_stddev: 0}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set first to store.state_add_run(store.state_new(), report, 1, "first")
+    set second to store.state_add_run(first, report, 2, "second")
+    expect store.save_state(path, first).ok to be yes
+    expect store.save_state(path, second).ok to be yes
+    set raw to json.parse(files.read(path))
+    set tampered to store.state_add_run(second, report, 3, "tampered")
+    set raw.payload to store.state_text(tampered)
+    files.write(path, json.stringify(raw))
+    set health to store.state_health(path)
+    expect health.ok to be yes
+    expect health.status to be "recovered"
+    expect health.format to be "checksummed"
+    expect health.runs to be 1
+    expect health.checksum is "" to be no
+    set checked to hf.run_cli(hf.parse_args(["--state", path, "--check-state"]))
+    expect checked.ok to be yes
+    expect text.contains(checked.output, "Status: recovered") to be yes
+    expect text.contains(checked.output, "Format: checksummed") to be yes
+    set missing to path + "-missing"
+    if files.exists(missing) is yes then
+        files.delete(missing)
+    end
+    if files.exists(missing + ".bak") is yes then
+        files.delete(missing + ".bak")
+    end
+    set absent to store.state_health(missing)
+    expect absent.ok to be yes
+    expect absent.status to be "missing"
+    expect absent.format to be "missing"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice3 edge: corrupt locks can be inspected and removed via the CLI"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice3-edge-unlock.json"
+    set lock to store.lock_path_for(path)
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    files.write(lock, "not valid lock json")
+    set broken to store.lock_status(lock)
+    expect broken.ok to be no
+    expect broken.present to be yes
+    expect broken.stale to be yes
+    set shown to hf.run_cli(hf.parse_args(["--state", path, "--lock-status"]))
+    expect shown.ok to be no
+    expect shown.errors[0].name to be "lock"
+    set removed to hf.run_cli(hf.parse_args(["--state", path, "--unlock"]))
+    expect removed.ok to be yes
+    expect text.contains(removed.output, "Removed stale lock") to be yes
+    expect files.exists(lock) to be no
+    set absent to hf.run_cli(hf.parse_args(["--state", path, "--unlock"]))
+    expect absent.ok to be yes
+    expect text.contains(absent.output, "No lock held") to be yes
+    expect store.acquire_lock(lock, store.current_pid(), "beats").ok to be yes
+    expect store.heartbeat_lock(lock, store.current_pid(), "beats").beats to be 1
+    set second_beat to store.heartbeat_lock(lock, store.current_pid(), "beats")
+    expect second_beat.ok to be yes
+    expect second_beat.beats to be 2
+    expect store.heartbeat_lock(lock, store.current_pid(), "other").ok to be no
+    expect store.heartbeat_lock(lock, store.current_pid() + 1, "beats").ok to be no
+    expect store.release_lock(lock, store.current_pid(), "beats").ok to be yes
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice3 edge: retention and history limits stay bounded"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 1, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1], stats: {count: 1, min: 0.1, max: 0.1, mean: 0.1, median: 0.1, stddev: 0, mad: 0, p90: 0.1, p95: 0.1, p99: 0.1, relative_stddev: 0}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.state_new()
+    set index to 0
+    while index < 210
+        set state to store.state_add_run_limited(state, report, index, "run-" + to_text(index), 400)
+        set index to index + 1
+    end
+    expect length(state.runs) to be 200
+    expect state.runs[0].label to be "run-10"
+    expect state.runs[199].label to be "run-209"
+    set missing to hf.parse_args(["--state-max-runs"])
+    expect text.contains(text.join(missing.errors, "; "), "needs a value") to be yes
+    set not_a_number to hf.parse_args(["--state-max-runs", "many", "cmd"])
+    expect text.contains(text.join(not_a_number.errors, "; "), "needs an integer") to be yes
+    set bad_history to hf.parse_args(["--history-limit=0", "--history", "--state", "x.json"])
+    expect text.contains(text.join(bad_history.errors, "; "), "at least 1") to be yes
+end
