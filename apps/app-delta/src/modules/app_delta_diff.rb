@@ -3,7 +3,7 @@ import app_delta_util
 module app_delta_diff
 
     to dd_new_file()
-        give back {old_path: "", new_path: "", display: "", diff_header: "", is_git: no, is_binary: no, binary_message: "", is_rename: no, rename_from: "", rename_to: "", is_new: no, is_deleted: no, old_mode: "", new_mode: "", similarity: "", status: "modified", crlf: no, hunks: [], pending_hunk: nothing, adds: 0, dels: 0, old_max: 0, new_max: 0, language: nothing, meta: []}
+        give back {old_path: "", new_path: "", display: "", diff_header: "", is_git: no, is_binary: no, is_combined: no, binary_message: "", is_rename: no, rename_from: "", rename_to: "", is_new: no, is_deleted: no, old_mode: "", new_mode: "", similarity: "", status: "modified", crlf: no, hunks: [], pending_hunk: nothing, adds: 0, dels: 0, old_max: 0, new_max: 0, language: nothing, meta: []}
     end
 
     to dd_clean_path(value)
@@ -128,7 +128,7 @@ module app_delta_diff
     end
 
     to dd_empty_hunk(line)
-        give back {old_start: 0, old_count: 0, new_start: 0, new_count: 0, old_line: 0, new_line: 0, section: "", header: app_delta_util.du_text(line), lines: [], ok: no}
+        give back {old_start: 0, old_count: 0, new_start: 0, new_count: 0, old_line: 0, new_line: 0, section: "", header: app_delta_util.du_text(line), lines: [], ok: no, combined: no, prefix_len: 1, parents: []}
     end
 
     to dd_parse_hunk_header(line)
@@ -137,27 +137,51 @@ module app_delta_diff
         if hp_first is nothing then
             give back dd_empty_hunk(line)
         end
-        set hp_after_first to text.slice(hp_line, hp_first + 2, length(hp_line) - hp_first - 2)
-        set hp_second_rel to text.index_of(hp_after_first, "@@")
+        set hp_marker_text to "@@"
+        set hp_marker to 2
+        if text.starts_with(text.slice(hp_line, hp_first, length(hp_line) - hp_first), "@@@") then
+            set hp_marker_text to "@@@"
+            set hp_marker to 3
+        end
+        set hp_after_first to text.slice(hp_line, hp_first + hp_marker, length(hp_line) - hp_first - hp_marker)
+        set hp_second_rel to text.index_of(hp_after_first, hp_marker_text)
         if hp_second_rel is nothing then
             give back dd_empty_hunk(line)
         end
-        set hp_second to hp_first + 2 + hp_second_rel
-        set hp_inner to text.trim(text.slice(hp_line, hp_first + 2, hp_second - hp_first - 2))
+        set hp_second to hp_first + hp_marker + hp_second_rel
+        set hp_inner to text.trim(text.slice(hp_line, hp_first + hp_marker, hp_second - hp_first - hp_marker))
         set hp_old_token to ""
         set hp_new_token to ""
+        set hp_parents to []
         for each hp_part in text.split(hp_inner, " ")
             set hp_clean to text.trim(hp_part)
             if text.starts_with(hp_clean, "-") then
-                set hp_old_token to hp_clean
+                if hp_old_token is "" then
+                    set hp_old_token to hp_clean
+                end
+                set hp_parents to push(hp_parents, dd_parse_range_token(hp_clean))
             else if text.starts_with(hp_clean, "+") then
                 set hp_new_token to hp_clean
             end
         end
         set hp_old to dd_parse_range_token(hp_old_token)
         set hp_new to dd_parse_range_token(hp_new_token)
-        set hp_section to text.trim(text.slice(hp_line, hp_second + 2, length(hp_line) - hp_second - 2))
-        give back {old_start: hp_old.start, old_count: hp_old.count, new_start: hp_new.start, new_count: hp_new.count, old_line: hp_old.start, new_line: hp_new.start, section: hp_section, header: hp_line, lines: [], ok: yes}
+        set hp_section to text.trim(text.slice(hp_line, hp_second + hp_marker, length(hp_line) - hp_second - hp_marker))
+        set hp_combined to no
+        if hp_marker is 3 then
+            set hp_combined to yes
+        end
+        if length(hp_parents) > 1 then
+            set hp_combined to yes
+        end
+        set hp_prefix_len to 1
+        if hp_combined is yes then
+            set hp_prefix_len to length(hp_parents)
+            if hp_prefix_len < 2 then
+                set hp_prefix_len to 2
+            end
+        end
+        give back {old_start: hp_old.start, old_count: hp_old.count, new_start: hp_new.start, new_count: hp_new.count, old_line: hp_old.start, new_line: hp_new.start, section: hp_section, header: hp_line, lines: [], ok: yes, combined: hp_combined, prefix_len: hp_prefix_len, parents: hp_parents}
     end
 
     to dd_finalize_file(file)
@@ -193,6 +217,9 @@ module app_delta_diff
         end
         if ff_file.is_binary is yes and ff_status is "modified" then
             set ff_status to "binary"
+        end
+        if ff_file.is_combined is yes and ff_status is "modified" then
+            set ff_status to "combined"
         end
         set ff_file.status to ff_status
         if ff_status is "renamed" then
@@ -279,11 +306,30 @@ module app_delta_diff
         give back yes
     end
 
+    to dd_combined_kind(prefix)
+        set ck_prefix to app_delta_util.du_text(prefix)
+        if text.contains(ck_prefix, "+") then
+            give back "add"
+        end
+        set ck_at to 0
+        set ck_hyphens to 0
+        while ck_at < length(ck_prefix)
+            if text.slice(ck_prefix, ck_at, 1) is "-" then
+                set ck_hyphens to ck_hyphens + 1
+            end
+            set ck_at to ck_at + 1
+        end
+        if ck_hyphens is length(ck_prefix) then
+            give back "del"
+        end
+        give back "context"
+    end
+
     to dd_parse_diff(content)
         set pd_text to app_delta_util.du_text(content)
         set pd_crlf to text.contains(pd_text, "\r\n")
         set pd_clean to app_delta_util.du_strip_bom(pd_text)
-        set pd_has_marker to text.contains(pd_clean, "diff --git ") or text.contains(pd_clean, "diff --cc ")
+        set pd_has_marker to text.contains(pd_clean, "diff --git ") or text.contains(pd_clean, "diff --cc ") or text.contains(pd_clean, "diff --combined ")
         if pd_has_marker is no then
             set pd_has_marker to text.starts_with(pd_clean, "--- ") or text.starts_with(pd_clean, "@@ ")
             if pd_has_marker is no then
@@ -315,7 +361,7 @@ module app_delta_diff
                     set pd_in_hunk to yes
                 end
             end
-            if text.starts_with(pd_line, "diff --git ") or text.starts_with(pd_line, "diff --cc ") then
+            if text.starts_with(pd_line, "diff --git ") or text.starts_with(pd_line, "diff --cc ") or text.starts_with(pd_line, "diff --combined ") then
                 if pd_current is not nothing then
                     if pd_pending is not nothing then
                         set pd_current.hunks to push(pd_current.hunks, pd_pending)
@@ -325,6 +371,9 @@ module app_delta_diff
                 end
                 set pd_current to dd_new_file()
                 set pd_current.is_git to yes
+                if text.starts_with(pd_line, "diff --cc ") or text.starts_with(pd_line, "diff --combined ") then
+                    set pd_current.is_combined to yes
+                end
                 set pd_current.diff_header to pd_line
                 set pd_paths to dd_parse_git_paths(pd_line)
                 set pd_current.old_path to pd_paths.old
@@ -349,7 +398,7 @@ module app_delta_diff
                 set pd_new_left to 0
             end
             if pd_current is not nothing then
-                if text.starts_with(pd_line, "diff --git ") or text.starts_with(pd_line, "diff --cc ") then
+                if text.starts_with(pd_line, "diff --git ") or text.starts_with(pd_line, "diff --cc ") or text.starts_with(pd_line, "diff --combined ") then
                 else if text.starts_with(pd_line, "--- ") and pd_in_hunk is no then
                     set pd_current.old_path to text.slice(pd_line, 4, length(pd_line) - 4)
                 else if text.starts_with(pd_line, "+++ ") and pd_in_hunk is no then
@@ -397,9 +446,41 @@ module app_delta_diff
                     if text.starts_with(pd_line, "\\") then
                         set pd_pending.lines to push(pd_pending.lines, {kind: "no_newline", sign: "\\", text: pd_line, old_num: nothing, new_num: nothing})
                     else
-                        set pd_mark to text.slice(pd_line, 0, 1)
-                        set pd_body to text.slice(pd_line, 1, length(pd_line) - 1)
-                        if pd_mark is " " then
+                        set pd_prefix_len to 1
+                        if pd_pending.combined is yes then
+                            set pd_prefix_len to pd_pending.prefix_len
+                        end
+                        if length(pd_line) < pd_prefix_len then
+                            set pd_prefix_len to 1
+                        end
+                        set pd_mark to text.slice(pd_line, 0, pd_prefix_len)
+                        set pd_body to text.slice(pd_line, pd_prefix_len, length(pd_line) - pd_prefix_len)
+                        if pd_pending.combined is yes then
+                            set pd_kind to dd_combined_kind(pd_mark)
+                            if pd_kind is "add" then
+                                set pd_pending.lines to push(pd_pending.lines, {kind: "add", sign: pd_mark, text: pd_body, old_num: nothing, new_num: pd_pending.new_line})
+                                set pd_pending.new_line to pd_pending.new_line + 1
+                                if pd_new_left > 0 then
+                                    set pd_new_left to pd_new_left - 1
+                                end
+                            else if pd_kind is "del" then
+                                set pd_pending.lines to push(pd_pending.lines, {kind: "del", sign: pd_mark, text: pd_body, old_num: pd_pending.old_line, new_num: nothing})
+                                set pd_pending.old_line to pd_pending.old_line + 1
+                                if pd_old_left > 0 then
+                                    set pd_old_left to pd_old_left - 1
+                                end
+                            else
+                                set pd_pending.lines to push(pd_pending.lines, {kind: "context", sign: pd_mark, text: pd_body, old_num: pd_pending.old_line, new_num: pd_pending.new_line})
+                                set pd_pending.old_line to pd_pending.old_line + 1
+                                set pd_pending.new_line to pd_pending.new_line + 1
+                                if pd_old_left > 0 then
+                                    set pd_old_left to pd_old_left - 1
+                                end
+                                if pd_new_left > 0 then
+                                    set pd_new_left to pd_new_left - 1
+                                end
+                            end
+                        else if pd_mark is " " then
                             set pd_pending.lines to push(pd_pending.lines, {kind: "context", sign: " ", text: pd_body, old_num: pd_pending.old_line, new_num: pd_pending.new_line})
                             set pd_pending.old_line to pd_pending.old_line + 1
                             set pd_pending.new_line to pd_pending.new_line + 1

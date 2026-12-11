@@ -1,0 +1,210 @@
+// Slice 1 tests for syntax-aware rendering, combined diffs, configurable line
+// numbers, graceful fallback, and bounded-memory streaming.
+
+test "delta slice1: inline and side by side agree on line counts"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    import app_delta_stream
+    set sample to "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,4 +1,5 @@ def greet\n def greet(name):\n-    print(\"hello \" + name)\n+    print(\"hi \" + name)\n+    return True\n # comment\n"
+    set lines to app_delta_util.du_split_lines(sample)
+    set theme to app_delta_util.du_theme_palette("ansi-dark")
+    set uopts to app_delta_cli.dc_default_options()
+    set uopts.mode to "unified"
+    set sopts to app_delta_cli.dc_default_options()
+    set sopts.mode to "side"
+    set sopts.width to 100
+    set ustream to app_delta_stream.ds_stream_lines(lines, uopts, theme, "none")
+    set sstream to app_delta_stream.ds_stream_lines(lines, sopts, theme, "none")
+    expect ustream.report.adds to be 2
+    expect ustream.report.dels to be 1
+    expect ustream.report.contexts to be 2
+    expect sstream.report.adds to be ustream.report.adds
+    expect sstream.report.dels to be ustream.report.dels
+    expect sstream.report.contexts to be ustream.report.contexts
+    expect ustream.report.hunks to be 1
+    expect sstream.report.hunks to be 1
+    set ujoined to text.join(ustream.lines, "\n")
+    set sjoined to text.join(sstream.lines, "\n")
+    expect text.contains(ujoin, "@@ -1,4 +1,5") to be yes
+    expect text.contains(sjoined, "@@ -1,4 +1,5") to be yes
+    expect text.contains(ujoin, "2   -     print(\"hello \" + name)") to be yes
+    expect text.contains(sjoined, "| 2     print(\"hi \" + name)") to be yes
+    expect text.contains(sjoined, "| 3     return True") to be yes
+end
+
+test "delta slice1: combined diff headers and hunk context are preserved"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    import app_delta_stream
+    set sample to "diff --cc app.py\nindex 1111111,2222222..3333333\n--- a/app.py\n+++ b/app.py\n@@@ -1,4 -1,4 +1,4 @@@ def greet\n  shared\n- old from first\n -old from second\n++new in result\n  tail\n"
+    set parsed to app_delta_diff.dd_parse_diff(sample)
+    expect parsed.ok to be yes
+    expect length(parsed.files) to be 1
+    expect parsed.files[0].is_combined to be yes
+    expect parsed.files[0].status to be "combined"
+    set hunk to parsed.files[0].hunks[0]
+    expect hunk.combined to be yes
+    expect hunk.prefix_len to be 2
+    expect text.contains(hunk.header, "@@@ -1,4 -1,4 +1,4 @@@") to be yes
+    expect length(hunk.lines) to be 5
+    expect hunk.lines[0].kind to be "context"
+    expect hunk.lines[1].kind to be "del"
+    expect hunk.lines[1].sign to be "- "
+    expect hunk.lines[3].kind to be "add"
+    expect hunk.lines[3].sign to be "++"
+    set options to app_delta_cli.dc_default_options()
+    set options.mode to "unified"
+    set theme to app_delta_util.du_theme_palette("ansi-dark")
+    set streamed to app_delta_stream.ds_stream_lines(app_delta_util.du_split_lines(sample), options, theme, "none")
+    set joined to text.join(streamed.lines, "\n")
+    expect text.contains(joined, "@@@ -1,4 -1,4 +1,4 @@@") to be yes
+    expect text.contains(joined, "new in result") to be yes
+    expect streamed.report.hunks to be 1
+end
+
+test "delta slice1: rename only and binary patches are summarised, not hunked"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    import app_delta_stream
+    set sample to "diff --git a/logo.png b/logo.png\nnew file mode 100644\nGIT binary patch\nliteral 5\nMcmZ?wbhEHb\n\ndiff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n"
+    set options to app_delta_cli.dc_default_options()
+    set options.mode to "unified"
+    set theme to app_delta_util.du_theme_palette("ansi-dark")
+    set streamed to app_delta_stream.ds_stream_lines(app_delta_util.du_split_lines(sample), options, theme, "none")
+    set joined to text.join(streamed.lines, "\n")
+    expect streamed.report.files to be 2
+    expect streamed.report.hunks to be 0
+    expect text.contains(joined, "binary") to be yes
+    expect text.contains(joined, "GIT binary patch") to be yes
+    expect text.contains(joined, "old.txt -> new.txt") to be yes
+    expect text.contains(joined, "@@") to be no
+end
+
+test "delta slice1: unknown extensions fall back to plain styling with numbers"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    import app_delta_stream
+    set sample to "diff --git a/notes.unknown b/notes.unknown\n--- a/notes.unknown\n+++ b/notes.unknown\n@@ -1,2 +1,2 @@\n keep\n-old value\n+new value\n"
+    set parsed to app_delta_diff.dd_parse_diff(sample)
+    expect parsed.files[0].language.name to be "Plain Text"
+    set options to app_delta_cli.dc_default_options()
+    set options.mode to "unified"
+    set options.color to "never"
+    set theme to app_delta_util.du_theme_palette("ansi-dark")
+    set lines to app_delta_render.dr_unified_lines(parsed.files, options, theme, "none")
+    set joined to text.join(lines, "\n")
+    expect text.contains(joined, "1 1   keep") to be yes
+    expect text.contains(joined, "2   - old value") to be yes
+    expect text.contains(joined, "  2 + new value") to be yes
+    expect text.contains(joined, "\u001b[") to be no
+    set hidden to app_delta_cli.dc_default_options()
+    set hidden.mode to "unified"
+    set hidden.line_numbers to "none"
+    set hidden_lines to app_delta_render.dr_unified_lines(parsed.files, hidden, theme, "none")
+    set hidden_joined to text.join(hidden_lines, "\n")
+    expect text.contains(hidden_joined, "1 1   keep") to be no
+    expect text.contains(hidden_joined, "- old value") to be yes
+    expect text.contains(hidden_joined, "2") to be no
+end
+
+test "delta slice1: line number modes and stream flags parse cleanly"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    import app_delta_stream
+    set both to app_delta_cli.dc_parse_args(["--line-numbers", "both", "x.diff"])
+    expect both.line_numbers to be "both"
+    expect both.paths to be ["x.diff"]
+    set none to app_delta_cli.dc_parse_args(["--no-line-numbers", "x.diff"])
+    expect none.line_numbers to be "none"
+    set old to app_delta_cli.dc_parse_args(["--line-numbers=old", "x.diff"])
+    expect old.line_numbers to be "old"
+    set streamed to app_delta_cli.dc_parse_args(["--stream=always", "--no-stream", "x.diff"])
+    expect streamed.stream to be "never"
+    set bad to app_delta_cli.dc_parse_args(["--line-numbers=bogus", "--stream=bogus"])
+    expect length(bad.errors) to be 2
+end
+
+test "delta slice1: multi-megabyte stream keeps a bounded change buffer"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    import app_delta_stream
+    set padding to ""
+    set index to 0
+    while index < 160
+        set padding to padding + "x"
+        set index to index + 1
+    end
+    set options to app_delta_cli.dc_default_options()
+    set options.mode to "unified"
+    set options.line_numbers to "none"
+    set theme to app_delta_util.du_theme_palette("ansi-dark")
+    set state to app_delta_stream.ds_new(options, theme, "none")
+    set header to app_delta_stream.ds_feed(state, "diff --git a/big.txt b/big.txt")
+    set state to header.state
+    set header2 to app_delta_stream.ds_feed(state, "--- a/big.txt")
+    set state to header2.state
+    set header3 to app_delta_stream.ds_feed(state, "+++ b/big.txt")
+    set state to header3.state
+    set hstart to app_delta_stream.ds_feed(state, "@@ -0,0 +1,12000 @@")
+    set state to hstart.state
+    set emitted to 0
+    set index to 0
+    while index < 12000
+        set feed to app_delta_stream.ds_feed(state, "+" + padding)
+        set state to feed.state
+        set emitted to emitted + length(feed.lines)
+        set index to index + 1
+    end
+    set done to app_delta_stream.ds_finish(state)
+    set state to done.state
+    set emitted to emitted + length(done.lines)
+    set report to app_delta_stream.ds_report(state)
+    expect report.hunks to be 1
+    expect report.adds to be 12000
+    expect report.dels to be 0
+    expect report.bytes > 2000000 to be yes
+    expect report.max_buffered < 12000 to be yes
+    expect report.max_buffered <= 512 to be yes
+    expect emitted > 12000 to be yes
+end
+
+test "delta slice1: streaming CLI renders a path and rejects oversized input"
+    import app_delta_util
+    import app_delta_diff
+    import app_delta_render
+    import app_delta_cli
+    import app_delta_stream
+    set path to "tests/.delta_stream_sample.diff"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-return True\n+return False\n")
+    set options to app_delta_cli.dc_default_options()
+    set options.mode to "unified"
+    set options.color to "never"
+    set lines to files.lines(path)
+    set result to app_delta_cli.dc_stream_process(lines, options, {term: "dumb", colorterm: "", colorfgbg: "", bat_theme: "", delta_theme: "", no_color: "", force_color: "", columns: "", home: ""}, no)
+    expect result.ok to be yes
+    expect result.report.hunks to be 1
+    expect text.contains(result.output, "return False") to be yes
+    expect text.contains(result.output, "@@ -1 +1 @@") to be yes
+    set limited to app_delta_cli.dc_default_options()
+    set limited.mode to "unified"
+    set limited.max_bytes to 5
+    set limited_result to app_delta_cli.dc_stream_process(lines, limited, {term: "dumb", colorterm: "", colorfgbg: "", bat_theme: "", delta_theme: "", no_color: "", force_color: "", columns: "", home: ""}, no)
+    expect limited_result.ok to be no
+    expect text.contains(limited_result.message, "byte limit") to be yes
+    files.delete(path)
+end

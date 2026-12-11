@@ -1,11 +1,12 @@
 import app_delta_util
 import app_delta_diff
 import app_delta_render
+import app_delta_stream
 
 module AppDeltaCli
 
     to dc_default_options()
-        give back {help: no, version: no, list_themes: no, raw: no, mode: "auto", width: 100, width_explicit: no, theme: "auto", color: "auto", paging: "auto", rows: 24, tabs: 4, highlight: yes, file_index: 0, hunk_index: 0, paths: [], tty: "auto", max_bytes: 67108864, errors: []}
+        give back {help: no, version: no, list_themes: no, raw: no, mode: "auto", width: 100, width_explicit: no, theme: "auto", color: "auto", paging: "auto", rows: 24, tabs: 4, highlight: yes, line_numbers: "both", stream: "auto", file_index: 0, hunk_index: 0, paths: [], tty: "auto", max_bytes: 67108864, errors: []}
     end
 
     to dc_set_mode(options, value)
@@ -234,6 +235,38 @@ module AppDeltaCli
             else if text.starts_with(pa_argument, "--paging=") then
                 set pa_options.paging to text.lowercase(text.slice(pa_argument, 9, length(pa_argument) - 9))
                 set pa_index to pa_index + 1
+            else if pa_argument is "--no-line-numbers" or pa_argument is "--no-numbers" then
+                set pa_options.line_numbers to "none"
+                set pa_index to pa_index + 1
+            else if pa_argument is "--line-numbers" or pa_argument is "--numbers" then
+                if pa_index + 1 < length(arguments) then
+                    set pn_mode to text.lowercase(text.trim(app_delta_util.du_text(arguments[pa_index + 1])))
+                    if pn_mode is "both" or pn_mode is "all" or pn_mode is "old" or pn_mode is "new" or pn_mode is "none" or pn_mode is "off" then
+                        set pa_options.line_numbers to pn_mode
+                        set pa_index to pa_index + 2
+                    else
+                        set pa_options.line_numbers to "both"
+                        set pa_index to pa_index + 1
+                    end
+                else
+                    set pa_options.line_numbers to "both"
+                    set pa_index to pa_index + 1
+                end
+            else if text.starts_with(pa_argument, "--line-numbers=") then
+                set pa_options.line_numbers to text.lowercase(text.slice(pa_argument, 15, length(pa_argument) - 15))
+                set pa_index to pa_index + 1
+            else if text.starts_with(pa_argument, "--numbers=") then
+                set pa_options.line_numbers to text.lowercase(text.slice(pa_argument, 10, length(pa_argument) - 10))
+                set pa_index to pa_index + 1
+            else if pa_argument is "--stream" then
+                set pa_options.stream to "always"
+                set pa_index to pa_index + 1
+            else if pa_argument is "--no-stream" then
+                set pa_options.stream to "never"
+                set pa_index to pa_index + 1
+            else if text.starts_with(pa_argument, "--stream=") then
+                set pa_options.stream to text.lowercase(text.slice(pa_argument, 9, length(pa_argument) - 9))
+                set pa_index to pa_index + 1
             else if pa_argument is "--max-bytes" then
                 if pa_index + 1 >= length(arguments) then
                     set pa_options.errors to push(pa_options.errors, "--max-bytes needs a number")
@@ -275,6 +308,12 @@ module AppDeltaCli
         if pa_options.paging is not "auto" and pa_options.paging is not "always" and pa_options.paging is not "never" then
             set pa_options.errors to push(pa_options.errors, "invalid paging mode: " + app_delta_util.du_sanitize(pa_options.paging))
         end
+        if pa_options.line_numbers is not "both" and pa_options.line_numbers is not "old" and pa_options.line_numbers is not "new" and pa_options.line_numbers is not "none" and pa_options.line_numbers is not "all" and pa_options.line_numbers is not "off" then
+            set pa_options.errors to push(pa_options.errors, "invalid line-number mode: " + app_delta_util.du_sanitize(pa_options.line_numbers))
+        end
+        if pa_options.stream is not "auto" and pa_options.stream is not "always" and pa_options.stream is not "never" then
+            set pa_options.errors to push(pa_options.errors, "invalid stream mode: " + app_delta_util.du_sanitize(pa_options.stream))
+        end
         if pa_options.theme is not nothing and text.lowercase(text.trim(app_delta_util.du_text(pa_options.theme))) is not "auto" then
             if app_delta_util.du_known_theme(text.lowercase(text.trim(app_delta_util.du_text(pa_options.theme)))) is no then
                 set pa_options.errors to push(pa_options.errors, "unknown theme: " + app_delta_util.du_sanitize(app_delta_util.du_text(pa_options.theme)))
@@ -284,7 +323,7 @@ module AppDeltaCli
     end
 
     to dc_help_text()
-        give back "app-delta" + " " + "1.0.0" + " - side-by-side git diff pager with syntax highlighting\n\nUsage:\n  git diff | rb run src/app-delta.rb [options]\n  rb run src/app-delta.rb [options] DIFF_FILE\n\nOptions:\n  -s, --side-by-side          render two columns (default on a wide terminal)\n  -u, --unified               render a single unified column\n      --mode LAYOUT           auto, side or unified\n      --width N               total output width (default 100 or COLUMNS)\n      --theme NAME            auto (default), ansi-dark, ansi-light, monokai,\n                              dracula, solarized-dark, solarized-light, github,\n                              github-light\n      --color[=MODE]          auto, always, never, 16, 256 or truecolor\n      --paging[=MODE]         auto, always or never\n      --rows N                viewer rows per page (default 24)\n      --tabs N                expand tabs to N columns (default 4, max 16)\n      --raw                   print the input diff byte-for-byte for piping\n      --no-highlight          disable syntax highlighting\n      --file N                start at file N (1-based, interactive viewer)\n      --hunk N                start at hunk N (1-based, interactive viewer)\n      --max-bytes N           refuse inputs larger than N bytes\n      --tty, --no-tty         override terminal detection\n      --list-themes           print supported themes\n  -h, --help                  show this help\n  -V, --version               show the version\n\nKeys in the interactive viewer:\n  j/n/]   next hunk        k/p/[   previous hunk\n  f       next file        b       previous file\n  g/G     first/last hunk  space   next page\n  q       quit (blank line or EOF also quits)\n\nRaw mode writes the input byte-for-byte, preserves CRLF and trailing newlines,\nand adds no ANSI escapes of its own; escape sequences already present in the\ninput are preserved. When stdout is not a terminal the app prints plain unified\noutput unless a layout is explicitly requested. See README.md and\ndocs/ledger/app-delta.md."
+        give back "app-delta" + " " + "1.0.0" + " - side-by-side git diff pager with syntax highlighting\n\nUsage:\n  git diff | rb run src/app-delta.rb [options]\n  rb run src/app-delta.rb [options] DIFF_FILE\n\nOptions:\n  -s, --side-by-side          render two columns (default on a wide terminal)\n  -u, --unified               render a single unified column\n      --mode LAYOUT           auto, side or unified\n      --width N               total output width (default 100 or COLUMNS)\n      --theme NAME            auto (default), ansi-dark, ansi-light, monokai,\n                              dracula, solarized-dark, solarized-light, github,\n                              github-light\n      --color[=MODE]          auto, always, never, 16, 256 or truecolor\n      --paging[=MODE]         auto, always or never\n      --rows N                viewer rows per page (default 24)\n      --tabs N                expand tabs to N columns (default 4, max 16)\n      --raw                   print the input diff byte-for-byte for piping\n      --no-highlight          disable syntax highlighting\n      --line-numbers[=MODE]   both (default), old, new or none\n      --no-line-numbers       hide both line-number gutters\n      --stream[=MODE]         auto, always or never; bounded diff streaming\n      --file N                start at file N (1-based, interactive viewer)\n      --hunk N                start at hunk N (1-based, interactive viewer)\n      --max-bytes N           refuse inputs larger than N bytes\n      --tty, --no-tty         override terminal detection\n      --list-themes           print supported themes\n  -h, --help                  show this help\n  -V, --version               show the version\n\nKeys in the interactive viewer:\n  j/n/]   next hunk        k/p/[   previous hunk\n  f       next file        b       previous file\n  g/G     first/last hunk  space   next page\n  q       quit (blank line or EOF also quits)\n\nRaw mode writes the input byte-for-byte, preserves CRLF and trailing newlines,\nand adds no ANSI escapes of its own; escape sequences already present in the\ninput are preserved. When stdout is not a terminal the app prints plain unified\noutput unless a layout is explicitly requested. See README.md and\ndocs/ledger/app-delta.md."
     end
 
     to dc_load_input(file_path, options)
@@ -352,6 +391,103 @@ module AppDeltaCli
         give back {ok: yes, output: pr_output, files: pr_parsed.files, status: 0, message: "", profile: pr_profile, theme: pr_theme, mode: pr_mode, width: pr_options.width, crlf: pr_parsed.crlf}
     end
 
+    to dc_stream_process(lines, options, env, tty)
+        set sp_options to dc_apply_env_width(options, env)
+        set sp_profile to app_delta_util.du_color_profile(sp_options.color, env, tty)
+        set sp_theme_name to app_delta_util.du_resolve_theme(sp_options.theme, env)
+        set sp_theme to app_delta_util.du_theme_palette(sp_theme_name)
+        set sp_mode to dc_resolve_mode(sp_options, tty)
+        set sp_options.mode to sp_mode
+        set sp_state to app_delta_stream.ds_new(sp_options, sp_theme, sp_profile)
+        set sp_lines to []
+        for each sp_line in lines
+            set sp_feed to app_delta_stream.ds_feed(sp_state, sp_line)
+            set sp_state to sp_feed.state
+            for each sp_text in sp_feed.lines
+                append("sp_lines", sp_text)
+            end
+            if sp_options.max_bytes > 0 and sp_state.bytes > sp_options.max_bytes then
+                give back {ok: no, output: "", lines: sp_lines, state: sp_state, report: app_delta_stream.ds_report(sp_state), status: 1, message: "input is above the " + to_text(sp_options.max_bytes) + " byte limit", profile: sp_profile, theme: sp_theme, mode: sp_mode, width: sp_options.width}
+            end
+        end
+        set sp_finish to app_delta_stream.ds_finish(sp_state)
+        set sp_state to sp_finish.state
+        for each sp_tail in sp_finish.lines
+            append("sp_lines", sp_tail)
+        end
+        set sp_output to ""
+        if length(sp_lines) > 0 then
+            set sp_output to text.join(sp_lines, "\n") + "\n"
+        end
+        give back {ok: yes, output: sp_output, lines: sp_lines, state: sp_state, report: app_delta_stream.ds_report(sp_state), status: 0, message: "", profile: sp_profile, theme: sp_theme, mode: sp_mode, width: sp_options.width}
+    end
+
+    to dc_stream_print(lines)
+        for each sp_line in lines
+            print(sp_line + "\n")
+        end
+        give back nothing
+    end
+
+    to dc_stream_run(paths, options, env, tty)
+        set sr_options to dc_apply_env_width(options, env)
+        set sr_profile to app_delta_util.du_color_profile(sr_options.color, env, tty)
+        set sr_theme_name to app_delta_util.du_resolve_theme(sr_options.theme, env)
+        set sr_theme to app_delta_util.du_theme_palette(sr_theme_name)
+        set sr_mode to dc_resolve_mode(sr_options, tty)
+        set sr_options.mode to sr_mode
+        set sr_state to app_delta_stream.ds_new(sr_options, sr_theme, sr_profile)
+        for each sr_path in paths
+            if sr_path is not "-" and files.exists(sr_path) is no then
+                give back {ok: no, status: 1, message: "no such file: " + app_delta_util.du_sanitize(sr_path), report: app_delta_stream.ds_report(sr_state)}
+            end
+            set sr_lines to []
+            if sr_path is "-" then
+                set sr_blank_run to 0
+                set sr_done to no
+                while sr_done is no
+                    set sr_raw to ""
+                    set sr_read_ok to yes
+                    try
+                        set sr_raw to input()
+                    catch error
+                        set sr_read_ok to no
+                    end
+                    if sr_read_ok is no then
+                        set sr_done to yes
+                    else if sr_raw is "" then
+                        set sr_blank_run to sr_blank_run + 1
+                        if sr_blank_run >= 4096 then
+                            set sr_done to yes
+                        end
+                    else
+                        set sr_flush to 0
+                        while sr_flush < sr_blank_run
+                            append("sr_lines", "")
+                            set sr_flush to sr_flush + 1
+                        end
+                        set sr_blank_run to 0
+                        append("sr_lines", sr_raw)
+                    end
+                end
+            else
+                set sr_lines to files.lines(sr_path)
+            end
+            for each sr_line in sr_lines
+                set sr_feed to app_delta_stream.ds_feed(sr_state, sr_line)
+                set sr_state to sr_feed.state
+                dc_stream_print(sr_feed.lines)
+                if sr_options.max_bytes > 0 and sr_state.bytes > sr_options.max_bytes then
+                    give back {ok: no, status: 1, message: "input " + app_delta_util.du_sanitize(sr_path) + " is above the " + to_text(sr_options.max_bytes) + " byte limit", report: app_delta_stream.ds_report(sr_state)}
+                end
+            end
+        end
+        set sr_finish to app_delta_stream.ds_finish(sr_state)
+        set sr_state to sr_finish.state
+        dc_stream_print(sr_finish.lines)
+        give back {ok: yes, status: 0, message: "", report: app_delta_stream.ds_report(sr_state)}
+    end
+
     to dc_main(arguments)
         set mn_env to app_delta_util.du_env()
         set mn_options to dc_parse_args(arguments)
@@ -380,6 +516,22 @@ module AppDeltaCli
         set mn_paths to mn_options.paths
         if length(mn_paths) is 0 then
             set mn_paths to ["-"]
+        end
+        if mn_options.raw is no then
+            set mn_stream_run to no
+            if mn_options.stream is "always" then
+                set mn_stream_run to yes
+            else if mn_options.stream is "auto" and length(mn_paths) is 1 and mn_paths[0] is "-" then
+                set mn_stream_run to yes
+            end
+            if mn_stream_run is yes then
+                set mn_streamed to dc_stream_run(mn_paths, mn_options, mn_env, mn_tty)
+                if mn_streamed.ok is no then
+                    console.error("Error: " + app_delta_util.du_sanitize(mn_streamed.message))
+                    give back {ok: no, status: 1, message: mn_streamed.message}
+                end
+                give back {ok: yes, status: 0, message: ""}
+            end
         end
         set mn_content to ""
         set mn_had_error to no

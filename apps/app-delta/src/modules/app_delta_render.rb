@@ -131,6 +131,47 @@ module app_delta_render
         give back app_delta_util.du_pad_left(to_text(number), width)
     end
 
+    to dr_line_number_mode(options)
+        set nm_mode to text.lowercase(text.trim(app_delta_util.du_text(options.line_numbers)))
+        if nm_mode is "none" or nm_mode is "off" or nm_mode is "no" then
+            give back "none"
+        end
+        if nm_mode is "old" or nm_mode is "left" then
+            give back "old"
+        end
+        if nm_mode is "new" or nm_mode is "right" then
+            give back "new"
+        end
+        give back "both"
+    end
+
+    to dr_show_old_number(options)
+        set so_mode to dr_line_number_mode(options)
+        if so_mode is "none" or so_mode is "new" then
+            give back no
+        end
+        give back yes
+    end
+
+    to dr_show_new_number(options)
+        set sn_mode to dr_line_number_mode(options)
+        if sn_mode is "none" or sn_mode is "old" then
+            give back no
+        end
+        give back yes
+    end
+
+    to dr_gutter_width(options, old_width, new_width)
+        set gw_width to 2
+        if dr_show_old_number(options) is yes then
+            set gw_width to gw_width + old_width + 1
+        end
+        if dr_show_new_number(options) is yes then
+            set gw_width to gw_width + new_width + 1
+        end
+        give back gw_width
+    end
+
     to dr_hunk_header(hunk, theme, profile, width)
         set hh_text to hunk.header
         if width > 0 then
@@ -185,11 +226,16 @@ module app_delta_render
     end
 
     to dr_unified_line(line, language, state, span, old_width, new_width, options, theme, profile)
-        set ul_old to dr_label(line.old_num, old_width)
-        set ul_new to dr_label(line.new_num, new_width)
+        set ul_prefix to ""
+        if dr_show_old_number(options) is yes then
+            set ul_prefix to ul_prefix + dr_label(line.old_num, old_width) + " "
+        end
+        if dr_show_new_number(options) is yes then
+            set ul_prefix to ul_prefix + dr_label(line.new_num, new_width) + " "
+        end
         set ul_content_width to 0
         if options.width > 0 then
-            set ul_content_width to options.width - old_width - new_width - 4
+            set ul_content_width to options.width - dr_gutter_width(options, old_width, new_width)
             if ul_content_width < 1 then
                 set ul_content_width to 1
             end
@@ -204,7 +250,7 @@ module app_delta_render
             set ul_sign_style to "muted"
         end
         set ul_sign to dr_style(line.sign, ul_sign_style, theme, profile)
-        give back {line: ul_old + " " + ul_new + " " + ul_sign + " " + ul_content.rendered, state: ul_content.state}
+        give back {line: ul_prefix + ul_sign + " " + ul_content.rendered, state: ul_content.state}
     end
 
     to dr_change_pair_spans(left_text, right_text, options)
@@ -287,7 +333,7 @@ module app_delta_render
                                 set uf_state to uf_rendered.state
                             end
                         else if uf_line.kind is "no_newline" then
-                            set uf_note_indent to uf_old_width + uf_new_width + 4
+                            set uf_note_indent to dr_gutter_width(options, uf_old_width, uf_new_width)
                             set uf_note_text to app_delta_util.du_sanitize(uf_line.text)
                             if options.width > 0 then
                                 set uf_note_width to options.width - uf_note_indent
@@ -355,8 +401,16 @@ module app_delta_render
         if sp_right_pad < 0 then
             set sp_right_pad to 0
         end
-        set sp_left_cell to dr_label(sp_left_num, old_width) + " " + sp_left_rendered + app_delta_util.du_repeat_space(sp_left_pad)
-        set sp_right_cell to dr_label(sp_right_num, new_width) + " " + sp_right_rendered + app_delta_util.du_repeat_space(sp_right_pad)
+        set sp_left_prefix to ""
+        if dr_show_old_number(options) is yes then
+            set sp_left_prefix to dr_label(sp_left_num, old_width) + " "
+        end
+        set sp_right_prefix to ""
+        if dr_show_new_number(options) is yes then
+            set sp_right_prefix to dr_label(sp_right_num, new_width) + " "
+        end
+        set sp_left_cell to sp_left_prefix + sp_left_rendered + app_delta_util.du_repeat_space(sp_left_pad)
+        set sp_right_cell to sp_right_prefix + sp_right_rendered + app_delta_util.du_repeat_space(sp_right_pad)
         give back {line: sp_left_cell + " | " + sp_right_cell, left_state: sp_left_state, right_state: sp_right_state}
     end
 

@@ -1,0 +1,602 @@
+// Incremental unified-diff renderer.  Each call to ds_feed consumes one diff
+// line and emits only the rows that are ready, so callers never need the whole
+// patch in memory.  Contiguous change blocks are capped at DS_BLOCK_LIMIT rows.
+
+import app_delta_util
+import app_delta_diff
+import app_delta_render
+
+module app_delta_stream
+
+    constant DS_BLOCK_LIMIT to 512
+    constant DS_STRIP_LIMIT to 4096
+
+    to ds_strip_cr(value)
+        set sc_text to app_delta_util.du_text(value)
+        if text.ends_with(sc_text, "\r") then
+            give back text.slice(sc_text, 0, length(sc_text) - 1)
+        end
+        give back sc_text
+    end
+
+    to ds_new(options, theme, profile)
+        set dn_mode to "unified"
+        if options.mode is "side" then
+            set dn_mode to "side"
+        end
+        give back {options: options, theme: theme, profile: profile, mode: dn_mode, render_mode: dn_mode, file: nothing, hunk: nothing, phase: "idle", block: [], highlight: app_delta_util.du_initial_highlight_state(), left_state: app_delta_util.du_initial_highlight_state(), right_state: app_delta_util.du_initial_highlight_state(), bytes: 0, lines: 0, files: 0, hunks: 0, adds: 0, dels: 0, contexts: 0, file_adds: 0, file_dels: 0, max_buffered: 0, header_emitted: no, done: no, old_width: 1, new_width: 1, column: 0}
+    end
+
+    to ds_start_file(state, line)
+        set sf_line to app_delta_util.du_text(line)
+        set state.file to app_delta_diff.dd_new_file()
+        set state.file_adds to 0
+        set state.file_dels to 0
+        set state.header_emitted to no
+        set state.block to []
+        set state.hunk to nothing
+        set state.highlight to app_delta_util.du_initial_highlight_state()
+        set state.left_state to app_delta_util.du_initial_highlight_state()
+        set state.right_state to app_delta_util.du_initial_highlight_state()
+        set state.phase to "header"
+        if text.starts_with(sf_line, "diff --git ") or text.starts_with(sf_line, "diff --cc ") or text.starts_with(sf_line, "diff --combined ") then
+            set state.file.is_git to yes
+            if text.starts_with(sf_line, "diff --cc ") or text.starts_with(sf_line, "diff --combined ") then
+                set state.file.is_combined to yes
+            end
+            set state.file.diff_header to sf_line
+            set sf_paths to app_delta_diff.dd_parse_git_paths(sf_line)
+            set state.file.old_path to sf_paths.old
+            set state.file.new_path to sf_paths.new
+        else if text.starts_with(sf_line, "--- ") then
+            set state.file.old_path to text.slice(sf_line, 4, length(sf_line) - 4)
+        end
+        give back state
+    end
+
+    to ds_prepare_file(state)
+        if state.file is nothing then
+            give back state
+        end
+        set state.file to app_delta_diff.dd_finalize_file(state.file)
+        set state.file.adds to state.file_adds
+        set state.file.dels to state.file_dels
+        set state.file.pending_hunk to nothing
+        give back state
+    end
+
+    to ds_emit_header(state, out)
+        if state.file is nothing or state.header_emitted is yes then
+            give back state
+        end
+        set state to ds_prepare_file(state)
+        set eh_file to state.file
+        set eh_path to app_delta_util.du_sanitize(eh_file.display)
+        if eh_path is "" then
+            set eh_path to "(unknown file)"
+        end
+        set eh_title to "=== " + eh_path + " ==="
+        if state.options.width > 0 then
+            set eh_title to app_delta_util.du_fit_text(eh_title, state.options.width)
+        end
+        append("out", app_delta_render.dr_style(eh_title, "accent", state.theme, state.profile))
+        set eh_meta to app_delta_util.du_sanitize(eh_file.status)
+        if eh_file.is_rename is yes and eh_file.rename_from is not "" and eh_file.rename_to is not "" then
+            set eh_meta to eh_meta + " | renamed from " + app_delta_util.du_sanitize(eh_file.rename_from) + " to " + app_delta_util.du_sanitize(eh_file.rename_to)
+        end
+        if eh_file.similarity is not "" then
+            set eh_meta to eh_meta + " | similarity " + app_delta_util.du_sanitize(eh_file.similarity)
+        end
+        if eh_file.is_binary is yes then
+            set eh_meta to eh_meta + " | binary"
+        end
+        if eh_file.is_combined is yes then
+            set eh_meta to eh_meta + " | combined"
+        end
+        if eh_file.language is not nothing then
+            set eh_meta to eh_meta + " | " + app_delta_util.du_sanitize(eh_file.language.name)
+        end
+        if state.options.width > 0 then
+            set eh_meta to app_delta_util.du_fit_text(eh_meta, state.options.width)
+        end
+        append("out", app_delta_render.dr_style(eh_meta, "muted", state.theme, state.profile))
+        set state.header_emitted to yes
+        if eh_file.is_binary is yes and length(eh_file.hunks) is 0 then
+            for each eh_binary in app_delta_render.dr_binary_lines(eh_file, state.theme, state.profile, state.options.width)
+                append("out", eh_binary)
+            end
+        end
+        give back state
+    end
+
+    to ds_begin_hunk(state, line, out)
+        set state to ds_emit_header(state, out)
+        set bh_hunk to app_delta_diff.dd_parse_hunk_header(line)
+        if bh_hunk.ok is no then
+            give back state
+        end
+        if state.file.is_combined is yes then
+            set bh_hunk.combined to yes
+        end
+        append("out", app_delta_render.dr_hunk_header(bh_hunk, state.theme, state.profile, state.options.width))
+        set bh_old_end to bh_hunk.old_start + bh_hunk.old_count - 1
+        if bh_old_end < bh_hunk.old_start then
+            set bh_old_end to bh_hunk.old_start
+        end
+        set bh_new_end to bh_hunk.new_start + bh_hunk.new_count - 1
+        if bh_new_end < bh_hunk.new_start then
+            set bh_new_end to bh_hunk.new_start
+        end
+        set state.old_width to app_delta_render.dr_number_width(bh_old_end)
+        set state.new_width to app_delta_render.dr_number_width(bh_new_end)
+        set state.column to app_delta_render.dr_side_column(state.options.width, state.old_width, state.new_width)
+        set state.render_mode to state.mode
+        if bh_hunk.combined is yes then
+            set state.render_mode to "unified"
+        end
+        if state.render_mode is "side" and state.column < 8 then
+            set state.render_mode to "unified"
+        end
+        set state.hunk to bh_hunk
+        set state.phase to "hunk"
+        set state.block to []
+        give back state
+    end
+
+    to ds_kind_for(line, hunk)
+        set kf_prefix_len to 1
+        if hunk.combined is yes then
+            set kf_prefix_len to hunk.prefix_len
+        end
+        if length(line) < kf_prefix_len then
+            set kf_prefix_len to 1
+        end
+        set kf_mark to text.slice(line, 0, kf_prefix_len)
+        if hunk.combined is yes then
+            give back {kind: app_delta_diff.dd_combined_kind(kf_mark), mark: kf_mark, body: text.slice(line, kf_prefix_len, length(line) - kf_prefix_len)}
+        end
+        if kf_mark is " " then
+            give back {kind: "context", mark: kf_mark, body: text.slice(line, 1, length(line) - 1)}
+        end
+        if kf_mark is "-" then
+            give back {kind: "del", mark: kf_mark, body: text.slice(line, 1, length(line) - 1)}
+        end
+        give back {kind: "add", mark: kf_mark, body: text.slice(line, 1, length(line) - 1)}
+    end
+
+    to ds_hunk_line(state, line)
+        set hl_hunk to state.hunk
+        set hl_info to ds_kind_for(line, hl_hunk)
+        set hl_old to nothing
+        set hl_new to nothing
+        if hl_info.kind is "context" then
+            set hl_old to hl_hunk.old_line
+            set hl_new to hl_hunk.new_line
+            set hl_hunk.old_line to hl_hunk.old_line + 1
+            set hl_hunk.new_line to hl_hunk.new_line + 1
+            set state.contexts to state.contexts + 1
+        else if hl_info.kind is "del" then
+            set hl_old to hl_hunk.old_line
+            set hl_hunk.old_line to hl_hunk.old_line + 1
+            set state.dels to state.dels + 1
+            set state.file_dels to state.file_dels + 1
+        else
+            set hl_new to hl_hunk.new_line
+            set hl_hunk.new_line to hl_hunk.new_line + 1
+            set state.adds to state.adds + 1
+            set state.file_adds to state.file_adds + 1
+        end
+        set hl_record to {kind: hl_info.kind, sign: hl_info.mark, text: hl_info.body, old_num: hl_old, new_num: hl_new}
+        set state.hunk to hl_hunk
+        if hl_info.kind is "context" then
+            give back ds_flush_then_context(state, hl_record)
+        end
+        set state.block to push(state.block, hl_record)
+        if length(state.block) > state.max_buffered then
+            set state.max_buffered to length(state.block)
+        end
+        if length(state.block) >= DS_BLOCK_LIMIT then
+            give back ds_flush_block(state)
+        end
+        give back state
+    end
+
+    to ds_flush_then_context(state, line)
+        set fc_state to ds_flush_block(state)
+        set fc_out to fc_state.pending_out
+        if fc_state.render_mode is "side" then
+            set fc_render to app_delta_render.dr_side_pair(line, line, nothing, nothing, fc_state.file, fc_state.column, fc_state.old_width, fc_state.new_width, fc_state.left_state, fc_state.right_state, fc_state.options, fc_state.theme, fc_state.profile)
+            append("fc_out", fc_render.line)
+            set fc_state.left_state to fc_render.left_state
+            set fc_state.right_state to fc_render.right_state
+        else
+            set fc_render to app_delta_render.dr_unified_line(line, fc_state.file.language, fc_state.highlight, nothing, fc_state.old_width, fc_state.new_width, fc_state.options, fc_state.theme, fc_state.profile)
+            append("fc_out", fc_render.line)
+            set fc_state.highlight to fc_render.state
+        end
+        set fc_state.pending_out to fc_out
+        give back fc_state
+    end
+
+    to ds_flush_block(state)
+        if length(state.block) is 0 then
+            set state.pending_out to []
+            give back state
+        end
+        set fb_out to []
+        set fb_block to state.block
+        set state.block to []
+        if state.render_mode is "side" then
+            set fb_dels to []
+            set fb_adds to []
+            for each fb_item in fb_block
+                if fb_item.kind is "del" then
+                    append("fb_dels", fb_item)
+                else
+                    append("fb_adds", fb_item)
+                end
+            end
+            set fb_rows to app_delta_util.du_max(length(fb_dels), length(fb_adds))
+            set fb_at to 0
+            while fb_at < fb_rows
+                set fb_left to nothing
+                set fb_right to nothing
+                if fb_at < length(fb_dels) then
+                    set fb_left to fb_dels[fb_at]
+                end
+                if fb_at < length(fb_adds) then
+                    set fb_right to fb_adds[fb_at]
+                end
+                set fb_left_span to nothing
+                set fb_right_span to nothing
+                if fb_left is not nothing and fb_right is not nothing then
+                    set fb_spans to app_delta_render.dr_change_pair_spans(fb_left.text, fb_right.text, state.options)
+                    if fb_spans is not nothing then
+                        set fb_left_span to fb_spans.old
+                        set fb_right_span to fb_spans.new
+                    end
+                end
+                set fb_render to app_delta_render.dr_side_pair(fb_left, fb_right, fb_left_span, fb_right_span, state.file, state.column, state.old_width, state.new_width, state.left_state, state.right_state, state.options, state.theme, state.profile)
+                append("fb_out", fb_render.line)
+                set state.left_state to fb_render.left_state
+                set state.right_state to fb_render.right_state
+                set fb_at to fb_at + 1
+            end
+        else
+            set fb_dels to []
+            set fb_adds to []
+            for each fb_item in fb_block
+                if fb_item.kind is "del" then
+                    append("fb_dels", fb_item)
+                else
+                    append("fb_adds", fb_item)
+                end
+            end
+            set fb_old_spans to []
+            set fb_new_spans to []
+            set fb_pairs to app_delta_util.du_min(length(fb_dels), length(fb_adds))
+            set fb_at to 0
+            while fb_at < fb_pairs
+                set fb_spans to app_delta_render.dr_change_pair_spans(fb_dels[fb_at].text, fb_adds[fb_at].text, state.options)
+                if fb_spans is nothing then
+                    append("fb_old_spans", nothing)
+                    append("fb_new_spans", nothing)
+                else
+                    append("fb_old_spans", fb_spans.old)
+                    append("fb_new_spans", fb_spans.new)
+                end
+                set fb_at to fb_at + 1
+            end
+            while length(fb_old_spans) < length(fb_dels)
+                append("fb_old_spans", nothing)
+            end
+            while length(fb_new_spans) < length(fb_adds)
+                append("fb_new_spans", nothing)
+            end
+            set fb_old_at to 0
+            set fb_new_at to 0
+            for each fb_item in fb_block
+                set fb_span to nothing
+                if fb_item.kind is "del" then
+                    set fb_span to fb_old_spans[fb_old_at]
+                    set fb_old_at to fb_old_at + 1
+                else
+                    set fb_span to fb_new_spans[fb_new_at]
+                    set fb_new_at to fb_new_at + 1
+                end
+                set fb_render to app_delta_render.dr_unified_line(fb_item, state.file.language, state.highlight, fb_span, state.old_width, state.new_width, state.options, state.theme, state.profile)
+                append("fb_out", fb_render.line)
+                set state.highlight to fb_render.state
+            end
+        end
+        set state.pending_out to fb_out
+        give back state
+    end
+
+    to ds_no_newline(state, line)
+        set nn_state to ds_flush_block(state)
+        set nn_out to nn_state.pending_out
+        set nn_text to app_delta_util.du_sanitize(line)
+        if nn_state.render_mode is "side" then
+            if nn_state.options.width > 0 then
+                set nn_text to app_delta_util.du_fit_text(nn_text, nn_state.options.width)
+            end
+            append("nn_out", app_delta_render.dr_style(nn_text, "muted", nn_state.theme, nn_state.profile))
+        else
+            set nn_indent to app_delta_render.dr_gutter_width(nn_state.options, nn_state.old_width, nn_state.new_width)
+            if nn_state.options.width > 0 then
+                set nn_text to app_delta_util.du_fit_text(nn_text, nn_state.options.width - nn_indent)
+            end
+            append("nn_out", app_delta_util.du_repeat_space(nn_indent) + app_delta_render.dr_style(nn_text, "muted", nn_state.theme, nn_state.profile))
+        end
+        set nn_state.pending_out to nn_out
+        give back nn_state
+    end
+
+    to ds_end_hunk(state)
+        if state.hunk is nothing then
+            give back state
+        end
+        set state to ds_flush_block(state)
+        set eh_hunk to state.hunk
+        set eh_hunk.lines to []
+        set eh_old_end to eh_hunk.old_start + eh_hunk.old_count - 1
+        if eh_old_end < eh_hunk.old_start then
+            set eh_old_end to eh_hunk.old_start
+        end
+        set eh_new_end to eh_hunk.new_start + eh_hunk.new_count - 1
+        if eh_new_end < eh_hunk.new_start then
+            set eh_new_end to eh_hunk.new_start
+        end
+        if eh_old_end > state.file.old_max then
+            set state.file.old_max to eh_old_end
+        end
+        if eh_new_end > state.file.new_max then
+            set state.file.new_max to eh_new_end
+        end
+        set state.file.hunks to push(state.file.hunks, eh_hunk)
+        set state.hunks to state.hunks + 1
+        set state.hunk to nothing
+        set state.phase to "between"
+        give back state
+    end
+
+    to ds_close_file(state)
+        if state.file is nothing then
+            give back state
+        end
+        if state.hunk is not nothing then
+            set state to ds_end_hunk(state)
+        end
+        set state to ds_emit_header(state, state.pending_out)
+        set state.file.adds to state.file_adds
+        set state.file.dels to state.file_dels
+        set state.files to state.files + 1
+        set state.file to nothing
+        set state.phase to "idle"
+        give back state
+    end
+
+    to ds_header_line(state, line, out)
+        set hd_file to state.file
+        if text.starts_with(line, "--- ") then
+            set hd_file.old_path to text.slice(line, 4, length(line) - 4)
+            give back state
+        end
+        if text.starts_with(line, "+++ ") then
+            set hd_file.new_path to text.slice(line, 4, length(line) - 4)
+            give back state
+        end
+        if text.starts_with(line, "new file mode ") then
+            set hd_file.is_new to yes
+            set hd_file.old_path to "/dev/null"
+            set hd_file.new_mode to text.slice(line, 14, length(line) - 14)
+            give back state
+        end
+        if text.starts_with(line, "deleted file mode ") then
+            set hd_file.is_deleted to yes
+            set hd_file.new_path to "/dev/null"
+            set hd_file.old_mode to text.slice(line, 18, length(line) - 18)
+            give back state
+        end
+        if text.starts_with(line, "old mode ") then
+            set hd_file.old_mode to text.slice(line, 9, length(line) - 9)
+            give back state
+        end
+        if text.starts_with(line, "new mode ") then
+            set hd_file.new_mode to text.slice(line, 9, length(line) - 9)
+            give back state
+        end
+        if text.starts_with(line, "similarity index ") then
+            set hd_file.similarity to text.slice(line, 17, length(line) - 17)
+            give back state
+        end
+        if text.starts_with(line, "rename from ") then
+            set hd_file.is_rename to yes
+            set hd_file.rename_from to app_delta_diff.dd_clean_path(text.slice(line, 12, length(line) - 12))
+            give back state
+        end
+        if text.starts_with(line, "rename to ") then
+            set hd_file.is_rename to yes
+            set hd_file.rename_to to app_delta_diff.dd_clean_path(text.slice(line, 10, length(line) - 10))
+            give back state
+        end
+        if text.starts_with(line, "copy from ") then
+            set hd_file.is_rename to yes
+            set hd_file.rename_from to app_delta_diff.dd_clean_path(text.slice(line, 10, length(line) - 10))
+            give back state
+        end
+        if text.starts_with(line, "copy to ") then
+            set hd_file.is_rename to yes
+            set hd_file.rename_to to app_delta_diff.dd_clean_path(text.slice(line, 8, length(line) - 8))
+            give back state
+        end
+        if text.starts_with(line, "Binary files ") then
+            set hd_file.is_binary to yes
+            set hd_file.binary_message to line
+            give back state
+        end
+        if text.starts_with(line, "GIT binary patch") then
+            set hd_file.is_binary to yes
+            set hd_file.binary_message to "GIT binary patch"
+            give back state
+        end
+        if text.starts_with(line, "@@") then
+            give back ds_begin_hunk(state, line, out)
+        end
+        if text.trim(line) is not "" and length(hd_file.meta) < DS_STRIP_LIMIT then
+            set hd_file.meta to push(hd_file.meta, line)
+        end
+        give back state
+    end
+
+    to ds_step(state, line, out)
+        if text.starts_with(line, "diff --git ") or text.starts_with(line, "diff --cc ") or text.starts_with(line, "diff --combined ") then
+            set state.pending_out to out
+            set state to ds_close_file(state)
+            for each diff_tail in state.pending_out
+                append("out", diff_tail)
+            end
+            set state to ds_start_file(state, line)
+            set state.pending_out to out
+            give back state
+        end
+        if state.file is nothing then
+            if text.starts_with(line, "--- ") then
+                set state to ds_start_file(state, line)
+            end
+            set state.pending_out to out
+            give back state
+        end
+        if state.phase is "header" then
+            set state to ds_header_line(state, line, out)
+            if state.phase is "hunk" then
+                set state.pending_out to out
+            end
+            give back state
+        end
+        if state.phase is "hunk" then
+            if text.starts_with(line, "@@") then
+                set state.pending_out to out
+                set state to ds_end_hunk(state)
+                for each hunk_tail in state.pending_out
+                    append("out", hunk_tail)
+                end
+                set state to ds_begin_hunk(state, line, out)
+                set state.pending_out to out
+            else if text.starts_with(line, "\\") then
+                set state to ds_no_newline(state, line)
+                for each hunk_note in state.pending_out
+                    append("out", hunk_note)
+                end
+                set state.pending_out to out
+            else if text.starts_with(line, " ") or text.starts_with(line, "+") or text.starts_with(line, "-") then
+                set state to ds_hunk_line(state, line)
+                for each hunk_out in state.pending_out
+                    append("out", hunk_out)
+                end
+                set state.pending_out to out
+            else if text.trim(line) is "" then
+                set state.pending_out to out
+                set state to ds_end_hunk(state)
+                for each blank_tail in state.pending_out
+                    append("out", blank_tail)
+                end
+                set state.pending_out to out
+            else
+                set state.pending_out to out
+                set state to ds_end_hunk(state)
+                for each meta_tail in state.pending_out
+                    append("out", meta_tail)
+                end
+                set state to ds_header_line(state, line, out)
+                set state.pending_out to out
+            end
+            give back state
+        end
+        if state.phase is "between" then
+            if text.starts_with(line, "@@") then
+                set state to ds_begin_hunk(state, line, out)
+                set state.pending_out to out
+            else if text.starts_with(line, "--- ") then
+                set state.pending_out to out
+                set state to ds_close_file(state)
+                for each plain_tail in state.pending_out
+                    append("out", plain_tail)
+                end
+                set state to ds_start_file(state, line)
+                set state.pending_out to out
+            else if text.starts_with(line, "Binary files ") or text.starts_with(line, "GIT binary patch") then
+                set state to ds_header_line(state, line, out)
+                set state.pending_out to out
+            else if text.starts_with(line, "rename ") or text.starts_with(line, "copy ") or text.starts_with(line, "similarity index ") then
+                set state to ds_header_line(state, line, out)
+                set state.pending_out to out
+            end
+            give back state
+        end
+        set state.pending_out to out
+        give back state
+    end
+
+    to ds_feed(state, raw_line)
+        set f_state to state
+        set f_out to []
+        if f_state.done is yes then
+            give back {lines: f_out, state: f_state}
+        end
+        set f_line to ds_strip_cr(raw_line)
+        set f_state.bytes to f_state.bytes + app_delta_util.du_byte_size(f_line) + 1
+        set f_state.lines to f_state.lines + 1
+        set f_state.pending_out to f_out
+        set f_state to ds_step(f_state, f_line, f_out)
+        set f_out to f_state.pending_out
+        if state.file is not nothing and f_state.header_emitted is yes and length(f_state.block) > f_state.max_buffered then
+            set f_state.max_buffered to length(f_state.block)
+        end
+        give back {lines: f_out, state: f_state}
+    end
+
+    to ds_feed_all(state, lines)
+        set fa_state to state
+        set fa_out to []
+        for each fa_line in lines
+            set fa_feed to ds_feed(fa_state, fa_line)
+            set fa_state to fa_feed.state
+            for each fa_text in fa_feed.lines
+                append("fa_out", fa_text)
+            end
+        end
+        give back {lines: fa_out, state: fa_state}
+    end
+
+    to ds_finish(state)
+        set fi_state to state
+        set fi_out to []
+        if fi_state.done is yes then
+            give back {lines: fi_out, state: fi_state}
+        end
+        set fi_state.pending_out to fi_out
+        set fi_state to ds_close_file(fi_state)
+        set fi_state.done to yes
+        set fi_out to fi_state.pending_out
+        give back {lines: fi_out, state: fi_state}
+    end
+
+    to ds_report(state)
+        give back {files: state.files, hunks: state.hunks, adds: state.adds, dels: state.dels, contexts: state.contexts, lines: state.lines, bytes: state.bytes, max_buffered: state.max_buffered, done: state.done}
+    end
+
+    to ds_stream_lines(lines, options, theme, profile)
+        set sl_state to ds_new(options, theme, profile)
+        set sl_feed to ds_feed_all(sl_state, lines)
+        set sl_finish to ds_finish(sl_feed.state)
+        set sl_out to sl_feed.lines
+        for each sl_line in sl_finish.lines
+            append("sl_out", sl_line)
+        end
+        give back {ok: yes, lines: sl_out, state: sl_finish.state, report: ds_report(sl_finish.state), message: ""}
+    end
+
+    export all
+end
