@@ -54,11 +54,11 @@ module app_xsv
             "",
             "Usage:",
             "  rb run src/app-xsv.rbl select <columns> <input.csv> [options]",
-            "  rb run src/app-xsv.rbl slice <input.csv> [--start N] [--length N] [--row N] [options]",
+            "  rb run src/app-xsv.rbl slice <input.csv> [--start N] [--length N] [--index N|--row N] [options]",
             "  rb run src/app-xsv.rbl search <pattern> <input.csv> [--column NAME] [options]",
             "  rb run src/app-xsv.rbl join <key1> <left.csv> <key2> <right.csv> [--left] [options]",
             "  rb run src/app-xsv.rbl join <left.csv> <right.csv> --left-key K1 --right-key K2 [options]",
-            "  rb run src/app-xsv.rbl frequency <input.csv> [--column NAME] [--limit N] [options]",
+            "  rb run src/app-xsv.rbl frequency <input.csv> [--column NAME|--select NAME] [--limit N] [options]",
             "  rb run src/app-xsv.rbl index <input.csv> [--index PATH] [options]",
             "  rb run src/app-xsv.rbl headers <input.csv> [options]",
             "  rb run src/app-xsv.rbl count <input.csv> [options]",
@@ -175,7 +175,7 @@ module app_xsv
                 end
                 set pa_opts.column to pa_got.value
                 set pa_i to pa_got.next
-            else if pa_name is "--columns" then
+            else if pa_name is "--columns" or pa_name is "--select" then
                 set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
                 if pa_got.ok is no then
                     set pa_opts.error to pa_got.message
@@ -258,6 +258,19 @@ module app_xsv
             else if pa_name is "-v" or pa_name is "--invert-match" then
                 set pa_opts.invert to yes
                 set pa_i to pa_i + 1
+            else if pa_name is "--index" and pa_command is "slice" then
+                set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
+                if pa_got.ok is no then
+                    set pa_opts.error to pa_got.message
+                    give back pa_opts
+                end
+                set pa_num to int_option(pa_got.value)
+                if pa_num.ok is no then
+                    set pa_opts.error to pa_num.message
+                    give back pa_opts
+                end
+                set pa_opts.row to pa_num.value
+                set pa_i to pa_got.next
             else if pa_name is "--index" then
                 set pa_got to option_value(pa_args, pa_i, pa_inline, pa_had_equals)
                 if pa_got.ok is no then
@@ -483,6 +496,7 @@ module app_xsv
 
     // ---- table loading and output ---------------------------------------
     to load_input(li_opts, li_path)
+        import xsv_csv
         give back xsv_csv.parse_file(li_path, li_opts.delimiter, li_opts.has_headers)
     end
 
@@ -499,6 +513,7 @@ module app_xsv
     end
 
     to build_selected_rows(bsr_rows, bsr_indexes)
+        import xsv_csv
         set bsr_out to []
         set bsr_total to length(bsr_rows)
         set bsr_start to 0
@@ -518,6 +533,7 @@ module app_xsv
     end
 
     to selected_header(sh_table, sh_indexes)
+        import xsv_csv
         set sh_out to []
         for each sh_index in sh_indexes
             append("sh_out", xsv_csv.cell(sh_table.headers, sh_index))
@@ -527,6 +543,7 @@ module app_xsv
 
     // ---- select ----------------------------------------------------------
     to run_select(rs_args)
+        import xsv_csv
         set rs_opts to parse_args(skip(rs_args, 1), "select")
         if rs_opts.error is not "" then
             give back {ok: no, output: "", message: rs_opts.error}
@@ -574,6 +591,7 @@ module app_xsv
 
     // ---- slice -----------------------------------------------------------
     to run_slice(rs2_args)
+        import xsv_csv
         set rs2_opts to parse_args(skip(rs2_args, 1), "slice")
         if rs2_opts.error is not "" then
             give back {ok: no, output: "", message: rs2_opts.error}
@@ -623,6 +641,7 @@ module app_xsv
 
     // ---- search ----------------------------------------------------------
     to row_matches(rm_row, rm_indexes, rm_pattern, rm_ignore, rm_exact)
+        import xsv_csv
         set rm_wanted to rm_pattern
         if rm_ignore is yes then
             set rm_wanted to lowercase(rm_pattern)
@@ -644,6 +663,7 @@ module app_xsv
     end
 
     to run_search(rs3_args)
+        import xsv_csv
         set rs3_opts to parse_args(skip(rs3_args, 1), "search")
         if rs3_opts.error is not "" then
             give back {ok: no, output: "", message: rs3_opts.error}
@@ -724,6 +744,7 @@ module app_xsv
 
     // ---- join ------------------------------------------------------------
     to key_records(kr_rows, kr_index, kr_ignore)
+        import xsv_csv
         set kr_out to []
         set kr_total to length(kr_rows)
         set kr_start to 0
@@ -898,6 +919,7 @@ module app_xsv
     end
 
     to run_join(rj_args)
+        import xsv_csv
         set rj_opts to parse_args(skip(rj_args, 1), "join")
         if rj_opts.error is not "" then
             give back {ok: no, output: "", message: rj_opts.error}
@@ -938,12 +960,11 @@ module app_xsv
             set rj_swap to rj_left_records
             set rj_left_records to rj_right_records
             set rj_right_records to rj_swap
-            set rj_swap_width to rj_left_table.width
+            set rj_swap_table to rj_left_table
             set rj_left_table to rj_right_table
-            set rj_right_table_width to rj_swap_width
-        else
-            set rj_right_table_width to rj_right_table.width
+            set rj_right_table to rj_swap_table
         end
+        set rj_right_table_width to rj_right_table.width
         if rj_opts.has_headers is yes then
             set rj_header to []
             for each rj_value in rj_left_table.headers
@@ -958,15 +979,13 @@ module app_xsv
         for each rj_row in rj_joined
             append("rj_out_rows", rj_row)
         end
-        set rj_dbg to 0
-        for each rj_dbgrow in rj_out_rows
-            set rj_dbg to rj_dbg + 1
-        end
         give back finish_output(rj_opts, xsv_csv.encode_rows(rj_out_rows, rj_opts.delimiter))
     end
 
     // ---- frequency -------------------------------------------------------
     to frequency_output_rows(for_table, for_indexes, for_ascending, for_limit)
+        import xsv_csv
+        import xsv_index
         set for_rows to []
         for each for_index in for_indexes
             set for_name to xsv_csv.cell(for_table.headers, for_index)
@@ -979,6 +998,8 @@ module app_xsv
     end
 
     to run_frequency(rf_args)
+        import xsv_csv
+        import xsv_index
         set rf_opts to parse_args(skip(rf_args, 1), "frequency")
         if rf_opts.error is not "" then
             give back {ok: no, output: "", message: rf_opts.error}
@@ -999,6 +1020,61 @@ module app_xsv
         if rf_path is "" then
             give back {ok: no, output: "", message: "frequency needs an input file"}
         end
+        set rf_index_record to nothing
+        if rf_opts.no_index is no then
+            set rf_ipath to rf_opts.index_path
+            if rf_ipath is "" then
+                set rf_ipath to xsv_index.path_for(rf_path)
+            end
+            if files.exists(rf_ipath) then
+                set rf_loaded_index to xsv_index.load_index(rf_ipath)
+                if rf_loaded_index.ok is yes and xsv_index.index_matches(rf_loaded_index.index, rf_path, rf_opts.delimiter, rf_opts.has_headers) is yes then
+                    set rf_index_record to rf_loaded_index.index
+                end
+            end
+        end
+        set rf_out_rows to []
+        if rf_opts.has_headers is yes then
+            append("rf_out_rows", ["field", "value", "count"])
+        end
+        if rf_index_record is not nothing then
+            set rf_idx_headers to rf_index_record.headers
+            set rf_idx_indexes to []
+            if rf_opts.column is not "" then
+                set rf_idx_resolved to resolve_columns(rf_idx_headers, rf_opts.column)
+                if rf_idx_resolved.ok is no then
+                    give back {ok: no, output: "", message: rf_idx_resolved.message}
+                end
+                set rf_idx_indexes to rf_idx_resolved.indexes
+            else
+                set rf_idx_all to 0
+                while rf_idx_all < length(rf_idx_headers)
+                    append("rf_idx_indexes", rf_idx_all)
+                    set rf_idx_all to rf_idx_all + 1
+                end
+            end
+            set rf_idx_complete to yes
+            for each rf_idx_check in rf_idx_indexes
+                set rf_idx_entry to xsv_index.find_entry(rf_index_record, rf_idx_check)
+                if rf_idx_entry is nothing then
+                    set rf_idx_complete to no
+                else if rf_idx_entry.truncated is yes then
+                    if rf_opts.ascending is yes or rf_opts.limit < 1 or rf_opts.limit > length(rf_idx_entry.values) then
+                        set rf_idx_complete to no
+                    end
+                end
+            end
+            if rf_idx_complete is yes then
+                for each rf_idx_column in rf_idx_indexes
+                    set rf_idx_entry to xsv_index.find_entry(rf_index_record, rf_idx_column)
+                    set rf_idx_records to xsv_index.entry_records(rf_idx_entry, rf_opts.ascending, rf_opts.limit)
+                    for each rf_idx_record in rf_idx_records
+                        append("rf_out_rows", [rf_idx_record.field, rf_idx_record.value, to_text(rf_idx_record.count)])
+                    end
+                end
+                give back finish_output(rf_opts, xsv_csv.encode_rows(rf_out_rows, rf_opts.delimiter))
+            end
+        end
         set rf_loaded to load_input(rf_opts, rf_path)
         if rf_loaded.ok is no then
             give back {ok: no, output: "", message: rf_loaded.message}
@@ -1018,32 +1094,20 @@ module app_xsv
                 set rf_i to rf_i + 1
             end
         end
-        set rf_index_record to nothing
-        if rf_opts.no_index is no then
-            set rf_ipath to rf_opts.index_path
-            if rf_ipath is "" then
-                set rf_ipath to xsv_index.path_for(rf_path)
-            end
-            if files.exists(rf_ipath) then
-                set rf_loaded_index to xsv_index.load_index(rf_ipath)
-                if rf_loaded_index.ok is yes and xsv_index.index_matches(rf_loaded_index.index, rf_path, rf_opts.delimiter, rf_opts.has_headers) is yes then
-                    set rf_index_record to rf_loaded_index.index
-                end
-            end
-        end
-        set rf_out_rows to []
-        if rf_opts.has_headers is yes then
-            append("rf_out_rows", ["field", "value", "count"])
-        end
         for each rf_index in rf_indexes
             set rf_name to xsv_csv.cell(rf_table.headers, rf_index)
             set rf_records to []
             set rf_used_index to no
             if rf_index_record is not nothing then
                 set rf_entry to xsv_index.find_entry(rf_index_record, rf_index)
-                if rf_entry is not nothing and rf_entry.truncated is no then
-                    set rf_records to xsv_index.entry_records(rf_entry, rf_opts.ascending, rf_opts.limit)
-                    set rf_used_index to yes
+                if rf_entry is not nothing then
+                    if rf_entry.truncated is no then
+                        set rf_records to xsv_index.entry_records(rf_entry, rf_opts.ascending, rf_opts.limit)
+                        set rf_used_index to yes
+                    else if rf_opts.ascending is no and rf_opts.limit > 0 and rf_opts.limit <= length(rf_entry.values) then
+                        set rf_records to xsv_index.entry_records(rf_entry, rf_opts.ascending, rf_opts.limit)
+                        set rf_used_index to yes
+                    end
                 end
             end
             if rf_used_index is no then
@@ -1058,6 +1122,7 @@ module app_xsv
 
     // ---- index -----------------------------------------------------------
     to run_index(ri_args)
+        import xsv_index
         set ri_opts to parse_args(skip(ri_args, 1), "index")
         if ri_opts.error is not "" then
             give back {ok: no, output: "", message: ri_opts.error}
@@ -1100,6 +1165,7 @@ module app_xsv
 
     // ---- headers and count ----------------------------------------------
     to run_headers(rh_args)
+        import xsv_csv
         set rh_opts to parse_args(skip(rh_args, 1), "headers")
         if rh_opts.error is not "" then
             give back {ok: no, output: "", message: rh_opts.error}
@@ -1121,7 +1187,7 @@ module app_xsv
         if rh_loaded.ok is no then
             give back {ok: no, output: "", message: rh_loaded.message}
         end
-        give back finish_output(rh_opts, text.join(rh_loaded.table.headers, rh_opts.delimiter))
+        give back finish_output(rh_opts, xsv_csv.encode_row(rh_loaded.table.headers, rh_opts.delimiter))
     end
 
     to run_count(rc2_args)

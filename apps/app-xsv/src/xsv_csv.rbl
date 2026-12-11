@@ -69,8 +69,12 @@ module xsv_csv
             set b5_ch to text.slice(b5_line, b5_i, 1)
             if b5_in_quotes is yes then
                 if b5_ch is "\"" then
-                    if b5_i + 1 < length(b5_line) and text.slice(b5_line, b5_i + 1, 1) is "\"" then
-                        set b5_i to b5_i + 1
+                    if b5_i + 1 < length(b5_line) then
+                        if text.slice(b5_line, b5_i + 1, 1) is "\"" then
+                            set b5_i to b5_i + 1
+                        else
+                            set b5_in_quotes to no
+                        end
                     else
                         set b5_in_quotes to no
                     end
@@ -102,9 +106,14 @@ module xsv_csv
             set b6_ch to text.slice(b6_line, b6_i, 1)
             if b6_in_quotes is yes then
                 if b6_ch is "\"" then
-                    if b6_i + 1 < length(b6_line) and text.slice(b6_line, b6_i + 1, 1) is "\"" then
-                        set b6_current to b6_current + "\""
-                        set b6_i to b6_i + 1
+                    if b6_i + 1 < length(b6_line) then
+                        if text.slice(b6_line, b6_i + 1, 1) is "\"" then
+                            set b6_current to b6_current + "\""
+                            set b6_i to b6_i + 1
+                        else
+                            set b6_in_quotes to no
+                            set b6_closed to yes
+                        end
                     else
                         set b6_in_quotes to no
                         set b6_closed to yes
@@ -210,18 +219,30 @@ module xsv_csv
             give back {ok: yes, width: 0, message: ""}
         end
         set b8_width to length(b8_rows[0])
-        set b8_i to 0
-        while b8_i < length(b8_rows)
-            if length(b8_rows[b8_i]) is not b8_width then
-                give back {ok: no, width: b8_width, message: "row " + to_text(b8_i + 1) + " has " + to_text(length(b8_rows[b8_i])) + " fields, expected " + to_text(b8_width)}
+        set b8_total to length(b8_rows)
+        set b8_start to 0
+        while b8_start < b8_total
+            set b8_stop to b8_start + CSV_PARSE_CHUNK
+            if b8_stop > b8_total then
+                set b8_stop to b8_total
             end
-            set b8_i to b8_i + 1
+            set b8_i to b8_start
+            while b8_i < b8_stop
+                if length(b8_rows[b8_i]) is not b8_width then
+                    give back {ok: no, width: b8_width, message: "row " + to_text(b8_i + 1) + " has " + to_text(length(b8_rows[b8_i])) + " fields, expected " + to_text(b8_width)}
+                end
+                set b8_i to b8_i + 1
+            end
+            set b8_start to b8_stop
         end
         give back {ok: yes, width: b8_width, message: ""}
     end
 
     to can_use_builtin(b9_text, b9_delimiter)
         if b9_delimiter is not "," then
+            give back no
+        end
+        if text.contains(b9_text, "\"") then
             give back no
         end
         if text.contains(b9_text, "\n\n") then
@@ -273,7 +294,6 @@ module xsv_csv
 
     to infer_types(b12_rows, b12_width)
         set b12_types to []
-        set b12_sampled to 0
         set b12_col to 0
         while b12_col < b12_width
             set b12_kind to "empty"

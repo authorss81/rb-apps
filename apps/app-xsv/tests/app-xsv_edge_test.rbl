@@ -1,0 +1,251 @@
+test "quoting bom crlf delimiters and multiline fields round-trip"
+    import app_xsv
+    set csv to "\uFEFFname,note\r\nAlice,\"hello, world\"\r\nBob,\"line1\nline2\"\r\nCarol,\"say \"\"hi\"\"\"\r\n"
+    set path to "tests/.axsv_edge_quoted.csv"
+    files.write(path, csv)
+    set res to app_xsv.run_command(["select", "name,note", path])
+    expect res.ok to be yes
+    expect res.output to be "name,note\nAlice,\"hello, world\"\nBob,\"line1\nline2\"\nCarol,\"say \"\"hi\"\"\""
+    set one to app_xsv.run_command(["slice", path, "--index", "1"])
+    expect one.ok to be yes
+    expect one.output to be "name,note\nBob,\"line1\nline2\""
+    set head to app_xsv.run_command(["headers", path])
+    expect head.ok to be yes
+    expect head.output to be "name,note"
+end
+
+test "custom delimiters survive select slice and writer quoting"
+    import app_xsv
+    set path to "tests/.axsv_edge_semi.csv"
+    files.write(path, "a;b;c\n1;\"x;y\";3\n4;z;6\n")
+    set sel to app_xsv.run_command(["select", "b,c", path, "-d", ";"])
+    expect sel.ok to be yes
+    expect sel.output to be "b;c\n\"x;y\";3\nz;6"
+    set slc to app_xsv.run_command(["slice", path, "--start", "1", "--length", "1", "-d", ";"])
+    expect slc.ok to be yes
+    expect slc.output to be "a;b;c\n4;z;6"
+    set bad to app_xsv.run_command(["count", path, "-d", "ab"])
+    expect bad.ok to be no
+    expect contains(bad.message, "delimiter") to be yes
+end
+
+test "select ranges exclusions duplicates and out-of-range diagnostics"
+    import app_xsv
+    set path to "tests/.axsv_edge_select.csv"
+    files.write(path, "name,age,city\nAlice,30,NYC\nBob,25,LA\nCarol,35,SF\n")
+    set r1 to app_xsv.run_command(["select", "2-", path])
+    expect r1.output to be "age,city\n30,NYC\n25,LA\n35,SF"
+    set r2 to app_xsv.run_command(["select", "3-1", path])
+    expect r2.output to be "city,age,name\nNYC,30,Alice\nLA,25,Bob\nSF,35,Carol"
+    set r3 to app_xsv.run_command(["select", "!age", path])
+    expect r3.output to be "name,city\nAlice,NYC\nBob,LA\nCarol,SF"
+    set r4 to app_xsv.run_command(["select", "name,name", path])
+    expect r4.output to be "name,name\nAlice,Alice\nBob,Bob\nCarol,Carol"
+    set missing to app_xsv.run_command(["select", "99", path])
+    expect missing.ok to be no
+    expect contains(missing.message, "out of range") to be yes
+    set mixed to app_xsv.run_command(["select", "name,!age", path])
+    expect mixed.ok to be no
+    expect contains(mixed.message, "cannot mix") to be yes
+end
+
+test "slice start length row alias and bounds"
+    import app_xsv
+    set path to "tests/.axsv_edge_slice.csv"
+    files.write(path, "name,age,city\nAlice,30,NYC\nBob,25,LA\nCarol,35,SF\n")
+    set r1 to app_xsv.run_command(["slice", path, "--start", "0", "--length", "2"])
+    expect r1.output to be "name,age,city\nAlice,30,NYC\nBob,25,LA"
+    set r2 to app_xsv.run_command(["slice", path, "--row", "2"])
+    expect r2.output to be "name,age,city\nCarol,35,SF"
+    set r3 to app_xsv.run_command(["slice", path, "--start", "10", "--length", "2"])
+    expect r3.output to be "name,age,city"
+    set r4 to app_xsv.run_command(["slice", path, "--start", "1", "--length", "0"])
+    expect r4.output to be "name,age,city"
+    set bad to app_xsv.run_command(["slice", path, "--start", "-1"])
+    expect bad.ok to be no
+    expect contains(bad.message, "negative") to be yes
+end
+
+test "search regex exact case folding inversion and column filter"
+    import app_xsv
+    set path to "tests/.axsv_edge_search.csv"
+    files.write(path, "name,city\nAlice,NYC\nBob,LA\nCarol,NYC\n")
+    set re to app_xsv.run_command(["search", "^A", path, "--column", "name"])
+    expect re.output to be "name,city\nAlice,NYC"
+    set ci to app_xsv.run_command(["search", "-i", "alice", path])
+    expect ci.output to be "name,city\nAlice,NYC"
+    set exact to app_xsv.run_command(["search", "Ali", path, "--exact"])
+    expect exact.output to be "name,city"
+    set inv to app_xsv.run_command(["search", "-v", "NYC", path, "--column", "city"])
+    expect inv.output to be "name,city\nBob,LA"
+    set bad to app_xsv.run_command(["search", "[", path])
+    expect bad.ok to be no
+    expect contains(bad.message, "invalid search pattern") to be yes
+end
+
+test "join multiplicities left padding and right join header"
+    import app_xsv
+    set left to "tests/.axsv_edge_left.csv"
+    set right to "tests/.axsv_edge_right.csv"
+    files.write(left, "id,name\n1,A\n1,B\n2,C\n3,D\n")
+    files.write(right, "id,score\n1,10\n1,11\n3,30\n4,40\n")
+    set inner to app_xsv.run_command(["join", "id", left, "id", right])
+    expect inner.ok to be yes
+    set inner_lines to text.split(inner.output, "\n")
+    expect length(inner_lines) to be 6
+    expect inner_lines[1] to be "1,A,1,10"
+    expect inner_lines[5] to be "3,D,3,30"
+    set lj to app_xsv.run_command(["join", "id", left, "id", right, "--left"])
+    expect lj.ok to be yes
+    set left_lines to text.split(lj.output, "\n")
+    expect length(left_lines) to be 7
+    expect left_lines[5] to be "2,C,,"
+    set rj to app_xsv.run_command(["join", "id", left, "id", right, "--right"])
+    expect rj.ok to be yes
+    set right_lines to text.split(rj.output, "\n")
+    expect length(right_lines) to be 7
+    expect right_lines[0] to be "id,score,id,name"
+    expect right_lines[6] to be "4,40,,"
+    set missing to app_xsv.run_command(["join", "nope", left, "id", right])
+    expect missing.ok to be no
+    expect contains(missing.message, "unknown column") to be yes
+end
+
+test "join supports case folding and split key flags"
+    import app_xsv
+    set left to "tests/.axsv_edge_case_left.csv"
+    set right to "tests/.axsv_edge_case_right.csv"
+    files.write(left, "id,name\nA,Alice\na,anna\nB,Bob\n")
+    files.write(right, "id,score\na,10\nb,20\n")
+    set strict to app_xsv.run_command(["join", "id", left, "id", right])
+    expect length(text.split(strict.output, "\n")) to be 2
+    set folded to app_xsv.run_command(["join", "id", left, "id", right, "--no-case"])
+    expect length(text.split(folded.output, "\n")) to be 4
+    set flags to app_xsv.run_command(["join", left, right, "--left-key", "id", "--right-key", "id", "--left"])
+    expect flags.ok to be yes
+    expect length(text.split(flags.output, "\n")) to be 4
+end
+
+test "malformed csv returns line-numbered diagnostics instead of panicking"
+    import app_xsv
+    set width_path to "tests/.axsv_edge_bad_width.csv"
+    set quote_path to "tests/.axsv_edge_bad_quote.csv"
+    set trailing_path to "tests/.axsv_edge_bad_trailing.csv"
+    files.write(width_path, "a,b\n1,2\n1,2,3\n")
+    files.write(quote_path, "a,b\n1,\"open\n2,3\n")
+    files.write(trailing_path, "a,b\n1,\"x\"y\n")
+    set width to app_xsv.run_command(["count", width_path])
+    expect width.ok to be no
+    expect contains(width.message, "line 3") to be yes
+    expect contains(width.message, "expected 2 fields") to be yes
+    set quote to app_xsv.run_command(["count", quote_path])
+    expect quote.ok to be no
+    expect contains(quote.message, "line 2") to be yes
+    expect contains(quote.message, "unterminated") to be yes
+    set trailing to app_xsv.run_command(["count", trailing_path])
+    expect trailing.ok to be no
+    expect contains(trailing.message, "line 2") to be yes
+    expect contains(trailing.message, "closing quote") to be yes
+end
+
+test "frequency index reuse stale refresh and direct fallback"
+    import app_xsv
+    set path to "tests/.axsv_edge_freq.csv"
+    set ipath to path + ".xsvidx"
+    if files.exists(ipath) is yes then
+        files.delete(ipath)
+    end
+    files.write(path, "name,city\nA,NYC\nB,LA\nC,NYC\nD,SF\n")
+    set built to app_xsv.run_command(["index", path, "--index", ipath])
+    expect built.ok to be yes
+    expect files.exists(ipath) to be yes
+    set freq to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath])
+    expect freq.ok to be yes
+    expect freq.output to be "field,value,count\ncity,NYC,2\ncity,LA,1\ncity,SF,1"
+    set asc to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath, "--asc", "--limit", "2"])
+    expect asc.output to be "field,value,count\ncity,LA,1\ncity,SF,1"
+    files.write(path, "name,city\nA,NYC\nB,LA\nC,NYC\nD,SF\nE,NYC\n")
+    set stale to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath])
+    expect stale.ok to be yes
+    expect stale.output to be "field,value,count\ncity,NYC,3\ncity,LA,1\ncity,SF,1"
+    set direct to app_xsv.run_command(["frequency", path, "--column", "city", "--no-index"])
+    expect direct.output to be stale.output
+end
+
+test "truncated high-cardinality index falls back to a direct scan"
+    import app_xsv
+    set path to "tests/.axsv_edge_trunc.csv"
+    set ipath to path + ".xsvidx"
+    if files.exists(ipath) is yes then
+        files.delete(ipath)
+    end
+    files.write(path, "key,v\nA,1\nA,2\nB,3\n")
+    set built to app_xsv.run_command(["index", path, "--index", ipath, "--cap", "1"])
+    expect built.ok to be yes
+    set freq to app_xsv.run_command(["frequency", path, "--column", "key", "--index", ipath])
+    expect freq.ok to be yes
+    expect freq.output to be "field,value,count\nkey,A,2\nkey,B,1"
+    set top to app_xsv.run_command(["frequency", path, "--column", "key", "--index", ipath, "--limit", "1"])
+    expect top.output to be "field,value,count\nkey,A,2"
+    set asc to app_xsv.run_command(["frequency", path, "--column", "key", "--index", ipath, "--asc", "--limit", "1"])
+    expect asc.output to be "field,value,count\nkey,B,1"
+end
+
+test "no-headers blank lines bom and output files"
+    import app_xsv
+    set nohead to "tests/.axsv_edge_nohead.csv"
+    files.write(nohead, "1,2\n3,4\n")
+    set sel to app_xsv.run_command(["select", "column_2", nohead, "--no-headers"])
+    expect sel.output to be "2\n4"
+    set blank to "tests/.axsv_edge_blank.csv"
+    files.write(blank, "a,b\n\n1,2\n\n3,4\n")
+    set count to app_xsv.run_command(["count", blank])
+    expect count.output to be "2"
+    set source to "tests/.axsv_edge_out_source.csv"
+    set output to "tests/.axsv_edge_out.csv"
+    if files.exists(output) is yes then
+        files.delete(output)
+    end
+    files.write(source, "name,city\nAlice,NYC\nBob,LA\n")
+    set written to app_xsv.run_command(["select", "name,city", source, "-o", output])
+    expect written.ok to be yes
+    expect written.output to be ""
+    expect files.read(output) to be "name,city\nAlice,NYC\nBob,LA\n"
+end
+
+test "parser preserves quoting and infers column types"
+    import xsv_csv
+    set parsed to xsv_csv.parse_text("i,n,b,s,e,m\n1,2.5,true,hi,,1\n2,3,FALSE,yo,,2.5\n", ",", yes)
+    expect parsed.ok to be yes
+    expect parsed.table.types to be ["integer", "number", "boolean", "text", "text", "number"]
+    set quoted to xsv_csv.parse_text("a,b\n\"x,y\",\"he said \"\"hi\"\"\"\n", ",", yes)
+    expect quoted.ok to be yes
+    expect quoted.table.headers to be ["a", "b"]
+    expect quoted.table.rows[0][0] to be "x,y"
+    expect quoted.table.rows[0][1] to be "he said \"hi\""
+end
+
+test "indexed frequency handles a moderately large file deterministically"
+    import app_xsv
+    set path to "tests/.axsv_edge_large.csv"
+    set ipath to path + ".xsvidx"
+    if files.exists(ipath) is yes then
+        files.delete(ipath)
+    end
+    set lines to ["id,city"]
+    set i to 0
+    while i < 5000
+        if i mod 2 is 0 then
+            append("lines", to_text(i) + ",NYC")
+        else
+            append("lines", to_text(i) + ",LA")
+        end
+        set i to i + 1
+    end
+    files.write(path, text.join(lines, "\n") + "\n")
+    set built to app_xsv.run_command(["index", path, "--index", ipath])
+    expect built.ok to be yes
+    set freq to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath])
+    expect freq.ok to be yes
+    expect freq.output to be "field,value,count\ncity,LA,2500\ncity,NYC,2500"
+end

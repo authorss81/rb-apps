@@ -2,13 +2,14 @@
 //
 // Redblue has no mmap or seek API, so the index is a small JSON document that
 // is read into memory. It records the source fingerprint, schema, inferred
-// column types and per-column frequency tables. High-cardinality columns are
-// marked truncated instead of inflating the sidecar; queries fall back to a
-// direct scan for those columns.
+// column types and per-column frequency tables. High-cardinality columns keep
+// their bounded top frequencies and are marked truncated instead of inflating
+// the sidecar; unlimited or ascending queries fall back to a direct scan.
 module xsv_index
 
     constant INDEX_VERSION to 1
     constant INDEX_APP to "app-xsv"
+    constant INDEX_TRUNCATED_TOP to 4096
 
     to zero_pad(i0_value, i0_width)
         set i0_out to to_text(i0_value)
@@ -55,12 +56,14 @@ module xsv_index
     end
 
     to frequency_direct(i4_table, i4_index, i4_name, i4_ascending, i4_limit)
+        import xsv_csv
         set i4_values to xsv_csv.column_values(i4_table.rows, i4_index)
         set i4_pairs to counter_pairs(i4_values)
         give back sort_pairs(i4_pairs, i4_name, i4_ascending, i4_limit)
     end
 
     to build_frequency_entry(i5_table, i5_index, i5_cap)
+        import xsv_csv
         set i5_name to ""
         if i5_index < length(i5_table.headers) then
             set i5_name to i5_table.headers[i5_index]
@@ -74,7 +77,11 @@ module xsv_index
         set i5_pairs to i5_counter.counts
         if i5_distinct > i5_cap then
             set i5_truncated to yes
+            set i5_top to sort_pairs(i5_pairs, i5_name, no, INDEX_TRUNCATED_TOP)
             set i5_pairs to []
+            for each i5_record in i5_top
+                append("i5_pairs", [i5_record.value, i5_record.count])
+            end
         end
         give back {index: i5_index, name: i5_name, distinct: i5_distinct, truncated: i5_truncated, values: i5_pairs}
     end
