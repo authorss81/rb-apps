@@ -1,5 +1,10 @@
 test "fd slice1: nested gitignore files apply and explicit overrides win"
     import fd_core
+    for each fixture_file in ["tests/fixtures/nested_ignore/root.log", "tests/fixtures/nested_ignore/root-only.txt", "tests/fixtures/nested_ignore/sub/secret.txt", "tests/fixtures/nested_ignore/sub/other.log", "tests/fixtures/nested_ignore/sub/deeper/another.log"]
+        if files.exists(fixture_file) is no then
+            files.write(fixture_file, "ignored fixture\n")
+        end
+    end
     set base to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/nested_ignore"])
     set errtxt to ""
     for each e in base.errors
@@ -216,4 +221,88 @@ test "fd slice1: root deleted during traversal emits diagnostic and nonzero"
         end
     end
     expect vanished to be 1
+end
+test "fd slice1 hardening: cycle diagnostics stay bounded and stable across worker counts"
+    import fd_core
+    set baseline to []
+    for each count in ["1", "4", "16"]
+        set result to fd_core.fd_run_command(["--follow", "--sort", "path", "--threads", count, "", "tests/fixtures/loop"])
+        expect result.ok to be no
+        expect result.exit_code to be 1
+        set paths to []
+        for each entry in result.results
+            set paths to push(paths, entry.path)
+        end
+        expect length(paths) < 30 to be yes
+        if length(baseline) is 0 then
+            set baseline to paths
+        else
+            expect paths to be baseline
+        end
+        set cycles to 0
+        for each error in result.errors
+            if text.contains(error.message, "cycle") then
+                set cycles to cycles + 1
+            end
+        end
+        expect cycles to be 1
+    end
+end
+test "fd slice1 hardening: vanished root keeps streamed matches without collecting them"
+    import fd_core
+    import path
+    set state to {calls: 0, seen: []}
+    set lister to to(directory)
+        if directory is "tests/fixtures/tree" then
+            set state.calls to state.calls + 1
+            if state.calls > 1 then
+                give back path.list("tests/fixtures/__vanished_root__")
+            end
+        end
+        give back path.list(directory)
+    end
+    set sink to to(result)
+        set state.seen to push(state.seen, result.path)
+    end
+    set options to fd_core.fd_default_options()
+    set options.paths to ["tests/fixtures/tree", "tests/fixtures/tree"]
+    set options.list_directory to lister
+    set options.sort to "path"
+    set options.collect_results to no
+    set search to fd_core.fd_search_stream(options, sink)
+    expect length(state.seen) > 0 to be yes
+    expect length(search.results) to be 0
+    expect search.streamed to be length(state.seen)
+    set vanished to 0
+    for each error in search.errors
+        if text.contains(error.message, "search root") then
+            set vanished to vanished + 1
+        end
+    end
+    expect vanished to be 1
+    expect contains(state.seen, "tests/fixtures/tree/a.txt") to be yes
+end
+test "fd slice1 hardening: hidden and no-ignore overrides are independent"
+    import fd_core
+    set default_result to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/ignored"])
+    set default_paths to []
+    for each entry in default_result.results
+        set default_paths to push(default_paths, entry.path)
+    end
+    expect contains(default_paths, "tests/fixtures/ignored/drop.tmp") to be no
+    expect contains(default_paths, "tests/fixtures/ignored/.gitignore") to be no
+    set open_result to fd_core.fd_run_command(["--sort", "path", "--no-ignore", "", "tests/fixtures/ignored"])
+    set open_paths to []
+    for each entry in open_result.results
+        set open_paths to push(open_paths, entry.path)
+    end
+    expect contains(open_paths, "tests/fixtures/ignored/drop.tmp") to be yes
+    expect contains(open_paths, "tests/fixtures/ignored/.gitignore") to be no
+    set hidden_result to fd_core.fd_run_command(["--sort", "path", "--hidden", "", "tests/fixtures/ignored"])
+    set hidden_paths to []
+    for each entry in hidden_result.results
+        set hidden_paths to push(hidden_paths, entry.path)
+    end
+    expect contains(hidden_paths, "tests/fixtures/ignored/drop.tmp") to be yes
+    expect contains(hidden_paths, "tests/fixtures/ignored/.gitignore") to be yes
 end
