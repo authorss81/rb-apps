@@ -96,7 +96,7 @@ test "slice2 concurrency: priority ordering and deadline expiry"
     expect status.expired to be 2
     expect status.cancelled to be 2
     expect status.inflight to be 1
-    expect status.waiting to be 2
+    expect status.waiting to be 1
 end
 
 test "slice2 concurrency: client cancellation and scheduler restoration"

@@ -35,8 +35,16 @@ out, so the framework can be tested and driven without a live network socket.
   `204`, `205`, `304`, and `1xx` no-body handling, outgoing header-name token
   validation, framing-header normalization, and CRLF sanitization to prevent
   response splitting.
+- Checksummed application snapshots with atomic temporary-file writes, rotated
+  backups, verification, corrupt-primary repair, and tolerant loading.
+- Checksummed append-only journals with verification, torn/invalid-tail repair,
+  checkpoint compaction, resilient replay, and snapshot-plus-journal recovery.
+- A deterministic admission scheduler with bounded inflight work, a priority
+  waiting queue, deadlines against an injected clock, client-wide cancellation,
+  ticket resumption, and scoped statistics.
 - A demo app and CLI for replaying one raw request or reading pipelined
-  requests from standard input.
+  requests from standard input, plus commands for configuration validation,
+  state and journal maintenance, recovery, and load/save state.
 
 ## Layout
 
@@ -45,13 +53,17 @@ apps/rb-express/
   README.md
   rb.toml
   redblue.manifest
+  src/rb-express.rbl           canonical entry point for new runs
   src/rb-express.rb            application, router, middleware chains, CLI
   src/modules/express_body.rb  streaming body parser
   src/modules/express_cors.rb  CORS middleware
   src/modules/express_errors.rb structured HTTP errors
   src/modules/express_http.rb  HTTP helpers, parsing, serialization
-  modules/*.rb                 import links used by `rb test`
+  src/modules/express_scheduler.rbl deterministic concurrency scheduler
+  src/modules/express_store.rbl     snapshots, journals, recovery
+  modules/*                    import links used by `rb test`
   tests/rb-express_test.rb     deterministic unit and integration tests
+  tests/rb-express_slice2_*    persistence, concurrency, and CLI suites
 ```
 
 ## Run
@@ -59,14 +71,26 @@ apps/rb-express/
 From `apps/rb-express`:
 
 ```sh
-rb run src/rb-express.rb --help
-rb run src/rb-express.rb --request request.txt
-rb run src/rb-express.rb --serve
+rb run src/rb-express.rbl --help
+rb run src/rb-express.rbl --request request.txt
+rb run src/rb-express.rbl --serve
+rb run src/rb-express.rbl --request request.txt --journal events.log --save-state app.state
+rb run src/rb-express.rbl --verify-state app.state
+rb run src/rb-express.rbl --repair-journal events.log
+rb run src/rb-express.rbl --recover --state app.state --journal events.log
+rb run src/rb-express.rbl --scheduler --max-inflight 8 --queue-limit 64
 ```
 
 `--request FILE` replays one raw HTTP/1.1 request through the demo app and
 prints the serialized response. `--serve` reads pipelined requests from
 standard input and writes responses to standard output.
+
+`--journal FILE` records a checksummed request event, `--save-state FILE`
+persists checksummed application statistics and scheduler state, and
+`--verify-state`, `--repair-state`, `--verify-journal`, `--repair-journal`, and
+`--compact-journal` maintain those files. `--load-state` restores a snapshot,
+`--recover` combines a snapshot with a replayed journal, and `--check-config`
+validates a JSON or TOML application configuration.
 
 Example request:
 
@@ -93,7 +117,10 @@ rb test
 The suite covers incremental bodies, chunked decoding, malformed framing,
 JSON and URL-encoded parsing, body middleware, CORS preflight and enforcement,
 structured errors, routing, middleware ordering, raw HTTP replay, response
-serialization, the CLI, and the demo app.
+serialization, the CLI, and the demo app. The Slice 2 suites add snapshot and
+journal persistence, corruption repair, checkpoint compaction, resilient
+recovery, scheduler admission/priority/deadline/cancellation behavior, and CLI
+configuration, recovery, and persistence commands.
 
 ## Module API
 
@@ -195,6 +222,53 @@ is echoed in both the body and the `X-Request-Id` response header.
 percent-decoding, path normalization, reason phrases, response builders,
 HTTP/1.1 request parsing, chunked decoding, and response serialization.
 
+### `ExpressScheduler`
+
+```redblue
+import ExpressScheduler
+
+set scheduler to ExpressScheduler.new_scheduler({max_inflight: 8, queue_limit: 64})
+set started to ExpressScheduler.begin(scheduler, "client", {priority: 5, deadline: 600})
+set scheduler to started.scheduler
+set finished to ExpressScheduler.finish(scheduler, started.ticket.id)
+set cancelled to ExpressScheduler.cancel(scheduler, 2)
+set expired to ExpressScheduler.tick(scheduler, 30)
+set status to ExpressScheduler.status(scheduler)
+set snapshot to ExpressScheduler.snapshot(scheduler)
+set restored to ExpressScheduler.restore(snapshot.value)
+```
+
+Admission assigns monotonically increasing ticket ids and either admits work,
+queues it by priority, or rejects it when the waiting queue is full. Deadlines
+expire against the injected clock, `finish` and `cancel` promote waiting work,
+and `cancel_client` removes every ticket belonging to one client. `restore` is
+a pure deserializer that sanitizes hostile fields and preserves the persisted
+inflight/waiting split. The scheduler is cooperative and deterministic because
+Redblue exposes no threads or timers.
+
+### `ExpressStore`
+
+```redblue
+import ExpressStore
+
+set saved to ExpressStore.save_snapshot("app.state", state)
+set loaded to ExpressStore.load_snapshot("app.state")
+set checked to ExpressStore.snapshot_verify("app.state")
+set repaired to ExpressStore.repair_snapshot("app.state")
+set appended to ExpressStore.journal_append("events.log", {kind: "request", status: 200})
+set verified to ExpressStore.journal_verify("events.log")
+set replayed to ExpressStore.journal_replay_resilient("events.log")
+set compacted to ExpressStore.journal_compact("events.log", state)
+set recovered to ExpressStore.recover_state("app.state", "events.log", initial, reducer)
+```
+
+Snapshots and journal records carry a SHA-256 checksum. Saves write a temporary
+sibling and rename it into place after rotating the previous snapshot to
+`.bak`. Journal appends preserve append-only writes when possible and rewrite a
+clean prefix after a torn final record. Recovery loads the newest valid
+snapshot, re-applies checksummed journal events through a reducer, and reports
+whether it had to fall back to a backup or skip damaged records.
+
 ## Core limitations
 
 Redblue currently exposes an HTTP client but no TCP listener or bind/accept
@@ -202,9 +276,10 @@ API. `--serve` therefore reads requests from standard input instead of binding
 a port, and it cannot emit a response without the trailing newline that
 `console.log` adds. Redblue also exposes no raw stdin reader, so `--serve` reads
 `/dev/stdin` directly where available to preserve CRLF bodies and falls back to
-line-oriented `input()`, which normalizes CRLF to LF. These limitations are
-recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` under `RBX-001`, `RBX-002`,
-`RBX-003`, and `RBX-004`.
+line-oriented `input()`, which normalizes CRLF to LF. These limitations, plus
+the missing `fsync` and thread/timer primitives, are recorded in
+`docs/ledger/rb-express.md` under `RBX-001` through `RBX-006` and indexed in
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 
 `ExpressHttp.parse_request` is a stateless, untrusted-input-unaware frame parser and
 does not accept a body-size limit; callers parsing untrusted payloads should use

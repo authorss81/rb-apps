@@ -184,6 +184,7 @@ module ExpressScheduler
             set scb_scheduler to bump_stat(scb_scheduler, "queued", 1)
             give back {ok: yes, scheduler: scb_scheduler, ticket: scb_ticket, state: "waiting", message: ""}
         end
+        set scb_scheduler.next_ticket to scb_id + 1
         set scb_scheduler to bump_stat(scb_scheduler, "queue_rejected", 1)
         give back {ok: no, scheduler: scb_scheduler, ticket: nothing, state: "rejected", message: "request queue is full"}
     end
@@ -236,7 +237,11 @@ module ExpressScheduler
         set scc_scheduler to bump_stat(scc_scheduler, "cancelled", 1)
         set scc_promote to promote_waiting(scc_scheduler)
         set scc_scheduler to scc_promote.scheduler
-        give back {ok: yes, scheduler: scc_scheduler, cancelled: scc_id, promoted: scc_promote.promoted, message: ""}
+        set scc_promoted to nothing
+        if length(scc_promote.promoted) > 0 then
+            set scc_promoted to scc_promote.promoted[0]
+        end
+        give back {ok: yes, scheduler: scc_scheduler, cancelled: scc_id, promoted: scc_promoted, message: ""}
     end
 
     to expire(sce_scheduler)
@@ -456,8 +461,6 @@ module ExpressScheduler
             expired: es_count(es_record_number(scr_value.stats, "expired", 0), 0),
             cancelled: es_count(es_record_number(scr_value.stats, "cancelled", 0), 0)
         }
-        set scr_promote to promote_waiting(scr_scheduler)
-        set scr_scheduler to scr_promote.scheduler
         give back {
             ok: yes,
             scheduler: scr_scheduler,

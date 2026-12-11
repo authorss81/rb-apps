@@ -1,0 +1,224 @@
+test "slice2 cli: help version routes and scheduler diagnostics"
+    import RbExpress
+    set help to RbExpress.run_command(["--help"])
+    expect help.ok to be yes
+    expect contains(help.output, "Usage:") to be yes
+    expect contains(help.output, "--verify-journal") to be yes
+    expect contains(help.output, "--compact-journal") to be yes
+    expect contains(help.output, "--recover") to be yes
+
+    set bare to RbExpress.run_command([])
+    expect bare.ok to be yes
+    expect contains(bare.output, "rb-express") to be yes
+    set version to RbExpress.run_command(["--version"])
+    expect version.ok to be yes
+    expect contains(version.output, "rb-express") to be yes
+
+    set routes to RbExpress.run_command(["--routes"])
+    expect routes.ok to be yes
+    expect contains(routes.output, "GET  /health") to be yes
+    expect contains(routes.output, "POST  /echo") to be yes
+    expect contains(routes.output, "GET  /hello/:name") to be yes
+
+    set unknown to RbExpress.run_command(["--not-a-command"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "unknown option") to be yes
+
+    set scheduler to RbExpress.run_command(["--scheduler", "--max-inflight", "2", "--queue-limit", "3"])
+    expect scheduler.ok to be yes
+    set scheduler_status to json.parse(scheduler.output)
+    expect scheduler_status.max_inflight to be 2
+    expect scheduler_status.queue_limit to be 3
+    expect scheduler_status.available to be 2
+
+    set bad_number to RbExpress.run_command(["--scheduler", "--max-inflight", "many"])
+    expect bad_number.ok to be no
+    expect contains(bad_number.message, "needs a number") to be yes
+    set missing_number to RbExpress.run_command(["--scheduler", "--queue-limit"])
+    expect missing_number.ok to be no
+    expect contains(missing_number.message, "needs a value") to be yes
+    set bad_option to RbExpress.run_command(["--scheduler", "--bogus"])
+    expect bad_option.ok to be no
+    expect contains(bad_option.message, "unknown scheduler option") to be yes
+end
+
+test "slice2 cli: configuration validation accepts and rejects documents"
+    import RbExpress
+    set path to "tests/.rbx_cli_config.json"
+    set missing to "tests/.rbx_cli_config_missing.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(missing) then
+        files.delete(missing)
+    end
+
+    set missing_result to RbExpress.run_command(["--check-config", missing])
+    expect missing_result.ok to be no
+    expect contains(missing_result.message, "not found") to be yes
+
+    files.write(path, "{\"body_parser_kind\":\"json\",\"body_parser_options\":{\"limit\":1024},\"cors\":{\"origin\":\"*\"},\"scheduler\":{\"max_inflight\":2}}")
+    set valid to RbExpress.run_command(["--check-config", path])
+    expect valid.ok to be yes
+    set valid_body to json.parse(valid.output)
+    expect valid_body.ok to be yes
+    expect valid_body.config.body_parser_kind to be "json"
+
+    files.write(path, "{\"body_parser_kind\":\"bogus\"}")
+    set invalid_kind to RbExpress.run_command(["--check-config", path])
+    expect invalid_kind.ok to be no
+    expect contains(invalid_kind.message, "unknown body_parser_kind") to be yes
+
+    files.write(path, "{\"body_parser_options\":{\"limit\":0}}")
+    set invalid_limit to RbExpress.run_command(["--check-config", path])
+    expect invalid_limit.ok to be no
+    expect contains(invalid_limit.message, "limit must be positive") to be yes
+
+    files.write(path, "{not json")
+    set malformed to RbExpress.run_command(["--check-config", path])
+    expect malformed.ok to be no
+    expect contains(malformed.message, "cannot parse configuration") to be yes
+
+    files.delete(path)
+end
+
+test "slice2 cli: request replay journals saves loads verifies and repairs"
+    import RbExpress
+    import ExpressStore
+    set request_path to "tests/.rbx_cli_request.txt"
+    set state_path to "tests/.rbx_cli_state.json"
+    set journal_path to "tests/.rbx_cli_journal.log"
+    set cleanup to [request_path, state_path, state_path + ".bak", state_path + ".corrupt", state_path + ".tmp", journal_path, journal_path + ".bak", journal_path + ".tmp"]
+    for each path in cleanup
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+
+    files.write(request_path, "GET /health HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    set first to RbExpress.run_command(["--request", request_path, "--journal", journal_path, "--save-state", state_path])
+    expect first.ok to be yes
+    expect starts_with(first.output, "HTTP/1.1 200 OK\r\n") to be yes
+    set second to RbExpress.run_command(["--request", request_path, "--journal", journal_path, "--save-state", state_path])
+    expect second.ok to be yes
+
+    set verified_state to RbExpress.run_command(["--verify-state", state_path])
+    expect verified_state.ok to be yes
+    set state_body to json.parse(verified_state.output)
+    expect state_body.ok to be yes
+    expect state_body.keys > 0 to be yes
+    expect files.exists(state_path + ".bak") to be yes
+
+    set loaded to RbExpress.run_command(["--load-state", state_path])
+    expect loaded.ok to be yes
+    set loaded_body to json.parse(loaded.output)
+    expect loaded_body.recovered to be no
+    expect loaded_body.routes to be 5
+    expect loaded_body.stats.requests to be 1
+    expect loaded_body.stats.responses to be 1
+
+    set verified_journal to RbExpress.run_command(["--verify-journal", journal_path])
+    expect verified_journal.ok to be yes
+    set journal_body to json.parse(verified_journal.output)
+    expect journal_body.records to be 2
+    expect journal_body.invalid to be no
+    expect journal_body.truncated to be no
+
+    files.write(state_path, "corrupt snapshot payload\n")
+    set corrupt_state to RbExpress.run_command(["--verify-state", state_path])
+    expect corrupt_state.ok to be no
+    set repaired_state to RbExpress.run_command(["--repair-state", state_path])
+    expect repaired_state.ok to be yes
+    set repaired_body to json.parse(repaired_state.output)
+    expect repaired_body.repaired to be yes
+    expect repaired_body.source to be "backup"
+    expect files.exists(state_path + ".corrupt") to be yes
+    expect RbExpress.run_command(["--verify-state", state_path]).ok to be yes
+
+    files.write(journal_path, files.read(journal_path) + "ff deadbeef\n" + ExpressStore.journal_encode({kind: "request", status: 500}))
+    set corrupt_journal to RbExpress.run_command(["--verify-journal", journal_path])
+    expect corrupt_journal.ok to be no
+    expect json.parse(corrupt_journal.output).invalid to be yes
+    set repaired_journal to RbExpress.run_command(["--repair-journal", journal_path])
+    expect repaired_journal.ok to be yes
+    set repaired_journal_body to json.parse(repaired_journal.output)
+    expect repaired_journal_body.repaired to be yes
+    expect repaired_journal_body.records to be 2
+    expect RbExpress.run_command(["--verify-journal", journal_path]).ok to be yes
+
+    set compacted to RbExpress.run_command(["--compact-journal", journal_path, state_path])
+    expect compacted.ok to be yes
+    set compacted_body to json.parse(compacted.output)
+    expect compacted_body.records to be 1
+    set compacted_journal to json.parse(RbExpress.run_command(["--verify-journal", journal_path]).output)
+    expect compacted_journal.records to be 1
+
+    set recovered to RbExpress.run_command(["--recover", "--state", state_path, "--journal", journal_path])
+    expect recovered.ok to be yes
+    set recovered_body to json.parse(recovered.output)
+    expect recovered_body.snapshot to be yes
+    expect recovered_body.journal to be yes
+    expect recovered_body.degraded to be no
+    expect recovered_body.stats.requests > 0 to be yes
+
+    for each path in cleanup
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
+
+test "slice2 cli: malformed persistence and recovery inputs fail safely"
+    import RbExpress
+    import ExpressStore
+    set request_path to "tests/.rbx_cli_bad_request.txt"
+    set state_path to "tests/.rbx_cli_missing_state.json"
+    set journal_path to "tests/.rbx_cli_missing_journal.log"
+    set cleanup to [request_path, state_path, state_path + ".bak", journal_path, journal_path + ".bak"]
+    for each path in cleanup
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+
+    set missing_request to RbExpress.run_command(["--request"])
+    expect missing_request.ok to be no
+    expect contains(missing_request.message, "needs a file path") to be yes
+    set absent_request to RbExpress.run_command(["--request", "tests/.rbx_cli_absent_request.txt"])
+    expect absent_request.ok to be no
+    expect contains(absent_request.message, "not found") to be yes
+
+    files.write(request_path, "POST /echo HTTP/1.1\r\nHost: example.test\r\nContent-Length: 10\r\n\r\nshort")
+    set incomplete to RbExpress.run_command(["--request", request_path])
+    expect incomplete.ok to be no
+    expect contains(incomplete.message, "incomplete request") to be yes
+
+    files.write(request_path, "GET /health HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    set bad_option to RbExpress.run_command(["--request", request_path, "--unknown"])
+    expect bad_option.ok to be no
+    expect contains(bad_option.message, "unknown request option") to be yes
+
+    set missing_verify to RbExpress.run_command(["--verify-state"])
+    expect missing_verify.ok to be no
+    expect contains(missing_verify.message, "needs a file path") to be yes
+    set absent_state to RbExpress.run_command(["--verify-state", state_path])
+    expect absent_state.ok to be no
+    set absent_journal to RbExpress.run_command(["--verify-journal", journal_path])
+    expect absent_journal.ok to be no
+
+    set no_sources to RbExpress.run_command(["--recover", "--state", state_path, "--journal", journal_path])
+    expect no_sources.ok to be no
+    expect contains(no_sources.message, "no recovery source") to be yes
+    set bad_recovery to RbExpress.run_command(["--recover", "--bogus", "value"])
+    expect bad_recovery.ok to be no
+    expect contains(bad_recovery.message, "unknown recovery option") to be yes
+    set missing_recovery_value to RbExpress.run_command(["--recover", "--state"])
+    expect missing_recovery_value.ok to be no
+    expect contains(missing_recovery_value.message, "needs a value") to be yes
+
+    for each path in cleanup
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
