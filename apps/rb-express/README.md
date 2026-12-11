@@ -38,13 +38,15 @@ out, so the framework can be tested and driven without a live network socket.
 - Checksummed application snapshots with atomic temporary-file writes, rotated
   backups, verification, corrupt-primary repair, and tolerant loading.
 - Checksummed append-only journals with verification, torn/invalid-tail repair,
-  checkpoint compaction, resilient replay, and snapshot-plus-journal recovery.
+  checkpoint compaction, resilient replay, batch appends, and
+  snapshot-plus-journal recovery.
 - A deterministic admission scheduler with bounded inflight work, a priority
   waiting queue, deadlines against an injected clock, client-wide cancellation,
-  ticket resumption, and scoped statistics.
+  ticket resumption, graceful queue draining, and scoped statistics.
 - A demo app and CLI for replaying one raw request or reading pipelined
   requests from standard input, plus commands for configuration validation,
-  state and journal maintenance, recovery, and load/save state.
+  journal append/replay, state and journal maintenance, recovery, and
+  durable serve journalling plus load/save state.
 
 ## Layout
 
@@ -61,9 +63,11 @@ apps/rb-express/
   src/modules/express_http.rb  HTTP helpers, parsing, serialization
   src/modules/express_scheduler.rbl deterministic concurrency scheduler
   src/modules/express_store.rbl     snapshots, journals, recovery
+  src/modules/Express*.rbl     canonical import aliases for `.rbl` modules
   modules/*                    import links used by `rb test`
   tests/rb-express_test.rb     deterministic unit and integration tests
   tests/rb-express_slice2_*    persistence, concurrency, and CLI suites
+  tests/rb-express_slice3_*    batch, recovery, draining, and serve suites
 ```
 
 ## Run
@@ -73,8 +77,10 @@ From `apps/rb-express`:
 ```sh
 rb run src/rb-express.rbl --help
 rb run src/rb-express.rbl --request request.txt
-rb run src/rb-express.rbl --serve
+rb run src/rb-express.rbl --serve --journal events.log --save-state app.state
 rb run src/rb-express.rbl --request request.txt --journal events.log --save-state app.state
+rb run src/rb-express.rbl --append-journal events.log --event '{"kind":"stat","name":"requests","amount":1}'
+rb run src/rb-express.rbl --replay-journal events.log
 rb run src/rb-express.rbl --verify-state app.state
 rb run src/rb-express.rbl --repair-journal events.log
 rb run src/rb-express.rbl --recover --state app.state --journal events.log
@@ -83,14 +89,18 @@ rb run src/rb-express.rbl --scheduler --max-inflight 8 --queue-limit 64
 
 `--request FILE` replays one raw HTTP/1.1 request through the demo app and
 prints the serialized response. `--serve` reads pipelined requests from
-standard input and writes responses to standard output.
+standard input and writes responses to standard output; adding `--journal` or
+`--save-state` persists each served request and the accumulated statistics.
 
 `--journal FILE` records a checksummed request event, `--save-state FILE`
 persists checksummed application statistics and scheduler state, and
 `--verify-state`, `--repair-state`, `--verify-journal`, `--repair-journal`, and
-`--compact-journal` maintain those files. `--load-state` restores a snapshot,
-`--recover` combines a snapshot with a replayed journal, and `--check-config`
-validates a JSON or TOML application configuration.
+`--compact-journal` maintain those files. `--append-journal FILE` accepts one or
+more `--event JSON` values or `--event-file FILE` documents and appends them as
+one atomic batch, while `--replay-journal FILE` reports applied and skipped
+records. `--load-state` restores a snapshot, `--recover` combines a snapshot
+with a replayed journal, and `--check-config` validates a JSON or TOML
+application configuration.
 
 Example request:
 
@@ -120,7 +130,11 @@ structured errors, routing, middleware ordering, raw HTTP replay, response
 serialization, the CLI, and the demo app. The Slice 2 suites add snapshot and
 journal persistence, corruption repair, checkpoint compaction, resilient
 recovery, scheduler admission/priority/deadline/cancellation behavior, and CLI
-configuration, recovery, and persistence commands.
+configuration, recovery, and persistence commands. The Slice 3 suite adds batch
+journal appends, complete-record versus torn-tail classification, graceful
+scheduler draining, durable pipelined `--serve` journalling with saved state,
+CLI append/replay validation, and backup-plus-journal recovery under a damaged
+final record.
 
 ## Module API
 
@@ -232,6 +246,7 @@ set started to ExpressScheduler.begin(scheduler, "client", {priority: 5, deadlin
 set scheduler to started.scheduler
 set finished to ExpressScheduler.finish(scheduler, started.ticket.id)
 set cancelled to ExpressScheduler.cancel(scheduler, 2)
+set drained to ExpressScheduler.drain(scheduler)
 set expired to ExpressScheduler.tick(scheduler, 30)
 set status to ExpressScheduler.status(scheduler)
 set snapshot to ExpressScheduler.snapshot(scheduler)
@@ -241,10 +256,12 @@ set restored to ExpressScheduler.restore(snapshot.value)
 Admission assigns monotonically increasing ticket ids and either admits work,
 queues it by priority, or rejects it when the waiting queue is full. Deadlines
 expire against the injected clock, `finish` and `cancel` promote waiting work,
-and `cancel_client` removes every ticket belonging to one client. `restore` is
-a pure deserializer that sanitizes hostile fields and preserves the persisted
-inflight/waiting split. The scheduler is cooperative and deterministic because
-Redblue exposes no threads or timers.
+and `cancel_client` removes every ticket belonging to one client. `drain`
+cancels every waiting ticket while leaving inflight work to finish, which gives
+callers a graceful shutdown point. `restore` is a pure deserializer that
+sanitizes hostile fields and preserves the persisted inflight/waiting split.
+The scheduler is cooperative and deterministic because Redblue exposes no
+threads or timers.
 
 ### `ExpressStore`
 
@@ -256,6 +273,7 @@ set loaded to ExpressStore.load_snapshot("app.state")
 set checked to ExpressStore.snapshot_verify("app.state")
 set repaired to ExpressStore.repair_snapshot("app.state")
 set appended to ExpressStore.journal_append("events.log", {kind: "request", status: 200})
+set batch to ExpressStore.journal_append_batch("events.log", [event_a, event_b])
 set verified to ExpressStore.journal_verify("events.log")
 set replayed to ExpressStore.journal_replay_resilient("events.log")
 set compacted to ExpressStore.journal_compact("events.log", state)
@@ -265,9 +283,12 @@ set recovered to ExpressStore.recover_state("app.state", "events.log", initial, 
 Snapshots and journal records carry a SHA-256 checksum. Saves write a temporary
 sibling and rename it into place after rotating the previous snapshot to
 `.bak`. Journal appends preserve append-only writes when possible and rewrite a
-clean prefix after a torn final record. Recovery loads the newest valid
-snapshot, re-applies checksummed journal events through a reducer, and reports
-whether it had to fall back to a backup or skip damaged records.
+clean prefix after a torn final record; a newline-terminated corrupt final
+record is classified as invalid rather than truncated. `journal_append_batch`
+validates every event and writes one atomic replacement, normalizing a torn
+tail first. Recovery loads the newest valid snapshot, re-applies checksummed
+journal events through a reducer, and reports whether it had to fall back to a
+backup or skip damaged records.
 
 ## Core limitations
 

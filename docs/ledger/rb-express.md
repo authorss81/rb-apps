@@ -37,3 +37,29 @@ persistence, snapshot and journal repair, journal compaction, recovery, and
 malformed persistence inputs. The scheduler and store suites cover admission,
 priority, deadlines, cancellation, snapshot round-trips, corruption, and
 recovery.
+
+## Slice 3 hardening notes
+
+Slice 3 added no new core blocker. `ExpressStore.journal_append_batch` validates
+a list of events, normalizes a torn final record, and writes the combined
+checksummed batch through one atomic replacement. A shared prefix cleaner now
+lets `journal_append` and `journal_append_batch` drop either a torn unterminated
+tail or a newline-terminated corrupt final record before writing, so a later
+append can no longer preserve an invalid mid-file record. `journal_verify` now
+classifies a newline-terminated corrupt final record as invalid while a torn
+unterminated tail remains truncated, so repair and recovery preserve the
+correct prefix. `ExpressScheduler.drain` cancels waiting tickets without
+touching inflight work, giving callers a graceful shutdown boundary.
+
+The CLI now exposes `--append-journal` with repeatable `--event` values or
+`--event-file` documents, `--replay-journal` for resilient summaries, and
+durable `--serve` options that journal each pipelined request and save state.
+The canonical `src/rb-express.rbl` entry resolves its `.rbl` helper modules
+through `src/modules/ExpressStore.rbl` and `src/modules/ExpressScheduler.rbl`,
+and persistence helpers import `ExpressStore` at their call sites so running the
+canonical entry does not depend on a caller having imported the module first.
+`tests/rb-express_slice3_hardening_test.rbl` covers batch append atomicity,
+corrupt-tail classification, queue draining, durable serve journalling, CLI
+validation, and backup-plus-journal recovery. Durability remains bounded by
+RBX-005, listener and threading limits remain RBX-001/RBX-002/RBX-006, and CLI
+failures still exit 0 under RBX-003.

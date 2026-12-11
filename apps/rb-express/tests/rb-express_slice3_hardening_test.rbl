@@ -1,0 +1,308 @@
+// rb-express Slice 3 hardening tests.
+//
+// These deterministic tests cover batch journal writes, corrupt-tail
+// classification, graceful scheduler draining, durable pipelined serving, CLI
+// journal commands, and snapshot-plus-journal recovery. Temporary files live
+// under tests/ and are removed again so the suite is safe to rerun.
+
+test "slice3 store: batch journal append is atomic and recovers torn tails"
+    import ExpressStore
+    set path to "tests/.rbx_s3_batch.log"
+    for each stale in [path, path + ".tmp", path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect ExpressStore.journal_append(path, {kind: "request", status: 200}).ok to be yes
+    files.append(path, "truncated tail")
+    set batch to ExpressStore.journal_append_batch(path, [
+        {kind: "request", status: 201},
+        {kind: "stat", name: "requests", amount: 2},
+        {kind: "request", status: 503}
+    ])
+    expect batch.ok to be yes
+    expect batch.events to be 3
+    expect batch.recovered to be yes
+    expect batch.dropped > 0 to be yes
+    expect batch.written > batch.bytes to be yes
+    set verified to ExpressStore.journal_verify(path)
+    expect verified.ok to be yes
+    expect verified.records to be 4
+    expect verified.valid_bytes to be verified.bytes
+    expect verified.invalid to be no
+    expect verified.truncated to be no
+    set replayed to ExpressStore.journal_replay(path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 4
+    expect replayed.events[3].status to be 503
+
+    set before to files.read(path)
+    expect ExpressStore.journal_append_batch(path, [{kind: "ok"}, "bad"]).ok to be no
+    expect ExpressStore.journal_append_batch(path, []).ok to be no
+    expect ExpressStore.journal_append_batch(path, "nope").ok to be no
+    expect ExpressStore.journal_append_batch("", [{kind: "ok"}]).ok to be no
+    expect files.read(path) is before to be yes
+    for each stale in [path, path + ".tmp", path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "slice3 store: complete corrupt final records are invalid while torn tails truncate"
+    import ExpressStore
+    set path to "tests/.rbx_s3_classify.log"
+    for each stale in [path, path + ".tmp", path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(path, "")
+    set empty to ExpressStore.journal_verify(path)
+    expect empty.ok to be yes
+    expect empty.records to be 0
+    expect empty.invalid to be no
+    expect empty.truncated to be no
+    expect ExpressStore.journal_append(path, {kind: "request", status: 200}).ok to be yes
+    files.append(path, "corrupt record\n")
+    set complete to ExpressStore.journal_verify(path)
+    expect complete.ok to be no
+    expect complete.invalid to be yes
+    expect complete.truncated to be no
+    expect complete.records to be 1
+    expect contains(complete.message, "invalid journal record") to be yes
+    set repaired to ExpressStore.journal_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.records to be 1
+    expect repaired.dropped > 0 to be yes
+    expect ExpressStore.journal_verify(path).ok to be yes
+
+    files.append(path, "torn tail without newline")
+    set torn to ExpressStore.journal_verify(path)
+    expect torn.ok to be yes
+    expect torn.invalid to be no
+    expect torn.truncated to be yes
+    expect torn.records to be 1
+    set torn_repair to ExpressStore.journal_repair(path)
+    expect torn_repair.ok to be yes
+    expect torn_repair.repaired to be yes
+    expect torn_repair.dropped > 0 to be yes
+    set clean to ExpressStore.journal_verify(path)
+    expect clean.ok to be yes
+    expect clean.invalid to be no
+    expect clean.truncated to be no
+    expect clean.records to be 1
+
+    files.append(path, "complete corrupt record\n")
+    set repaired_append to ExpressStore.journal_append(path, {kind: "request", status: 201})
+    expect repaired_append.ok to be yes
+    expect repaired_append.recovered to be yes
+    expect repaired_append.dropped > 0 to be yes
+    set after_append to ExpressStore.journal_verify(path)
+    expect after_append.ok to be yes
+    expect after_append.records to be 2
+    expect after_append.invalid to be no
+    expect after_append.truncated to be no
+    expect ExpressStore.journal_replay(path).events[1].status to be 201
+    for each stale in [path, path + ".tmp", path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "slice3 scheduler: draining waiting work preserves inflight tickets"
+    import ExpressScheduler
+    set scheduler to ExpressScheduler.new_scheduler({max_inflight: 2, queue_limit: 4})
+    for each client in ["a", "b", "c", "d", "e", "f"]
+        set started to ExpressScheduler.begin(scheduler, client, {})
+        set scheduler to started.scheduler
+    end
+    set status to ExpressScheduler.status(scheduler)
+    expect status.inflight to be 2
+    expect status.waiting to be 4
+    expect status.next_ticket to be 7
+    set drained to ExpressScheduler.drain(scheduler)
+    expect drained.ok to be yes
+    expect drained.cancelled to be [3, 4, 5, 6]
+    expect drained.inflight to be 2
+    expect length(drained.scheduler.waiting) to be 0
+    expect drained.scheduler.stats.cancelled to be 4
+    set status to ExpressScheduler.status(drained.scheduler)
+    expect status.inflight to be 2
+    expect status.waiting to be 0
+    expect status.oldest_waiting is nothing to be yes
+
+    set queued to ExpressScheduler.begin(drained.scheduler, "g", {})
+    expect queued.ok to be yes
+    expect queued.state to be "waiting"
+    expect queued.ticket.id to be 7
+    set drained_again to ExpressScheduler.drain(queued.scheduler)
+    expect drained_again.cancelled to be [7]
+    set residual to ExpressScheduler.drain(drained_again.scheduler)
+    expect length(residual.cancelled) to be 0
+    set first_done to ExpressScheduler.finish(drained_again.scheduler, 1)
+    expect first_done.promoted is nothing to be yes
+    set second_done to ExpressScheduler.finish(first_done.scheduler, 2)
+    expect second_done.scheduler.stats.completed to be 2
+    expect ExpressScheduler.status(second_done.scheduler).inflight to be 0
+end
+
+test "slice3 cli: append and replay journal commands handle batches and errors"
+    import RbExpress
+    import ExpressStore
+    set path to "tests/.rbx_s3_cli_journal.log"
+    set events_path to "tests/.rbx_s3_cli_events.json"
+    for each stale in [path, path + ".tmp", path + ".bak", events_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set appended to RbExpress.run_command([
+        "--append-journal", path,
+        "--event", "{\"kind\":\"request\",\"status\":200}",
+        "--event", "{\"kind\":\"request\",\"status\":404}"
+    ])
+    expect appended.ok to be yes
+    set appended_body to json.parse(appended.output)
+    expect appended_body.events to be 2
+    expect appended_body.bytes > 0 to be yes
+    expect ExpressStore.journal_verify(path).records to be 2
+
+    set replayed to RbExpress.run_command(["--replay-journal", path])
+    expect replayed.ok to be yes
+    set replayed_body to json.parse(replayed.output)
+    expect replayed_body.applied to be 2
+    expect replayed_body.skipped to be 0
+    expect replayed_body.clean to be yes
+    expect length(replayed_body.events) to be 2
+    expect replayed_body.events[1].status to be 404
+
+    files.write(events_path, "[{\"kind\":\"request\",\"status\":500},{\"kind\":\"stat\",\"name\":\"errors\",\"amount\":1}]")
+    set file_appended to RbExpress.run_command(["--append-journal", path, "--event-file", events_path])
+    expect file_appended.ok to be yes
+    expect json.parse(file_appended.output).events to be 2
+    expect ExpressStore.journal_verify(path).records to be 4
+
+    set bad_json to RbExpress.run_command(["--append-journal", path, "--event", "{not json"])
+    expect bad_json.ok to be no
+    expect contains(bad_json.message, "cannot parse event") to be yes
+    set non_object to RbExpress.run_command(["--append-journal", path, "--event", "[1,2]"])
+    expect non_object.ok to be no
+    expect contains(non_object.message, "JSON object") to be yes
+    set missing_file to RbExpress.run_command(["--append-journal", path, "--event-file", "tests/.rbx_s3_missing_events.json"])
+    expect missing_file.ok to be no
+    expect contains(missing_file.message, "not found") to be yes
+    set no_events to RbExpress.run_command(["--append-journal", path])
+    expect no_events.ok to be no
+    expect contains(no_events.message, "at least one") to be yes
+    set unknown to RbExpress.run_command(["--append-journal", path, "--bogus", "x"])
+    expect unknown.ok to be no
+    expect contains(unknown.message, "unknown append option") to be yes
+    set missing_path to RbExpress.run_command(["--append-journal"])
+    expect missing_path.ok to be no
+    expect contains(missing_path.message, "needs a file path") to be yes
+    set missing_replay to RbExpress.run_command(["--replay-journal", "tests/.rbx_s3_missing_journal.log"])
+    expect missing_replay.ok to be no
+    expect contains(missing_replay.message, "not found") to be yes
+    for each stale in [path, path + ".tmp", path + ".bak", events_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "slice3 cli: serve persistence journals requests and saves state"
+    import RbExpress
+    import ExpressStore
+    set journal_path to "tests/.rbx_s3_serve_journal.log"
+    set state_path to "tests/.rbx_s3_serve_state.json"
+    for each stale in [journal_path, journal_path + ".tmp", journal_path + ".bak", state_path, state_path + ".tmp", state_path + ".bak", state_path + ".corrupt"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set raw to "GET /health HTTP/1.1\r\nHost: example.test\r\n\r\nGET /missing HTTP/1.1\r\nHost: example.test\r\n\r\n"
+    set served to RbExpress.serve_text_persist(raw, RbExpress.demo_app(0), journal_path, state_path)
+    expect served.count to be 2
+    expect contains(served.output, "HTTP/1.1 200 OK\r\n") to be yes
+    expect contains(served.output, "HTTP/1.1 404 Not Found\r\n") to be yes
+    expect served.journaled to be 2
+    expect length(served.errors) to be 0
+    expect served.saved.ok to be yes
+    expect served.app.stats.requests to be 2
+    expect served.app.stats.responses to be 2
+    expect served.app.stats.not_found to be 1
+
+    set verified_journal to ExpressStore.journal_verify(journal_path)
+    expect verified_journal.ok to be yes
+    expect verified_journal.records to be 2
+    set replayed to ExpressStore.journal_replay(journal_path)
+    expect replayed.events[0].status to be 200
+    expect replayed.events[1].status to be 404
+    set loaded to RbExpress.load_app_state(RbExpress.demo_app(0), state_path)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be no
+    expect loaded.app.stats.requests to be 2
+    expect loaded.app.stats.responses to be 2
+    expect loaded.app.stats.not_found to be 1
+
+    set bad_option to RbExpress.run_command(["--serve", "--bogus", "value"])
+    expect bad_option.ok to be no
+    expect contains(bad_option.message, "unknown serve option") to be yes
+    set missing_value to RbExpress.run_command(["--serve", "--journal"])
+    expect missing_value.ok to be no
+    expect contains(missing_value.message, "needs a value") to be yes
+    set help to RbExpress.run_command(["--serve", "--help"])
+    expect help.ok to be yes
+    expect contains(help.output, "--replay-journal") to be yes
+    for each stale in [journal_path, journal_path + ".tmp", journal_path + ".bak", state_path, state_path + ".tmp", state_path + ".bak", state_path + ".corrupt"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "slice3 recovery: snapshot backup and journal tail recovery stay resilient"
+    import RbExpress
+    import ExpressStore
+    set state_path to "tests/.rbx_s3_recover_state.json"
+    set journal_path to "tests/.rbx_s3_recover_journal.log"
+    for each stale in [state_path, state_path + ".tmp", state_path + ".bak", state_path + ".corrupt", journal_path, journal_path + ".tmp", journal_path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set app to RbExpress.demo_app(0)
+    set base to RbExpress.app_state(app)
+    set base to RbExpress.set_app_state_stat(base, "requests", 5)
+    set base to RbExpress.set_app_state_stat(base, "responses", 5)
+    expect ExpressStore.save_snapshot(state_path, base).ok to be yes
+    expect ExpressStore.save_snapshot(state_path, base).ok to be yes
+    expect files.exists(state_path + ".bak") to be yes
+    files.write(state_path, "corrupt primary snapshot\n")
+    expect ExpressStore.journal_compact(journal_path, base).ok to be yes
+    expect ExpressStore.journal_append(journal_path, {kind: "request", status: 200}).ok to be yes
+    expect ExpressStore.journal_append(journal_path, {kind: "request", status: 404}).ok to be yes
+    files.append(journal_path, "broken-tail")
+
+    set recovered to RbExpress.recover_app_state(app, state_path, journal_path)
+    expect recovered.ok to be yes
+    expect recovered.snapshot to be yes
+    expect recovered.journal to be yes
+    expect recovered.degraded to be no
+    expect recovered.applied to be 3
+    expect recovered.skipped to be 1
+    expect length(recovered.warnings) > 0 to be yes
+    expect recovered.app.stats.requests to be 7
+    expect recovered.app.stats.responses to be 7
+    expect recovered.app.stats.not_found to be 1
+    expect ExpressStore.journal_replay(journal_path).ok to be no
+    expect ExpressStore.journal_replay_resilient(journal_path).ok to be yes
+    for each stale in [state_path, state_path + ".tmp", state_path + ".bak", state_path + ".corrupt", journal_path, journal_path + ".tmp", journal_path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

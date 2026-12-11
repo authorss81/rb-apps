@@ -310,6 +310,18 @@ module ExpressScheduler
         give back {ok: yes, scheduler: sccc_scheduler, cancelled: sccc_cancelled, promoted: sccc_promote.promoted, message: ""}
     end
 
+    to drain(scd_scheduler)
+        set scd_cancelled to []
+        for each scd_ticket in scd_scheduler.waiting
+            set scd_cancelled to push(scd_cancelled, scd_ticket.id)
+        end
+        set scd_scheduler.waiting to []
+        if length(scd_cancelled) > 0 then
+            set scd_scheduler to bump_stat(scd_scheduler, "cancelled", length(scd_cancelled))
+        end
+        give back {ok: yes, scheduler: scd_scheduler, cancelled: scd_cancelled, inflight: length(scd_scheduler.inflight), message: ""}
+    end
+
     to status(scs_scheduler)
         set scs_available to scs_scheduler.max_inflight - length(scs_scheduler.inflight)
         if scs_available < 0 then

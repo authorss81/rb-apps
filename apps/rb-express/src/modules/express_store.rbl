@@ -351,6 +351,49 @@ module ExpressStore
         give back {ok: yes, event: stjd_event, checksum: stjd_parts.checksum, message: ""}
     end
 
+    to journal_clean_prefix(jcp_existing)
+        set jcp_out to {prefix: "", append_only: yes, recovered: no, dropped: 0}
+        if not is_text(jcp_existing) then
+            give back jcp_out
+        end
+        if length(jcp_existing) is 0 then
+            give back jcp_out
+        end
+        set jcp_ends_newline to ends_with(jcp_existing, "\n")
+        set jcp_body to jcp_existing
+        if jcp_ends_newline is yes then
+            set jcp_body to xs_slice_safe(jcp_existing, 0, length(jcp_existing) - 1)
+        end
+        set jcp_start to 0
+        set jcp_last_newline to text.last_index_of(jcp_body, "\n")
+        if jcp_last_newline is not nothing then
+            set jcp_start to jcp_last_newline + 1
+        end
+        set jcp_tail to xs_slice_safe(jcp_body, jcp_start, length(jcp_body) - jcp_start)
+        if trim(jcp_tail) is "" then
+            set jcp_out.prefix to jcp_existing
+            give back jcp_out
+        end
+        set jcp_decoded to journal_decode(jcp_tail)
+        if jcp_decoded.ok is yes then
+            if jcp_ends_newline is yes then
+                set jcp_out.prefix to jcp_existing
+            else
+                set jcp_out.prefix to jcp_existing + "\n"
+                set jcp_out.append_only to no
+            end
+            give back jcp_out
+        end
+        set jcp_out.recovered to yes
+        set jcp_out.append_only to no
+        set jcp_out.dropped to xs_byte_length(jcp_tail)
+        if jcp_ends_newline is yes then
+            set jcp_out.dropped to jcp_out.dropped + 1
+        end
+        set jcp_out.prefix to xs_slice_safe(jcp_existing, 0, jcp_start)
+        give back jcp_out
+    end
+
     to journal_append(stja_path, stja_event)
         if not is_text(stja_path) then
             give back {ok: no, path: stja_path, bytes: 0, recovered: no, dropped: 0, message: "journal path must not be empty"}
@@ -370,28 +413,11 @@ module ExpressStore
         try
             if files.exists(stja_path) is yes then
                 set stja_existing to files.read(stja_path)
-                if length(stja_existing) > 0 then
-                    if ends_with(stja_existing, "\n") then
-                        set stja_prefix to stja_existing
-                    else
-                        set stja_tail_start to 0
-                        set stja_last_newline to text.last_index_of(stja_existing, "\n")
-                        if stja_last_newline is not nothing then
-                            set stja_tail_start to stja_last_newline + 1
-                            set stja_prefix to xs_slice_safe(stja_existing, 0, stja_tail_start)
-                        end
-                        set stja_tail to xs_slice_safe(stja_existing, stja_tail_start, length(stja_existing) - stja_tail_start)
-                        set stja_tail_decoded to journal_decode(stja_tail)
-                        if stja_tail_decoded.ok is yes then
-                            set stja_prefix to stja_existing + "\n"
-                            set stja_append_only to no
-                        else
-                            set stja_recovered to yes
-                            set stja_dropped to xs_byte_length(stja_tail)
-                            set stja_append_only to no
-                        end
-                    end
-                end
+                set stja_clean to journal_clean_prefix(stja_existing)
+                set stja_prefix to stja_clean.prefix
+                set stja_append_only to stja_clean.append_only
+                set stja_recovered to stja_clean.recovered
+                set stja_dropped to stja_clean.dropped
             end
             if stja_append_only is yes then
                 files.append(stja_path, stja_line)
@@ -409,6 +435,67 @@ module ExpressStore
             bytes: xs_byte_length(stja_line),
             recovered: stja_recovered,
             dropped: stja_dropped,
+            message: ""
+        }
+    end
+
+    to journal_append_batch(stjb_path, stjb_events)
+        set stjb_fail to {ok: no, path: stjb_path, events: 0, bytes: 0, written: 0, recovered: no, dropped: 0, message: ""}
+        if not is_text(stjb_path) then
+            set stjb_fail.message to "journal path must not be empty"
+            give back stjb_fail
+        end
+        if trim(stjb_path) is "" then
+            set stjb_fail.message to "journal path must not be empty"
+            give back stjb_fail
+        end
+        if not is_list(stjb_events) then
+            set stjb_fail.message to "journal batch is not a list"
+            give back stjb_fail
+        end
+        if length(stjb_events) is 0 then
+            set stjb_fail.message to "journal batch is empty"
+            give back stjb_fail
+        end
+        set stjb_payload to ""
+        set stjb_count to 0
+        for each stjb_event in stjb_events
+            if not is_record(stjb_event) then
+                set stjb_fail.message to "journal event is not an object"
+                give back stjb_fail
+            end
+            set stjb_payload to stjb_payload + journal_encode(stjb_event)
+            set stjb_count to stjb_count + 1
+        end
+        set stjb_prefix to ""
+        set stjb_recovered to no
+        set stjb_dropped to 0
+        set stjb_temporary to stjb_path + TEMP_SUFFIX
+        try
+            if files.exists(stjb_path) is yes then
+                set stjb_existing to files.read(stjb_path)
+                set stjb_clean to journal_clean_prefix(stjb_existing)
+                set stjb_prefix to stjb_clean.prefix
+                set stjb_recovered to stjb_clean.recovered
+                set stjb_dropped to stjb_clean.dropped
+            end
+            files.write(stjb_temporary, stjb_prefix + stjb_payload)
+            files.rename(stjb_temporary, stjb_path)
+        catch error of Error stjb_problem
+            xs_remove_quiet(stjb_temporary)
+            set stjb_fail.recovered to stjb_recovered
+            set stjb_fail.dropped to stjb_dropped
+            set stjb_fail.message to "cannot append journal batch: " + stjb_problem.message
+            give back stjb_fail
+        end
+        give back {
+            ok: yes,
+            path: stjb_path,
+            events: stjb_count,
+            bytes: xs_byte_length(stjb_payload),
+            written: xs_byte_length(stjb_prefix + stjb_payload),
+            recovered: stjb_recovered,
+            dropped: stjb_dropped,
             message: ""
         }
     end
@@ -465,6 +552,9 @@ module ExpressStore
                         set stjv_j to stjv_j + 1
                     end
                     if stjv_later is yes then
+                        set stjv_out.invalid to yes
+                        set stjv_out.message to "invalid journal record: " + stjv_decoded.message
+                    else if ends_with(stjv_text, "\n") is yes then
                         set stjv_out.invalid to yes
                         set stjv_out.message to "invalid journal record: " + stjv_decoded.message
                     else

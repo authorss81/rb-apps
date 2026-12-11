@@ -220,6 +220,31 @@ module RbExpress
         give back bas_app
     end
 
+    to record_app_response(rar_app, rar_response)
+        set rar_value to rar_app
+        if not is_record(rar_value) then
+            set rar_value to new_app(nothing)
+        end
+        set rar_status to 0
+        if is_record(rar_response) then
+            if is_number(rar_response.status) then
+                set rar_status to rar_response.status
+            end
+        end
+        set rar_value to bump_app_stat(rar_value, "requests", 1)
+        if rar_status >= 500 then
+            set rar_value to bump_app_stat(rar_value, "errors", 1)
+        else if rar_status is 404 then
+            set rar_value to bump_app_stat(rar_value, "not_found", 1)
+        else if rar_status is 405 then
+            set rar_value to bump_app_stat(rar_value, "method_not_allowed", 1)
+        else if rar_status >= 400 then
+            set rar_value to bump_app_stat(rar_value, "errors", 1)
+        end
+        set rar_value to bump_app_stat(rar_value, "responses", 1)
+        give back rar_value
+    end
+
     to ensure_request_id(erid_request)
         if not is_record(erid_request) then
             give back erid_request
@@ -496,11 +521,13 @@ module RbExpress
     end
 
     to save_app_state(svap_app, svap_path)
+        import ExpressStore
         set svap_state to app_state(svap_app)
         give back ExpressStore.save_snapshot(svap_path, svap_state)
     end
 
     to load_app_state(ldap_app, ldap_path)
+        import ExpressStore
         set ldap_loaded to ExpressStore.load_snapshot(ldap_path)
         if ldap_loaded.ok is no then
             give back {ok: no, app: ldap_app, recovered: no, warnings: [], message: ldap_loaded.message}
@@ -562,6 +589,7 @@ module RbExpress
     end
 
     to recover_app_state(rcv_app, rcv_snapshot, rcv_journal)
+        import ExpressStore
         set rcv_state to app_state(rcv_app)
         set rcv_recovered to ExpressStore.recover_state(rcv_snapshot, rcv_journal, rcv_state, app_state_reducer)
         if rcv_recovered.ok is no then
@@ -620,6 +648,7 @@ module RbExpress
     end
 
     to journal_request(jrq_path, jrq_request, jrq_response)
+        import ExpressStore
         give back ExpressStore.journal_append(jrq_path, request_event(jrq_request, jrq_response))
     end
 
@@ -1247,6 +1276,70 @@ module RbExpress
         give back {output: se_output, count: se_count, errors: se_errors}
     end
 
+    to serve_text_persist(stp_raw, stp_app, stp_journal, stp_save)
+        import ExpressHttp
+        set stp_app_value to stp_app
+        if not is_record(stp_app_value) then
+            set stp_app_value to new_app(nothing)
+        end
+        set stp_output to ""
+        set stp_count to 0
+        set stp_offset to 0
+        set stp_errors to []
+        set stp_journaled to 0
+        while stp_offset < length(stp_raw)
+            set stp_rest to ExpressHttp.slice_safe(stp_raw, stp_offset, length(stp_raw) - stp_offset)
+            if trim(stp_rest) is "" then
+                set stp_offset to length(stp_raw)
+            else
+                set stp_result to handle_raw_safe(stp_app_value, stp_rest)
+                if stp_result.need_more is yes then
+                    set stp_errors to push(stp_errors, stp_result.message)
+                    set stp_offset to length(stp_raw)
+                else
+                    set stp_output to stp_output + stp_result.output
+                    set stp_count to stp_count + 1
+                    set stp_app_value to record_app_response(stp_app_value, stp_result.response)
+                    if is_text(stp_journal) then
+                        if trim(stp_journal) is not "" then
+                            if is_record(stp_result.request) and is_record(stp_result.response) then
+                                set stp_journal_result to journal_request(stp_journal, stp_result.request, stp_result.response)
+                                if stp_journal_result.ok is yes then
+                                    set stp_journaled to stp_journaled + 1
+                                else
+                                    set stp_errors to push(stp_errors, stp_journal_result.message)
+                                end
+                            end
+                        end
+                    end
+                    if stp_result.consumed <= 0 then
+                        set stp_offset to length(stp_raw)
+                    else
+                        set stp_offset to stp_offset + stp_result.consumed
+                    end
+                end
+            end
+        end
+        set stp_saved to nothing
+        if is_text(stp_save) then
+            if trim(stp_save) is not "" then
+                set stp_saved to save_app_state(stp_app_value, stp_save)
+                if stp_saved.ok is no then
+                    set stp_errors to push(stp_errors, stp_saved.message)
+                end
+            end
+        end
+        give back {
+            output: stp_output,
+            count: stp_count,
+            errors: stp_errors,
+            journaled: stp_journaled,
+            saved: stp_saved,
+            app: stp_app_value,
+            message: ""
+        }
+    end
+
     to serve_lines(sl_lines, sl_app)
         set sl_input to ""
         if is_list(sl_lines) then
@@ -1317,18 +1410,24 @@ module RbExpress
             "rb-express - Express-style HTTP middleware framework for Redblue",
             "",
             "Usage:",
-            "  rb run src/rb-express.rb --request FILE",
-            "  rb run src/rb-express.rb --request -",
-            "  rb run src/rb-express.rb --serve",
-            "  rb run src/rb-express.rb --check-config FILE",
-            "  rb run src/rb-express.rb --recover --state FILE --journal FILE",
-            "  rb run src/rb-express.rb --help",
+            "  rb run src/rb-express.rbl --request FILE",
+            "  rb run src/rb-express.rbl --request -",
+            "  rb run src/rb-express.rbl --serve [--journal FILE] [--save-state FILE]",
+            "  rb run src/rb-express.rbl --append-journal FILE --event JSON",
+            "  rb run src/rb-express.rbl --replay-journal FILE",
+            "  rb run src/rb-express.rbl --check-config FILE",
+            "  rb run src/rb-express.rbl --recover --state FILE --journal FILE",
+            "  rb run src/rb-express.rbl --help",
             "",
             "Options:",
             "  --request FILE   replay one raw HTTP request through the demo app",
             "  --journal FILE   append a checksummed request record during replay",
             "  --save-state FILE save the demo application state after replay",
             "  --serve          read pipelined HTTP requests from standard input",
+            "  --append-journal FILE append one or more --event JSON records",
+            "  --event JSON     a JSON journal event object for --append-journal",
+            "  --event-file FILE read a JSON event object or list for --append-journal",
+            "  --replay-journal FILE replay a journal and report applied and skipped records",
             "  --routes         print the demo application route table",
             "  --check-config FILE validate a JSON or TOML application configuration",
             "  --verify-state FILE validate a checksummed state snapshot",
@@ -1564,6 +1663,99 @@ module RbExpress
             set rc_saved to save_app_state(demo_app(0), rc_arguments[1])
             give back {ok: rc_saved.ok, output: json.stringify(rc_saved), message: rc_saved.message}
         end
+        if rc_first is "--append-journal" or rc_first is "append-journal" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--append-journal needs a file path"}
+            end
+            set rc_append_path to rc_arguments[1]
+            set rc_append_events to []
+            set rc_i to 2
+            while rc_i < length(rc_arguments)
+                set rc_option to rc_arguments[rc_i]
+                if rc_option is "--event" then
+                    set rc_text_result to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text_result.ok is no then
+                        give back {ok: no, output: "", message: rc_text_result.message}
+                    end
+                    set rc_event_value to nothing
+                    try
+                        set rc_event_value to json.parse(rc_text_result.value)
+                    catch error of Error rc_event_problem
+                        give back {ok: no, output: "", message: "cannot parse event: " + rc_event_problem.message}
+                    end
+                    if not is_record(rc_event_value) then
+                        give back {ok: no, output: "", message: "journal event must be a JSON object"}
+                    end
+                    set rc_append_events to push(rc_append_events, rc_event_value)
+                    set rc_i to rc_i + 2
+                else if rc_option is "--event-file" then
+                    set rc_text_result to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text_result.ok is no then
+                        give back {ok: no, output: "", message: rc_text_result.message}
+                    end
+                    if files.exists(rc_text_result.value) is no then
+                        give back {ok: no, output: "", message: "event file not found: " + rc_text_result.value}
+                    end
+                    set rc_event_read to read_file_text(rc_text_result.value)
+                    if rc_event_read.ok is no then
+                        give back {ok: no, output: "", message: "cannot read " + rc_text_result.value + ": " + rc_event_read.message}
+                    end
+                    set rc_event_value to nothing
+                    try
+                        set rc_event_value to json.parse(rc_event_read.text)
+                    catch error of Error rc_event_file_problem
+                        give back {ok: no, output: "", message: "cannot parse event file: " + rc_event_file_problem.message}
+                    end
+                    if is_list(rc_event_value) then
+                        for each rc_event_item in rc_event_value
+                            if not is_record(rc_event_item) then
+                                give back {ok: no, output: "", message: "journal events must be JSON objects"}
+                            end
+                            set rc_append_events to push(rc_append_events, rc_event_item)
+                        end
+                    else if is_record(rc_event_value) then
+                        set rc_append_events to push(rc_append_events, rc_event_value)
+                    else
+                        give back {ok: no, output: "", message: "event file must contain a JSON object or list"}
+                    end
+                    set rc_i to rc_i + 2
+                else
+                    give back {ok: no, output: "", message: "unknown append option: " + rc_option}
+                end
+            end
+            if length(rc_append_events) is 0 then
+                give back {ok: no, output: "", message: "--append-journal needs at least one --event or --event-file"}
+            end
+            set rc_append_result to nothing
+            if length(rc_append_events) is 1 then
+                set rc_append_result to ExpressStore.journal_append(rc_append_path, rc_append_events[0])
+            else
+                set rc_append_result to ExpressStore.journal_append_batch(rc_append_path, rc_append_events)
+            end
+            give back {ok: rc_append_result.ok, output: json.stringify(rc_append_result), message: rc_append_result.message}
+        end
+        if rc_first is "--replay-journal" or rc_first is "replay-journal" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--replay-journal needs a file path"}
+            end
+            set rc_replay_path to rc_arguments[1]
+            set rc_replay to ExpressStore.journal_replay_resilient(rc_replay_path)
+            if rc_replay.ok is no then
+                give back {ok: no, output: json.stringify(rc_replay), message: rc_replay.message}
+            end
+            set rc_replay_summary to {
+                ok: yes,
+                path: rc_replay_path,
+                applied: rc_replay.applied,
+                skipped: rc_replay.skipped,
+                recovered: rc_replay.recovered,
+                clean: rc_replay.clean,
+                events: rc_replay.events,
+                errors: rc_replay.errors,
+                message: ""
+            }
+            give back {ok: yes, output: json.stringify(rc_replay_summary), message: ""}
+        end
         if rc_first is "--request" or rc_first is "request" then
             if length(rc_arguments) < 2 then
                 give back {ok: no, output: "", message: "--request needs a file path."}
@@ -1633,11 +1825,44 @@ module RbExpress
             give back {ok: yes, output: rc_result.output, message: rc_result.message}
         end
         if rc_first is "--serve" or rc_first is "serve" then
+            set rc_serve_journal to nothing
+            set rc_serve_save to nothing
+            set rc_i to 1
+            while rc_i < length(rc_arguments)
+                set rc_option to rc_arguments[rc_i]
+                if rc_option is "--journal" then
+                    set rc_text_result to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text_result.ok is no then
+                        give back {ok: no, output: "", message: rc_text_result.message}
+                    end
+                    set rc_serve_journal to rc_text_result.value
+                    set rc_i to rc_i + 2
+                else if rc_option is "--save-state" then
+                    set rc_text_result to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text_result.ok is no then
+                        give back {ok: no, output: "", message: rc_text_result.message}
+                    end
+                    set rc_serve_save to rc_text_result.value
+                    set rc_i to rc_i + 2
+                else if rc_option is "--help" then
+                    give back {ok: yes, output: usage(0), message: ""}
+                else
+                    give back {ok: no, output: "", message: "unknown serve option: " + rc_option}
+                end
+            end
+            set rc_serve_durable to no
+            if rc_serve_journal is not nothing or rc_serve_save is not nothing then
+                set rc_serve_durable to yes
+            end
             set rc_app to demo_app(0)
             set rc_raw to read_stdin_text()
             set rc_served to nothing
             if rc_raw is not nothing then
-                set rc_served to serve_text(rc_raw, rc_app)
+                if rc_serve_durable is yes then
+                    set rc_served to serve_text_persist(rc_raw, rc_app, rc_serve_journal, rc_serve_save)
+                else
+                    set rc_served to serve_text(rc_raw, rc_app)
+                end
             else
                 set rc_lines to []
                 set rc_running to yes
@@ -1652,12 +1877,32 @@ module RbExpress
                         set rc_lines to push(rc_lines, rc_line)
                     end
                 end
-                set rc_served to serve_lines(rc_lines, rc_app)
+                if rc_serve_durable is yes then
+                    set rc_input to ""
+                    for each rc_line in rc_lines
+                        set rc_line_text to to_text(rc_line)
+                        set rc_input to rc_input + rc_line_text
+                        if ends_with(rc_line_text, "\n") is no then
+                            set rc_input to rc_input + "\n"
+                        end
+                    end
+                    set rc_served to serve_text_persist(rc_input, rc_app, rc_serve_journal, rc_serve_save)
+                else
+                    set rc_served to serve_lines(rc_lines, rc_app)
+                end
             end
             if rc_served.output is not "" then
                 console.log(rc_served.output)
             end
-            give back {ok: yes, output: "", message: ""}
+            set rc_serve_message to ""
+            if is_record(rc_served) then
+                if is_list(rc_served.errors) then
+                    if length(rc_served.errors) > 0 then
+                        set rc_serve_message to rc_served.errors[0]
+                    end
+                end
+            end
+            give back {ok: yes, output: "", message: rc_serve_message}
         end
         give back {ok: no, output: "", message: "unknown option: " + rc_first + ". Try --help."}
     end
