@@ -221,6 +221,14 @@ to add_cpu(acp_left, acp_right)
     set acp_out.busy to acp_out.user + acp_out.nice + acp_out.system + acp_out.irq + acp_out.softirq + acp_out.steal
     give back acp_out
 end
+to find_core(fcr_cores, fcr_name)
+    for each fcr_core in fcr_cores
+        if fcr_core.name is fcr_name then
+            give back fcr_core
+        end
+    end
+    give back nothing
+end
 to parse_cpu_lines(pcs_lines)
     if is_list(pcs_lines) is no then
         give back {aggregate: zero_cpu("cpu"), cores: [], duplicate_aggregate: no, duplicate_cores: no}
@@ -254,14 +262,6 @@ to parse_cpu_lines(pcs_lines)
         end
     end
     give back {aggregate: pcs_aggregate, cores: pcs_cores, duplicate_aggregate: pcs_duplicate_aggregate, duplicate_cores: pcs_duplicate_cores}
-end
-to find_core(fcr_cores, fcr_name)
-    for each fcr_core in fcr_cores
-        if fcr_core.name is fcr_name then
-            give back fcr_core
-        end
-    end
-    give back nothing
 end
 to core_usages(cusg_previous, cusg_current)
     set cusg_out to []

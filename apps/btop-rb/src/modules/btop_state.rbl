@@ -16,7 +16,7 @@ module BtopState
     constant LOCK_SUFFIX to ".lock"
     constant QUARANTINE_MARK to ".corrupt."
     constant MAX_STATE_BYTES to 5000000
-    constant MAX_FINITE_NUMBER to 1.7976931348623157e308
+    constant STATE_MAX_FINITE_NUMBER to 1.7976931348623157e308
     constant MIN_HISTORY_CAPACITY to 1
     constant MAX_HISTORY_CAPACITY to 10000
     constant MAX_PAGE_SIZE to 500
@@ -61,7 +61,7 @@ module BtopState
 
     to number_or_value(number_or_value_value, number_or_value_fallback)
         if is_number(number_or_value_value) then
-            if number_or_value_value > MAX_FINITE_NUMBER or number_or_value_value < -MAX_FINITE_NUMBER then
+            if number_or_value_value > STATE_MAX_FINITE_NUMBER or number_or_value_value < -STATE_MAX_FINITE_NUMBER then
                 give back number_or_value_fallback
             end
             give back number_or_value_value
@@ -82,7 +82,7 @@ module BtopState
         if number_or_value_parsed is nothing then
             give back number_or_value_fallback
         end
-        if number_or_value_parsed > MAX_FINITE_NUMBER or number_or_value_parsed < -MAX_FINITE_NUMBER then
+        if number_or_value_parsed > STATE_MAX_FINITE_NUMBER or number_or_value_parsed < -STATE_MAX_FINITE_NUMBER then
             give back number_or_value_fallback
         end
         give back number_or_value_parsed
