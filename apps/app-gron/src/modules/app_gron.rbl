@@ -1014,10 +1014,11 @@ module app_gron
         end
         set agpa_i to agpa_i + 1
         set agpa_rhs to text.trim(text.slice(agpa_s, agpa_i, length(agpa_s) - agpa_i))
-        if ends_with(agpa_rhs, ";") then
-            set agpa_rhs to text.slice(agpa_rhs, 0, length(agpa_rhs) - 1)
-        end
         set agpa_parsed to ag_parse_document(agpa_rhs)
+        if agpa_parsed.ok is no and ends_with(agpa_rhs, ";") then
+            set agpa_rhs to text.trim(text.slice(agpa_rhs, 0, length(agpa_rhs) - 1))
+            set agpa_parsed to ag_parse_document(agpa_rhs)
+        end
         if agpa_parsed.ok is no then
             give back {ok: no, segments: [], value: nothing, message: agpa_parsed.message, line: agpa_line_no, column: agpa_parsed.column}
         end

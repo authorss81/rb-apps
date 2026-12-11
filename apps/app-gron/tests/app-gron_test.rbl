@@ -237,3 +237,70 @@ test "gron: CLI flatten unflatten output file strict and usage paths"
         files.delete(dup_path)
     end
 end
+
+test "gron: unflatten preserves semicolons inside strings and optional terminators"
+    import app_gron
+    set stream to "json = {};\njson.semi = \"inside;value\";\njson.last = \"trailing;\""
+    set result to app_gron.unflatten(stream)
+    expect result.ok to be yes
+    expect result.output to be "{\"semi\":\"inside;value\",\"last\":\"trailing;\"}"
+    expect json.stringify(json.parse(result.output)) to be json.stringify(json.parse("{\"semi\":\"inside;value\",\"last\":\"trailing;\"}"))
+end
+
+test "gron: unflatten rejects sparse intermediate array paths"
+    import app_gron
+    set inner to app_gron.unflatten("json = [];\njson[2].a = 1;\n")
+    expect inner.ok to be no
+    expect text.contains(inner.message, "sparse array index") to be yes
+    set nested to app_gron.unflatten("json = {};\njson.a[3].b = 1;\n")
+    expect nested.ok to be no
+    expect text.contains(nested.message, "sparse array index") to be yes
+    set mixed to app_gron.unflatten("json = {};\njson.a[0].b = 1;\njson.a[1].c = 2;\n")
+    expect mixed.ok to be yes
+    expect mixed.output to be "{\"a\":[{\"b\":1},{\"c\":2}]}"
+end
+
+test "gron: invalid number and string tokens are rejected before output"
+    import app_gron
+    set bads to ["+1", ".5", "1.", "1e", "01", "0x10", "\"unterminated", "\"bad\\u12g4\"", "tru", "nul"]
+    for each bad in bads
+        set result to app_gron.flatten(bad)
+        expect result.ok to be no
+        expect result.output to be ""
+        expect length(result.lines) to be 0
+        expect result.exit_code to be 1
+        expect result.line >= 1 to be yes
+        expect result.column >= 1 to be yes
+    end
+end
+
+test "gron: non-text input returns controlled errors"
+    import app_gron
+    set flat to app_gron.flatten(42)
+    expect flat.ok to be no
+    expect text.contains(flat.message, "must be text") to be yes
+    expect flat.output to be ""
+    set round to app_gron.unflatten({a: 1})
+    expect round.ok to be no
+    expect text.contains(round.message, "must be text") to be yes
+    expect round.output to be ""
+end
+
+test "gron: CLI leaves an existing output file untouched on malformed input"
+    import app_gron
+    set bad_path to "tests/.agron_atomic_bad.json"
+    set out_path to "tests/.agron_atomic_out.gron"
+    files.write(bad_path, "{\"a\": [1, 2,}")
+    files.write(out_path, "sentinel\n")
+    set result to app_gron.run_command(["-o", out_path, bad_path])
+    expect result.ok to be no
+    expect result.exit_code to be 1
+    expect result.output to be ""
+    expect files.read(out_path) to be "sentinel\n"
+    if files.exists(bad_path) is yes then
+        files.delete(bad_path)
+    end
+    if files.exists(out_path) is yes then
+        files.delete(out_path)
+    end
+end

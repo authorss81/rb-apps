@@ -11,7 +11,11 @@
 - Duplicate object keys warn and use the documented last-value-wins policy;
   `--strict-duplicates` makes them fatal.
 - Unflatten rejects duplicate assignments, scalar/container conflicts, sparse or
-  negative array indices, malformed path syntax and trailing tokens.
+  negative array indices (including sparse intermediate paths), malformed path
+  syntax and trailing tokens. String values may contain semicolons and the final
+  statement terminator is optional.
+- CLI output is only written after a successful conversion, so malformed input
+  never truncates or partially replaces an existing `--output` file.
 
 ## [BLOCKED_BY_CORE]
 - No streaming file or standard-input API exists. The converter reads the input
@@ -26,5 +30,5 @@
   into memory before parsing, even though the flatten walk itself is iterative.
 
 ## Verification
-- `rb test` (in `apps/app-gron`): 16 tests pass.
+- `rb test` (in `apps/app-gron`): 21 tests pass.
 - `ops-core/verify.sh app-gron target-repo`: pass.
