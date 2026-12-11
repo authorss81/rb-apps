@@ -21,6 +21,8 @@ module HyperfineStore
     constant MAX_LOCK_BYTES to 65536
     constant MAX_HISTORY_RUNS to 200
     constant LOCK_STALE_SECONDS to 300
+    constant STATE_FORMAT to "hyperfine-state"
+    constant STATE_FORMAT_VERSION to 1
 
     // ---- scalar helpers ------------------------------------------------------
     to text_or(hto_value, hto_fallback)
@@ -270,6 +272,66 @@ module HyperfineStore
         give back files.exists("/proc/" + to_text(math.floor(hpa_number)))
     end
 
+    // The start token from /proc/<pid>/stat distinguishes a live process from a
+    // different process that later reused the same pid. Missing /proc data is
+    // treated as "unknown" so the caller can fall back to the pid check.
+    to process_start_token(pst_pid)
+        set pst_number to number_or(pst_pid, nothing)
+        if pst_number is nothing then
+            give back ""
+        end
+        set pst_whole to math.floor(pst_number)
+        if pst_whole <= 0 then
+            give back ""
+        end
+        set pst_text to ""
+        try
+            set pst_text to files.read("/proc/" + to_text(pst_whole) + "/stat")
+        catch error of Error pst_problem
+            give back ""
+        end
+        set pst_close to text.last_index_of(pst_text, ")")
+        if pst_close is nothing then
+            give back ""
+        end
+        set pst_rest to text.slice(pst_text, pst_close + 1, length(pst_text) - pst_close - 1)
+        set pst_parts to []
+        for each pst_part in text.split(pst_rest, " ")
+            set pst_clean to text.trim(pst_part)
+            if pst_clean is not "" then
+                set pst_parts to push(pst_parts, pst_clean)
+            end
+        end
+        if length(pst_parts) <= 19 then
+            give back ""
+        end
+        give back pst_parts[19]
+    end
+
+    to pid_owner_alive(poa_value, poa_token)
+        set poa_number to number_or(poa_value, nothing)
+        if poa_number is nothing then
+            give back no
+        end
+        if poa_number <= 0 then
+            give back no
+        end
+        if pid_alive(poa_number) is no then
+            give back no
+        end
+        if is_text(poa_token) is no then
+            give back yes
+        end
+        if text.trim(poa_token) is "" then
+            give back yes
+        end
+        set poa_current to process_start_token(poa_number)
+        if poa_current is "" then
+            give back yes
+        end
+        give back poa_current is to_text(poa_token)
+    end
+
     to lock_path_for(hlp_state_path)
         if is_blank_text(hlp_state_path) then
             give back ""
@@ -279,7 +341,8 @@ module HyperfineStore
 
     to lock_payload(hlpl_pid, hlpl_session)
         set hlpl_epoch to time.now().seconds
-        give back {app: STORE_APP_NAME, version: STORE_VERSION, pid: hlpl_pid, session: to_text(hlpl_session), epoch: hlpl_epoch, started_at: time.format(hlpl_epoch, "%Y-%m-%d %H:%M:%S")}
+        set hlpl_start to process_start_token(hlpl_pid)
+        give back {app: STORE_APP_NAME, version: STORE_VERSION, pid: hlpl_pid, session: to_text(hlpl_session), epoch: hlpl_epoch, started_at: time.format(hlpl_epoch, "%Y-%m-%d %H:%M:%S"), start: hlpl_start, started_epoch: hlpl_epoch, heartbeat: hlpl_epoch, beats: 0}
     end
 
     to read_lock(hrl_path)
@@ -303,28 +366,37 @@ module HyperfineStore
     end
 
     to lock_owner_stale(hlos_owner, hlos_now)
+        set hlos_pid to number_or(field_of(hlos_owner, "pid", nothing), nothing)
+        set hlos_start to field_of(hlos_owner, "start", nothing)
         set hlos_epoch to number_or(field_of(hlos_owner, "epoch", nothing), nothing)
-        if hlos_epoch is not nothing then
-            if hlos_epoch > 0 then
-                if hlos_now - hlos_epoch > LOCK_STALE_SECONDS then
-                    give back yes
-                end
-                if hlos_epoch > hlos_now + LOCK_STALE_SECONDS then
-                    give back yes
-                end
+        set hlos_heartbeat to number_or(field_of(hlos_owner, "heartbeat", nothing), nothing)
+        set hlos_reference to hlos_epoch
+        if hlos_heartbeat is not nothing then
+            if hlos_reference is nothing then
+                set hlos_reference to hlos_heartbeat
+            else if hlos_heartbeat > hlos_reference then
+                set hlos_reference to hlos_heartbeat
             end
         end
-        set hlos_pid to number_or(field_of(hlos_owner, "pid", nothing), nothing)
+        // A live process always owns its lock, even when a long benchmark run
+        // makes the original timestamp look old. The heartbeat timestamp is
+        // only a fallback for locks that cannot be tied to a live pid.
         if hlos_pid is not nothing then
             if hlos_pid > 0 then
-                if pid_alive(hlos_pid) is yes then
+                if pid_owner_alive(hlos_pid, hlos_start) is yes then
                     give back no
                 end
                 give back yes
             end
         end
-        if hlos_epoch is not nothing then
-            if hlos_epoch > 0 then
+        if hlos_reference is not nothing then
+            if hlos_reference > 0 then
+                if hlos_now - hlos_reference > LOCK_STALE_SECONDS then
+                    give back yes
+                end
+                if hlos_reference > hlos_now + LOCK_STALE_SECONDS then
+                    give back yes
+                end
                 give back no
             end
         end
@@ -415,6 +487,51 @@ module HyperfineStore
         give back halw_last
     end
 
+    to heartbeat_lock(hbl_path, hbl_pid, hbl_session)
+        if is_blank_text(hbl_path) then
+            give back {ok: no, beats: 0, epoch: 0, error: "no lock path given"}
+        end
+        if files.exists(hbl_path) is no then
+            give back {ok: no, beats: 0, epoch: 0, error: "lock is no longer present"}
+        end
+        set hbl_current to read_lock(hbl_path)
+        if hbl_current.ok is no then
+            give back {ok: no, beats: 0, epoch: 0, error: "cannot read lock: " + hbl_current.error}
+        end
+        set hbl_owner_pid to number_or(field_of(hbl_current.owner, "pid", nothing), nothing)
+        if hbl_owner_pid is nothing then
+            give back {ok: no, beats: 0, epoch: 0, error: "lock has no owner pid"}
+        end
+        if hbl_owner_pid is not hbl_pid then
+            give back {ok: no, beats: 0, epoch: 0, error: "lock is owned by pid " + to_text(hbl_owner_pid)}
+        end
+        set hbl_owner_session to to_text(field_of(hbl_current.owner, "session", ""))
+        if hbl_session is not nothing then
+            if hbl_owner_session is not to_text(hbl_session) then
+                give back {ok: no, beats: 0, epoch: 0, error: "lock session does not match the current owner"}
+            end
+        end
+        set hbl_epoch to time.now().seconds
+        set hbl_beats to number_or(field_of(hbl_current.owner, "beats", 0), 0) + 1
+        set hbl_payload to hbl_current.owner
+        set hbl_payload.epoch to hbl_epoch
+        set hbl_payload.heartbeat to hbl_epoch
+        set hbl_payload.beats to hbl_beats
+        set hbl_payload.start to process_start_token(hbl_pid)
+        set hbl_written to write_atomic(hbl_path, json.stringify(hbl_payload) + "\n")
+        if hbl_written.ok is no then
+            give back {ok: no, beats: hbl_beats, epoch: hbl_epoch, error: hbl_written.error}
+        end
+        set hbl_verified to read_lock(hbl_path)
+        if hbl_verified.ok is no then
+            give back {ok: no, beats: hbl_beats, epoch: hbl_epoch, error: "cannot verify refreshed lock: " + hbl_verified.error}
+        end
+        if to_text(field_of(hbl_verified.owner, "session", "")) is not to_text(hbl_session) then
+            give back {ok: no, beats: hbl_beats, epoch: hbl_epoch, error: "lock ownership changed while refreshing"}
+        end
+        give back {ok: yes, beats: hbl_beats, epoch: hbl_epoch, error: ""}
+    end
+
     to release_lock(hrl2_path, hrl2_pid, hrl2_session)
         if is_blank_text(hrl2_path) then
             give back {ok: no, error: "no lock path given"}
@@ -460,6 +577,8 @@ module HyperfineStore
         end
         set hlst_pid to number_or(field_of(hlst_current.owner, "pid", nothing), 0)
         set hlst_epoch to number_or(field_of(hlst_current.owner, "epoch", nothing), 0)
+        set hlst_heartbeat to number_or(field_of(hlst_current.owner, "heartbeat", nothing), hlst_epoch)
+        set hlst_beats to number_or(field_of(hlst_current.owner, "beats", 0), 0)
         set hlst_age to 0
         if hlst_epoch > 0 then
             set hlst_age to time.now().seconds - hlst_epoch
@@ -467,7 +586,7 @@ module HyperfineStore
                 set hlst_age to 0
             end
         end
-        give back {ok: yes, present: yes, stale: lock_owner_stale(hlst_current.owner, time.now().seconds), lock_path: hlst_path, owner: hlst_current.owner, pid: hlst_pid, session: to_text(field_of(hlst_current.owner, "session", "")), age: hlst_age, error: ""}
+        give back {ok: yes, present: yes, stale: lock_owner_stale(hlst_current.owner, time.now().seconds), lock_path: hlst_path, owner: hlst_current.owner, pid: hlst_pid, session: to_text(field_of(hlst_current.owner, "session", "")), age: hlst_age, heartbeat: hlst_heartbeat, beats: hlst_beats, started_at: to_text(field_of(hlst_current.owner, "started_at", "")), start: to_text(field_of(hlst_current.owner, "start", "")), error: ""}
     end
 
     to remove_stale_lock(hrsl_path)
@@ -566,22 +685,64 @@ module HyperfineStore
         give back hns_state
     end
 
-    to state_add_run(hsar_state, hsar_report, hsar_epoch, hsar_label)
-        set hsar_out to normalize_state(hsar_state)
-        set hsar_snapshot to run_snapshot(hsar_report, hsar_epoch, hsar_label)
-        set hsar_existing to hsar_out.runs
-        set hsar_grown to push(hsar_existing, hsar_snapshot)
-        set hsar_out.runs to hsar_grown
-        if length(hsar_out.runs) > MAX_HISTORY_RUNS then
-            set hsar_out.runs to tail_items(hsar_out.runs, MAX_HISTORY_RUNS)
+    to state_add_run_limited(hsarl_state, hsarl_report, hsarl_epoch, hsarl_label, hsarl_limit)
+        set hsarl_out to normalize_state(hsarl_state)
+        set hsarl_snapshot to run_snapshot(hsarl_report, hsarl_epoch, hsarl_label)
+        set hsarl_existing to hsarl_out.runs
+        set hsarl_grown to push(hsarl_existing, hsarl_snapshot)
+        set hsarl_keep to number_or(hsarl_limit, MAX_HISTORY_RUNS)
+        set hsarl_keep to math.floor(hsarl_keep)
+        if hsarl_keep < 1 then
+            set hsarl_keep to 1
         end
-        set hsar_out.updated_at to number_or(hsar_epoch, 0)
-        give back hsar_out
+        if hsarl_keep > MAX_HISTORY_RUNS then
+            set hsarl_keep to MAX_HISTORY_RUNS
+        end
+        set hsarl_out.runs to tail_items(hsarl_grown, hsarl_keep)
+        set hsarl_out.updated_at to number_or(hsarl_epoch, 0)
+        give back hsarl_out
+    end
+
+    to state_add_run(hsar_state, hsar_report, hsar_epoch, hsar_label)
+        give back state_add_run_limited(hsar_state, hsar_report, hsar_epoch, hsar_label, MAX_HISTORY_RUNS)
     end
 
     to state_text(hst_state)
         set hst_out to normalize_state(hst_state)
         give back json.stringify(hst_out)
+    end
+
+    to state_text_checked(hstc_state)
+        set hstc_body to state_text(hstc_state)
+        set hstc_normalized to normalize_state(hstc_state)
+        give back json.stringify({app: STORE_APP_NAME, version: STORE_VERSION, format: STATE_FORMAT, format_version: STATE_FORMAT_VERSION, updated_at: hstc_normalized.updated_at, checksum: hash.sha256(hstc_body), payload: hstc_body})
+    end
+
+    to state_checksum(hsc_state)
+        give back hash.sha256(state_text(hsc_state))
+    end
+
+    to decode_checked_payload(dcp_payload, dcp_checksum)
+        if is_text(dcp_payload) is no or is_text(dcp_checksum) is no then
+            give back {ok: no, state: state_new(), message: "state envelope needs text payload and checksum fields"}
+        end
+        set dcp_expected to text.lowercase(text.trim(dcp_checksum))
+        if length(dcp_expected) is not 64 then
+            give back {ok: no, state: state_new(), message: "state checksum is malformed"}
+        end
+        if regex.is_match(dcp_expected, "^[0-9a-f]+$") is no then
+            give back {ok: no, state: state_new(), message: "state checksum is malformed"}
+        end
+        if hash.sha256(dcp_payload) is not dcp_expected then
+            give back {ok: no, state: state_new(), message: "state checksum does not match its payload"}
+        end
+        set dcp_parsed to nothing
+        try
+            set dcp_parsed to json.parse(dcp_payload)
+        catch error of Error dcp_problem
+            give back {ok: no, state: state_new(), message: "state payload is not valid JSON: " + to_text(dcp_problem.message)}
+        end
+        give back validate_state(dcp_parsed)
     end
 
     to validate_state(hvs_raw)
@@ -625,6 +786,22 @@ module HyperfineStore
         catch error of Error hpst_problem
             give back {ok: no, state: state_new(), message: "state is not valid JSON: " + to_text(hpst_problem.message)}
         end
+        if is_record(hpst_parsed) is yes then
+            if has_field(hpst_parsed, "payload") is yes or has_field(hpst_parsed, "checksum") is yes then
+                if has_field(hpst_parsed, "payload") is no or has_field(hpst_parsed, "checksum") is no then
+                    give back {ok: no, state: state_new(), message: "state envelope is missing its payload or checksum"}
+                end
+                set hpst_format to to_text(field_of(hpst_parsed, "format", ""))
+                if hpst_format is not "" and hpst_format is not STATE_FORMAT then
+                    give back {ok: no, state: state_new(), message: "state envelope format " + hpst_format + " is not supported"}
+                end
+                set hpst_format_version to number_or(field_of(hpst_parsed, "format_version", STATE_FORMAT_VERSION), STATE_FORMAT_VERSION)
+                if hpst_format_version > STATE_FORMAT_VERSION then
+                    give back {ok: no, state: state_new(), message: "state envelope version " + to_text(hpst_format_version) + " is newer than supported " + to_text(STATE_FORMAT_VERSION)}
+                end
+                give back decode_checked_payload(field_of(hpst_parsed, "payload", nothing), field_of(hpst_parsed, "checksum", nothing))
+            end
+        end
         give back validate_state(hpst_parsed)
     end
 
@@ -667,6 +844,42 @@ module HyperfineStore
         give back {ok: yes, state: state_new(), found: yes, recovered: no, reset: yes, source: "", status: "reset", backup: hlsd_backup_path, message: "ignoring unusable state: " + hlsd_primary.message}
     end
 
+    to state_health(hsh_path)
+        set hsh_loaded to load_state(hsh_path)
+        set hsh_bytes to 0
+        set hsh_format to "missing"
+        set hsh_checksum to ""
+        if is_blank_text(hsh_path) is no then
+            if files.exists(hsh_path) is yes then
+                try
+                    set hsh_raw to files.read(hsh_path)
+                    set hsh_bytes to length(hsh_raw)
+                    set hsh_parsed to json.parse(text.trim(hsh_raw))
+                    if is_record(hsh_parsed) is yes then
+                        if has_field(hsh_parsed, "payload") is yes and has_field(hsh_parsed, "checksum") is yes then
+                            set hsh_format to "checksummed"
+                            set hsh_checksum to text.lowercase(to_text(field_of(hsh_parsed, "checksum", "")))
+                        else
+                            set hsh_format to "plain"
+                        end
+                    end
+                catch error of Error hsh_problem
+                    set hsh_format to "unreadable"
+                end
+            else if files.exists(hsh_path + BACKUP_SUFFIX) is yes then
+                set hsh_format to "backup"
+            end
+        end
+        set hsh_ok to yes
+        if hsh_loaded.status is "reset" then
+            set hsh_ok to no
+        end
+        if hsh_loaded.ok is no then
+            set hsh_ok to no
+        end
+        give back {ok: hsh_ok, status: hsh_loaded.status, found: hsh_loaded.found, recovered: hsh_loaded.recovered, reset: hsh_loaded.reset, source: hsh_loaded.source, path: hsh_path, backup: hsh_path + BACKUP_SUFFIX, runs: length(hsh_loaded.state.runs), bytes: hsh_bytes, format: hsh_format, checksum: hsh_checksum, message: hsh_loaded.message}
+    end
+
     to quarantine_state(hqs_path)
         if is_blank_text(hqs_path) then
             give back {ok: yes, path: "", message: ""}
@@ -707,7 +920,11 @@ module HyperfineStore
                 end
             end
         end
-        set hss_written to write_atomic(hss_path, state_text(hss_state) + "\n")
+        set hss_content to state_text_checked(hss_state)
+        if length(hss_content) > MAX_STATE_BYTES then
+            give back {ok: no, path: hss_path, backup: hss_path + BACKUP_SUFFIX, error: "state is larger than " + to_text(MAX_STATE_BYTES) + " bytes"}
+        end
+        set hss_written to write_atomic(hss_path, hss_content + "\n")
         if hss_written.ok is no then
             give back {ok: no, path: hss_path, backup: hss_written.backup, error: hss_written.error}
         end

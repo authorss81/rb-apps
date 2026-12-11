@@ -10,6 +10,11 @@
 - **Workaround:** Failures are reported in the structured result and via `console.error`; callers/tests inspect the returned result.
 - **Needed from core:** `sys.exit(code)` / process status propagation.
 
+## [BLOCKED_BY_CORE] HF-003: No exclusive create or fsync primitive
+- **Impact:** Advisory lock acquisition cannot use an atomic `O_EXCL` create, and persisted state/lock writes cannot fsync the file or parent directory. A crash could still lose a rename, and two processes that both observe a missing lock at the same instant could both believe they acquired it.
+- **Workaround:** Locks are written to a unique temporary file and renamed, then verified against the owner session. State writes are checksummed and backed up before use, live owners are never reclaimed by age, and pid reuse is detected with `/proc/<pid>/stat` start tokens plus heartbeats.
+- **Needed from core:** Atomic exclusive file creation, file/parent-directory fsync, and a simple atomic compare-and-swap or advisory-lock API.
+
 ## Slice 2 hardening notes (no new core blockers)
 
 - Persistence now validates the existing primary before rotating it into the
@@ -22,3 +27,19 @@
 - State and export write failures are reported without discarding the completed
   report; dry-run plans include recorded lifecycle commands.
 - Added `tests/app-hyperfine_slice2_hardening_test.rbl` covering the above.
+
+## Slice 3 hardening notes (new blocker HF-003)
+
+- New state writes use a SHA-256 checksummed envelope while legacy plain state
+  files remain readable; a valid-JSON but altered payload is rejected and the
+  backup is used instead.
+- `--check-state` reports status, format, run count, bytes, and checksum;
+  `--state-max-runs`/`--retain` controls history retention between 1 and 200.
+- Advisory locks now record a `/proc` start token and heartbeat. A live process
+  is never considered stale because its original epoch is old, and pid reuse is
+  detected instead of blocking a new owner forever.
+- `--lock-status` and `--unlock` expose lock inspection and safe stale-lock
+  cleanup; a live owner is always protected.
+- Added `tests/app-hyperfine_slice3_hardening_test.rbl` covering checksums,
+  legacy migration, tamper recovery, lock heartbeat/age, retention, health
+  checks, and lock administration.

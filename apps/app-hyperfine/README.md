@@ -34,6 +34,7 @@ apps/app-hyperfine/
   tests/app-hyperfine_test.rb         deterministic unit and integration tests
   tests/app-hyperfine_hardening_test.rbl  persistence, recovery, locking and regression tests
   tests/app-hyperfine_slice2_hardening_test.rbl  backup-first persistence, lock waiting, and CLI edge cases
+  tests/app-hyperfine_slice3_hardening_test.rbl  checksummed state, lock heartbeat, health checks, and retention
 ```
 
 ## Requirements
@@ -94,8 +95,12 @@ Quote commands that contain spaces so they arrive as one command argument.
 | `--export-markdown FILE` | Write a Markdown report. |
 | `--json`, `--csv`, `--markdown` | Shortcuts for `--output`. |
 | `--state FILE` | Persist history to `FILE` with atomic writes and a `.bak` backup. |
+| `--state-max-runs N` | Keep only the newest `N` runs in the state file (1-200). |
 | `--history` | Show saved run history; no command is required. |
 | `--history-limit N` | Number of history entries to show (default 10). |
+| `--check-state` | Validate the state file, checksum, format, and backup health. |
+| `--lock-status` | Show the advisory lock owner, age, and heartbeat; no command is required. |
+| `--unlock` | Remove a stale advisory lock; a live owner is never removed. |
 | `--baseline FILE` | Compare the current run against a saved state or JSON report. |
 | `--fail-on-regression` | Mark the result as failed when it is slower than the baseline. |
 | `--max-regression PCT` | Allowed slowdown before a regression (default 0) and implies gating. |
@@ -159,8 +164,15 @@ Tabs and spaces also work as separators. Lines starting with `#` are comments.
 
 `--state FILE` appends each completed run to a small JSON history document. The
 write is atomic: content goes to a unique temporary file and is renamed into
-place, while the previous version is rotated to `FILE.bak`. The store keeps the
-most recent 200 runs.
+place, while the previous version is rotated to `FILE.bak`. New writes use a
+SHA-256 checksummed envelope, so a payload that is still valid JSON but has been
+truncated, altered, or partially rewritten is detected before it is trusted.
+Older plain-JSON state files are still accepted. The store keeps the most recent
+200 runs by default, and `--state-max-runs N` can lower that retention window.
+
+`--check-state` reports the state status, format (`checksummed`, `plain`,
+`backup`, `missing`, or `unreadable`), run count, byte size, and checksum without
+running a benchmark, which makes it suitable for scripts and CI health checks.
 
 If the primary state file cannot be parsed, `load_state` falls back to
 `FILE.bak`; if the primary is missing entirely but a backup exists, the backup
@@ -173,11 +185,15 @@ blocks a benchmark, and a failed state or export write leaves the completed
 report intact in its result.
 
 Unless `--no-lock` is given, writes are guarded by `FILE.lock`, which records the
-pid, session, epoch, and start time. A lock owned by a live process is refused
-(optionally waiting with `--lock-timeout`), while stale locks are replaced.
+pid, session, epoch, process start token, heartbeat, and beat count. A lock owned
+by a live process is refused (optionally waiting with `--lock-timeout`), while
+stale locks are replaced. The start token protects against pid reuse, and a long
+live run keeps its lock even if the original timestamp is old. `--lock-status`
+shows the owner, age, and heartbeat, while `--unlock` removes only a stale lock.
 Locks are released on both success and error paths, including baseline and
 replay failures. `--dry-run` plans also display recorded `--shell`, `--setup`,
 `--prepare`, and `--cleanup` lifecycle entries.
+
 
 With `--baseline FILE` the current run is compared against a saved state file or
 a JSON report. Without an explicit file, `--fail-on-regression` and
@@ -191,6 +207,8 @@ reported in text and JSON output, and `--fail-on-regression` sets the result's
 rb run src/app-hyperfine.rb --replay measurements.json --runs 5 --warmup 0 \
   --state my-bench.json 'build --release'
 rb run src/app-hyperfine.rb --state my-bench.json --history
+rb run src/app-hyperfine.rb --state my-bench.json --check-state
+rb run src/app-hyperfine.rb --state my-bench.json --lock-status
 
 # Compare against the previous run and fail on any slowdown
 rb run src/app-hyperfine.rb --replay measurements.json --runs 5 --warmup 0 \
@@ -226,7 +244,9 @@ Tests are deterministic and use temporary replay, state, and export files inside
 the tests directory. They cover argument parsing, parameter expansion, scans,
 statistics, replay parsing, adaptive runs, failure handling, all exporters, the
 CLI entry points, state round-trips, backup-first persistence, missing-primary
-recovery, corrupt-state quarantine, bounded history retention, lock conflicts,
+recovery, corrupt-state quarantine, checksummed-state tamper detection,
+legacy-state migration, configurable retention, state health checks, bounded
+history retention, lock conflicts, lock heartbeat and pid-reuse protection,
 lock waiting and stale takeover, history rendering, baseline comparison,
 regression gating, retries, export format detection, non-fatal persistence and
 export failures, and negative-duration rejection.

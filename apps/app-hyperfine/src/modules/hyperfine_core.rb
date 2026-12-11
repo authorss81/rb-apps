@@ -14,6 +14,7 @@ module Hyperfine
     constant MAX_PARAMETER_VALUES to 10000
     constant ADAPTIVE_THRESHOLD to 0.02
     constant TABLE_WIDTH to 100
+    constant STORE_HISTORY_LIMIT to 200
     // ---- small scalar helpers ------------------------------------------------
     to text_or(hto_value, hto_fallback)
         if is_text(hto_value) then
@@ -1355,7 +1356,7 @@ module Hyperfine
     end
     // ---- CLI argument parsing ------------------------------------------------
     to default_options()
-        give back {commands: [], names: [], name: nothing, runs: DEFAULT_RUNS, warmup: DEFAULT_WARMUP, min_runs: nothing, max_runs: nothing, adaptive: no, parameters: [], parameter_names: [], parameter_step: nothing, setup: nothing, cleanup: nothing, prepare: nothing, shell: nothing, output: "text", export_path: nothing, export_format: nothing, replay: nothing, dry_run: no, ignore_failure: no, verbose: no, help: no, version: no, state: nothing, baseline: nothing, history: no, history_limit: 10, no_lock: no, lock_timeout: 0, retries: 0, fail_on_regression: no, max_regression: nothing, quiet: no, errors: []}
+        give back {commands: [], names: [], name: nothing, runs: DEFAULT_RUNS, warmup: DEFAULT_WARMUP, min_runs: nothing, max_runs: nothing, adaptive: no, parameters: [], parameter_names: [], parameter_step: nothing, setup: nothing, cleanup: nothing, prepare: nothing, shell: nothing, output: "text", export_path: nothing, export_format: nothing, replay: nothing, dry_run: no, ignore_failure: no, verbose: no, help: no, version: no, state: nothing, baseline: nothing, history: no, history_limit: 10, no_lock: no, lock_timeout: 0, retries: 0, fail_on_regression: no, max_regression: nothing, quiet: no, lock_status: no, unlock: no, check_state: no, state_max_runs: nothing, errors: []}
     end
     to parameter_name_used(pnu_options, pnu_name)
         for each pnu_parameter in pnu_options.parameters
@@ -1422,6 +1423,41 @@ module Hyperfine
         end
         if text.starts_with(pha_argument, "--state-file=") then
             set pha_options.state to text.slice(pha_argument, 13, length(pha_argument) - 13)
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--lock-status" or pha_argument is "--lock-info" then
+            set pha_options.lock_status to yes
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--unlock" or pha_argument is "--break-lock" or pha_argument is "--remove-stale-lock" then
+            set pha_options.unlock to yes
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--check-state" or pha_argument is "--validate-state" then
+            set pha_options.check_state to yes
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--state-max-runs" or pha_argument is "--retain" then
+            if pha_index + 1 < length(pha_arguments) then
+                set pha_index to pha_index + 1
+                set pha_parsed to parse_integer_option(pha_arguments[pha_index], pha_options.state_max_runs, pha_options.errors, "--state-max-runs")
+                set pha_options.state_max_runs to pha_parsed.value
+                set pha_options.errors to pha_parsed.errors
+            else
+                set pha_options.errors to push(pha_options.errors, "--state-max-runs needs a value")
+            end
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--state-max-runs=") then
+            set pha_parsed to parse_integer_option(text.slice(pha_argument, 17, length(pha_argument) - 17), pha_options.state_max_runs, pha_options.errors, "--state-max-runs")
+            set pha_options.state_max_runs to pha_parsed.value
+            set pha_options.errors to pha_parsed.errors
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--retain=") then
+            set pha_parsed to parse_integer_option(text.slice(pha_argument, 9, length(pha_argument) - 9), pha_options.state_max_runs, pha_options.errors, "--state-max-runs")
+            set pha_options.state_max_runs to pha_parsed.value
+            set pha_options.errors to pha_parsed.errors
             give back {handled: yes, options: pha_options, index: pha_index}
         end
         if pha_argument is "--baseline" then
@@ -1792,6 +1828,13 @@ module Hyperfine
         if par_options.history_limit < 1 then
             set par_options.errors to push(par_options.errors, "--history-limit must be at least 1")
         end
+        if par_options.state_max_runs is not nothing then
+            if par_options.state_max_runs < 1 then
+                set par_options.errors to push(par_options.errors, "--state-max-runs must be at least 1")
+            else if par_options.state_max_runs > STORE_HISTORY_LIMIT then
+                set par_options.errors to push(par_options.errors, "--state-max-runs cannot exceed " + to_text(STORE_HISTORY_LIMIT))
+            end
+        end
         if par_options.max_regression is not nothing then
             if par_options.max_regression < 0 then
                 set par_options.errors to push(par_options.errors, "--max-regression cannot be negative")
@@ -1852,7 +1895,7 @@ module Hyperfine
         give back par_options
     end
     to help_text(hht_marker)
-        give back APP_NAME + " " + APP_VERSION + " - statistical command benchmark planner and reporter\n\nUsage:\n  rb run src/app-hyperfine.rb [options] COMMAND...\n  rb run src/app-hyperfine.rb [options] --replay FILE COMMAND...\n\nMeasurement options:\n  -r, --runs N              measured runs per benchmark (default 10)\n  -w, --warmup N            discarded warmup runs (default 3)\n      --min-runs N          enable adaptive runs with this minimum\n      --max-runs N          upper bound for adaptive runs\n      --ignore-failure      keep going when a replayed measurement fails\n      --retries N           retry failed measurements up to N times\n\nParameter sweeps:\n  -L, --parameter-list NAME VALUES       comma-separated values\n      --parameter-list NAME=V1,V2        same, inline form\n  -P, --parameter-scan NAME MIN MAX      inclusive numeric scan\n      --parameter-scan NAME=MIN:MAX:STEP same, inline form\n  -D, --parameter-step-size STEP         default scan step (default 1)\n      --parameter-step STEP          alias for --parameter-step-size\n  Use NAME placeholders in commands and names.\n\nInput and output:\n      --replay FILE         read durations from JSON or NAME,DURATION lines\n      --input FILE          alias for --replay\n      --measurements FILE   alias for --replay\n      --dry-run, --plan     print expanded commands without running\n      --output FORMAT       text, json, csv, or markdown\n      --export FILE         write the selected format to FILE\n      --export-json FILE    write JSON to FILE\n      --export-csv FILE     write CSV to FILE\n      --export-markdown FILE write Markdown to FILE\n      --json, --csv, --markdown short cuts for --output\n      --state FILE          persist run history to FILE (atomic writes)\n      --history             show saved run history (no COMMAND needed)\n      --history-limit N     number of history entries to show (default 10)\n      --baseline FILE       compare against a saved state or JSON report\n      --fail-on-regression  mark the result failed when slower than the baseline\n      --max-regression PCT  allowed slowdown before a regression (default 0)\n  -n, --name NAME           name for the corresponding command\n      --command-name NAME   alias for --name\n\nOther:\n      --setup CMD, --prepare CMD, --cleanup CMD  recorded lifecycle commands\n      --shell CMD           requested shell (live execution is blocked)\n      --no-lock             skip the advisory state lock\n      --lock-timeout N      seconds to wait for the state lock (default 0)\n  -q, --quiet               suppress report output (state still saved)\n  -h, --help                show this help\n  -V, --version             show the version\n\nRedblue has no process-execution API, so live commands cannot be timed in-process.\nUse --dry-run to inspect a sweep and --replay FILE to analyse measurements\ncollected by another tool. See docs/ledger/app-hyperfine.md (HF-001)."
+        give back APP_NAME + " " + APP_VERSION + " - statistical command benchmark planner and reporter\n\nUsage:\n  rb run src/app-hyperfine.rb [options] COMMAND...\n  rb run src/app-hyperfine.rb [options] --replay FILE COMMAND...\n\nMeasurement options:\n  -r, --runs N              measured runs per benchmark (default 10)\n  -w, --warmup N            discarded warmup runs (default 3)\n      --min-runs N          enable adaptive runs with this minimum\n      --max-runs N          upper bound for adaptive runs\n      --ignore-failure      keep going when a replayed measurement fails\n      --retries N           retry failed measurements up to N times\n\nParameter sweeps:\n  -L, --parameter-list NAME VALUES       comma-separated values\n      --parameter-list NAME=V1,V2        same, inline form\n  -P, --parameter-scan NAME MIN MAX      inclusive numeric scan\n      --parameter-scan NAME=MIN:MAX:STEP same, inline form\n  -D, --parameter-step-size STEP         default scan step (default 1)\n      --parameter-step STEP          alias for --parameter-step-size\n  Use NAME placeholders in commands and names.\n\nInput and output:\n      --replay FILE         read durations from JSON or NAME,DURATION lines\n      --input FILE          alias for --replay\n      --measurements FILE   alias for --replay\n      --dry-run, --plan     print expanded commands without running\n      --output FORMAT       text, json, csv, or markdown\n      --export FILE         write the selected format to FILE\n      --export-json FILE    write JSON to FILE\n      --export-csv FILE     write CSV to FILE\n      --export-markdown FILE write Markdown to FILE\n      --json, --csv, --markdown short cuts for --output\n      --state FILE          persist run history to FILE (atomic writes)\n      --state-max-runs N    keep only the newest N runs in the state file\n      --history             show saved run history (no COMMAND needed)\n      --history-limit N     number of history entries to show (default 10)\n      --check-state         validate the state file and report its health\n      --lock-status         show the advisory lock owner (no COMMAND needed)\n      --unlock              remove a stale advisory lock (never a live owner)\n      --baseline FILE       compare against a saved state or JSON report\n      --fail-on-regression  mark the result failed when slower than the baseline\n      --max-regression PCT  allowed slowdown before a regression (default 0)\n  -n, --name NAME           name for the corresponding command\n      --command-name NAME   alias for --name\n\nOther:\n      --setup CMD, --prepare CMD, --cleanup CMD  recorded lifecycle commands\n      --shell CMD           requested shell (live execution is blocked)\n      --no-lock             skip the advisory state lock\n      --lock-timeout N      seconds to wait for the state lock (default 0)\n  -q, --quiet               suppress report output (state still saved)\n  -h, --help                show this help\n  -V, --version             show the version\n\nRedblue has no process-execution API, so live commands cannot be timed in-process.\nUse --dry-run to inspect a sweep and --replay FILE to analyse measurements\ncollected by another tool. See docs/ledger/app-hyperfine.md (HF-001)."
     end
     // ---- top-level CLI execution --------------------------------------------
     to run_cli(hrc2_options)
@@ -1867,8 +1910,59 @@ module Hyperfine
             give back {ok: no, output: "", report: nothing, errors: hrc2_options.errors, message: text.join(hrc2_options.errors, "; ")}
         end
         set hrc2_state_path to hrc2_options.state
-        if hrc2_state_path is nothing and hrc2_options.history is yes then
-            set hrc2_state_path to hyperfine_store.default_state_path()
+        if hrc2_state_path is nothing then
+            if hrc2_options.history is yes or hrc2_options.lock_status is yes or hrc2_options.unlock is yes or hrc2_options.check_state is yes then
+                set hrc2_state_path to hyperfine_store.default_state_path()
+            end
+        end
+        if hrc2_options.check_state is yes then
+            set hrc2_health to hyperfine_store.state_health(hrc2_state_path)
+            if hrc2_health.ok is no then
+                give back {ok: no, output: "", report: nothing, errors: [{name: "state", message: hrc2_health.message}], message: hrc2_health.message, state_path: hrc2_state_path}
+            end
+            set hrc2_health_lines to ["State: " + hrc2_state_path, "Status: " + hrc2_health.status, "Format: " + hrc2_health.format, "Runs: " + to_text(hrc2_health.runs), "Bytes: " + to_text(hrc2_health.bytes)]
+            if hrc2_health.checksum is not "" then
+                set hrc2_health_lines to push(hrc2_health_lines, "Checksum: " + hrc2_health.checksum)
+            end
+            if hrc2_health.message is not "" then
+                set hrc2_health_lines to push(hrc2_health_lines, hrc2_health.message)
+            end
+            give back {ok: yes, output: text.join(hrc2_health_lines, "\n"), report: nothing, errors: [], message: "", state_path: hrc2_state_path}
+        end
+        if hrc2_options.lock_status is yes then
+            set hrc2_lock_path to hyperfine_store.lock_path_for(hrc2_state_path)
+            set hrc2_status to hyperfine_store.lock_status(hrc2_lock_path)
+            if hrc2_status.ok is no then
+                give back {ok: no, output: "", report: nothing, errors: [{name: "lock", message: hrc2_status.error}], message: hrc2_status.error, state_path: hrc2_state_path}
+            end
+            if hrc2_status.present is no then
+                give back {ok: yes, output: "No lock held for " + hrc2_state_path + ".", report: nothing, errors: [], message: "", state_path: hrc2_state_path}
+            end
+            set hrc2_status_name to "live"
+            if hrc2_status.stale is yes then
+                set hrc2_status_name to "stale"
+            end
+            set hrc2_status_lines to ["Lock: " + hrc2_lock_path, "Status: " + hrc2_status_name, "PID: " + to_text(hrc2_status.pid), "Session: " + hrc2_status.session, "Age: " + to_text(hrc2_status.age) + "s", "Beats: " + to_text(hrc2_status.beats)]
+            if hrc2_status.started_at is not "" then
+                set hrc2_status_lines to push(hrc2_status_lines, "Started: " + hrc2_status.started_at)
+            end
+            give back {ok: yes, output: text.join(hrc2_status_lines, "\n"), report: nothing, errors: [], message: "", state_path: hrc2_state_path}
+        end
+        if hrc2_options.unlock is yes then
+            set hrc2_lock_path to hyperfine_store.lock_path_for(hrc2_state_path)
+            set hrc2_status to hyperfine_store.lock_status(hrc2_lock_path)
+            if hrc2_status.ok is yes and hrc2_status.present is no then
+                give back {ok: yes, output: "No lock held for " + hrc2_state_path + ".", report: nothing, errors: [], message: "", state_path: hrc2_state_path}
+            end
+            if hrc2_status.ok is yes and hrc2_status.stale is no then
+                set hrc2_live_error to "lock is held by a live owner (pid " + to_text(hrc2_status.pid) + ")"
+                give back {ok: no, output: "", report: nothing, errors: [{name: "lock", message: hrc2_live_error}], message: hrc2_live_error, state_path: hrc2_state_path}
+            end
+            set hrc2_removed to hyperfine_store.remove_stale_lock(hrc2_lock_path)
+            if hrc2_removed.ok is no then
+                give back {ok: no, output: "", report: nothing, errors: [{name: "lock", message: hrc2_removed.error}], message: hrc2_removed.error, state_path: hrc2_state_path}
+            end
+            give back {ok: yes, output: "Removed stale lock " + hrc2_lock_path + ".", report: nothing, errors: [], message: "", state_path: hrc2_state_path}
         end
         if hrc2_options.history is yes and length(hrc2_options.commands) is 0 then
             set hrc2_history_loaded to hyperfine_store.load_state(hrc2_state_path)
@@ -1996,6 +2090,14 @@ module Hyperfine
                 set hrc2_notices to push(hrc2_notices, hrc2_state_loaded.message)
             end
         end
+        if hrc2_locked is yes then
+            set hrc2_heartbeat to hyperfine_store.heartbeat_lock(hrc2_lock_path, hyperfine_store.current_pid(), hrc2_session)
+            if hrc2_heartbeat.ok is no then
+                set hrc2_ok to no
+                set hrc2_notices to push(hrc2_notices, "cannot refresh lock: " + hrc2_heartbeat.error)
+                set hrc2_errors to push(hrc2_errors, {name: "lock", message: hrc2_heartbeat.error})
+            end
+        end
         set hrc2_saved to nothing
         if hrc2_state is not nothing then
             if hrc2_state_loaded.reset is yes or hrc2_state_loaded.recovered is yes then
@@ -2006,7 +2108,11 @@ module Hyperfine
             end
             set hrc2_epoch to time.now().seconds
             set hrc2_label to time.format(hrc2_epoch, "%Y-%m-%d %H:%M:%S")
-            set hrc2_state to hyperfine_store.state_add_run(hrc2_state, hrc2_report, hrc2_epoch, hrc2_label)
+            if hrc2_options.state_max_runs is not nothing then
+                set hrc2_state to hyperfine_store.state_add_run_limited(hrc2_state, hrc2_report, hrc2_epoch, hrc2_label, hrc2_options.state_max_runs)
+            else
+                set hrc2_state to hyperfine_store.state_add_run(hrc2_state, hrc2_report, hrc2_epoch, hrc2_label)
+            end
             set hrc2_saved to hyperfine_store.save_state(hrc2_state_path, hrc2_state)
             if hrc2_saved.ok is no then
                 set hrc2_ok to no
