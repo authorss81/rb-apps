@@ -6,7 +6,8 @@ human-readable sizes, percentage bars, and drill-down navigation.
 
 ## Features
 
-- Incremental scanner state machine with an explicit walk stack.
+- Incremental scanner state machine with an explicit walk stack, plus
+  `tui_open_incremental`/`tui_pump` for live progress before the tree finishes.
 - Bounded event queue (`--queue-limit`) so a renderer can consume partial
   results without letting memory grow with the tree.
 - Per-directory sizes sorted descending with UTF-8 byte sizes, percentages,
@@ -23,6 +24,8 @@ human-readable sizes, percentage bars, and drill-down navigation.
   releases queued work and lets an interactive caller stop a large walk.
 - Permission-denied and read failures become warnings in the node tree and the
   footer instead of aborting the scan.
+- Repeatable `--exclude` globs (`*` and `?`) skip matching files, names, or path
+  fragments while keeping the rest of the scan intact.
 - Repeated directory signatures and ancestor paths stop symlink-style loops.
 - Terminal resize events (`resize WIDTH HEIGHT`) preserve the selected path and
   clip every rendered line to the new width.
@@ -53,6 +56,7 @@ runs safe. `--keys` replays a comma-separated key list without a terminal.
 | `--queue-limit N` | Scanner event queue capacity. |
 | `--max-depth N` | Maximum traversal depth, clamped to 1-128. |
 | `--no-hidden` | Hide dotfiles (included by default, like ncdu). |
+| `-X, --exclude PATTERN` | Skip entries matching a `*`/`?` glob (repeatable). |
 | `--bars` / `--no-bars` | Show or hide percentage bars. |
 | `--bar-width N` | Bar width in characters. |
 | `--min-size N` | Hide entries smaller than N bytes. |

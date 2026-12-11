@@ -475,3 +475,151 @@ test "ncdu: empty directories and malformed resize keys do not crash"
         expect length(line) <= 20 to be yes
     end
 end
+
+test "ncdu: exclude globs remove matching files and subtrees"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.exclude to ["*.txt"]
+    set tree to ncdu_core.scan_tree("tests/fixtures/tree", options)
+    expect tree.size to be 0
+    expect tree.files to be 0
+    set names to []
+    for each child in tree.children
+        set names to push(names, child.name)
+    end
+    expect contains(names, "a.txt") to be no
+    expect contains(names, "dir1") to be yes
+    expect contains(names, "empty") to be yes
+
+    set options.exclude to ["dir1"]
+    set trimmed to ncdu_core.scan_tree("tests/fixtures/tree", options)
+    expect trimmed.size to be 24
+    expect trimmed.files to be 5
+
+    set options.exclude to ["*/nested"]
+    set nested_gone to ncdu_core.scan_tree("tests/fixtures/tree", options)
+    expect nested_gone.size to be 39
+    expect nested_gone.files to be 6
+end
+
+test "ncdu: exclude options parse in both forms"
+    import ncdu_core
+    set parsed to ncdu_core.parse_args(["--exclude", "*.tmp", "-X", "build", "--exclude=*.log", "tests/fixtures/tree"])
+    expect parsed.exclude to be ["*.tmp", "build", "*.log"]
+    expect parsed.target to be "tests/fixtures/tree"
+    set missing to ncdu_core.parse_args(["--exclude"])
+    expect length(missing.errors) to be 1
+    expect ncdu_core.glob_match("*/nested", "tests/fixtures/tree/dir1/nested") to be yes
+    expect ncdu_core.glob_match("a?c.txt", "abc.txt") to be yes
+    expect ncdu_core.glob_match("a?c.txt", "abbc.txt") to be no
+end
+
+test "ncdu: scanner progress tracks partial work before completion"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.queue_limit to 1
+    set scanner to ncdu_core.scanner_new("tests/fixtures/tree", options)
+    set start to ncdu_core.scanner_progress(scanner)
+    expect start.visited to be 0
+    expect start.queued to be 0
+    expect start.partial_size to be 0
+    expect start.done to be no
+    set scanner to ncdu_core.scanner_pump(scanner, 1)
+    set partial to ncdu_core.scanner_progress(scanner)
+    expect partial.visited > 0 to be yes
+    expect partial.queued to be 1
+    expect partial.stack_depth > 0 to be yes
+    expect partial.done to be no
+    set drained to ncdu_core.scanner_drain(scanner)
+    set final to ncdu_core.scanner_progress(drained.scanner)
+    expect final.done to be yes
+    expect final.queued to be 0
+    expect final.partial_size to be 49
+end
+
+test "ncdu: incremental TUI pump renders only after the tree is ready"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.queue_limit to 2
+    set state to ncdu_core.tui_open_incremental("tests/fixtures/tree", options)
+    expect state.scanner is not nothing to be yes
+    expect state.progress.done to be no
+    expect length(state.entries) to be 0
+    set steps to 0
+    while state.scanner is not nothing and steps < 100
+        set state to ncdu_core.tui_pump(state, 1)
+        set steps to steps + 1
+    end
+    expect state.scanner is nothing to be yes
+    expect state.tree.size to be 49
+    expect state.progress.done to be yes
+    expect length(state.entries) to be 6
+    expect state.entries[0].name to be "dir1"
+    expect state.events_consumed > 0 to be yes
+    expect contains(state.message, "scan complete") to be yes
+    set after to ncdu_core.tui_pump(state, 1)
+    expect after.tree.size to be 49
+end
+
+test "ncdu: one-file-system compares injected device identifiers"
+    import ncdu_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/sub") then
+            give back {exists: yes, is_dir: yes, device: "other"}
+        end
+        if candidate is "dev-root" then
+            give back {exists: yes, is_dir: yes, device: "root"}
+        end
+        give back {exists: yes, is_file: yes, size: 3, device: "root"}
+    end
+    set lister to to (candidate)
+        if candidate is "dev-root" then
+            give back ["sub", "a.txt"]
+        end
+        give back []
+    end
+    set options to ncdu_core.default_options()
+    set options.one_file_system to yes
+    set options.metadata to probe
+    set options.list_directory to lister
+    set result to ncdu_core.scan_result("dev-root", options)
+    expect result.tree.size to be 3
+    expect result.tree.files to be 1
+    set boundary to nothing
+    for each child in result.tree.children
+        if child.name is "sub" then
+            set boundary to child
+        end
+    end
+    expect boundary is not nothing to be yes
+    expect boundary.mount_boundary to be yes
+    expect boundary.children to be []
+    expect contains(boundary.errors[0].message, "mount") to be yes
+end
+
+test "ncdu: directory deletion reports partial failure without throwing"
+    import ncdu_core
+    set attempts to {directory: 0}
+    set hook to to (candidate)
+        if candidate is "/virtual/dir" then
+            set attempts.directory to attempts.directory + 1
+            if attempts.directory is 1 then
+                files.read("tests/fixtures/does-not-exist")
+            end
+        end
+        if candidate is "/virtual/dir/b.txt" then
+            files.read("tests/fixtures/does-not-exist")
+        end
+    end
+    set leaf_a to {path: "/virtual/dir/a.txt", name: "a.txt", is_dir: no, children: []}
+    set leaf_b to {path: "/virtual/dir/b.txt", name: "b.txt", is_dir: no, children: []}
+    set directory to {path: "/virtual/dir", name: "dir", is_dir: yes, children: [leaf_a, leaf_b]}
+    set options to ncdu_core.default_options()
+    set options.delete_hook to hook
+    set result to ncdu_core.delete_node(directory, options)
+    expect result.ok to be no
+    expect result.deleted to be ["/virtual/dir/a.txt"]
+    expect length(result.errors) to be 1
+    expect result.errors[0].path to be "/virtual/dir/b.txt"
+    expect result.errors[0].kind to be "delete_error"
+end

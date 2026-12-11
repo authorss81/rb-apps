@@ -129,6 +129,64 @@ module Ncdu
         give back spw_result
     end
 
+    // Iterative glob matcher supporting '*' and '?'.  It is used for
+    // --exclude patterns, which may target a basename or a path fragment.
+    to glob_match(gm_pattern, gm_text)
+        set gm_pi to 0
+        set gm_ti to 0
+        set gm_star to 0 - 1
+        set gm_mark to 0
+        while gm_ti < length(gm_text)
+            set gm_char to text.slice(gm_text, gm_ti, 1)
+            set gm_pat to ""
+            if gm_pi < length(gm_pattern) then
+                set gm_pat to text.slice(gm_pattern, gm_pi, 1)
+            end
+            if gm_pi < length(gm_pattern) then
+                if gm_pat is gm_char or gm_pat is "?" then
+                    set gm_pi to gm_pi + 1
+                    set gm_ti to gm_ti + 1
+                else if gm_pat is "*" then
+                    set gm_star to gm_pi
+                    set gm_mark to gm_ti
+                    set gm_pi to gm_pi + 1
+                else if gm_star >= 0 then
+                    set gm_pi to gm_star + 1
+                    set gm_mark to gm_mark + 1
+                    set gm_ti to gm_mark
+                else
+                    give back no
+                end
+            else if gm_star >= 0 then
+                set gm_pi to gm_star + 1
+                set gm_mark to gm_mark + 1
+                set gm_ti to gm_mark
+            else
+                give back no
+            end
+        end
+        while gm_pi < length(gm_pattern)
+            if text.slice(gm_pattern, gm_pi, 1) is not "*" then
+                give back no
+            end
+            set gm_pi to gm_pi + 1
+        end
+        give back yes
+    end
+
+    to matches_exclusion(mxe_patterns, mxe_path, mxe_name)
+        for each mxe_pattern in mxe_patterns
+            set mxe_clean to to_text(mxe_pattern)
+            if mxe_clean is not "" and glob_match(mxe_clean, to_text(mxe_name)) is yes then
+                give back yes
+            end
+            if mxe_clean is not "" and glob_match(mxe_clean, to_text(mxe_path)) is yes then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to clamp_value(clv_value, clv_low, clv_high)
         if clv_value < clv_low then
             give back clv_low
@@ -242,7 +300,7 @@ module Ncdu
 
     // ---- options and arguments -------------------------------------------
     to default_options()
-        give back {target: ".", targets: [], hidden: yes, one_file_system: no, mount_table: nothing, concurrency: DEFAULT_CONCURRENCY, queue_limit: DEFAULT_QUEUE_LIMIT, max_depth: MAX_WALK_DEPTH, bars: yes, bar_width: DEFAULT_BAR_WIDTH, min_size: 0, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, tui: no, once: no, json: no, help: no, version: no, keys: [], metadata: nothing, list_directory: nothing, read_file: nothing, delete_hook: nothing, errors: []}
+        give back {target: ".", targets: [], hidden: yes, one_file_system: no, mount_table: nothing, exclude: [], concurrency: DEFAULT_CONCURRENCY, queue_limit: DEFAULT_QUEUE_LIMIT, max_depth: MAX_WALK_DEPTH, bars: yes, bar_width: DEFAULT_BAR_WIDTH, min_size: 0, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, tui: no, once: no, json: no, help: no, version: no, keys: [], metadata: nothing, list_directory: nothing, read_file: nothing, delete_hook: nothing, errors: []}
     end
 
     to set_option_value(sov_options, sov_name, sov_value)
@@ -302,6 +360,15 @@ module Ncdu
                 set par_options.bars to yes
             else if par_argument is "--no-bars" then
                 set par_options.bars to no
+            else if par_argument is "--exclude" or par_argument is "-X" then
+                set par_index to par_index + 1
+                if par_index >= length(par_args) then
+                    set par_options.errors to push(par_options.errors, "missing value for " + par_argument)
+                else
+                    set par_options.exclude to push(par_options.exclude, to_text(par_args[par_index]))
+                end
+            else if text.starts_with(par_argument, "--exclude=") then
+                set par_options.exclude to push(par_options.exclude, text.slice(par_argument, 10, length(par_argument) - 10))
             else if text.starts_with(par_argument, "--one-file-system=") then
                 set par_value to text.lowercase(text.trim(text.slice(par_argument, 18, length(par_argument) - 18)))
                 set par_options.one_file_system to par_value is "1" or par_value is "yes" or par_value is "true"
@@ -754,8 +821,8 @@ module Ncdu
                     set scn_frame.index to scn_frame.index + 1
                     set scn.stack to push(scn.stack, scn_frame)
                     if scn_child_name is not "." and scn_child_name is not ".." and (scn_child_name is not "" or scn_frame.index is 0) then
-                        if scanner_options_is_visible(scn, scn_child_name) is yes then
-                            set scn_child_path to to_text(path.join(scn_frame.path, scn_child_name))
+                        set scn_child_path to to_text(path.join(scn_frame.path, scn_child_name))
+                        if scanner_entry_visible(scn.options, scn_child_path, scn_child_name) is yes then
                             set scn_child_ancestors to push(scn_frame.ancestors, scn_frame.resolved)
                             set scn_child_signatures to push(scn_frame.signatures, scn_frame.signature)
                             set scn.stack to push(scn.stack, new_frame(scn_child_name, scn_child_path, scn_frame.depth + 1, scn_child_ancestors, scn_child_signatures, nothing))
@@ -782,6 +849,32 @@ module Ncdu
 
     to scanner_options_is_visible(scn_scanner, scn_name)
         give back item_is_visible(scn_scanner.options, scn_name)
+    end
+
+    to scanner_entry_visible(sev_options, sev_path, sev_name)
+        if item_is_visible(sev_options, sev_name) is no then
+            give back no
+        end
+        if matches_exclusion(record_get(sev_options, "exclude", []), sev_path, sev_name) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    // Progress counters for a cooperative scan.  partial_size is the sum of
+    // completed frame sizes, so a renderer can show forward movement before
+    // the final tree is available.
+    to scanner_progress(scn)
+        set prg_stack to record_get(scn, "stack", [])
+        set prg_partial to 0
+        for each prg_frame in prg_stack
+            set prg_partial to prg_partial + record_get(prg_frame, "size", 0)
+        end
+        set prg_root to record_get(scn, "root", nothing)
+        if prg_root is not nothing then
+            set prg_partial to record_get(prg_root, "size", prg_partial)
+        end
+        give back {visited: record_get(scn, "nodes_visited", 0), queued: length(record_get(scn, "queue", [])), stack_depth: length(prg_stack), done: record_get(scn, "done", no), cancelled: record_get(scn, "cancelled", no), partial_size: prg_partial}
     end
 
     to scanner_pump(scn, scn_max_events)
@@ -953,6 +1046,50 @@ module Ncdu
             set tre_state.selected to 0
         end
         give back tre_state
+    end
+
+    // Open a TUI session around a live scanner.  The renderer can call
+    // tui_pump() between frames, so large trees do not need to finish before
+    // the first frame is shown.  The final sorted tree is installed when the
+    // scanner reports done.
+    to tui_open_incremental(tio_target, tio_options)
+        set tio_scanner to scanner_new(tio_target, tio_options)
+        set tio_tree to empty_node(to_text(tio_target), to_text(tio_target))
+        give back {target: tio_target, options: tio_options, tree: tio_tree, current_path: tio_tree.path, selected: 0, pending_delete: nothing, message: "scanning " + to_text(tio_target), running: yes, width: tio_options.width, height: tio_options.height, warnings: [], entries: [], rescan_count: 0, deleted: 0, scanner: tio_scanner, progress: scanner_progress(tio_scanner), events_consumed: 0}
+    end
+
+    to tui_pump(tpu_state, tpu_max_events)
+        set tpu_scanner to record_get(tpu_state, "scanner", nothing)
+        if tpu_scanner is nothing then
+            give back tpu_state
+        end
+        set tpu_events to record_get(tpu_state, "events_consumed", 0)
+        set tpu_events to tpu_events + length(record_get(tpu_scanner, "queue", []))
+        set tpu_scanner.queue to []
+        set tpu_scanner to scanner_pump(tpu_scanner, tpu_max_events)
+        set tpu_events to tpu_events + length(tpu_scanner.queue)
+        set tpu_scanner.queue to []
+        set tpu_state.scanner to tpu_scanner
+        set tpu_state.events_consumed to tpu_events
+        set tpu_state.progress to scanner_progress(tpu_scanner)
+        if tpu_scanner.done is yes then
+            set tpu_tree to tpu_scanner.root
+            if tpu_tree is nothing then
+                set tpu_tree to empty_node(to_text(tpu_state.target), to_text(tpu_state.target))
+            end
+            set tpu_tree to sort_tree(tpu_tree)
+            set tpu_state.tree to tpu_tree
+            set tpu_state.warnings to tpu_tree.errors
+            if find_node(tpu_tree, tpu_state.current_path) is nothing then
+                set tpu_state.current_path to tpu_tree.path
+            end
+            set tpu_state.scanner to nothing
+            set tpu_state to tui_refresh_entries(tpu_state)
+            set tpu_state.message to "scan complete: " + to_text(tpu_events) + " events"
+        else
+            set tpu_state.message to "scanning: visited " + to_text(tpu_state.progress.visited) + ", queued " + to_text(tpu_state.progress.queued)
+        end
+        give back tpu_state
     end
 
     to tui_selected(tsl_state)
@@ -1456,7 +1593,7 @@ module Ncdu
     end
 
     to help_text(hlt_marker)
-        give back APP_NAME + " " + APP_VERSION + " - interactive disk-usage TUI with incremental scanning and deletion\n\nUsage:\n  rb run src/app-ncdu.rbl [options] [directory]\n  rb run src/app-ncdu.rbl --tui [options] [directory]\n  rb run src/app-ncdu.rbl --once [--json] [options] [directory]\n\nOptions:\n  -x, --one-file-system   do not descend across mount boundaries\n  --mount-table FILE      mount table text or file used by --one-file-system\n  -j, --concurrency N     bounded worker policy (1-" + to_text(MAX_CONCURRENCY) + ")\n  --queue-limit N         scanner event queue capacity (default " + to_text(DEFAULT_QUEUE_LIMIT) + ")\n  --max-depth N           maximum traversal depth (default " + to_text(MAX_WALK_DEPTH) + ")\n  --no-hidden             hide dotfiles\n  --bars / --no-bars      show or hide percentage bars\n  --bar-width N           bar width in characters (default " + to_text(DEFAULT_BAR_WIDTH) + ")\n  --min-size N            hide entries smaller than N bytes\n  --width N               terminal width (default " + to_text(DEFAULT_WIDTH) + ")\n  --height N              terminal height (default " + to_text(DEFAULT_HEIGHT) + ")\n  --tui                   start the interactive line-oriented TUI\n  --once                  render one frame and exit\n  --keys LIST             replay comma-separated keys without a terminal\n  --json                  emit the scan as JSON\n  -h, --help              show this help\n  -V, --version           show the version\n\nKeys: up/down or k/j move, right/enter/l drill in, left/h back, d delete,\ny confirm, n cancel, r rescan, resize WIDTH HEIGHT, q quit. Sizes are UTF-8\nbyte counts; permission failures are warnings and do not abort the scan.\nRedblue has no threads, raw terminal, stat/lstat, or readlink API; see\ndocs/ledger/app-ncdu.md for the recorded workarounds."
+        give back APP_NAME + " " + APP_VERSION + " - interactive disk-usage TUI with incremental scanning and deletion\n\nUsage:\n  rb run src/app-ncdu.rbl [options] [directory]\n  rb run src/app-ncdu.rbl --tui [options] [directory]\n  rb run src/app-ncdu.rbl --once [--json] [options] [directory]\n\nOptions:\n  -x, --one-file-system   do not descend across mount boundaries\n  --mount-table FILE      mount table text or file used by --one-file-system\n  -j, --concurrency N     bounded worker policy (1-" + to_text(MAX_CONCURRENCY) + ")\n  --queue-limit N         scanner event queue capacity (default " + to_text(DEFAULT_QUEUE_LIMIT) + ")\n  --max-depth N           maximum traversal depth (default " + to_text(MAX_WALK_DEPTH) + ")\n  --no-hidden             hide dotfiles\n  -X, --exclude PATTERN   skip entries matching a '*'/'?' glob (repeatable)\n  --bars / --no-bars      show or hide percentage bars\n  --bar-width N           bar width in characters (default " + to_text(DEFAULT_BAR_WIDTH) + ")\n  --min-size N            hide entries smaller than N bytes\n  --width N               terminal width (default " + to_text(DEFAULT_WIDTH) + ")\n  --height N              terminal height (default " + to_text(DEFAULT_HEIGHT) + ")\n  --tui                   start the interactive line-oriented TUI\n  --once                  render one frame and exit\n  --keys LIST             replay comma-separated keys without a terminal\n  --json                  emit the scan as JSON\n  -h, --help              show this help\n  -V, --version           show the version\n\nKeys: up/down or k/j move, right/enter/l drill in, left/h back, d delete,\ny confirm, n cancel, r rescan, resize WIDTH HEIGHT, q quit. Sizes are UTF-8\nbyte counts; permission failures are warnings and do not abort the scan.\nRedblue has no threads, raw terminal, stat/lstat, or readlink API; see\ndocs/ledger/app-ncdu.md for the recorded workarounds."
     end
 
     to option_error_records(oer_messages)
