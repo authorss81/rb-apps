@@ -29,6 +29,7 @@ apps/app-hexyl/
   tests/app-hexyl_interop_test.rbl  od-style dumps, plain hex and refresh behavior
   tests/app-hexyl_production_test.rbl reverse-loop safety, repair-on-prune and CLI conflicts
   tests/app-hexyl_streaming_edge_test.rbl chunk-boundary windows, ranges and binary safety
+  tests/app-hexyl_pager_stream_test.rbl pager page streams and bounded row streaming
 ```
 
 ## Usage
@@ -55,6 +56,12 @@ rb run src/app-hexyl.rb --search-hex "41 42" FILE
 # Change the ASCII-panel border frame
 rb run src/app-hexyl.rb --border unicode FILE
 rb run src/app-hexyl.rb --border none FILE
+
+# Emit every page as a form-feed stream for an external pager
+rb run src/app-hexyl.rb --pager FILE | less -R
+
+# Stream the whole selected window as rows, without page furniture
+rb run src/app-hexyl.rb --stream --skip 4096 --length 65536 FILE
 
 # Machine-readable visible page
 rb run src/app-hexyl.rb --json FILE
@@ -97,8 +104,10 @@ cat FILE | rb run src/app-hexyl.rb -
 | `--group-size N` | Group bytes in the hex panel, 0-64; `0` disables grouping. `--group` is an alias. |
 | `--ascii`, `--no-ascii` | Show or hide the ASCII panel (`--hex-only` is an alias). |
 | `--squeeze`, `--no-squeeze` | Collapse repeated rows into `*`, or show every row. |
+| `--pager`, `--no-pager` | Emit every page as a form-feed (`\f`) stream for an external pager, or print only the selected page. Redblue has no process-spawn API, so app-hexyl writes the page stream and leaves display to the caller. |
+| `--stream`, `--no-stream` | Stream the whole `--skip`/`--length` window as rows without repeating the header and footer. |
 | `--border STYLE` | ASCII-panel frame: `ascii` (default), `unicode`, or `none`. `--border=STYLE` works too; `--no-border` means `none`. |
-| `--chunk-size N` | Byte-window chunk size, 1-1048576 (default 4096). `--buffer-size` is an alias. The CLI still reads the whole UTF-8 file first; chunk helpers bound in-memory window copies. |
+| `--chunk-size N` | Byte-window chunk size, 1-1048576 (default 4096). `--buffer-size` is an alias. Streaming and pager rows copy at most one chunk at a time; the CLI still reads the whole UTF-8 file first because core exposes no seek or binary reader. |
 | `--store PATH` | Bookmark and session store file (default `.hexyl-bookmarks.json`). `--bookmark-file` is an alias. |
 | `--bookmark NAME` | Save the current offset as `NAME`. |
 | `--goto-bookmark NAME` | Jump to a saved bookmark. |
@@ -236,10 +245,12 @@ rb format --check src/modules/hexyl_store.rbl
 
 ## Core limitations
 
-Redblue reads files as UTF-8 text and exposes no binary-safe reader, raw
+Redblue reads files as UTF-8 text and exposes no binary-safe reader, seek, or
+process-spawn API, and no raw
 single-key input, terminal-size detection, process exit status, or file-locking
 API. The app therefore rejects non-UTF-8 files, waits for Enter after each TUI
 command, uses fixed width and row counts, cannot return a non-zero process
 status, and can only detect concurrent store changes with a best-effort digest
-check before the atomic rename. These items are recorded in
-`docs/ledger/app-hexyl.md`.
+check before the atomic rename. `--pager` therefore writes a form-feed page
+stream for an external pager instead of launching one. These items are
+recorded in `docs/ledger/app-hexyl.md`.

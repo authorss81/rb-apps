@@ -1135,6 +1135,177 @@ module Hexyl
         end
         give back hx_render_line_view__lv_text
     end
+    // ---- Bounded streaming and pager integration -------------------------
+    // These helpers render a window one row at a time. Each row copies at most
+    // one chunk-sized slice, so the pager and --stream paths never build a
+    // second full copy of the input window.
+    to hx_stream_finish(state)
+        if is_number(state.size) is no then
+            give back 0
+        end
+        if state.limit is nothing then
+            give back state.size
+        end
+        if is_number(state.limit) is no then
+            give back state.size
+        end
+        if is_number(state.offset) is no then
+            give back 0
+        end
+        set hx_stream_finish__sf_finish to state.offset + state.limit
+        if hx_stream_finish__sf_finish > state.size then
+            set hx_stream_finish__sf_finish to state.size
+        end
+        if hx_stream_finish__sf_finish < state.offset then
+            set hx_stream_finish__sf_finish to state.offset
+        end
+        give back hx_stream_finish__sf_finish
+    end
+    to hx_stream_byte_at(data, source_size, offset, finish, index, row)
+        set hx_stream_byte_at__sba_at to offset + index
+        if hx_stream_byte_at__sba_at >= source_size then
+            give back nothing
+        end
+        if hx_stream_byte_at__sba_at >= finish then
+            give back nothing
+        end
+        if is_list(row.data) is no then
+            give back nothing
+        end
+        set hx_stream_byte_at__sba_relative to hx_stream_byte_at__sba_at - row.offset
+        if hx_stream_byte_at__sba_relative < 0 then
+            give back nothing
+        end
+        if hx_stream_byte_at__sba_relative >= length(row.data) then
+            give back nothing
+        end
+        give back row.data[hx_stream_byte_at__sba_relative]
+    end
+    to hx_stream_render_row(data, offset, width, use_color, finish, match, match_length, view, source_size, chunk_size)
+        set hx_stream_render_row__sr_row to hx_collect_window(data, offset, width, chunk_size)
+        set hx_stream_render_row__sr_cells to []
+        set hx_stream_render_row__sr_ascii to []
+        set hx_stream_render_row__sr_index to 0
+        while hx_stream_render_row__sr_index < width
+            set hx_stream_render_row__sr_value to hx_stream_byte_at(data, source_size, offset, finish, hx_stream_render_row__sr_index, hx_stream_render_row__sr_row)
+            if hx_stream_render_row__sr_value is nothing then
+                set hx_stream_render_row__sr_cells to push(hx_stream_render_row__sr_cells, "  ")
+                set hx_stream_render_row__sr_ascii to push(hx_stream_render_row__sr_ascii, " ")
+            else
+                set hx_stream_render_row__sr_class to hx_byte_class(hx_stream_render_row__sr_value)
+                set hx_stream_render_row__sr_hex to hx_hex_byte_case(hx_stream_render_row__sr_value, view.uppercase)
+                set hx_stream_render_row__sr_char to hx_printable(hx_stream_render_row__sr_value)
+                set hx_stream_render_row__sr_hit to hx_cell_in_match(offset + hx_stream_render_row__sr_index, match, match_length)
+                set hx_stream_render_row__sr_hex to hx_style_cell(hx_stream_render_row__sr_hex, hx_stream_render_row__sr_class, use_color, hx_stream_render_row__sr_hit)
+                set hx_stream_render_row__sr_char to hx_style_cell(hx_stream_render_row__sr_char, hx_stream_render_row__sr_class, use_color, hx_stream_render_row__sr_hit)
+                set hx_stream_render_row__sr_cells to push(hx_stream_render_row__sr_cells, hx_stream_render_row__sr_hex)
+                set hx_stream_render_row__sr_ascii to push(hx_stream_render_row__sr_ascii, hx_stream_render_row__sr_char)
+            end
+            if view.group_size > 0 then
+                if (hx_stream_render_row__sr_index + 1) % view.group_size is 0 and hx_stream_render_row__sr_index + 1 < width then
+                    set hx_stream_render_row__sr_cells to push(hx_stream_render_row__sr_cells, "")
+                end
+            end
+            set hx_stream_render_row__sr_index to hx_stream_render_row__sr_index + 1
+        end
+        set hx_stream_render_row__sr_text to hx_hex_offset_case(offset, hx_offset_field_width(source_size), view.uppercase) + "  " + text.join(hx_stream_render_row__sr_cells, " ")
+        if view.show_ascii is yes then
+            set hx_stream_render_row__sr_text to hx_sidebar_text(hx_stream_render_row__sr_text, hx_view_border(view), text.join(hx_stream_render_row__sr_ascii, ""))
+        end
+        give back hx_stream_render_row__sr_text
+    end
+    to hx_stream_lines(data, offset, rows, width, use_color, finish, match, match_length, view, source_size, chunk_size)
+        set hx_stream_lines__sl_lines to []
+        if is_list(data) is no then
+            give back hx_stream_lines__sl_lines
+        end
+        if is_number(rows) is no then
+            give back hx_stream_lines__sl_lines
+        end
+        if is_number(width) is no then
+            give back hx_stream_lines__sl_lines
+        end
+        set hx_stream_lines__sl_rows to math.floor(rows)
+        set hx_stream_lines__sl_width to math.floor(width)
+        if hx_stream_lines__sl_rows < 1 or hx_stream_lines__sl_width < 1 then
+            give back hx_stream_lines__sl_lines
+        end
+        set hx_stream_lines__sl_size to source_size
+        if is_number(hx_stream_lines__sl_size) is no then
+            set hx_stream_lines__sl_size to length(data)
+        end
+        set hx_stream_lines__sl_finish to finish
+        if is_number(hx_stream_lines__sl_finish) is no then
+            set hx_stream_lines__sl_finish to hx_stream_lines__sl_size
+        end
+        set hx_stream_lines__sl_row to 0
+        while hx_stream_lines__sl_row < hx_stream_lines__sl_rows
+            set hx_stream_lines__sl_line_offset to offset + hx_stream_lines__sl_row * hx_stream_lines__sl_width
+            if hx_stream_lines__sl_line_offset >= hx_stream_lines__sl_size then
+                break
+            end
+            if hx_stream_lines__sl_line_offset >= hx_stream_lines__sl_finish then
+                break
+            end
+            set hx_stream_lines__sl_lines to push(hx_stream_lines__sl_lines, hx_stream_render_row(data, hx_stream_lines__sl_line_offset, hx_stream_lines__sl_width, use_color, hx_stream_lines__sl_finish, match, match_length, view, hx_stream_lines__sl_size, chunk_size))
+            set hx_stream_lines__sl_row to hx_stream_lines__sl_row + 1
+        end
+        give back hx_stream_lines__sl_lines
+    end
+    to hx_stream_page_lines(state, offset)
+        set hx_stream_page_lines__spl_view to hx_view_from_state(state)
+        give back hx_stream_lines(state.data, offset, state.rows, state.width, state.use_color, hx_stream_finish(state), state.search_match, state.search_length, hx_stream_page_lines__spl_view, state.size, state.chunk_size)
+    end
+    to hx_render_stream(state)
+        set hx_render_stream__rs_lines to []
+        if is_list(state.data) is no then
+            give back ""
+        end
+        set hx_render_stream__rs_finish to hx_stream_finish(state)
+        set hx_render_stream__rs_width to state.width
+        if is_number(hx_render_stream__rs_width) is no then
+            set hx_render_stream__rs_width to DEFAULT_WIDTH
+        end
+        set hx_render_stream__rs_width to math.floor(hx_render_stream__rs_width)
+        if hx_render_stream__rs_width < 1 then
+            set hx_render_stream__rs_width to DEFAULT_WIDTH
+        end
+        set hx_render_stream__rs_view to hx_view_from_state(state)
+        set hx_render_stream__rs_offset to state.offset
+        while hx_render_stream__rs_offset < state.size and hx_render_stream__rs_offset < hx_render_stream__rs_finish
+            set hx_render_stream__rs_rows to hx_stream_lines(state.data, hx_render_stream__rs_offset, 1, hx_render_stream__rs_width, state.use_color, hx_render_stream__rs_finish, state.search_match, state.search_length, hx_render_stream__rs_view, state.size, state.chunk_size)
+            if length(hx_render_stream__rs_rows) is 0 then
+                break
+            end
+            for each hx_render_stream__rs_line in hx_render_stream__rs_rows
+                set hx_render_stream__rs_lines to push(hx_render_stream__rs_lines, hx_render_stream__rs_line)
+            end
+            set hx_render_stream__rs_offset to hx_render_stream__rs_offset + hx_render_stream__rs_width
+        end
+        give back text.join(hx_render_stream__rs_lines, "\n")
+    end
+    to hx_pager_page_state(state, offset, finish)
+        set hx_pager_page_state__ps_page to hx_copy_state(state)
+        set hx_pager_page_state__ps_page.offset to offset
+        set hx_pager_page_state__ps_step to 1
+        if is_number(state.rows) is yes and is_number(state.width) is yes then
+            set hx_pager_page_state__ps_step to state.rows * state.width
+        else if is_number(state.width) is yes then
+            set hx_pager_page_state__ps_step to state.width
+        end
+        set hx_pager_page_state__ps_step to math.floor(hx_pager_page_state__ps_step)
+        if hx_pager_page_state__ps_step < 1 then
+            set hx_pager_page_state__ps_step to 1
+        end
+        set hx_pager_page_state__ps_page.limit to finish - offset
+        if hx_pager_page_state__ps_page.limit > hx_pager_page_state__ps_step then
+            set hx_pager_page_state__ps_page.limit to hx_pager_page_state__ps_step
+        end
+        if hx_pager_page_state__ps_page.limit < 0 then
+            set hx_pager_page_state__ps_page.limit to 0
+        end
+        give back hx_pager_page_state__ps_page
+    end
     to hx_rows_equal(data, left, right, count)
         if left < 0 or right < 0 then
             give back no
@@ -1249,7 +1420,7 @@ module Hexyl
     end
     // ---- Viewer state ----------------------------------------------------
     to hx_default_options()
-        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, border: DEFAULT_BORDER, chunk_size: DEFAULT_CHUNK_SIZE, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, stats: no, check_store: no, repair_store: no, prune_store: no, merge_store: nothing, hex_input: nothing, errors: []}
+        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, border: DEFAULT_BORDER, chunk_size: DEFAULT_CHUNK_SIZE, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, stats: no, check_store: no, repair_store: no, prune_store: no, merge_store: nothing, hex_input: nothing, pager: no, stream: no, errors: []}
     end
     to hx_copy_state(state)
         give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, border: hx_state_border(state), chunk_size: state.chunk_size, store_file: state.store_file, store: state.store, store_digest: state.store_digest}
@@ -1411,6 +1582,40 @@ module Hexyl
         end
         set hx_render_screen__rs_lines to push(hx_render_screen__rs_lines, hx_footer(state))
         give back text.join(hx_render_screen__rs_lines, "\n")
+    end
+    to hx_pager_pages(state)
+        set hx_pager_pages__pp_pages to []
+        if is_list(state.data) is no then
+            give back hx_pager_pages__pp_pages
+        end
+        set hx_pager_pages__pp_finish to hx_visible_finish(state)
+        set hx_pager_pages__pp_offset to state.offset
+        if hx_pager_pages__pp_finish <= hx_pager_pages__pp_offset then
+            give back push(hx_pager_pages__pp_pages, hx_render_screen(state))
+        end
+        set hx_pager_pages__pp_step to 1
+        if is_number(state.rows) is yes and is_number(state.width) is yes then
+            set hx_pager_pages__pp_step to state.rows * state.width
+        else if is_number(state.width) is yes then
+            set hx_pager_pages__pp_step to state.width
+        end
+        set hx_pager_pages__pp_step to math.floor(hx_pager_pages__pp_step)
+        if hx_pager_pages__pp_step < 1 then
+            set hx_pager_pages__pp_step to 1
+        end
+        while hx_pager_pages__pp_offset < hx_pager_pages__pp_finish
+            set hx_pager_pages__pp_page to hx_pager_page_state(state, hx_pager_pages__pp_offset, hx_pager_pages__pp_finish)
+            set hx_pager_pages__pp_pages to push(hx_pager_pages__pp_pages, hx_render_screen(hx_pager_pages__pp_page))
+            set hx_pager_pages__pp_previous to hx_pager_pages__pp_offset
+            set hx_pager_pages__pp_offset to hx_pager_pages__pp_offset + hx_pager_pages__pp_step
+            if hx_pager_pages__pp_offset <= hx_pager_pages__pp_previous then
+                break
+            end
+        end
+        give back hx_pager_pages__pp_pages
+    end
+    to hx_render_pager(state)
+        give back text.join(hx_pager_pages(state), bytes.text([12]))
     end
     to hx_render_json(state)
         set hx_render_json__rj_lines to []
@@ -2184,6 +2389,28 @@ module Hexyl
             else if hx_parse_args__pa_argument is "--no-squeeze" then
                 set hx_parse_args__pa_options.squeeze to no
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--pager" or hx_parse_args__pa_argument is "--no-pager" or text.starts_with(hx_parse_args__pa_argument, "--pager=") or hx_parse_args__pa_argument is "--stream" or hx_parse_args__pa_argument is "--no-stream" then
+                if hx_parse_args__pa_argument is "--pager" or hx_parse_args__pa_argument is "--stream" then
+                    if hx_parse_args__pa_argument is "--pager" then
+                        set hx_parse_args__pa_options.pager to yes
+                    else
+                        set hx_parse_args__pa_options.stream to yes
+                    end
+                else if hx_parse_args__pa_argument is "--no-pager" or hx_parse_args__pa_argument is "--no-stream" then
+                    if hx_parse_args__pa_argument is "--no-pager" then
+                        set hx_parse_args__pa_options.pager to no
+                    else
+                        set hx_parse_args__pa_options.stream to no
+                    end
+                else
+                    set hx_parse_args__pa_pager_mode to text.lowercase(text.trim(text.slice(hx_parse_args__pa_argument, 8, length(hx_parse_args__pa_argument) - 8)))
+                    if hx_parse_args__pa_pager_mode is "no" or hx_parse_args__pa_pager_mode is "never" or hx_parse_args__pa_pager_mode is "off" or hx_parse_args__pa_pager_mode is "false" then
+                        set hx_parse_args__pa_options.pager to no
+                    else
+                        set hx_parse_args__pa_options.pager to yes
+                    end
+                end
+                set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
             else if hx_parse_args__pa_argument is "--border" or hx_parse_args__pa_argument is "--no-border" or text.starts_with(hx_parse_args__pa_argument, "--border=") then
                 set hx_parse_args__pa_border_text to nothing
                 if hx_parse_args__pa_argument is "--no-border" then
@@ -2661,7 +2888,7 @@ module Hexyl
     end
     // ---- Help and entry point --------------------------------------------
     to hx_help_text()
-        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n      --columns N       alias for --width (--cols is also accepted)\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --lines N         alias for --rows (--height is also accepted)\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -u, --uppercase       render hex digits in uppercase\n      --lowercase       render hex digits in lowercase\n      --group-size N    group bytes in the hex panel, 0 disables grouping\n      --ascii           show the ASCII panel (default)\n      --no-ascii        hide the ASCII panel\n      --squeeze         collapse repeated rows into '*'\n      --no-squeeze      show every row\n      --border STYLE    ASCII-panel frame: ascii, unicode, or none\n      --no-border       hide the ASCII-panel frame\n      --chunk-size N    byte-window chunk size, 1-" + to_text(MAX_CHUNK_SIZE) + " (default " + to_text(DEFAULT_CHUNK_SIZE) + ")\n      --store PATH      bookmark and session store file (default " + DEFAULT_STORE + ")\n      --bookmark NAME   save the current offset as NAME\n      --goto-bookmark N jump to a saved bookmark\n      --list-bookmarks  list saved bookmarks for FILE (--bookmarks is an alias)\n      --save-session    save the current view for FILE\n      --restore-session restore the saved view for FILE\n      --merge-store P   union bookmarks and sessions from another store P\n      --check-store     validate the bookmark store and report recovery (FILE optional)\n      --repair-store    recovery-check and rewrite a compacted bookmark store (FILE optional)\n      --prune-store     drop bookmarks and sessions whose files no longer exist\n      --from-hex PATH   decode a hex dump from PATH instead of raw bytes\n      --stats           print file and store statistics instead of a page (--json for JSON)\n      --reverse         dump all bytes as hex instead of a page\n  -O, --output PATH     write --reverse output to PATH instead of stdout\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  g +N, g -N            jump forward or backward from the current offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  uppercase, lowercase  toggle uppercase hex digits\n  group N               group the hex panel (0 disables)\n  ascii, no-ascii       toggle the ASCII panel\n  squeeze, no-squeeze   toggle collapsing repeated rows\n  border STYLE          set the ASCII-panel frame (ascii, unicode, none)\n  no-border             hide the ASCII-panel frame\n  bookmark NAME         save the current offset as NAME\n  bookmarks             list saved bookmarks\n  delete-bookmark NAME  forget a saved bookmark\n  goto-bookmark NAME    jump to a saved bookmark\n  save-session          save the current view\n  restore-session       restore the saved view\n  merge-store PATH      union bookmarks and sessions from another store\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n      --columns N       alias for --width (--cols is also accepted)\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --lines N         alias for --rows (--height is also accepted)\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -u, --uppercase       render hex digits in uppercase\n      --lowercase       render hex digits in lowercase\n      --group-size N    group bytes in the hex panel, 0 disables grouping\n      --ascii           show the ASCII panel (default)\n      --no-ascii        hide the ASCII panel\n      --squeeze         collapse repeated rows into '*'\n      --no-squeeze      show every row\n      --pager           emit every page as a form-feed stream for a pager\n      --no-pager        print only the selected page (default)\n      --stream          stream the whole window as rows without page headers\n      --border STYLE    ASCII-panel frame: ascii, unicode, or none\n      --no-border       hide the ASCII-panel frame\n      --chunk-size N    byte-window chunk size, 1-" + to_text(MAX_CHUNK_SIZE) + " (default " + to_text(DEFAULT_CHUNK_SIZE) + ")\n      --store PATH      bookmark and session store file (default " + DEFAULT_STORE + ")\n      --bookmark NAME   save the current offset as NAME\n      --goto-bookmark N jump to a saved bookmark\n      --list-bookmarks  list saved bookmarks for FILE (--bookmarks is an alias)\n      --save-session    save the current view for FILE\n      --restore-session restore the saved view for FILE\n      --merge-store P   union bookmarks and sessions from another store P\n      --check-store     validate the bookmark store and report recovery (FILE optional)\n      --repair-store    recovery-check and rewrite a compacted bookmark store (FILE optional)\n      --prune-store     drop bookmarks and sessions whose files no longer exist\n      --from-hex PATH   decode a hex dump from PATH instead of raw bytes\n      --stats           print file and store statistics instead of a page (--json for JSON)\n      --reverse         dump all bytes as hex instead of a page\n  -O, --output PATH     write --reverse output to PATH instead of stdout\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  g +N, g -N            jump forward or backward from the current offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  uppercase, lowercase  toggle uppercase hex digits\n  group N               group the hex panel (0 disables)\n  ascii, no-ascii       toggle the ASCII panel\n  squeeze, no-squeeze   toggle collapsing repeated rows\n  border STYLE          set the ASCII-panel frame (ascii, unicode, none)\n  no-border             hide the ASCII-panel frame\n  bookmark NAME         save the current offset as NAME\n  bookmarks             list saved bookmarks\n  delete-bookmark NAME  forget a saved bookmark\n  goto-bookmark NAME    jump to a saved bookmark\n  save-session          save the current view\n  restore-session       restore the saved view\n  merge-store PATH      union bookmarks and sessions from another store\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
     end
     to hx_run_tui(state)
         while state.running is yes
@@ -2887,6 +3114,14 @@ module Hexyl
         end
         if main_options.json is yes then
             say hx_json_escape_unsafe(json.stringify(hx_render_json(main_state)))
+            give back nothing
+        end
+        if main_options.pager is yes then
+            say hx_render_pager(main_state)
+            give back nothing
+        end
+        if main_options.stream is yes then
+            say hx_render_stream(main_state)
             give back nothing
         end
         if main_options.interactive is no then
