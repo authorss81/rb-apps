@@ -1,0 +1,239 @@
+test "gron: flatten emits deterministic depth-first assignments"
+    import app_gron
+    set source to "{\"name\":\"Ada\",\"meta\":{\"active\":true,\"score\":1.5},\"tags\":[\"a\",\"b\"],\"nothing\":null}"
+    set result to app_gron.flatten(source)
+    expect result.ok to be yes
+    expect result.exit_code to be 0
+    expect result.output to be "json = {};\njson.name = \"Ada\";\njson.meta = {};\njson.meta.active = true;\njson.meta.score = 1.5;\njson.tags = [];\njson.tags[0] = \"a\";\njson.tags[1] = \"b\";\njson.nothing = null;\n"
+    expect length(result.lines) to be 9
+    expect length(result.warnings) to be 0
+end
+
+test "gron: root scalars and empty containers flatten cleanly"
+    import app_gron
+    expect app_gron.flatten("null").output to be "json = null;\n"
+    expect app_gron.flatten("42").output to be "json = 42;\n"
+    expect app_gron.flatten("\"hi\"").output to be "json = \"hi\";\n"
+    expect app_gron.flatten("{}").output to be "json = {};\n"
+    expect app_gron.flatten("[]").output to be "json = [];\n"
+end
+
+test "gron: path quoting is stable for dotted spaced empty and quoted keys"
+    import app_gron
+    set source to "{\"a.b\":1,\"with space\":2,\"quote\\\"key\":3,\"\":4,\"nested\":{\"x-y\":5}}"
+    set result to app_gron.flatten(source)
+    expect result.ok to be yes
+    expect text.contains(result.output, "json[\"a.b\"] = 1;") to be yes
+    expect text.contains(result.output, "json[\"with space\"] = 2;") to be yes
+    expect text.contains(result.output, "json[\"quote\\\"key\"] = 3;") to be yes
+    expect text.contains(result.output, "json[\"\"] = 4;") to be yes
+    expect text.contains(result.output, "json.nested[\"x-y\"] = 5;") to be yes
+end
+
+test "gron: flattened assignments unflatten to semantically equal JSON"
+    import app_gron
+    set source to "{\"users\":[{\"id\":1,\"name\":\"Ada\",\"tags\":[\"math\",\"code\"],\"ok\":true},{\"id\":2,\"name\":\"Bob\",\"tags\":[],\"ok\":false}],\"meta\":{\"count\":2,\"nested\":{\"deep\":null}},\"unicode\":\"caf\\u00e9\",\"escaped\":\"line\\nbreak\\t\\\"quoted\\\"\"}"
+    set flat to app_gron.flatten(source)
+    expect flat.ok to be yes
+    set round to app_gron.unflatten(flat.output)
+    expect round.ok to be yes
+    expect json.stringify(json.parse(round.output)) to be json.stringify(json.parse(source))
+end
+
+test "gron: very large integers and decimals retain their exact source text"
+    import app_gron
+    set source to "{\"big\":123456789012345678901234567890,\"precise\":0.123456789012345678901234567890,\"sci\":1.234567890123456789e+40,\"tiny\":1e-400,\"negative\":-9007199254740993}"
+    set flat to app_gron.flatten(source)
+    expect flat.ok to be yes
+    expect text.contains(flat.output, "json.big = 123456789012345678901234567890;") to be yes
+    expect text.contains(flat.output, "json.precise = 0.123456789012345678901234567890;") to be yes
+    expect text.contains(flat.output, "json.sci = 1.234567890123456789e+40;") to be yes
+    expect text.contains(flat.output, "json.tiny = 1e-400;") to be yes
+    expect text.contains(flat.output, "json.negative = -9007199254740993;") to be yes
+    set round to app_gron.unflatten(flat.output)
+    expect round.ok to be yes
+    expect text.contains(round.output, "\"big\":123456789012345678901234567890") to be yes
+    expect text.contains(round.output, "\"precise\":0.123456789012345678901234567890") to be yes
+    expect text.contains(round.output, "\"tiny\":1e-400") to be yes
+end
+
+test "gron: duplicate keys warn and use deterministic last value wins"
+    import app_gron
+    set source to "{\"a\":1,\"a\":2,\"b\":{\"x\":1,\"x\":3},\"c\":3}"
+    set flat to app_gron.flatten(source)
+    expect flat.ok to be yes
+    expect length(flat.warnings) to be 2
+    expect text.contains(flat.warnings[0].message, "duplicate object key") to be yes
+    expect text.contains(flat.warnings[0].message, "last value wins") to be yes
+    expect text.contains(flat.output, "json.a = 1;") to be no
+    expect text.contains(flat.output, "json.a = 2;") to be yes
+    expect text.contains(flat.output, "json.b.x = 1;") to be no
+    expect text.contains(flat.output, "json.b.x = 3;") to be yes
+    expect length(flat.lines) to be 5
+end
+
+test "gron: malformed JSON is rejected with position and no partial stream"
+    import app_gron
+    set bads to ["{\"a\":1,}", "{\"a\" 1}", "[1,2,]", "{\"a\":01}", "{\"a\":\"\\q\"}", "{\"a\":1} trailing", "{\"a\":1", "nope"]
+    for each bad in bads
+        set result to app_gron.flatten(bad)
+        expect result.ok to be no
+        expect result.exit_code to be 1
+        expect result.output to be ""
+        expect length(result.lines) to be 0
+        expect result.line >= 1 to be yes
+        expect result.column >= 1 to be yes
+    end
+end
+
+test "gron: malformed JSON reports the line and column of the failure"
+    import app_gron
+    set result to app_gron.flatten("{\"a\": 1,\n  \"b\": }")
+    expect result.ok to be no
+    expect result.line to be 2
+    expect result.column >= 6 to be yes
+    expect text.contains(result.message, "unexpected character") to be yes
+end
+
+test "gron: malformed JSON leaves no output when written through the CLI"
+    import app_gron
+    set path to "tests/.agron_bad.json"
+    files.write(path, "{\"a\":1,}")
+    set result to app_gron.run_command([path])
+    expect result.ok to be no
+    expect result.output to be ""
+    expect result.exit_code to be 1
+    expect result.line to be 1
+    expect result.column >= 1 to be yes
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+end
+
+test "gron: unflatten rejects conflicting duplicate and sparse paths"
+    import app_gron
+    set scalar_parent to app_gron.unflatten("json = {};\njson.a = 1;\njson.a.b = 2;\n")
+    expect scalar_parent.ok to be no
+    expect text.contains(scalar_parent.message, "non-object") to be yes
+    set duplicate to app_gron.unflatten("json = {};\njson.a = 1;\njson.a = 2;\n")
+    expect duplicate.ok to be no
+    expect text.contains(duplicate.message, "duplicate assignment") to be yes
+    set sparse to app_gron.unflatten("json = [];\njson[2] = 1;\n")
+    expect sparse.ok to be no
+    expect text.contains(sparse.message, "sparse array index") to be yes
+    set wrong_kind to app_gron.unflatten("json = [];\njson.a = 1;\n")
+    expect wrong_kind.ok to be no
+    expect text.contains(wrong_kind.message, "non-object") to be yes
+end
+
+test "gron: unflatten rejects malformed assignment syntax cleanly"
+    import app_gron
+    set missing_equals to app_gron.unflatten("json.a 1;\n")
+    expect missing_equals.ok to be no
+    expect text.contains(missing_equals.message, "expected '='") to be yes
+    set bad_root to app_gron.unflatten("other = 1;\n")
+    expect bad_root.ok to be no
+    expect text.contains(bad_root.message, "assignment must start") to be yes
+    set bad_index to app_gron.unflatten("json = [];\njson[-1] = 1;\n")
+    expect bad_index.ok to be no
+    expect text.contains(bad_index.message, "integer") to be yes
+    set trailing to app_gron.unflatten("json = 1; junk\n")
+    expect trailing.ok to be no
+    expect text.contains(trailing.message, "unexpected trailing data") to be yes
+    set empty to app_gron.unflatten("\n\n")
+    expect empty.ok to be no
+    expect text.contains(empty.message, "empty assignment stream") to be yes
+end
+
+test "gron: unflatten accepts quoted keys blank lines and trailing newlines"
+    import app_gron
+    set stream to "\njson = {};\njson[\"a.b\"] = 1;\njson[\"quote\\\"key\"] = \"v\";\n\njson.arr = [];\njson.arr[0] = null;\n"
+    set result to app_gron.unflatten(stream)
+    expect result.ok to be yes
+    expect result.output to be "{\"a.b\":1,\"quote\\\"key\":\"v\",\"arr\":[null]}"
+end
+
+test "gron: strings with escapes and unicode survive a flatten unflatten cycle"
+    import app_gron
+    set source to "{\"s\":\"line\\nbreak\\t\\\"quoted\\\" backslash\\\\end\",\"emoji\":\"\\ud83d\\ude00\",\"cafe\":\"caf\\u00e9\"}"
+    set flat to app_gron.flatten(source)
+    expect flat.ok to be yes
+    set round to app_gron.unflatten(flat.output)
+    expect round.ok to be yes
+    expect json.stringify(json.parse(round.output)) to be json.stringify(json.parse(source))
+end
+
+test "gron: escaped slashes and control escapes are accepted"
+    import app_gron
+    set source to "{\"slash\":\"a\\/b\",\"ctrl\":\"x\\by\\fz\"}"
+    set flat to app_gron.flatten(source)
+    expect flat.ok to be yes
+    expect text.contains(flat.output, "json.slash = \"a/b\";") to be yes
+    set round to app_gron.unflatten(flat.output)
+    expect round.ok to be yes
+    set expected to "{\"slash\":\"a/b\",\"ctrl\":\"x\\by\\fz\"}"
+    expect json.stringify(json.parse(round.output)) to be json.stringify(json.parse(expected))
+end
+
+test "gron: excessive nesting is rejected before recursion can exhaust the stack"
+    import app_gron
+    set open to ""
+    set close to ""
+    set n to 0
+    while n < 130
+        set open to open + "["
+        set close to close + "]"
+        set n to n + 1
+    end
+    set result to app_gron.flatten(open + "0" + close)
+    expect result.ok to be no
+    expect text.contains(result.message, "maximum depth") to be yes
+    expect result.output to be ""
+end
+
+test "gron: CLI flatten unflatten output file strict and usage paths"
+    import app_gron
+    set json_path to "tests/.agron_cli.json"
+    files.write(json_path, "{\"a\":[1,2],\"b\":{\"c\":true}}")
+    set flat to app_gron.run_command(["--flatten", json_path])
+    expect flat.ok to be yes
+    expect flat.exit_code to be 0
+    expect text.contains(flat.output, "json.a[0] = 1;") to be yes
+    set stream_path to "tests/.agron_cli.gron"
+    files.write(stream_path, flat.output)
+    set round to app_gron.run_command(["-u", stream_path])
+    expect round.ok to be yes
+    expect json.stringify(json.parse(round.output)) to be json.stringify(json.parse("{\"a\":[1,2],\"b\":{\"c\":true}}"))
+    set out_path to "tests/.agron_cli_out.gron"
+    set written to app_gron.run_command(["-o", out_path, json_path])
+    expect written.ok to be yes
+    expect written.output to be ""
+    expect files.read(out_path) to be flat.output
+    set dup_path to "tests/.agron_dup.json"
+    files.write(dup_path, "{\"k\":1,\"k\":2}")
+    set strict to app_gron.run_command(["--strict-duplicates", dup_path])
+    expect strict.ok to be no
+    expect strict.exit_code to be 1
+    expect text.contains(strict.message, "duplicate") to be yes
+    set unknown to app_gron.run_command(["--nope"])
+    expect unknown.ok to be no
+    expect unknown.exit_code to be 2
+    set help to app_gron.run_command(["--help"])
+    expect help.ok to be yes
+    expect text.contains(help.output, "Usage:") to be yes
+    set version to app_gron.run_command(["--version"])
+    expect version.ok to be yes
+    expect text.contains(version.output, "app-gron") to be yes
+    if files.exists(json_path) is yes then
+        files.delete(json_path)
+    end
+    if files.exists(stream_path) is yes then
+        files.delete(stream_path)
+    end
+    if files.exists(out_path) is yes then
+        files.delete(out_path)
+    end
+    if files.exists(dup_path) is yes then
+        files.delete(dup_path)
+    end
+end

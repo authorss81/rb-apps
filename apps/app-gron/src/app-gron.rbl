@@ -1,0 +1,6 @@
+// app-gron canonical entry point. Implementation lives in app_gron.
+import app_gron
+set agr_result to app_gron.main(sys.argv())
+if agr_result.exit_code is not 0 then
+    assert("app-gron failed: " + agr_result.message, "app-gron succeeded")
+end

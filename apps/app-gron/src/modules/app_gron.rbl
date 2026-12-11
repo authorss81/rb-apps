@@ -1,0 +1,1229 @@
+// app-gron: JSON <-> greppable assignment stream converter.
+//
+// flatten() parses JSON with an explicit scanner so number tokens keep their
+// original text, rejects malformed input before emitting anything, and walks
+// the document depth-first. unflatten() parses the assignment grammar emitted
+// by flatten() and rebuilds JSON, rejecting duplicate, sparse or conflicting
+// paths instead of guessing.
+module app_gron
+    constant APP_NAME to "app-gron"
+    constant APP_VERSION to "0.1.0"
+    constant ROOT_NAME to "json"
+    constant MAX_DEPTH to 128
+    constant EXIT_OK to 0
+    constant EXIT_INPUT to 1
+    constant EXIT_USAGE to 2
+
+    // ---- lexical helpers -------------------------------------------------
+    to ag_is_ws(agw_ch)
+        give back agw_ch is " " or agw_ch is "\t" or agw_ch is "\r" or agw_ch is "\n"
+    end
+
+    to ag_is_digit(agd_ch)
+        if not is_text(agd_ch) then
+            give back no
+        end
+        if length(agd_ch) is not 1 then
+            give back no
+        end
+        give back text.contains("0123456789", agd_ch)
+    end
+
+    to ag_is_digit_1_9(agdn_ch)
+        if not is_text(agdn_ch) then
+            give back no
+        end
+        if length(agdn_ch) is not 1 then
+            give back no
+        end
+        give back text.contains("123456789", agdn_ch)
+    end
+
+    to ag_is_hex(agh_ch)
+        if not is_text(agh_ch) then
+            give back no
+        end
+        if length(agh_ch) is not 1 then
+            give back no
+        end
+        give back text.contains("0123456789abcdefABCDEF", agh_ch)
+    end
+
+    to ag_is_identifier(agi_text)
+        if not is_text(agi_text) then
+            give back no
+        end
+        give back regex.is_match(agi_text, "^[A-Za-z_][A-Za-z0-9_]*$")
+    end
+
+    to ag_char(agc_text, agc_index)
+        if not is_text(agc_text) then
+            give back ""
+        end
+        if agc_index < 0 or agc_index >= length(agc_text) then
+            give back ""
+        end
+        give back text.slice(agc_text, agc_index, 1)
+    end
+
+    to ag_error(age_message, age_index, age_line, age_column)
+        give back {ok: no, node: nothing, index: age_index, line: age_line, column: age_column, message: age_message}
+    end
+
+    to ag_skip_ws(agsw_text, agsw_index, agsw_line, agsw_column)
+        set agsw_i to agsw_index
+        set agsw_l to agsw_line
+        set agsw_c to agsw_column
+        set agsw_go to yes
+        while agsw_go
+            if agsw_i >= length(agsw_text) then
+                set agsw_go to no
+            else
+                set agsw_ch to text.slice(agsw_text, agsw_i, 1)
+                if agsw_ch is " " or agsw_ch is "\t" or agsw_ch is "\r" then
+                    set agsw_i to agsw_i + 1
+                    set agsw_c to agsw_c + 1
+                else if agsw_ch is "\n" then
+                    set agsw_i to agsw_i + 1
+                    set agsw_l to agsw_l + 1
+                    set agsw_c to 1
+                else
+                    set agsw_go to no
+                end
+            end
+        end
+        give back {index: agsw_i, line: agsw_l, column: agsw_c}
+    end
+
+    // ---- strings ---------------------------------------------------------
+    to ag_hex_value(aghv_ch)
+        if not is_text(aghv_ch) or length(aghv_ch) is not 1 then
+            give back -1
+        end
+        set aghv_pos to text.index_of("0123456789", aghv_ch)
+        if aghv_pos is not nothing then
+            give back aghv_pos
+        end
+        set aghv_pos to text.index_of("abcdef", aghv_ch)
+        if aghv_pos is not nothing then
+            give back aghv_pos + 10
+        end
+        set aghv_pos to text.index_of("ABCDEF", aghv_ch)
+        if aghv_pos is not nothing then
+            give back aghv_pos + 10
+        end
+        give back -1
+    end
+
+    to ag_utf8_text(agut_cp)
+        set agut_code to math.floor(agut_cp)
+        if agut_code < 0 then
+            set agut_code to 65533
+        end
+        if agut_code >= 55296 and agut_code <= 57343 then
+            set agut_code to 65533
+        end
+        if agut_code < 128 then
+            give back bytes.text([agut_code])
+        end
+        if agut_code < 2048 then
+            give back bytes.text([192 + math.floor(agut_code / 64), 128 + agut_code % 64])
+        end
+        if agut_code < 65536 then
+            give back bytes.text([224 + math.floor(agut_code / 4096), 128 + math.floor(agut_code / 64) % 64, 128 + agut_code % 64])
+        end
+        give back bytes.text([240 + math.floor(agut_code / 262144), 128 + math.floor(agut_code / 4096) % 64, 128 + math.floor(agut_code / 64) % 64, 128 + agut_code % 64])
+    end
+
+    // Decode JSON strings directly so valid escapes such as \/ are accepted
+    // even when a host JSON parser is stricter, and so surrogate pairs become
+    // one scalar value.
+    to ag_scan_string(agss_text, agss_index, agss_line, agss_column)
+        set agss_start to agss_index
+        set agss_start_column to agss_column
+        set agss_i to agss_index + 1
+        set agss_c to agss_column + 1
+        set agss_decoded to ""
+        set agss_go to yes
+        while agss_go
+            if agss_i >= length(agss_text) then
+                give back ag_error("unterminated string", agss_i, agss_line, agss_c)
+            end
+            set agss_ch to text.slice(agss_text, agss_i, 1)
+            if agss_ch is "\"" then
+                set agss_token to text.slice(agss_text, agss_start, agss_i - agss_start + 1)
+                give back {ok: yes, node: nothing, value: agss_decoded, literal: agss_token, index: agss_i + 1, line: agss_line, column: agss_c + 1, start_line: agss_line, start_column: agss_start_column, message: ""}
+            end
+            if agss_ch is "\\" then
+                if agss_i + 1 >= length(agss_text) then
+                    give back ag_error("unterminated string escape", agss_i, agss_line, agss_c)
+                end
+                set agss_esc to text.slice(agss_text, agss_i + 1, 1)
+                if agss_esc is "u" then
+                    if agss_i + 5 >= length(agss_text) then
+                        give back ag_error("incomplete unicode escape", agss_i, agss_line, agss_c)
+                    end
+                    set agss_code to 0
+                    set agss_k to 0
+                    while agss_k < 4
+                        set agss_hv to ag_hex_value(text.slice(agss_text, agss_i + 2 + agss_k, 1))
+                        if agss_hv < 0 then
+                            give back ag_error("invalid unicode escape", agss_i + 2 + agss_k, agss_line, agss_c + 2 + agss_k)
+                        end
+                        set agss_code to agss_code * 16 + agss_hv
+                        set agss_k to agss_k + 1
+                    end
+                    set agss_consumed to 6
+                    if agss_code >= 55296 and agss_code <= 56319 and agss_i + 11 < length(agss_text) then
+                        if text.slice(agss_text, agss_i + 6, 2) is "\\u" then
+                            set agss_low to 0
+                            set agss_low_ok to yes
+                            set agss_k to 0
+                            while agss_k < 4
+                                set agss_lv to ag_hex_value(text.slice(agss_text, agss_i + 8 + agss_k, 1))
+                                if agss_lv < 0 then
+                                    set agss_low_ok to no
+                                else
+                                    set agss_low to agss_low * 16 + agss_lv
+                                end
+                                set agss_k to agss_k + 1
+                            end
+                            if agss_low_ok is yes and agss_low >= 56320 and agss_low <= 57343 then
+                                set agss_code to 65536 + (agss_code - 55296) * 1024 + (agss_low - 56320)
+                                set agss_consumed to 12
+                            else
+                                set agss_code to 65533
+                            end
+                        else
+                            set agss_code to 65533
+                        end
+                    else if agss_code >= 55296 and agss_code <= 57343 then
+                        set agss_code to 65533
+                    end
+                    set agss_decoded to agss_decoded + ag_utf8_text(agss_code)
+                    set agss_i to agss_i + agss_consumed
+                    set agss_c to agss_c + agss_consumed
+                else if agss_esc is "\"" then
+                    set agss_decoded to agss_decoded + "\""
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else if agss_esc is "\\" then
+                    set agss_decoded to agss_decoded + "\\"
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else if agss_esc is "/" then
+                    set agss_decoded to agss_decoded + "/"
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else if agss_esc is "b" then
+                    set agss_decoded to agss_decoded + ag_utf8_text(8)
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else if agss_esc is "f" then
+                    set agss_decoded to agss_decoded + ag_utf8_text(12)
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else if agss_esc is "n" then
+                    set agss_decoded to agss_decoded + "\n"
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else if agss_esc is "r" then
+                    set agss_decoded to agss_decoded + "\r"
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else if agss_esc is "t" then
+                    set agss_decoded to agss_decoded + "\t"
+                    set agss_i to agss_i + 2
+                    set agss_c to agss_c + 2
+                else
+                    give back ag_error("invalid string escape", agss_i, agss_line, agss_c)
+                end
+            else
+                set agss_bytes to bytes.from_text(agss_ch)
+                if length(agss_bytes) > 0 and agss_bytes[0] < 32 then
+                    give back ag_error("control character in string is not allowed", agss_i, agss_line, agss_c)
+                end
+                set agss_decoded to agss_decoded + agss_ch
+                set agss_i to agss_i + 1
+                set agss_c to agss_c + 1
+            end
+        end
+        give back ag_error("unterminated string", agss_i, agss_line, agss_c)
+    end
+
+    // ---- numbers ---------------------------------------------------------
+    // Keep the exact source slice. Parsing to a float would silently damage
+    // large integers and high-precision decimals.
+    to ag_scan_number(agsn_text, agsn_index, agsn_line, agsn_column)
+        set agsn_start to agsn_index
+        set agsn_i to agsn_index
+        set agsn_ch to ag_char(agsn_text, agsn_i)
+        if agsn_ch is "-" then
+            set agsn_i to agsn_i + 1
+            set agsn_ch to ag_char(agsn_text, agsn_i)
+        end
+        if agsn_i >= length(agsn_text) then
+            give back ag_error("invalid number", agsn_i, agsn_line, agsn_column + (agsn_i - agsn_start))
+        end
+        if agsn_ch is "0" then
+            set agsn_i to agsn_i + 1
+        else if ag_is_digit_1_9(agsn_ch) is yes then
+            while ag_is_digit(ag_char(agsn_text, agsn_i)) is yes
+                set agsn_i to agsn_i + 1
+            end
+        else
+            give back ag_error("invalid number", agsn_i, agsn_line, agsn_column + (agsn_i - agsn_start))
+        end
+        if ag_char(agsn_text, agsn_i) is "." then
+            set agsn_i to agsn_i + 1
+            if ag_is_digit(ag_char(agsn_text, agsn_i)) is no then
+                give back ag_error("invalid number fraction", agsn_i, agsn_line, agsn_column + (agsn_i - agsn_start))
+            end
+            while ag_is_digit(ag_char(agsn_text, agsn_i)) is yes
+                set agsn_i to agsn_i + 1
+            end
+        end
+        set agsn_ch to ag_char(agsn_text, agsn_i)
+        if agsn_ch is "e" or agsn_ch is "E" then
+            set agsn_i to agsn_i + 1
+            set agsn_ch to ag_char(agsn_text, agsn_i)
+            if agsn_ch is "+" or agsn_ch is "-" then
+                set agsn_i to agsn_i + 1
+            end
+            if ag_is_digit(ag_char(agsn_text, agsn_i)) is no then
+                give back ag_error("invalid number exponent", agsn_i, agsn_line, agsn_column + (agsn_i - agsn_start))
+            end
+            while ag_is_digit(ag_char(agsn_text, agsn_i)) is yes
+                set agsn_i to agsn_i + 1
+            end
+        end
+        set agsn_text_value to text.slice(agsn_text, agsn_start, agsn_i - agsn_start)
+        give back {ok: yes, node: {kind: "number", text: agsn_text_value, literal: agsn_text_value}, index: agsn_i, line: agsn_line, column: agsn_column + (agsn_i - agsn_start), message: ""}
+    end
+
+    to ag_parse_literal(agpl_text, agpl_index, agpl_line, agpl_column, agpl_literal, agpl_kind, agpl_value)
+        if agpl_index + length(agpl_literal) > length(agpl_text) then
+            give back ag_error("invalid literal", agpl_index, agpl_line, agpl_column)
+        end
+        if text.slice(agpl_text, agpl_index, length(agpl_literal)) is not agpl_literal then
+            give back ag_error("invalid literal", agpl_index, agpl_line, agpl_column)
+        end
+        give back {ok: yes, node: {kind: agpl_kind, value: agpl_value, literal: agpl_literal}, index: agpl_index + length(agpl_literal), line: agpl_line, column: agpl_column + length(agpl_literal), message: ""}
+    end
+
+    to ag_pop(agp_values)
+        set agp_out to []
+        set agp_i to 0
+        while agp_i < length(agp_values) - 1
+            set agp_out to push(agp_out, agp_values[agp_i])
+            set agp_i to agp_i + 1
+        end
+        give back agp_out
+    end
+
+    to ag_list_set(agls_values, agls_index, agls_value)
+        set agls_out to []
+        set agls_i to 0
+        for each agls_item in agls_values
+            if agls_i is agls_index then
+                set agls_out to push(agls_out, agls_value)
+            else
+                set agls_out to push(agls_out, agls_item)
+            end
+            set agls_i to agls_i + 1
+        end
+        give back agls_out
+    end
+
+    to ag_frame_node(agfn_frame)
+        if agfn_frame.kind is "object" then
+            give back {kind: "object", entries: agfn_frame.entries, duplicates: agfn_frame.duplicates}
+        end
+        give back {kind: "array", items: agfn_frame.items}
+    end
+
+    to ag_attach_value(agav_stack, agav_root, agav_have_root, agav_value)
+        if length(agav_stack) is 0 then
+            give back {stack: agav_stack, root: agav_value, have_root: yes, message: ""}
+        end
+        set agav_top_index to length(agav_stack) - 1
+        set agav_top to agav_stack[agav_top_index]
+        if agav_top.kind is "object" then
+            set agav_key to agav_top.pending_key
+            set agav_kept to []
+            set agav_i to 0
+            while agav_i < length(agav_top.entries)
+                set agav_entry to agav_top.entries[agav_i]
+                if agav_entry.key is agav_key then
+                    set agav_top.duplicates to push(agav_top.duplicates, {key: agav_key, line: agav_top.key_line, column: agav_top.key_column})
+                else
+                    set agav_kept to push(agav_kept, agav_entry)
+                end
+                set agav_i to agav_i + 1
+            end
+            set agav_top.entries to push(agav_kept, {key: agav_key, value: agav_value})
+            set agav_top.state to "after_value"
+            set agav_stack to ag_list_set(agav_stack, agav_top_index, agav_top)
+            give back {stack: agav_stack, root: agav_root, have_root: agav_have_root, message: ""}
+        end
+        set agav_top.items to push(agav_top.items, agav_value)
+        set agav_top.state to "after_value"
+        set agav_stack to ag_list_set(agav_stack, agav_top_index, agav_top)
+        give back {stack: agav_stack, root: agav_root, have_root: agav_have_root, message: ""}
+    end
+
+    // Iterative JSON parser. An explicit frame stack keeps deeply nested
+    // documents from depending on recursion and gives every container a clear
+    // key/value/after-value state.
+    to ag_parse_document(agpd_text)
+        if not is_text(agpd_text) then
+            give back {ok: no, node: nothing, index: 0, line: 1, column: 1, message: "JSON input must be text"}
+        end
+        set agpd_stack to []
+        set agpd_root to nothing
+        set agpd_have_root to no
+        set agpd_need_value to yes
+        set agpd_i to 0
+        set agpd_l to 1
+        set agpd_c to 1
+        set agpd_go to yes
+        while agpd_go
+            if agpd_need_value is yes then
+                set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                set agpd_i to agpd_ws.index
+                set agpd_l to agpd_ws.line
+                set agpd_c to agpd_ws.column
+                if agpd_i >= length(agpd_text) then
+                    give back ag_error("unexpected end of input", agpd_i, agpd_l, agpd_c)
+                end
+                set agpd_ch to text.slice(agpd_text, agpd_i, 1)
+                if agpd_ch is "{" then
+                    if length(agpd_stack) + 1 > MAX_DEPTH then
+                        give back ag_error("JSON nesting exceeds the maximum depth of " + to_text(MAX_DEPTH), agpd_i, agpd_l, agpd_c)
+                    end
+                    set agpd_stack to push(agpd_stack, {kind: "object", entries: [], duplicates: [], state: "key_or_end", pending_key: "", key_line: agpd_l, key_column: agpd_c})
+                    set agpd_i to agpd_i + 1
+                    set agpd_c to agpd_c + 1
+                    set agpd_need_value to no
+                else if agpd_ch is "[" then
+                    if length(agpd_stack) + 1 > MAX_DEPTH then
+                        give back ag_error("JSON nesting exceeds the maximum depth of " + to_text(MAX_DEPTH), agpd_i, agpd_l, agpd_c)
+                    end
+                    set agpd_stack to push(agpd_stack, {kind: "array", items: [], state: "value_or_end"})
+                    set agpd_i to agpd_i + 1
+                    set agpd_c to agpd_c + 1
+                    set agpd_need_value to no
+                else
+                    set agpd_value to nothing
+                    set agpd_have_value to no
+                    if agpd_ch is "\"" then
+                        set agpd_string to ag_scan_string(agpd_text, agpd_i, agpd_l, agpd_c)
+                        if agpd_string.ok is no then
+                            give back agpd_string
+                        end
+                        set agpd_value to {kind: "string", value: agpd_string.value, literal: agpd_string.literal}
+                        set agpd_i to agpd_string.index
+                        set agpd_l to agpd_string.line
+                        set agpd_c to agpd_string.column
+                        set agpd_have_value to yes
+                    else if agpd_ch is "-" or ag_is_digit(agpd_ch) is yes then
+                        set agpd_number to ag_scan_number(agpd_text, agpd_i, agpd_l, agpd_c)
+                        if agpd_number.ok is no then
+                            give back agpd_number
+                        end
+                        set agpd_value to agpd_number.node
+                        set agpd_i to agpd_number.index
+                        set agpd_l to agpd_number.line
+                        set agpd_c to agpd_number.column
+                        set agpd_have_value to yes
+                    else if agpd_ch is "t" then
+                        set agpd_literal to ag_parse_literal(agpd_text, agpd_i, agpd_l, agpd_c, "true", "boolean", yes)
+                        if agpd_literal.ok is no then
+                            give back agpd_literal
+                        end
+                        set agpd_value to agpd_literal.node
+                        set agpd_i to agpd_literal.index
+                        set agpd_l to agpd_literal.line
+                        set agpd_c to agpd_literal.column
+                        set agpd_have_value to yes
+                    else if agpd_ch is "f" then
+                        set agpd_literal to ag_parse_literal(agpd_text, agpd_i, agpd_l, agpd_c, "false", "boolean", no)
+                        if agpd_literal.ok is no then
+                            give back agpd_literal
+                        end
+                        set agpd_value to agpd_literal.node
+                        set agpd_i to agpd_literal.index
+                        set agpd_l to agpd_literal.line
+                        set agpd_c to agpd_literal.column
+                        set agpd_have_value to yes
+                    else if agpd_ch is "n" then
+                        set agpd_literal to ag_parse_literal(agpd_text, agpd_i, agpd_l, agpd_c, "null", "null", nothing)
+                        if agpd_literal.ok is no then
+                            give back agpd_literal
+                        end
+                        set agpd_value to agpd_literal.node
+                        set agpd_i to agpd_literal.index
+                        set agpd_l to agpd_literal.line
+                        set agpd_c to agpd_literal.column
+                        set agpd_have_value to yes
+                    else
+                        give back ag_error("unexpected character '" + agpd_ch + "'", agpd_i, agpd_l, agpd_c)
+                    end
+                    if agpd_have_value is yes then
+                        set agpd_attached to ag_attach_value(agpd_stack, agpd_root, agpd_have_root, agpd_value)
+                        set agpd_stack to agpd_attached.stack
+                        set agpd_root to agpd_attached.root
+                        set agpd_have_root to agpd_attached.have_root
+                        set agpd_need_value to no
+                    end
+                end
+            else
+                if length(agpd_stack) is 0 then
+                    set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                    set agpd_i to agpd_ws.index
+                    set agpd_l to agpd_ws.line
+                    set agpd_c to agpd_ws.column
+                    if agpd_have_root is no then
+                        give back ag_error("unexpected end of input", agpd_i, agpd_l, agpd_c)
+                    end
+                    if agpd_i < length(agpd_text) then
+                        give back ag_error("unexpected trailing data", agpd_i, agpd_l, agpd_c)
+                    end
+                    give back {ok: yes, node: agpd_root, index: agpd_i, line: agpd_l, column: agpd_c, message: ""}
+                end
+                set agpd_top_index to length(agpd_stack) - 1
+                set agpd_top to agpd_stack[agpd_top_index]
+                if agpd_top.kind is "object" then
+                    if agpd_top.state is "key_or_end" then
+                        set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                        set agpd_i to agpd_ws.index
+                        set agpd_l to agpd_ws.line
+                        set agpd_c to agpd_ws.column
+                        if agpd_i >= length(agpd_text) then
+                            give back ag_error("unterminated object", agpd_i, agpd_l, agpd_c)
+                        end
+                        if ag_char(agpd_text, agpd_i) is "}" then
+                            set agpd_complete to ag_frame_node(agpd_top)
+                            set agpd_stack to ag_pop(agpd_stack)
+                            set agpd_i to agpd_i + 1
+                            set agpd_c to agpd_c + 1
+                            set agpd_attached to ag_attach_value(agpd_stack, agpd_root, agpd_have_root, agpd_complete)
+                            set agpd_stack to agpd_attached.stack
+                            set agpd_root to agpd_attached.root
+                            set agpd_have_root to agpd_attached.have_root
+                            set agpd_need_value to no
+                        else
+                            if text.slice(agpd_text, agpd_i, 1) is not "\"" then
+                                give back ag_error("object key must be a string", agpd_i, agpd_l, agpd_c)
+                            end
+                            set agpd_key_line to agpd_l
+                            set agpd_key_column to agpd_c
+                            set agpd_key_scan to ag_scan_string(agpd_text, agpd_i, agpd_l, agpd_c)
+                            if agpd_key_scan.ok is no then
+                                give back agpd_key_scan
+                            end
+                            set agpd_top.pending_key to agpd_key_scan.value
+                            set agpd_top.key_line to agpd_key_line
+                            set agpd_top.key_column to agpd_key_column
+                            set agpd_i to agpd_key_scan.index
+                            set agpd_l to agpd_key_scan.line
+                            set agpd_c to agpd_key_scan.column
+                            set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                            set agpd_i to agpd_ws.index
+                            set agpd_l to agpd_ws.line
+                            set agpd_c to agpd_ws.column
+                            if agpd_i >= length(agpd_text) or ag_char(agpd_text, agpd_i) is not ":" then
+                                give back ag_error("expected ':' after object key", agpd_i, agpd_l, agpd_c)
+                            end
+                            set agpd_i to agpd_i + 1
+                            set agpd_c to agpd_c + 1
+                            set agpd_top.state to "value"
+                            set agpd_stack to ag_list_set(agpd_stack, agpd_top_index, agpd_top)
+                            set agpd_need_value to yes
+                        end
+                    else if agpd_top.state is "value" then
+                        set agpd_need_value to yes
+                    else
+                        set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                        set agpd_i to agpd_ws.index
+                        set agpd_l to agpd_ws.line
+                        set agpd_c to agpd_ws.column
+                        if agpd_i >= length(agpd_text) then
+                            give back ag_error("unterminated object", agpd_i, agpd_l, agpd_c)
+                        end
+                        if ag_char(agpd_text, agpd_i) is "}" then
+                            set agpd_complete to ag_frame_node(agpd_top)
+                            set agpd_stack to ag_pop(agpd_stack)
+                            set agpd_i to agpd_i + 1
+                            set agpd_c to agpd_c + 1
+                            set agpd_attached to ag_attach_value(agpd_stack, agpd_root, agpd_have_root, agpd_complete)
+                            set agpd_stack to agpd_attached.stack
+                            set agpd_root to agpd_attached.root
+                            set agpd_have_root to agpd_attached.have_root
+                            set agpd_need_value to no
+                        else if ag_char(agpd_text, agpd_i) is "," then
+                            set agpd_i to agpd_i + 1
+                            set agpd_c to agpd_c + 1
+                            set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                            set agpd_i to agpd_ws.index
+                            set agpd_l to agpd_ws.line
+                            set agpd_c to agpd_ws.column
+                            if agpd_i < length(agpd_text) and ag_char(agpd_text, agpd_i) is "}" then
+                                give back ag_error("trailing comma in object", agpd_i, agpd_l, agpd_c)
+                            end
+                            set agpd_top.state to "key_or_end"
+                            set agpd_stack to ag_list_set(agpd_stack, agpd_top_index, agpd_top)
+                        else
+                            give back ag_error("expected ',' or '}' in object", agpd_i, agpd_l, agpd_c)
+                        end
+                    end
+                else
+                    if agpd_top.state is "value_or_end" then
+                        set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                        set agpd_i to agpd_ws.index
+                        set agpd_l to agpd_ws.line
+                        set agpd_c to agpd_ws.column
+                        if agpd_i >= length(agpd_text) then
+                            give back ag_error("unterminated array", agpd_i, agpd_l, agpd_c)
+                        end
+                        if ag_char(agpd_text, agpd_i) is "]" then
+                            set agpd_complete to ag_frame_node(agpd_top)
+                            set agpd_stack to ag_pop(agpd_stack)
+                            set agpd_i to agpd_i + 1
+                            set agpd_c to agpd_c + 1
+                            set agpd_attached to ag_attach_value(agpd_stack, agpd_root, agpd_have_root, agpd_complete)
+                            set agpd_stack to agpd_attached.stack
+                            set agpd_root to agpd_attached.root
+                            set agpd_have_root to agpd_attached.have_root
+                            set agpd_need_value to no
+                        else
+                            set agpd_need_value to yes
+                        end
+                    else
+                        set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                        set agpd_i to agpd_ws.index
+                        set agpd_l to agpd_ws.line
+                        set agpd_c to agpd_ws.column
+                        if agpd_i >= length(agpd_text) then
+                            give back ag_error("unterminated array", agpd_i, agpd_l, agpd_c)
+                        end
+                        if ag_char(agpd_text, agpd_i) is "]" then
+                            set agpd_complete to ag_frame_node(agpd_top)
+                            set agpd_stack to ag_pop(agpd_stack)
+                            set agpd_i to agpd_i + 1
+                            set agpd_c to agpd_c + 1
+                            set agpd_attached to ag_attach_value(agpd_stack, agpd_root, agpd_have_root, agpd_complete)
+                            set agpd_stack to agpd_attached.stack
+                            set agpd_root to agpd_attached.root
+                            set agpd_have_root to agpd_attached.have_root
+                            set agpd_need_value to no
+                        else if ag_char(agpd_text, agpd_i) is "," then
+                            set agpd_i to agpd_i + 1
+                            set agpd_c to agpd_c + 1
+                            set agpd_ws to ag_skip_ws(agpd_text, agpd_i, agpd_l, agpd_c)
+                            set agpd_i to agpd_ws.index
+                            set agpd_l to agpd_ws.line
+                            set agpd_c to agpd_ws.column
+                            if agpd_i < length(agpd_text) and ag_char(agpd_text, agpd_i) is "]" then
+                                give back ag_error("trailing comma in array", agpd_i, agpd_l, agpd_c)
+                            end
+                            set agpd_top.state to "value_or_end"
+                            set agpd_stack to ag_list_set(agpd_stack, agpd_top_index, agpd_top)
+                        else
+                            give back ag_error("expected ',' or ']' in array", agpd_i, agpd_l, agpd_c)
+                        end
+                    end
+                end
+            end
+        end
+        give back ag_error("unexpected end of input", agpd_i, agpd_l, agpd_c)
+    end
+
+    // ---- flatten ---------------------------------------------------------
+    to ag_node_literal(agnl_node)
+        if agnl_node.kind is "object" then
+            give back "{}"
+        end
+        if agnl_node.kind is "array" then
+            give back "[]"
+        end
+        if agnl_node.kind is "string" then
+            give back json.stringify(agnl_node.value)
+        end
+        if agnl_node.kind is "number" then
+            give back agnl_node.text
+        end
+        if agnl_node.kind is "boolean" then
+            if agnl_node.value is yes then
+                give back "true"
+            end
+            give back "false"
+        end
+        give back "null"
+    end
+
+    to ag_collect_duplicates(agcd_node)
+        set agcd_out to []
+        set agcd_stack to [agcd_node]
+        while length(agcd_stack) > 0
+            set agcd_top to agcd_stack[length(agcd_stack) - 1]
+            set agcd_stack to ag_pop(agcd_stack)
+            if agcd_top.kind is "object" then
+                set agcd_i to 0
+                while agcd_i < length(agcd_top.duplicates)
+                    set agcd_dup to agcd_top.duplicates[agcd_i]
+                    set agcd_out to push(agcd_out, {key: agcd_dup.key, line: agcd_dup.line, column: agcd_dup.column, message: "duplicate object key " + json.stringify(agcd_dup.key) + " at line " + to_text(agcd_dup.line) + ", column " + to_text(agcd_dup.column) + "; last value wins"})
+                    set agcd_i to agcd_i + 1
+                end
+                set agcd_i to length(agcd_top.entries) - 1
+                while agcd_i >= 0
+                    set agcd_stack to push(agcd_stack, agcd_top.entries[agcd_i].value)
+                    set agcd_i to agcd_i - 1
+                end
+            else if agcd_top.kind is "array" then
+                set agcd_i to length(agcd_top.items) - 1
+                while agcd_i >= 0
+                    set agcd_stack to push(agcd_stack, agcd_top.items[agcd_i])
+                    set agcd_i to agcd_i - 1
+                end
+            end
+        end
+        give back agcd_out
+    end
+
+    to ag_path_key(agpk_path, agpk_key)
+        if ag_is_identifier(agpk_key) then
+            give back agpk_path + "." + agpk_key
+        end
+        give back agpk_path + "[" + json.stringify(agpk_key) + "]"
+    end
+
+    to flatten(agf_text)
+        set agf_doc to ag_parse_document(agf_text)
+        if agf_doc.ok is no then
+            give back {ok: no, output: "", lines: [], warnings: [], message: agf_doc.message, line: agf_doc.line, column: agf_doc.column, index: agf_doc.index, exit_code: EXIT_INPUT}
+        end
+        set agf_warnings to ag_collect_duplicates(agf_doc.node)
+        set agf_lines to []
+        set agf_stack to [{node: agf_doc.node, path: ROOT_NAME}]
+        while length(agf_stack) > 0
+            set agf_task to agf_stack[length(agf_stack) - 1]
+            set agf_stack to ag_pop(agf_stack)
+            set agf_lines to push(agf_lines, agf_task.path + " = " + ag_node_literal(agf_task.node) + ";")
+            if agf_task.node.kind is "object" then
+                set agf_i to length(agf_task.node.entries) - 1
+                while agf_i >= 0
+                    set agf_entry to agf_task.node.entries[agf_i]
+                    set agf_stack to push(agf_stack, {node: agf_entry.value, path: ag_path_key(agf_task.path, agf_entry.key)})
+                    set agf_i to agf_i - 1
+                end
+            else if agf_task.node.kind is "array" then
+                set agf_i to length(agf_task.node.items) - 1
+                while agf_i >= 0
+                    set agf_stack to push(agf_stack, {node: agf_task.node.items[agf_i], path: agf_task.path + "[" + to_text(agf_i) + "]"})
+                    set agf_i to agf_i - 1
+                end
+            end
+        end
+        set agf_output to ""
+        if length(agf_lines) > 0 then
+            set agf_output to text.join(agf_lines, "\n") + "\n"
+        end
+        give back {ok: yes, output: agf_output, lines: agf_lines, warnings: agf_warnings, node: agf_doc.node, message: "", line: 0, column: 0, index: 0, exit_code: EXIT_OK}
+    end
+
+    // ---- unflatten -------------------------------------------------------
+    to ag_tail(agt_values)
+        set agt_out to []
+        set agt_i to 1
+        while agt_i < length(agt_values)
+            set agt_out to push(agt_out, agt_values[agt_i])
+            set agt_i to agt_i + 1
+        end
+        give back agt_out
+    end
+
+    to ag_entry_index(agei_entries, agei_key)
+        set agei_i to 0
+        for each agei_entry in agei_entries
+            if agei_entry.key is agei_key then
+                give back agei_i
+            end
+            set agei_i to agei_i + 1
+        end
+        give back nothing
+    end
+
+    to ag_new_container(agnc_seg)
+        if agnc_seg.kind is "key" then
+            give back {kind: "object", entries: [], duplicates: []}
+        end
+        give back {kind: "array", items: []}
+    end
+
+    to ag_container_set(agcs_node, agcs_seg, agcs_value)
+        if agcs_seg.kind is "key" then
+            set agcs_pos to ag_entry_index(agcs_node.entries, agcs_seg.key)
+            if agcs_pos is nothing then
+                set agcs_node.entries to push(agcs_node.entries, {key: agcs_seg.key, value: agcs_value})
+            else
+                set agcs_node.entries to ag_list_set(agcs_node.entries, agcs_pos, {key: agcs_seg.key, value: agcs_value})
+            end
+            give back agcs_node
+        end
+        if agcs_seg.index is length(agcs_node.items) then
+            set agcs_node.items to push(agcs_node.items, agcs_value)
+        else
+            set agcs_node.items to ag_list_set(agcs_node.items, agcs_seg.index, agcs_value)
+        end
+        give back agcs_node
+    end
+
+    // Insert with an explicit frame stack. The tree is rebuilt bottom-up so it
+    // works with Redblue's value-style records as well as reference-style ones.
+    to ag_insert(agin_node, agin_segments, agin_value, agin_line)
+        if length(agin_segments) is 0 then
+            if agin_node is not nothing then
+                give back {ok: no, node: agin_node, message: "duplicate assignment for path at line " + to_text(agin_line), line: agin_line, column: 0}
+            end
+            give back {ok: yes, node: agin_value, message: "", line: agin_line, column: 0}
+        end
+        set agin_frames to []
+        set agin_current to agin_node
+        set agin_i to 0
+        while agin_i < length(agin_segments)
+            set agin_seg to agin_segments[agin_i]
+            set agin_last to no
+            if agin_i is length(agin_segments) - 1 then
+                set agin_last to yes
+            end
+            if agin_current is nothing then
+                set agin_current to ag_new_container(agin_seg)
+            end
+            if agin_seg.kind is "key" then
+                if agin_current.kind is not "object" then
+                    give back {ok: no, node: agin_node, message: "path traverses a non-object at line " + to_text(agin_line) + " (key " + json.stringify(agin_seg.key) + ")", line: agin_line, column: 0}
+                end
+                set agin_pos to ag_entry_index(agin_current.entries, agin_seg.key)
+                if agin_last is yes then
+                    if agin_pos is not nothing then
+                        give back {ok: no, node: agin_node, message: "duplicate assignment for path at line " + to_text(agin_line), line: agin_line, column: 0}
+                    end
+                    set agin_frames to push(agin_frames, {node: agin_current, seg: agin_seg})
+                    set agin_current to agin_value
+                else
+                    set agin_next to ag_new_container(agin_segments[agin_i + 1])
+                    if agin_pos is not nothing then
+                        if agin_current.entries[agin_pos].value is not nothing then
+                            set agin_next to agin_current.entries[agin_pos].value
+                        end
+                    end
+                    set agin_frames to push(agin_frames, {node: agin_current, seg: agin_seg})
+                    set agin_current to agin_next
+                end
+            else
+                if agin_current.kind is not "array" then
+                    give back {ok: no, node: agin_node, message: "path traverses a non-array at line " + to_text(agin_line) + " (index " + to_text(agin_seg.index) + ")", line: agin_line, column: 0}
+                end
+                if agin_seg.index < 0 then
+                    give back {ok: no, node: agin_node, message: "negative array index at line " + to_text(agin_line), line: agin_line, column: 0}
+                end
+                if agin_seg.index > length(agin_current.items) then
+                    give back {ok: no, node: agin_node, message: "sparse array index " + to_text(agin_seg.index) + " at line " + to_text(agin_line), line: agin_line, column: 0}
+                end
+                if agin_last is yes then
+                    if agin_seg.index < length(agin_current.items) then
+                        give back {ok: no, node: agin_node, message: "duplicate assignment for path at line " + to_text(agin_line), line: agin_line, column: 0}
+                    end
+                    set agin_frames to push(agin_frames, {node: agin_current, seg: agin_seg})
+                    set agin_current to agin_value
+                else
+                    set agin_next to ag_new_container(agin_segments[agin_i + 1])
+                    if agin_seg.index < length(agin_current.items) then
+                        set agin_next to agin_current.items[agin_seg.index]
+                    end
+                    set agin_frames to push(agin_frames, {node: agin_current, seg: agin_seg})
+                    set agin_current to agin_next
+                end
+            end
+            set agin_i to agin_i + 1
+        end
+        set agin_i to length(agin_frames) - 1
+        while agin_i >= 0
+            set agin_frame to agin_frames[agin_i]
+            set agin_current to ag_container_set(agin_frame.node, agin_frame.seg, agin_current)
+            set agin_i to agin_i - 1
+        end
+        give back {ok: yes, node: agin_current, message: "", line: agin_line, column: 0}
+    end
+
+    to ag_render_json(agrj_node)
+        set agrj_parts to []
+        set agrj_stack to [{type: "node", node: agrj_node}]
+        while length(agrj_stack) > 0
+            set agrj_task to agrj_stack[length(agrj_stack) - 1]
+            set agrj_stack to ag_pop(agrj_stack)
+            if agrj_task.type is "raw" then
+                set agrj_parts to push(agrj_parts, agrj_task.text)
+            else if agrj_task.node.kind is "object" then
+                set agrj_tokens to [{type: "raw", text: "{"}]
+                set agrj_i to 0
+                while agrj_i < length(agrj_task.node.entries)
+                    if agrj_i > 0 then
+                        set agrj_tokens to push(agrj_tokens, {type: "raw", text: ","})
+                    end
+                    set agrj_entry to agrj_task.node.entries[agrj_i]
+                    set agrj_tokens to push(agrj_tokens, {type: "raw", text: json.stringify(agrj_entry.key) + ":"})
+                    set agrj_tokens to push(agrj_tokens, {type: "node", node: agrj_entry.value})
+                    set agrj_i to agrj_i + 1
+                end
+                set agrj_tokens to push(agrj_tokens, {type: "raw", text: "}"})
+                set agrj_i to length(agrj_tokens) - 1
+                while agrj_i >= 0
+                    set agrj_stack to push(agrj_stack, agrj_tokens[agrj_i])
+                    set agrj_i to agrj_i - 1
+                end
+            else if agrj_task.node.kind is "array" then
+                set agrj_tokens to [{type: "raw", text: "["}]
+                set agrj_i to 0
+                while agrj_i < length(agrj_task.node.items)
+                    if agrj_i > 0 then
+                        set agrj_tokens to push(agrj_tokens, {type: "raw", text: ","})
+                    end
+                    set agrj_tokens to push(agrj_tokens, {type: "node", node: agrj_task.node.items[agrj_i]})
+                    set agrj_i to agrj_i + 1
+                end
+                set agrj_tokens to push(agrj_tokens, {type: "raw", text: "]"})
+                set agrj_i to length(agrj_tokens) - 1
+                while agrj_i >= 0
+                    set agrj_stack to push(agrj_stack, agrj_tokens[agrj_i])
+                    set agrj_i to agrj_i - 1
+                end
+            else if agrj_task.node.kind is "string" then
+                set agrj_parts to push(agrj_parts, json.stringify(agrj_task.node.value))
+            else if agrj_task.node.kind is "number" then
+                set agrj_parts to push(agrj_parts, agrj_task.node.text)
+            else if agrj_task.node.kind is "boolean" then
+                set agrj_parts to push(agrj_parts, agrj_task.node.literal)
+            else
+                set agrj_parts to push(agrj_parts, "null")
+            end
+        end
+        give back text.join(agrj_parts, "")
+    end
+
+    to ag_parse_index_text(agit_text, agit_line)
+        if length(agit_text) is 0 then
+            give back {ok: no, value: 0, message: "array index must be an integer at line " + to_text(agit_line)}
+        end
+        if length(agit_text) > 1 and ag_char(agit_text, 0) is "0" then
+            give back {ok: no, value: 0, message: "array index has a leading zero at line " + to_text(agit_line)}
+        end
+        set agit_i to 0
+        while agit_i < length(agit_text)
+            if ag_is_digit(ag_char(agit_text, agit_i)) is no then
+                give back {ok: no, value: 0, message: "array index must be an integer at line " + to_text(agit_line)}
+            end
+            set agit_i to agit_i + 1
+        end
+        give back {ok: yes, value: math.floor(to_number(agit_text)), message: ""}
+    end
+
+    to ag_parse_assignment(agpa_line_text, agpa_line_no)
+        set agpa_s to text.trim(agpa_line_text)
+        if starts_with(agpa_s, ROOT_NAME) is no then
+            give back {ok: no, segments: [], value: nothing, message: "assignment must start with " + ROOT_NAME + " at line " + to_text(agpa_line_no), line: agpa_line_no, column: 1}
+        end
+        if length(agpa_s) > length(ROOT_NAME) then
+            set agpa_after to text.slice(agpa_s, length(ROOT_NAME), 1)
+            if agpa_after is not "." and agpa_after is not "[" and agpa_after is not "=" and ag_is_ws(agpa_after) is no then
+                give back {ok: no, segments: [], value: nothing, message: "invalid assignment root at line " + to_text(agpa_line_no), line: agpa_line_no, column: 1}
+            end
+        end
+        set agpa_i to length(ROOT_NAME)
+        set agpa_segments to []
+        set agpa_go to yes
+        while agpa_go
+            while ag_is_ws(ag_char(agpa_s, agpa_i)) is yes
+                set agpa_i to agpa_i + 1
+            end
+            set agpa_ch to ag_char(agpa_s, agpa_i)
+            if agpa_ch is "." then
+                set agpa_i to agpa_i + 1
+                set agpa_start to agpa_i
+                while agpa_i < length(agpa_s) and agpa_go is yes
+                    set agpa_next to ag_char(agpa_s, agpa_i)
+                    if agpa_next is "." or agpa_next is "[" or agpa_next is "=" or ag_is_ws(agpa_next) is yes then
+                        set agpa_go to no
+                    else
+                        set agpa_i to agpa_i + 1
+                    end
+                end
+                if agpa_start is agpa_i then
+                    give back {ok: no, segments: [], value: nothing, message: "empty path key at line " + to_text(agpa_line_no), line: agpa_line_no, column: agpa_start + 1}
+                end
+                set agpa_segments to push(agpa_segments, {kind: "key", key: text.slice(agpa_s, agpa_start, agpa_i - agpa_start)})
+                set agpa_go to yes
+            else if agpa_ch is "[" then
+                set agpa_i to agpa_i + 1
+                while ag_is_ws(ag_char(agpa_s, agpa_i)) is yes
+                    set agpa_i to agpa_i + 1
+                end
+                if ag_char(agpa_s, agpa_i) is "\"" then
+                    set agpa_scan to ag_scan_string(agpa_s, agpa_i, agpa_line_no, agpa_i + 1)
+                    if agpa_scan.ok is no then
+                        give back {ok: no, segments: [], value: nothing, message: agpa_scan.message, line: agpa_line_no, column: agpa_scan.column}
+                    end
+                    set agpa_i to agpa_scan.index
+                    while ag_is_ws(ag_char(agpa_s, agpa_i)) is yes
+                        set agpa_i to agpa_i + 1
+                    end
+                    if ag_char(agpa_s, agpa_i) is not "]" then
+                        give back {ok: no, segments: [], value: nothing, message: "expected ']' after quoted key at line " + to_text(agpa_line_no), line: agpa_line_no, column: agpa_i + 1}
+                    end
+                    set agpa_i to agpa_i + 1
+                    set agpa_segments to push(agpa_segments, {kind: "key", key: agpa_scan.value})
+                else
+                    set agpa_start to agpa_i
+                    while agpa_i < length(agpa_s) and ag_is_digit(ag_char(agpa_s, agpa_i)) is yes
+                        set agpa_i to agpa_i + 1
+                    end
+                    set agpa_digits to text.slice(agpa_s, agpa_start, agpa_i - agpa_start)
+                    set agpa_index_result to ag_parse_index_text(agpa_digits, agpa_line_no)
+                    if agpa_index_result.ok is no then
+                        give back {ok: no, segments: [], value: nothing, message: agpa_index_result.message, line: agpa_line_no, column: agpa_start + 1}
+                    end
+                    while ag_is_ws(ag_char(agpa_s, agpa_i)) is yes
+                        set agpa_i to agpa_i + 1
+                    end
+                    if ag_char(agpa_s, agpa_i) is not "]" then
+                        give back {ok: no, segments: [], value: nothing, message: "expected ']' after array index at line " + to_text(agpa_line_no), line: agpa_line_no, column: agpa_i + 1}
+                    end
+                    set agpa_i to agpa_i + 1
+                    set agpa_segments to push(agpa_segments, {kind: "index", index: agpa_index_result.value})
+                end
+            else
+                set agpa_go to no
+            end
+        end
+        while ag_is_ws(ag_char(agpa_s, agpa_i)) is yes
+            set agpa_i to agpa_i + 1
+        end
+        if ag_char(agpa_s, agpa_i) is not "=" then
+            give back {ok: no, segments: [], value: nothing, message: "expected '=' in assignment at line " + to_text(agpa_line_no), line: agpa_line_no, column: agpa_i + 1}
+        end
+        set agpa_i to agpa_i + 1
+        set agpa_rhs to text.trim(text.slice(agpa_s, agpa_i, length(agpa_s) - agpa_i))
+        if ends_with(agpa_rhs, ";") then
+            set agpa_rhs to text.slice(agpa_rhs, 0, length(agpa_rhs) - 1)
+        end
+        set agpa_parsed to ag_parse_document(agpa_rhs)
+        if agpa_parsed.ok is no then
+            give back {ok: no, segments: [], value: nothing, message: agpa_parsed.message, line: agpa_line_no, column: agpa_parsed.column}
+        end
+        set agpa_value to agpa_parsed.node
+        give back {ok: yes, segments: agpa_segments, value: agpa_value, message: "", line: agpa_line_no, column: 1}
+
+    end
+
+    to unflatten(agu_text)
+        if not is_text(agu_text) then
+            give back {ok: no, output: "", json: "", lines: [], warnings: [], message: "assignment input must be text", line: 1, column: 1, exit_code: EXIT_INPUT}
+        end
+        set agu_lines to text.split(agu_text, "\n")
+        set agu_tree to nothing
+        set agu_line_no to 0
+        for each agu_raw in agu_lines
+            set agu_line_no to agu_line_no + 1
+            set agu_line to text.trim(agu_raw)
+            if agu_line is not "" and starts_with(agu_line, "#") is no then
+                set agu_parsed to ag_parse_assignment(agu_raw, agu_line_no)
+                if agu_parsed.ok is no then
+                    give back {ok: no, output: "", json: "", lines: [], warnings: [], message: agu_parsed.message, line: agu_parsed.line, column: agu_parsed.column, exit_code: EXIT_INPUT}
+                end
+                set agu_inserted to ag_insert(agu_tree, agu_parsed.segments, agu_parsed.value, agu_line_no)
+                if agu_inserted.ok is no then
+                    give back {ok: no, output: "", json: "", lines: [], warnings: [], message: agu_inserted.message, line: agu_line_no, column: agu_inserted.column, exit_code: EXIT_INPUT}
+                end
+                set agu_tree to agu_inserted.node
+            end
+        end
+        if agu_tree is nothing then
+            give back {ok: no, output: "", json: "", lines: [], warnings: [], message: "empty assignment stream", line: 1, column: 1, exit_code: EXIT_INPUT}
+        end
+        set agu_output to ag_render_json(agu_tree)
+        give back {ok: yes, output: agu_output, json: agu_output, lines: [], warnings: [], node: agu_tree, message: "", line: 0, column: 0, exit_code: EXIT_OK}
+    end
+
+    // ---- CLI -------------------------------------------------------------
+    to ag_default_options()
+        give back {mode: "flatten", file: "", output_file: "", strict_duplicates: no, help: no, version: no, positionals: [], errors: []}
+    end
+
+    to ag_usage()
+        set agu_us_lines to [
+            APP_NAME + " " + APP_VERSION + " - JSON to greppable assignment streams",
+            "",
+            "Usage:",
+            "  rb run src/app-gron.rbl [options] [FILE]",
+            "  rb run src/app-gron.rbl --unflatten [FILE]",
+            "",
+            "Options:",
+            "  -f, --flatten           flatten JSON into assignments (default)",
+            "  -u, --unflatten         rebuild JSON from an assignment stream",
+            "  --strict-duplicates     fail instead of warning on duplicate keys",
+            "  -o, --output PATH       write the result to PATH",
+            "  -h, --help              show this help",
+            "  -V, --version           show the version",
+            "",
+            "FILE may be '-' for standard input. Without FILE, input is read from",
+            "standard input. A malformed document is rejected before any assignment",
+            "line is emitted."
+        ]
+        give back text.join(agu_us_lines, "\n")
+    end
+
+    to ag_parse_args(agaa_args)
+        set agaa_options to ag_default_options()
+        set agaa_i to 0
+        while agaa_i < length(agaa_args)
+            set agaa_arg to agaa_args[agaa_i]
+            if agaa_arg is "--" then
+                set agaa_i to agaa_i + 1
+                while agaa_i < length(agaa_args)
+                    set agaa_options.positionals to push(agaa_options.positionals, agaa_args[agaa_i])
+                    set agaa_i to agaa_i + 1
+                end
+            else if agaa_arg is "-h" or agaa_arg is "--help" then
+                set agaa_options.help to yes
+                set agaa_i to agaa_i + 1
+            else if agaa_arg is "-V" or agaa_arg is "--version" then
+                set agaa_options.version to yes
+                set agaa_i to agaa_i + 1
+            else if agaa_arg is "-f" or agaa_arg is "--flatten" then
+                set agaa_options.mode to "flatten"
+                set agaa_i to agaa_i + 1
+            else if agaa_arg is "-u" or agaa_arg is "--unflatten" then
+                set agaa_options.mode to "unflatten"
+                set agaa_i to agaa_i + 1
+            else if agaa_arg is "--strict-duplicates" then
+                set agaa_options.strict_duplicates to yes
+                set agaa_i to agaa_i + 1
+            else if agaa_arg is "-o" or agaa_arg is "--output" then
+                if agaa_i + 1 >= length(agaa_args) then
+                    set agaa_options.errors to push(agaa_options.errors, agaa_arg + " needs a path")
+                    set agaa_i to agaa_i + 1
+                else
+                    set agaa_options.output_file to agaa_args[agaa_i + 1]
+                    set agaa_i to agaa_i + 2
+                end
+            else if starts_with(agaa_arg, "-") and agaa_arg is not "-" then
+                set agaa_options.errors to push(agaa_options.errors, "unknown option '" + agaa_arg + "'")
+                set agaa_i to agaa_i + 1
+            else
+                set agaa_options.positionals to push(agaa_options.positionals, agaa_arg)
+                set agaa_i to agaa_i + 1
+            end
+        end
+        if length(agaa_options.positionals) > 1 then
+            set agaa_options.errors to push(agaa_options.errors, "only one input file is supported")
+        end
+        if length(agaa_options.positionals) > 0 then
+            set agaa_options.file to agaa_options.positionals[0]
+        end
+        give back agaa_options
+    end
+
+    to ag_read_input(agri_options)
+        if agri_options.file is "" or agri_options.file is "-" then
+            try
+                give back {ok: yes, text: files.read("/dev/stdin"), message: ""}
+            catch error of Error agri_problem
+                give back {ok: no, text: "", message: "cannot read standard input: " + agri_problem.message}
+            end
+        end
+        try
+            give back {ok: yes, text: files.read(agri_options.file), message: ""}
+        catch error of Error agri_problem2
+            give back {ok: no, text: "", message: "cannot read " + agri_options.file + ": " + agri_problem2.message}
+        end
+    end
+
+    to ag_write_output(agwo_options, agwo_text)
+        if agwo_options.output_file is "" then
+            return nothing
+        end
+        try
+            files.write(agwo_options.output_file, agwo_text)
+            give back {ok: yes, message: ""}
+        catch error of Error agwo_problem
+            give back {ok: no, message: "cannot write " + agwo_options.output_file + ": " + agwo_problem.message}
+        end
+    end
+
+    to run_command(agrc_args)
+        set agrc_options to ag_parse_args(agrc_args)
+        if agrc_options.help then
+            give back {ok: yes, output: ag_usage(), warnings: [], message: "", exit_code: EXIT_OK}
+        end
+        if agrc_options.version then
+            give back {ok: yes, output: APP_NAME + " " + APP_VERSION, warnings: [], message: "", exit_code: EXIT_OK}
+        end
+        if length(agrc_options.errors) > 0 then
+            give back {ok: no, output: "", warnings: [], message: agrc_options.errors[0], exit_code: EXIT_USAGE}
+        end
+        set agrc_input to ag_read_input(agrc_options)
+        if agrc_input.ok is no then
+            give back {ok: no, output: "", warnings: [], message: agrc_input.message, exit_code: EXIT_INPUT}
+        end
+        if agrc_options.mode is "unflatten" then
+            set agrc_result to unflatten(agrc_input.text)
+        else
+            set agrc_result to flatten(agrc_input.text)
+        end
+        if agrc_result.ok is no then
+            give back {ok: no, output: "", warnings: [], message: agrc_result.message, line: agrc_result.line, column: agrc_result.column, exit_code: agrc_result.exit_code}
+        end
+        set agrc_warnings to agrc_result.warnings
+        if agrc_warnings is nothing then
+            set agrc_warnings to []
+        end
+        if agrc_options.strict_duplicates is yes and length(agrc_warnings) > 0 then
+            give back {ok: no, output: "", warnings: agrc_warnings, message: agrc_warnings[0].message, line: agrc_warnings[0].line, column: agrc_warnings[0].column, exit_code: EXIT_INPUT}
+        end
+        set agrc_written to ag_write_output(agrc_options, agrc_result.output)
+        if agrc_written is not nothing then
+            if agrc_written.ok is no then
+                give back {ok: no, output: "", warnings: agrc_result.warnings, message: agrc_written.message, exit_code: EXIT_INPUT}
+            end
+        end
+        if agrc_options.output_file is not "" then
+            give back {ok: yes, output: "", lines: agrc_result.lines, warnings: agrc_warnings, json: agrc_result.json, message: "", exit_code: EXIT_OK}
+        end
+        give back {ok: yes, output: agrc_result.output, lines: agrc_result.lines, warnings: agrc_warnings, json: agrc_result.json, message: "", exit_code: EXIT_OK}
+    end
+
+    to main(agm_args)
+        set agm_result to run_command(agm_args)
+        if agm_result.ok is yes then
+            if agm_result.output is not "" then
+                print(agm_result.output)
+                if ends_with(agm_result.output, "\n") is no then
+                    print("\n")
+                end
+            end
+            for each agm_warning in agm_result.warnings
+                console.error(APP_NAME + ": warning: " + agm_warning.message)
+            end
+        else
+            if agm_result.line is not nothing and agm_result.line > 0 then
+                console.error(APP_NAME + ": " + agm_result.message + " (line " + to_text(agm_result.line) + ", column " + to_text(agm_result.column) + ")")
+            else
+                console.error(APP_NAME + ": " + agm_result.message)
+            end
+        end
+        give back agm_result
+    end
+
+    export all
+end

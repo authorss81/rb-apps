@@ -1,0 +1,4 @@
+[package]
+name = "app-gron"
+version = "0.1.0"
+description = "JSON-to-greppable assignment stream converter with reversible unflattening"
