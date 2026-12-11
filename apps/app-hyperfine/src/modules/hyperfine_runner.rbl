@@ -1,0 +1,698 @@
+// hyperfine_runner: deterministic live-benchmark harness for app-hyperfine.
+//
+// Redblue 0.16 has no process-spawn API, so the host runner is injected. The
+// harness owns warmup, min/max runs, time limits, setup/cleanup hooks, retry
+// accounting, timeout/signal/shell-failure classification, progress events,
+// summary statistics, and a complete JSON description of every attempt.
+module HyperfineRunner
+    constant RUNNER_VERSION to "0.1.0"
+    constant RUNNER_DEFAULT_RUNS to 10
+    constant RUNNER_DEFAULT_WARMUP to 3
+    constant RUNNER_ADAPTIVE_THRESHOLD to 0.02
+    constant RUNNER_BLOCKED_MESSAGE to "process execution is unavailable in this Redblue build; inject a runner function or record"
+
+    to opt(rec_value, rec_key, rec_fallback)
+        if is_record(rec_value) is no then
+            give back rec_fallback
+        end
+        for each opt_name in keys(rec_value)
+            if opt_name is rec_key then
+                give back collections.field(rec_value, rec_key)
+            end
+        end
+        give back rec_fallback
+    end
+
+    to has_field(rec_value, rec_key)
+        if is_record(rec_value) is no then
+            give back no
+        end
+        for each hf_name in keys(rec_value)
+            if hf_name is rec_key then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to text_value(tv_value, tv_fallback)
+        if is_text(tv_value) then
+            give back tv_value
+        end
+        if tv_value is nothing then
+            give back tv_fallback
+        end
+        give back to_text(tv_value)
+    end
+
+    to number_value(nv_value, nv_fallback)
+        if is_number(nv_value) then
+            give back nv_value
+        end
+        if is_text(nv_value) then
+            set nv_text to text.trim(nv_value)
+            if regex.is_match(nv_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") is yes then
+                try
+                    give back to_number(nv_text)
+                catch error of Error nv_problem
+                    give back nv_fallback
+                end
+            end
+        end
+        give back nv_fallback
+    end
+
+    to default_config(dc_command)
+        give back {name: dc_command, base_name: dc_command, command: dc_command, params: {}, param_pairs: [], parameter_names: [], shell: "sh", cwd: ".", environment: {}, setup: nothing, prepare: nothing, cleanup: nothing, timeout: nothing, time_limit: nothing, warmup: RUNNER_DEFAULT_WARMUP, runs: RUNNER_DEFAULT_RUNS, min_runs: nothing, max_runs: nothing, adaptive: no, ignore_failure: no, retries: 0}
+    end
+
+    to validate_config(vc_config)
+        set vc_errors to []
+        if is_text(vc_config.command) is no or text.trim(to_text(vc_config.command)) is "" then
+            set vc_errors to push(vc_errors, "command must be a non-empty string")
+        end
+        if number_value(vc_config.runs, 0) < 1 then
+            set vc_errors to push(vc_errors, "runs must be at least 1")
+        end
+        if number_value(vc_config.warmup, 0) < 0 then
+            set vc_errors to push(vc_errors, "warmup cannot be negative")
+        end
+        if vc_config.min_runs is not nothing then
+            if number_value(vc_config.min_runs, 0) < 1 then
+                set vc_errors to push(vc_errors, "min_runs must be at least 1")
+            end
+        end
+        if vc_config.max_runs is not nothing then
+            if number_value(vc_config.max_runs, 0) < 1 then
+                set vc_errors to push(vc_errors, "max_runs must be at least 1")
+            end
+        end
+        if vc_config.min_runs is not nothing and vc_config.max_runs is not nothing then
+            if number_value(vc_config.max_runs, 0) < number_value(vc_config.min_runs, 0) then
+                set vc_errors to push(vc_errors, "max_runs must be at least min_runs")
+            end
+        end
+        if vc_config.timeout is not nothing then
+            if number_value(vc_config.timeout, 0) < 0 then
+                set vc_errors to push(vc_errors, "timeout cannot be negative")
+            end
+        end
+        if vc_config.time_limit is not nothing then
+            if number_value(vc_config.time_limit, 0) < 0 then
+                set vc_errors to push(vc_errors, "time_limit cannot be negative")
+            end
+        end
+        if number_value(vc_config.retries, 0) < 0 then
+            set vc_errors to push(vc_errors, "retries cannot be negative")
+        end
+        if length(vc_errors) > 0 then
+            give back {ok: no, errors: vc_errors}
+        end
+        give back {ok: yes, errors: []}
+    end
+
+    to summarize(sum_times)
+        set sum_count to length(sum_times)
+        if sum_count is 0 then
+            give back {ok: no, count: 0, sum: 0, min: 0, max: 0, mean: 0, median: 0, variance: 0, sample_variance: 0, stddev: 0, mad: 0, p50: 0, p90: 0, p95: 0, p99: 0, relative_stddev: 0}
+        end
+        set sum_mean to mean_of(sum_times)
+        set sum_variance to variance_of(sum_times)
+        set sum_stddev to math.sqrt(sum_variance)
+        set sum_relative to 0
+        if sum_mean is not 0 then
+            set sum_relative to sum_stddev / sum_mean
+        end
+        give back {ok: yes, count: sum_count, sum: sum_of(sum_times), min: min_of(sum_times), max: max_of(sum_times), mean: sum_mean, median: median_of(sum_times), variance: sum_variance, sample_variance: sample_variance_of(sum_times), stddev: sum_stddev, mad: mad_of(sum_times), p50: percentile_of(sum_times, 50), p90: percentile_of(sum_times, 90), p95: percentile_of(sum_times, 95), p99: percentile_of(sum_times, 99), relative_stddev: sum_relative}
+    end
+
+    to sum_of(vals)
+        set total to 0
+        for each value in vals
+            set total to total + value
+        end
+        give back total
+    end
+
+    to min_of(vals)
+        if length(vals) is 0 then
+            give back 0
+        end
+        set result to vals[0]
+        for each value in vals
+            if value < result then
+                set result to value
+            end
+        end
+        give back result
+    end
+
+    to max_of(vals)
+        if length(vals) is 0 then
+            give back 0
+        end
+        set result to vals[0]
+        for each value in vals
+            if value > result then
+                set result to value
+            end
+        end
+        give back result
+    end
+
+    to mean_of(vals)
+        if length(vals) is 0 then
+            give back 0
+        end
+        give back sum_of(vals) / length(vals)
+    end
+
+    to median_of(vals)
+        if length(vals) is 0 then
+            give back 0
+        end
+        set ordered to sort(vals)
+        set middle to math.floor(length(ordered) / 2)
+        if length(ordered) % 2 is 1 then
+            give back ordered[middle]
+        end
+        give back (ordered[middle - 1] + ordered[middle]) / 2
+    end
+
+    to variance_of(vals)
+        if length(vals) is 0 then
+            give back 0
+        end
+        set average to mean_of(vals)
+        set total to 0
+        for each value in vals
+            set delta to value - average
+            set total to total + delta * delta
+        end
+        give back total / length(vals)
+    end
+
+    to sample_variance_of(vals)
+        if length(vals) < 2 then
+            give back 0
+        end
+        set average to mean_of(vals)
+        set total to 0
+        for each value in vals
+            set delta to value - average
+            set total to total + delta * delta
+        end
+        give back total / (length(vals) - 1)
+    end
+
+    to percentile_of(vals, percent)
+        if length(vals) is 0 then
+            give back 0
+        end
+        set rank to percent / 100 * (length(vals) - 1)
+        set lower to math.floor(rank)
+        set upper to math.ceil(rank)
+        set ordered to sort(vals)
+        if lower is upper then
+            give back ordered[lower]
+        end
+        set fraction to rank - lower
+        give back ordered[lower] * (1 - fraction) + ordered[upper] * fraction
+    end
+
+    to mad_of(vals)
+        if length(vals) is 0 then
+            give back 0
+        end
+        set center to median_of(vals)
+        set deviations to []
+        for each value in vals
+            set deviations to push(deviations, abs(value - center))
+        end
+        give back median_of(deviations)
+    end
+
+    to normalize_outcome(raw)
+        if is_record(raw) is no then
+            give back {ok: no, duration: 0, exit_code: 1, signal: "", timed_out: no, shell_failure: no, stdout: "", stderr: "", error: "runner returned no outcome"}
+        end
+        set duration to number_value(opt(raw, "duration", opt(raw, "seconds", opt(raw, "time", 0))), 0)
+        if duration < 0 then
+            set duration to 0
+        end
+        set exit_code to number_value(opt(raw, "exit_code", opt(raw, "status", 0)), 0)
+        set signal_raw to opt(raw, "signal", "")
+        set signal to ""
+        if signal_raw is not nothing then
+            if is_number(signal_raw) then
+                if signal_raw is not 0 then
+                    set signal to "SIG" + to_text(signal_raw)
+                end
+            else if is_text(signal_raw) then
+                set signal to text.trim(signal_raw)
+            end
+        end
+        set timed_out to no
+        if opt(raw, "timed_out", no) is yes then
+            set timed_out to yes
+        end
+        if opt(raw, "timeout", no) is yes then
+            set timed_out to yes
+        end
+        if opt(raw, "killed", no) is yes then
+            set timed_out to yes
+        end
+        set shell_failure to no
+        if opt(raw, "shell_failure", no) is yes then
+            set shell_failure to yes
+        end
+        if exit_code is 126 or exit_code is 127 then
+            set shell_failure to yes
+        end
+        set ok to yes
+        set ok_field to opt(raw, "ok", nothing)
+        if ok_field is no then
+            set ok to no
+        end
+        if exit_code is not 0 then
+            set ok to no
+        end
+        if timed_out is yes then
+            set ok to no
+        end
+        if signal is not "" and signal is not "0" then
+            set ok to no
+        end
+        if shell_failure is yes then
+            set ok to no
+        end
+        set error to text_value(opt(raw, "error", ""), "")
+        if ok is no and error is "" then
+            if timed_out is yes then
+                set error to "command timed out"
+            else if signal is not "" then
+                set error to "terminated by signal " + signal
+            else if shell_failure is yes then
+                if exit_code is 127 then
+                    set error to "shell failure: command not found (exit 127)"
+                else if exit_code is 126 then
+                    set error to "shell failure: command not executable (exit 126)"
+                else
+                    set error to "shell failure (exit " + to_text(exit_code) + ")"
+                end
+            else if exit_code is not 0 then
+                set error to "command exited with status " + to_text(exit_code)
+            else
+                set error to "command failed"
+            end
+        end
+        give back {ok: ok, duration: duration, exit_code: exit_code, signal: signal, timed_out: timed_out, shell_failure: shell_failure, stdout: text_value(opt(raw, "stdout", ""), ""), stderr: text_value(opt(raw, "stderr", ""), ""), error: error}
+    end
+
+    to pick_indexed(base, scalar_key, list_key, index, fallback)
+        set direct to opt(base, scalar_key, nothing)
+        if direct is not nothing then
+            give back direct
+        end
+        set listed to opt(base, list_key, nothing)
+        if is_list(listed) is yes then
+            if index >= 0 and index < length(listed) then
+                give back listed[index]
+            end
+        end
+        give back fallback
+    end
+
+    to fake_outcome(runner, request)
+        set seq to request.sequence
+        set outcomes to opt(runner, "outcomes", nothing)
+        if is_list(outcomes) is yes then
+            if seq >= 0 and seq < length(outcomes) then
+                give back outcomes[seq]
+            end
+        end
+        set base to runner
+        set kind_specific to opt(runner, request.kind, nothing)
+        if is_record(kind_specific) is yes then
+            set base to kind_specific
+        end
+        set duration to pick_indexed(base, request.kind + "_duration", request.kind + "_durations", request.index, nothing)
+        if duration is nothing then
+            if request.kind is "warmup" then
+                set duration to pick_indexed(base, "duration", "warmup_durations", request.index, nothing)
+            else if request.kind is "run" then
+                set duration to pick_indexed(base, "duration", "run_durations", request.index, nothing)
+            else
+                set duration to opt(base, "duration", nothing)
+            end
+        end
+        if duration is nothing then
+            set duration to pick_indexed(base, "duration", "durations", request.index, 0)
+        end
+        set exit_code to pick_indexed(base, request.kind + "_exit_code", "exit_codes", request.index, nothing)
+        if exit_code is nothing then
+            set exit_code to opt(base, "exit_code", 0)
+        end
+        set signal_value to pick_indexed(base, request.kind + "_signal", "signals", request.index, nothing)
+        if signal_value is nothing then
+            set signal_value to opt(base, "signal", "")
+        end
+        set timed_value to pick_indexed(base, request.kind + "_timed_out", "timeouts", request.index, nothing)
+        if timed_value is nothing then
+            set timed_value to opt(base, "timed_out", no)
+        end
+        set stdout_value to pick_indexed(base, "stdout", "stdout_by_index", request.index, nothing)
+        if stdout_value is nothing then
+            set stdout_value to opt(base, "stdout", "")
+        end
+        set stderr_value to pick_indexed(base, "stderr", "stderr_by_index", request.index, nothing)
+        if stderr_value is nothing then
+            set stderr_value to opt(base, "stderr", "")
+        end
+        give back {duration: number_value(duration, 0), exit_code: number_value(exit_code, 0), signal: signal_value, timed_out: timed_value, stdout: text_value(stdout_value, ""), stderr: text_value(stderr_value, ""), error: text_value(opt(base, "error", ""), "")}
+    end
+
+    to invoke_runner(runner, request)
+        if runner is nothing then
+            give back {ok: no, duration: 0, exit_code: 127, signal: "", timed_out: no, shell_failure: no, stdout: "", stderr: "", error: RUNNER_BLOCKED_MESSAGE}
+        end
+        set raw to nothing
+        try
+            if is_record(runner) is yes then
+                set raw to fake_outcome(runner, request)
+            else
+                set raw to runner(request)
+            end
+        catch error of Error problem
+            set raw to {ok: no, duration: 0, exit_code: 1, stdout: "", stderr: to_text(problem), error: "runner raised: " + to_text(problem)}
+        end
+        give back normalize_outcome(raw)
+    end
+
+    to emit(progress, event)
+        if progress is not nothing then
+            progress(event)
+        end
+    end
+
+    to make_request(config, kind, index, sequence)
+        give back {kind: kind, command: config.command, index: index, sequence: sequence, config: config, phase: kind}
+    end
+
+    to hook(config, runner, state, kind, progress)
+        set command to opt(config, kind, nothing)
+        if command is nothing then
+            give back {state: state, outcome: nothing}
+        end
+        if is_text(command) is yes and text.trim(command) is "" then
+            give back {state: state, outcome: nothing}
+        end
+        set request to make_request(config, kind, 0, state.sequence)
+        set outcome to invoke_runner(runner, request)
+        set state.sequence to state.sequence + 1
+        emit(progress, {kind: "hook", name: config.name, phase: kind, command: command, index: 0, duration: outcome.duration, ok: outcome.ok, exit_code: outcome.exit_code, signal: outcome.signal, timed_out: outcome.timed_out, error: outcome.error})
+        give back {state: state, outcome: outcome}
+    end
+
+    to wait_for_retry(config, state, attempt)
+        set limit to number_value(config.retries, 0)
+        if attempt < limit then
+            set state.retries to state.retries + 1
+            give back {retry: yes, state: state}
+        end
+        give back {retry: no, state: state}
+    end
+
+    to perform(config, runner, state, kind, index, progress)
+        set request to make_request(config, kind, index, state.sequence)
+        set outcome to invoke_runner(runner, request)
+        set state.sequence to state.sequence + 1
+        set record to {kind: kind, phase: kind, index: index, attempt: opt(state, "pending_attempt", 0), duration: outcome.duration, ok: outcome.ok, exit_code: outcome.exit_code, signal: outcome.signal, timed_out: outcome.timed_out, shell_failure: outcome.shell_failure, stdout: outcome.stdout, stderr: outcome.stderr, error: outcome.error}
+        if kind is "warmup" then
+            set state.warmup_runs to push(state.warmup_runs, record)
+        else
+            set state.runs to push(state.runs, record)
+        end
+        set state.elapsed to state.elapsed + outcome.duration
+        if outcome.ok is yes then
+            if kind is "warmup" then
+                set state.warmup_times to push(state.warmup_times, outcome.duration)
+            else
+                set state.successes to state.successes + 1
+                set state.durations to push(state.durations, outcome.duration)
+            end
+        else
+            set state.failures to state.failures + 1
+        end
+        emit(progress, {kind: "run", name: config.name, phase: kind, command: config.command, index: index, attempt: state.pending_attempt, duration: outcome.duration, ok: outcome.ok, exit_code: outcome.exit_code, signal: outcome.signal, timed_out: outcome.timed_out, error: outcome.error})
+        give back {state: state, outcome: outcome}
+    end
+
+    to perform_with_retries(config, runner, state, kind, index, progress)
+        set attempt to 0
+        while yes
+            set state.pending_attempt to attempt
+            set done to perform(config, runner, state, kind, index, progress)
+            set state to done.state
+            if done.outcome.ok is yes then
+                give back {state: state, outcome: done.outcome}
+            end
+            set retry to wait_for_retry(config, state, attempt)
+            set state to retry.state
+            if retry.retry is no then
+                give back {state: state, outcome: done.outcome}
+            end
+            set attempt to attempt + 1
+        end
+    end
+
+    to time_exhausted(config, state)
+        if config.time_limit is nothing then
+            give back no
+        end
+        if number_value(config.time_limit, 0) <= 0 then
+            give back no
+        end
+        give back state.elapsed >= number_value(config.time_limit, 0)
+    end
+
+    to effective_target(config)
+        set target to number_value(config.runs, RUNNER_DEFAULT_RUNS)
+        if config.min_runs is not nothing then
+            if number_value(config.min_runs, target) > target then
+                set target to number_value(config.min_runs, target)
+            end
+        end
+        give back target
+    end
+
+    to effective_max(config)
+        set target to effective_target(config)
+        if config.max_runs is not nothing then
+            if number_value(config.max_runs, target) > target then
+                give back number_value(config.max_runs, target)
+            end
+        end
+        give back target
+    end
+
+    to min_required(config)
+        if config.min_runs is not nothing then
+            give back number_value(config.min_runs, 1)
+        end
+        give back 1
+    end
+
+    to should_adapt(config, state)
+        if config.adaptive is not yes then
+            give back no
+        end
+        if state.successes >= effective_max(config) then
+            give back no
+        end
+        if state.successes < effective_target(config) then
+            give back no
+        end
+        set current to summarize(state.durations)
+        if current.mean <= 0 then
+            give back no
+        end
+        give back current.relative_stddev > RUNNER_ADAPTIVE_THRESHOLD
+    end
+
+    to empty_state()
+        give back {sequence: 0, pending_attempt: 0, warmup_runs: [], runs: [], warmup_times: [], durations: [], successes: 0, failures: 0, retries: 0, elapsed: 0}
+    end
+
+    to runner_run_benchmark(config, runner, progress)
+        set validation to validate_config(config)
+        if validation.ok is no then
+            set invalid_stats to summarize([])
+            give back {ok: no, name: text_value(opt(config, "name", opt(config, "command", "")), ""), base_name: text_value(opt(config, "base_name", opt(config, "command", "")), ""), command: text_value(opt(config, "command", ""), ""), params: opt(config, "params", {}), param_pairs: opt(config, "param_pairs", []), parameter_names: opt(config, "parameter_names", []), config: config, warmup: number_value(opt(config, "warmup", 0), 0), warmup_times: [], warmup_runs: [], runs: [], durations: [], all_durations: [], stats: invalid_stats, failures: 0, retries: 0, ok: no, error: text.join(validation.errors, "; "), errors: validation.errors, setup_result: nothing, cleanup_result: nothing, time_limit_reached: no}
+        end
+        set state to empty_state()
+        set aborted to no
+        set run_error to ""
+        set setup_result to nothing
+        set cleanup_result to nothing
+        set setup to hook(config, runner, state, "setup", progress)
+        set state to setup.state
+        set setup_result to setup.outcome
+        if setup_result is not nothing then
+            if setup_result.ok is no then
+                set aborted to yes
+                set run_error to "setup failed: " + setup_result.error
+            end
+        end
+        if aborted is no then
+            set warmup_index to 0
+            while warmup_index < number_value(config.warmup, 0) and aborted is no
+                set warm to perform_with_retries(config, runner, state, "warmup", warmup_index, progress)
+                set state to warm.state
+                if warm.outcome.ok is no then
+                    if opt(config, "ignore_failure", no) is no then
+                        set aborted to yes
+                        set run_error to "warmup failed: " + warm.outcome.error
+                    end
+                end
+                set warmup_index to warmup_index + 1
+            end
+        end
+        set target to effective_target(config)
+        set run_index to 0
+        set time_limit_reached to no
+        while aborted is no and time_limit_reached is no and state.successes < target
+            set measured to perform_with_retries(config, runner, state, "run", run_index, progress)
+            set state to measured.state
+            if measured.outcome.ok is no then
+                if opt(config, "ignore_failure", no) is no then
+                    set aborted to yes
+                    set run_error to "run " + to_text(run_index + 1) + " failed: " + measured.outcome.error
+                end
+            end
+            set run_index to run_index + 1
+            if aborted is no and state.successes >= min_required(config) and time_exhausted(config, state) is yes then
+                set time_limit_reached to yes
+            end
+        end
+        while aborted is no and time_limit_reached is no and should_adapt(config, state) is yes
+            if time_exhausted(config, state) is yes then
+                set time_limit_reached to yes
+            else
+                set extra to perform_with_retries(config, runner, state, "run", run_index, progress)
+                set state to extra.state
+                if extra.outcome.ok is no then
+                    if opt(config, "ignore_failure", no) is no then
+                        set aborted to yes
+                        set run_error to "adaptive run failed: " + extra.outcome.error
+                    end
+                end
+                set run_index to run_index + 1
+                if state.successes >= min_required(config) and time_exhausted(config, state) is yes then
+                    set time_limit_reached to yes
+                end
+            end
+        end
+        set cleanup to hook(config, runner, state, "cleanup", progress)
+        set state to cleanup.state
+        set cleanup_result to cleanup.outcome
+        if cleanup_result is not nothing then
+            if cleanup_result.ok is no then
+                if run_error is "" then
+                    set run_error to "cleanup failed: " + cleanup_result.error
+                else
+                    set run_error to run_error + "; cleanup failed: " + cleanup_result.error
+                end
+                set aborted to yes
+            end
+        end
+        set stats to summarize(state.durations)
+        set result_ok to yes
+        if aborted is yes then
+            set result_ok to no
+        end
+        if length(state.durations) is 0 then
+            if opt(config, "ignore_failure", no) is no then
+                set result_ok to no
+                if run_error is "" then
+                    set run_error to "no successful runs for " + text_value(opt(config, "name", config.command), "")
+                end
+            end
+        end
+        set all_durations to []
+        for each attempt in state.runs
+            set all_durations to push(all_durations, attempt.duration)
+        end
+        set result to {ok: result_ok, name: text_value(opt(config, "name", config.command), ""), base_name: text_value(opt(config, "base_name", config.command), ""), command: text_value(opt(config, "command", ""), ""), params: opt(config, "params", {}), param_pairs: opt(config, "param_pairs", []), parameter_names: opt(config, "parameter_names", []), config: config, warmup: number_value(opt(config, "warmup", 0), 0), warmup_times: state.warmup_times, warmup_runs: state.warmup_runs, runs: state.runs, durations: state.durations, all_durations: all_durations, stats: stats, failures: state.failures, retries: state.retries, ok: result_ok, error: run_error, errors: [], setup_result: setup_result, cleanup_result: cleanup_result, time_limit_reached: time_limit_reached, relative: 1, rank: 1}
+        give back result
+    end
+
+    to runner_run_benchmarks(configs, runner, progress)
+        if runner is nothing then
+            set blocked_results to []
+            set blocked_errors to []
+            for each blocked_config in configs
+                set blocked_results to push(blocked_results, {ok: no, name: text_value(opt(blocked_config, "name", opt(blocked_config, "command", "")), ""), base_name: text_value(opt(blocked_config, "base_name", opt(blocked_config, "command", "")), ""), command: text_value(opt(blocked_config, "command", ""), ""), params: opt(blocked_config, "params", {}), param_pairs: opt(blocked_config, "param_pairs", []), parameter_names: opt(blocked_config, "parameter_names", []), config: blocked_config, warmup: number_value(opt(blocked_config, "warmup", 0), 0), warmup_times: [], warmup_runs: [], runs: [], durations: [], all_durations: [], stats: summarize([]), failures: 0, retries: 0, ok: no, error: RUNNER_BLOCKED_MESSAGE, errors: [RUNNER_BLOCKED_MESSAGE], setup_result: nothing, cleanup_result: nothing, time_limit_reached: no})
+                set blocked_errors to push(blocked_errors, {name: text_value(opt(blocked_config, "name", ""), ""), message: RUNNER_BLOCKED_MESSAGE})
+            end
+            give back {ok: no, results: blocked_results, errors: blocked_errors, blocked: yes}
+        end
+        set results to []
+        set errors to []
+        for each config in configs
+            set result to runner_run_benchmark(config, runner, progress)
+            set results to push(results, result)
+            if result.ok is no then
+                set errors to push(errors, {name: result.name, message: result.error})
+            end
+        end
+        set ok to yes
+        if length(errors) > 0 then
+            set ok to no
+        end
+        give back {ok: ok, results: results, errors: errors, blocked: no}
+    end
+
+    to config_to_json(config)
+        give back {name: opt(config, "name", ""), base_name: opt(config, "base_name", ""), command: opt(config, "command", ""), shell: opt(config, "shell", "sh"), cwd: opt(config, "cwd", "."), environment: opt(config, "environment", {}), setup: opt(config, "setup", nothing), prepare: opt(config, "prepare", nothing), cleanup: opt(config, "cleanup", nothing), timeout: opt(config, "timeout", nothing), time_limit: opt(config, "time_limit", nothing), warmup: opt(config, "warmup", RUNNER_DEFAULT_WARMUP), runs: opt(config, "runs", RUNNER_DEFAULT_RUNS), min_runs: opt(config, "min_runs", nothing), max_runs: opt(config, "max_runs", nothing), adaptive: opt(config, "adaptive", no), ignore_failure: opt(config, "ignore_failure", no), retries: opt(config, "retries", 0), params: opt(config, "params", {})}
+    end
+
+    to outcome_to_json(outcome)
+        if outcome is nothing then
+            give back nothing
+        end
+        give back {ok: outcome.ok, duration: outcome.duration, exit_code: outcome.exit_code, signal: outcome.signal, timed_out: outcome.timed_out, shell_failure: outcome.shell_failure, stdout: outcome.stdout, stderr: outcome.stderr, error: outcome.error}
+    end
+
+    to result_to_json(result)
+        set run_records to []
+        for each run in result.runs
+            set run_records to push(run_records, {kind: run.kind, phase: run.phase, index: run.index, attempt: run.attempt, duration: run.duration, ok: run.ok, exit_code: run.exit_code, signal: run.signal, timed_out: run.timed_out, shell_failure: run.shell_failure, stdout: run.stdout, stderr: run.stderr, error: run.error})
+        end
+        set warmup_records to []
+        for each run in result.warmup_runs
+            set warmup_records to push(warmup_records, {kind: run.kind, phase: run.phase, index: run.index, attempt: run.attempt, duration: run.duration, ok: run.ok, exit_code: run.exit_code, signal: run.signal, timed_out: run.timed_out, shell_failure: run.shell_failure, stdout: run.stdout, stderr: run.stderr, error: run.error})
+        end
+        give back {app: "app-hyperfine", version: RUNNER_VERSION, benchmark: result.name, command: result.command, config: config_to_json(result.config), ok: result.ok, error: result.error, stats: result.stats, runs: run_records, warmup_runs: warmup_records, durations: result.durations, all_durations: result.all_durations, failures: result.failures, retries: result.retries, setup: outcome_to_json(result.setup_result), cleanup: outcome_to_json(result.cleanup_result), time_limit_reached: result.time_limit_reached}
+    end
+
+    to results_to_json(results)
+        set entries to []
+        for each result in results
+            set entries to push(entries, result_to_json(result))
+        end
+        give back {app: "app-hyperfine", version: RUNNER_VERSION, benchmarks: entries}
+    end
+
+    to export_json(path, result)
+        set content to json.stringify(result_to_json(result))
+        try
+            files.write(path, content)
+            give back {ok: yes, path: path, content: content, error: ""}
+        catch error of Error problem
+            give back {ok: no, path: path, content: content, error: to_text(problem)}
+        end
+    end
+
+    export all
+end

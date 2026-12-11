@@ -1,0 +1,289 @@
+// Slice 1 live-harness tests: warmup, hooks, retries, timeouts, signals,
+// shell failures, time limits, progress isolation, statistics, JSON export,
+// and the CLI path exercised through an injected runner.
+
+test "hyperfine live: defaults validate expected bounds"
+    import hyperfine_runner
+    set config to hyperfine_runner.default_config("echo hi")
+    expect config.command to be "echo hi"
+    expect config.runs to be 10
+    expect config.warmup to be 3
+    expect config.timeout is nothing to be yes
+    expect config.time_limit is nothing to be yes
+    expect hyperfine_runner.validate_config(config).ok to be yes
+    set config.runs to 0
+    set config.warmup to -1
+    set config.timeout to -0.1
+    set config.time_limit to -1
+    set config.retries to -2
+    set checked to hyperfine_runner.validate_config(config)
+    expect checked.ok to be no
+    expect length(checked.errors) >= 5 to be yes
+    set reversed to hyperfine_runner.default_config("x")
+    set reversed.min_runs to 5
+    set reversed.max_runs to 2
+    expect hyperfine_runner.validate_config(reversed).ok to be no
+end
+
+test "hyperfine live: warmup is discarded and hooks run once"
+    import hyperfine_runner
+    set runner to {outcomes: [{duration: 0.01, exit_code: 0}, {duration: 0.5, exit_code: 0}, {duration: 0.6, exit_code: 0}, {duration: 0.1, exit_code: 0, stdout: "child\n"}, {duration: 0.2, exit_code: 0}, {duration: 0.3, exit_code: 0}, {duration: 0.02, exit_code: 0}]}
+    set config to hyperfine_runner.default_config("echo hi")
+    set config.setup to "prepare"
+    set config.cleanup to "teardown"
+    set config.warmup to 2
+    set config.runs to 3
+    set events to []
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect result.ok to be yes
+    expect length(result.warmup_runs) to be 2
+    expect length(result.warmup_times) to be 2
+    expect length(result.runs) to be 3
+    expect result.durations to be [0.1, 0.2, 0.3]
+    expect result.setup_result.duration to be 0.01
+    expect result.cleanup_result.duration to be 0.02
+    expect length(result.runs) is 3 to be yes
+    expect result.runs[0].stdout to be "child\n"
+    expect result.stats.count to be 3
+    expect abs(result.stats.mean - 0.2) < 0.0000001 to be yes
+    expect abs(result.stats.median - 0.2) < 0.0000001 to be yes
+    expect abs(result.stats.min - 0.1) < 0.0000001 to be yes
+    expect abs(result.stats.max - 0.3) < 0.0000001 to be yes
+    expect abs(result.stats.stddev - 0.08164965809277261) < 0.0000001 to be yes
+    expect abs(result.stats.variance - result.stats.stddev * result.stats.stddev) < 0.0000001 to be yes
+end
+
+test "hyperfine live: progress callback receives phases without child output in report"
+    import hyperfine_runner
+    set phases to []
+    to live_progress_a(event)
+        set phases to push(phases, event.phase)
+    end
+    set runner to {outcomes: [{duration: 0.01, exit_code: 0}, {duration: 0.1, exit_code: 0, stdout: "hidden\n"}, {duration: 0.01, exit_code: 0}]}
+    set config to hyperfine_runner.default_config("echo hi")
+    set config.setup to "prepare"
+    set config.cleanup to "cleanup"
+    set config.warmup to 0
+    set config.runs to 1
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, live_progress_a)
+    expect result.ok to be yes
+    expect contains(phases, "setup") to be yes
+    expect contains(phases, "cleanup") to be yes
+    expect contains(phases, "run") to be yes
+    expect result.runs[0].stdout to be "hidden\n"
+    expect text.contains(result.error, "hidden") to be no
+end
+
+test "hyperfine live: timeout counts as failed run and ignore-failure continues"
+    import hyperfine_runner
+    set runner to {outcomes: [{duration: 1.5, timed_out: yes, exit_code: 124, signal: "SIGKILL", stdout: ""}]}
+    set config to hyperfine_runner.default_config("sleep 99")
+    set config.warmup to 0
+    set config.runs to 1
+    set config.timeout to 1
+    set failed to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect failed.ok to be no
+    expect failed.failures to be 1
+    expect length(failed.runs) to be 1
+    expect failed.runs[0].timed_out to be yes
+    expect failed.runs[0].ok to be no
+    expect text.contains(failed.error, "timed out") to be yes
+    set config.ignore_failure to yes
+    set ignored to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect ignored.ok to be yes
+    expect ignored.failures to be 1
+end
+
+test "hyperfine live: setup failure aborts before measurement but cleanup still runs"
+    import hyperfine_runner
+    set runner to {outcomes: [{duration: 0.01, exit_code: 2, stderr: "setup broke\n"}, {duration: 0.01, exit_code: 0}]}
+    set config to hyperfine_runner.default_config("echo hi")
+    set config.setup to "prepare"
+    set config.cleanup to "teardown"
+    set config.warmup to 1
+    set config.runs to 3
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect result.ok to be no
+    expect text.contains(result.error, "setup failed") to be yes
+    expect length(result.runs) to be 0
+    expect length(result.warmup_runs) to be 0
+    expect result.setup_result.ok to be no
+    expect result.cleanup_result.ok to be yes
+end
+
+test "hyperfine live: cleanup failure fails a completed benchmark"
+    import hyperfine_runner
+    set runner to {outcomes: [{duration: 0.1, exit_code: 0}, {duration: 0.02, exit_code: 4, stderr: "cleanup broke\n"}]}
+    set config to hyperfine_runner.default_config("echo hi")
+    set config.cleanup to "teardown"
+    set config.warmup to 0
+    set config.runs to 1
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect result.ok to be no
+    expect result.durations to be [0.1]
+    expect result.cleanup_result.ok to be no
+    expect text.contains(result.error, "cleanup failed") to be yes
+end
+
+test "hyperfine live: signals and shell failures are classified"
+    import hyperfine_runner
+    set signal_runner to {outcomes: [{duration: 0.2, exit_code: 139, signal: "SIGSEGV"}]}
+    set config to hyperfine_runner.default_config("crash")
+    set config.warmup to 0
+    set config.runs to 1
+    set signalled to hyperfine_runner.runner_run_benchmark(config, signal_runner, nothing)
+    expect signalled.ok to be no
+    expect signalled.runs[0].signal to be "SIGSEGV"
+    expect text.contains(signalled.error, "terminated by signal SIGSEGV") to be yes
+    set shell_runner to {outcomes: [{duration: 0.01, exit_code: 127, stderr: "not found\n"}]}
+    set config.command to "missing-command"
+    set shell to hyperfine_runner.runner_run_benchmark(config, shell_runner, nothing)
+    expect shell.ok to be no
+    expect shell.runs[0].shell_failure to be yes
+    expect text.contains(shell.error, "shell failure") to be yes
+end
+
+test "hyperfine live: retries replace a failed attempt and are recorded"
+    import hyperfine_runner
+    set runner to {outcomes: [{duration: 0.5, timed_out: yes, exit_code: 124}, {duration: 0.1, exit_code: 0}, {duration: 0.2, exit_code: 0}]}
+    set config to hyperfine_runner.default_config("flaky")
+    set config.warmup to 0
+    set config.runs to 2
+    set config.retries to 1
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect result.ok to be yes
+    expect result.retries to be 1
+    expect result.failures to be 1
+    expect length(result.runs) to be 3
+    expect result.durations to be [0.1, 0.2]
+    expect result.all_durations to be [0.5, 0.1, 0.2]
+end
+
+test "hyperfine live: time limit stops after minimum runs"
+    import hyperfine_runner
+    set runner to {outcomes: [{duration: 0.1, exit_code: 0}, {duration: 0.2, exit_code: 0}, {duration: 0.3, exit_code: 0}]}
+    set config to hyperfine_runner.default_config("quick")
+    set config.warmup to 0
+    set config.runs to 10
+    set config.min_runs to 2
+    set config.time_limit to 0.25
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect result.ok to be yes
+    expect result.time_limit_reached to be yes
+    expect result.durations to be [0.1, 0.2]
+    set config.time_limit to 0.0001
+    set config.min_runs to 3
+    set result2 to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect result2.ok to be yes
+    expect length(result2.durations) to be 3
+end
+
+test "hyperfine live: adaptive runs stop on stable timings and obey max_runs"
+    import hyperfine_runner
+    set runner to {outcomes: [{duration: 0.1, exit_code: 0}, {duration: 0.101, exit_code: 0}, {duration: 0.102, exit_code: 0}, {duration: 0.103, exit_code: 0}]}
+    set config to hyperfine_runner.default_config("stable")
+    set config.warmup to 0
+    set config.runs to 2
+    set config.min_runs to 2
+    set config.max_runs to 4
+    set config.adaptive to yes
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    expect result.ok to be yes
+    expect length(result.durations) to be 2
+    expect length(result.durations) <= 4 to be yes
+end
+
+test "hyperfine live: JSON export contains every attempt and exact configuration"
+    import hyperfine_runner
+    import json
+    set path to "tests/.hyperfine_live_export.json"
+    set runner to {outcomes: [{duration: 0.01, exit_code: 0}, {duration: 0.1, exit_code: 0, stdout: "a\n"}, {duration: 0.2, exit_code: 0, stdout: "b\n"}, {duration: 0.02, exit_code: 0}]}
+    set config to hyperfine_runner.default_config("echo hi")
+    set config.name to "named run"
+    set config.shell to "bash"
+    set config.cwd to "/tmp"
+    set config.environment to {FOO: "bar"}
+    set config.setup to "prepare"
+    set config.cleanup to "teardown"
+    set config.timeout to 5
+    set config.time_limit to 9
+    set config.warmup to 0
+    set config.runs to 2
+    set result to hyperfine_runner.runner_run_benchmark(config, runner, nothing)
+    set written to hyperfine_runner.export_json(path, result)
+    expect written.ok to be yes
+    set parsed to json.parse(files.read(path))
+    expect parsed.benchmark to be "named run"
+    expect parsed.config.command to be "echo hi"
+    expect parsed.config.shell to be "bash"
+    expect parsed.config.cwd to be "/tmp"
+    expect parsed.config.environment.FOO to be "bar"
+    expect parsed.config.setup to be "prepare"
+    expect parsed.config.cleanup to be "teardown"
+    expect parsed.config.timeout to be 5
+    expect parsed.config.time_limit to be 9
+    expect parsed.config.warmup to be 0
+    expect parsed.config.runs to be 2
+    expect length(parsed.runs) to be 2
+    expect parsed.runs[0].duration to be 0.1
+    expect parsed.runs[1].duration to be 0.2
+    expect parsed.all_durations to be [0.1, 0.2]
+    expect parsed.setup.ok to be yes
+    expect parsed.cleanup.ok to be yes
+    files.delete(path)
+end
+
+test "hyperfine live: missing runner is reported as blocked"
+    import hyperfine_runner
+    set config to hyperfine_runner.default_config("echo hi")
+    set result to hyperfine_runner.runner_run_benchmarks([config], nothing, nothing)
+    expect result.ok to be no
+    expect result.blocked to be yes
+    expect text.contains(result.errors[0].message, "unavailable") to be yes
+end
+
+test "hyperfine live: each benchmark runs its hooks exactly once"
+    import hyperfine_runner
+    set runner to {duration: 0.01, exit_code: 0, run_durations: [0.1, 0.2]}
+    set first to hyperfine_runner.default_config("first")
+    set first.setup to "setup first"
+    set first.cleanup to "cleanup first"
+    set first.warmup to 0
+    set first.runs to 1
+    set second to hyperfine_runner.default_config("second")
+    set second.setup to "setup second"
+    set second.cleanup to "cleanup second"
+    set second.warmup to 0
+    set second.runs to 2
+    set result to hyperfine_runner.runner_run_benchmarks([first, second], runner, nothing)
+    expect result.ok to be yes
+    expect length(result.results) to be 2
+    expect result.results[0].setup_result.ok to be yes
+    expect result.results[0].cleanup_result.ok to be yes
+    expect result.results[1].setup_result.ok to be yes
+    expect result.results[1].cleanup_result.ok to be yes
+    expect result.results[0].durations to be [0.1]
+    expect result.results[1].durations to be [0.1, 0.2]
+end
+
+test "hyperfine live: CLI uses an injected runner and reports timeout status"
+    import hyperfine_core
+    set options to hyperfine_core.parse_args(["--runs", "2", "--warmup", "0", "--json", "echo hi"])
+    set options.runner to {outcomes: [{duration: 0.1, exit_code: 0}, {duration: 0.2, exit_code: 0}]}
+    set result to hyperfine_core.run_cli(options)
+    expect result.ok to be yes
+    expect result.report.results[0].durations to be [0.1, 0.2]
+    expect result.report.results[0].all_durations to be [0.1, 0.2]
+    expect result.report.results[0].config.command to be "echo hi"
+    expect length(result.report.results[0].runs) to be 2
+    set failing_options to hyperfine_core.parse_args(["--runs", "1", "--warmup", "0", "--json", "slow"])
+    set failing_options.runner to {outcomes: [{duration: 2, timed_out: yes, exit_code: 124}]}
+    set failing to hyperfine_core.run_cli(failing_options)
+    expect failing.ok to be no
+    expect failing.report.results[0].ok to be no
+    expect failing.report.results[0].runs[0].timed_out to be yes
+    set ignored_options to hyperfine_core.parse_args(["--runs", "1", "--warmup", "0", "--ignore-failure", "--json", "slow"])
+    set ignored_options.runner to {outcomes: [{duration: 2, timed_out: yes, exit_code: 124}]}
+    set ignored to hyperfine_core.run_cli(ignored_options)
+    expect ignored.ok to be yes
+end
