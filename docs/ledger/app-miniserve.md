@@ -37,6 +37,10 @@ Slice 3 adds production-hardening operations without new core blockers:
   injected clock, plus `process_request_recovering`, `serve_text_recovering`,
   and `serve_text_collect` recovery helpers.
 - CLI introspection for effective defaults and breaker state.
+- Deterministic resilience controls: a fractional-refill token-bucket limiter,
+  a TTL/entry-capped idempotency replay cache, and a graceful-shutdown guard
+  that bounds active work and reports drain completion. These use injected
+  clocks and existing hashing/text/record/list APIs.
 
 These features use existing text, record, list, JSON, hashing, time, random,
 and file APIs. They do not remove any earlier feature or change the

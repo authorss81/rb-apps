@@ -3,6 +3,7 @@ import MiniServeHttp
 import MiniServeFiles
 import MiniServeTls
 import MiniServeOps
+import MiniServeResilience
 
 module MiniServe
     constant MS_SERVER_NAME to "app-miniserve"
@@ -2532,6 +2533,76 @@ module MiniServe
     to repair_server_state(mx54_path)
         import MiniServeOps
         give back MiniServeOps.repair_server_state(mx54_path)
+    end
+
+    to new_limiter(mx60_options)
+        import MiniServeResilience
+        give back MiniServeResilience.new_limiter(mx60_options)
+    end
+
+    to limiter_allow(mx61_limiter, mx61_cost, mx61_clock)
+        import MiniServeResilience
+        give back MiniServeResilience.limiter_allow(mx61_limiter, mx61_cost, mx61_clock)
+    end
+
+    to limiter_refund(mx62_limiter, mx62_cost)
+        import MiniServeResilience
+        give back MiniServeResilience.limiter_refund(mx62_limiter, mx62_cost)
+    end
+
+    to limiter_snapshot(mx63_limiter)
+        import MiniServeResilience
+        give back MiniServeResilience.limiter_snapshot(mx63_limiter)
+    end
+
+    to dedupe_fingerprint(mx64_method, mx64_target, mx64_body)
+        import MiniServeResilience
+        give back MiniServeResilience.dedupe_fingerprint(mx64_method, mx64_target, mx64_body)
+    end
+
+    to new_dedupe(mx65_options)
+        import MiniServeResilience
+        give back MiniServeResilience.new_dedupe(mx65_options)
+    end
+
+    to dedupe_lookup(mx66_cache, mx66_key, mx66_clock)
+        import MiniServeResilience
+        give back MiniServeResilience.dedupe_lookup(mx66_cache, mx66_key, mx66_clock)
+    end
+
+    to dedupe_store(mx67_cache, mx67_key, mx67_response, mx67_clock)
+        import MiniServeResilience
+        give back MiniServeResilience.dedupe_store(mx67_cache, mx67_key, mx67_response, mx67_clock)
+    end
+
+    to dedupe_size(mx68_cache)
+        import MiniServeResilience
+        give back MiniServeResilience.dedupe_size(mx68_cache)
+    end
+
+    to new_shutdown(mx69_options)
+        import MiniServeResilience
+        give back MiniServeResilience.new_shutdown(mx69_options)
+    end
+
+    to shutdown_begin(mx70_guard, mx70_clock)
+        import MiniServeResilience
+        give back MiniServeResilience.shutdown_begin(mx70_guard, mx70_clock)
+    end
+
+    to shutdown_acquire(mx71_guard)
+        import MiniServeResilience
+        give back MiniServeResilience.shutdown_acquire(mx71_guard)
+    end
+
+    to shutdown_release(mx72_guard, mx72_clock)
+        import MiniServeResilience
+        give back MiniServeResilience.shutdown_release(mx72_guard, mx72_clock)
+    end
+
+    to shutdown_status(mx73_guard)
+        import MiniServeResilience
+        give back MiniServeResilience.shutdown_status(mx73_guard)
     end
 
     export all

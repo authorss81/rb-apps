@@ -1,0 +1,550 @@
+module MiniServeResilience
+    constant MRES_MAX_CACHE_ENTRIES to 4096
+    constant MRES_MAX_ACTIVE to 1024
+
+    to mres_get(mg_rec, mg_name, mg_fallback)
+        if not is_record(mg_rec) then
+            give back mg_fallback
+        end
+        for each mg_key in keys(mg_rec)
+            if mg_key is mg_name then
+                set mg_value to collections.field(mg_rec, mg_key)
+                if mg_value is not nothing then
+                    give back mg_value
+                end
+                give back mg_fallback
+            end
+        end
+        give back mg_fallback
+    end
+
+    to mres_number(mn_value, mn_minimum)
+        if not is_number(mn_value) then
+            give back nothing
+        end
+        if mn_value < mn_minimum then
+            give back nothing
+        end
+        give back floor(mn_value)
+    end
+
+    to mres_nonblank(mb_value)
+        if not is_text(mb_value) then
+            give back no
+        end
+        give back trim(mb_value) is not ""
+    end
+
+    to mres_ceil(mc_value)
+        if not is_number(mc_value) then
+            give back 0
+        end
+        if mc_value <= 0 then
+            give back 0
+        end
+        set mc_whole to floor(mc_value)
+        if mc_whole < mc_value then
+            give back mc_whole + 1
+        end
+        give back mc_whole
+    end
+
+    to new_limiter(nl_options)
+        set nl_limiter to {
+            burst: 0,
+            rate: 0,
+            tokens: 0,
+            clock: 0,
+            last_refill: 0,
+            enabled: no,
+            allowed: 0,
+            rejected: 0
+        }
+        if is_record(nl_options) then
+            set nl_burst_value to mres_get(nl_options, "burst", nl_limiter.burst)
+            if mres_number(nl_burst_value, 0) is not nothing then
+                set nl_limiter.burst to floor(nl_burst_value)
+            end
+            set nl_rate_value to mres_get(nl_options, "rate", nl_limiter.rate)
+            if is_number(nl_rate_value) and nl_rate_value >= 0 then
+                set nl_limiter.rate to nl_rate_value
+            end
+            set nl_clock_value to mres_get(nl_options, "clock", nl_limiter.clock)
+            if is_number(nl_clock_value) and nl_clock_value >= 0 then
+                set nl_limiter.clock to nl_clock_value
+                set nl_limiter.last_refill to nl_clock_value
+            end
+            if nl_limiter.burst > 0 and nl_limiter.rate > 0 then
+                set nl_limiter.enabled to yes
+                set nl_limiter.tokens to nl_limiter.burst
+            end
+        end
+        give back nl_limiter
+    end
+
+    to limiter_normalize(ln_value)
+        set ln_limiter to new_limiter({})
+        if not is_record(ln_value) then
+            give back ln_limiter
+        end
+        set ln_burst_value to mres_get(ln_value, "burst", ln_limiter.burst)
+        if mres_number(ln_burst_value, 0) is not nothing then
+            set ln_limiter.burst to floor(ln_burst_value)
+        end
+        set ln_rate_value to mres_get(ln_value, "rate", ln_limiter.rate)
+        if is_number(ln_rate_value) and ln_rate_value >= 0 then
+            set ln_limiter.rate to ln_rate_value
+        end
+        set ln_tokens_value to mres_get(ln_value, "tokens", ln_limiter.tokens)
+        if is_number(ln_tokens_value) and ln_tokens_value >= 0 then
+            set ln_limiter.tokens to ln_tokens_value
+        end
+        set ln_clock_value to mres_get(ln_value, "clock", ln_limiter.clock)
+        if is_number(ln_clock_value) and ln_clock_value >= 0 then
+            set ln_limiter.clock to ln_clock_value
+        end
+        set ln_refill_value to mres_get(ln_value, "last_refill", ln_limiter.last_refill)
+        if is_number(ln_refill_value) and ln_refill_value >= 0 then
+            set ln_limiter.last_refill to ln_refill_value
+        end
+        set ln_allowed_value to mres_get(ln_value, "allowed", ln_limiter.allowed)
+        if mres_number(ln_allowed_value, 0) is not nothing then
+            set ln_limiter.allowed to floor(ln_allowed_value)
+        end
+        set ln_rejected_value to mres_get(ln_value, "rejected", ln_limiter.rejected)
+        if mres_number(ln_rejected_value, 0) is not nothing then
+            set ln_limiter.rejected to floor(ln_rejected_value)
+        end
+        if ln_limiter.burst > 0 and ln_limiter.rate > 0 then
+            set ln_limiter.enabled to yes
+        else
+            set ln_limiter.enabled to no
+        end
+        if ln_limiter.tokens > ln_limiter.burst then
+            set ln_limiter.tokens to ln_limiter.burst
+        end
+        give back ln_limiter
+    end
+
+    to limiter_allow(la_value, la_cost, la_clock)
+        set la_limiter to limiter_normalize(la_value)
+        set la_now to la_clock
+        if not is_number(la_now) or la_now < 0 then
+            set la_now to la_limiter.clock
+        end
+        if la_now < la_limiter.clock then
+            set la_now to la_limiter.clock
+        end
+        set la_elapsed to la_now - la_limiter.last_refill
+        if la_elapsed > 0 and la_limiter.enabled is yes then
+            set la_limiter.tokens to la_limiter.tokens + (la_elapsed * la_limiter.rate)
+            if la_limiter.tokens > la_limiter.burst then
+                set la_limiter.tokens to la_limiter.burst
+            end
+            set la_limiter.last_refill to la_now
+        end
+        set la_limiter.clock to la_now
+        set la_wanted to la_cost
+        if not is_number(la_wanted) or la_wanted < 1 then
+            set la_wanted to 1
+        end
+        set la_wanted to mres_ceil(la_wanted)
+        if la_limiter.enabled is no then
+            set la_limiter.allowed to la_limiter.allowed + 1
+            give back {limiter: la_limiter, allowed: yes, retry_after: 0, remaining: 0, message: ""}
+        end
+        if la_limiter.tokens >= la_wanted then
+            set la_limiter.tokens to la_limiter.tokens - la_wanted
+            set la_limiter.allowed to la_limiter.allowed + 1
+            give back {limiter: la_limiter, allowed: yes, retry_after: 0, remaining: floor(la_limiter.tokens), message: ""}
+        end
+        set la_limiter.rejected to la_limiter.rejected + 1
+        set la_missing to la_wanted - la_limiter.tokens
+        set la_retry to mres_ceil(la_missing / la_limiter.rate)
+        give back {limiter: la_limiter, allowed: no, retry_after: la_retry, remaining: floor(la_limiter.tokens), message: "rate limit exceeded"}
+    end
+
+    to limiter_refund(lf_value, lf_cost)
+        set lf_limiter to limiter_normalize(lf_value)
+        if lf_limiter.enabled is no then
+            give back lf_limiter
+        end
+        set lf_wanted to lf_cost
+        if not is_number(lf_wanted) or lf_wanted < 0 then
+            set lf_wanted to 0
+        end
+        set lf_limiter.tokens to lf_limiter.tokens + mres_ceil(lf_wanted)
+        if lf_limiter.tokens > lf_limiter.burst then
+            set lf_limiter.tokens to lf_limiter.burst
+        end
+        give back lf_limiter
+    end
+
+    to limiter_snapshot(ls_value)
+        set ls_limiter to limiter_normalize(ls_value)
+        give back {
+            enabled: ls_limiter.enabled,
+            burst: ls_limiter.burst,
+            rate: ls_limiter.rate,
+            tokens: ls_limiter.tokens,
+            clock: ls_limiter.clock,
+            last_refill: ls_limiter.last_refill,
+            allowed: ls_limiter.allowed,
+            rejected: ls_limiter.rejected
+        }
+    end
+
+    to dedupe_fingerprint(dp_method, dp_target, dp_body)
+        set dp_method_text to ""
+        if is_text(dp_method) then
+            set dp_method_text to uppercase(trim(dp_method))
+        end
+        set dp_target_text to ""
+        if is_text(dp_target) then
+            set dp_target_text to dp_target
+        end
+        set dp_body_text to ""
+        if is_text(dp_body) then
+            set dp_body_text to dp_body
+        end
+        give back hash_sha256(dp_method_text + " " + dp_target_text + "\n" + dp_body_text)
+    end
+
+    to new_dedupe(nd_options)
+        set nd_cache to {
+            entries: [],
+            max_entries: 128,
+            ttl_seconds: 300,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            stores: 0,
+            evicted: 0,
+            expired: 0
+        }
+        if is_record(nd_options) then
+            set nd_max_value to mres_get(nd_options, "max_entries", nd_cache.max_entries)
+            if mres_number(nd_max_value, 0) is not nothing then
+                set nd_cache.max_entries to floor(nd_max_value)
+                if nd_cache.max_entries > MRES_MAX_CACHE_ENTRIES then
+                    set nd_cache.max_entries to MRES_MAX_CACHE_ENTRIES
+                end
+            end
+            set nd_ttl_value to mres_get(nd_options, "ttl_seconds", nd_cache.ttl_seconds)
+            if mres_number(nd_ttl_value, 0) is not nothing then
+                set nd_cache.ttl_seconds to floor(nd_ttl_value)
+            end
+            set nd_clock_value to mres_get(nd_options, "clock", nd_cache.clock)
+            if is_number(nd_clock_value) and nd_clock_value >= 0 then
+                set nd_cache.clock to nd_clock_value
+            end
+        end
+        give back nd_cache
+    end
+
+    to dedupe_normalize(dn_value)
+        set dn_cache to new_dedupe({})
+        if not is_record(dn_value) then
+            give back dn_cache
+        end
+        set dn_entries_value to mres_get(dn_value, "entries", dn_cache.entries)
+        if is_list(dn_entries_value) then
+            set dn_cache.entries to dn_entries_value
+        end
+        set dn_max_value to mres_get(dn_value, "max_entries", dn_cache.max_entries)
+        if mres_number(dn_max_value, 0) is not nothing then
+            set dn_cache.max_entries to floor(dn_max_value)
+            if dn_cache.max_entries > MRES_MAX_CACHE_ENTRIES then
+                set dn_cache.max_entries to MRES_MAX_CACHE_ENTRIES
+            end
+        end
+        set dn_ttl_value to mres_get(dn_value, "ttl_seconds", dn_cache.ttl_seconds)
+        if mres_number(dn_ttl_value, 0) is not nothing then
+            set dn_cache.ttl_seconds to floor(dn_ttl_value)
+        end
+        set dn_clock_value to mres_get(dn_value, "clock", dn_cache.clock)
+        if is_number(dn_clock_value) and dn_clock_value >= 0 then
+            set dn_cache.clock to dn_clock_value
+        end
+        set dn_hits_value to mres_get(dn_value, "hits", dn_cache.hits)
+        if mres_number(dn_hits_value, 0) is not nothing then
+            set dn_cache.hits to floor(dn_hits_value)
+        end
+        set dn_misses_value to mres_get(dn_value, "misses", dn_cache.misses)
+        if mres_number(dn_misses_value, 0) is not nothing then
+            set dn_cache.misses to floor(dn_misses_value)
+        end
+        set dn_stores_value to mres_get(dn_value, "stores", dn_cache.stores)
+        if mres_number(dn_stores_value, 0) is not nothing then
+            set dn_cache.stores to floor(dn_stores_value)
+        end
+        set dn_evicted_value to mres_get(dn_value, "evicted", dn_cache.evicted)
+        if mres_number(dn_evicted_value, 0) is not nothing then
+            set dn_cache.evicted to floor(dn_evicted_value)
+        end
+        set dn_expired_value to mres_get(dn_value, "expired", dn_cache.expired)
+        if mres_number(dn_expired_value, 0) is not nothing then
+            set dn_cache.expired to floor(dn_expired_value)
+        end
+        give back dn_cache
+    end
+
+    to dedupe_purge(dg_value, dg_now)
+        set dg_cache to dedupe_normalize(dg_value)
+        set dg_kept to []
+        set dg_removed to 0
+        for each dg_entry in dg_cache.entries
+            set dg_created_value to mres_get(dg_entry, "created", dg_now)
+            set dg_expired to no
+            if dg_cache.ttl_seconds > 0 and is_number(dg_created_value) then
+                if dg_now - dg_created_value >= dg_cache.ttl_seconds then
+                    set dg_expired to yes
+                end
+            end
+            if dg_expired is yes then
+                set dg_removed to dg_removed + 1
+            else
+                set dg_kept to push(dg_kept, dg_entry)
+            end
+        end
+        if dg_removed > 0 then
+            set dg_cache.expired to dg_cache.expired + dg_removed
+        end
+        set dg_cache.entries to dg_kept
+        while length(dg_cache.entries) > dg_cache.max_entries and length(dg_cache.entries) > 0
+            set dg_cache.entries to skip(dg_cache.entries, 1)
+            set dg_cache.evicted to dg_cache.evicted + 1
+        end
+        give back dg_cache
+    end
+
+    to dedupe_lookup(dl_value, dl_key, dl_clock)
+        set dl_cache to dedupe_normalize(dl_value)
+        if not mres_nonblank(dl_key) then
+            give back {ok: no, cache: dl_cache, found: no, key: "", response: nothing, message: "no cache key given"}
+        end
+        set dl_now to dl_clock
+        if not is_number(dl_now) or dl_now < 0 then
+            set dl_now to dl_cache.clock
+        end
+        if dl_now < dl_cache.clock then
+            set dl_now to dl_cache.clock
+        end
+        set dl_cache.clock to dl_now
+        set dl_cache to dedupe_purge(dl_cache, dl_now)
+        for each dl_entry in dl_cache.entries
+            if mres_get(dl_entry, "key", "") is dl_key then
+                set dl_cache.hits to dl_cache.hits + 1
+                give back {ok: yes, cache: dl_cache, found: yes, key: dl_key, response: mres_get(dl_entry, "response", nothing), message: ""}
+            end
+        end
+        set dl_cache.misses to dl_cache.misses + 1
+        give back {ok: yes, cache: dl_cache, found: no, key: dl_key, response: nothing, message: ""}
+    end
+
+    to dedupe_store(dz_value, dz_key, dz_response, dz_clock)
+        set dz_cache to dedupe_normalize(dz_value)
+        if not mres_nonblank(dz_key) then
+            give back {ok: no, cache: dz_cache, stored: no, key: "", message: "no cache key given"}
+        end
+        if dz_cache.max_entries <= 0 then
+            give back {ok: no, cache: dz_cache, stored: no, key: dz_key, message: "dedupe cache is disabled"}
+        end
+        set dz_now to dz_clock
+        if not is_number(dz_now) or dz_now < 0 then
+            set dz_now to dz_cache.clock
+        end
+        if dz_now < dz_cache.clock then
+            set dz_now to dz_cache.clock
+        end
+        set dz_cache.clock to dz_now
+        set dz_cache to dedupe_purge(dz_cache, dz_now)
+        set dz_kept to []
+        for each dz_entry in dz_cache.entries
+            if mres_get(dz_entry, "key", "") is not dz_key then
+                set dz_kept to push(dz_kept, dz_entry)
+            end
+        end
+        set dz_cache.entries to dz_kept
+        set dz_cache.entries to push(dz_cache.entries, {key: dz_key, response: dz_response, created: dz_now})
+        while length(dz_cache.entries) > dz_cache.max_entries
+            set dz_cache.entries to skip(dz_cache.entries, 1)
+            set dz_cache.evicted to dz_cache.evicted + 1
+        end
+        set dz_cache.stores to dz_cache.stores + 1
+        give back {ok: yes, cache: dz_cache, stored: yes, key: dz_key, message: ""}
+    end
+
+    to dedupe_size(ds_value)
+        set ds_cache to dedupe_normalize(ds_value)
+        give back length(ds_cache.entries)
+    end
+
+    to new_shutdown(ns_options)
+        set ns_guard to {
+            accepting: yes,
+            active: 0,
+            max_active: 8,
+            completed: 0,
+            rejected: 0,
+            acquired: 0,
+            state: "running",
+            clock: 0,
+            drained_at: 0
+        }
+        if is_record(ns_options) then
+            set ns_max_value to mres_get(ns_options, "max_active", ns_guard.max_active)
+            if mres_number(ns_max_value, 1) is not nothing then
+                set ns_guard.max_active to floor(ns_max_value)
+                if ns_guard.max_active > MRES_MAX_ACTIVE then
+                    set ns_guard.max_active to MRES_MAX_ACTIVE
+                end
+            end
+            set ns_accepting_value to mres_get(ns_options, "accepting", ns_guard.accepting)
+            if ns_accepting_value is yes or ns_accepting_value is no then
+                set ns_guard.accepting to ns_accepting_value
+            end
+            set ns_clock_value to mres_get(ns_options, "clock", ns_guard.clock)
+            if is_number(ns_clock_value) and ns_clock_value >= 0 then
+                set ns_guard.clock to ns_clock_value
+            end
+        end
+        if ns_guard.accepting is no then
+            set ns_guard.state to "draining"
+        end
+        give back ns_guard
+    end
+
+    to shutdown_normalize(sn_value)
+        set sn_guard to new_shutdown({})
+        if not is_record(sn_value) then
+            give back sn_guard
+        end
+        set sn_accepting_value to mres_get(sn_value, "accepting", sn_guard.accepting)
+        if sn_accepting_value is yes or sn_accepting_value is no then
+            set sn_guard.accepting to sn_accepting_value
+        end
+        set sn_max_value to mres_get(sn_value, "max_active", sn_guard.max_active)
+        if mres_number(sn_max_value, 1) is not nothing then
+            set sn_guard.max_active to floor(sn_max_value)
+            if sn_guard.max_active > MRES_MAX_ACTIVE then
+                set sn_guard.max_active to MRES_MAX_ACTIVE
+            end
+        end
+        set sn_active_value to mres_get(sn_value, "active", sn_guard.active)
+        if mres_number(sn_active_value, 0) is not nothing then
+            set sn_guard.active to floor(sn_active_value)
+        end
+        set sn_completed_value to mres_get(sn_value, "completed", sn_guard.completed)
+        if mres_number(sn_completed_value, 0) is not nothing then
+            set sn_guard.completed to floor(sn_completed_value)
+        end
+        set sn_rejected_value to mres_get(sn_value, "rejected", sn_guard.rejected)
+        if mres_number(sn_rejected_value, 0) is not nothing then
+            set sn_guard.rejected to floor(sn_rejected_value)
+        end
+        set sn_acquired_value to mres_get(sn_value, "acquired", sn_guard.acquired)
+        if mres_number(sn_acquired_value, 0) is not nothing then
+            set sn_guard.acquired to floor(sn_acquired_value)
+        end
+        set sn_state_value to mres_get(sn_value, "state", sn_guard.state)
+        if is_text(sn_state_value) then
+            if sn_state_value is "running" or sn_state_value is "draining" or sn_state_value is "drained" then
+                set sn_guard.state to sn_state_value
+            end
+        end
+        set sn_clock_value to mres_get(sn_value, "clock", sn_guard.clock)
+        if is_number(sn_clock_value) and sn_clock_value >= 0 then
+            set sn_guard.clock to sn_clock_value
+        end
+        set sn_drained_value to mres_get(sn_value, "drained_at", sn_guard.drained_at)
+        if is_number(sn_drained_value) and sn_drained_value >= 0 then
+            set sn_guard.drained_at to sn_drained_value
+        end
+        if sn_guard.active < 0 then
+            set sn_guard.active to 0
+        end
+        give back sn_guard
+    end
+
+    to shutdown_begin(sb_value, sb_clock)
+        set sb_guard to shutdown_normalize(sb_value)
+        set sb_now to sb_clock
+        if not is_number(sb_now) or sb_now < 0 then
+            set sb_now to sb_guard.clock
+        end
+        if sb_now < sb_guard.clock then
+            set sb_now to sb_guard.clock
+        end
+        set sb_guard.clock to sb_now
+        set sb_guard.accepting to no
+        if sb_guard.active > 0 then
+            set sb_guard.state to "draining"
+        else
+            set sb_guard.state to "drained"
+            set sb_guard.drained_at to sb_now
+        end
+        give back {ok: yes, guard: sb_guard, message: ""}
+    end
+
+    to shutdown_acquire(sa_value)
+        set sa_guard to shutdown_normalize(sa_value)
+        if sa_guard.accepting is no then
+            set sa_guard.rejected to sa_guard.rejected + 1
+            if sa_guard.active > 0 then
+                set sa_guard.state to "draining"
+            else
+                set sa_guard.state to "drained"
+            end
+            give back {ok: no, guard: sa_guard, message: "server is shutting down"}
+        end
+        if sa_guard.active >= sa_guard.max_active then
+            set sa_guard.rejected to sa_guard.rejected + 1
+            give back {ok: no, guard: sa_guard, message: "active request limit reached"}
+        end
+        set sa_guard.active to sa_guard.active + 1
+        set sa_guard.acquired to sa_guard.acquired + 1
+        set sa_guard.state to "running"
+        give back {ok: yes, guard: sa_guard, message: ""}
+    end
+
+    to shutdown_release(sr_value, sr_clock)
+        set sr_guard to shutdown_normalize(sr_value)
+        set sr_now to sr_clock
+        if not is_number(sr_now) or sr_now < 0 then
+            set sr_now to sr_guard.clock
+        end
+        if sr_now < sr_guard.clock then
+            set sr_now to sr_guard.clock
+        end
+        set sr_guard.clock to sr_now
+        set sr_guard.completed to sr_guard.completed + 1
+        if sr_guard.active > 0 then
+            set sr_guard.active to sr_guard.active - 1
+        end
+        if sr_guard.accepting is no and sr_guard.active <= 0 then
+            set sr_guard.state to "drained"
+            if sr_guard.drained_at <= 0 then
+                set sr_guard.drained_at to sr_now
+            end
+        end
+        give back sr_guard
+    end
+
+    to shutdown_status(ss_value)
+        set ss_guard to shutdown_normalize(ss_value)
+        give back {
+            accepting: ss_guard.accepting,
+            active: ss_guard.active,
+            max_active: ss_guard.max_active,
+            completed: ss_guard.completed,
+            rejected: ss_guard.rejected,
+            acquired: ss_guard.acquired,
+            state: ss_guard.state,
+            clock: ss_guard.clock,
+            drained_at: ss_guard.drained_at
+        }
+    end
+
+    export all
+end

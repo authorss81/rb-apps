@@ -81,6 +81,12 @@ performs TLS termination.
 - Idempotent request recovery helpers (`process_request_recovering`,
   `serve_text_recovering`, and `serve_text_collect`) that retry transient
   failures without repeating `POST` uploads.
+- Production resilience primitives: a fractional-refill token-bucket limiter
+  with bounded retry hints, a TTL/entry-capped idempotency replay cache keyed
+  by method/target/body SHA-256, and a graceful-shutdown guard that bounds
+  active work, stops admitting new requests, and reports drain completion.
+  All use injected clocks so concurrency and recovery behavior stays
+  deterministic in tests.
 - Durable option files with a SHA-256 envelope. `--write-config FILE` writes
   the fully merged options atomically, `--check-config FILE` validates a file,
   and `--config FILE` loads it before later command-line flags override it.
@@ -118,12 +124,16 @@ apps/app-miniserve/
   src/modules/miniserve_tls.rb      TLS policy, ClientHello, redirects
   src/modules/miniserve_state.rbl   atomic writes, journals, config, locks
   src/modules/miniserve_ops.rbl     access logs, snapshots, scheduler, breaker
+  src/modules/miniserve_resilience.rbl
+                                    rate limiting, replay dedupe, graceful drain
   modules/*.rbl, modules/*.rb       import links used by `rb test`
   tests/app-miniserve_test.rb       deterministic unit and integration tests
   tests/app-miniserve_hardening_test.rbl
                                     persistence, lock, recovery, CLI edge cases
   tests/app-miniserve_slice3_ops_test.rbl
                                     access logs, snapshots, scheduling, breaker
+  tests/app-miniserve_resilience_test.rbl
+                                    rate limiting, replay dedupe, graceful drain
   tests/fixtures/                   static, listing, upload, recovery, and TLS
                                     fixtures
 ```
@@ -216,7 +226,10 @@ operations suite adds access-log formats, append/load/verify/rotate/repair and
 missing-primary recovery, checksummed state snapshots with backup recovery,
 breaker transitions, bounded scheduler queues and drains, idempotent recovery
 pipelines, and CLI defaults/access-log/state/breaker modes with malformed-input
-guards.
+guards. The resilience suite covers fractional token-bucket refill, rejection
+and refund edges, deterministic replay fingerprints, TTL expiry and entry
+eviction, graceful drain state transitions, active-work limits, and a composed
+rate-limit/dedupe/shutdown pipeline.
 
 ## Module API
 
@@ -285,6 +298,17 @@ say result.output
 | `breaker_snapshot(breaker)` | circuit-breaker introspection record |
 | `process_request_recovering(raw, options)` | parse/serve with idempotent retries |
 | `serve_text_recovering(raw, options)` | pipeline with recovery attempts |
+| `new_limiter(options)` | token-bucket rate limiter state |
+| `limiter_allow(limiter, cost, clock)` | consume tokens or return a retry hint |
+| `limiter_refund(limiter, cost)` | return tokens after a failed operation |
+| `new_dedupe(options)` | TTL/entry-capped replay cache |
+| `dedupe_fingerprint(method, target, body)` | SHA-256 idempotency key |
+| `dedupe_lookup(cache, key, clock)` | find a cached response or count a miss |
+| `dedupe_store(cache, key, response, clock)` | store a replayable response |
+| `new_shutdown(options)` | graceful-shutdown guard state |
+| `shutdown_begin(guard, clock)` | stop admitting requests and start draining |
+| `shutdown_acquire(guard)` / `shutdown_release(guard, clock)` | bounded active-work accounting |
+| `shutdown_status(guard)` | accepting/active/completed/drain introspection |
 | `config_snapshot(marker)` | effective defaults for CLI introspection |
 | `process_request(raw, options)` | one parsed and served request |
 | `drain_buffer(raw, options)` | batch of complete requests plus leftover bytes |
@@ -296,9 +320,10 @@ say result.output
 | `main(arguments)` | CLI entry point |
 
 Helper modules (`MiniServeText`, `MiniServeHttp`, `MiniServeFiles`,
-`MiniServeTls`, `MiniServeState`, `MiniServeOps`) export the lower-level parsers, header
-helpers, range helpers, MIME map, listing builder, upload handlers, TLS
-validation routines, and persistence/lock primitives. The `MiniServe` module
+`MiniServeTls`, `MiniServeState`, `MiniServeOps`, `MiniServeResilience`) export
+the lower-level parsers, header helpers, range helpers, MIME map, listing
+builder, upload handlers, TLS validation routines, persistence/lock
+primitives, and rate-limit/replay/drain controls. The `MiniServe` module
 re-exports those helpers, so callers can use `MiniServe.parse_request`,
 `MiniServe.header_get`, `MiniServe.mime_type`, `MiniServe.config_read`, and
 similar functions directly.

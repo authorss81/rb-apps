@@ -1,0 +1,166 @@
+test "resilience token bucket refills rejects and refunds deterministically"
+    import MiniServeResilience
+    set limiter to MiniServeResilience.new_limiter({burst: 2, rate: 1, clock: 0})
+    expect limiter.enabled to be yes
+    expect limiter.tokens to be 2
+    set first to MiniServeResilience.limiter_allow(limiter, 1, 0)
+    expect first.allowed to be yes
+    expect first.limiter.tokens to be 1
+    expect first.limiter.allowed to be 1
+    set second to MiniServeResilience.limiter_allow(first.limiter, 1, 0)
+    expect second.allowed to be yes
+    expect second.remaining to be 0
+    set third to MiniServeResilience.limiter_allow(second.limiter, 1, 0)
+    expect third.allowed to be no
+    expect third.retry_after to be 1
+    expect third.limiter.rejected to be 1
+    set refilled to MiniServeResilience.limiter_allow(third.limiter, 1, 1)
+    expect refilled.allowed to be yes
+    expect refilled.limiter.tokens to be 0
+    set refunded to MiniServeResilience.limiter_refund(refilled.limiter, 1)
+    expect refunded.tokens to be 1
+    set burst_capped to MiniServeResilience.limiter_refund(refunded, 99)
+    expect burst_capped.tokens to be 2
+    set clock_regressed to MiniServeResilience.limiter_allow(limiter, 1, -5)
+    expect clock_regressed.allowed to be yes
+    expect clock_regressed.limiter.clock to be 0
+    set disabled to MiniServeResilience.new_limiter({burst: 0, rate: 0})
+    expect disabled.enabled to be no
+    expect MiniServeResilience.limiter_allow(disabled, 1, 0).allowed to be yes
+    expect MiniServeResilience.limiter_allow(disabled, 1, 0).remaining to be 0
+    set slow to MiniServeResilience.new_limiter({burst: 1, rate: 0.5, clock: 0})
+    set exhausted to MiniServeResilience.limiter_allow(slow, 1, 0)
+    expect exhausted.allowed to be yes
+    set waiting to MiniServeResilience.limiter_allow(exhausted.limiter, 1, 1)
+    expect waiting.allowed to be no
+    expect waiting.retry_after to be 1
+    set ready to MiniServeResilience.limiter_allow(waiting.limiter, 1, 2)
+    expect ready.allowed to be yes
+    set snapshot to MiniServeResilience.limiter_snapshot(ready.limiter)
+    expect snapshot.allowed to be 2
+    expect snapshot.rejected to be 1
+    expect snapshot.clock to be 2
+    expect MiniServeResilience.limiter_snapshot(nothing).enabled to be no
+end
+
+test "resilience dedupe cache stores expires evicts and fingerprints requests"
+    import MiniServeResilience
+    set fingerprint to MiniServeResilience.dedupe_fingerprint("put", "/uploads/a.txt", "hello")
+    expect length(fingerprint) to be 64
+    expect MiniServeResilience.dedupe_fingerprint(" PUT ", "/uploads/a.txt", "hello") to be fingerprint
+    expect MiniServeResilience.dedupe_fingerprint("put", "/uploads/a.txt", "hello!") is not fingerprint to be yes
+    expect MiniServeResilience.dedupe_fingerprint(42, nothing, 7) to be MiniServeResilience.dedupe_fingerprint("", "", "")
+    set cache to MiniServeResilience.new_dedupe({max_entries: 2, ttl_seconds: 10, clock: 0})
+    expect MiniServeResilience.dedupe_size(cache) to be 0
+    set miss to MiniServeResilience.dedupe_lookup(cache, "missing", 0)
+    expect miss.ok to be yes
+    expect miss.found to be no
+    expect miss.cache.misses to be 1
+    set stored to MiniServeResilience.dedupe_store(cache, "a", {status: 200, body: "A"}, 0)
+    expect stored.ok to be yes
+    expect stored.stored to be yes
+    expect MiniServeResilience.dedupe_size(stored.cache) to be 1
+    set found to MiniServeResilience.dedupe_lookup(stored.cache, "a", 1)
+    expect found.found to be yes
+    expect found.response.status to be 200
+    expect found.response.body to be "A"
+    expect found.cache.hits to be 1
+    set replaced to MiniServeResilience.dedupe_store(found.cache, "a", {status: 204}, 2)
+    expect MiniServeResilience.dedupe_size(replaced.cache) to be 1
+    expect MiniServeResilience.dedupe_lookup(replaced.cache, "a", 2).response.status to be 204
+    set second to MiniServeResilience.dedupe_store(replaced.cache, "b", {status: 201}, 3)
+    set third to MiniServeResilience.dedupe_store(second.cache, "c", {status: 202}, 4)
+    expect MiniServeResilience.dedupe_size(third.cache) to be 2
+    expect third.cache.evicted to be 1
+    expect MiniServeResilience.dedupe_lookup(third.cache, "a", 4).found to be no
+    expect MiniServeResilience.dedupe_lookup(third.cache, "c", 4).found to be yes
+    set expired to MiniServeResilience.dedupe_lookup(third.cache, "c", 14)
+    expect expired.found to be no
+    expect expired.cache.expired > 0 to be yes
+    set no_key to MiniServeResilience.dedupe_store(third.cache, "", {status: 200}, 4)
+    expect no_key.ok to be no
+    expect MiniServeResilience.dedupe_lookup(third.cache, "", 4).ok to be no
+    set disabled to MiniServeResilience.new_dedupe({max_entries: 0})
+    expect MiniServeResilience.dedupe_store(disabled, "x", {status: 200}, 0).ok to be no
+    set immortal to MiniServeResilience.new_dedupe({max_entries: 2, ttl_seconds: 0})
+    set immortal_stored to MiniServeResilience.dedupe_store(immortal, "x", {status: 200}, 0)
+    expect MiniServeResilience.dedupe_lookup(immortal_stored.cache, "x", 999999).found to be yes
+end
+
+test "resilience shutdown guard drains active requests and rejects new work"
+    import MiniServeResilience
+    set guard to MiniServeResilience.new_shutdown({max_active: 2, clock: 0})
+    expect guard.accepting to be yes
+    expect guard.state to be "running"
+    set first to MiniServeResilience.shutdown_acquire(guard)
+    expect first.ok to be yes
+    expect first.guard.active to be 1
+    set second to MiniServeResilience.shutdown_acquire(first.guard)
+    expect second.ok to be yes
+    expect second.guard.active to be 2
+    set third to MiniServeResilience.shutdown_acquire(second.guard)
+    expect third.ok to be no
+    expect third.guard.rejected to be 1
+    expect contains(third.message, "active request limit") to be yes
+    set begun to MiniServeResilience.shutdown_begin(third.guard, 10)
+    expect begun.guard.accepting to be no
+    expect begun.guard.state to be "draining"
+    set blocked to MiniServeResilience.shutdown_acquire(begun.guard)
+    expect blocked.ok to be no
+    expect blocked.guard.rejected to be 2
+    set one_left to MiniServeResilience.shutdown_release(begun.guard, 11)
+    expect one_left.active to be 1
+    expect one_left.completed to be 1
+    expect one_left.state to be "draining"
+    set drained to MiniServeResilience.shutdown_release(one_left, 12)
+    expect drained.active to be 0
+    expect drained.completed to be 2
+    expect drained.state to be "drained"
+    expect drained.drained_at to be 12
+    set idle to MiniServeResilience.new_shutdown({clock: 20})
+    set idle_begin to MiniServeResilience.shutdown_begin(idle, 21)
+    expect idle_begin.guard.state to be "drained"
+    expect idle_begin.guard.drained_at to be 21
+    set idle_release to MiniServeResilience.shutdown_release(idle_begin.guard, 22)
+    expect idle_release.active to be 0
+    expect idle_release.completed to be 1
+    set clamped to MiniServeResilience.shutdown_status({accepting: yes, active: -4, max_active: 999999, state: "unknown"})
+    expect clamped.active to be 0
+    expect clamped.max_active to be 1024
+    expect clamped.state to be "running"
+    set offline to MiniServeResilience.new_shutdown({accepting: no})
+    expect offline.state to be "draining"
+    expect MiniServeResilience.shutdown_status(nothing).accepting to be yes
+end
+
+test "resilience helpers compose rate limiting dedupe and graceful shutdown"
+    import MiniServeResilience
+    set limiter to MiniServeResilience.new_limiter({burst: 1, rate: 1, clock: 100})
+    set cache to MiniServeResilience.new_dedupe({max_entries: 4, ttl_seconds: 30, clock: 100})
+    set guard to MiniServeResilience.new_shutdown({max_active: 1, clock: 100})
+    set key to MiniServeResilience.dedupe_fingerprint("PUT", "/uploads/one.txt", "one")
+    set allowed to MiniServeResilience.limiter_allow(limiter, 1, 100)
+    expect allowed.allowed to be yes
+    set admitted to MiniServeResilience.shutdown_acquire(guard)
+    expect admitted.ok to be yes
+    set cached to MiniServeResilience.dedupe_lookup(cache, key, 100)
+    expect cached.found to be no
+    set stored to MiniServeResilience.dedupe_store(cached.cache, key, {status: 201, location: "/uploads/one.txt"}, 100)
+    expect stored.stored to be yes
+    set replay_limited to MiniServeResilience.limiter_allow(allowed.limiter, 1, 100)
+    expect replay_limited.allowed to be no
+    set replay_after_refill to MiniServeResilience.limiter_allow(replay_limited.limiter, 1, 101)
+    expect replay_after_refill.allowed to be yes
+    set replay_cached to MiniServeResilience.dedupe_lookup(stored.cache, key, 101)
+    expect replay_cached.found to be yes
+    expect replay_cached.response.status to be 201
+    expect replay_cached.response.location to be "/uploads/one.txt"
+    set releasing to MiniServeResilience.shutdown_release(admitted.guard, 102)
+    expect releasing.active to be 0
+    expect releasing.completed to be 1
+    set stopping to MiniServeResilience.shutdown_begin(releasing, 103)
+    expect stopping.guard.state to be "drained"
+    expect MiniServeResilience.shutdown_acquire(stopping.guard).ok to be no
+    expect MiniServeResilience.limiter_snapshot(replay_after_refill.limiter).allowed to be 2
+    expect MiniServeResilience.limiter_snapshot(replay_after_refill.limiter).rejected to be 1
+end
