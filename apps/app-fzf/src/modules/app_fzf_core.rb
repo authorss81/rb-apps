@@ -286,7 +286,12 @@ to fz_materialize_all(fz_materialize_all__fma_state)
     if fz_lazy_state(fz_materialize_all__fma_state) is no then
         give back fz_materialize_all__fma_state
     end
-    set fz_materialize_all__fma_state.filtered to map(enumerate(fz_materialize_all__fma_state.candidates), to(fz_materialize_all__fma_pair) give back {item: fz_materialize_all__fma_pair[1], score: 0, positions: [], index: fz_materialize_all__fma_pair[0], length: length(to_text(fz_materialize_all__fma_pair[1]))} end)
+    set fz_materialize_all__fma_total to fz_matched_count(fz_materialize_all__fma_state)
+    set fz_materialize_all__fma_source to fz_materialize_all__fma_state.candidates
+    if fz_materialize_all__fma_total > 0 and fz_materialize_all__fma_total < length(fz_materialize_all__fma_source) then
+        set fz_materialize_all__fma_source to fz_slice(fz_materialize_all__fma_source, 0, fz_materialize_all__fma_total)
+    end
+    set fz_materialize_all__fma_state.filtered to map(enumerate(fz_materialize_all__fma_source), to(fz_materialize_all__fma_pair) give back {item: fz_materialize_all__fma_pair[1], score: 0, positions: [], index: fz_materialize_all__fma_pair[0], length: length(to_text(fz_materialize_all__fma_pair[1]))} end)
     set fz_materialize_all__fma_state.lazy to no
     give back fz_materialize_all__fma_state
 end
@@ -619,9 +624,14 @@ to fz_term_match_fast(fz_term_match_fast__ftmf_term, fz_term_match_fast__ftmf_ca
         end
         give back {matched: no, score: 0, positions: [], mode: "equal"}
     end
-    set fz_term_match_fast__ftmf_at to text.index_of(fz_term_match_fast__ftmf_haystack, fz_term_match_fast__ftmf_needle)
-    if fz_term_match_fast__ftmf_at is not nothing then
-        give back {matched: yes, score: 200 - fz_term_match_fast__ftmf_at, positions: [], mode: "fuzzy"}
+    if fz_term_match_fast__ftmf_needle is "" then
+        give back {matched: yes, score: 0, positions: [], mode: "fuzzy"}
+    end
+    if fz_term_match_fast__ftmf_haystack is "" then
+        give back {matched: no, score: 0, positions: [], mode: "fuzzy"}
+    end
+    if length(fz_term_match_fast__ftmf_needle) > length(fz_term_match_fast__ftmf_haystack) then
+        give back {matched: no, score: 0, positions: [], mode: "fuzzy"}
     end
     set fz_term_match_fast__ftmf_i to 0
     while fz_term_match_fast__ftmf_i < length(fz_term_match_fast__ftmf_needle)
@@ -630,7 +640,38 @@ to fz_term_match_fast(fz_term_match_fast__ftmf_term, fz_term_match_fast__ftmf_ca
         end
         set fz_term_match_fast__ftmf_i to fz_term_match_fast__ftmf_i + 1
     end
-    give back {matched: yes, score: 1, positions: [], mode: "fuzzy"}
+    set fz_term_match_fast__ftmf_score to 0
+    set fz_term_match_fast__ftmf_prev to -1
+    set fz_term_match_fast__ftmf_qi to 0
+    set fz_term_match_fast__ftmf_pos to 0
+    set fz_term_match_fast__ftmf_rest to fz_term_match_fast__ftmf_haystack
+    while fz_term_match_fast__ftmf_qi < length(fz_term_match_fast__ftmf_needle)
+        set fz_term_match_fast__ftmf_found to text.index_of(fz_term_match_fast__ftmf_rest, fz_char_at(fz_term_match_fast__ftmf_needle, fz_term_match_fast__ftmf_qi))
+        if fz_term_match_fast__ftmf_found is nothing then
+            give back {matched: no, score: 0, positions: [], mode: "fuzzy"}
+        end
+        set fz_term_match_fast__ftmf_p to fz_term_match_fast__ftmf_pos + fz_term_match_fast__ftmf_found
+        set fz_term_match_fast__ftmf_bonus to 0
+        if fz_is_boundary(fz_term_match_fast__ftmf_candidate, fz_term_match_fast__ftmf_p) then
+            set fz_term_match_fast__ftmf_bonus to fz_term_match_fast__ftmf_bonus + FZ_BOUNDARY_SCORE
+        end
+        if fz_term_match_fast__ftmf_p is 0 then
+            set fz_term_match_fast__ftmf_bonus to fz_term_match_fast__ftmf_bonus + FZ_FIRST_SCORE
+        end
+        if fz_term_match_fast__ftmf_prev >= 0 then
+            if fz_term_match_fast__ftmf_p is fz_term_match_fast__ftmf_prev + 1 then
+                set fz_term_match_fast__ftmf_bonus to fz_term_match_fast__ftmf_bonus + FZ_CONSECUTIVE_SCORE
+            else
+                set fz_term_match_fast__ftmf_score to fz_term_match_fast__ftmf_score - FZ_GAP_PENALTY * (fz_term_match_fast__ftmf_p - fz_term_match_fast__ftmf_prev - 1)
+            end
+        end
+        set fz_term_match_fast__ftmf_score to fz_term_match_fast__ftmf_score + FZ_MATCH_SCORE + fz_term_match_fast__ftmf_bonus
+        set fz_term_match_fast__ftmf_prev to fz_term_match_fast__ftmf_p
+        set fz_term_match_fast__ftmf_pos to fz_term_match_fast__ftmf_p + 1
+        set fz_term_match_fast__ftmf_rest to text.slice(fz_term_match_fast__ftmf_haystack, fz_term_match_fast__ftmf_pos, length(fz_term_match_fast__ftmf_haystack) - fz_term_match_fast__ftmf_pos)
+        set fz_term_match_fast__ftmf_qi to fz_term_match_fast__ftmf_qi + 1
+    end
+    give back {matched: yes, score: fz_term_match_fast__ftmf_score, positions: [], mode: "fuzzy"}
 end
 to fz_score_candidate_fast(fz_score_candidate_fast__index, fz_score_candidate_fast__candidate, fz_score_candidate_fast__parsed, fz_score_candidate_fast__options, fz_score_candidate_fast__base_index)
     set fz_score_candidate_fast__ok to yes
@@ -1744,10 +1785,10 @@ to fz_apply_binding(fz_apply_binding__fab_state, fz_apply_binding__fab_binding)
         give back fz_move_cursor(fz_apply_binding__fab_state, fz_apply_binding__fab_state.page_size)
     end
     if fz_apply_binding__fab_binding.action is "first" then
-        give back fz_move_cursor(fz_apply_binding__fab_state, - length(fz_apply_binding__fab_state.filtered))
+        give back fz_move_cursor(fz_apply_binding__fab_state, - fz_matched_count(fz_apply_binding__fab_state))
     end
     if fz_apply_binding__fab_binding.action is "last" then
-        give back fz_move_cursor(fz_apply_binding__fab_state, length(fz_apply_binding__fab_state.filtered))
+        give back fz_move_cursor(fz_apply_binding__fab_state, fz_matched_count(fz_apply_binding__fab_state))
     end
     if fz_apply_binding__fab_binding.action is "toggle-preview" then
         give back fz_toggle_preview(fz_apply_binding__fab_state)

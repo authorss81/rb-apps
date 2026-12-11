@@ -97,6 +97,9 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
   and bounded-input production-guard tests.
 - `tests/app-fzf_slice3_production_test.rbl` - large-input chunk/worker ranking
   parity, recover CLI action, persistence, import, and degenerate batch tests.
+- `tests/app-fzf_edge_test.rbl` - fast/full scoring parity, true subsequence
+  semantics above the lazy threshold, lazy first/last bindings, and maximum
+  result selection.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Usage
@@ -284,7 +287,8 @@ preview is enabled. It supports:
   derives deterministic balanced batches, and serial, chunked, and worker-derived
   results match exactly, including candidate sets above the lazy threshold where
   the bounded fast scorer is selected once for the whole input instead of per
-  chunk.
+  chunk. The fast scorer preserves full subsequence semantics and produces the
+  same scores as the full scorer while skipping per-match position tracking.
 - Accepted queries are recorded in `--history` only when non-empty and
   single-line; embedded newlines, carriage returns, NUL bytes, and oversized
   entries are rejected without touching the file. Consecutive duplicates are
@@ -347,4 +351,6 @@ extended option validation, result-status mapping, debounce and alternate-screen
 helpers, preview cleanup, and lazy materialization. The Slice 3 production suite
 adds chunk/worker ranking parity above the lazy threshold, the recover-history CLI
 action, empty-file persistence, invalid import recovery, and degenerate batch
-planning.
+planning. The edge suite adds fast/full scoring parity, true subsequence
+semantics above the lazy threshold, lazy first/last bindings, and maximum-result
+selection on lazy states.

@@ -1,0 +1,87 @@
+test "fast path keeps true subsequence semantics above the lazy threshold"
+    import app_fzf_core
+    set items to []
+    set i to 0
+    while i < 2001
+        set items to push(items, "filler_" + to_text(i))
+        set i to i + 1
+    end
+    set items to push(items, "ba")
+    set items to push(items, "a---b")
+    set items to push(items, "ab")
+    set fast to app_fzf_core.fz_filter_with_options(items, "ab", {})
+    set names to map(fast, to(r) give back r.item end)
+    expect app_fzf_core.fz_list_has(names, "ba") to be no
+    expect app_fzf_core.fz_list_has(names, "a---b") to be yes
+    expect app_fzf_core.fz_list_has(names, "ab") to be yes
+    set full to app_fzf_core.fz_filter_with_options(items, "ab", {fast: no})
+    set full_names to map(full, to(r) give back r.item end)
+    expect names to be full_names
+    expect fast[0].score to be full[0].score
+    expect fast[1].score to be full[1].score
+end
+
+test "fast and full fuzzy scores agree above the lazy threshold"
+    import app_fzf_core
+    set items to []
+    set i to 0
+    while i < 2100
+        if i % 3 is 0 then
+            set items to push(items, "zz" + app_fzf_core.fz_repeat("x", i % 17) + "app")
+        else if i % 3 is 1 then
+            set items to push(items, "app" + app_fzf_core.fz_repeat("_", i % 11) + "tail")
+        else
+            set items to push(items, "a_p_p_" + to_text(i))
+        end
+        set i to i + 1
+    end
+    for each query in ["app", "a p", "^app", "app$", "!tail"]
+        set fast to app_fzf_core.fz_filter_with_options(items, query, {})
+        set full to app_fzf_core.fz_filter_with_options(items, query, {fast: no})
+        expect length(fast) to be length(full)
+        set j to 0
+        while j < length(fast)
+            expect fast[j].item to be full[j].item
+            expect fast[j].score to be full[j].score
+            set j to j + 1
+        end
+    end
+end
+
+test "last and first bindings traverse lazy results instead of the materialized window"
+    import app_fzf_core
+    set items to []
+    set i to 0
+    while i < 2100
+        set items to push(items, "row_" + to_text(i))
+        set i to i + 1
+    end
+    set parsed to app_fzf_core.fz_parse_bindings(["ctrl-l:last", "ctrl-g:first"])
+    set state to app_fzf_core.fz_initial_state(items, {preview: no, height: 24}, parsed.bindings)
+    expect state.lazy to be yes
+    set state to app_fzf_core.fz_apply_key(state, "ctrl-l")
+    expect state.cursor to be 2099
+    expect app_fzf_core.fz_current_item(state) to be "row_2099"
+    set state to app_fzf_core.fz_apply_key(state, "ctrl-g")
+    expect state.cursor to be 0
+    expect app_fzf_core.fz_current_item(state) to be "row_0"
+end
+
+test "select all on a lazy result respects max-results"
+    import app_fzf_core
+    set items to []
+    set i to 0
+    while i < 2100
+        set items to push(items, "row_" + to_text(i))
+        set i to i + 1
+    end
+    set state to app_fzf_core.fz_initial_state(items, {preview: no, max_results: 5, height: 24}, [])
+    expect state.lazy to be yes
+    expect app_fzf_core.fz_matched_count(state) to be 5
+    set state to app_fzf_core.fz_select_all(state)
+    expect app_fzf_core.fz_selection_count(state) to be 5
+    expect app_fzf_core.fz_selected_items(state) to be ["row_0", "row_1", "row_2", "row_3", "row_4"]
+    set state to app_fzf_core.fz_apply_key(state, "enter")
+    expect state.accepted to be yes
+    expect state.output to be "row_0\nrow_1\nrow_2\nrow_3\nrow_4"
+end
