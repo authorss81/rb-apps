@@ -1,0 +1,251 @@
+test "preview protocol expands the focused candidate through placeholders"
+    import app_fzf_core
+    set ph to app_fzf_core.fz_ph("")
+    set open to bytes.text([123])
+    set close to bytes.text([125])
+    set braces to ph + "|" + app_fzf_core.fz_ph("r") + "|" + app_fzf_core.fz_ph("q") + "|" + app_fzf_core.fz_ph("qr") + "|" + open + "unknown" + close
+    set escaped to app_fzf_core.fz_preview_expand("show " + braces, "it's a file", "needle")
+    expect text.contains(escaped, "'it'\\''s a file'") to be yes
+    expect text.contains(escaped, "|it's a file|") to be yes
+    expect text.contains(escaped, "|'needle'|needle|") to be yes
+    expect text.contains(escaped, open + "unknown" + close) to be yes
+    set plain to app_fzf_core.fz_preview_expand("cat " + app_fzf_core.fz_ph("r"), "plain.txt", "")
+    expect plain to be "cat plain.txt"
+    set unterminated to app_fzf_core.fz_preview_expand("echo " + open, "x", "")
+    expect unterminated to be "echo " + open
+end
+test "stale preview output is rejected after a newer request and interrupt"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta", "gamma"], {preview_command: "show " + app_fzf_core.fz_ph("")}, [])
+    set first to app_fzf_core.fz_preview_request(state, "show " + app_fzf_core.fz_ph(""))
+    expect first.command to be "show 'alpha'"
+    set applied_first to app_fzf_core.fz_preview_apply(first.state, first.generation, first.item, "alpha preview")
+    expect applied_first.applied to be yes
+    expect applied_first.stale to be no
+    expect applied_first.state.preview_output to be "alpha preview"
+    set moved to app_fzf_core.fz_apply_key(applied_first.state, "down")
+    set second to app_fzf_core.fz_preview_request(moved, "show " + app_fzf_core.fz_ph(""))
+    expect second.command to be "show 'beta'"
+    set stale to app_fzf_core.fz_preview_apply(second.state, first.generation, first.item, "old alpha output")
+    expect stale.applied to be no
+    expect stale.stale to be yes
+    expect stale.state.preview_output is nothing to be yes
+    set applied_second to app_fzf_core.fz_preview_apply(second.state, second.generation, second.item, "beta preview")
+    expect applied_second.applied to be yes
+    expect applied_second.state.preview_output to be "beta preview"
+    set late_old to app_fzf_core.fz_preview_apply(applied_second.state, first.generation, first.item, "late old output")
+    expect late_old.stale to be yes
+    expect late_old.state.preview_output to be "beta preview"
+    set interrupted to app_fzf_core.fz_preview_interrupt(late_old.state)
+    expect interrupted.preview_interrupted to be yes
+    expect interrupted.preview_cleanup_pending to be yes
+    expect interrupted.preview_output is nothing to be yes
+    set after_interrupt to app_fzf_core.fz_preview_apply(interrupted, second.generation, second.item, "too late")
+    expect after_interrupt.stale to be yes
+    set cleaned to app_fzf_core.fz_preview_cleanup(interrupted)
+    expect cleaned.killed to be 1
+    expect cleaned.state.preview_cleanup_pending to be no
+end
+test "preview command rendering prefers current output and never leaks stale text"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta"], {preview_command: "show " + app_fzf_core.fz_ph(""), width: 90, height: 12}, [])
+    set request to app_fzf_core.fz_preview_request(state, "show " + app_fzf_core.fz_ph(""))
+    set applied to app_fzf_core.fz_preview_apply(request.state, request.generation, request.item, "alpha body")
+    set screen to app_fzf_core.fz_render(applied.state)
+    expect text.contains(screen, "alpha body") to be yes
+    set moved to app_fzf_core.fz_apply_key(applied.state, "down")
+    set pending_screen to app_fzf_core.fz_render(moved)
+    expect text.contains(pending_screen, "(preview pending)") to be yes
+    expect text.contains(pending_screen, "alpha body") to be no
+    set next_request to app_fzf_core.fz_preview_request(moved, "show " + app_fzf_core.fz_ph(""))
+    set next_applied to app_fzf_core.fz_preview_apply(next_request.state, next_request.generation, next_request.item, "beta body")
+    set beta_screen to app_fzf_core.fz_render(next_applied.state)
+    expect text.contains(beta_screen, "beta body") to be yes
+    expect text.contains(beta_screen, "alpha body") to be no
+end
+test "control characters in candidates and preview output are sanitized"
+    import app_fzf_core
+    set esc to bytes.text([27])
+    set nul to bytes.text([0])
+    set evil to "safe" + esc + "[2J" + "red" + nul + "tail\nnext"
+    set clean to app_fzf_core.fz_sanitize_screen_text(evil)
+    expect text.contains(clean, esc) to be no
+    expect text.contains(clean, nul) to be no
+    expect text.contains(clean, "\n") to be no
+    expect text.starts_with(clean, "safe") to be yes
+    expect text.contains(clean, "red") to be yes
+    expect text.contains(clean, "tail") to be yes
+    set tabbed to app_fzf_core.fz_sanitize_screen_text("a\tb")
+    expect text.contains(tabbed, "\t") to be no
+    expect tabbed to be "a    b"
+    set state to app_fzf_core.fz_initial_state(["normal", evil], {preview: no, width: 80, height: 8}, [])
+    set screen to app_fzf_core.fz_render(state)
+    expect text.contains(screen, esc) to be no
+    set preview_state to app_fzf_core.fz_initial_state(["normal"], {preview_command: "show " + app_fzf_core.fz_ph(""), width: 90, height: 10}, [])
+    set request to app_fzf_core.fz_preview_request(preview_state, "show " + app_fzf_core.fz_ph(""))
+    set applied to app_fzf_core.fz_preview_apply(request.state, request.generation, request.item, "body" + esc + "[31m" + nul)
+    set preview_screen to app_fzf_core.fz_render(applied.state)
+    expect text.contains(preview_screen, esc) to be no
+    expect text.contains(preview_screen, nul) to be no
+end
+test "streaming candidates are bounded by a configurable history limit"
+    import app_fzf_core
+    set state to app_fzf_core.fz_stream_state(3)
+    set state to app_fzf_core.fz_stream_push_many(state, ["zero", "one", "two", "three", "four", "five"])
+    expect state.seen to be 6
+    expect state.dropped to be 3
+    expect length(state.candidates) to be 3
+    expect state.candidates to be ["three", "four", "five"]
+    set state to app_fzf_core.fz_stream_query(state, "")
+    expect state.matched to be 3
+    expect map(state.filtered, to(r) give back r.item end) to be ["three", "four", "five"]
+    set narrowed to app_fzf_core.fz_stream_query(state, "f")
+    expect narrowed.matched to be 2
+    set narrowed_names to map(narrowed.filtered, to(r) give back r.item end)
+    expect text.contains(text.join(narrowed_names, ","), "four") to be yes
+    expect text.contains(text.join(narrowed_names, ","), "five") to be yes
+    expect text.contains(text.join(narrowed_names, ","), "three") to be no
+    set unlimited to app_fzf_core.fz_stream_state(0)
+    set unlimited to app_fzf_core.fz_stream_push_many(unlimited, ["a", "b", "c"])
+    expect unlimited.dropped to be 0
+    expect unlimited.candidates to be ["a", "b", "c"]
+end
+test "streaming multi-select accepts chosen lines in filter order"
+    import app_fzf_core
+    set state to app_fzf_core.fz_stream_state_with_options(0, {multi: yes})
+    set state to app_fzf_core.fz_stream_push_many(state, ["src/app.rb", "src/app_test.rb", "docs/app.md", "lib/app.rb"])
+    set state to app_fzf_core.fz_stream_query(state, "app")
+    expect state.matched > 1 to be yes
+    set first_item to state.filtered[0].item
+    set second_item to state.filtered[1].item
+    set state to app_fzf_core.fz_stream_toggle(state, 0)
+    set state to app_fzf_core.fz_stream_toggle(state, 1)
+    set accepted to app_fzf_core.fz_stream_accept(state)
+    expect accepted.ok to be yes
+    expect accepted.count to be 2
+    expect accepted.output to be first_item + "\n" + second_item
+    set toggled_again to app_fzf_core.fz_stream_toggle(state, 0)
+    expect length(toggled_again.selected) to be 1
+    set single to app_fzf_core.fz_stream_state_with_options(0, {multi: no})
+    set single to app_fzf_core.fz_stream_push_many(single, ["alpha", "beta"])
+    set single to app_fzf_core.fz_stream_query(single, "")
+    set single to app_fzf_core.fz_stream_toggle(single, 0)
+    set single to app_fzf_core.fz_stream_toggle(single, 1)
+    expect length(single.selected) to be 1
+    expect single.selected[0].item to be "beta"
+end
+test "redraw coalescing bounds repeated high-volume pushes"
+    import app_fzf_core
+    set state to app_fzf_core.fz_stream_state_with_options(0, {redraw_ms: 30})
+    set state to app_fzf_core.fz_stream_push(state, "first")
+    expect app_fzf_core.fz_stream_redraw_due(state, 1000) to be yes
+    set state to app_fzf_core.fz_stream_mark_redrawn(state, 1000)
+    expect state.render_generation to be 1
+    expect app_fzf_core.fz_stream_redraw_due(state, 1029) to be no
+    expect app_fzf_core.fz_stream_redraw_due(state, 1030) to be no
+    set chunk to []
+    set i to 0
+    while i < 1000
+        set chunk to push(chunk, "line-" + to_text(i))
+        set i to i + 1
+    end
+    set state to app_fzf_core.fz_stream_push_many(state, chunk)
+    expect state.redraw_pending to be yes
+    expect app_fzf_core.fz_stream_redraw_due(state, 1020) to be no
+    expect app_fzf_core.fz_stream_redraw_due(state, 1030) to be yes
+    set marked to app_fzf_core.fz_stream_mark_redrawn(state, 1030)
+    expect marked.redraw_pending to be no
+    expect marked.render_generation to be 2
+    expect app_fzf_core.fz_stream_redraw_due(marked, 2000) to be no
+end
+test "terminal resize reflows stream output and invalidates preview"
+    import app_fzf_core
+    set lines to []
+    set i to 0
+    while i < 40
+        set lines to push(lines, "candidate-" + to_text(i))
+        set i to i + 1
+    end
+    set state to app_fzf_core.fz_stream_state_with_options(0, {preview_command: "show " + app_fzf_core.fz_ph(""), width: 100, height: 20})
+    set state to app_fzf_core.fz_stream_push_many(state, lines)
+    set state to app_fzf_core.fz_stream_query(state, "")
+    set request to app_fzf_core.fz_preview_request(state, "show " + app_fzf_core.fz_ph(""))
+    set applied to app_fzf_core.fz_preview_apply(request.state, request.generation, request.item, "old preview body")
+    set resized to app_fzf_core.fz_stream_resize(applied.state, 80, 10)
+    expect resized.width to be 80
+    expect resized.height to be 10
+    expect resized.resize_generation to be 1
+    expect resized.preview_cleanup_pending to be yes
+    expect resized.preview_output is nothing to be yes
+    set screen to app_fzf_core.fz_stream_render(resized)
+    expect text.contains(screen, "old preview body") to be no
+    expect text.contains(screen, "(preview pending)") to be yes
+    for each line in text.split(screen, "\n")
+        expect length(line) <= 80 to be yes
+    end
+    expect length(text.split(screen, "\n")) <= 10 to be yes
+    set tiny to app_fzf_core.fz_stream_resize(resized, 1, 1)
+    expect tiny.width to be 20
+    expect tiny.height to be 5
+end
+test "non tty streaming processes all candidates without terminal control"
+    import app_fzf_core
+    set esc to bytes.text([27])
+    set result to app_fzf_core.fz_non_tty_output("alpha\nbeta\ngamma\n", "", {})
+    expect result.ok to be yes
+    expect result.terminal_sequences to be no
+    expect result.output to be "alpha\nbeta\ngamma"
+    expect result.count to be 3
+    expect text.contains(result.output, esc) to be no
+    set narrowed to app_fzf_core.fz_non_tty_output("src/app.rb\ndocs/readme.md\nsrc/app_test.rb\n", "app ^src !test", {})
+    expect narrowed.output to be "src/app.rb"
+    expect narrowed.count to be 1
+    set bounded to app_fzf_core.fz_non_tty_output("a\nb\nc\nd\n", "", {candidate_limit: 2})
+    expect bounded.output to be "c\nd"
+    expect bounded.seen to be 4
+    expect bounded.dropped to be 2
+    set nul to bytes.text([0])
+    set print0 to app_fzf_core.fz_non_tty_output("a\nb\n", "", {print0: yes})
+    expect print0.output to be "a" + nul + "b"
+    set read0 to app_fzf_core.fz_non_tty_output("a\nb" + nul + "c" + nul, "", {read0: yes})
+    expect read0.items to be ["a\nb", "c"]
+    set file to "tests/app_fzf_slice1_stream.txt"
+    files.write(file, "src/app.rb\ndocs/readme.md\nsrc/app_test.rb\n")
+    set via_run to app_fzf_core.fz_run(["--input", file, "--stream", "--query", "app ^src !test"])
+    expect via_run.ok to be yes
+    expect via_run.output to be "src/app.rb"
+    expect via_run.exit_code to be 0
+    files.delete(file)
+end
+test "streaming option surface validates limits and aliases"
+    import app_fzf_core
+    expect app_fzf_core.fz_parse_args(["--candidate-limit", "5"]).candidate_limit to be 5
+    expect app_fzf_core.fz_parse_args(["--stream-limit", "7"]).candidate_limit to be 7
+    expect app_fzf_core.fz_parse_args(["--memory-limit", "9"]).candidate_limit to be 9
+    expect app_fzf_core.fz_parse_args(["--candidate-limit=11"]).candidate_limit to be 11
+    expect app_fzf_core.fz_parse_args(["--stream"]).stream to be yes
+    expect app_fzf_core.fz_parse_args(["--stream", "--no-stream"]).stream to be no
+    expect app_fzf_core.fz_parse_args(["--redraw-ms", "45"]).redraw_ms to be 45
+    set cat_command to "cat " + app_fzf_core.fz_ph("")
+    expect app_fzf_core.fz_parse_args(["--preview-command", cat_command]).preview_command to be cat_command
+    expect text.contains(app_fzf_core.fz_parse_args(["--candidate-limit", "-1"]).error, "non-negative") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--candidate-limit", "x"]).error, "non-negative") to be yes
+    expect text.contains(app_fzf_core.fz_parse_args(["--redraw-ms", "x"]).error, "non-negative") to be yes
+    expect app_fzf_core.fz_parse_args(["--candidate-limit"]).error to be "--candidate-limit needs a value."
+    set loaded to app_fzf_core.fz_load_candidates(app_fzf_core.fz_parse_args(["--input", "tests/app_fzf_slice1_missing.txt", "--stream", "--candidate-limit", "2"]))
+    expect loaded.ok to be no
+end
+test "streaming render keeps screen rows bounded and sanitized"
+    import app_fzf_core
+    set esc to bytes.text([27])
+    set state to app_fzf_core.fz_stream_state_with_options(0, {width: 60, height: 8})
+    set state to app_fzf_core.fz_stream_push_many(state, ["first", "second" + esc + "[2J" + "bad", "third"])
+    set state to app_fzf_core.fz_stream_query(state, "")
+    set screen to app_fzf_core.fz_stream_render(state)
+    expect text.contains(screen, esc) to be no
+    expect text.contains(screen, "first") to be yes
+    for each line in text.split(screen, "\n")
+        expect length(line) <= 60 to be yes
+    end
+    expect length(text.split(screen, "\n")) <= 8 to be yes
+end

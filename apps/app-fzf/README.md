@@ -25,7 +25,8 @@ programmatic shell/process execution API. app-fzf therefore:
 - uses a fixed width and height, configurable with `--width` and `--height`;
 - expands `execute`/`reload` bindings into a shell command string and returns
   that string instead of running the command in-process;
-- supports `--input -` for stdin candidates in `--filter` mode, but interactive
+- supports `--input -` for stdin candidates in `--filter` mode and for
+  non-interactive streaming with `--stream`/`--non-interactive`, but interactive
   mode rejects stdin candidates because it cannot read keys and candidates from
   the same stream without a raw TTY (`FZF-006`);
 - has no threads or worker API, so `--workers` is accepted as a validated
@@ -59,6 +60,14 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
   automatic walking when an input path is a directory.
 - Raw single-key input mode with debounce coalescing, ANSI alternate-screen
   entry/exit, preview-generation tracking, and cleanup bookkeeping.
+- Streaming candidate input with a configurable bounded history
+  (`--candidate-limit`), incremental filtering, multi-select output, and
+  redraw coalescing (`--redraw-ms`); terminal resize invalidates preview output.
+- Preview-command protocol with `{}`/`{r}`/`{q}`/`{qr}`/`{+}`/`{n}`/`{index}`
+  placeholders, shell quoting, generation-tracked stale-output rejection, and
+  interrupt/cleanup handling.
+- Screen-text sanitization that replaces control characters so candidates,
+  queries, headers, and preview output cannot inject terminal escape sequences.
 - Result records carry `status` and `exit_code` fields for match, no-match, and
   error outcomes, plus lazy page materialization for large candidate sets.
 - Multi-select, select-all, clear-selection, and single-select mode.
@@ -100,6 +109,9 @@ These limitations are recorded in `docs/ledger/app-fzf.md` and indexed in
 - `tests/app-fzf_edge_test.rbl` - fast/full scoring parity, true subsequence
   semantics above the lazy threshold, lazy first/last bindings, and maximum
   result selection.
+- `tests/app-fzf_slice1_streaming_test.rbl` - preview protocol expansion,
+  stale-output rejection, control-character sanitization, bounded streaming
+  candidates, multi-select, redraw coalescing, and resize behavior.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Usage
@@ -122,6 +134,8 @@ rb run src/app-fzf.rb --walk src --walk-hidden --walk-dirs --tui raw --debounce 
 rb run src/app-fzf.rb --history .fzf_history --history-verify
 rb run src/app-fzf.rb --history .fzf_history --repair-history
 rb run src/app-fzf.rb --history .fzf_history --history-import old_history.txt
+rb run src/app-fzf.rb --stream --candidate-limit 5000 --redraw-ms 50 --filter app --input -
+rb run src/app-fzf.rb --stream --preview-command 'bat --color=always {r}' --filter app --input files.txt
 ```
 
 ## Options
@@ -138,6 +152,11 @@ rb run src/app-fzf.rb --history .fzf_history --history-import old_history.txt
 | `--no-preview` | Hide the preview pane. |
 | `--preview-lines N` | Number of preview lines, maximum 10000. |
 | `--preview-offset N` | Start the preview at line `N`. |
+| `--preview-command CMD` / `--preview-cmd CMD` | Expand `CMD` placeholders into a preview-command request; output is applied only for the current generation/item. |
+| `--candidate-limit N` / `--candidate-history-limit N` | Keep at most `N` recent streaming candidates; `0` keeps all (default 0). Aliases: `--stream-limit`, `--memory-limit`. |
+| `--redraw-ms N` | Coalesce streaming redraws to at most one per `N` milliseconds (default 30). |
+| `--stream` / `--non-interactive` / `--no-tui` | Filter candidates read from stdin without a TUI. |
+| `--no-stream` / `--interactive` | Disable non-interactive stream mode. |
 | `--header TEXT` | Header shown above the query. |
 | `--prompt TEXT` | Prompt prefix. |
 | `--width N` | Fixed TUI width, minimum 20, maximum 10000. |

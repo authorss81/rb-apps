@@ -34,6 +34,11 @@ constant FZ_WALK_MAX_ENTRIES to 500000
 constant FZ_DEFAULT_DEBOUNCE_MS to 30
 constant FZ_RAW_POLL_SLEEP_SECONDS to 0.02
 constant FZ_RAW_DRAIN_LIMIT to 64
+constant FZ_DEFAULT_CANDIDATE_LIMIT to 0
+constant FZ_DEFAULT_REDRAW_MS to 30
+constant FZ_STREAM_PREVIEW_PENDING to "(preview pending)"
+constant FZ_STREAM_PREVIEW_EMPTY to "(no preview output)"
+constant FZ_STREAM_PREVIEW_INTERRUPTED to "(preview interrupted)"
 to fz_ph(fz_ph__ph_name)
     give back FZ_LBRACE + fz_ph__ph_name + FZ_RBRACE
 end
@@ -1938,7 +1943,7 @@ to fz_apply_keys(fz_apply_keys__fak_state, fz_apply_keys__fak_keys)
 end
 // ---- TUI state and rendering --------------------------------------------
 to fz_initial_state(fz_initial_state__fis_candidates, fz_initial_state__fis_options, fz_initial_state__fis_bindings)
-    set fz_initial_state__fis_state to {query: "", candidates: fz_initial_state__fis_candidates, filtered: [], cursor: 0, selected: [], offset: 0, page_size: 0, preview: yes, preview_offset: 0, show_help: no, sort_mode: "score", running: yes, accepted: no, action: "", command: "", output: "", message: "", header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, bindings: fz_initial_state__fis_bindings, multi: yes, print_query: no, print0: no, color: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, chunk_size: 0, workers: 1, max_results: 0, expect_keys: [], expect_key: "", lazy: no, matched: 0, preview_generation: 0, preview_cleanup_pending: no, options: fz_initial_state__fis_options}
+    set fz_initial_state__fis_state to {query: "", candidates: fz_initial_state__fis_candidates, filtered: [], cursor: 0, selected: [], offset: 0, page_size: 0, preview: yes, preview_offset: 0, show_help: no, sort_mode: "score", running: yes, accepted: no, action: "", command: "", output: "", message: "", header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, bindings: fz_initial_state__fis_bindings, multi: yes, print_query: no, print0: no, color: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, chunk_size: 0, workers: 1, max_results: 0, expect_keys: [], expect_key: "", lazy: no, matched: 0, preview_generation: 0, preview_cleanup_pending: no, preview_command: "", preview_output: nothing, preview_output_generation: 0, preview_output_item: nothing, preview_interrupted: no, candidate_limit: FZ_DEFAULT_CANDIDATE_LIMIT, candidates_dropped: 0, redraw_due_ms: FZ_DEFAULT_REDRAW_MS, last_redraw_ms: 0, redraw_pending: yes, render_generation: 0, resize_generation: 0, terminal_active: no, options: fz_initial_state__fis_options}
     set fz_initial_state__fis_state.preview to fz_get_field(fz_initial_state__fis_options, "preview", yes)
     set fz_initial_state__fis_state.header to fz_get_field(fz_initial_state__fis_options, "header", "")
     set fz_initial_state__fis_state.prompt to fz_get_field(fz_initial_state__fis_options, "prompt", "> ")
@@ -1957,6 +1962,10 @@ to fz_initial_state(fz_initial_state__fis_candidates, fz_initial_state__fis_opti
     set fz_initial_state__fis_state.workers to fz_get_field(fz_initial_state__fis_options, "workers", 1)
     set fz_initial_state__fis_state.max_results to fz_get_field(fz_initial_state__fis_options, "max_results", 0)
     set fz_initial_state__fis_state.expect_keys to fz_get_field(fz_initial_state__fis_options, "expect_keys", [])
+    set fz_initial_state__fis_state.preview_command to fz_get_field(fz_initial_state__fis_options, "preview_command", "")
+    set fz_initial_state__fis_state.candidate_limit to fz_get_field(fz_initial_state__fis_options, "candidate_limit", FZ_DEFAULT_CANDIDATE_LIMIT)
+    set fz_initial_state__fis_state.candidates_dropped to fz_get_field(fz_initial_state__fis_options, "candidates_dropped", 0)
+    set fz_initial_state__fis_state.redraw_due_ms to fz_get_field(fz_initial_state__fis_options, "redraw_ms", FZ_DEFAULT_REDRAW_MS)
     if fz_initial_state__fis_state.no_sort is yes then
         set fz_initial_state__fis_state.sort_mode to "index"
     end
@@ -1972,6 +1981,333 @@ to fz_initial_state(fz_initial_state__fis_candidates, fz_initial_state__fis_opti
     end
     return fz_ensure_visible(fz_initial_state__fis_state)
 end
+to fz_control_char_table()
+    set fz_control_char_table__table to ""
+    set fz_control_char_table__i to 0
+    while fz_control_char_table__i < 32
+        set fz_control_char_table__table to fz_control_char_table__table + bytes.text([fz_control_char_table__i])
+        set fz_control_char_table__i to fz_control_char_table__i + 1
+    end
+    set fz_control_char_table__table to fz_control_char_table__table + bytes.text([127])
+    give back fz_control_char_table__table
+end
+to fz_sanitize_screen_text(fz_sanitize_screen_text__fst_text)
+    set fz_sanitize_screen_text__fst_value to to_text(fz_sanitize_screen_text__fst_text)
+    set fz_sanitize_screen_text__fst_controls to fz_control_char_table()
+    set fz_sanitize_screen_text__fst_out to ""
+    set fz_sanitize_screen_text__fst_i to 0
+    while fz_sanitize_screen_text__fst_i < length(fz_sanitize_screen_text__fst_value)
+        set fz_sanitize_screen_text__fst_char to fz_char_at(fz_sanitize_screen_text__fst_value, fz_sanitize_screen_text__fst_i)
+        if text.contains(fz_sanitize_screen_text__fst_controls, fz_sanitize_screen_text__fst_char) is no then
+            set fz_sanitize_screen_text__fst_out to fz_sanitize_screen_text__fst_out + fz_sanitize_screen_text__fst_char
+        else if fz_sanitize_screen_text__fst_char is "\t" then
+            set fz_sanitize_screen_text__fst_out to fz_sanitize_screen_text__fst_out + "    "
+        else
+            set fz_sanitize_screen_text__fst_out to fz_sanitize_screen_text__fst_out + "?"
+        end
+        set fz_sanitize_screen_text__fst_i to fz_sanitize_screen_text__fst_i + 1
+    end
+    give back fz_sanitize_screen_text__fst_out
+end
+// ---- Streaming preview protocol -----------------------------------------
+to fz_preview_expand(fz_preview_expand__fpe_template, fz_preview_expand__fpe_item, fz_preview_expand__fpe_query)
+    set fz_preview_expand__fpe_text to to_text(fz_preview_expand__fpe_template)
+    set fz_preview_expand__fpe_out to ""
+    set fz_preview_expand__fpe_i to 0
+    while fz_preview_expand__fpe_i < length(fz_preview_expand__fpe_text)
+        set fz_preview_expand__fpe_char to fz_char_at(fz_preview_expand__fpe_text, fz_preview_expand__fpe_i)
+        if fz_preview_expand__fpe_char is not FZ_LBRACE then
+            set fz_preview_expand__fpe_out to fz_preview_expand__fpe_out + fz_preview_expand__fpe_char
+            set fz_preview_expand__fpe_i to fz_preview_expand__fpe_i + 1
+        else
+            set fz_preview_expand__fpe_rest to text.slice(fz_preview_expand__fpe_text, fz_preview_expand__fpe_i, length(fz_preview_expand__fpe_text) - fz_preview_expand__fpe_i)
+            set fz_preview_expand__fpe_close to text.index_of(fz_preview_expand__fpe_rest, FZ_RBRACE)
+            if fz_preview_expand__fpe_close is nothing then
+                set fz_preview_expand__fpe_out to fz_preview_expand__fpe_out + fz_preview_expand__fpe_char
+                set fz_preview_expand__fpe_i to fz_preview_expand__fpe_i + 1
+            else
+                set fz_preview_expand__fpe_name to text.slice(fz_preview_expand__fpe_text, fz_preview_expand__fpe_i + 1, fz_preview_expand__fpe_close - 1)
+                set fz_preview_expand__fpe_value to nothing
+                if fz_preview_expand__fpe_name is "" or fz_preview_expand__fpe_name is "+" or fz_preview_expand__fpe_name is "0" then
+                    set fz_preview_expand__fpe_value to fz_shell_quote(fz_preview_expand__fpe_item)
+                else if fz_preview_expand__fpe_name is "r" or fz_preview_expand__fpe_name is "+r" then
+                    set fz_preview_expand__fpe_value to to_text(fz_preview_expand__fpe_item)
+                else if fz_preview_expand__fpe_name is "q" then
+                    set fz_preview_expand__fpe_value to fz_shell_quote(fz_preview_expand__fpe_query)
+                else if fz_preview_expand__fpe_name is "qr" then
+                    set fz_preview_expand__fpe_value to to_text(fz_preview_expand__fpe_query)
+                else if fz_preview_expand__fpe_name is "n" then
+                    set fz_preview_expand__fpe_value to "1"
+                else if fz_preview_expand__fpe_name is "index" then
+                    set fz_preview_expand__fpe_value to "0"
+                end
+                if fz_preview_expand__fpe_value is nothing then
+                    set fz_preview_expand__fpe_out to fz_preview_expand__fpe_out + text.slice(fz_preview_expand__fpe_text, fz_preview_expand__fpe_i, fz_preview_expand__fpe_close + 1)
+                else
+                    set fz_preview_expand__fpe_out to fz_preview_expand__fpe_out + to_text(fz_preview_expand__fpe_value)
+                end
+                set fz_preview_expand__fpe_i to fz_preview_expand__fpe_i + fz_preview_expand__fpe_close + 1
+            end
+        end
+    end
+    give back fz_preview_expand__fpe_out
+end
+to fz_preview_request(fz_preview_request__fpr_state, fz_preview_request__fpr_template)
+    set fz_preview_request__fpr_item to fz_current_item(fz_preview_request__fpr_state)
+    set fz_preview_request__fpr_generation to fz_get_field(fz_preview_request__fpr_state, "preview_generation", 0) + 1
+    set fz_preview_request__fpr_state.preview_generation to fz_preview_request__fpr_generation
+    set fz_preview_request__fpr_state.preview_cleanup_pending to yes
+    set fz_preview_request__fpr_state.preview_interrupted to no
+    set fz_preview_request__fpr_state.preview_output to nothing
+    set fz_preview_request__fpr_state.preview_output_generation to 0
+    set fz_preview_request__fpr_state.preview_output_item to fz_preview_request__fpr_item
+    set fz_preview_request__fpr_command to fz_preview_expand(fz_preview_request__fpr_template, fz_preview_request__fpr_item, fz_get_field(fz_preview_request__fpr_state, "query", ""))
+    give back {ok: yes, state: fz_preview_request__fpr_state, generation: fz_preview_request__fpr_generation, item: fz_preview_request__fpr_item, command: fz_preview_request__fpr_command}
+end
+to fz_preview_apply(fz_preview_apply__fpa_state, fz_preview_apply__fpa_generation, fz_preview_apply__fpa_item, fz_preview_apply__fpa_output)
+    set fz_preview_apply__fpa_current to fz_get_field(fz_preview_apply__fpa_state, "preview_generation", 0)
+    if fz_preview_apply__fpa_generation is not fz_preview_apply__fpa_current then
+        give back {ok: yes, state: fz_preview_apply__fpa_state, applied: no, stale: yes, generation: fz_preview_apply__fpa_generation, current: fz_preview_apply__fpa_current}
+    end
+    set fz_preview_apply__fpa_expected to fz_get_field(fz_preview_apply__fpa_state, "preview_output_item", nothing)
+    if fz_preview_apply__fpa_expected is not nothing and fz_preview_apply__fpa_item is not fz_preview_apply__fpa_expected then
+        give back {ok: yes, state: fz_preview_apply__fpa_state, applied: no, stale: yes, generation: fz_preview_apply__fpa_generation, current: fz_preview_apply__fpa_current}
+    end
+    set fz_preview_apply__fpa_state.preview_output to fz_preview_apply__fpa_output
+    set fz_preview_apply__fpa_state.preview_output_generation to fz_preview_apply__fpa_generation
+    set fz_preview_apply__fpa_state.preview_output_item to fz_preview_apply__fpa_item
+    set fz_preview_apply__fpa_state.preview_cleanup_pending to no
+    set fz_preview_apply__fpa_state.preview_interrupted to no
+    give back {ok: yes, state: fz_preview_apply__fpa_state, applied: yes, stale: no, generation: fz_preview_apply__fpa_generation, current: fz_preview_apply__fpa_current}
+end
+to fz_preview_interrupt(fz_preview_interrupt__fpi_state)
+    set fz_preview_interrupt__fpi_state.preview_generation to fz_get_field(fz_preview_interrupt__fpi_state, "preview_generation", 0) + 1
+    set fz_preview_interrupt__fpi_state.preview_cleanup_pending to yes
+    set fz_preview_interrupt__fpi_state.preview_interrupted to yes
+    set fz_preview_interrupt__fpi_state.preview_output to nothing
+    set fz_preview_interrupt__fpi_state.preview_output_generation to 0
+    give back fz_preview_interrupt__fpi_state
+end
+to fz_preview_command_lines(fz_preview_command_lines__fpcl_state)
+    set fz_preview_command_lines__fpcl_output to fz_get_field(fz_preview_command_lines__fpcl_state, "preview_output", nothing)
+    if fz_preview_command_lines__fpcl_output is nothing then
+        if fz_get_field(fz_preview_command_lines__fpcl_state, "preview_interrupted", no) is yes then
+            give back [FZ_STREAM_PREVIEW_INTERRUPTED]
+        end
+        give back [FZ_STREAM_PREVIEW_PENDING]
+    end
+    set fz_preview_command_lines__fpcl_text to fz_sanitize_screen_text(fz_preview_command_lines__fpcl_output)
+    if fz_preview_command_lines__fpcl_text is "" then
+        give back [FZ_STREAM_PREVIEW_EMPTY]
+    end
+    give back text.split(fz_preview_command_lines__fpcl_text, "\n")
+end
+// ---- Streaming selector -------------------------------------------------
+to fz_bound_candidates(fz_bound_candidates__fbc_candidates, fz_bound_candidates__fbc_limit)
+    set fz_bound_candidates__fbc_out to fz_bound_candidates__fbc_candidates
+    set fz_bound_candidates__fbc_dropped to 0
+    if fz_bound_candidates__fbc_limit > 0 and length(fz_bound_candidates__fbc_out) > fz_bound_candidates__fbc_limit then
+        set fz_bound_candidates__fbc_dropped to length(fz_bound_candidates__fbc_out) - fz_bound_candidates__fbc_limit
+        set fz_bound_candidates__fbc_out to fz_slice(fz_bound_candidates__fbc_out, fz_bound_candidates__fbc_dropped, fz_bound_candidates__fbc_limit)
+    end
+    give back {candidates: fz_bound_candidates__fbc_out, dropped: fz_bound_candidates__fbc_dropped}
+end
+to fz_stream_state_with_options(fz_stream_state__fss_limit, fz_stream_state__fss_options)
+    set fz_stream_state__fss_limit to fz_get_field(fz_stream_state__fss_options, "candidate_limit", fz_stream_state__fss_limit)
+    if is_number(fz_stream_state__fss_limit) is no then
+        set fz_stream_state__fss_limit to FZ_DEFAULT_CANDIDATE_LIMIT
+    end
+    if fz_stream_state__fss_limit < 0 then
+        set fz_stream_state__fss_limit to 0
+    end
+    give back {candidates: [], seen: 0, dropped: 0, limit: fz_stream_state__fss_limit, query: "", filtered: [], selected: [], cursor: 0, matched: 0, multi: fz_get_field(fz_stream_state__fss_options, "multi", yes), print_query: fz_get_field(fz_stream_state__fss_options, "print_query", no), print0: fz_get_field(fz_stream_state__fss_options, "print0", no), exact: fz_get_field(fz_stream_state__fss_options, "exact", no), case_mode: fz_get_field(fz_stream_state__fss_options, "case_mode", "smart"), no_sort: fz_get_field(fz_stream_state__fss_options, "no_sort", no), max_results: fz_get_field(fz_stream_state__fss_options, "max_results", 0), dirty: yes, redraw_pending: yes, redraw_due_ms: fz_get_field(fz_stream_state__fss_options, "redraw_ms", FZ_DEFAULT_REDRAW_MS), last_redraw_ms: 0, render_generation: 0, generation: 0, width: fz_get_field(fz_stream_state__fss_options, "width", FZ_DEFAULT_WIDTH), height: fz_get_field(fz_stream_state__fss_options, "height", FZ_DEFAULT_HEIGHT), preview_generation: 0, preview_cleanup_pending: no, preview_interrupted: no, preview_output: nothing, preview_output_generation: 0, preview_output_item: nothing, preview_command: fz_get_field(fz_stream_state__fss_options, "preview_command", ""), resize_generation: 0}
+end
+to fz_stream_state(fz_stream_state__fss_limit)
+    give back fz_stream_state_with_options(fz_stream_state__fss_limit, {})
+end
+to fz_stream_push(fz_stream_state__fsp_state, fz_stream_state__fsp_line)
+    set fz_stream_state__fsp_state.candidates to push(fz_stream_state__fsp_state.candidates, fz_stream_state__fsp_line)
+    set fz_stream_state__fsp_state.seen to fz_stream_state__fsp_state.seen + 1
+    set fz_stream_state__fsp_state.generation to fz_stream_state__fsp_state.generation + 1
+    set fz_stream_state__fsp_state.dirty to yes
+    set fz_stream_state__fsp_state.redraw_pending to yes
+    set fz_stream_state__fsp_limit to fz_get_field(fz_stream_state__fsp_state, "limit", FZ_DEFAULT_CANDIDATE_LIMIT)
+    if fz_stream_state__fsp_limit > 0 and length(fz_stream_state__fsp_state.candidates) > fz_stream_state__fsp_limit then
+        set fz_stream_state__fsp_drop to length(fz_stream_state__fsp_state.candidates) - fz_stream_state__fsp_limit
+        set fz_stream_state__fsp_state.candidates to fz_slice(fz_stream_state__fsp_state.candidates, fz_stream_state__fsp_drop, fz_stream_state__fsp_limit)
+        set fz_stream_state__fsp_state.dropped to fz_get_field(fz_stream_state__fsp_state, "dropped", 0) + fz_stream_state__fsp_drop
+        set fz_stream_state__fsp_state.selected to []
+    end
+    give back fz_stream_state__fsp_state
+end
+to fz_stream_push_many(fz_stream_state__fspm_state, fz_stream_state__fspm_lines)
+    set fz_stream_state__fspm_current to fz_stream_state__fspm_state
+    for each fz_stream_state__fspm_line in fz_stream_state__fspm_lines
+        set fz_stream_state__fspm_current to fz_stream_push(fz_stream_state__fspm_current, fz_stream_state__fspm_line)
+    end
+    give back fz_stream_state__fspm_current
+end
+to fz_stream_filter_options(fz_stream_filter_options__fsf_state)
+    give back {exact: fz_get_field(fz_stream_filter_options__fsf_state, "exact", no), case_mode: fz_get_field(fz_stream_filter_options__fsf_state, "case_mode", "smart"), no_sort: fz_get_field(fz_stream_filter_options__fsf_state, "no_sort", no), max_results: fz_get_field(fz_stream_filter_options__fsf_state, "max_results", 0)}
+end
+to fz_stream_query(fz_stream_query__fsq_state, fz_stream_query__fsq_query)
+    set fz_stream_query__fsq_state.query to fz_stream_query__fsq_query
+    set fz_stream_query__fsq_state.filtered to fz_filter_with_options(fz_stream_query__fsq_state.candidates, fz_stream_query__fsq_query, fz_stream_filter_options(fz_stream_query__fsq_state))
+    set fz_stream_query__fsq_state.matched to length(fz_stream_query__fsq_state.filtered)
+    set fz_stream_query__fsq_state.cursor to 0
+    set fz_stream_query__fsq_state.dirty to yes
+    set fz_stream_query__fsq_state.redraw_pending to yes
+    give back fz_stream_query__fsq_state
+end
+to fz_stream_toggle(fz_stream_toggle__fst_state, fz_stream_toggle__fst_index)
+    if fz_stream_toggle__fst_index < 0 or fz_stream_toggle__fst_index >= length(fz_stream_toggle__fst_state.filtered) then
+        give back fz_stream_toggle__fst_state
+    end
+    set fz_stream_toggle__fst_result to fz_stream_toggle__fst_state.filtered[fz_stream_toggle__fst_index]
+    set fz_stream_toggle__fst_found to nothing
+    set fz_stream_toggle__fst_at to 0
+    for each fz_stream_toggle__fst_entry in fz_stream_toggle__fst_state.selected
+        if fz_stream_toggle__fst_entry.index is fz_stream_toggle__fst_result.index then
+            set fz_stream_toggle__fst_found to fz_stream_toggle__fst_at
+        end
+        set fz_stream_toggle__fst_at to fz_stream_toggle__fst_at + 1
+    end
+    if fz_stream_toggle__fst_found is not nothing then
+        set fz_stream_toggle__fst_state.selected to fz_remove_at(fz_stream_toggle__fst_state.selected, fz_stream_toggle__fst_found)
+    else
+        if fz_get_field(fz_stream_toggle__fst_state, "multi", yes) is no then
+            set fz_stream_toggle__fst_state.selected to []
+        end
+        set fz_stream_toggle__fst_state.selected to push(fz_stream_toggle__fst_state.selected, {item: fz_stream_toggle__fst_result.item, index: fz_stream_toggle__fst_result.index})
+    end
+    give back fz_stream_toggle__fst_state
+end
+to fz_stream_output_items(fz_stream_output_items__fsi_state)
+    if length(fz_stream_output_items__fsi_state.selected) > 0 then
+        give back map(fz_stream_output_items__fsi_state.selected, to(fz_stream_output_items__fsi_entry) give back fz_stream_output_items__fsi_entry.item end)
+    end
+    if length(fz_stream_output_items__fsi_state.filtered) is 0 then
+        give back []
+    end
+    set fz_stream_output_items__fsi_current to fz_clamp(fz_get_field(fz_stream_output_items__fsi_state, "cursor", 0), 0, length(fz_stream_output_items__fsi_state.filtered) - 1)
+    give back [fz_stream_output_items__fsi_state.filtered[fz_stream_output_items__fsi_current].item]
+end
+to fz_stream_accept(fz_stream_accept__fsa_state)
+    set fz_stream_accept__fsa_items to fz_stream_output_items(fz_stream_accept__fsa_state)
+    set fz_stream_accept__fsa_lines to []
+    if fz_get_field(fz_stream_accept__fsa_state, "print_query", no) is yes then
+        set fz_stream_accept__fsa_lines to push(fz_stream_accept__fsa_lines, fz_stream_accept__fsa_state.query)
+    end
+    for each fz_stream_accept__fsa_item in fz_stream_accept__fsa_items
+        set fz_stream_accept__fsa_lines to push(fz_stream_accept__fsa_lines, to_text(fz_stream_accept__fsa_item))
+    end
+    set fz_stream_accept__fsa_separator to "\n"
+    if fz_get_field(fz_stream_accept__fsa_state, "print0", no) is yes then
+        set fz_stream_accept__fsa_separator to FZ_NUL
+    end
+    give back {ok: yes, accepted: yes, output: text.join(fz_stream_accept__fsa_lines, fz_stream_accept__fsa_separator), count: length(fz_stream_accept__fsa_items), items: fz_stream_accept__fsa_items, stale: no}
+end
+to fz_stream_redraw_due(fz_stream_redraw_due__fsrd_state, fz_stream_redraw_due__fsrd_now_ms)
+    if fz_get_field(fz_stream_redraw_due__fsrd_state, "redraw_pending", yes) is no then
+        give back no
+    end
+    set fz_stream_redraw_due__fsrd_interval to fz_get_field(fz_stream_redraw_due__fsrd_state, "redraw_due_ms", FZ_DEFAULT_REDRAW_MS)
+    if fz_stream_redraw_due__fsrd_interval <= 0 then
+        give back yes
+    end
+    set fz_stream_redraw_due__fsrd_last to fz_get_field(fz_stream_redraw_due__fsrd_state, "last_redraw_ms", 0)
+    if fz_stream_redraw_due__fsrd_last <= 0 then
+        give back yes
+    end
+    give back fz_stream_redraw_due__fsrd_now_ms - fz_stream_redraw_due__fsrd_last >= fz_stream_redraw_due__fsrd_interval
+end
+to fz_stream_mark_redrawn(fz_stream_mark_redrawn__fsmr_state, fz_stream_mark_redrawn__fsmr_now_ms)
+    set fz_stream_mark_redrawn__fsmr_state.last_redraw_ms to fz_stream_mark_redrawn__fsmr_now_ms
+    set fz_stream_mark_redrawn__fsmr_state.redraw_pending to no
+    set fz_stream_mark_redrawn__fsmr_state.dirty to no
+    set fz_stream_mark_redrawn__fsmr_state.render_generation to fz_get_field(fz_stream_mark_redrawn__fsmr_state, "render_generation", 0) + 1
+    give back fz_stream_mark_redrawn__fsmr_state
+end
+to fz_stream_resize(fz_stream_resize__fsr_state, fz_stream_resize__fsr_width, fz_stream_resize__fsr_height)
+    set fz_stream_resize__fsr_state.width to fz_clamp(fz_stream_resize__fsr_width, 20, FZ_MAX_LAYOUT_NUMBER)
+    set fz_stream_resize__fsr_state.height to fz_clamp(fz_stream_resize__fsr_height, 5, FZ_MAX_LAYOUT_NUMBER)
+    set fz_stream_resize__fsr_state.preview_generation to fz_get_field(fz_stream_resize__fsr_state, "preview_generation", 0) + 1
+    set fz_stream_resize__fsr_state.preview_cleanup_pending to yes
+    set fz_stream_resize__fsr_state.preview_interrupted to no
+    set fz_stream_resize__fsr_state.preview_output to nothing
+    set fz_stream_resize__fsr_state.preview_output_generation to 0
+    set fz_stream_resize__fsr_state.resize_generation to fz_get_field(fz_stream_resize__fsr_state, "resize_generation", 0) + 1
+    set fz_stream_resize__fsr_state.redraw_pending to yes
+    set fz_stream_resize__fsr_state.dirty to yes
+    give back fz_stream_resize__fsr_state
+end
+to fz_stream_render(fz_stream_render__fsr_state)
+    set fz_stream_render__fsr_lines to []
+    set fz_stream_render__fsr_width to fz_get_field(fz_stream_render__fsr_state, "width", FZ_DEFAULT_WIDTH)
+    set fz_stream_render__fsr_header to fz_sanitize_screen_text(FZ_APP_NAME + " " + FZ_APP_VERSION + "  " + to_text(fz_get_field(fz_stream_render__fsr_state, "matched", 0)) + "/" + to_text(length(fz_get_field(fz_stream_render__fsr_state, "candidates", []))) + "  dropped " + to_text(fz_get_field(fz_stream_render__fsr_state, "dropped", 0)))
+    set fz_stream_render__fsr_lines to push(fz_stream_render__fsr_lines, fz_fit(fz_stream_render__fsr_header, fz_stream_render__fsr_width))
+    set fz_stream_render__fsr_lines to push(fz_stream_render__fsr_lines, fz_fit("> " + fz_sanitize_screen_text(fz_get_field(fz_stream_render__fsr_state, "query", "")), fz_stream_render__fsr_width))
+    set fz_stream_render__fsr_rows to fz_get_field(fz_stream_render__fsr_state, "height", FZ_DEFAULT_HEIGHT) - 4
+    if fz_stream_render__fsr_rows < 1 then
+        set fz_stream_render__fsr_rows to 1
+    end
+    set fz_stream_render__fsr_filtered to fz_get_field(fz_stream_render__fsr_state, "filtered", [])
+    if length(fz_stream_render__fsr_filtered) is 0 then
+        set fz_stream_render__fsr_lines to push(fz_stream_render__fsr_lines, fz_fit("(no matches)", fz_stream_render__fsr_width))
+    else
+        set fz_stream_render__fsr_cursor to fz_clamp(fz_get_field(fz_stream_render__fsr_state, "cursor", 0), 0, length(fz_stream_render__fsr_filtered) - 1)
+        set fz_stream_render__fsr_i to 0
+        while fz_stream_render__fsr_i < fz_stream_render__fsr_rows and fz_stream_render__fsr_i < length(fz_stream_render__fsr_filtered)
+            set fz_stream_render__fsr_marker to "  "
+            if fz_stream_render__fsr_i is fz_stream_render__fsr_cursor then
+                set fz_stream_render__fsr_marker to "> "
+            end
+            set fz_stream_render__fsr_lines to push(fz_stream_render__fsr_lines, fz_fit(fz_stream_render__fsr_marker + fz_sanitize_screen_text(fz_stream_render__fsr_filtered[fz_stream_render__fsr_i].item), fz_stream_render__fsr_width))
+            set fz_stream_render__fsr_i to fz_stream_render__fsr_i + 1
+        end
+    end
+    if fz_get_field(fz_stream_render__fsr_state, "preview_command", "") is not "" and fz_stream_render__fsr_width >= 72 then
+        set fz_stream_render__fsr_preview to fz_preview_command_lines(fz_stream_render__fsr_state)
+        set fz_stream_render__fsr_left to fz_max(24, math.floor(fz_stream_render__fsr_width * 45 / 100))
+        set fz_stream_render__fsr_right to fz_stream_render__fsr_width - fz_stream_render__fsr_left - 3
+        set fz_stream_render__fsr_base to fz_slice(fz_stream_render__fsr_lines, 0, 2)
+        set fz_stream_render__fsr_i to 0
+        while fz_stream_render__fsr_i < fz_stream_render__fsr_rows
+            set fz_stream_render__fsr_left_text to ""
+            if fz_stream_render__fsr_i + 2 < length(fz_stream_render__fsr_lines) then
+                set fz_stream_render__fsr_left_text to fz_stream_render__fsr_lines[fz_stream_render__fsr_i + 2]
+            end
+            set fz_stream_render__fsr_right_text to ""
+            if fz_stream_render__fsr_i < length(fz_stream_render__fsr_preview) then
+                set fz_stream_render__fsr_right_text to fz_stream_render__fsr_preview[fz_stream_render__fsr_i]
+            end
+            set fz_stream_render__fsr_base to push(fz_stream_render__fsr_base, fz_fit(fz_stream_render__fsr_left_text, fz_stream_render__fsr_left) + " | " + fz_fit(fz_stream_render__fsr_right_text, fz_stream_render__fsr_right))
+            set fz_stream_render__fsr_i to fz_stream_render__fsr_i + 1
+        end
+        set fz_stream_render__fsr_lines to fz_stream_render__fsr_base
+    end
+    give back text.join(fz_stream_render__fsr_lines, "\n")
+end
+to fz_non_tty_output(fz_non_tty_output__fnt_text, fz_non_tty_output__fnt_query, fz_non_tty_output__fnt_options)
+    set fz_non_tty_output__fnt_read0 to fz_get_field(fz_non_tty_output__fnt_options, "read0", no)
+    set fz_non_tty_output__fnt_candidates to fz_split_records(fz_non_tty_output__fnt_text, fz_non_tty_output__fnt_read0)
+    set fz_non_tty_output__fnt_bound to fz_bound_candidates(fz_non_tty_output__fnt_candidates, fz_get_field(fz_non_tty_output__fnt_options, "candidate_limit", FZ_DEFAULT_CANDIDATE_LIMIT))
+    set fz_non_tty_output__fnt_filter_options to {exact: fz_get_field(fz_non_tty_output__fnt_options, "exact", no), case_mode: fz_get_field(fz_non_tty_output__fnt_options, "case_mode", "smart"), no_sort: fz_get_field(fz_non_tty_output__fnt_options, "no_sort", no), max_results: fz_get_field(fz_non_tty_output__fnt_options, "max_results", 0), chunk_size: fz_get_field(fz_non_tty_output__fnt_options, "chunk_size", 0), workers: fz_get_field(fz_non_tty_output__fnt_options, "workers", 1)}
+    set fz_non_tty_output__fnt_results to fz_filter_with_options(fz_non_tty_output__fnt_bound.candidates, fz_non_tty_output__fnt_query, fz_non_tty_output__fnt_filter_options)
+    set fz_non_tty_output__fnt_items to map(fz_non_tty_output__fnt_results, to(fz_non_tty_output__fnt_result) give back fz_non_tty_output__fnt_result.item end)
+    set fz_non_tty_output__fnt_lines to []
+    if fz_get_field(fz_non_tty_output__fnt_options, "print_query", no) is yes then
+        set fz_non_tty_output__fnt_lines to push(fz_non_tty_output__fnt_lines, fz_non_tty_output__fnt_query)
+    end
+    for each fz_non_tty_output__fnt_item in fz_non_tty_output__fnt_items
+        set fz_non_tty_output__fnt_lines to push(fz_non_tty_output__fnt_lines, to_text(fz_non_tty_output__fnt_item))
+    end
+    set fz_non_tty_output__fnt_separator to "\n"
+    if fz_get_field(fz_non_tty_output__fnt_options, "print0", no) is yes then
+        set fz_non_tty_output__fnt_separator to FZ_NUL
+    end
+    give back {ok: yes, output: text.join(fz_non_tty_output__fnt_lines, fz_non_tty_output__fnt_separator), count: length(fz_non_tty_output__fnt_items), items: fz_non_tty_output__fnt_items, candidates: fz_non_tty_output__fnt_bound.candidates, seen: length(fz_non_tty_output__fnt_candidates), dropped: fz_non_tty_output__fnt_bound.dropped, terminal_sequences: no, status: "match", exit_code: 0}
+end
 to fz_list_row(fz_list_row__flr_result, fz_list_row__flr_state, fz_list_row__flr_is_cursor)
     set fz_list_row__flr_marker to "  "
     if fz_list_row__flr_is_cursor is yes then
@@ -1985,9 +2321,14 @@ to fz_list_row(fz_list_row__flr_result, fz_list_row__flr_state, fz_list_row__flr
             set fz_list_row__flr_select to "[ ] "
         end
     end
-    set fz_list_row__flr_text to to_text(fz_list_row__flr_result.item)
+    set fz_list_row__flr_raw to to_text(fz_list_row__flr_result.item)
+    set fz_list_row__flr_text to fz_sanitize_screen_text(fz_list_row__flr_raw)
     if fz_list_row__flr_state.color is yes then
-        set fz_list_row__flr_text to fz_highlight(fz_list_row__flr_text, fz_list_row__flr_result.positions, yes)
+        set fz_list_row__flr_positions to fz_list_row__flr_result.positions
+        if length(fz_list_row__flr_text) is not length(fz_list_row__flr_raw) then
+            set fz_list_row__flr_positions to []
+        end
+        set fz_list_row__flr_text to fz_highlight(fz_list_row__flr_text, fz_list_row__flr_positions, yes)
     end
     give back fz_list_row__flr_marker + fz_list_row__flr_select + fz_list_row__flr_text
 end
@@ -2003,12 +2344,12 @@ to fz_render(fz_render__frn_state)
     if fz_render__frn_header is "" then
         set fz_render__frn_header to FZ_APP_NAME + " " + FZ_APP_VERSION
     end
-    set fz_render__frn_header to fz_render__frn_header + "  " + to_text(fz_render__frn_matched) + "/" + to_text(fz_render__frn_total) + "  selected " + to_text(fz_selection_count(fz_render__frn_state))
+    set fz_render__frn_header to fz_sanitize_screen_text(fz_render__frn_header) + "  " + to_text(fz_render__frn_matched) + "/" + to_text(fz_render__frn_total) + "  selected " + to_text(fz_selection_count(fz_render__frn_state))
     if fz_render__frn_state.sort_mode is not "score" then
         set fz_render__frn_header to fz_render__frn_header + "  sort:" + fz_render__frn_state.sort_mode
     end
     set fz_render__frn_lines to push(fz_render__frn_lines, fz_fit(fz_render__frn_header, fz_render__frn_state.width))
-    set fz_render__frn_lines to push(fz_render__frn_lines, fz_fit(fz_render__frn_state.prompt + fz_render__frn_state.query, fz_render__frn_state.width))
+    set fz_render__frn_lines to push(fz_render__frn_lines, fz_fit(fz_sanitize_screen_text(fz_render__frn_state.prompt) + fz_sanitize_screen_text(fz_render__frn_state.query), fz_render__frn_state.width))
     set fz_render__frn_height to fz_max(1, fz_render__frn_state.height)
     set fz_render__frn_content_budget to fz_max(0, fz_render__frn_height - 3)
     set fz_render__frn_help_rows to 0
@@ -2050,8 +2391,17 @@ to fz_render(fz_render__frn_state)
         if fz_render__frn_current is not nothing then
             set fz_render__frn_preview_item to fz_render__frn_current.item
         end
-        set fz_render__frn_preview to fz_render_preview(fz_render__frn_preview_item, fz_render__frn_preview_options)
-        set fz_render__frn_preview_lines to text.split(fz_render__frn_preview, "\n")
+        if fz_get_field(fz_render__frn_state, "preview_command", "") is not "" then
+            set fz_render__frn_preview_lines to fz_preview_command_lines(fz_render__frn_state)
+            set fz_render__frn_output_item to fz_get_field(fz_render__frn_state, "preview_output_item", nothing)
+            set fz_render__frn_output_generation to fz_get_field(fz_render__frn_state, "preview_output_generation", 0)
+            if fz_render__frn_output_item is not nothing and (fz_render__frn_preview_item is not fz_render__frn_output_item or fz_render__frn_output_generation is not fz_get_field(fz_render__frn_state, "preview_generation", 0)) then
+                set fz_render__frn_preview_lines to [FZ_STREAM_PREVIEW_PENDING]
+            end
+        else
+            set fz_render__frn_preview to fz_render_preview(fz_render__frn_preview_item, fz_render__frn_preview_options)
+            set fz_render__frn_preview_lines to text.split(fz_render__frn_preview, "\n")
+        end
         set fz_render__frn_max_rows to fz_min(fz_render__frn_list_height, fz_max(length(fz_render__frn_rows), length(fz_render__frn_preview_lines)))
         set fz_render__frn_i to 0
         while fz_render__frn_i < fz_render__frn_max_rows
@@ -2084,7 +2434,7 @@ to fz_render(fz_render__frn_state)
     if fz_render__frn_status is "" then
         set fz_render__frn_status to "enter accept  tab select  ctrl-a all  ctrl-d clear  ctrl-r sort  ctrl-/ preview  ? help  q quit"
     end
-    set fz_render__frn_lines to push(fz_render__frn_lines, fz_fit(fz_render__frn_status, fz_render__frn_state.width))
+    set fz_render__frn_lines to push(fz_render__frn_lines, fz_fit(fz_sanitize_screen_text(fz_render__frn_status), fz_render__frn_state.width))
     if length(fz_render__frn_lines) > fz_render__frn_height then
         set fz_render__frn_capped to []
         set fz_render__frn_i to 0
@@ -2170,7 +2520,7 @@ to fz_collect_raw_keys(fz_collect_raw_keys__crk_first)
 end
 // ---- Command line --------------------------------------------------------
 to fz_default_options(fz_default_options__fdo_value)
-    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, walk: [], walk_depth: FZ_WALK_DEFAULT_DEPTH, walk_hidden: no, walk_dirs: no, walk_exclude: [], debounce_ms: FZ_DEFAULT_DEBOUNCE_MS, tui_mode: "line", history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no, history_recover: no}
+    give back {input: "", files: [], query: "", filter: nothing, bind: [], multi: yes, preview: yes, preview_lines: FZ_DEFAULT_PREVIEW_LINES, preview_offset: 0, header: "", prompt: "> ", width: FZ_DEFAULT_WIDTH, height: FZ_DEFAULT_HEIGHT, color: no, print_query: no, print0: no, select_all: no, output_file: "", help: no, version: no, stdin_text: nothing, error: nothing, read0: no, exact: no, case_mode: "smart", no_sort: no, cycle: no, unique: no, tac: no, header_lines: 0, expect_keys: [], history: "", history_limit: FZ_DEFAULT_HISTORY_LIMIT, chunk_size: 0, workers: 1, backup: no, ignore_missing: no, max_input_bytes: 0, max_results: 0, walk: [], walk_depth: FZ_WALK_DEFAULT_DEPTH, walk_hidden: no, walk_dirs: no, walk_exclude: [], debounce_ms: FZ_DEFAULT_DEBOUNCE_MS, tui_mode: "line", history_clear: no, history_verify: no, history_export: no, history_import: "", history_import_set: no, repair_history: no, history_recover: no, candidate_limit: FZ_DEFAULT_CANDIDATE_LIMIT, candidates_dropped: 0, preview_command: "", stream: no, redraw_ms: FZ_DEFAULT_REDRAW_MS}
 end
 to fz_parse_uint(fz_parse_uint__fpu_text)
     if regex.is_match(fz_parse_uint__fpu_text, "^[0-9]+$") is no then
@@ -2275,6 +2625,54 @@ to fz_extract_extras(fz_extract_extras__ext_base, fz_extract_extras__ext_argumen
                 end
                 set fz_extract_extras__ext_options.debounce_ms to fz_extract_extras__ext_number
                 set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--candidate-limit" or fz_extract_extras__ext_name is "--candidate-history-limit" or fz_extract_extras__ext_name is "--stream-limit" or fz_extract_extras__ext_name is "--memory-limit" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_number to fz_parse_uint(fz_extract_extras__ext_take.value)
+                if fz_extract_extras__ext_number is nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " needs a non-negative number."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                if fz_extract_extras__ext_number > FZ_MAX_INPUT_BYTES_LIMIT then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " must be at most " + to_text(FZ_MAX_INPUT_BYTES_LIMIT) + "."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.candidate_limit to fz_extract_extras__ext_number
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--preview-command" or fz_extract_extras__ext_name is "--preview-cmd" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.preview_command to fz_extract_extras__ext_take.value
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--redraw-ms" then
+                set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
+                if fz_extract_extras__ext_take.error is not nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_take.error
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_number to fz_parse_uint(fz_extract_extras__ext_take.value)
+                if fz_extract_extras__ext_number is nothing then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " needs a non-negative number of at most " + to_text(FZ_MAX_LAYOUT_NUMBER) + "."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                if fz_extract_extras__ext_number > FZ_MAX_LAYOUT_NUMBER then
+                    set fz_extract_extras__ext_options.error to fz_extract_extras__ext_name + " needs a non-negative number of at most " + to_text(FZ_MAX_LAYOUT_NUMBER) + "."
+                    give back {options: fz_extract_extras__ext_options, rest: fz_extract_extras__ext_rest}
+                end
+                set fz_extract_extras__ext_options.redraw_ms to fz_extract_extras__ext_number
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_take.next
+            else if fz_extract_extras__ext_name is "--stream" or fz_extract_extras__ext_name is "--non-interactive" or fz_extract_extras__ext_name is "--no-tui" then
+                set fz_extract_extras__ext_options.stream to yes
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
+            else if fz_extract_extras__ext_name is "--no-stream" or fz_extract_extras__ext_name is "--interactive" then
+                set fz_extract_extras__ext_options.stream to no
+                set fz_extract_extras__ext_i to fz_extract_extras__ext_i + 1
             else if fz_extract_extras__ext_name is "--tui" then
                 set fz_extract_extras__ext_take to fz_take_value(fz_extract_extras__ext_arguments, fz_extract_extras__ext_i, fz_extract_extras__ext_inline, fz_extract_extras__ext_name)
                 if fz_extract_extras__ext_take.error is not nothing then
@@ -2845,7 +3243,8 @@ to fz_load_candidates(fz_load_candidates__flc_options)
     if fz_get_field(fz_load_candidates__flc_options, "tac", no) is yes then
         set fz_load_candidates__flc_candidates to fz_reverse_values(fz_load_candidates__flc_candidates)
     end
-    give back {ok: yes, candidates: fz_load_candidates__flc_candidates, header: fz_load_candidates__flc_header_text, message: "", warnings: fz_load_candidates__flc_warnings, skipped: fz_load_candidates__flc_skipped}
+    set fz_load_candidates__flc_bound to fz_bound_candidates(fz_load_candidates__flc_candidates, fz_get_field(fz_load_candidates__flc_options, "candidate_limit", FZ_DEFAULT_CANDIDATE_LIMIT))
+    give back {ok: yes, candidates: fz_load_candidates__flc_bound.candidates, header: fz_load_candidates__flc_header_text, message: "", warnings: fz_load_candidates__flc_warnings, skipped: fz_load_candidates__flc_skipped, dropped: fz_load_candidates__flc_bound.dropped}
 end
 to fz_filter_output_with_options(fz_filter_output__ffo_candidates, fz_filter_output__ffo_query, fz_filter_output__ffo_print_query, fz_filter_output__ffo_print0, fz_filter_output__ffo_options)
     set fz_filter_output__ffo_parsed to fz_parse_query(fz_filter_output__ffo_query)
@@ -3395,8 +3794,27 @@ to fz_run_value(fz_run__frn_arguments)
         end
         give back {ok: yes, output: fz_run__frn_filtered.output, message: "", count: fz_run__frn_filtered.count}
     end
+    if fz_run__frn_options.stream is yes or (fz_uses_stdin(fz_run__frn_options) is yes and fz_get_field(fz_run__frn_options, "stdin_text", nothing) is not nothing) then
+        set fz_run__frn_loaded to fz_load_candidates(fz_run__frn_options)
+        if fz_run__frn_loaded.ok is no then
+            give back {ok: no, output: "", message: fz_run__frn_loaded.message}
+        end
+        set fz_run__frn_stream_query to fz_run__frn_options.query
+        if fz_run__frn_options.filter is not nothing then
+            set fz_run__frn_stream_query to fz_run__frn_options.filter
+        end
+        set fz_run__frn_stream_options to {exact: fz_run__frn_options.exact, case_mode: fz_run__frn_options.case_mode, no_sort: fz_run__frn_options.no_sort, max_results: fz_run__frn_options.max_results, chunk_size: fz_run__frn_options.chunk_size, workers: fz_run__frn_options.workers}
+        set fz_run__frn_streamed to fz_filter_output_with_options(fz_run__frn_loaded.candidates, fz_run__frn_stream_query, fz_run__frn_options.print_query, fz_run__frn_options.print0, fz_run__frn_stream_options)
+        if fz_run__frn_options.output_file is not "" and fz_run__frn_options.output_file is not "-" then
+            set fz_run__frn_stream_written to fz_write_file_safe(fz_run__frn_options.output_file, fz_run__frn_streamed.output, fz_run__frn_options.backup)
+            if fz_run__frn_stream_written.ok is no then
+                give back {ok: no, output: "", message: fz_run__frn_stream_written.message}
+            end
+        end
+        give back {ok: yes, output: fz_run__frn_streamed.output, message: "", count: fz_run__frn_streamed.count, accepted: fz_run__frn_streamed.count > 0, dropped: fz_run__frn_loaded.dropped, terminal_sequences: no}
+    end
     if fz_uses_stdin(fz_run__frn_options) then
-        give back {ok: no, output: "", message: "Interactive mode cannot read candidates from stdin. Use --filter QUERY --input - or save the candidates to a file first (FZF-006)."}
+        give back {ok: no, output: "", message: "Interactive mode cannot read candidates from stdin. Use --filter QUERY --input - or --stream for non-TTY input (FZF-006)."}
     end
     set fz_run__frn_loaded to fz_load_candidates(fz_run__frn_options)
     if fz_run__frn_loaded.ok is no then
@@ -3406,6 +3824,7 @@ to fz_run_value(fz_run__frn_arguments)
         set fz_run__frn_options.header to fz_run__frn_loaded.header
     end
     set fz_run__frn_state to fz_initial_state(fz_run__frn_loaded.candidates, fz_run__frn_options, fz_run__frn_parsed_bindings.bindings)
+    set fz_run__frn_state.candidates_dropped to fz_get_field(fz_run__frn_loaded, "dropped", 0)
     if fz_run__frn_options.query is not "" then
         set fz_run__frn_state to fz_set_query(fz_run__frn_state, fz_run__frn_options.query)
         set fz_run__frn_state.preview_offset to fz_run__frn_options.preview_offset
