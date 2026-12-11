@@ -17,6 +17,9 @@ module Hexyl
     constant MAX_GROUP_SIZE to 64
     constant DEFAULT_STORE to ".hexyl-bookmarks.json"
     constant HEX_DIGITS to "0123456789abcdef"
+    constant DEFAULT_BORDER to "ascii"
+    constant DEFAULT_CHUNK_SIZE to 4096
+    constant MAX_CHUNK_SIZE to 1048576
     // ---- Small shared helpers --------------------------------------------
     to hx_utf8_codepoint(value)
         if is_list(value) is no then
@@ -851,14 +854,197 @@ module Hexyl
         end
         give back data[index]
     end
+    // ---- Border styles and chunked byte sources --------------------------
+    to hx_normalize_border(value)
+        if is_text(value) is no then
+            give back nothing
+        end
+        set hx_normalize_border__nb_text to text.lowercase(text.trim(value))
+        if hx_normalize_border__nb_text is "" or hx_normalize_border__nb_text is "ascii" or hx_normalize_border__nb_text is "pipe" or hx_normalize_border__nb_text is "default" or hx_normalize_border__nb_text is "on" then
+            give back "ascii"
+        end
+        if hx_normalize_border__nb_text is "unicode" or hx_normalize_border__nb_text is "utf8" or hx_normalize_border__nb_text is "box" or hx_normalize_border__nb_text is "line" then
+            give back "unicode"
+        end
+        if hx_normalize_border__nb_text is "none" or hx_normalize_border__nb_text is "off" or hx_normalize_border__nb_text is "plain" or hx_normalize_border__nb_text is "0" then
+            give back "none"
+        end
+        give back nothing
+    end
+    to hx_border_mark(value)
+        set hx_border_mark__bm_style to hx_normalize_border(value)
+        if hx_border_mark__bm_style is "none" then
+            give back ""
+        end
+        if hx_border_mark__bm_style is "unicode" then
+            give back bytes.text([226, 148, 130])
+        end
+        give back "|"
+    end
+    to hx_sidebar_text(value, border, content)
+        set hx_sidebar_text__st_mark to hx_border_mark(border)
+        if hx_sidebar_text__st_mark is "" then
+            give back value + "  " + content
+        end
+        give back value + "  " + hx_sidebar_text__st_mark + content + hx_sidebar_text__st_mark
+    end
+    to hx_view_border(view)
+        set hx_view_border__vb_style to DEFAULT_BORDER
+        if is_record(view) is yes then
+            set hx_view_border__vb_seen to nothing
+            try
+                set hx_view_border__vb_seen to hx_normalize_border(view.border)
+            catch error of Error hx_view_border__vb_problem
+                set hx_view_border__vb_seen to nothing
+            end
+            if hx_view_border__vb_seen is not nothing then
+                set hx_view_border__vb_style to hx_view_border__vb_seen
+            end
+        end
+        give back hx_view_border__vb_style
+    end
+    to hx_state_border(state)
+        set hx_state_border__sb_style to DEFAULT_BORDER
+        if is_record(state) is yes then
+            set hx_state_border__sb_seen to nothing
+            try
+                set hx_state_border__sb_seen to hx_normalize_border(state.border)
+            catch error of Error hx_state_border__sb_problem
+                set hx_state_border__sb_seen to nothing
+            end
+            if hx_state_border__sb_seen is not nothing then
+                set hx_state_border__sb_style to hx_state_border__sb_seen
+            end
+        end
+        give back hx_state_border__sb_style
+    end
+    to hx_chunk_size(value)
+        if is_number(value) is no then
+            give back DEFAULT_CHUNK_SIZE
+        end
+        set hx_chunk_size__cs_number to math.floor(value)
+        if hx_chunk_size__cs_number < 1 then
+            give back DEFAULT_CHUNK_SIZE
+        end
+        if hx_chunk_size__cs_number > MAX_CHUNK_SIZE then
+            give back MAX_CHUNK_SIZE
+        end
+        give back hx_chunk_size__cs_number
+    end
+    to hx_read_chunk(data, index, chunk_size)
+        set hx_read_chunk__rc_step to hx_chunk_size(chunk_size)
+        if is_list(data) is no then
+            give back {ok: no, index: 0, offset: 0, size: 0, request_size: hx_read_chunk__rc_step, short: yes, eof: yes, data: []}
+        end
+        if is_number(index) is no then
+            give back {ok: no, index: 0, offset: 0, size: 0, request_size: hx_read_chunk__rc_step, short: yes, eof: yes, data: []}
+        end
+        set hx_read_chunk__rc_index to math.floor(index)
+        if hx_read_chunk__rc_index < 0 then
+            give back {ok: no, index: 0, offset: 0, size: 0, request_size: hx_read_chunk__rc_step, short: yes, eof: yes, data: []}
+        end
+        set hx_read_chunk__rc_size to length(data)
+        set hx_read_chunk__rc_offset to hx_read_chunk__rc_index * hx_read_chunk__rc_step
+        if hx_read_chunk__rc_offset > hx_read_chunk__rc_size then
+            set hx_read_chunk__rc_offset to hx_read_chunk__rc_size
+        end
+        set hx_read_chunk__rc_count to hx_read_chunk__rc_step
+        if hx_read_chunk__rc_size - hx_read_chunk__rc_offset < hx_read_chunk__rc_count then
+            set hx_read_chunk__rc_count to hx_read_chunk__rc_size - hx_read_chunk__rc_offset
+        end
+        if hx_read_chunk__rc_count < 0 then
+            set hx_read_chunk__rc_count to 0
+        end
+        set hx_read_chunk__rc_data to []
+        set hx_read_chunk__rc_at to 0
+        while hx_read_chunk__rc_at < hx_read_chunk__rc_count
+            set hx_read_chunk__rc_data to push(hx_read_chunk__rc_data, data[hx_read_chunk__rc_offset + hx_read_chunk__rc_at])
+            set hx_read_chunk__rc_at to hx_read_chunk__rc_at + 1
+        end
+        give back {ok: yes, index: hx_read_chunk__rc_index, offset: hx_read_chunk__rc_offset, size: hx_read_chunk__rc_count, request_size: hx_read_chunk__rc_step, short: hx_read_chunk__rc_count < hx_read_chunk__rc_step, eof: hx_read_chunk__rc_offset + hx_read_chunk__rc_count >= hx_read_chunk__rc_size, data: hx_read_chunk__rc_data}
+    end
+    to hx_chunk_data(data, chunk_size)
+        set hx_chunk_data__cd_chunks to []
+        if is_list(data) is no then
+            give back hx_chunk_data__cd_chunks
+        end
+        set hx_chunk_data__cd_step to hx_chunk_size(chunk_size)
+        set hx_chunk_data__cd_offset to 0
+        while hx_chunk_data__cd_offset < length(data)
+            set hx_chunk_data__cd_chunk to hx_read_chunk(data, math.floor(hx_chunk_data__cd_offset / hx_chunk_data__cd_step), hx_chunk_data__cd_step)
+            if hx_chunk_data__cd_chunk.size <= 0 then
+                break
+            end
+            set hx_chunk_data__cd_chunks to push(hx_chunk_data__cd_chunks, hx_chunk_data__cd_chunk)
+            set hx_chunk_data__cd_offset to hx_chunk_data__cd_chunk.offset + hx_chunk_data__cd_chunk.size
+        end
+        give back hx_chunk_data__cd_chunks
+    end
+    to hx_window_bounds(data, offset, length_value)
+        set hx_window_bounds__wb_size to 0
+        if is_list(data) is yes then
+            set hx_window_bounds__wb_size to length(data)
+        end
+        set hx_window_bounds__wb_start to 0
+        if is_number(offset) is yes then
+            if offset > 0 then
+                set hx_window_bounds__wb_start to math.floor(offset)
+            end
+        end
+        if hx_window_bounds__wb_start > hx_window_bounds__wb_size then
+            set hx_window_bounds__wb_start to hx_window_bounds__wb_size
+        end
+        set hx_window_bounds__wb_finish to hx_window_bounds__wb_size
+        if is_number(length_value) is yes then
+            set hx_window_bounds__wb_want to math.floor(length_value)
+            if hx_window_bounds__wb_want < 0 then
+                set hx_window_bounds__wb_want to 0
+            end
+            set hx_window_bounds__wb_finish to hx_window_bounds__wb_start + hx_window_bounds__wb_want
+            if hx_window_bounds__wb_finish > hx_window_bounds__wb_size then
+                set hx_window_bounds__wb_finish to hx_window_bounds__wb_size
+            end
+        end
+        give back {start: hx_window_bounds__wb_start, finish: hx_window_bounds__wb_finish, size: hx_window_bounds__wb_size}
+    end
+    to hx_collect_window(data, offset, length_value, chunk_size)
+        set hx_collect_window__cw_bounds to hx_window_bounds(data, offset, length_value)
+        set hx_collect_window__cw_step to hx_chunk_size(chunk_size)
+        set hx_collect_window__cw_data to []
+        set hx_collect_window__cw_chunks to 0
+        set hx_collect_window__cw_short to no
+        set hx_collect_window__cw_cursor to hx_collect_window__cw_bounds.start
+        while hx_collect_window__cw_cursor < hx_collect_window__cw_bounds.finish
+            set hx_collect_window__cw_chunk to hx_read_chunk(data, math.floor(hx_collect_window__cw_cursor / hx_collect_window__cw_step), hx_collect_window__cw_step)
+            if hx_collect_window__cw_chunk.ok is no or hx_collect_window__cw_chunk.size <= 0 then
+                break
+            end
+            set hx_collect_window__cw_chunks to hx_collect_window__cw_chunks + 1
+            if hx_collect_window__cw_chunk.short is yes then
+                set hx_collect_window__cw_short to yes
+            end
+            set hx_collect_window__cw_chunk_end to hx_collect_window__cw_chunk.offset + hx_collect_window__cw_chunk.size
+            set hx_collect_window__cw_to to hx_collect_window__cw_bounds.finish
+            if hx_collect_window__cw_to > hx_collect_window__cw_chunk_end then
+                set hx_collect_window__cw_to to hx_collect_window__cw_chunk_end
+            end
+            set hx_collect_window__cw_at to hx_collect_window__cw_cursor
+            while hx_collect_window__cw_at < hx_collect_window__cw_to
+                set hx_collect_window__cw_data to push(hx_collect_window__cw_data, hx_collect_window__cw_chunk.data[hx_collect_window__cw_at - hx_collect_window__cw_chunk.offset])
+                set hx_collect_window__cw_at to hx_collect_window__cw_at + 1
+            end
+            set hx_collect_window__cw_cursor to hx_collect_window__cw_to
+        end
+        give back {ok: yes, data: hx_collect_window__cw_data, offset: hx_collect_window__cw_bounds.start, size: length(hx_collect_window__cw_data), source_size: hx_collect_window__cw_bounds.size, chunks: hx_collect_window__cw_chunks, short: hx_collect_window__cw_short, message: ""}
+    end
     to hx_default_view()
-        give back {uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no}
+        give back {uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, border: DEFAULT_BORDER}
     end
     to hx_view_from_state(state)
-        give back {uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze}
+        give back {uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, border: hx_state_border(state)}
     end
     to hx_view_is_default(view)
-        if view.uppercase is no and view.group_size is GROUP_SIZE and view.show_ascii is yes and view.squeeze is no then
+        if view.uppercase is no and view.group_size is GROUP_SIZE and view.show_ascii is yes and view.squeeze is no and hx_view_border(view) is DEFAULT_BORDER then
             give back yes
         end
         give back no
@@ -945,7 +1131,7 @@ module Hexyl
         end
         set hx_render_line_view__lv_text to hx_hex_offset_case(offset, hx_offset_field_width(length(data)), view.uppercase) + "  " + text.join(hx_render_line_view__lv_cells, " ")
         if view.show_ascii is yes then
-            set hx_render_line_view__lv_text to hx_render_line_view__lv_text + "  |" + text.join(hx_render_line_view__lv_ascii, "") + "|"
+            set hx_render_line_view__lv_text to hx_sidebar_text(hx_render_line_view__lv_text, hx_view_border(view), text.join(hx_render_line_view__lv_ascii, ""))
         end
         give back hx_render_line_view__lv_text
     end
@@ -997,7 +1183,7 @@ module Hexyl
         end
         set hx_column_header_view__cv_text to hx_fit("Offset", offset_width) + "  " + text.join(hx_column_header_view__cv_cells, " ")
         if view.show_ascii is yes then
-            set hx_column_header_view__cv_text to hx_column_header_view__cv_text + "  |" + hx_fit("ASCII", width) + "|"
+            set hx_column_header_view__cv_text to hx_sidebar_text(hx_column_header_view__cv_text, hx_view_border(view), hx_fit("ASCII", width))
         end
         give back hx_column_header_view__cv_text
     end
@@ -1063,10 +1249,10 @@ module Hexyl
     end
     // ---- Viewer state ----------------------------------------------------
     to hx_default_options()
-        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, stats: no, check_store: no, repair_store: no, prune_store: no, merge_store: nothing, hex_input: nothing, errors: []}
+        give back {path: nothing, offset: 0, length: nothing, width: DEFAULT_WIDTH, rows: DEFAULT_ROWS, color: "auto", json: no, interactive: no, help: no, version: no, search: nothing, search_hex: nothing, uppercase: no, group_size: GROUP_SIZE, show_ascii: yes, squeeze: no, border: DEFAULT_BORDER, chunk_size: DEFAULT_CHUNK_SIZE, store_file: nothing, bookmark: nothing, goto_bookmark: nothing, list_bookmarks: no, save_session: no, restore_session: no, reverse: no, output: nothing, stats: no, check_store: no, repair_store: no, prune_store: no, merge_store: nothing, hex_input: nothing, errors: []}
     end
     to hx_copy_state(state)
-        give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, store_file: state.store_file, store: state.store, store_digest: state.store_digest}
+        give back {path: state.path, data: state.data, size: state.size, offset: state.offset, width: state.width, rows: state.rows, use_color: state.use_color, color_mode: state.color_mode, limit: state.limit, message: state.message, running: state.running, show_help: state.show_help, search: state.search, search_hex: state.search_hex, search_kind: state.search_kind, search_length: state.search_length, search_match: state.search_match, uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, border: hx_state_border(state), chunk_size: state.chunk_size, store_file: state.store_file, store: state.store, store_digest: state.store_digest}
     end
     to hx_state_needle(state)
         if state.search_kind is "hex" then
@@ -1130,7 +1316,7 @@ module Hexyl
         if options.search_hex is not nothing then
             set hx_initial_state__is_kind to "hex"
         end
-        set hx_initial_state__is_state to {path: options.path, data: data, size: length(data), offset: hx_clamp_offset(options.offset, length(data)), width: options.width, rows: options.rows, use_color: hx_initial_state__is_use_color, color_mode: options.color, limit: options.length, message: "", running: yes, show_help: no, search: options.search, search_hex: options.search_hex, search_kind: hx_initial_state__is_kind, search_length: 0, search_match: nothing, uppercase: options.uppercase, group_size: options.group_size, show_ascii: options.show_ascii, squeeze: options.squeeze, store_file: options.store_file, store: hexyl_store.hs_default(), store_digest: ""}
+        set hx_initial_state__is_state to {path: options.path, data: data, size: length(data), offset: hx_clamp_offset(options.offset, length(data)), width: options.width, rows: options.rows, use_color: hx_initial_state__is_use_color, color_mode: options.color, limit: options.length, message: "", running: yes, show_help: no, search: options.search, search_hex: options.search_hex, search_kind: hx_initial_state__is_kind, search_length: 0, search_match: nothing, uppercase: options.uppercase, group_size: options.group_size, show_ascii: options.show_ascii, squeeze: options.squeeze, border: hx_state_border(options), chunk_size: hx_chunk_size(options.chunk_size), store_file: options.store_file, store: hexyl_store.hs_default(), store_digest: ""}
         if options.store_file is not nothing then
             set hx_initial_state__is_loaded to hexyl_store.hs_store_read(to_text(options.store_file))
             if hx_initial_state__is_loaded.ok is yes then
@@ -1402,6 +1588,14 @@ module Hexyl
         end
         set hx_load_file__lf_data to bytes.from_text(hx_load_file__lf_content)
         give back {ok: yes, path: path, data: hx_load_file__lf_data, size: length(hx_load_file__lf_data), message: ""}
+    end
+    to hx_load_window(path, offset, length_value, chunk_size)
+        set hx_load_window__lw_loaded to hx_load_file(path)
+        if hx_load_window__lw_loaded.ok is no then
+            give back {ok: no, path: path, data: [], offset: 0, size: 0, source_size: 0, chunks: 0, short: yes, message: hx_load_window__lw_loaded.message}
+        end
+        set hx_load_window__lw_window to hx_collect_window(hx_load_window__lw_loaded.data, offset, length_value, chunk_size)
+        give back {ok: hx_load_window__lw_window.ok, path: path, data: hx_load_window__lw_window.data, offset: hx_load_window__lw_window.offset, size: hx_load_window__lw_window.size, source_size: hx_load_window__lw_window.source_size, chunks: hx_load_window__lw_window.chunks, short: hx_load_window__lw_window.short, message: hx_load_window__lw_window.message}
     end
     to hx_load_hex_dump(path)
         set hx_load_hex_dump__lh_content to ""
@@ -1784,6 +1978,17 @@ module Hexyl
         else if hx_apply_command__ac_command is "no-squeeze" then
             set hx_apply_command__ac_state.squeeze to no
             set hx_apply_command__ac_state.message to "squeeze off"
+        else if hx_apply_command__ac_command is "border" then
+            set hx_apply_command__ac_border to hx_normalize_border(hx_apply_command__ac_value)
+            if hx_apply_command__ac_border is nothing then
+                set hx_apply_command__ac_state.message to "border must be ascii, unicode, or none"
+            else
+                set hx_apply_command__ac_state.border to hx_apply_command__ac_border
+                set hx_apply_command__ac_state.message to "border " + hx_apply_command__ac_border
+            end
+        else if hx_apply_command__ac_command is "no-border" then
+            set hx_apply_command__ac_state.border to "none"
+            set hx_apply_command__ac_state.message to "border none"
         else if hx_apply_command__ac_command is "bookmark" then
             if hx_apply_command__ac_value is nothing then
                 set hx_apply_command__ac_state.message to "bookmark needs a name"
@@ -1979,6 +2184,56 @@ module Hexyl
             else if hx_parse_args__pa_argument is "--no-squeeze" then
                 set hx_parse_args__pa_options.squeeze to no
                 set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+            else if hx_parse_args__pa_argument is "--border" or hx_parse_args__pa_argument is "--no-border" or text.starts_with(hx_parse_args__pa_argument, "--border=") then
+                set hx_parse_args__pa_border_text to nothing
+                if hx_parse_args__pa_argument is "--no-border" then
+                    set hx_parse_args__pa_border_text to "none"
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else if hx_parse_args__pa_argument is "--border" then
+                    if hx_parse_args__pa_index + 1 >= length(arguments) then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--border needs a value")
+                        set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                    else
+                        set hx_parse_args__pa_border_text to arguments[hx_parse_args__pa_index + 1]
+                        set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                    end
+                else
+                    set hx_parse_args__pa_border_text to text.slice(hx_parse_args__pa_argument, 9, length(hx_parse_args__pa_argument) - 9)
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                end
+                if hx_parse_args__pa_border_text is not nothing then
+                    set hx_parse_args__pa_border to hx_normalize_border(hx_parse_args__pa_border_text)
+                    if hx_parse_args__pa_border is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "invalid border style: " + hx_sanitize(to_text(hx_parse_args__pa_border_text)) + " (expected ascii, unicode, or none)")
+                    else
+                        set hx_parse_args__pa_options.border to hx_parse_args__pa_border
+                    end
+                end
+            else if hx_parse_args__pa_argument is "--chunk-size" or hx_parse_args__pa_argument is "--buffer-size" or text.starts_with(hx_parse_args__pa_argument, "--chunk-size=") or text.starts_with(hx_parse_args__pa_argument, "--buffer-size=") then
+                set hx_parse_args__pa_chunk_text to nothing
+                if hx_parse_args__pa_argument is "--chunk-size" or hx_parse_args__pa_argument is "--buffer-size" then
+                    if hx_parse_args__pa_index + 1 >= length(arguments) then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a value")
+                        set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                    else
+                        set hx_parse_args__pa_chunk_text to arguments[hx_parse_args__pa_index + 1]
+                        set hx_parse_args__pa_index to hx_parse_args__pa_index + 2
+                    end
+                else if text.starts_with(hx_parse_args__pa_argument, "--chunk-size=") then
+                    set hx_parse_args__pa_chunk_text to text.slice(hx_parse_args__pa_argument, 13, length(hx_parse_args__pa_argument) - 13)
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                else
+                    set hx_parse_args__pa_chunk_text to text.slice(hx_parse_args__pa_argument, 14, length(hx_parse_args__pa_argument) - 14)
+                    set hx_parse_args__pa_index to hx_parse_args__pa_index + 1
+                end
+                if hx_parse_args__pa_chunk_text is not nothing then
+                    set hx_parse_args__pa_chunk to hx_parse_bounded(hx_parse_args__pa_chunk_text, 1, MAX_CHUNK_SIZE)
+                    if hx_parse_args__pa_chunk is nothing then
+                        set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, "--chunk-size must be 1-" + to_text(MAX_CHUNK_SIZE))
+                    else
+                        set hx_parse_args__pa_options.chunk_size to hx_parse_args__pa_chunk
+                    end
+                end
             else if hx_parse_args__pa_argument is "--store" or hx_parse_args__pa_argument is "--bookmark-file" then
                 if hx_parse_args__pa_index + 1 >= length(arguments) then
                     set hx_parse_args__pa_errors to push(hx_parse_args__pa_errors, hx_parse_args__pa_argument + " needs a value")
@@ -2406,7 +2661,7 @@ module Hexyl
     end
     // ---- Help and entry point --------------------------------------------
     to hx_help_text()
-        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n      --columns N       alias for --width (--cols is also accepted)\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --lines N         alias for --rows (--height is also accepted)\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -u, --uppercase       render hex digits in uppercase\n      --lowercase       render hex digits in lowercase\n      --group-size N    group bytes in the hex panel, 0 disables grouping\n      --ascii           show the ASCII panel (default)\n      --no-ascii        hide the ASCII panel\n      --squeeze         collapse repeated rows into '*'\n      --no-squeeze      show every row\n      --store PATH      bookmark and session store file (default " + DEFAULT_STORE + ")\n      --bookmark NAME   save the current offset as NAME\n      --goto-bookmark N jump to a saved bookmark\n      --list-bookmarks  list saved bookmarks for FILE (--bookmarks is an alias)\n      --save-session    save the current view for FILE\n      --restore-session restore the saved view for FILE\n      --merge-store P   union bookmarks and sessions from another store P\n      --check-store     validate the bookmark store and report recovery (FILE optional)\n      --repair-store    recovery-check and rewrite a compacted bookmark store (FILE optional)\n      --prune-store     drop bookmarks and sessions whose files no longer exist\n      --from-hex PATH   decode a hex dump from PATH instead of raw bytes\n      --stats           print file and store statistics instead of a page (--json for JSON)\n      --reverse         dump all bytes as hex instead of a page\n  -O, --output PATH     write --reverse output to PATH instead of stdout\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  g +N, g -N            jump forward or backward from the current offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  uppercase, lowercase  toggle uppercase hex digits\n  group N               group the hex panel (0 disables)\n  ascii, no-ascii       toggle the ASCII panel\n  squeeze, no-squeeze   toggle collapsing repeated rows\n  bookmark NAME         save the current offset as NAME\n  bookmarks             list saved bookmarks\n  delete-bookmark NAME  forget a saved bookmark\n  goto-bookmark NAME    jump to a saved bookmark\n  save-session          save the current view\n  restore-session       restore the saved view\n  merge-store PATH      union bookmarks and sessions from another store\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - hex viewer with colored byte classes, an ASCII panel and offset navigation\n\nUsage:\n  rb run src/app-hexyl.rb [options] FILE\n  rb run src/app-hexyl.rb -i [options] FILE\n  rb run src/app-hexyl.rb - [options] < input\n\nOptions:\n  -o, --offset N        start at byte offset N (decimal, 0x hex, 0b binary, 0o octal)\n  -l, --length N        show at most N bytes from the offset\n  -w, --width N         bytes per line, 1-" + to_text(MAX_WIDTH) + " (default " + to_text(DEFAULT_WIDTH) + ")\n      --columns N       alias for --width (--cols is also accepted)\n  -r, --rows N          rows per page, 1-" + to_text(MAX_ROWS) + " (default " + to_text(DEFAULT_ROWS) + ")\n      --lines N         alias for --rows (--height is also accepted)\n  -s, --search TEXT     jump to the first occurrence of UTF-8 text\n      --find TEXT       alias for --search\n  -x, --search-hex HEX  jump to a byte pattern such as \"41 42\" or 0x4142\n      --find-hex HEX    alias for --search-hex\n      --color[=MODE]    color mode: auto, always, or never\n      --no-color        disable ANSI byte coloring (same as --color=never)\n      --plain           print plain text with no ANSI escapes\n  -i, --interactive     start the line-oriented viewer (each key needs Enter)\n      --json            print the visible page as JSON\n  -u, --uppercase       render hex digits in uppercase\n      --lowercase       render hex digits in lowercase\n      --group-size N    group bytes in the hex panel, 0 disables grouping\n      --ascii           show the ASCII panel (default)\n      --no-ascii        hide the ASCII panel\n      --squeeze         collapse repeated rows into '*'\n      --no-squeeze      show every row\n      --border STYLE    ASCII-panel frame: ascii, unicode, or none\n      --no-border       hide the ASCII-panel frame\n      --chunk-size N    byte-window chunk size, 1-" + to_text(MAX_CHUNK_SIZE) + " (default " + to_text(DEFAULT_CHUNK_SIZE) + ")\n      --store PATH      bookmark and session store file (default " + DEFAULT_STORE + ")\n      --bookmark NAME   save the current offset as NAME\n      --goto-bookmark N jump to a saved bookmark\n      --list-bookmarks  list saved bookmarks for FILE (--bookmarks is an alias)\n      --save-session    save the current view for FILE\n      --restore-session restore the saved view for FILE\n      --merge-store P   union bookmarks and sessions from another store P\n      --check-store     validate the bookmark store and report recovery (FILE optional)\n      --repair-store    recovery-check and rewrite a compacted bookmark store (FILE optional)\n      --prune-store     drop bookmarks and sessions whose files no longer exist\n      --from-hex PATH   decode a hex dump from PATH instead of raw bytes\n      --stats           print file and store statistics instead of a page (--json for JSON)\n      --reverse         dump all bytes as hex instead of a page\n  -O, --output PATH     write --reverse output to PATH instead of stdout\n  -h, --help            show this help\n  -V, --version         show the version\n\nKeys in interactive mode:\n  n/next, p/prev        page down or up\n  j/down, k/up          scroll one line\n  g/home, G/end         first or last page\n  g OFFSET, :OFFSET     jump to a decimal or 0x offset\n  g +N, g -N            jump forward or backward from the current offset\n  s/find TEXT           find the next text match (wraps at the end)\n  x/find-hex HEX        find the next hex byte pattern\n  S/find-prev           find the previous match; find-next repeats\n  width N, rows N       change the layout\n  color on|off|auto     toggle byte coloring\n  uppercase, lowercase  toggle uppercase hex digits\n  group N               group the hex panel (0 disables)\n  ascii, no-ascii       toggle the ASCII panel\n  squeeze, no-squeeze   toggle collapsing repeated rows\n  border STYLE          set the ASCII-panel frame (ascii, unicode, none)\n  no-border             hide the ASCII-panel frame\n  bookmark NAME         save the current offset as NAME\n  bookmarks             list saved bookmarks\n  delete-bookmark NAME  forget a saved bookmark\n  goto-bookmark NAME    jump to a saved bookmark\n  save-session          save the current view\n  restore-session       restore the saved view\n  merge-store PATH      union bookmarks and sessions from another store\n  reload, refresh       re-read the file or refresh the status\n  h/help/?, q/quit      toggle help or quit (a blank line also quits)\n\nByte classes: NUL red, control yellow, whitespace blue, printable green,\nhigh bytes magenta. Without a tty-detection API --color=auto renders plain\ntext; pass --color or --color=always to force ANSI colors. Redblue reads text\nas UTF-8, so files that are not valid UTF-8 are rejected with an error.\nSee docs/ledger/app-hexyl.md for the tracked core limitations."
     end
     to hx_run_tui(state)
         while state.running is yes

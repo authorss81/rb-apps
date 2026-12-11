@@ -51,6 +51,10 @@ rb run src/app-hexyl.rb -i FILE
 rb run src/app-hexyl.rb --search "needle" FILE
 rb run src/app-hexyl.rb --search-hex "41 42" FILE
 
+# Change the ASCII-panel border frame
+rb run src/app-hexyl.rb --border unicode FILE
+rb run src/app-hexyl.rb --border none FILE
+
 # Machine-readable visible page
 rb run src/app-hexyl.rb --json FILE
 
@@ -92,6 +96,8 @@ cat FILE | rb run src/app-hexyl.rb -
 | `--group-size N` | Group bytes in the hex panel, 0-64; `0` disables grouping. `--group` is an alias. |
 | `--ascii`, `--no-ascii` | Show or hide the ASCII panel (`--hex-only` is an alias). |
 | `--squeeze`, `--no-squeeze` | Collapse repeated rows into `*`, or show every row. |
+| `--border STYLE` | ASCII-panel frame: `ascii` (default), `unicode`, or `none`. `--border=STYLE` works too; `--no-border` means `none`. |
+| `--chunk-size N` | Byte-window chunk size, 1-1048576 (default 4096). `--buffer-size` is an alias. The CLI still reads the whole UTF-8 file first; chunk helpers bound in-memory window copies. |
 | `--store PATH` | Bookmark and session store file (default `.hexyl-bookmarks.json`). `--bookmark-file` is an alias. |
 | `--bookmark NAME` | Save the current offset as `NAME`. |
 | `--goto-bookmark NAME` | Jump to a saved bookmark. |
@@ -139,6 +145,7 @@ only. A blank line, `q`, `quit`, or EOF exits.
 | `group N` | Group the hex panel; `0` disables grouping. |
 | `ascii`, `no-ascii` | Toggle the ASCII panel. |
 | `squeeze`, `no-squeeze` | Toggle collapsing repeated rows. |
+| `border STYLE`, `no-border` | Set the ASCII-panel frame to `ascii`, `unicode`, or `none`. |
 | `bookmark NAME` | Save the current offset as `NAME`. |
 | `bookmarks` | List saved bookmarks for the file. |
 | `delete-bookmark NAME` | Forget a saved bookmark. |

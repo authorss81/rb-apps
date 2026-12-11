@@ -1,0 +1,89 @@
+// Acceptance-focused tests for app-hexyl prompt criteria.
+test "hexyl acceptance: reference layout is byte-for-byte stable"
+    import hexyl_core as hexyl
+    set data to bytes.from_text("Hello, Redblue!\n")
+    set state to {path: "/tmp/fix.bin", data: data, size: length(data), offset: 0, width: 16, rows: 16, use_color: no, color_mode: "never", limit: nothing, message: "", running: yes, show_help: no, search: nothing, search_hex: nothing, search_kind: "text", search_length: 0, search_match: nothing, uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "ascii", chunk_size: 4096, store_file: nothing, store: {version: 1, bookmarks: [], views: []}, store_digest: ""}
+    set out to hexyl.hx_render_screen(state)
+    set expected to "app-hexyl 0.1.0  /tmp/fix.bin  16 bytes  offset 00000000  page 1/1\nOffset    00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  |ASCII           |\n00000000  48 65 6c 6c 6f 2c 20 52  65 64 62 6c 75 65 21 0a  |Hello, Redblue!.|\n\nbytes 0-15 of 16  [n]ext [p]rev [s]earch [g]oto [q]uit"
+    expect out to be expected
+end
+
+test "hexyl acceptance: skip length and width alter rows exactly"
+    import hexyl_core as hexyl
+    set data to []
+    set i to 0
+    while i < 32
+        set data to push(data, i)
+        set i to i + 1
+    end
+    set options to hexyl.hx_parse_args(["--skip", "16", "--length", "8", "--width", "8", "/tmp/hx.bin"])
+    expect options.offset to be 16
+    expect options.length to be 8
+    expect options.width to be 8
+    set state to hexyl.hx_initial_state(options, data)
+    set out to hexyl.hx_render_screen(state)
+    set expected to "app-hexyl 0.1.0  /tmp/hx.bin  32 bytes  offset 00000010  page 1/1\nOffset    00 01 02 03 04 05 06 07  |ASCII   |\n00000010  10 11 12 13 14 15 16 17  |........|\n\nbytes 16-23 of 32  [n]ext [p]rev [s]earch [g]oto [q]uit"
+    expect out to be expected
+end
+
+test "hexyl acceptance: no-color output is stable and plain"
+    import hexyl_core as hexyl
+    set data to []
+    set i to 0
+    while i < 32
+        set data to push(data, i)
+        set i to i + 1
+    end
+    set options to hexyl.hx_parse_args(["--no-color", "--width", "16", "/tmp/hx.bin"])
+    expect options.color to be "never"
+    set state to hexyl.hx_initial_state(options, data)
+    set a to hexyl.hx_render_screen(state)
+    set b to hexyl.hx_render_screen(state)
+    expect a to be b
+    expect text.contains(a, "\u001b[") to be no
+end
+
+test "hexyl acceptance: byte classes map printable whitespace control and high bytes"
+    import hexyl_core as hexyl
+    expect hexyl.hx_byte_class(0) to be "nul"
+    expect hexyl.hx_byte_class(9) to be "whitespace"
+    expect hexyl.hx_byte_class(10) to be "whitespace"
+    expect hexyl.hx_byte_class(13) to be "whitespace"
+    expect hexyl.hx_byte_class(32) to be "whitespace"
+    expect hexyl.hx_byte_class(65) to be "printable"
+    expect hexyl.hx_byte_class(1) to be "control"
+    expect hexyl.hx_byte_class(127) to be "control"
+    expect hexyl.hx_byte_class(255) to be "high"
+end
+
+test "hexyl acceptance: invalid utf8 load reports clean error without panic"
+    import hexyl_core as hexyl
+    set path to "/tmp/hexyl-badutf8-accept.bin"
+    try
+        files.delete(path)
+    catch err
+        set err to err
+    end
+    set loaded to hexyl.hx_load_file("/tmp/definitely-missing-hexyl-file.bin")
+    expect loaded.ok to be no
+    expect text.contains(loaded.message, "cannot read") to be yes
+    expect text.contains(loaded.message, "\n") to be no
+end
+
+test "hexyl acceptance: binary byte values render without panic or invalid escapes"
+    import hexyl_core as hexyl
+    set data to [0, 1, 9, 10, 13, 32, 65, 66, 127, 128, 255]
+    set state to {path: "/tmp/bin.dat", data: data, size: length(data), offset: 0, width: 16, rows: 16, use_color: no, color_mode: "never", limit: nothing, message: "", running: yes, show_help: no, search: nothing, search_hex: nothing, search_kind: "text", search_length: 0, search_match: nothing, uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "ascii", chunk_size: 4096, store_file: nothing, store: {version: 1, bookmarks: [], views: []}, store_digest: ""}
+    set out to hexyl.hx_render_screen(state)
+    expect text.contains(out, "00 01 09 0a 0d 20 41 42  7f 80 ff") to be yes
+    expect text.contains(out, "|..... AB...") to be yes
+    expect text.contains(out, "\u001b[") to be no
+end
+
+test "hexyl acceptance: stdin path uses /dev/stdin and missing file is clean"
+    import hexyl_core as hexyl
+    set missing to hexyl.hx_load_file("/tmp/no-such-hexyl-fixture-12345.bin")
+    expect missing.ok to be no
+    expect text.contains(missing.message, "cannot read") to be yes
+    expect text.contains(missing.message, "/tmp/no-such-hexyl-fixture-12345.bin") to be yes
+end

@@ -1015,3 +1015,120 @@ test "hexyl render: offsets grow past eight digits and navigation clamps"
     expect hx.hx_next_page_offset(0, 10, 2, 2) to be 4
     expect hx.hx_prev_page_offset(4, 10, 2, 2) to be 0
 end
+// ---- border styles and chunked windows ------------------------------------
+test "hexyl border: ascii stays the default and unicode and none render cleanly"
+    import hexyl_core as hx
+    set data to [65, 66, 67, 68]
+    set ascii_view to {uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "ascii"}
+    set unicode_view to {uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "unicode"}
+    set none_view to {uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "none"}
+    set plain_line to hx.hx_render_line_view(data, 0, 4, no, 4, nothing, 0, ascii_view)
+    expect text.contains(plain_line, "|ABCD|") to be yes
+    expect hx.hx_view_border(ascii_view) to be "ascii"
+    expect hx.hx_view_border({uppercase: no}) to be "ascii"
+    set unicode_line to hx.hx_render_line_view(data, 0, 4, no, 4, nothing, 0, unicode_view)
+    set mark to bytes.text([226, 148, 130])
+    expect text.contains(unicode_line, mark + "ABCD" + mark) to be yes
+    set none_line to hx.hx_render_line_view(data, 0, 4, no, 4, nothing, 0, none_view)
+    expect text.contains(none_line, "|") to be no
+    expect text.contains(none_line, "ABCD") to be yes
+    set unicode_header to hx.hx_column_header_view(4, 8, unicode_view)
+    expect text.contains(unicode_header, mark + "ASCI" + mark) to be yes
+    set none_header to hx.hx_column_header_view(4, 8, none_view)
+    expect text.contains(none_header, "|") to be no
+end
+test "hexyl border: parser accepts styles aliases and rejects bad values"
+    import hexyl_core as hx
+    expect hx.hx_parse_args(["--border", "unicode", "file.bin"]).border to be "unicode"
+    expect hx.hx_parse_args(["--border=none", "file.bin"]).border to be "none"
+    expect hx.hx_parse_args(["--no-border", "file.bin"]).border to be "none"
+    expect hx.hx_normalize_border("BOX") to be "unicode"
+    expect hx.hx_normalize_border("off") to be "none"
+    expect hx.hx_normalize_border("bogus") to be nothing
+    set rejected to hx.hx_parse_args(["--border", "bogus", "file.bin"])
+    expect length(rejected.errors) to be 1
+    expect text.contains(rejected.errors[0], "invalid border style") to be yes
+    set interactive to hx.hx_initial_state(hx.hx_default_options(), [65])
+    set changed to hx.hx_apply_command(interactive, "border unicode")
+    expect changed.state.border to be "unicode"
+    expect text.contains(changed.state.message, "border unicode") to be yes
+    set cleared to hx.hx_apply_command(changed.state, "no-border")
+    expect cleared.state.border to be "none"
+end
+test "hexyl chunk: chunk sizing clamps and short reads keep byte order"
+    import hexyl_core as hx
+    expect hx.hx_chunk_size(nothing) to be 4096
+    expect hx.hx_chunk_size(0) to be 4096
+    expect hx.hx_chunk_size(2) to be 2
+    expect hx.hx_chunk_size(1048577) to be 1048576
+    set data to [10, 11, 12, 13, 14]
+    set chunks to hx.hx_chunk_data(data, 2)
+    expect length(chunks) to be 3
+    expect chunks[0].offset to be 0
+    expect chunks[0].size to be 2
+    expect chunks[0].data[0] to be 10
+    expect chunks[1].offset to be 2
+    expect chunks[2].offset to be 4
+    expect chunks[2].size to be 1
+    expect chunks[2].short to be yes
+    expect chunks[2].eof to be yes
+    set middle to hx.hx_read_chunk(data, 1, 2)
+    expect middle.ok to be yes
+    expect middle.data[0] to be 12
+    expect middle.data[1] to be 13
+    expect hx.hx_read_chunk(data, -1, 2).ok to be no
+    expect hx.hx_read_chunk(nothing, 0, 2).ok to be no
+    expect length(hx.hx_read_chunk(data, 20, 2).data) to be 0
+end
+test "hexyl chunk: windows cross chunk boundaries and stop at the file end"
+    import hexyl_core as hx
+    set data to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    set window to hx.hx_collect_window(data, 1, 4, 4)
+    expect window.ok to be yes
+    expect window.offset to be 1
+    expect window.size to be 4
+    expect window.chunks to be 2
+    expect window.data[0] to be 1
+    expect window.data[3] to be 4
+    expect window.source_size to be 10
+    set long_tail to hx.hx_collect_window(data, 7, 20, 4)
+    expect long_tail.size to be 3
+    expect long_tail.data[2] to be 9
+    set empty_window to hx.hx_collect_window(data, 99, 5, 4)
+    expect empty_window.size to be 0
+    expect empty_window.ok to be yes
+    set zero_window to hx.hx_collect_window(data, 4, 0, 4)
+    expect zero_window.size to be 0
+end
+test "hexyl chunk: load_window reads a bounded slice and reports missing paths"
+    import hexyl_core as hx
+    set path to "/tmp/app-hexyl-window-input.txt"
+    files.write(path, "abcdefghi")
+    set loaded to hx.hx_load_window(path, 2, 4, 3)
+    expect loaded.ok to be yes
+    expect loaded.size to be 4
+    expect loaded.source_size to be 9
+    expect loaded.data[0] to be 99
+    expect loaded.data[3] to be 102
+    set missing to hx.hx_load_window("/tmp/app-hexyl-window-missing.txt", 0, 2, 2)
+    expect missing.ok to be no
+    expect text.contains(missing.message, "cannot read") to be yes
+    files.delete(path)
+end
+test "hexyl binary: non-text bytes render deterministically without escapes"
+    import hexyl_core as hx
+    set data to [255, 128, 127, 0, 10, 65]
+    set view to {uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "ascii"}
+    set first to hx.hx_render_line_view(data, 0, 6, no, 6, nothing, 0, view)
+    set second to hx.hx_render_line_view(data, 0, 6, no, 6, nothing, 0, view)
+    expect first to be second
+    expect text.contains(first, "ff 80 7f 00 0a 41") to be yes
+    expect text.contains(first, "|.....A|") to be yes
+    expect text.contains(first, bytes.text([27])) to be no
+    set classes to hx.hx_byte_class_counts(data)
+    expect classes.high to be 2
+    expect classes.control to be 1
+    expect classes.nul to be 1
+    expect classes.whitespace to be 1
+    expect classes.printable to be 1
+end

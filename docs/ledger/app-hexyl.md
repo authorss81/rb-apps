@@ -63,6 +63,18 @@ destination untouched, duplicate bookmark/view compaction keeping the newest
 entry, directory-shaped store paths failing cleanly, and compact dumps feeding
 search and statistics.
 
+A border-and-window pass added selectable ASCII-panel borders
+(`--border ascii|unicode|none`, `--no-border`, and the interactive `border` /
+`no-border` commands) while keeping `ascii` as the byte-for-byte default, plus
+bounded chunk/window helpers (`--chunk-size`/`--buffer-size`,
+`hx_chunk_data`, `hx_read_chunk`, `hx_collect_window`, `hx_load_window`) that
+handle short final chunks and windows that cross chunk boundaries. These
+helpers operate on data already loaded in memory; they do not provide disk
+streaming, which remains covered by HEXYL-004. Tests cover border rendering and
+parsing, interactive border changes, chunk sizing and short reads, windows at
+boundaries and past EOF, bounded file windows, and deterministic rendering of
+high/control/NUL bytes through the hex-dump path without raw escapes.
+
 These additions did not require new core features beyond HEXYL-006 to HEXYL-008:
 the hex formatter, byte classifier, ANSI styling, ASCII panel, offset/page
 navigation, text and hex-pattern search with forward/backward wrapping, relative
