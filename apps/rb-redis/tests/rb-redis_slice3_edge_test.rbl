@@ -1,0 +1,133 @@
+test "slice3 edge: SETEX and PSETEX set and replace absolute expirations"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set setex to RbRedis.execute_text(server, 1, "SETEX short 20 value\r\n")
+    expect setex.response to be "+OK\r\n"
+    set server to setex.server
+    expect RbRedis.store_get(server.store, "short").value to be "value"
+    expect RbRedis.execute_text(server, 1, "TTL short\r\n").response to be ":20\r\n"
+    set psetex to RbRedis.execute_text(server, 1, "PSETEX millis 2500 precise\r\n")
+    expect psetex.response to be "+OK\r\n"
+    set server to psetex.server
+    expect RbRedis.execute_text(server, 1, "PTTL millis\r\n").response to be ":2500\r\n"
+    set replaced to RbRedis.execute_text(server, 1, "SET plain value EX 100\r\nSETEX plain 15 next\r\n")
+    expect replaced.response to be "+OK\r\n+OK\r\n"
+    set server to replaced.server
+    expect RbRedis.store_get(server.store, "plain").value to be "next"
+    expect RbRedis.execute_text(server, 1, "TTL plain\r\n").response to be ":15\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "SETEX bad 0 value\r\n").response, "invalid expire time") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SETEX bad nope value\r\n").response, "invalid expire time") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "PSETEX bad 0 value\r\n").response, "invalid expire time") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "SETEX bad 5\r\n").response, "wrong number of arguments") to be yes
+    expect RbRedis.store_get(server.store, "bad").found to be no
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS SETEX k 5 v\r\n").response to be "*1\r\n$1\r\nk\r\n"
+    expect contains(RbRedis.execute_text(server, 1, "COMMAND INFO SETEX PSETEX\r\n").response, "setex") to be yes
+    expect contains(RbRedis.execute_text(server, 1, "COMMAND INFO SETEX PSETEX\r\n").response, "psetex") to be yes
+end
+test "slice3 edge: automatic AOF rewrites relative expirations to absolute deadlines"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_absolute.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET k v EX 30\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET p v\r\nPEXPIRE p 60000\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SETEX s 50 value\r\nPSETEX ps 50000 value\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET g value\r\nGETEX g EX 40\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET e value\r\nEXPIRE e 40\r\n").server
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 9
+    expect verified.truncated to be no
+    expect verified.invalid to be no
+    set durable_text to files.read(path)
+    expect contains(durable_text, "EXAT") to be yes
+    expect contains(durable_text, "PXAT") to be yes
+    expect contains(durable_text, "PEXPIREAT") to be yes
+    expect contains(durable_text, "EXPIREAT") to be yes
+    set future to RbRedis.new_server(0)
+    set future.clock to 10
+    set replayed to RbRedis.aof_replay(future, path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 9
+    expect replayed.recovered to be no
+    expect RbRedis.execute_text(replayed.server, 1, "TTL k\r\n").response to be ":20\r\n"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL p\r\n").response to be ":50\r\n"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL s\r\n").response to be ":40\r\n"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL ps\r\n").response to be ":40\r\n"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL g\r\n").response to be ":30\r\n"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL e\r\n").response to be ":30\r\n"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3 edge: absolute AOF deadlines expire after a delayed restart"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_delayed.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SETEX transient 5 value\r\nSETEX lasting 500 value\r\n").server
+    set delayed to RbRedis.new_server(0)
+    set delayed.clock to 12
+    set replayed to RbRedis.aof_replay(delayed, path)
+    expect replayed.ok to be yes
+    expect RbRedis.store_get(replayed.server.store, "transient").found to be no
+    expect RbRedis.execute_text(replayed.server, 1, "TTL transient\r\n").response to be ":-2\r\n"
+    expect RbRedis.store_get(replayed.server.store, "lasting").value to be "value"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL lasting\r\n").response to be ":488\r\n"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3 edge: SETEX writes survive DEL RENAME and COPY durability"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_setex_mix.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SETEX original 100 keep\r\n").server
+    set server to RbRedis.execute_text(server, 1, "COPY original cloned\r\n").server
+    set server to RbRedis.execute_text(server, 1, "RENAME cloned moved\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SETEX doomed 100 gone\r\nDEL doomed\r\n").server
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 5
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 5
+    expect RbRedis.store_get(replayed.server.store, "original").value to be "keep"
+    expect RbRedis.store_get(replayed.server.store, "cloned").found to be no
+    expect RbRedis.store_get(replayed.server.store, "moved").value to be "keep"
+    expect RbRedis.store_get(replayed.server.store, "doomed").found to be no
+    expect RbRedis.execute_text(replayed.server, 1, "TTL original\r\n").response to be ":100\r\n"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL moved\r\n").response to be ":100\r\n"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

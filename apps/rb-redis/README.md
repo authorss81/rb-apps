@@ -33,9 +33,9 @@ timing-dependent sleeps.
   pending-accept descriptors, mirroring what `select`/`poll` would expose.
 - Fair service loop with per-client command budgets and partial output writes,
   so a busy client cannot starve its peers or hold an unbounded write buffer.
-- String commands: `SET`, `GET`, `GETSET`, `GETDEL`, `SETNX`, `APPEND`,
-  `STRLEN`, `MGET`, `MSET`, `DEL`, `EXISTS`, `TYPE`, `KEYS`, `DBSIZE`, and
-  `FLUSHDB`.
+- String commands: `SET`, `SETEX`, `PSETEX`, `GET`, `GETSET`, `GETDEL`,
+  `SETNX`, `APPEND`, `STRLEN`, `MGET`, `MSET`, `DEL`, `EXISTS`, `TYPE`,
+  `KEYS`, `DBSIZE`, and `FLUSHDB`.
 - Counter commands: `INCR`, `DECR`, `INCRBY`, and `DECRBY`, including integer
   validation errors.
 - Connection commands: `PING`, `ECHO`, `CLIENT ID`, `CLIENT GETNAME`,
@@ -51,7 +51,9 @@ timing-dependent sleeps.
   from the current keyspace.
 - Automatic append-only mode (`CONFIG SET appendonly yes`) logs every
   successful write command, including writes committed by `EXEC`, while
-  skipping reads, failed writes, and aborted transactions.
+  skipping reads, failed writes, and aborted transactions. Relative expiry
+  arguments are rewritten to absolute `EXAT`/`PXAT`/`EXPIREAT`/`PEXPIREAT`
+  deadlines before logging, so a delayed restart cannot extend TTLs.
 - AOF verification and repair (`aof_verify`, `aof_repair`) detect truncated or
   corrupt frames, preserve the original file as `FILE.bak`, and retain the
   valid prefix for recovery.
@@ -93,6 +95,9 @@ apps/rb-redis/
   tests/rb-redis_slice3_hardening_test.rbl
                                automatic AOF, verify/repair, CONFIG,
                                CLIENT SETINFO, COMMAND GETKEYS, and CLI modes
+  tests/rb-redis_slice3_edge_test.rbl
+                               SETEX/PSETEX, absolute AOF deadlines, delayed
+                               restart expiry, and mixed durable writes
 ```
 
 ## Run
@@ -251,6 +256,7 @@ Important functions:
 | `aof_verify(path)` | report frame count, valid byte prefix, truncation, and corruption |
 | `aof_repair(path)` | keep the valid prefix and preserve the original as `PATH.bak` |
 | `aof_log_command(server, command)` | append a successful write when automatic AOF is enabled |
+| `aof_normalize_write(clock, command)` | rewrite relative expiry options to absolute deadlines before logging |
 | `command_is_write(name)` | whether a command mutates the keyspace |
 | `config_get(server, name)` / `config_set(server, name, value)` | read and validate runtime configuration |
 | `command_keys(command)` | key arguments for `COMMAND GETKEYS` |
@@ -369,6 +375,10 @@ verification, live `CONFIG GET/SET/RESETSTAT` coverage that preserves durable
 settings across a stats reset, `COMMAND GETKEYS`, `CLIENT SETINFO` metadata
 validation, and the `--appendonly`, `--print-config`, `--verify-aof`,
 `--repair-aof`, and `--verify-snapshot` CLI modes.
+
+Slice 3 edge coverage adds `SETEX`/`PSETEX`, absolute-deadline rewriting for
+relative expiry writes, delayed-restart expiry behavior, and mixed
+`SETEX`/`COPY`/`RENAME`/`DEL` AOF replay.
 
 ## Core limitations
 

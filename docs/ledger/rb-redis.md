@@ -9,3 +9,4 @@
 ## Notes
 - No other core blockers found during Slice 2 hardening pass.
 - Multibyte RESP bulk cursor advancement was hardened in app code (byte-size vs char-index handling) with regression tests.
+- Slice 3 edge hardening added `SETEX`/`PSETEX`, absolute-deadline AOF rewriting for relative expiry writes, delayed-restart expiry tests, and mixed durable `COPY`/`RENAME`/`DEL` replay coverage. No new core blockers.

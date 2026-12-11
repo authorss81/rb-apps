@@ -523,7 +523,7 @@ module RbRedis
         give back enc_output
     end
     to command_specs()
-        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "flushall", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "config", arity: -2, flags: ["admin", "loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "getex", arity: -2, flags: ["write", "fast"]}, {name: "rename", arity: 3, flags: ["write"]}, {name: "renamenx", arity: 3, flags: ["write", "fast"]}, {name: "copy", arity: -3, flags: ["write"]}, {name: "touch", arity: -2, flags: ["readonly", "fast"]}, {name: "unlink", arity: -2, flags: ["write"]}, {name: "randomkey", arity: 1, flags: ["readonly", "fast"]}, {name: "scan", arity: -2, flags: ["readonly"]}, {name: "getrange", arity: 4, flags: ["readonly"]}, {name: "setrange", arity: 4, flags: ["write", "denyoom"]}, {name: "substr", arity: 4, flags: ["readonly"]}, {name: "expire", arity: -3, flags: ["write", "fast"]}, {name: "pexpire", arity: -3, flags: ["write", "fast"]}, {name: "expireat", arity: -3, flags: ["write", "fast"]}, {name: "pexpireat", arity: -3, flags: ["write", "fast"]}, {name: "ttl", arity: 2, flags: ["readonly", "fast"]}, {name: "pttl", arity: 2, flags: ["readonly", "fast"]}, {name: "persist", arity: 2, flags: ["write", "fast"]}, {name: "expiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "pexpiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
+        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "setex", arity: 4, flags: ["write", "denyoom"]}, {name: "psetex", arity: 4, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "flushall", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "config", arity: -2, flags: ["admin", "loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "getex", arity: -2, flags: ["write", "fast"]}, {name: "rename", arity: 3, flags: ["write"]}, {name: "renamenx", arity: 3, flags: ["write", "fast"]}, {name: "copy", arity: -3, flags: ["write"]}, {name: "touch", arity: -2, flags: ["readonly", "fast"]}, {name: "unlink", arity: -2, flags: ["write"]}, {name: "randomkey", arity: 1, flags: ["readonly", "fast"]}, {name: "scan", arity: -2, flags: ["readonly"]}, {name: "getrange", arity: 4, flags: ["readonly"]}, {name: "setrange", arity: 4, flags: ["write", "denyoom"]}, {name: "substr", arity: 4, flags: ["readonly"]}, {name: "expire", arity: -3, flags: ["write", "fast"]}, {name: "pexpire", arity: -3, flags: ["write", "fast"]}, {name: "expireat", arity: -3, flags: ["write", "fast"]}, {name: "pexpireat", arity: -3, flags: ["write", "fast"]}, {name: "ttl", arity: 2, flags: ["readonly", "fast"]}, {name: "pttl", arity: 2, flags: ["readonly", "fast"]}, {name: "persist", arity: 2, flags: ["write", "fast"]}, {name: "expiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "pexpiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
     end
     to command_spec_find(csf_name)
         set csf_lower to lowercase(csf_name)
@@ -573,7 +573,7 @@ module RbRedis
             end
             give back [arg_text(ck_command[1]), arg_text(ck_command[2])]
         end
-        if ck_name is "GET" or ck_name is "SET" or ck_name is "GETSET" or ck_name is "GETDEL" or ck_name is "SETNX" or ck_name is "INCR" or ck_name is "DECR" or ck_name is "INCRBY" or ck_name is "DECRBY" or ck_name is "APPEND" or ck_name is "STRLEN" or ck_name is "TYPE" or ck_name is "GETEX" or ck_name is "GETRANGE" or ck_name is "SUBSTR" or ck_name is "SETRANGE" or ck_name is "EXPIRE" or ck_name is "PEXPIRE" or ck_name is "EXPIREAT" or ck_name is "PEXPIREAT" or ck_name is "TTL" or ck_name is "PTTL" or ck_name is "PERSIST" or ck_name is "EXPIRETIME" or ck_name is "PEXPIRETIME" then
+        if ck_name is "GET" or ck_name is "SET" or ck_name is "SETEX" or ck_name is "PSETEX" or ck_name is "GETSET" or ck_name is "GETDEL" or ck_name is "SETNX" or ck_name is "INCR" or ck_name is "DECR" or ck_name is "INCRBY" or ck_name is "DECRBY" or ck_name is "APPEND" or ck_name is "STRLEN" or ck_name is "TYPE" or ck_name is "GETEX" or ck_name is "GETRANGE" or ck_name is "SUBSTR" or ck_name is "SETRANGE" or ck_name is "EXPIRE" or ck_name is "PEXPIRE" or ck_name is "EXPIREAT" or ck_name is "PEXPIREAT" or ck_name is "TTL" or ck_name is "PTTL" or ck_name is "PERSIST" or ck_name is "EXPIRETIME" or ck_name is "PEXPIRETIME" then
             if length(ck_command) < 2 then
                 give back []
             end
@@ -1910,6 +1910,90 @@ module RbRedis
         set aof_server to bump_stat(aof_server, "aof_appends", aof_count)
         give back {ok: yes, server: aof_server, path: aof_path, commands: aof_count, bytes: byte_length(aof_content), message: ""}
     end
+    to aof_rewrite_expiry_options(aro_command, aro_start, aro_now)
+        set aro_out to []
+        if not is_list(aro_command) then
+            give back aro_out
+        end
+        set aro_i to 0
+        while aro_i < length(aro_command)
+            set aro_arg to aro_command[aro_i]
+            set aro_opt to uppercase(arg_text(aro_arg))
+            if aro_i >= aro_start and (aro_opt is "EX" or aro_opt is "PX" or aro_opt is "EXAT" or aro_opt is "PXAT") then
+                if aro_i + 1 < length(aro_command) then
+                    set aro_number to parse_int(arg_text(aro_command[aro_i + 1]))
+                    if aro_number is not nothing then
+                        if aro_opt is "EX" then
+                            set aro_out to push(aro_out, "EXAT")
+                            set aro_out to push(aro_out, to_text(floor(aro_now + aro_number)))
+                            set aro_i to aro_i + 2
+                            skip
+                        end
+                        if aro_opt is "PX" then
+                            set aro_out to push(aro_out, "PXAT")
+                            set aro_out to push(aro_out, to_text(floor(aro_now * 1000 + aro_number)))
+                            set aro_i to aro_i + 2
+                            skip
+                        end
+                    end
+                end
+            end
+            set aro_out to push(aro_out, aro_arg)
+            set aro_i to aro_i + 1
+        end
+        give back aro_out
+    end
+    to aof_normalize_write(anw_now, anw_command)
+        if not is_list(anw_command) or length(anw_command) is 0 then
+            give back anw_command
+        end
+        set anw_name to uppercase(arg_text(anw_command[0]))
+        if anw_name is "SETEX" or anw_name is "PSETEX" then
+            if length(anw_command) is not 4 then
+                give back anw_command
+            end
+            set anw_expire to parse_int(arg_text(anw_command[2]))
+            if anw_expire is nothing then
+                give back anw_command
+            end
+            if anw_expire <= 0 then
+                give back anw_command
+            end
+            if anw_name is "SETEX" then
+                give back ["SET", anw_command[1], anw_command[3], "EXAT", to_text(floor(anw_now + anw_expire))]
+            end
+            give back ["SET", anw_command[1], anw_command[3], "PXAT", to_text(floor(anw_now * 1000 + anw_expire))]
+        end
+        if anw_name is "EXPIRE" or anw_name is "PEXPIRE" then
+            if length(anw_command) < 3 then
+                give back anw_command
+            end
+            set anw_expire to parse_int(arg_text(anw_command[2]))
+            if anw_expire is nothing then
+                give back anw_command
+            end
+            set anw_at to floor(anw_now + anw_expire)
+            set anw_header to "EXPIREAT"
+            if anw_name is "PEXPIRE" then
+                set anw_at to floor(anw_now * 1000 + anw_expire)
+                set anw_header to "PEXPIREAT"
+            end
+            set anw_out to [anw_header, anw_command[1], to_text(anw_at)]
+            set anw_i to 3
+            while anw_i < length(anw_command)
+                set anw_out to push(anw_out, anw_command[anw_i])
+                set anw_i to anw_i + 1
+            end
+            give back anw_out
+        end
+        if anw_name is "SET" then
+            give back aof_rewrite_expiry_options(anw_command, 3, anw_now)
+        end
+        if anw_name is "GETEX" then
+            give back aof_rewrite_expiry_options(anw_command, 2, anw_now)
+        end
+        give back anw_command
+    end
     to command_is_write(cmd_name)
         set ciw_spec to command_spec_find(arg_text(cmd_name))
         if ciw_spec is nothing then
@@ -1953,7 +2037,8 @@ module RbRedis
             set log_server to bump_stat(log_server, "errors", 1)
             give back {ok: no, server: log_server, appended: 0, message: "append-only file path is not configured"}
         end
-        set log_result to aof_append(log_server.aof_path, log_command)
+        set log_durable to aof_normalize_write(log_server.clock, log_command)
+        set log_result to aof_append(log_server.aof_path, log_durable)
         if log_result.ok is no then
             set log_server to bump_stat(log_server, "errors", 1)
             give back {ok: no, server: log_server, appended: 0, message: log_result.message}
@@ -2290,6 +2375,26 @@ module RbRedis
                 end
                 give back {server: exc_server, response: encode_bulk(exc_set_old), close: no}
             end
+            give back {server: exc_server, response: encode_simple("OK"), close: no}
+        end
+        if exc_name is "SETEX" or exc_name is "PSETEX" then
+            if length(exc_command) is not 4 then
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_setex_seconds to parse_int(arg_text(exc_command[2]))
+            if exc_setex_seconds is nothing then
+                give back {server: exc_server, response: encode_error("invalid expire time in '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            if exc_setex_seconds <= 0 then
+                give back {server: exc_server, response: encode_error("invalid expire time in '" + lowercase(exc_name) + "' command"), close: no}
+            end
+            set exc_setex_key to arg_text(exc_command[1])
+            set exc_setex_at to now_millis(exc_server) + exc_setex_seconds
+            if exc_name is "SETEX" then
+                set exc_setex_at to now_millis(exc_server) + exc_setex_seconds * 1000
+            end
+            set exc_server to store_write(exc_server, exc_setex_key, arg_text(exc_command[3]))
+            set exc_server to expire_set(exc_server, exc_setex_key, exc_setex_at)
             give back {server: exc_server, response: encode_simple("OK"), close: no}
         end
         if exc_name is "GET" then
