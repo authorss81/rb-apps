@@ -1,0 +1,4 @@
+[package]
+name = "app-dog"
+version = "0.1.0"
+description = "DNS lookup CLI with colored record tables, JSON output, retries and protocol selection"

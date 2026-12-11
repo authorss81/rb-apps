@@ -1,0 +1,386 @@
+// Deterministic local DNS resolver used by tests and offline demos.
+//
+// Redblue has no raw socket API, so the fixture transport answers in-process:
+// it encodes real DNS wire messages with app_dog_wire for udp/tcp/tls and
+// returns DNS-over-HTTPS JSON records for the https protocol.  Fixture state is
+// threaded through transport responses because Redblue records have value
+// semantics (mutating a callee's record copy does not reach the caller).
+module app_dog_fixtures
+
+    to fx_state()
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back {
+            calls: 0,
+            net_calls: 0,
+            missing_calls: 0,
+            fail_calls: 0,
+            slow_calls: 0,
+            trunc_calls: 0,
+            trunc_udp_calls: 0,
+            trunc_tcp_calls: 0,
+            http_calls: 0,
+            bad_calls: 0,
+            unknown_calls: 0,
+            tcp_calls: 0,
+            tls_calls: 0,
+            last_protocol: "",
+            last_name: "",
+            last_type: ""
+        }
+    end
+
+    to fx_option(options, name, fallback)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        if is_record(options) is no then
+            give back fallback
+        end
+        if name is in keys(options) then
+            give back collections.field(options, name)
+        end
+        give back fallback
+    end
+
+    to fx_bump(request)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set fb_state to request.state
+        if is_record(fb_state) is no then
+            set fb_state to fx_state()
+        end
+        set fb_state.calls to fx_option(fb_state, "calls", 0) + 1
+        set fb_state.last_protocol to request.protocol
+        set fb_state.last_name to request.name
+        set fb_state.last_type to request.type
+        if request.protocol is "tcp" then
+            set fb_state.tcp_calls to fx_option(fb_state, "tcp_calls", 0) + 1
+        end
+        if request.protocol is "tls" then
+            set fb_state.tls_calls to fx_option(fb_state, "tls_calls", 0) + 1
+        end
+        if request.name is "net.example.test" then
+            set fb_state.net_calls to fx_option(fb_state, "net_calls", 0) + 1
+        else if request.name is "missing.example.test" then
+            set fb_state.missing_calls to fx_option(fb_state, "missing_calls", 0) + 1
+        else if request.name is "fail.example.test" then
+            set fb_state.fail_calls to fx_option(fb_state, "fail_calls", 0) + 1
+        else if request.name is "slow.example.test" then
+            set fb_state.slow_calls to fx_option(fb_state, "slow_calls", 0) + 1
+        else if request.name is "trunc.example.test" then
+            set fb_state.trunc_calls to fx_option(fb_state, "trunc_calls", 0) + 1
+            if request.protocol is "udp" then
+                set fb_state.trunc_udp_calls to fx_option(fb_state, "trunc_udp_calls", 0) + 1
+            else
+                set fb_state.trunc_tcp_calls to fx_option(fb_state, "trunc_tcp_calls", 0) + 1
+            end
+        else if request.name is "http.example.test" then
+            set fb_state.http_calls to fx_option(fb_state, "http_calls", 0) + 1
+        else if request.name is "bad.example.test" then
+            set fb_state.bad_calls to fx_option(fb_state, "bad_calls", 0) + 1
+        else
+            set fb_state.unknown_calls to fx_option(fb_state, "unknown_calls", 0) + 1
+        end
+        give back fb_state
+    end
+
+    to fx_spec(name, type_name, data, ttl)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set fs_type to app_dog_wire.dw_type_number(type_name)
+        set fs_rdata to []
+        if type_name is "A" then
+            set fs_rdata to app_dog_wire.dw_rdata_a(data)
+        else if type_name is "AAAA" then
+            set fs_rdata to app_dog_wire.dw_rdata_aaaa(data)
+        else if type_name is "CNAME" or type_name is "NS" or type_name is "PTR" then
+            set fs_rdata to app_dog_wire.dw_rdata_name(data)
+        else if type_name is "TXT" then
+            set fs_rdata to app_dog_wire.dw_rdata_txt([data])
+        end
+        give back {name: name, type_num: fs_type.value, class_num: 1, ttl: ttl, rdata: fs_rdata}
+    end
+
+    to fx_mx_spec(name, preference, exchange, ttl)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back {name: name, type_num: 15, class_num: 1, ttl: ttl, rdata: app_dog_wire.dw_rdata_mx(preference, exchange)}
+    end
+
+    to fx_txt_spec(name, strings, ttl)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back {name: name, type_num: 16, class_num: 1, ttl: ttl, rdata: app_dog_wire.dw_rdata_txt(strings)}
+    end
+
+    to fx_soa_spec(name, ttl)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back {name: name, type_num: 6, class_num: 1, ttl: ttl, rdata: app_dog_wire.dw_rdata_soa("ns1.example.test", "hostmaster.example.test", 2024121101, 3600, 600, 604800, 300)}
+    end
+
+    to fx_wire_response(request, rcode, options, answers, authorities, additionals, state)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set fw_built to app_dog_wire.dw_build_response(request.wire, rcode, options, answers, authorities, additionals)
+        if fw_built.ok is no then
+            give back {ok: no, code: "fixture", message: fw_built.message, retryable: no, state: state}
+        end
+        set fw_wire to fw_built.wire
+        if request.protocol is "tcp" or request.protocol is "tls" then
+            set fw_wire to app_dog_wire.dw_prepend_tcp_length(fw_wire)
+        end
+        give back {ok: yes, wire: fw_wire, protocol: request.protocol, source: "fixture", message: "", state: state}
+    end
+
+    to fx_json_item(name, type_name, data, ttl)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back {name: name, type: type_name, TTL: ttl, data: data}
+    end
+
+    to fx_json_response(request, status, answers, authorities, additionals, state)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back {
+            ok: yes,
+            json: {Status: status, Question: [{name: request.name, type: request.type}], Answer: answers, Authority: authorities, Additional: additionals},
+            protocol: request.protocol,
+            source: request.url,
+            message: "",
+            state: state
+        }
+    end
+
+    to fx_net_answers(type_name)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        if type_name is "A" then
+            give back [fx_spec("net.example.test", "A", "192.0.2.10", 300), fx_spec("net.example.test", "A", "192.0.2.11", 300)]
+        end
+        if type_name is "AAAA" then
+            give back [fx_spec("net.example.test", "AAAA", "2001:db8::1", 600), fx_spec("net.example.test", "AAAA", "2001:db8::2", 600)]
+        end
+        if type_name is "MX" then
+            give back [fx_mx_spec("net.example.test", 10, "mail1.example.test", 900), fx_mx_spec("net.example.test", 20, "mail2.example.test", 900)]
+        end
+        if type_name is "TXT" then
+            give back [fx_txt_spec("net.example.test", ["v=spf1 -all"], 120), fx_txt_spec("net.example.test", ["hello", "world"], 120)]
+        end
+        if type_name is "NS" then
+            give back [fx_spec("net.example.test", "NS", "ns1.example.test", 3600), fx_spec("net.example.test", "NS", "ns2.example.test", 3600)]
+        end
+        if type_name is "SOA" then
+            give back [fx_soa_spec("net.example.test", 3600)]
+        end
+        if type_name is "CNAME" then
+            give back [fx_spec("net.example.test", "CNAME", "alias.example.test", 180), fx_spec("alias.example.test", "A", "192.0.2.20", 180)]
+        end
+        give back []
+    end
+
+    to fx_net_additional(type_name)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        if type_name is "MX" then
+            give back [fx_spec("mail1.example.test", "A", "192.0.2.30", 900), fx_spec("mail2.example.test", "A", "192.0.2.31", 900)]
+        end
+        if type_name is "NS" then
+            give back [fx_spec("ns1.example.test", "A", "192.0.2.40", 3600), fx_spec("ns2.example.test", "AAAA", "2001:db8::40", 3600)]
+        end
+        if type_name is "SOA" then
+            give back [fx_spec("ns1.example.test", "A", "192.0.2.40", 3600)]
+        end
+        if type_name is "CNAME" then
+            give back []
+        end
+        give back []
+    end
+
+    to fx_missing_authority()
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back [fx_soa_spec("example.test", 3600)]
+    end
+
+    to fx_wire_fixture(request, state)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set wf_name to request.name
+        set wf_type to request.type
+        if wf_name is "net.example.test" then
+            if wf_type is "A" or wf_type is "AAAA" or wf_type is "MX" or wf_type is "TXT" or wf_type is "NS" or wf_type is "SOA" or wf_type is "CNAME" then
+                give back fx_wire_response(request, 0, {authoritative: yes}, fx_net_answers(wf_type), [], fx_net_additional(wf_type), state)
+            end
+            give back fx_wire_response(request, 0, {authoritative: yes}, [], [], [], state)
+        end
+        if wf_name is "missing.example.test" then
+            give back fx_wire_response(request, 3, {authoritative: yes}, [], fx_missing_authority(), [], state)
+        end
+        if wf_name is "fail.example.test" then
+            if fx_option(state, "fail_calls", 0) <= 1 then
+                give back fx_wire_response(request, 2, {}, [], [], [], state)
+            end
+            give back fx_wire_response(request, 0, {}, [fx_spec("fail.example.test", "A", "192.0.2.50", 60)], [], [], state)
+        end
+        if wf_name is "slow.example.test" then
+            if fx_option(state, "slow_calls", 0) <= 1 then
+                give back {ok: no, code: "timeout", message: "fixture: timed out", retryable: yes, state: state}
+            end
+            give back fx_wire_response(request, 0, {}, [fx_spec("slow.example.test", "A", "192.0.2.51", 60)], [], [], state)
+        end
+        if wf_name is "trunc.example.test" then
+            if request.protocol is "udp" then
+                give back fx_wire_response(request, 0, {truncated: yes}, [], [], [], state)
+            end
+            give back fx_wire_response(request, 0, {}, [fx_spec("trunc.example.test", "A", "192.0.2.52", 60), fx_spec("trunc.example.test", "A", "192.0.2.53", 60)], [], [], state)
+        end
+        if wf_name is "http.example.test" then
+            give back fx_wire_response(request, 0, {}, [fx_spec("http.example.test", "A", "192.0.2.60", 120)], [], [], state)
+        end
+        if wf_name is "bad.example.test" then
+            give back {ok: yes, wire: [1, 2, 3], protocol: request.protocol, source: "fixture", message: "", state: state}
+        end
+        give back {ok: no, code: "nxdomain", message: "fixture: no such name " + wf_name, retryable: no, state: state}
+    end
+
+    to fx_soa_json(name, ttl)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back fx_json_item(name, "SOA", "ns1.example.test. hostmaster.example.test. 2024121101 3600 600 604800 300", ttl)
+    end
+    to fx_json_fixture(request, state)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set jf_name to request.name
+        set jf_type to request.type
+        if jf_name is "net.example.test" then
+            if jf_type is "A" then
+                give back fx_json_response(request, 0, [fx_json_item("net.example.test", "A", "192.0.2.10", 300), fx_json_item("net.example.test", "A", "192.0.2.11", 300)], [], [], state)
+            end
+            if jf_type is "AAAA" then
+                give back fx_json_response(request, 0, [fx_json_item("net.example.test", "AAAA", "2001:db8::1", 600)], [], [], state)
+            end
+            if jf_type is "MX" then
+                give back fx_json_response(request, 0, [fx_json_item("net.example.test", "MX", "10 mail1.example.test.", 900)], [], [], state)
+            end
+            if jf_type is "TXT" then
+                give back fx_json_response(request, 0, [fx_json_item("net.example.test", "TXT", "\"v=spf1 -all\"", 120)], [], [], state)
+            end
+            if jf_type is "NS" then
+                give back fx_json_response(request, 0, [fx_json_item("net.example.test", "NS", "ns1.example.test.", 3600), fx_json_item("net.example.test", "NS", "ns2.example.test.", 3600)], [], [fx_json_item("ns1.example.test", "A", "192.0.2.40", 3600)], state)
+            end
+            if jf_type is "SOA" then
+                give back fx_json_response(request, 0, [fx_soa_json("net.example.test", 3600)], [], [fx_json_item("ns1.example.test", "A", "192.0.2.40", 3600)], state)
+            end
+            if jf_type is "CNAME" then
+                give back fx_json_response(request, 0, [fx_json_item("net.example.test", "CNAME", "alias.example.test.", 180), fx_json_item("alias.example.test", "A", "192.0.2.20", 180)], [], [], state)
+            end
+            give back fx_json_response(request, 0, [], [fx_soa_json("example.test", 3600)], [], state)
+        end
+        if jf_name is "missing.example.test" then
+            give back fx_json_response(request, 3, [], [fx_soa_json("example.test", 3600)], [], state)
+        end
+        if jf_name is "fail.example.test" then
+            if fx_option(state, "fail_calls", 0) <= 1 then
+                give back fx_json_response(request, 2, [], [], [], state)
+            end
+            give back fx_json_response(request, 0, [fx_json_item("fail.example.test", "A", "192.0.2.50", 60)], [], [], state)
+        end
+        if jf_name is "slow.example.test" then
+            if fx_option(state, "slow_calls", 0) <= 1 then
+                give back {ok: no, code: "timeout", message: "fixture: timed out", retryable: yes, state: state}
+            end
+            give back fx_json_response(request, 0, [fx_json_item("slow.example.test", "A", "192.0.2.51", 60)], [], [], state)
+        end
+        if jf_name is "http.example.test" then
+            give back fx_json_response(request, 0, [fx_json_item("http.example.test", "A", "192.0.2.60", 120)], [], [], state)
+        end
+        give back fx_json_response(request, 0, [], [], [], state)
+    end
+
+
+    to fx_transport(request)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set ft_state to fx_bump(request)
+        if request.protocol is "https" then
+            give back fx_json_fixture(request, ft_state)
+        end
+        give back fx_wire_fixture(request, ft_state)
+    end
+
+    to fx_overrides(overrides)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set fo_base to {}
+        if is_record(overrides) then
+            set fo_base to overrides
+        end
+        if not ("sleep_enabled" is in keys(fo_base)) then
+            set fo_base.sleep_enabled to no
+        end
+        if not ("transport_state" is in keys(fo_base)) then
+            set fo_base.transport_state to fx_state()
+        end
+        give back fo_base
+    end
+
+    to fx_resolve(name, type, overrides)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back app_dog_resolver.dr_resolve_with_transport(name, type, fx_overrides(overrides), fx_transport)
+    end
+
+    to fx_resolve_many(name, types, overrides)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set fm_results to []
+        for each fm_type in types
+            set fm_results to push(fm_results, fx_resolve(name, fm_type, overrides))
+        end
+        give back fm_results
+    end
+
+    to fx_cli(args)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        give back app_dog_cli.cli_run_with_transport(args, fx_transport)
+    end
+
+    to fx_cli_text(args)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_cli
+        set fc_output to []
+        set fc_result to fx_cli(args)
+        set fc_output to push(fc_output, fc_result.output)
+        if fc_result.stderr is not "" then
+            set fc_output to push(fc_output, fc_result.stderr)
+        end
+        give back text.join(fc_output, "\n")
+    end
+
+    export all
+end

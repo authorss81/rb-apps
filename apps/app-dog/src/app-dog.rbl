@@ -1,0 +1,11 @@
+// app-dog canonical-Redblue entry point.
+//
+// The DNS wire codec, resolver, renderer and CLI live in modules so the
+// deterministic suite can drive them without sockets. Redblue has no process
+// exit API, so the CLI reports its intended status in exit_code; this entry
+// converts a failure into an assertion so `rb run` still fails loudly.
+import app_dog_cli
+set ad_result to app_dog_cli.main(sys.argv())
+if ad_result.exit_code is not 0 then
+    assert("app-dog exited with status " + to_text(ad_result.exit_code), "app-dog exited with status 0")
+end

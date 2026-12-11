@@ -1,0 +1,947 @@
+// DNS wire-format codec for app-dog.
+//
+// Redblue strings are UTF-8 text, so DNS messages are represented as lists of
+// integer bytes.  The module builds queries, parses responses (including
+// compressed names), decodes the supported record types, and can build
+// synthetic responses for the deterministic local test resolver.
+module app_dog_wire
+    constant DW_HEADER_BYTES to 12
+    constant DW_MAX_NAME_BYTES to 255
+    constant DW_MAX_LABEL_BYTES to 63
+    constant DW_MAX_RECORDS to 4096
+    constant DW_MAX_POINTER_HOPS to 256
+    constant DW_HEX_DIGITS to "0123456789abcdef"
+
+    to dw_text(value)
+        if value is nothing then
+            give back ""
+        end
+        give back to_text(value)
+    end
+
+    to dw_byte(value)
+        if is_number(value) is no then
+            give back 0
+        end
+        set db_number to math.floor(value)
+        if db_number < 0 then
+            give back 0
+        end
+        if db_number > 255 then
+            give back 255
+        end
+        give back db_number
+    end
+
+    to dw_valid_bytes(data)
+        if is_list(data) is no then
+            give back no
+        end
+        for each vb_value in data
+            if is_number(vb_value) is no then
+                give back no
+            end
+            set vb_number to math.floor(vb_value)
+            if vb_number < 0 or vb_number > 255 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to dw_append_bytes(target, source)
+        set ab_out to target
+        if is_list(source) is no then
+            give back ab_out
+        end
+        for each ab_byte in source
+            set ab_out to push(ab_out, dw_byte(ab_byte))
+        end
+        give back ab_out
+    end
+
+    to dw_slice_bytes(data, start, count)
+        set sb_out to []
+        if is_list(data) is no then
+            give back sb_out
+        end
+        set sb_index to start
+        set sb_end to start + count
+        if sb_end > length(data) then
+            set sb_end to length(data)
+        end
+        while sb_index < sb_end
+            set sb_out to push(sb_out, data[sb_index])
+            set sb_index to sb_index + 1
+        end
+        give back sb_out
+    end
+
+    to dw_u16(value)
+        set u16_number to math.floor(value)
+        if u16_number < 0 then
+            set u16_number to 0
+        end
+        if u16_number > 65535 then
+            set u16_number to 65535
+        end
+        give back [math.floor(u16_number / 256) % 256, u16_number % 256]
+    end
+
+    to dw_u32(value)
+        set u32_number to math.floor(value)
+        if u32_number < 0 then
+            set u32_number to 0
+        end
+        if u32_number > 4294967295 then
+            set u32_number to 4294967295
+        end
+        give back [math.floor(u32_number / 16777216) % 256, math.floor(u32_number / 65536) % 256, math.floor(u32_number / 256) % 256, u32_number % 256]
+    end
+
+    to dw_read_u16(data, offset)
+        if offset < 0 or offset + 2 > length(data) then
+            give back {ok: no, value: 0, message: "truncated 16-bit DNS field"}
+        end
+        give back {ok: yes, value: data[offset] * 256 + data[offset + 1], message: ""}
+    end
+
+    to dw_read_u32(data, offset)
+        if offset < 0 or offset + 4 > length(data) then
+            give back {ok: no, value: 0, message: "truncated 32-bit DNS field"}
+        end
+        set ru_value to data[offset] * 16777216 + data[offset + 1] * 65536 + data[offset + 2] * 256 + data[offset + 3]
+        give back {ok: yes, value: ru_value, message: ""}
+    end
+
+    to dw_two_hex(value)
+        set th_number to dw_byte(value)
+        give back text.slice(DW_HEX_DIGITS, math.floor(th_number / 16) % 16, 1) + text.slice(DW_HEX_DIGITS, th_number % 16, 1)
+    end
+
+    to dw_hex_bytes(data)
+        set hb_out to ""
+        for each hb_byte in data
+            set hb_out to hb_out + dw_two_hex(hb_byte)
+        end
+        give back hb_out
+    end
+
+    to dw_label_text(data)
+        set lt_out to ""
+        for each lt_byte in data
+            set lt_number to dw_byte(lt_byte)
+            if lt_number is 92 then
+                set lt_out to lt_out + "\\\\"
+            else if lt_number >= 32 and lt_number <= 126 then
+                set lt_out to lt_out + bytes.text([lt_number])
+            else
+                set lt_out to lt_out + "\\" + dw_two_hex(lt_number)
+            end
+        end
+        give back lt_out
+    end
+
+    to dw_type_name(value)
+        set tn_number to math.floor(value)
+        if tn_number is 1 then
+            give back "A"
+        end
+        if tn_number is 2 then
+            give back "NS"
+        end
+        if tn_number is 5 then
+            give back "CNAME"
+        end
+        if tn_number is 6 then
+            give back "SOA"
+        end
+        if tn_number is 12 then
+            give back "PTR"
+        end
+        if tn_number is 15 then
+            give back "MX"
+        end
+        if tn_number is 16 then
+            give back "TXT"
+        end
+        if tn_number is 28 then
+            give back "AAAA"
+        end
+        if tn_number is 33 then
+            give back "SRV"
+        end
+        if tn_number is 41 then
+            give back "OPT"
+        end
+        if tn_number is 255 then
+            give back "ANY"
+        end
+        if tn_number is 257 then
+            give back "CAA"
+        end
+        give back "TYPE" + to_text(tn_number)
+    end
+
+    to dw_type_number(value)
+        set ty_name to text.uppercase(text.trim(dw_text(value)))
+        if ty_name is "A" then
+            give back {ok: yes, value: 1, message: ""}
+        end
+        if ty_name is "NS" then
+            give back {ok: yes, value: 2, message: ""}
+        end
+        if ty_name is "CNAME" then
+            give back {ok: yes, value: 5, message: ""}
+        end
+        if ty_name is "SOA" then
+            give back {ok: yes, value: 6, message: ""}
+        end
+        if ty_name is "PTR" then
+            give back {ok: yes, value: 12, message: ""}
+        end
+        if ty_name is "MX" then
+            give back {ok: yes, value: 15, message: ""}
+        end
+        if ty_name is "TXT" then
+            give back {ok: yes, value: 16, message: ""}
+        end
+        if ty_name is "AAAA" then
+            give back {ok: yes, value: 28, message: ""}
+        end
+        if ty_name is "SRV" then
+            give back {ok: yes, value: 33, message: ""}
+        end
+        if ty_name is "ANY" then
+            give back {ok: yes, value: 255, message: ""}
+        end
+        if ty_name is "CAA" then
+            give back {ok: yes, value: 257, message: ""}
+        end
+        if regex.is_match(ty_name, "^[0-9]+$") then
+            try
+                set ty_number to math.floor(to_number(ty_name))
+                if ty_number >= 1 and ty_number <= 65535 then
+                    give back {ok: yes, value: ty_number, message: ""}
+                end
+            catch ty_error
+                give back {ok: no, value: 0, message: "invalid DNS type '" + ty_name + "'"}
+            end
+        end
+        give back {ok: no, value: 0, message: "unsupported DNS type '" + ty_name + "'"}
+    end
+
+    to dw_class_name(value)
+        set cn_number to math.floor(value)
+        if cn_number is 1 then
+            give back "IN"
+        end
+        if cn_number is 3 then
+            give back "CH"
+        end
+        if cn_number is 4 then
+            give back "HS"
+        end
+        if cn_number is 255 then
+            give back "ANY"
+        end
+        give back "CLASS" + to_text(cn_number)
+    end
+
+    to dw_rcode_text(value)
+        set rc_number to math.floor(value)
+        if rc_number is 0 then
+            give back "NOERROR"
+        end
+        if rc_number is 1 then
+            give back "FORMERR"
+        end
+        if rc_number is 2 then
+            give back "SERVFAIL"
+        end
+        if rc_number is 3 then
+            give back "NXDOMAIN"
+        end
+        if rc_number is 4 then
+            give back "NOTIMP"
+        end
+        if rc_number is 5 then
+            give back "REFUSED"
+        end
+        if rc_number is 6 then
+            give back "YXDOMAIN"
+        end
+        if rc_number is 7 then
+            give back "YXRRSET"
+        end
+        if rc_number is 8 then
+            give back "NXRRSET"
+        end
+        if rc_number is 9 then
+            give back "NOTAUTH"
+        end
+        if rc_number is 10 then
+            give back "NOTZONE"
+        end
+        give back "RCODE" + to_text(rc_number)
+    end
+
+    to dw_encode_name(name)
+        set en_name to text.trim(dw_text(name))
+        if en_name is "" or en_name is "." then
+            give back [0]
+        end
+        if text.ends_with(en_name, ".") then
+            set en_name to text.slice(en_name, 0, length(en_name) - 1)
+        end
+        if en_name is "" then
+            give back [0]
+        end
+        set en_labels to text.split(en_name, ".")
+        set en_out to []
+        for each en_label in en_labels
+            set en_bytes to bytes.from_text(en_label)
+            if length(en_bytes) < 1 or length(en_bytes) > DW_MAX_LABEL_BYTES then
+                give back []
+            end
+            set en_out to push(en_out, length(en_bytes))
+            set en_out to dw_append_bytes(en_out, en_bytes)
+        end
+        set en_out to push(en_out, 0)
+        if length(en_out) > DW_MAX_NAME_BYTES then
+            give back []
+        end
+        give back en_out
+    end
+
+    to dw_read_name(data, offset)
+        set rn_labels to []
+        set rn_cursor to offset
+        set rn_next to offset
+        set rn_jumped to no
+        set rn_visited to []
+        set rn_hops to 0
+        while rn_hops < DW_MAX_POINTER_HOPS
+            set rn_hops to rn_hops + 1
+            if rn_cursor < 0 or rn_cursor >= length(data) then
+                give back {ok: no, name: "", next: offset, message: "truncated DNS name"}
+            end
+            set rn_byte to dw_byte(data[rn_cursor])
+            if rn_byte is 0 then
+                if rn_jumped is no then
+                    set rn_next to rn_cursor + 1
+                end
+                set rn_name to text.join(rn_labels, ".")
+                if rn_name is "" then
+                    set rn_name to "."
+                else
+                    set rn_name to rn_name + "."
+                end
+                give back {ok: yes, name: rn_name, next: rn_next, message: ""}
+            end
+            if math.floor(rn_byte / 64) is 3 then
+                if rn_cursor + 1 >= length(data) then
+                    give back {ok: no, name: "", next: offset, message: "truncated DNS compression pointer"}
+                end
+                set rn_pointer to (rn_byte % 64) * 256 + dw_byte(data[rn_cursor + 1])
+                if rn_jumped is no then
+                    set rn_next to rn_cursor + 2
+                end
+                if rn_pointer >= length(data) then
+                    give back {ok: no, name: "", next: offset, message: "DNS compression pointer is outside the message"}
+                end
+                if rn_pointer is in rn_visited then
+                    give back {ok: no, name: "", next: offset, message: "DNS compression pointer loop detected"}
+                end
+                set rn_visited to push(rn_visited, rn_pointer)
+                set rn_cursor to rn_pointer
+                set rn_jumped to yes
+            else if rn_byte >= 64 then
+                give back {ok: no, name: "", next: offset, message: "reserved DNS label type"}
+            else
+                set rn_length to rn_byte
+                if rn_cursor + 1 + rn_length > length(data) then
+                    give back {ok: no, name: "", next: offset, message: "truncated DNS label"}
+                end
+                set rn_label to dw_slice_bytes(data, rn_cursor + 1, rn_length)
+                set rn_labels to push(rn_labels, dw_label_text(rn_label))
+                set rn_cursor to rn_cursor + 1 + rn_length
+                if rn_jumped is no then
+                    set rn_next to rn_cursor
+                end
+            end
+        end
+        give back {ok: no, name: "", next: offset, message: "too many DNS compression pointer hops"}
+    end
+
+    to dw_parse_ipv4_text(value)
+        set ip_parts to text.split(text.trim(dw_text(value)), ".")
+        if length(ip_parts) is not 4 then
+            give back []
+        end
+        set ip_out to []
+        for each ip_part in ip_parts
+            if regex.is_match(ip_part, "^[0-9]+$") is no then
+                give back []
+            end
+            try
+                set ip_number to math.floor(to_number(ip_part))
+                if ip_number < 0 or ip_number > 255 then
+                    give back []
+                end
+                set ip_out to push(ip_out, ip_number)
+            catch ip_error
+                give back []
+            end
+        end
+        give back ip_out
+    end
+
+    to dw_format_ipv4(data, offset)
+        if offset + 4 > length(data) then
+            give back ""
+        end
+        give back to_text(dw_byte(data[offset])) + "." + to_text(dw_byte(data[offset + 1])) + "." + to_text(dw_byte(data[offset + 2])) + "." + to_text(dw_byte(data[offset + 3]))
+    end
+
+    to dw_hex_value(value)
+        set hv_text to text.lowercase(text.trim(dw_text(value)))
+        if hv_text is "" then
+            give back {ok: no, value: 0, message: "empty IPv6 group"}
+        end
+        set hv_value to 0
+        set hv_index to 0
+        while hv_index < length(hv_text)
+            set hv_char to text.slice(hv_text, hv_index, 1)
+            set hv_digit to text.index_of(DW_HEX_DIGITS, hv_char)
+            if hv_digit is nothing then
+                give back {ok: no, value: 0, message: "invalid IPv6 group"}
+            end
+            set hv_value to hv_value * 16 + hv_digit
+            set hv_index to hv_index + 1
+        end
+        give back {ok: yes, value: hv_value, message: ""}
+    end
+
+    to dw_parse_ipv6_text(value)
+        set i6_text to text.lowercase(text.trim(dw_text(value)))
+        if i6_text is "" or text.contains(i6_text, ".") then
+            give back []
+        end
+        set i6_double to text.index_of(i6_text, "::")
+        set i6_left to []
+        set i6_right to []
+        set i6_fill to 0
+        if i6_double is nothing then
+            set i6_left_text to i6_text
+            if i6_left_text is not "" then
+                set i6_left to text.split(i6_left_text, ":")
+            end
+            if length(i6_left) is not 8 then
+                give back []
+            end
+        else
+            set i6_second to text.index_of(text.slice(i6_text, i6_double + 2, length(i6_text) - i6_double - 2), "::")
+            if i6_second is not nothing then
+                give back []
+            end
+            set i6_left_text to text.slice(i6_text, 0, i6_double)
+            set i6_right_text to text.slice(i6_text, i6_double + 2, length(i6_text) - i6_double - 2)
+            if i6_left_text is not "" then
+                set i6_left to text.split(i6_left_text, ":")
+            end
+            if i6_right_text is not "" then
+                set i6_right to text.split(i6_right_text, ":")
+            end
+            set i6_fill to 8 - length(i6_left) - length(i6_right)
+            if i6_fill < 1 then
+                give back []
+            end
+        end
+        set i6_groups to []
+        for each i6_group in i6_left
+            set i6_groups to push(i6_groups, i6_group)
+        end
+        set i6_zero_index to 0
+        while i6_zero_index < i6_fill
+            set i6_groups to push(i6_groups, "0")
+            set i6_zero_index to i6_zero_index + 1
+        end
+        for each i6_group in i6_right
+            set i6_groups to push(i6_groups, i6_group)
+        end
+        if length(i6_groups) is not 8 then
+            give back []
+        end
+        set i6_out to []
+        for each i6_group in i6_groups
+            set i6_parsed to dw_hex_value(i6_group)
+            if i6_parsed.ok is no then
+                give back []
+            end
+            set i6_out to push(i6_out, math.floor(i6_parsed.value / 256) % 256)
+            set i6_out to push(i6_out, i6_parsed.value % 256)
+        end
+        give back i6_out
+    end
+
+    to dw_format_hex_group(value)
+        set hg_number to math.floor(value)
+        if hg_number is 0 then
+            give back "0"
+        end
+        set hg_out to ""
+        while hg_number > 0
+            set hg_out to text.slice(DW_HEX_DIGITS, hg_number % 16, 1) + hg_out
+            set hg_number to math.floor(hg_number / 16)
+        end
+        give back hg_out
+    end
+
+    to dw_format_ipv6(data, offset)
+        if offset + 16 > length(data) then
+            give back ""
+        end
+        set f6_groups to []
+        set f6_index to 0
+        while f6_index < 8
+            set f6_value to dw_byte(data[offset + f6_index * 2]) * 256 + dw_byte(data[offset + f6_index * 2 + 1])
+            set f6_groups to push(f6_groups, f6_value)
+            set f6_index to f6_index + 1
+        end
+        set f6_best_start to 0
+        set f6_best_len to 0
+        set f6_run_start to 0
+        set f6_run_len to 0
+        set f6_scan to 0
+        while f6_scan < 8
+            if f6_groups[f6_scan] is 0 then
+                if f6_run_len is 0 then
+                    set f6_run_start to f6_scan
+                end
+                set f6_run_len to f6_run_len + 1
+                if f6_run_len > f6_best_len then
+                    set f6_best_len to f6_run_len
+                    set f6_best_start to f6_run_start
+                end
+            else
+                set f6_run_len to 0
+            end
+            set f6_scan to f6_scan + 1
+        end
+        if f6_best_len < 2 then
+            set f6_best_len to 0
+        end
+        set f6_out to ""
+        set f6_i to 0
+        while f6_i < 8
+            if f6_best_len > 0 and f6_i is f6_best_start then
+                if f6_out is "" then
+                    set f6_out to "::"
+                else if text.ends_with(f6_out, ":") then
+                    set f6_out to f6_out + ":"
+                else
+                    set f6_out to f6_out + "::"
+                end
+                set f6_i to f6_i + f6_best_len
+            else
+                if f6_out is not "" and text.ends_with(f6_out, ":") is no then
+                    set f6_out to f6_out + ":"
+                end
+                set f6_out to f6_out + dw_format_hex_group(f6_groups[f6_i])
+                set f6_i to f6_i + 1
+            end
+        end
+        give back f6_out
+    end
+
+    to dw_parse_txt(data, start, finish)
+        set tx_strings to []
+        set tx_cursor to start
+        while tx_cursor < finish
+            set tx_length to dw_byte(data[tx_cursor])
+            if tx_cursor + 1 + tx_length > finish then
+                give back {ok: no, strings: [], message: "truncated TXT character-string"}
+            end
+            set tx_chunk to dw_slice_bytes(data, tx_cursor + 1, tx_length)
+            set tx_strings to push(tx_strings, dw_label_text(tx_chunk))
+            set tx_cursor to tx_cursor + 1 + tx_length
+        end
+        give back {ok: yes, strings: tx_strings, message: ""}
+    end
+
+    to dw_decode_rdata(data, type_number, start, finish)
+        set rd_length to finish - start
+        if type_number is 1 then
+            if rd_length is not 4 then
+                give back {ok: no, kind: "a", data: "", message: "A record must contain four bytes"}
+            end
+            give back {ok: yes, kind: "a", data: dw_format_ipv4(data, start), message: ""}
+        end
+        if type_number is 28 then
+            if rd_length is not 16 then
+                give back {ok: no, kind: "aaaa", data: "", message: "AAAA record must contain sixteen bytes"}
+            end
+            give back {ok: yes, kind: "aaaa", data: dw_format_ipv6(data, start), message: ""}
+        end
+        if type_number is 2 or type_number is 5 or type_number is 12 then
+            set dn_name to dw_read_name(data, start)
+            if dn_name.ok is no then
+                give back {ok: no, kind: "name", data: "", message: dn_name.message}
+            end
+            if dn_name.next > finish then
+                give back {ok: no, kind: "name", data: "", message: "domain-name record exceeds its rdata length"}
+            end
+            give back {ok: yes, kind: "name", data: dn_name.name, message: ""}
+        end
+        if type_number is 15 then
+            if rd_length < 3 then
+                give back {ok: no, kind: "mx", data: "", preference: 0, target: "", message: "MX record is too short"}
+            end
+            set mx_pref to dw_read_u16(data, start)
+            if mx_pref.ok is no then
+                give back {ok: no, kind: "mx", data: "", preference: 0, target: "", message: mx_pref.message}
+            end
+            set mx_name to dw_read_name(data, start + 2)
+            if mx_name.ok is no then
+                give back {ok: no, kind: "mx", data: "", preference: 0, target: "", message: mx_name.message}
+            end
+            if mx_name.next > finish then
+                give back {ok: no, kind: "mx", data: "", preference: 0, target: "", message: "MX record exceeds its rdata length"}
+            end
+            give back {ok: yes, kind: "mx", data: to_text(mx_pref.value) + " " + mx_name.name, preference: mx_pref.value, target: mx_name.name, message: ""}
+        end
+        if type_number is 16 then
+            set tx_parsed to dw_parse_txt(data, start, finish)
+            if tx_parsed.ok is no then
+                give back {ok: no, kind: "txt", data: "", strings: [], message: tx_parsed.message}
+            end
+            set tx_display to ""
+            for each tx_value in tx_parsed.strings
+                if tx_display is not "" then
+                    set tx_display to tx_display + " "
+                end
+                set tx_display to tx_display + "\"" + tx_value + "\""
+            end
+            give back {ok: yes, kind: "txt", data: tx_display, strings: tx_parsed.strings, message: ""}
+        end
+        if type_number is 6 then
+            set soa_mname to dw_read_name(data, start)
+            if soa_mname.ok is no then
+                give back {ok: no, kind: "soa", data: "", message: soa_mname.message}
+            end
+            set soa_rname to dw_read_name(data, soa_mname.next)
+            if soa_rname.ok is no then
+                give back {ok: no, kind: "soa", data: "", message: soa_rname.message}
+            end
+            set soa_offset to soa_rname.next
+            if soa_mname.next > finish or soa_rname.next > finish or soa_offset + 20 > finish then
+                give back {ok: no, kind: "soa", data: "", message: "SOA record exceeds its rdata length"}
+            end
+            set soa_serial to dw_read_u32(data, soa_offset)
+            set soa_refresh to dw_read_u32(data, soa_offset + 4)
+            set soa_retry to dw_read_u32(data, soa_offset + 8)
+            set soa_expire to dw_read_u32(data, soa_offset + 12)
+            set soa_minimum to dw_read_u32(data, soa_offset + 16)
+            if soa_serial.ok is no or soa_refresh.ok is no or soa_retry.ok is no or soa_expire.ok is no or soa_minimum.ok is no then
+                give back {ok: no, kind: "soa", data: "", message: "truncated SOA record"}
+            end
+            set soa_record to {mname: soa_mname.name, rname: soa_rname.name, serial: soa_serial.value, refresh: soa_refresh.value, retry: soa_retry.value, expire: soa_expire.value, minimum: soa_minimum.value}
+            set soa_display to soa_mname.name + " " + soa_rname.name + " " + to_text(soa_serial.value) + " " + to_text(soa_refresh.value) + " " + to_text(soa_retry.value) + " " + to_text(soa_expire.value) + " " + to_text(soa_minimum.value)
+            give back {ok: yes, kind: "soa", data: soa_display, soa: soa_record, message: ""}
+        end
+        give back {ok: yes, kind: "raw", data: "\\# " + to_text(rd_length) + " " + text.uppercase(dw_hex_bytes(dw_slice_bytes(data, start, rd_length))), message: ""}
+    end
+
+    to dw_parse_rr(data, offset, section)
+        set pr_name to dw_read_name(data, offset)
+        if pr_name.ok is no then
+            give back {ok: no, record: nothing, next: offset, message: pr_name.message}
+        end
+        set pr_offset to pr_name.next
+        set pr_type to dw_read_u16(data, pr_offset)
+        set pr_class to dw_read_u16(data, pr_offset + 2)
+        set pr_ttl to dw_read_u32(data, pr_offset + 4)
+        set pr_rdlen to dw_read_u16(data, pr_offset + 8)
+        if pr_type.ok is no or pr_class.ok is no or pr_ttl.ok is no or pr_rdlen.ok is no then
+            give back {ok: no, record: nothing, next: offset, message: "truncated DNS resource record"}
+        end
+        set pr_start to pr_offset + 10
+        set pr_finish to pr_start + pr_rdlen.value
+        if pr_finish > length(data) then
+            give back {ok: no, record: nothing, next: offset, message: "truncated DNS resource record data"}
+        end
+        set pr_decoded to dw_decode_rdata(data, pr_type.value, pr_start, pr_finish)
+        if pr_decoded.ok is no then
+            give back {ok: no, record: nothing, next: offset, message: pr_decoded.message}
+        end
+        set pr_record to {
+            name: pr_name.name,
+            type_num: pr_type.value,
+            type: dw_type_name(pr_type.value),
+            class_num: pr_class.value,
+            class: dw_class_name(pr_class.value),
+            ttl: pr_ttl.value,
+            data: pr_decoded.data,
+            section: section,
+            preference: nothing,
+            target: "",
+            txt: [],
+            soa: nothing
+        }
+        if pr_decoded.kind is "mx" then
+            set pr_record.preference to pr_decoded.preference
+            set pr_record.target to pr_decoded.target
+        end
+        if pr_decoded.kind is "txt" then
+            set pr_record.txt to pr_decoded.strings
+        end
+        if pr_decoded.kind is "soa" then
+            set pr_record.soa to pr_decoded.soa
+        end
+        give back {ok: yes, record: pr_record, next: pr_finish, message: ""}
+    end
+
+    to dw_parse_section(data, offset, count, section)
+        set ps_records to []
+        set ps_offset to offset
+        set ps_index to 0
+        while ps_index < count
+            set ps_parsed to dw_parse_rr(data, ps_offset, section)
+            if ps_parsed.ok is no then
+                give back {ok: no, records: ps_records, next: ps_offset, message: ps_parsed.message}
+            end
+            set ps_records to push(ps_records, ps_parsed.record)
+            set ps_offset to ps_parsed.next
+            set ps_index to ps_index + 1
+        end
+        give back {ok: yes, records: ps_records, next: ps_offset, message: ""}
+    end
+
+    to dw_parse(data)
+        if is_list(data) is no then
+            give back {ok: no, message: "DNS message must be a byte list"}
+        end
+        if dw_valid_bytes(data) is no then
+            give back {ok: no, message: "DNS message must contain only byte values between 0 and 255"}
+        end
+        if length(data) < DW_HEADER_BYTES then
+            give back {ok: no, message: "DNS message is shorter than its header"}
+        end
+        set dp_id to data[0] * 256 + data[1]
+        set dp_flags to data[2] * 256 + data[3]
+        set dp_qdcount to data[4] * 256 + data[5]
+        set dp_ancount to data[6] * 256 + data[7]
+        set dp_nscount to data[8] * 256 + data[9]
+        set dp_arcount to data[10] * 256 + data[11]
+        if dp_qdcount + dp_ancount + dp_nscount + dp_arcount > DW_MAX_RECORDS then
+            give back {ok: no, message: "DNS message declares too many records"}
+        end
+        set dp_offset to DW_HEADER_BYTES
+        set dp_questions to []
+        set dp_index to 0
+        while dp_index < dp_qdcount
+            set dp_qname to dw_read_name(data, dp_offset)
+            if dp_qname.ok is no then
+                give back {ok: no, message: dp_qname.message}
+            end
+            set dp_qtype to dw_read_u16(data, dp_qname.next)
+            set dp_qclass to dw_read_u16(data, dp_qname.next + 2)
+            if dp_qtype.ok is no or dp_qclass.ok is no then
+                give back {ok: no, message: "truncated DNS question"}
+            end
+            set dp_questions to push(dp_questions, {name: dp_qname.name, type_num: dp_qtype.value, type: dw_type_name(dp_qtype.value), class_num: dp_qclass.value, class: dw_class_name(dp_qclass.value)})
+            set dp_offset to dp_qname.next + 4
+            set dp_index to dp_index + 1
+        end
+        set dp_answers to dw_parse_section(data, dp_offset, dp_ancount, "answer")
+        if dp_answers.ok is no then
+            give back {ok: no, message: dp_answers.message}
+        end
+        set dp_authority to dw_parse_section(data, dp_answers.next, dp_nscount, "authority")
+        if dp_authority.ok is no then
+            give back {ok: no, message: dp_authority.message}
+        end
+        set dp_additional to dw_parse_section(data, dp_authority.next, dp_arcount, "additional")
+        if dp_additional.ok is no then
+            give back {ok: no, message: dp_additional.message}
+        end
+        set dp_rcode to dp_flags % 16
+        give back {
+            ok: yes,
+            id: dp_id,
+            flags: dp_flags,
+            qr: math.floor(dp_flags / 32768) % 2,
+            opcode: math.floor(dp_flags / 2048) % 16,
+            authoritative: math.floor(dp_flags / 1024) % 2,
+            truncated: math.floor(dp_flags / 512) % 2,
+            recursion_desired: math.floor(dp_flags / 256) % 2,
+            recursion_available: math.floor(dp_flags / 128) % 2,
+            rcode: dp_rcode,
+            rcode_text: dw_rcode_text(dp_rcode),
+            questions: dp_questions,
+            answers: dp_answers.records,
+            authority: dp_authority.records,
+            additional: dp_additional.records,
+            message: ""
+        }
+    end
+
+    to dw_build_query(name, type_number, class_number, id, recursion_desired)
+        set bq_name to dw_encode_name(name)
+        if length(bq_name) is 0 then
+            give back {ok: no, wire: [], message: "invalid DNS name '" + dw_text(name) + "'"}
+        end
+        set bq_wire to []
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(id))
+        set bq_flags to 0
+        if recursion_desired is yes then
+            set bq_flags to 256
+        end
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(bq_flags))
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(1))
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(0))
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(0))
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(0))
+        set bq_wire to dw_append_bytes(bq_wire, bq_name)
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(type_number))
+        set bq_wire to dw_append_bytes(bq_wire, dw_u16(class_number))
+        give back {ok: yes, wire: bq_wire, message: ""}
+    end
+
+    to dw_option(options, name, fallback)
+        if is_record(options) is no then
+            give back fallback
+        end
+        if name is in keys(options) then
+            give back collections.field(options, name)
+        end
+        give back fallback
+    end
+
+    to dw_prepend_tcp_length(data)
+        set tl_wire to dw_u16(length(data))
+        set tl_wire to dw_append_bytes(tl_wire, data)
+        give back tl_wire
+    end
+
+    to dw_encode_rr(spec)
+        set er_wire to dw_encode_name(dw_option(spec, "name", "."))
+        set er_wire to dw_append_bytes(er_wire, dw_u16(dw_option(spec, "type_num", 1)))
+        set er_wire to dw_append_bytes(er_wire, dw_u16(dw_option(spec, "class_num", 1)))
+        set er_wire to dw_append_bytes(er_wire, dw_u32(dw_option(spec, "ttl", 0)))
+        set er_rdata to dw_option(spec, "rdata", [])
+        set er_wire to dw_append_bytes(er_wire, dw_u16(length(er_rdata)))
+        set er_wire to dw_append_bytes(er_wire, er_rdata)
+        give back er_wire
+    end
+    to dw_build_response(query_wire, rcode, options, answers, authorities, additionals)
+        set br_query to dw_parse(query_wire)
+        if br_query.ok is no then
+            give back {ok: no, wire: [], message: "cannot build a response for an invalid query: " + br_query.message}
+        end
+        set br_flags to 32768 + (rcode % 16)
+        set br_flags to br_flags + (br_query.recursion_desired * 256)
+        if dw_option(options, "authoritative", no) is yes then
+            set br_flags to br_flags + 1024
+        end
+        if dw_option(options, "truncated", no) is yes then
+            set br_flags to br_flags + 512
+        end
+        if dw_option(options, "recursion_available", yes) is yes then
+            set br_flags to br_flags + 128
+        end
+        set br_wire to []
+        set br_wire to dw_append_bytes(br_wire, dw_u16(br_query.id))
+        set br_wire to dw_append_bytes(br_wire, dw_u16(br_flags))
+        set br_wire to dw_append_bytes(br_wire, dw_u16(length(br_query.questions)))
+        set br_wire to dw_append_bytes(br_wire, dw_u16(length(answers)))
+        set br_wire to dw_append_bytes(br_wire, dw_u16(length(authorities)))
+        set br_wire to dw_append_bytes(br_wire, dw_u16(length(additionals)))
+        for each br_question in br_query.questions
+            set br_wire to dw_append_bytes(br_wire, dw_encode_name(br_question.name))
+            set br_wire to dw_append_bytes(br_wire, dw_u16(br_question.type_num))
+            set br_wire to dw_append_bytes(br_wire, dw_u16(br_question.class_num))
+        end
+        for each br_rr in answers
+            set br_wire to dw_append_bytes(br_wire, dw_encode_rr(br_rr))
+        end
+        for each br_rr in authorities
+            set br_wire to dw_append_bytes(br_wire, dw_encode_rr(br_rr))
+        end
+        for each br_rr in additionals
+            set br_wire to dw_append_bytes(br_wire, dw_encode_rr(br_rr))
+        end
+        give back {ok: yes, wire: br_wire, message: ""}
+    end
+
+
+    to dw_rdata_a(value)
+        give back dw_parse_ipv4_text(value)
+    end
+
+    to dw_rdata_aaaa(value)
+        give back dw_parse_ipv6_text(value)
+    end
+
+    to dw_rdata_name(value)
+        give back dw_encode_name(value)
+    end
+
+    to dw_rdata_mx(preference, exchange)
+        set rm_wire to dw_u16(preference)
+        set rm_wire to dw_append_bytes(rm_wire, dw_encode_name(exchange))
+        give back rm_wire
+    end
+
+    to dw_rdata_txt(strings)
+        set rt_wire to []
+        for each rt_value in strings
+            set rt_bytes to bytes.from_text(dw_text(rt_value))
+            set rt_wire to push(rt_wire, length(rt_bytes) % 256)
+            set rt_wire to dw_append_bytes(rt_wire, rt_bytes)
+        end
+        give back rt_wire
+    end
+
+    to dw_rdata_soa(mname, rname, serial, refresh, retry, expire, minimum)
+        set rs_wire to dw_encode_name(mname)
+        set rs_wire to dw_append_bytes(rs_wire, dw_encode_name(rname))
+        set rs_wire to dw_append_bytes(rs_wire, dw_u32(serial))
+        set rs_wire to dw_append_bytes(rs_wire, dw_u32(refresh))
+        set rs_wire to dw_append_bytes(rs_wire, dw_u32(retry))
+        set rs_wire to dw_append_bytes(rs_wire, dw_u32(expire))
+        set rs_wire to dw_append_bytes(rs_wire, dw_u32(minimum))
+        give back rs_wire
+    end
+
+    to dw_base64url_bytes(data)
+        set bu_alphabet to "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        set bu_out to ""
+        set bu_index to 0
+        while bu_index < length(data)
+            set bu_b0 to dw_byte(data[bu_index])
+            set bu_b1 to 0
+            set bu_b2 to 0
+            if bu_index + 1 < length(data) then
+                set bu_b1 to dw_byte(data[bu_index + 1])
+            end
+            if bu_index + 2 < length(data) then
+                set bu_b2 to dw_byte(data[bu_index + 2])
+            end
+            set bu_triple to bu_b0 * 65536 + bu_b1 * 256 + bu_b2
+            set bu_out to bu_out + text.slice(bu_alphabet, math.floor(bu_triple / 262144) % 64, 1)
+            set bu_out to bu_out + text.slice(bu_alphabet, math.floor(bu_triple / 4096) % 64, 1)
+            if bu_index + 1 < length(data) then
+                set bu_out to bu_out + text.slice(bu_alphabet, math.floor(bu_triple / 64) % 64, 1)
+            end
+            if bu_index + 2 < length(data) then
+                set bu_out to bu_out + text.slice(bu_alphabet, bu_triple % 64, 1)
+            end
+            set bu_index to bu_index + 3
+        end
+        give back bu_out
+    end
+
+    export all
+end

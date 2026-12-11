@@ -1,0 +1,464 @@
+// Command-line surface for app-dog.
+//
+// Redblue has no process-exit API, so every command returns a result record
+// with an exit_code and a stderr string.  main() prints both; callers (and the
+// test suite) can assert the intended process status directly.
+module app_dog_cli
+
+    constant CLI_APP_NAME to "app-dog"
+    constant CLI_APP_VERSION to "0.1.0"
+    constant CLI_DEFAULT_TYPES to ["A"]
+
+    to cli_text(value)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        if value is nothing then
+            give back ""
+        end
+        give back to_text(value)
+    end
+
+    to cli_option_value(args, index, inline, had_equals)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        if had_equals is yes then
+            give back {ok: yes, value: inline, next: index + 1, message: ""}
+        end
+        if index + 1 < length(args) then
+            give back {ok: yes, value: args[index + 1], next: index + 2, message: ""}
+        end
+        give back {ok: no, value: "", next: index + 1, message: "missing value for " + args[index]}
+    end
+
+    to cli_number(value, minimum, maximum, label)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        try
+            set cn_number to to_number(text.trim(cli_text(value)))
+            if math.floor(cn_number) is not cn_number then
+                give back {ok: no, value: 0, message: label + " must be a whole number"}
+            end
+            set cn_number to math.floor(cn_number)
+            if cn_number < minimum or cn_number > maximum then
+                give back {ok: no, value: 0, message: label + " must be between " + to_text(minimum) + " and " + to_text(maximum)}
+            end
+            give back {ok: yes, value: cn_number, message: ""}
+        catch cn_error
+            give back {ok: no, value: 0, message: "invalid " + label + " '" + cli_text(value) + "'"}
+        end
+    end
+
+    to cli_default_options()
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        give back {
+            name: "",
+            types: [],
+            protocol: "udp",
+            resolver: "",
+            timeout: 5,
+            attempts: 2,
+            retry_delay_ms: 200,
+            max_backoff_ms: 2000,
+            tcp_fallback: yes,
+            id: nothing,
+            json: no,
+            color: "auto",
+            quiet: no,
+            short: no,
+            help: no,
+            version: no,
+            error: ""
+        }
+    end
+
+    to cli_add_types(options, value)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        set at_values to text.split(cli_text(value), ",")
+        for each at_type in at_values
+            set at_name to text.uppercase(text.trim(at_type))
+            if at_name is not "" then
+                set at_parsed to app_dog_wire.dw_type_number(at_name)
+                if at_parsed.ok is no then
+                    set options.error to at_parsed.message
+                    give back options
+                end
+                if at_name is in options.types then
+                    give back options
+                end
+                set options.types to push(options.types, at_name)
+            end
+        end
+        give back options
+    end
+
+    to cli_color_mode(value)
+        set cm_mode to text.lowercase(text.trim(cli_text(value)))
+        if cm_mode is "auto" or cm_mode is "always" or cm_mode is "never" then
+            give back yes
+        end
+        if cm_mode is "yes" or cm_mode is "no" or cm_mode is "true" or cm_mode is "false" or cm_mode is "1" or cm_mode is "0" then
+            give back yes
+        end
+        give back no
+    end
+
+    to cli_is_type(value)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        set it_name to text.uppercase(text.trim(cli_text(value)))
+        if it_name is "" then
+            give back no
+        end
+        set it_parsed to app_dog_wire.dw_type_number(it_name)
+        give back it_parsed.ok
+    end
+
+    to cli_parse(args)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        set op_options to cli_default_options()
+        set op_i to 0
+        set op_end to no
+        while op_i < length(args)
+            set op_token to cli_text(args[op_i])
+            set op_name to op_token
+            set op_inline to ""
+            set op_had_equals to no
+            if op_end is no and text.starts_with(op_token, "--") and text.contains(op_token, "=") then
+                set op_eq to text.index_of(op_token, "=")
+                set op_name to text.slice(op_token, 0, op_eq)
+                set op_inline to text.slice(op_token, op_eq + 1, length(op_token) - op_eq - 1)
+                set op_had_equals to yes
+            end
+            if op_end is yes then
+                if cli_is_type(op_token) then
+                    set op_options to cli_add_types(op_options, op_token)
+                else if op_options.name is "" then
+                    set op_options.name to op_token
+                else
+                    set op_options.error to "unexpected argument '" + op_token + "'"
+                end
+                set op_i to op_i + 1
+            else if op_token is "--" then
+                set op_end to yes
+                set op_i to op_i + 1
+            else if op_name is "-h" or op_name is "--help" then
+                set op_options.help to yes
+                set op_i to op_i + 1
+            else if op_name is "-V" or op_name is "--version" then
+                set op_options.version to yes
+                set op_i to op_i + 1
+            else if op_name is "-j" or op_name is "--json" then
+                set op_options.json to yes
+                set op_i to op_i + 1
+            else if op_name is "--no-color" or op_name is "--plain" then
+                set op_options.color to "never"
+                set op_i to op_i + 1
+            else if op_name is "--color" then
+                if op_had_equals then
+                    set op_options.color to op_inline
+                    set op_i to op_i + 1
+                else if op_i + 1 < length(args) and cli_color_mode(cli_text(args[op_i + 1])) then
+                    set op_options.color to args[op_i + 1]
+                    set op_i to op_i + 2
+                else
+                    set op_options.color to "always"
+                    set op_i to op_i + 1
+                end
+            else if op_name is "-t" or op_name is "--type" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options to cli_add_types(op_options, op_got.value)
+                if op_options.error is not "" then
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_i to op_got.next
+            else if op_name is "-p" or op_name is "--protocol" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options.protocol to app_dog_resolver.dr_normalize_protocol(op_got.value)
+                set op_i to op_got.next
+            else if op_name is "-r" or op_name is "--resolver" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options.resolver to op_got.value
+                set op_i to op_got.next
+            else if op_name is "--timeout" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_num to cli_number(op_got.value, 1, 3600, "timeout")
+                if op_num.ok is no then
+                    set op_options.error to op_num.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options.timeout to op_num.value
+                set op_i to op_got.next
+            else if op_name is "--retries" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_num to cli_number(op_got.value, 0, 10, "retries")
+                if op_num.ok is no then
+                    set op_options.error to op_num.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options.attempts to op_num.value + 1
+                set op_i to op_got.next
+            else if op_name is "--retry-delay" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_num to cli_number(op_got.value, 0, 60000, "retry delay")
+                if op_num.ok is no then
+                    set op_options.error to op_num.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options.retry_delay_ms to op_num.value
+                set op_i to op_got.next
+            else if op_name is "--max-backoff" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_num to cli_number(op_got.value, 0, 60000, "maximum backoff")
+                if op_num.ok is no then
+                    set op_options.error to op_num.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options.max_backoff_ms to op_num.value
+                set op_i to op_got.next
+            else if op_name is "--id" then
+                set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)
+                if op_got.ok is no then
+                    set op_options.error to op_got.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_num to cli_number(op_got.value, 0, 65535, "query id")
+                if op_num.ok is no then
+                    set op_options.error to op_num.message
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_options.id to op_num.value
+                set op_i to op_got.next
+            else if op_name is "--tcp-fallback" then
+                set op_options.tcp_fallback to yes
+                set op_i to op_i + 1
+            else if op_name is "--no-tcp-fallback" then
+                set op_options.tcp_fallback to no
+                set op_i to op_i + 1
+            else if op_name is "--quiet" then
+                set op_options.quiet to yes
+                set op_i to op_i + 1
+            else if op_name is "--short" then
+                set op_options.short to yes
+                set op_i to op_i + 1
+            else if text.starts_with(op_token, "@") and length(op_token) > 1 then
+                set op_options.resolver to text.slice(op_token, 1, length(op_token) - 1)
+                set op_i to op_i + 1
+            else if cli_is_type(op_token) then
+                set op_options to cli_add_types(op_options, op_token)
+                if op_options.error is not "" then
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_i to op_i + 1
+            else if text.starts_with(op_token, "-") then
+                set op_options.error to "unknown option '" + op_name + "'"
+                give back {ok: no, options: op_options, message: op_options.error}
+            else if op_options.name is "" then
+                set op_options.name to op_token
+                set op_i to op_i + 1
+            else
+                set op_options to cli_add_types(op_options, op_token)
+                if op_options.error is not "" then
+                    give back {ok: no, options: op_options, message: op_options.error}
+                end
+                set op_i to op_i + 1
+            end
+        end
+        if op_options.error is not "" then
+            give back {ok: no, options: op_options, message: op_options.error}
+        end
+        if op_options.help is no and op_options.version is no then
+            if op_options.name is "" then
+                give back {ok: no, options: op_options, message: "missing domain name"}
+            end
+            if app_dog_resolver.dr_protocol_valid(op_options.protocol) is no then
+                give back {ok: no, options: op_options, message: "unsupported protocol '" + op_options.protocol + "'"}
+            end
+            if length(op_options.types) is 0 then
+                set op_options.types to CLI_DEFAULT_TYPES
+            end
+        end
+        give back {ok: yes, options: op_options, message: ""}
+    end
+
+
+    to cli_build_resolver_options(options, type_name)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        give back {
+            protocol: options.protocol,
+            resolver: options.resolver,
+            timeout: options.timeout,
+            attempts: options.attempts,
+            retry_delay_ms: options.retry_delay_ms,
+            max_backoff_ms: options.max_backoff_ms,
+            tcp_fallback: options.tcp_fallback,
+            id: options.id,
+            sleep_enabled: yes,
+            transport_state: nothing,
+            color: options.color,
+            json: options.json,
+            quiet: options.quiet
+        }
+    end
+
+    to cli_usage()
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        set us_lines to [
+            CLI_APP_NAME + " " + CLI_APP_VERSION + " - DNS lookup with colored tables and JSON",
+            "",
+            "Usage:",
+            "  rb run src/app-dog.rbl NAME [TYPE ...] [options]",
+            "  rb run src/app-dog.rbl NAME --type A --type AAAA --json",
+            "",
+            "Options:",
+            "  -t, --type TYPE          record type: A, AAAA, MX, TXT, NS, SOA, CNAME (repeatable)",
+            "  -p, --protocol NAME      udp (default), tcp, tls, or https (DNS-over-HTTPS JSON)",
+            "  -r, --resolver VALUE     resolver host:port, @host:port, or https:// DoH URL",
+            "  --timeout SECONDS        per-attempt timeout hint (default 5)",
+            "  --retries N              additional retries after the first attempt (default 1)",
+            "  --retry-delay MS         first retry delay in milliseconds (default 200)",
+            "  --max-backoff MS         maximum retry delay in milliseconds (default 2000)",
+            "  --tcp-fallback           retry truncated UDP answers over TCP (default)",
+            "  --no-tcp-fallback        report truncated UDP answers without a TCP retry",
+            "  --id N                   fixed 16-bit DNS query id (default random)",
+            "  -j, --json               machine-readable JSON output",
+            "  --color[=MODE]           auto (default), always, or never",
+            "  --no-color, --plain      disable ANSI color",
+            "  --quiet                  suppress stderr diagnostics",
+            "  --short                  accepted for compatibility; tables are already compact",
+            "  -h, --help               show this help",
+            "  -V, --version            show the version",
+            "",
+            "Exit status: 0 success, 1 usage, 2 SERVFAIL, 3 NXDOMAIN, 4 timeout,",
+            "6 DNS/protocol error, 7 truncation failure, 8 transport blocked or unavailable.",
+            "Redblue has no process-exit API, so cli_run returns this status in exit_code.",
+            "Raw UDP/TCP/TLS sockets are not exposed by the Redblue core; use --protocol https",
+            "or the injected transport in the test resolver.",
+            "",
+            "JSON schema app-dog/v1:",
+            "  {schema, query{name,type,class,protocol,resolver,id}, status, exit_code,",
+            "   rcode, rcode_text, flags, counts, sections{question,answer,authority,additional},",
+            "   records, attempts, fallback, retry_delays, message, warnings}"
+        ]
+        give back text.join(us_lines, "\n")
+    end
+    to cli_run_with_transport(args, transport)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        set cr_parsed to cli_parse(args)
+        set cr_options to cr_parsed.options
+        if cr_parsed.ok is no then
+            set cr_stderr to CLI_APP_NAME + ": error: " + cr_parsed.message + "\nTry '" + CLI_APP_NAME + " --help' for usage."
+            if cr_options.quiet is yes then
+                set cr_stderr to ""
+            end
+            return {ok: no, status: 1, exit_code: 1, output: "", stderr: cr_stderr, results: [], message: cr_parsed.message}
+        end
+        if cr_options.help is yes then
+            give back {ok: yes, status: 0, exit_code: 0, output: cli_usage(), stderr: "", results: [], message: ""}
+        end
+        if cr_options.version is yes then
+            give back {ok: yes, status: 0, exit_code: 0, output: CLI_APP_NAME + " " + CLI_APP_VERSION, stderr: "", results: [], message: ""}
+        end
+        set cr_results to []
+        set cr_status to 0
+        set cr_message to ""
+        for each cr_type in cr_options.types
+            set cr_opts to cli_build_resolver_options(cr_options, cr_type)
+            set cr_result to app_dog_resolver.dr_resolve_with_transport(cr_options.name, cr_type, cr_opts, transport)
+            set cr_results to push(cr_results, cr_result)
+            if cr_status is 0 and cr_result.exit_code is not 0 then
+                set cr_status to cr_result.exit_code
+                set cr_message to cr_result.message
+            end
+        end
+        set cr_output to ""
+        if cr_options.json is yes then
+            if length(cr_results) is 1 then
+                set cr_output to app_dog_render.rn_render_json(cr_results[0])
+            else
+                set cr_output to app_dog_render.rn_render_json_many(cr_results)
+            end
+        else
+            set cr_blocks to []
+            for each cr_text_result in cr_results
+                set cr_blocks to push(cr_blocks, app_dog_render.rn_render_text(cr_text_result, cr_options))
+            end
+            set cr_output to text.join(cr_blocks, "\n\n")
+        end
+        set cr_stderr to ""
+        if cr_status is not 0 and cr_options.quiet is no then
+            set cr_stderr to CLI_APP_NAME + ": " + cr_message
+        end
+        give back {ok: cr_status is 0, status: cr_status, exit_code: cr_status, output: cr_output, stderr: cr_stderr, results: cr_results, message: cr_message}
+    end
+
+    to cli_run(args)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        give back cli_run_with_transport(args, nothing)
+    end
+
+    to main(args)
+        import app_dog_wire
+        import app_dog_resolver
+        import app_dog_render
+        set mn_result to cli_run(args)
+        if mn_result.output is not "" then
+            say mn_result.output
+        end
+        if mn_result.stderr is not "" then
+            for each mn_line in text.split(mn_result.stderr, "\n")
+                if mn_line is not "" then
+                    console.error(mn_line)
+                end
+            end
+        end
+        give back mn_result
+    end
+
+    export all
+end
