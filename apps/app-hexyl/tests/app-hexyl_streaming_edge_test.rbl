@@ -1,0 +1,132 @@
+// app-hexyl streaming and edge-case hardening tests.
+//
+// These cases exercise bounded chunk windows, short reads at arbitrary
+// boundaries, byte-range rendering, terminal-safe binary handling, and
+// stable color-disabled output. File-backed cases use unique /tmp paths and
+// clean up after themselves.
+test "hexyl streaming: chunk windows align at every boundary and short tail"
+    import hexyl_core to hx
+    set data to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    for each step in [1, 2, 3, 4, 5, 16]
+        for each start in [0, 1, 2, 3, 9, 10, 11]
+            for each want in [0, 1, 2, 5, 20]
+                set window to hx.hx_collect_window(data, start, want, step)
+                expect window.ok to be yes
+                set expected_size to 0
+                if start < length(data) then
+                    set expected_size to length(data) - start
+                    if want < expected_size then
+                        set expected_size to want
+                    end
+                end
+                expect window.size to be expected_size
+                set at to 0
+                while at < expected_size
+                    expect window.data[at] to be data[start + at]
+                    set at to at + 1
+                end
+            end
+        end
+    end
+end
+test "hexyl streaming: a window with no length consumes the remaining bytes"
+    import hexyl_core to hx
+    set data to [10, 11, 12, 13, 14, 15]
+    set window to hx.hx_collect_window(data, 2, nothing, 2)
+    expect window.ok to be yes
+    expect window.offset to be 2
+    expect window.size to be 4
+    expect window.data[0] to be 12
+    expect window.data[3] to be 15
+    expect window.source_size to be 6
+end
+test "hexyl streaming: range options render the exact requested rows"
+    import hexyl_core to hx
+    set data to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    set options to hx.hx_parse_args(["--skip", "5", "--length", "7", "--width", "4", "--no-color", "fixture.bin"])
+    expect length(options.errors) to be 0
+    expect options.offset to be 5
+    expect options.length to be 7
+    expect options.width to be 4
+    set state to hx.hx_initial_state(options, data)
+    set screen to hx.hx_render_screen(state)
+    expect text.contains(screen, "00000005  05 06 07 08  |....|") to be yes
+    expect text.contains(screen, "00000009  09 0a 0b     |... |") to be yes
+    expect text.contains(screen, "0000000d") to be no
+    expect text.contains(screen, "[") to be no
+end
+test "hexyl streaming: offset past end clamps and reports an empty range"
+    import hexyl_core to hx
+    set options to hx.hx_parse_args(["--skip", "9999", "--length", "8", "--no-color", "fixture.bin"])
+    set state to hx.hx_initial_state(options, [1, 2, 3, 4])
+    expect state.offset to be 3
+    set screen to hx.hx_render_screen(state)
+    expect text.contains(screen, "00000003  04") to be yes
+    expect text.contains(screen, "bytes 3-3 of 4") to be yes
+end
+test "hexyl streaming: every byte value renders without escapes or panics"
+    import hexyl_core to hx
+    set data to []
+    set value to 0
+    while value < 256
+        set data to push(data, value)
+        set value to value + 1
+    end
+    set view to {uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "ascii"}
+    set out to hx.hx_render_reverse({path: "all.bin", data: data, size: length(data), offset: 0, width: 64, rows: 8, use_color: no, color_mode: "never", limit: nothing, message: "", running: yes, show_help: no, search: nothing, search_hex: nothing, search_kind: "text", search_length: 0, search_match: nothing, uppercase: no, group_size: 8, show_ascii: yes, squeeze: no, border: "ascii", chunk_size: 4096, store_file: nothing, store: {version: 1, bookmarks: [], views: []}, store_digest: ""})
+    expect text.contains(out, "00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f") to be yes
+    expect text.contains(out, "f0 f1 f2 f3 f4 f5 f6 f7  f8 f9 fa fb fc fd fe ff") to be yes
+    expect text.contains(out, "[") to be no
+    expect length(text.split(out, "\n")) to be 4
+    expect text.contains(hx.hx_render_line_view(data, 0, 64, no, 64, nothing, 0, view), "|") to be yes
+end
+test "hexyl streaming: invalid utf8 files fail cleanly without escapes"
+    import hexyl_core to hx
+    set path to "/tmp/app-hexyl-invalid-utf8-stream.bin"
+    bytes.write(path, [255, 254, 0, 65, 10])
+    set loaded to hx.hx_load_file(path)
+    expect loaded.ok to be no
+    expect text.contains(loaded.message, "cannot read") to be yes
+    expect text.contains(loaded.message, "\n") to be no
+    expect text.contains(loaded.message, "") to be no
+    files.delete(path)
+end
+test "hexyl streaming: hex-dump input carries binary bytes safely"
+    import hexyl_core to hx
+    set path to "/tmp/app-hexyl-binary-dump-stream.txt"
+    files.write(path, "00000000  ff fe 00 01 09 0a 0d 20  7f 80 41 42 43 44 45 46  |....... ABCDEF|\n")
+    set loaded to hx.hx_load_hex_dump(path)
+    expect loaded.ok to be yes
+    expect loaded.size to be 16
+    set options to hx.hx_parse_args(["--no-color", "--from-hex", path])
+    set state to hx.hx_initial_state(options, loaded.data)
+    set screen to hx.hx_render_screen(state)
+    expect text.contains(screen, "ff fe 00 01 09 0a 0d 20  7f 80 41 42 43 44 45 46") to be yes
+    expect text.contains(screen, "|....... ..ABCDEF|") to be yes
+    expect text.contains(screen, "[") to be no
+    files.delete(path)
+end
+test "hexyl streaming: no-color rendering is stable for piped output"
+    import hexyl_core to hx
+    set options to hx.hx_parse_args(["--no-color", "--width", "8", "--border", "unicode", "fixture.bin"])
+    set data to [0, 9, 10, 13, 32, 65, 127, 128, 255]
+    set state to hx.hx_initial_state(options, data)
+    set first to hx.hx_render_screen(state)
+    set second to hx.hx_render_screen(state)
+    set third to hx.hx_render_screen(hx.hx_initial_state(hx.hx_parse_args(["--no-color", "--width", "8", "--border", "unicode", "fixture.bin"]), data))
+    expect first to be second
+    expect first to be third
+    expect text.contains(first, "[") to be no
+    expect text.contains(first, "00 09 0a 0d 20 41 7f 80") to be yes
+    expect text.contains(first, "ff") to be yes
+end
+test "hexyl streaming: zero-length sources render the empty marker deterministically"
+    import hexyl_core to hx
+    set options to hx.hx_parse_args(["--no-color", "empty.bin"])
+    set state to hx.hx_initial_state(options, [])
+    set screen to hx.hx_render_screen(state)
+    expect text.contains(screen, "(empty file)") to be yes
+    expect text.contains(screen, "empty file") to be yes
+    expect hx.hx_render_reverse(state) to be ""
+    expect text.contains(screen, "[") to be no
+end

@@ -28,6 +28,7 @@ apps/app-hexyl/
   tests/app-hexyl_resilience_test.rbl xxd offsets, CAS recovery, limits and aliases
   tests/app-hexyl_interop_test.rbl  od-style dumps, plain hex and refresh behavior
   tests/app-hexyl_production_test.rbl reverse-loop safety, repair-on-prune and CLI conflicts
+  tests/app-hexyl_streaming_edge_test.rbl chunk-boundary windows, ranges and binary safety
 ```
 
 ## Usage

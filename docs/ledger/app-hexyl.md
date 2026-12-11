@@ -75,6 +75,14 @@ parsing, interactive border changes, chunk sizing and short reads, windows at
 boundaries and past EOF, bounded file windows, and deterministic rendering of
 high/control/NUL bytes through the hex-dump path without raw escapes.
 
+A streaming-edge pass added exhaustive tests for every chunk/window boundary
+combination (unaligned starts, short tails, zero and past-EOF windows, and
+windows without an explicit length), exact `--skip`/`--length`/`--width` row
+output, all 256 byte values rendered without escapes, clean bounded errors for
+invalid-UTF-8 files, binary hex-dump input, and deterministic color-disabled
+output. Raw invalid-UTF-8 files remain rejected by `files.read` under HEXYL-001;
+`--from-hex` and direct byte lists render arbitrary binary data safely.
+
 These additions did not require new core features beyond HEXYL-006 to HEXYL-008:
 the hex formatter, byte classifier, ANSI styling, ASCII panel, offset/page
 navigation, text and hex-pattern search with forward/backward wrapping, relative
