@@ -18,7 +18,7 @@ module AppBat
     constant DEFAULT_MAX_BYTES to 67108864
     constant STREAM_PROBE_BYTES to 65536
     constant STREAM_CHUNK to 900000
-    constant STREAM_EOF_BLANKS to 8
+    constant STREAM_EOF_BLANKS to 4096
     constant MAX_RANGE to 9007199254740991
     constant MAX_DIGITS to 16
     constant MAX_DIFF_LINES to 2000
@@ -2570,6 +2570,17 @@ module AppBat
         give back {emit: length(fp_texts) > 0, texts: fp_texts, state: state}
     end
 
+    to bat_stream_invalid_utf8(state)
+        set state.binary to yes
+        if state.options.force_text is yes then
+            set state.summary to "Binary file <stdin> is not valid UTF-8 and cannot be displayed"
+        else
+            set state.summary to "Binary file <stdin> (invalid UTF-8) not shown; use --force to display it"
+        end
+        set state.phase to "done"
+        give back state
+    end
+
     to bat_stream_binary(state, raw_line)
         set sb_size to state.bytes + bat_byte_size(bat_stream_strip_cr(raw_line)) + 1
         set sb_check to bat_binary_check(raw_line)
@@ -2601,10 +2612,19 @@ module AppBat
         if text.contains(raw_line, "\t") then
             give back no
         end
+        if text.contains(raw_line, "\r") then
+            give back no
+        end
         if text.contains(raw_line, NUL) then
             give back no
         end
-        if regex_is_match(raw_line, "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]") is yes then
+        // Fast-path only pure ASCII text.  Non-ASCII lines fall through to the
+        // sanitising/highlighting path so bidi and zero-width controls are
+        // still replaced before they reach the terminal.
+        if length(bytes.from_text(raw_line)) is not length(raw_line) then
+            give back no
+        end
+        if regex_is_match(raw_line, "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]") is yes then
             give back no
         end
         give back yes
@@ -2633,7 +2653,7 @@ module AppBat
         set ff_line to bat_stream_strip_cr(raw_line)
         if state.detected is yes and bat_stream_fast_text(state, ff_line) is yes then
             set state.number to state.number + 1
-            set state.bytes to state.bytes + bat_byte_size(ff_line) + 1
+            set state.bytes to state.bytes + length(ff_line) + 1
             give back {emit: yes, texts: [ff_line], state: state}
         end
         if state.options.force_text is no then
@@ -2684,14 +2704,22 @@ module AppBat
             while si_inner < STREAM_CHUNK and si_done is no
                 set si_read_ok to yes
                 set si_raw to ""
+                set si_read_error to ""
                 try
                     set si_raw to input()
-                catch error
+                catch error of Error si_problem
                     set si_read_ok to no
+                    set si_read_error to text.lowercase(bat_text(si_problem.message))
                 end
                 if si_read_ok is no then
                     set si_done to yes
-                    if si_blank_run >= STREAM_EOF_BLANKS then
+                    if text.contains(si_read_error, "utf-8") or text.contains(si_read_error, "utf8") then
+                        set si_state to bat_stream_invalid_utf8(si_state)
+                        console.error(bat_sanitize(si_state.summary))
+                        if options.force_text is yes or options.binary is "refuse" then
+                            set si_had_error to yes
+                        end
+                    else if si_blank_run >= STREAM_EOF_BLANKS then
                         set si_had_error to no
                     else
                         set si_had_error to yes
@@ -2722,17 +2750,23 @@ module AppBat
                     end
                     set si_blank_run to 0
                     if si_done is no then
-                        set si_fed to bat_stream_feed(si_state, si_raw)
-                        set si_state to si_fed.state
-                        if si_state.binary is yes then
-                            console.error(bat_sanitize(si_state.summary))
-                            if options.binary is "refuse" then
-                                set si_had_error to yes
-                            end
-                            set si_done to yes
+                        if si_state.phase is "stream" and si_state.detected is yes and bat_stream_fast_text(si_state, si_raw) is yes then
+                            set si_state.number to si_state.number + 1
+                            set si_state.bytes to si_state.bytes + length(si_raw) + 1
+                            console.log(si_raw)
                         else
-                            for each si_text in si_fed.texts
-                                console.log(si_text)
+                            set si_fed to bat_stream_feed(si_state, si_raw)
+                            set si_state to si_fed.state
+                            if si_state.binary is yes then
+                                console.error(bat_sanitize(si_state.summary))
+                                if options.binary is "refuse" then
+                                    set si_had_error to yes
+                                end
+                                set si_done to yes
+                            else
+                                for each si_text in si_fed.texts
+                                    console.log(si_text)
+                                end
                             end
                         end
                     end

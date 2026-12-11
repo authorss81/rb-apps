@@ -148,3 +148,69 @@ test "bat stream: probe window flushes incrementally after the byte cap"
     expect feed.texts[0] to be big_part
     expect feed.state.phase to be "stream"
 end
+
+test "bat stream: fast path only accepts safe plain ASCII"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    expect app_bat_core.bat_stream_fast_text(state, "plain log line") to be yes
+    expect app_bat_core.bat_stream_fast_text(state, "a\tb") to be no
+    expect app_bat_core.bat_stream_fast_text(state, "a\rb") to be no
+    expect app_bat_core.bat_stream_fast_text(state, "a\u0000b") to be no
+    expect app_bat_core.bat_stream_fast_text(state, "a\u0001b") to be no
+    expect app_bat_core.bat_stream_fast_text(state, "caf\u00e9") to be no
+    expect app_bat_core.bat_stream_fast_text(state, "safe\u202eevil") to be no
+    set numbered to app_bat_core.bat_default_options()
+    set numbered.style_number to yes
+    set numbered_state to app_bat_core.bat_stream_new(numbered, nothing, theme, "none")
+    expect app_bat_core.bat_stream_fast_text(numbered_state, "plain") to be no
+end
+
+test "bat stream: non-ASCII and bidi controls are sanitised after the probe"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set state.phase to "stream"
+    set state.detected to yes
+    set state.language to nothing
+    set unicode to app_bat_core.bat_stream_feed(state, "caf\u00e9")
+    expect unicode.emit to be yes
+    expect unicode.texts[0] to be "caf\u00e9"
+    set bidi to app_bat_core.bat_stream_feed(unicode.state, "safe\u202eevil")
+    expect bidi.emit to be yes
+    expect text.contains(bidi.texts[0], "\u202e") to be no
+    expect bidi.texts[0] to be "safe?evil"
+end
+
+test "bat stream: fast path maintains byte counts without decoration"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set state.phase to "stream"
+    set state.detected to yes
+    set state.language to nothing
+    set first to app_bat_core.bat_stream_feed(state, "hello")
+    set second to app_bat_core.bat_stream_feed(first.state, "world!")
+    expect second.texts to be ["world!"]
+    expect second.state.number to be 2
+    expect second.state.bytes to be 13
+end
+
+test "bat stream: invalid UTF-8 stdin is summarised instead of dumped"
+    import app_bat_core
+    set opts to app_bat_core.bat_default_options()
+    set theme to app_bat_core.bat_theme_palette("ansi-dark")
+    set state to app_bat_core.bat_stream_new(opts, nothing, theme, "none")
+    set failed to app_bat_core.bat_stream_invalid_utf8(state)
+    expect failed.binary to be yes
+    expect failed.phase to be "done"
+    expect text.contains(failed.summary, "invalid UTF-8") to be yes
+    expect text.contains(failed.summary, "--force") to be yes
+    set forced to app_bat_core.bat_default_options()
+    set forced.force_text to yes
+    set forced_state to app_bat_core.bat_stream_new(forced, nothing, theme, "none")
+    expect app_bat_core.bat_stream_invalid_utf8(forced_state).binary to be yes
+end

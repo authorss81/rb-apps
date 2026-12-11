@@ -99,14 +99,22 @@ cat FILE | rb run src/app-bat.rb -
 - **Binary safety.** Files containing NUL bytes, a high proportion of control
   characters, or common magic headers (PDF, GIF, ELF, ZIP, BMP, TIFF, WebP,
   SQLite, bzip2, RAR) are summarised instead of dumped. Use `--force-text` to
-  override. Invalid UTF-8 is reported, not rendered.
+  override. Invalid UTF-8 on stdin is detected before it can reach the
+  terminal and is reported as binary; `--force` cannot recover those bytes
+  because the runtime's line reader raises before returning them.
 - **Bounded memory.** Standard input is rendered line by line through the
   runtime's line reader, so a 200 MiB pipe is not buffered as one string and
-  peak memory stays flat. Because the line reader cannot distinguish a final
-  blank line from end-of-file, trailing blank lines are dropped. File arguments
-  still use the whole-file reader and are refused above `--max-bytes`; baselines
-  from `.app-git-*` and `--diff-base` use the same byte cap before parsing.
-  Exact diffs are skipped above line/cell caps and replaced with a safe fallback
+  peak memory stays flat. The plain fast path validates each line with bounded
+  work, streams it straight through without building a token list, and keeps
+  line/byte counters correct. Blank runs are buffered and replayed when real
+  content follows, so a run of blank lines shorter than the end-of-file probe
+  does not stop the stream. Because the line reader returns the same empty
+  string for a blank line and end-of-file, the app treats 4096 consecutive
+  empty reads as EOF; trailing blank lines and a genuine run of 4096 or more
+  blank lines are therefore indistinguishable from EOF. File arguments still
+  use the whole-file reader and are refused above `--max-bytes`; baselines from
+  `.app-git-*` and `--diff-base` use the same byte cap before parsing. Exact
+  diffs are skipped above line/cell caps and replaced with a safe fallback
   gutter. The runtime's default step budget is 32 million instructions; very
   large streams need `REDBLUE_MAX_STEPS` raised (see the ledger).
 - **Terminal behaviour.** Colour and paging default to the terminal state:
