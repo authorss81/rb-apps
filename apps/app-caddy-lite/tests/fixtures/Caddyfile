@@ -1,0 +1,8 @@
+example.test {
+    root tests/fixtures/root
+    file_server
+}
+
+* {
+    respond 200 default-site
+}

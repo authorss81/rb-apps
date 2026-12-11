@@ -1,0 +1,3333 @@
+// app-caddy-lite: a single-process HTTP server core with a small Caddyfile-like
+// declarative configuration.  Redblue exposes no TCP listener, signal, stat,
+// or realpath primitive, so the listener, signal delivery, and file metadata
+// are represented by deterministic records that callers and tests can drive.
+// Static serving, routing, reverse-proxy request construction, access logging,
+// byte ranges, conditionals, and graceful-shutdown draining all operate on
+// ordinary text and records.
+module CaddyLite
+    constant CL_SERVER_NAME to "app-caddy-lite"
+    constant CL_SERVER_VERSION to "0.1.0"
+    constant CL_CRLF to "\r\n"
+    constant CL_DEFAULT_INDEX to "index.html"
+    constant CL_TEXT_TYPE to "text/plain; charset=utf-8"
+    constant CL_HTML_TYPE to "text/html; charset=utf-8"
+    constant CL_JSON_TYPE to "application/json; charset=utf-8"
+    constant CL_OCTET_TYPE to "application/octet-stream"
+    constant CL_HEADER_TOKEN_CHARS to "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    constant CL_DEFAULT_MAX_HEADER_BYTES to 65536
+    constant CL_DEFAULT_MAX_BODY_BYTES to 1048576
+    constant CL_MAX_RANGES to 64
+    constant CL_DEFAULT_GRACEFUL_TIMEOUT to 30
+    constant CL_DEFAULT_UPSTREAM to "http://127.0.0.1:8080"
+    constant CL_MONTHS to ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    // ---- text helpers -------------------------------------------------------
+
+    to slice_safe(ss_value, ss_start, ss_count)
+        if not is_text(ss_value) then
+            give back ""
+        end
+        set ss_start_ok to floor(ss_start)
+        if ss_start_ok < 0 then
+            set ss_start_ok to 0
+        end
+        if ss_start_ok > length(ss_value) then
+            set ss_start_ok to length(ss_value)
+        end
+        set ss_count_ok to floor(ss_count)
+        if ss_count_ok < 0 then
+            set ss_count_ok to 0
+        end
+        set ss_stop to ss_start_ok + ss_count_ok
+        if ss_stop > length(ss_value) then
+            set ss_stop to length(ss_value)
+        end
+        if ss_stop < ss_start_ok then
+            set ss_stop to ss_start_ok
+        end
+        give back text.slice(ss_value, ss_start_ok, ss_stop - ss_start_ok)
+    end
+
+    to char_at(ca_value, ca_index)
+        if not is_text(ca_value) then
+            give back ""
+        end
+        if ca_index < 0 or ca_index >= length(ca_value) then
+            give back ""
+        end
+        give back text.slice(ca_value, ca_index, 1)
+    end
+
+    to byte_length(bl_value)
+        if not is_text(bl_value) then
+            give back 0
+        end
+        give back length(bytes_from_text(bl_value))
+    end
+
+    to take_bytes_checked(tbc_value, tbc_count)
+        set tbc_bytes to bytes_from_text(tbc_value)
+        set tbc_size to floor(tbc_count)
+        if tbc_size < 0 then
+            set tbc_size to 0
+        end
+        if tbc_size > length(tbc_bytes) then
+            set tbc_size to length(tbc_bytes)
+        end
+        set tbc_text to ""
+        try
+            set tbc_text to bytes_text(take(tbc_bytes, tbc_size))
+        catch error
+            give back {ok: no, text: "", message: "invalid body encoding"}
+        end
+        give back {ok: yes, text: tbc_text, message: ""}
+    end
+
+    to strip_cr(sc_line)
+        if not is_text(sc_line) then
+            give back ""
+        end
+        if ends_with(sc_line, "\r") then
+            give back slice_safe(sc_line, 0, length(sc_line) - 1)
+        end
+        give back sc_line
+    end
+
+    to is_blank_text(ib_value)
+        if not is_text(ib_value) then
+            give back yes
+        end
+        if trim(ib_value) is "" then
+            give back yes
+        end
+        give back no
+    end
+
+    to guard_nonblank_text(gnt_value)
+        if not is_text(gnt_value) then
+            give back no
+        end
+        if trim(gnt_value) is "" then
+            give back no
+        end
+        give back yes
+    end
+
+    to guard_number_at_least(gna_value, gna_min)
+        if not is_number(gna_value) then
+            give back no
+        end
+        if gna_value < gna_min then
+            give back no
+        end
+        give back yes
+    end
+
+    to parse_int(pi_text)
+        if not is_text(pi_text) then
+            give back nothing
+        end
+        set pi_clean to trim(pi_text)
+        if pi_clean is "" then
+            give back nothing
+        end
+        set pi_start to 0
+        if char_at(pi_clean, 0) is "-" then
+            set pi_start to 1
+        else if char_at(pi_clean, 0) is "+" then
+            set pi_start to 1
+        end
+        if pi_start >= length(pi_clean) then
+            give back nothing
+        end
+        set pi_i to pi_start
+        while pi_i < length(pi_clean)
+            if text.index_of("0123456789", char_at(pi_clean, pi_i)) is nothing then
+                give back nothing
+            end
+            set pi_i to pi_i + 1
+        end
+        set pi_value to nothing
+        try
+            set pi_value to to_number(pi_clean)
+        catch error
+            give back nothing
+        end
+        give back floor(pi_value)
+    end
+
+    to hex_value(hv_char)
+        if length(hv_char) is not 1 then
+            give back nothing
+        end
+        give back text.index_of("0123456789abcdef", lowercase(hv_char))
+    end
+
+    to hex_to_number(hn_text)
+        if not is_text(hn_text) then
+            give back nothing
+        end
+        set hn_clean to trim(hn_text)
+        if hn_clean is "" then
+            give back nothing
+        end
+        set hn_value to 0
+        set hn_i to 0
+        while hn_i < length(hn_clean)
+            set hn_digit to hex_value(char_at(hn_clean, hn_i))
+            if hn_digit is nothing then
+                give back nothing
+            end
+            set hn_value to hn_value * 16 + hn_digit
+            set hn_i to hn_i + 1
+        end
+        give back hn_value
+    end
+
+    to percent_decode(pd_text, pd_plus)
+        if not is_text(pd_text) then
+            give back ""
+        end
+        set pd_bytes to []
+        set pd_i to 0
+        while pd_i < length(pd_text)
+            set pd_ch to char_at(pd_text, pd_i)
+            if pd_ch is "%" and pd_i + 2 < length(pd_text) then
+                set pd_hi to hex_value(char_at(pd_text, pd_i + 1))
+                set pd_lo to hex_value(char_at(pd_text, pd_i + 2))
+                if pd_hi is not nothing and pd_lo is not nothing then
+                    set pd_bytes to push(pd_bytes, pd_hi * 16 + pd_lo)
+                    set pd_i to pd_i + 3
+                else
+                    for each pd_raw in bytes_from_text(pd_ch)
+                        set pd_bytes to push(pd_bytes, pd_raw)
+                    end
+                    set pd_i to pd_i + 1
+                end
+            else if pd_ch is "+" and pd_plus is yes then
+                set pd_bytes to push(pd_bytes, 32)
+                set pd_i to pd_i + 1
+            else
+                for each pd_raw in bytes_from_text(pd_ch)
+                    set pd_bytes to push(pd_bytes, pd_raw)
+                end
+                set pd_i to pd_i + 1
+            end
+        end
+        set pd_out to ""
+        try
+            set pd_out to bytes_text(pd_bytes)
+        catch error
+            set pd_out to pd_text
+        end
+        give back pd_out
+    end
+
+    to normalize_path(np_path)
+        set np_value to np_path
+        if not is_text(np_value) then
+            set np_value to "/"
+        end
+        set np_value to text.replace(np_value, "\\", "/")
+        if not starts_with(np_value, "/") then
+            set np_value to "/" + np_value
+        end
+        set np_parts to text.split(np_value, "/")
+        set np_stack to []
+        for each np_part in np_parts
+            if np_part is ".." then
+                if length(np_stack) > 0 then
+                    set np_stack to take(np_stack, length(np_stack) - 1)
+                end
+            else if np_part is not "" and np_part is not "." then
+                set np_stack to push(np_stack, np_part)
+            end
+        end
+        set np_out to "/" + join(np_stack, "/")
+        if ends_with(np_value, "/") and np_out is not "/" then
+            set np_out to np_out + "/"
+        end
+        give back np_out
+    end
+
+    to has_parent_segment(hp_path)
+        if not is_text(hp_path) then
+            give back no
+        end
+        set hp_parts to text.split(text.replace(hp_path, "\\", "/"), "/")
+        for each hp_part in hp_parts
+            if hp_part is ".." then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to split_whitespace(sw_text)
+        set sw_result to []
+        set sw_current to ""
+        set sw_i to 0
+        while sw_i < length(sw_text)
+            set sw_ch to char_at(sw_text, sw_i)
+            if sw_ch is " " or sw_ch is "\t" then
+                if sw_current is not "" then
+                    set sw_result to push(sw_result, sw_current)
+                    set sw_current to ""
+                end
+            else
+                set sw_current to sw_current + sw_ch
+            end
+            set sw_i to sw_i + 1
+        end
+        if sw_current is not "" then
+            set sw_result to push(sw_result, sw_current)
+        end
+        give back sw_result
+    end
+
+    to is_header_token(iht_value)
+        if not is_text(iht_value) or iht_value is "" then
+            give back no
+        end
+        set iht_i to 0
+        while iht_i < length(iht_value)
+            if text.index_of(CL_HEADER_TOKEN_CHARS, char_at(iht_value, iht_i)) is nothing then
+                give back no
+            end
+            set iht_i to iht_i + 1
+        end
+        give back yes
+    end
+
+    to has_control_char(hcc_value)
+        if not is_text(hcc_value) then
+            give back no
+        end
+        set hcc_bytes to bytes_from_text(hcc_value)
+        for each hcc_byte in hcc_bytes
+            if hcc_byte < 32 and hcc_byte is not 9 then
+                give back yes
+            end
+            if hcc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to has_bare_lf(hbl_value)
+        if not is_text(hbl_value) then
+            give back no
+        end
+        set hbl_i to 0
+        while hbl_i < length(hbl_value)
+            if char_at(hbl_value, hbl_i) is "\n" then
+                if hbl_i is 0 or char_at(hbl_value, hbl_i - 1) is not "\r" then
+                    give back yes
+                end
+            end
+            set hbl_i to hbl_i + 1
+        end
+        give back no
+    end
+
+    to split_header_lines(shl_text)
+        set shl_value to text.replace(shl_text, "\r\n", "\n")
+        set shl_value to text.replace(shl_value, "\r", "\n")
+        give back text.split(shl_value, "\n")
+    end
+
+    to find_header_end(fhe_text)
+        set fhe_crlf to text.index_of(fhe_text, "\r\n\r\n")
+        set fhe_lf to text.index_of(fhe_text, "\n\n")
+        set fhe_pos to nothing
+        set fhe_width to 0
+        if fhe_crlf is not nothing then
+            set fhe_pos to fhe_crlf
+            set fhe_width to 4
+        end
+        if fhe_lf is not nothing then
+            if fhe_pos is nothing then
+                set fhe_pos to fhe_lf
+                set fhe_width to 2
+            else if fhe_lf < fhe_pos then
+                set fhe_pos to fhe_lf
+                set fhe_width to 2
+            end
+        end
+        if fhe_pos is nothing then
+            give back {found: no, index: 0, width: 0}
+        end
+        give back {found: yes, index: fhe_pos, width: fhe_width}
+    end
+
+    to absolute_target_tail(att_rest)
+        set att_slash to text.index_of(att_rest, "/")
+        set att_question to text.index_of(att_rest, "?")
+        set att_cut to att_slash
+        if att_cut is nothing then
+            set att_cut to att_question
+        else
+            if att_question is not nothing then
+                if att_question < att_cut then
+                    set att_cut to att_question
+                end
+            end
+        end
+        if att_cut is nothing then
+            give back "/"
+        end
+        if char_at(att_rest, att_cut) is "?" then
+            give back "/" + slice_safe(att_rest, att_cut, length(att_rest) - att_cut)
+        end
+        give back slice_safe(att_rest, att_cut, length(att_rest) - att_cut)
+    end
+
+    to parse_target(pt_target)
+        set pt_value to pt_target
+        if not is_text(pt_value) then
+            set pt_value to "/"
+        end
+        if pt_value is "*" then
+            give back {path: "*", query: "", target: "*", raw_path: "*"}
+        end
+        set pt_lower to lowercase(pt_value)
+        if starts_with(pt_lower, "http://") then
+            set pt_rest to slice_safe(pt_value, 7, length(pt_value) - 7)
+            set pt_value to absolute_target_tail(pt_rest)
+        else if starts_with(pt_lower, "https://") then
+            set pt_rest to slice_safe(pt_value, 8, length(pt_value) - 8)
+            set pt_value to absolute_target_tail(pt_rest)
+        end
+        set pt_fragment to text.index_of(pt_value, "#")
+        if pt_fragment is not nothing then
+            set pt_value to slice_safe(pt_value, 0, pt_fragment)
+        end
+        set pt_question to text.index_of(pt_value, "?")
+        set pt_raw_path to pt_value
+        set pt_query to ""
+        if pt_question is not nothing then
+            set pt_raw_path to slice_safe(pt_value, 0, pt_question)
+            set pt_query to slice_safe(pt_value, pt_question + 1, length(pt_value) - pt_question - 1)
+        end
+        set pt_decoded_path to percent_decode(pt_raw_path, no)
+        set pt_path to normalize_path(pt_decoded_path)
+        give back {path: pt_path, query: pt_query, target: pt_value, raw_path: pt_decoded_path}
+    end
+
+    to parse_query(pq_query)
+        set pq_result to []
+        if not is_text(pq_query) or pq_query is "" then
+            give back pq_result
+        end
+        set pq_parts to text.split(pq_query, "&")
+        for each pq_part in pq_parts
+            if pq_part is not "" then
+                set pq_equal to text.index_of(pq_part, "=")
+                set pq_name to pq_part
+                set pq_value to ""
+                if pq_equal is not nothing then
+                    set pq_name to slice_safe(pq_part, 0, pq_equal)
+                    set pq_value to slice_safe(pq_part, pq_equal + 1, length(pq_part) - pq_equal - 1)
+                end
+                set pq_result to push(pq_result, {name: percent_decode(pq_name, yes), value: percent_decode(pq_value, yes)})
+            end
+        end
+        give back pq_result
+    end
+
+    to query_value(qv_pairs, qv_name)
+        if not is_list(qv_pairs) then
+            give back nothing
+        end
+        for each qv_pair in qv_pairs
+            if is_record(qv_pair) then
+                if is_text(qv_pair.name) then
+                    if qv_pair.name is qv_name then
+                        give back qv_pair.value
+                    end
+                end
+            end
+        end
+        give back nothing
+    end
+
+    // ---- header helpers -----------------------------------------------------
+
+    to header_get(hg_headers, hg_name)
+        if not is_list(hg_headers) then
+            give back nothing
+        end
+        set hg_want to lowercase(hg_name)
+        for each hg_header in hg_headers
+            if is_record(hg_header) then
+                if is_text(hg_header.name) then
+                    if lowercase(hg_header.name) is hg_want then
+                        give back hg_header.value
+                    end
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to header_add(ha_headers, ha_name, ha_value)
+        set ha_result to ha_headers
+        if not is_list(ha_result) then
+            set ha_result to []
+        end
+        set ha_text to ha_value
+        if not is_text(ha_text) then
+            set ha_text to to_text(ha_text)
+        end
+        give back push(ha_result, {name: ha_name, value: ha_text})
+    end
+
+    to header_set(hs_headers, hs_name, hs_value)
+        set hs_result to []
+        set hs_want to lowercase(hs_name)
+        set hs_done to no
+        set hs_text to hs_value
+        if not is_text(hs_text) then
+            set hs_text to to_text(hs_text)
+        end
+        if is_list(hs_headers) then
+            for each hs_header in hs_headers
+                set hs_matches to no
+                if is_record(hs_header) then
+                    if is_text(hs_header.name) then
+                        if lowercase(hs_header.name) is hs_want then
+                            set hs_matches to yes
+                        end
+                    end
+                end
+                if hs_matches is yes then
+                    if hs_done is no then
+                        set hs_result to push(hs_result, {name: hs_name, value: hs_text})
+                        set hs_done to yes
+                    end
+                else
+                    set hs_result to push(hs_result, hs_header)
+                end
+            end
+        end
+        if hs_done is no then
+            set hs_result to push(hs_result, {name: hs_name, value: hs_text})
+        end
+        give back hs_result
+    end
+
+    to header_remove(hr_headers, hr_name)
+        set hr_result to []
+        if not is_list(hr_headers) then
+            give back hr_result
+        end
+        set hr_want to lowercase(hr_name)
+        for each hr_header in hr_headers
+            set hr_keep to yes
+            if is_record(hr_header) then
+                if is_text(hr_header.name) then
+                    if lowercase(hr_header.name) is hr_want then
+                        set hr_keep to no
+                    end
+                end
+            end
+            if hr_keep is yes then
+                set hr_result to push(hr_result, hr_header)
+            end
+        end
+        give back hr_result
+    end
+
+    to header_values(hv_headers, hv_name)
+        set hv_result to []
+        if not is_list(hv_headers) then
+            give back hv_result
+        end
+        set hv_want to lowercase(hv_name)
+        for each hv_header in hv_headers
+            if is_record(hv_header) then
+                if is_text(hv_header.name) then
+                    if lowercase(hv_header.name) is hv_want then
+                        set hv_result to push(hv_result, hv_header.value)
+                    end
+                end
+            end
+        end
+        give back hv_result
+    end
+
+    to header_join_values(hjn_headers, hjn_name)
+        give back join(header_values(hjn_headers, hjn_name), ", ")
+    end
+
+    to header_tokens(ht_headers, ht_name)
+        set ht_result to []
+        for each ht_value in header_values(ht_headers, ht_name)
+            if is_text(ht_value) then
+                for each ht_part in text.split(ht_value, ",")
+                    set ht_clean to lowercase(trim(ht_part))
+                    if ht_clean is not "" and contains(ht_result, ht_clean) is no then
+                        set ht_result to push(ht_result, ht_clean)
+                    end
+                end
+            end
+        end
+        give back ht_result
+    end
+
+    to header_has_token(hht_headers, hht_name, hht_token)
+        set hht_want to lowercase(trim(hht_token))
+        for each hht_value in header_tokens(hht_headers, hht_name)
+            if hht_value is hht_want then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to combined_range_header(crh_headers)
+        set crh_values to header_values(crh_headers, "range")
+        if length(crh_values) is 0 then
+            give back nothing
+        end
+        set crh_first to trim(crh_values[0])
+        if starts_with(lowercase(crh_first), "bytes=") is no then
+            give back crh_first
+        end
+        set crh_body to slice_safe(crh_first, 6, length(crh_first) - 6)
+        set crh_i to 1
+        while crh_i < length(crh_values)
+            set crh_next to trim(crh_values[crh_i])
+            if starts_with(lowercase(crh_next), "bytes=") then
+                set crh_next to slice_safe(crh_next, 6, length(crh_next) - 6)
+            end
+            if crh_next is not "" then
+                if crh_body is "" then
+                    set crh_body to crh_next
+                else
+                    set crh_body to crh_body + "," + crh_next
+                end
+            end
+            set crh_i to crh_i + 1
+        end
+        give back "bytes=" + crh_body
+    end
+
+    to normalize_etag(ne_value)
+        if not is_text(ne_value) then
+            give back ""
+        end
+        set ne_text to trim(ne_value)
+        if starts_with(ne_text, "W/") or starts_with(ne_text, "w/") then
+            set ne_text to trim(slice_safe(ne_text, 2, length(ne_text) - 2))
+        end
+        give back ne_text
+    end
+
+    to etag_matches(em_header, em_etag)
+        if em_header is nothing then
+            give back no
+        end
+        set em_want to normalize_etag(em_etag)
+        for each em_part in text.split(em_header, ",")
+            set em_clean to trim(em_part)
+            if em_clean is "*" then
+                give back yes
+            end
+            if normalize_etag(em_clean) is em_want then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to etag_strong_matches(esm_header, esm_etag)
+        if esm_header is nothing then
+            give back no
+        end
+        set esm_want to normalize_etag(esm_etag)
+        for each esm_part in text.split(esm_header, ",")
+            set esm_clean to trim(esm_part)
+            if esm_clean is "*" then
+                give back yes
+            end
+            if starts_with(esm_clean, "W/") is no and starts_with(esm_clean, "w/") is no then
+                if normalize_etag(esm_clean) is esm_want then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
+    // ---- HTTP dates ---------------------------------------------------------
+
+    to month_number(mn_name)
+        set mn_value to lowercase(trim(mn_name))
+        set mn_i to 0
+        while mn_i < length(CL_MONTHS)
+            if lowercase(CL_MONTHS[mn_i]) is mn_value then
+                give back mn_i + 1
+            end
+            set mn_i to mn_i + 1
+        end
+        give back nothing
+    end
+
+    to days_from_civil(dfc_year, dfc_month, dfc_day)
+        set dfc_y to floor(dfc_year)
+        if dfc_month <= 2 then
+            set dfc_y to dfc_y - 1
+        end
+        set dfc_era_pre to dfc_y
+        if dfc_y < 0 then
+            set dfc_era_pre to dfc_y - 399
+        end
+        set dfc_era to floor(dfc_era_pre / 400)
+        set dfc_yoe to dfc_y - dfc_era * 400
+        set dfc_mp_pre to dfc_month + 9
+        if dfc_month > 2 then
+            set dfc_mp_pre to dfc_month - 3
+        end
+        set dfc_doy to floor((153 * dfc_mp_pre + 2) / 5) + dfc_day - 1
+        set dfc_doe to dfc_yoe * 365 + floor(dfc_yoe / 4) - floor(dfc_yoe / 100) + dfc_doy
+        give back dfc_era * 146097 + dfc_doe - 719468
+    end
+
+    to epoch_from_parts(efp_year, efp_month, efp_day, efp_hour, efp_minute, efp_second)
+        set efp_days to days_from_civil(efp_year, efp_month, efp_day)
+        give back efp_days * 86400 + efp_hour * 3600 + efp_minute * 60 + efp_second
+    end
+
+    to parse_http_date(phd_text)
+        if not is_text(phd_text) then
+            give back nothing
+        end
+        set phd_clean to trim(phd_text)
+        if phd_clean is "" then
+            give back nothing
+        end
+        set phd_parts to split_whitespace(phd_clean)
+        set phd_year to nothing
+        set phd_month to nothing
+        set phd_day to nothing
+        set phd_time to ""
+        if length(phd_parts) >= 5 then
+            if ends_with(phd_parts[0], ",") then
+                set phd_day to parse_int(phd_parts[1])
+                set phd_month to month_number(phd_parts[2])
+                set phd_year to parse_int(phd_parts[3])
+                set phd_time to phd_parts[4]
+            end
+        end
+        if phd_month is nothing and length(phd_parts) is 1 then
+            set phd_iso to phd_parts[0]
+            set phd_t to text.index_of(phd_iso, "T")
+            if phd_t is nothing then
+                set phd_t to text.index_of(phd_iso, " ")
+            end
+            if phd_t is not nothing then
+                set phd_date to slice_safe(phd_iso, 0, phd_t)
+                set phd_time to slice_safe(phd_iso, phd_t + 1, length(phd_iso) - phd_t - 1)
+                set phd_date_parts to text.split(phd_date, "-")
+                if length(phd_date_parts) is 3 then
+                    set phd_year to parse_int(phd_date_parts[0])
+                    set phd_month to parse_int(phd_date_parts[1])
+                    set phd_day to parse_int(phd_date_parts[2])
+                end
+            end
+        end
+        if phd_year is nothing or phd_month is nothing or phd_day is nothing then
+            give back nothing
+        end
+        set phd_clock to text.split(phd_time, ":")
+        if length(phd_clock) < 3 then
+            give back nothing
+        end
+        set phd_hour to parse_int(phd_clock[0])
+        set phd_minute to parse_int(phd_clock[1])
+        set phd_second to parse_int(phd_clock[2])
+        if phd_hour is nothing or phd_minute is nothing or phd_second is nothing then
+            give back nothing
+        end
+        give back epoch_from_parts(phd_year, phd_month, phd_day, phd_hour, phd_minute, phd_second)
+    end
+
+    to http_date_format(hdf_epoch)
+        if not is_number(hdf_epoch) then
+            give back ""
+        end
+        give back time.format(hdf_epoch, "%a, %d %b %Y %H:%M:%S GMT")
+    end
+
+    // ---- request parsing ----------------------------------------------------
+
+    to parse_request_line(prl_line)
+        set prl_tokens to split_whitespace(prl_line)
+        if length(prl_tokens) is not 3 then
+            give back {ok: no, message: "malformed request line"}
+        end
+        set prl_method to uppercase(prl_tokens[0])
+        if is_header_token(prl_tokens[0]) is no then
+            give back {ok: no, message: "invalid method"}
+        end
+        set prl_target to prl_tokens[1]
+        if has_control_char(prl_target) is yes or contains(prl_target, "\t") then
+            give back {ok: no, message: "invalid control character in request target"}
+        end
+        set prl_version to prl_tokens[2]
+        if prl_version is not "HTTP/1.0" and prl_version is not "HTTP/1.1" then
+            give back {ok: no, message: "unsupported HTTP version"}
+        end
+        give back {ok: yes, method: prl_method, target: prl_target, version: prl_version}
+    end
+
+    to parse_header_line(phl_line)
+        set phl_colon to text.index_of(phl_line, ":")
+        if phl_colon is nothing then
+            give back {ok: no, message: "malformed header"}
+        end
+        if phl_colon > 0 then
+            set phl_before to char_at(phl_line, phl_colon - 1)
+            if phl_before is " " or phl_before is "\t" then
+                give back {ok: no, message: "whitespace before header colon"}
+            end
+        end
+        set phl_name to trim(slice_safe(phl_line, 0, phl_colon))
+        set phl_value to trim(slice_safe(phl_line, phl_colon + 1, length(phl_line) - phl_colon - 1))
+        if phl_name is "" then
+            give back {ok: no, message: "empty header name"}
+        end
+        if is_header_token(phl_name) is no then
+            give back {ok: no, message: "invalid header name"}
+        end
+        if has_control_char(phl_value) is yes then
+            give back {ok: no, message: "invalid control character in header"}
+        end
+        give back {ok: yes, header: {name: phl_name, value: phl_value}}
+    end
+
+    to decode_chunked_limited(dck_text, dck_max, dck_max_header, dck_framing)
+        set dck_pos to 0
+        set dck_body to ""
+        while yes
+            set dck_remain to slice_safe(dck_text, dck_pos, length(dck_text) - dck_pos)
+            set dck_newline to text.index_of(dck_remain, "\n")
+            if dck_newline is nothing then
+                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "incomplete chunk size"}
+            end
+            set dck_line_end to dck_pos + dck_newline
+            set dck_line_raw to slice_safe(dck_text, dck_pos, dck_line_end - dck_pos)
+            set dck_line_cr to ends_with(dck_line_raw, "\r")
+            if dck_framing is 4 and dck_line_cr is no then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "mixed line endings"}
+            end
+            if dck_framing is 2 and dck_line_cr is yes then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "mixed line endings"}
+            end
+            set dck_line to strip_cr(dck_line_raw)
+            set dck_semi to text.index_of(dck_line, ";")
+            if dck_semi is not nothing then
+                set dck_line to slice_safe(dck_line, 0, dck_semi)
+            end
+            set dck_size to hex_to_number(trim(dck_line))
+            if dck_size is nothing then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "invalid chunk size"}
+            end
+            if is_number(dck_max) then
+                if byte_length(dck_body) + dck_size > dck_max then
+                    give back {ok: no, need_more: no, oversized: yes, header_oversized: no, body: dck_body, consumed: dck_pos, message: "payload too large"}
+                end
+            end
+            set dck_data_start to dck_line_end + 1
+            if dck_size is 0 then
+                set dck_trailer_pos to dck_data_start
+                while yes
+                    set dck_trailer_remain to slice_safe(dck_text, dck_trailer_pos, length(dck_text) - dck_trailer_pos)
+                    set dck_trailer_newline to text.index_of(dck_trailer_remain, "\n")
+                    if dck_trailer_newline is nothing then
+                        give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dck_body, consumed: dck_trailer_pos, message: "incomplete trailer"}
+                    end
+                    set dck_trailer_end to dck_trailer_pos + dck_trailer_newline
+                    set dck_trailer_raw to slice_safe(dck_text, dck_trailer_pos, dck_trailer_end - dck_trailer_pos)
+                    set dck_trailer_line to strip_cr(dck_trailer_raw)
+                    set dck_trailer_pos to dck_trailer_end + 1
+                    if trim(dck_trailer_line) is "" then
+                        break
+                    end
+                    set dck_trailer_header to parse_header_line(dck_trailer_line)
+                    if dck_trailer_header.ok is no then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_trailer_pos, message: "invalid trailer header"}
+                    end
+                    set dck_trailer_name to lowercase(dck_trailer_header.header.name)
+                    if dck_trailer_name is "content-length" or dck_trailer_name is "transfer-encoding" or dck_trailer_name is "host" or dck_trailer_name is "connection" or dck_trailer_name is "trailer" then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_trailer_pos, message: "forbidden trailer header"}
+                    end
+                end
+                give back {ok: yes, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_trailer_pos}
+            end
+            set dck_rest to slice_safe(dck_text, dck_data_start, length(dck_text) - dck_data_start)
+            if byte_length(dck_rest) < dck_size then
+                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dck_body, consumed: dck_data_start, message: "incomplete chunk"}
+            end
+            set dck_chunk_result to take_bytes_checked(dck_rest, dck_size)
+            if dck_chunk_result.ok is no then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: dck_chunk_result.message}
+            end
+            set dck_body to dck_body + dck_chunk_result.text
+            set dck_pos to dck_data_start + length(dck_chunk_result.text)
+            set dck_after to slice_safe(dck_text, dck_pos, length(dck_text) - dck_pos)
+            if dck_framing is 4 then
+                if length(dck_after) < 2 then
+                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "incomplete chunk terminator"}
+                end
+                if slice_safe(dck_text, dck_pos, 2) is not "\r\n" then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "invalid chunk terminator"}
+                end
+                set dck_pos to dck_pos + 2
+            else
+                if length(dck_after) < 1 then
+                    give back {ok: no, need_more: yes, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "incomplete chunk terminator"}
+                end
+                if char_at(dck_text, dck_pos) is not "\n" then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, body: dck_body, consumed: dck_pos, message: "invalid chunk terminator"}
+                end
+                set dck_pos to dck_pos + 1
+            end
+        end
+    end
+
+    to parse_request_bounded(prb_raw, prb_max_body, prb_max_header)
+        if not is_text(prb_raw) then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "request is not text", fatal: yes}
+        end
+        set prb_head to find_header_end(prb_raw)
+        if prb_head.found is no then
+            give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete headers", fatal: no}
+        end
+        if is_number(prb_max_header) then
+            set prb_header_block to slice_safe(prb_raw, 0, prb_head.index + prb_head.width)
+            if byte_length(prb_header_block) > prb_max_header then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: yes, consumed: 0, request: nothing, message: "request header too large", fatal: yes}
+            end
+        end
+        set prb_header_text to slice_safe(prb_raw, 0, prb_head.index)
+        set prb_bare_cr to text.replace(prb_header_text, "\r\n", "")
+        if contains(prb_bare_cr, "\r") then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "bare carriage return", fatal: yes}
+        end
+        set prb_mixed to no
+        if prb_head.width is 2 then
+            if contains(prb_header_text, "\r\n") then
+                set prb_mixed to yes
+            end
+        else if has_bare_lf(prb_header_text) is yes then
+            set prb_mixed to yes
+        end
+        if prb_mixed is yes then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "mixed line endings", fatal: yes}
+        end
+        set prb_lines to split_header_lines(prb_header_text)
+        set prb_first to 0
+        while prb_first < length(prb_lines) and trim(prb_lines[prb_first]) is ""
+            set prb_first to prb_first + 1
+        end
+        if prb_first >= length(prb_lines) then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "missing request line", fatal: yes}
+        end
+        set prb_line_result to parse_request_line(prb_lines[prb_first])
+        if prb_line_result.ok is no then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: prb_line_result.message, fatal: yes}
+        end
+        set prb_headers to []
+        set prb_i to prb_first + 1
+        while prb_i < length(prb_lines)
+            set prb_line to prb_lines[prb_i]
+            if trim(prb_line) is not "" then
+                set prb_first_char to char_at(prb_line, 0)
+                if prb_first_char is " " or prb_first_char is "\t" then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "obsolete line folding", fatal: yes}
+                end
+                set prb_header_result to parse_header_line(prb_line)
+                if prb_header_result.ok is no then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: prb_header_result.message, fatal: yes}
+                end
+                set prb_headers to push(prb_headers, prb_header_result.header)
+            end
+            set prb_i to prb_i + 1
+        end
+        set prb_body_start to prb_head.index + prb_head.width
+        set prb_body to ""
+        set prb_consumed to prb_body_start
+        set prb_length to 0
+        set prb_has_length to no
+        set prb_length_numbers to []
+        for each prb_length_header in header_values(prb_headers, "content-length")
+            if is_text(prb_length_header) then
+                for each prb_length_part in text.split(prb_length_header, ",")
+                    set prb_length_number to parse_int(prb_length_part)
+                    if prb_length_number is nothing or prb_length_number < 0 then
+                        give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid content-length", fatal: yes}
+                    end
+                    if prb_has_length is no then
+                        set prb_length to prb_length_number
+                        set prb_has_length to yes
+                    end
+                    set prb_length_numbers to push(prb_length_numbers, prb_length_number)
+                end
+            end
+        end
+        if prb_has_length is yes then
+            for each prb_length_number in prb_length_numbers
+                if prb_length_number is not prb_length then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "conflicting content-length", fatal: yes}
+                end
+            end
+        end
+        set prb_transfer_headers to header_values(prb_headers, "transfer-encoding")
+        set prb_transfer_tokens to []
+        for each prb_transfer_header in prb_transfer_headers
+            if is_text(prb_transfer_header) then
+                for each prb_transfer_part in text.split(prb_transfer_header, ",")
+                    set prb_transfer_token to lowercase(trim(prb_transfer_part))
+                    if prb_transfer_token is not "" then
+                        set prb_transfer_tokens to push(prb_transfer_tokens, prb_transfer_token)
+                    end
+                end
+            end
+        end
+        if length(prb_transfer_headers) > 0 and length(prb_transfer_tokens) is 0 then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
+        end
+        set prb_chunked to no
+        if length(prb_transfer_tokens) > 0 then
+            if prb_has_length is yes then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "conflicting content-length and transfer-encoding", fatal: yes}
+            end
+            set prb_chunked_count to 0
+            for each prb_transfer_token in prb_transfer_tokens
+                if prb_transfer_token is not "chunked" then
+                    give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
+                end
+                set prb_chunked_count to prb_chunked_count + 1
+            end
+            if prb_chunked_count is not 1 then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "unsupported transfer-encoding", fatal: yes}
+            end
+            set prb_chunked to yes
+        end
+        if prb_chunked is yes then
+            set prb_decoded to decode_chunked_limited(slice_safe(prb_raw, prb_body_start, length(prb_raw) - prb_body_start), prb_max_body, prb_max_header, prb_head.width)
+            if prb_decoded.ok is no then
+                give back {ok: no, need_more: prb_decoded.need_more, oversized: prb_decoded.oversized, header_oversized: prb_decoded.header_oversized, consumed: 0, request: nothing, message: prb_decoded.message, fatal: prb_decoded.need_more is no}
+            end
+            set prb_body to prb_decoded.body
+            set prb_consumed to prb_body_start + prb_decoded.consumed
+        else
+            if is_number(prb_max_body) and prb_has_length is yes then
+                if prb_length > prb_max_body then
+                    give back {ok: no, need_more: no, oversized: yes, header_oversized: no, consumed: 0, request: nothing, message: "payload too large", fatal: yes}
+                end
+            end
+            set prb_remainder to slice_safe(prb_raw, prb_body_start, length(prb_raw) - prb_body_start)
+            if byte_length(prb_remainder) < prb_length then
+                give back {ok: no, need_more: yes, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "incomplete body", fatal: no}
+            end
+            set prb_body_result to take_bytes_checked(prb_remainder, prb_length)
+            if prb_body_result.ok is no then
+                give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: prb_body_result.message, fatal: yes}
+            end
+            set prb_body to prb_body_result.text
+            set prb_consumed to prb_body_start + length(prb_body)
+        end
+        set prb_bad_host to no
+        if prb_line_result.version is "HTTP/1.1" then
+            set prb_hosts to header_values(prb_headers, "host")
+            if length(prb_hosts) is not 1 then
+                set prb_bad_host to yes
+            else if is_blank_text(prb_hosts[0]) then
+                set prb_bad_host to yes
+            end
+        end
+        if prb_bad_host is yes then
+            give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "invalid host", fatal: yes}
+        end
+        set prb_target to parse_target(prb_line_result.target)
+        set prb_query_params to parse_query(prb_target.query)
+        set prb_request to {method: prb_line_result.method, target: prb_target.target, path: prb_target.path, raw_path: prb_target.raw_path, query: prb_target.query, query_params: prb_query_params, version: prb_line_result.version, headers: prb_headers, body: prb_body, params: []}
+        give back {ok: yes, need_more: no, oversized: no, header_oversized: no, consumed: prb_consumed, request: prb_request, message: "", fatal: no}
+    end
+
+    to parse_request(prq_raw)
+        give back parse_request_bounded(prq_raw, nothing, CL_DEFAULT_MAX_HEADER_BYTES)
+    end
+
+    to parse_requests(prqs_raw)
+        set prqs_result to []
+        set prqs_offset to 0
+        while prqs_offset < length(prqs_raw)
+            set prqs_rest to slice_safe(prqs_raw, prqs_offset, length(prqs_raw) - prqs_offset)
+            if trim(prqs_rest) is "" then
+                set prqs_offset to length(prqs_raw)
+            else
+                set prqs_parsed to parse_request(prqs_rest)
+                set prqs_result to push(prqs_result, prqs_parsed)
+                if prqs_parsed.ok is yes then
+                    if prqs_parsed.consumed <= 0 then
+                        break
+                    end
+                    set prqs_offset to prqs_offset + prqs_parsed.consumed
+                else
+                    break
+                end
+            end
+        end
+        give back prqs_result
+    end
+
+    // ---- responses ----------------------------------------------------------
+
+    to reason_phrase(rp_status)
+        if rp_status is 100 then
+            give back "Continue"
+        else if rp_status is 101 then
+            give back "Switching Protocols"
+        else if rp_status is 200 then
+            give back "OK"
+        else if rp_status is 201 then
+            give back "Created"
+        else if rp_status is 202 then
+            give back "Accepted"
+        else if rp_status is 204 then
+            give back "No Content"
+        else if rp_status is 205 then
+            give back "Reset Content"
+        else if rp_status is 206 then
+            give back "Partial Content"
+        else if rp_status is 301 then
+            give back "Moved Permanently"
+        else if rp_status is 302 then
+            give back "Found"
+        else if rp_status is 303 then
+            give back "See Other"
+        else if rp_status is 304 then
+            give back "Not Modified"
+        else if rp_status is 307 then
+            give back "Temporary Redirect"
+        else if rp_status is 308 then
+            give back "Permanent Redirect"
+        else if rp_status is 400 then
+            give back "Bad Request"
+        else if rp_status is 401 then
+            give back "Unauthorized"
+        else if rp_status is 403 then
+            give back "Forbidden"
+        else if rp_status is 404 then
+            give back "Not Found"
+        else if rp_status is 405 then
+            give back "Method Not Allowed"
+        else if rp_status is 408 then
+            give back "Request Timeout"
+        else if rp_status is 409 then
+            give back "Conflict"
+        else if rp_status is 411 then
+            give back "Length Required"
+        else if rp_status is 412 then
+            give back "Precondition Failed"
+        else if rp_status is 413 then
+            give back "Payload Too Large"
+        else if rp_status is 414 then
+            give back "URI Too Long"
+        else if rp_status is 416 then
+            give back "Range Not Satisfiable"
+        else if rp_status is 428 then
+            give back "Precondition Required"
+        else if rp_status is 429 then
+            give back "Too Many Requests"
+        else if rp_status is 431 then
+            give back "Request Header Fields Too Large"
+        else if rp_status is 500 then
+            give back "Internal Server Error"
+        else if rp_status is 501 then
+            give back "Not Implemented"
+        else if rp_status is 502 then
+            give back "Bad Gateway"
+        else if rp_status is 503 then
+            give back "Service Unavailable"
+        else if rp_status is 504 then
+            give back "Gateway Timeout"
+        else if rp_status is 505 then
+            give back "HTTP Version Not Supported"
+        end
+        give back "Unknown"
+    end
+
+    to make_response(mr_status, mr_headers, mr_body)
+        set mr_text to mr_body
+        if not is_text(mr_text) then
+            if mr_text is nothing then
+                set mr_text to ""
+            else
+                set mr_text to to_text(mr_text)
+            end
+        end
+        set mr_header_list to mr_headers
+        if not is_list(mr_header_list) then
+            set mr_header_list to []
+        end
+        give back {status: mr_status, reason: reason_phrase(mr_status), headers: mr_header_list, body: mr_text}
+    end
+
+    to text_response(tr_status, tr_body, tr_type)
+        set tr_content_type to tr_type
+        if not is_text(tr_content_type) or tr_content_type is "" then
+            set tr_content_type to CL_TEXT_TYPE
+        end
+        give back make_response(tr_status, header_add([], "Content-Type", tr_content_type), tr_body)
+    end
+
+    to html_response(hr_status, hr_body)
+        give back text_response(hr_status, hr_body, CL_HTML_TYPE)
+    end
+
+    to json_response(jr_status, jr_value, jr_headers)
+        set jr_result to header_set(jr_headers, "Content-Type", CL_JSON_TYPE)
+        give back make_response(jr_status, jr_result, json.stringify(jr_value))
+    end
+
+    to empty_response(er_status)
+        give back make_response(er_status, [], "")
+    end
+
+    to redirect_response(rd_status, rd_location)
+        give back make_response(rd_status, header_add([], "Location", rd_location), "")
+    end
+
+    to serialize_response(sr_response, sr_method)
+        set sr_status to 200
+        if is_record(sr_response) then
+            if is_number(sr_response.status) then
+                set sr_status to floor(sr_response.status)
+            end
+        end
+        if sr_status < 100 or sr_status > 999 then
+            set sr_status to 500
+        end
+        set sr_reason to reason_phrase(sr_status)
+        if is_record(sr_response) then
+            if is_text(sr_response.reason) then
+                if trim(sr_response.reason) is not "" then
+                    set sr_reason to sr_response.reason
+                end
+            end
+        end
+        set sr_headers to []
+        set sr_body to ""
+        if is_record(sr_response) then
+            if is_list(sr_response.headers) then
+                set sr_headers to sr_response.headers
+            end
+            if is_text(sr_response.body) then
+                set sr_body to sr_response.body
+            end
+        end
+        set sr_no_body to no
+        if sr_method is "HEAD" then
+            set sr_no_body to yes
+        end
+        if sr_status is 204 or sr_status is 205 or sr_status is 304 then
+            set sr_no_body to yes
+        end
+        if sr_status >= 100 and sr_status < 200 then
+            set sr_no_body to yes
+        end
+        set sr_clean_headers to []
+        for each sr_header in sr_headers
+            if is_record(sr_header) then
+                if is_text(sr_header.name) and is_text(sr_header.value) then
+                    if is_header_token(sr_header.name) is yes and has_control_char(sr_header.value) is no then
+                        set sr_clean_headers to push(sr_clean_headers, {name: sr_header.name, value: sr_header.value})
+                    end
+                end
+            end
+        end
+        set sr_headers to sr_clean_headers
+        if sr_status is 204 then
+            set sr_headers to header_remove(sr_headers, "Content-Length")
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        else if sr_status is 304 then
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        else if sr_status is 205 then
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        else if sr_status >= 100 and sr_status < 200 then
+            set sr_headers to header_remove(sr_headers, "Content-Length")
+            set sr_headers to header_remove(sr_headers, "Transfer-Encoding")
+        end
+        if sr_status is 205 then
+            set sr_headers to header_set(sr_headers, "Content-Length", "0")
+        else if sr_status is not 204 and sr_status is not 304 then
+            if sr_status < 100 or sr_status >= 200 then
+                set sr_headers to header_set(sr_headers, "Content-Length", to_text(byte_length(sr_body)))
+            end
+        end
+        if header_get(sr_headers, "Server") is nothing then
+            set sr_headers to header_set(sr_headers, "Server", CL_SERVER_NAME + "/" + CL_SERVER_VERSION)
+        end
+        if header_get(sr_headers, "Date") is nothing then
+            set sr_headers to header_set(sr_headers, "Date", http_date_format(time.now().seconds))
+        end
+        set sr_output to "HTTP/1.1 " + to_text(sr_status) + " " + sr_reason + CL_CRLF
+        for each sr_header in sr_headers
+            set sr_output to sr_output + sr_header.name + ": " + sr_header.value + CL_CRLF
+        end
+        set sr_output to sr_output + CL_CRLF
+        if sr_no_body is no then
+            set sr_output to sr_output + sr_body
+        end
+        give back sr_output
+    end
+
+    // ---- conditionals, MIME and ranges -------------------------------------
+
+    to evaluate_conditionals(ec_request, ec_etag, ec_last_modified, ec_method)
+        if not is_record(ec_request) or not is_list(ec_request.headers) then
+            give back {handled: no, response: nothing}
+        end
+        set ec_match_values to header_values(ec_request.headers, "if-match")
+        if length(ec_match_values) > 0 then
+            if etag_strong_matches(join(ec_match_values, ", "), ec_etag) is no then
+                give back {handled: yes, response: make_response(412, header_add([], "Content-Type", CL_TEXT_TYPE), "Precondition Failed\n")}
+            end
+        end
+        set ec_ius_values to header_values(ec_request.headers, "if-unmodified-since")
+        if length(ec_ius_values) > 0 and is_number(ec_last_modified) then
+            set ec_ius to parse_http_date(ec_ius_values[0])
+            if ec_ius is not nothing then
+                if ec_last_modified > ec_ius then
+                    give back {handled: yes, response: make_response(412, header_add([], "Content-Type", CL_TEXT_TYPE), "Precondition Failed\n")}
+                end
+            end
+        end
+        set ec_none_values to header_values(ec_request.headers, "if-none-match")
+        if length(ec_none_values) > 0 then
+            if etag_matches(join(ec_none_values, ", "), ec_etag) is yes then
+                if ec_method is "GET" or ec_method is "HEAD" then
+                    set ec_headers to header_add([], "ETag", ec_etag)
+                    if is_number(ec_last_modified) then
+                        set ec_headers to header_add(ec_headers, "Last-Modified", http_date_format(ec_last_modified))
+                    end
+                    give back {handled: yes, response: make_response(304, ec_headers, "")}
+                end
+                give back {handled: yes, response: make_response(412, header_add([], "Content-Type", CL_TEXT_TYPE), "Precondition Failed\n")}
+            end
+            // If-None-Match takes precedence over If-Modified-Since.
+            give back {handled: no, response: nothing}
+        end
+        set ec_ims_values to header_values(ec_request.headers, "if-modified-since")
+        if length(ec_ims_values) > 0 and is_number(ec_last_modified) then
+            set ec_ims to parse_http_date(ec_ims_values[0])
+            if ec_ims is not nothing then
+                if ec_last_modified <= ec_ims then
+                    if ec_method is "GET" or ec_method is "HEAD" then
+                        set ec_headers to header_add([], "ETag", ec_etag)
+                        set ec_headers to header_add(ec_headers, "Last-Modified", http_date_format(ec_last_modified))
+                        give back {handled: yes, response: make_response(304, ec_headers, "")}
+                    end
+                end
+            end
+        end
+        give back {handled: no, response: nothing}
+    end
+
+    to mime_type(mt_path)
+        set mt_ext to path.extension(mt_path)
+        if mt_ext is nothing then
+            give back CL_OCTET_TYPE
+        end
+        set mt_ext to lowercase(mt_ext)
+        if mt_ext is "html" or mt_ext is "htm" then
+            give back CL_HTML_TYPE
+        else if mt_ext is "css" then
+            give back "text/css; charset=utf-8"
+        else if mt_ext is "js" or mt_ext is "mjs" then
+            give back "application/javascript; charset=utf-8"
+        else if mt_ext is "json" then
+            give back CL_JSON_TYPE
+        else if mt_ext is "txt" or mt_ext is "log" then
+            give back CL_TEXT_TYPE
+        else if mt_ext is "md" or mt_ext is "markdown" then
+            give back "text/markdown; charset=utf-8"
+        else if mt_ext is "xml" then
+            give back "application/xml; charset=utf-8"
+        else if mt_ext is "svg" then
+            give back "image/svg+xml"
+        else if mt_ext is "png" then
+            give back "image/png"
+        else if mt_ext is "jpg" or mt_ext is "jpeg" then
+            give back "image/jpeg"
+        else if mt_ext is "gif" then
+            give back "image/gif"
+        else if mt_ext is "webp" then
+            give back "image/webp"
+        else if mt_ext is "ico" then
+            give back "image/x-icon"
+        else if mt_ext is "woff" then
+            give back "font/woff"
+        else if mt_ext is "woff2" then
+            give back "font/woff2"
+        else if mt_ext is "ttf" then
+            give back "font/ttf"
+        else if mt_ext is "otf" then
+            give back "font/otf"
+        else if mt_ext is "pdf" then
+            give back "application/pdf"
+        else if mt_ext is "wasm" then
+            give back "application/wasm"
+        end
+        give back CL_OCTET_TYPE
+    end
+
+    to content_range_header(crh_start, crh_finish, crh_total)
+        give back "bytes " + to_text(crh_start) + "-" + to_text(crh_finish) + "/" + to_text(crh_total)
+    end
+
+    to byte_slice_text(bst_text, bst_start, bst_finish)
+        if not is_text(bst_text) then
+            give back ""
+        end
+        if bst_finish < bst_start then
+            give back ""
+        end
+        set bst_bytes to bytes_from_text(bst_text)
+        set bst_count to bst_finish - bst_start + 1
+        set bst_part to take(skip(bst_bytes, bst_start), bst_count)
+        set bst_out to ""
+        try
+            set bst_out to bytes_text(bst_part)
+        catch error
+            set bst_out to ""
+        end
+        give back bst_out
+    end
+
+    to parse_range_part(prp_text, prp_total)
+        set prp_clean to trim(prp_text)
+        set prp_dash to text.index_of(prp_clean, "-")
+        if prp_dash is nothing then
+            give back {ok: no, start: 0, finish: 0, suffix: no, unsatisfiable: no}
+        end
+        set prp_left to trim(slice_safe(prp_clean, 0, prp_dash))
+        set prp_right to trim(slice_safe(prp_clean, prp_dash + 1, length(prp_clean) - prp_dash - 1))
+        if prp_total < 0 then
+            set prp_total to 0
+        end
+        if prp_left is "" then
+            if prp_right is "" then
+                give back {ok: no, start: 0, finish: 0, suffix: yes, unsatisfiable: no}
+            end
+            set prp_count to parse_int(prp_right)
+            if prp_count is nothing or prp_count < 0 then
+                give back {ok: no, start: 0, finish: 0, suffix: yes, unsatisfiable: no}
+            end
+            if prp_count is 0 or prp_total is 0 then
+                give back {ok: yes, start: 0, finish: -1, suffix: yes, unsatisfiable: yes}
+            end
+            set prp_start to prp_total - prp_count
+            if prp_start < 0 then
+                set prp_start to 0
+            end
+            give back {ok: yes, start: prp_start, finish: prp_total - 1, suffix: yes, unsatisfiable: no}
+        end
+        set prp_start to parse_int(prp_left)
+        if prp_start is nothing or prp_start < 0 then
+            give back {ok: no, start: 0, finish: 0, suffix: no, unsatisfiable: no}
+        end
+        if prp_right is "" then
+            if prp_start >= prp_total then
+                give back {ok: yes, start: prp_start, finish: -1, suffix: no, unsatisfiable: yes}
+            end
+            give back {ok: yes, start: prp_start, finish: prp_total - 1, suffix: no, unsatisfiable: no}
+        end
+        set prp_finish to parse_int(prp_right)
+        if prp_finish is nothing or prp_finish < 0 then
+            give back {ok: no, start: 0, finish: 0, suffix: no, unsatisfiable: no}
+        end
+        if prp_start > prp_finish or prp_start >= prp_total then
+            give back {ok: yes, start: prp_start, finish: prp_finish, suffix: no, unsatisfiable: yes}
+        end
+        if prp_finish >= prp_total then
+            set prp_finish to prp_total - 1
+        end
+        give back {ok: yes, start: prp_start, finish: prp_finish, suffix: no, unsatisfiable: no}
+    end
+
+    to parse_ranges(prs_text, prs_total)
+        if not is_text(prs_text) then
+            give back {ok: no, ranges: [], unsatisfiable: no}
+        end
+        set prs_value to trim(prs_text)
+        if starts_with(lowercase(prs_value), "bytes=") is no then
+            give back {ok: no, ranges: [], unsatisfiable: no}
+        end
+        set prs_body to slice_safe(prs_value, 6, length(prs_value) - 6)
+        set prs_ranges to []
+        set prs_any to no
+        set prs_all_unsat to yes
+        for each prs_part in text.split(prs_body, ",")
+            if trim(prs_part) is not "" then
+                set prs_parsed to parse_range_part(prs_part, prs_total)
+                if prs_parsed.ok is no then
+                    give back {ok: no, ranges: [], unsatisfiable: no}
+                end
+                set prs_any to yes
+                if prs_parsed.unsatisfiable is no then
+                    set prs_ranges to push(prs_ranges, {start: prs_parsed.start, finish: prs_parsed.finish})
+                    set prs_all_unsat to no
+                end
+            end
+        end
+        if prs_any is no then
+            give back {ok: no, ranges: [], unsatisfiable: no}
+        end
+        if prs_all_unsat is yes then
+            give back {ok: yes, ranges: [], unsatisfiable: yes}
+        end
+        give back {ok: yes, ranges: prs_ranges, unsatisfiable: no}
+    end
+
+    to multipart_range_response(mpr_body, mpr_type, mpr_ranges, mpr_etag, mpr_last_modified)
+        set mpr_boundary to "app-caddy-lite-range-boundary"
+        while contains(mpr_body, mpr_boundary)
+            set mpr_boundary to mpr_boundary + "x"
+        end
+        set mpr_total to byte_length(mpr_body)
+        set mpr_parts to []
+        for each mpr_range in mpr_ranges
+            set mpr_piece to byte_slice_text(mpr_body, mpr_range.start, mpr_range.finish)
+            set mpr_head to "--" + mpr_boundary + CL_CRLF
+            set mpr_head to mpr_head + "Content-Type: " + mpr_type + CL_CRLF
+            set mpr_head to mpr_head + "Content-Range: " + content_range_header(mpr_range.start, mpr_range.finish, mpr_total) + CL_CRLF + CL_CRLF
+            set mpr_parts to push(mpr_parts, mpr_head + mpr_piece + CL_CRLF)
+        end
+        set mpr_out to join(mpr_parts, "")
+        set mpr_out to mpr_out + "--" + mpr_boundary + "--" + CL_CRLF
+        set mpr_headers to header_add([], "Content-Type", "multipart/byteranges; boundary=" + mpr_boundary)
+        set mpr_headers to header_add(mpr_headers, "ETag", mpr_etag)
+        set mpr_headers to header_add(mpr_headers, "Accept-Ranges", "bytes")
+        set mpr_headers to header_add(mpr_headers, "Cache-Control", "no-cache")
+        if is_number(mpr_last_modified) then
+            set mpr_headers to header_add(mpr_headers, "Last-Modified", http_date_format(mpr_last_modified))
+        end
+        give back make_response(206, mpr_headers, mpr_out)
+    end
+
+    to range_response(rrs_request, rrs_body, rrs_type, rrs_etag, rrs_last_modified)
+        set rrs_header to combined_range_header(rrs_request.headers)
+        if rrs_header is nothing then
+            give back nothing
+        end
+        set rrs_if_ranges to header_values(rrs_request.headers, "if-range")
+        if length(rrs_if_ranges) > 1 then
+            give back nothing
+        end
+        if length(rrs_if_ranges) is 1 then
+            set rrs_if_range to trim(rrs_if_ranges[0])
+            if starts_with(rrs_if_range, "\"") or starts_with(rrs_if_range, "W/") or starts_with(rrs_if_range, "w/") then
+                if etag_strong_matches(rrs_if_range, rrs_etag) is no then
+                    give back nothing
+                end
+            else if is_number(rrs_last_modified) then
+                set rrs_if_date to parse_http_date(rrs_if_range)
+                if rrs_if_date is nothing or rrs_last_modified > rrs_if_date then
+                    give back nothing
+                end
+            else
+                give back nothing
+            end
+        end
+        set rrs_total to byte_length(rrs_body)
+        set rrs_parsed to parse_ranges(rrs_header, rrs_total)
+        if rrs_parsed.ok is no then
+            give back nothing
+        end
+        if length(rrs_parsed.ranges) > CL_MAX_RANGES then
+            give back nothing
+        end
+        if rrs_parsed.unsatisfiable is yes then
+            set rrs_headers to header_add([], "Content-Range", "bytes */" + to_text(rrs_total))
+            set rrs_headers to header_add(rrs_headers, "Accept-Ranges", "bytes")
+            set rrs_headers to header_add(rrs_headers, "ETag", rrs_etag)
+            set rrs_headers to header_add(rrs_headers, "Content-Type", CL_TEXT_TYPE)
+            give back make_response(416, rrs_headers, "Range Not Satisfiable\n")
+        end
+        if length(rrs_parsed.ranges) is 1 then
+            set rrs_range to rrs_parsed.ranges[0]
+            set rrs_piece to byte_slice_text(rrs_body, rrs_range.start, rrs_range.finish)
+            set rrs_headers to header_add([], "Content-Type", rrs_type)
+            set rrs_headers to header_add(rrs_headers, "Content-Range", content_range_header(rrs_range.start, rrs_range.finish, rrs_total))
+            set rrs_headers to header_add(rrs_headers, "Accept-Ranges", "bytes")
+            set rrs_headers to header_add(rrs_headers, "ETag", rrs_etag)
+            set rrs_headers to header_add(rrs_headers, "Cache-Control", "no-cache")
+            if is_number(rrs_last_modified) then
+                set rrs_headers to header_add(rrs_headers, "Last-Modified", http_date_format(rrs_last_modified))
+            end
+            give back make_response(206, rrs_headers, rrs_piece)
+        end
+        give back multipart_range_response(rrs_body, rrs_type, rrs_parsed.ranges, rrs_etag, rrs_last_modified)
+    end
+
+    // ---- static files and containment --------------------------------------
+
+    to is_directory(isd_path)
+        if not is_text(isd_path) then
+            give back no
+        end
+        if files.exists(isd_path) is no then
+            give back no
+        end
+        set isd_result to no
+        try
+            set isd_list to path.list(isd_path)
+            if is_list(isd_list) then
+                set isd_result to yes
+            end
+        catch error
+            set isd_result to no
+        end
+        give back isd_result
+    end
+
+    to path_appears_directory_link(padl_path)
+        if is_directory(padl_path) is no then
+            give back no
+        end
+        set padl_text to to_text(padl_path)
+        set padl_name to path.filename(padl_text)
+        if padl_name is nothing then
+            give back no
+        end
+        set padl_parent to path.parent(padl_text)
+        if padl_parent is nothing then
+            give back no
+        end
+        set padl_link_list to "?"
+        set padl_real_list to "!"
+        try
+            set padl_link_list to join(path.list(padl_text + "/.."), "\n")
+            set padl_real_list to join(path.list(to_text(padl_parent)), "\n")
+        catch error
+            set padl_link_list to "?"
+            set padl_real_list to "!"
+        end
+        if padl_link_list is padl_real_list then
+            set padl_probe to padl_text + "/../" + padl_name
+            if files.exists(padl_probe) is yes then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to static_path_confined(spc_root, spc_candidate)
+        set spc_root_text to to_text(spc_root)
+        set spc_candidate_text to to_text(spc_candidate)
+        set spc_root_resolved to to_text(path.resolve(spc_root_text))
+        set spc_candidate_resolved to to_text(path.resolve(spc_candidate_text))
+        set spc_prefix to spc_root_resolved
+        if ends_with(spc_prefix, "/") is no then
+            set spc_prefix to spc_prefix + "/"
+        end
+        if spc_candidate_resolved is not spc_root_resolved and starts_with(spc_candidate_resolved, spc_prefix) is no then
+            give back no
+        end
+        if path_appears_directory_link(spc_root_text) is yes then
+            give back no
+        end
+        if is_directory(spc_candidate_text) is yes and path_appears_directory_link(spc_candidate_text) is yes then
+            give back no
+        end
+        set spc_rel to ""
+        if starts_with(spc_candidate_resolved, spc_prefix) then
+            set spc_rel to slice_safe(spc_candidate_resolved, length(spc_prefix), length(spc_candidate_resolved) - length(spc_prefix))
+        end
+        if spc_rel is not "" then
+            set spc_parts to text.split(spc_rel, "/")
+            set spc_current to spc_root_text
+            set spc_i to 0
+            while spc_i < length(spc_parts) - 1
+                set spc_current to to_text(path.join(spc_current, spc_parts[spc_i]))
+                if path_appears_directory_link(spc_current) is yes then
+                    give back no
+                end
+                set spc_i to spc_i + 1
+            end
+        end
+        give back yes
+    end
+
+    to last_modified_for(lmf_path, lmf_options)
+        if not is_record(lmf_options) then
+            give back nothing
+        end
+        if is_number(lmf_options.last_modified) then
+            give back lmf_options.last_modified
+        end
+        if is_list(lmf_options.metadata) then
+            for each lmf_entry in lmf_options.metadata
+                if is_record(lmf_entry) then
+                    if is_text(lmf_entry.path) and is_number(lmf_entry.mtime) then
+                        if lmf_entry.path is lmf_path then
+                            give back lmf_entry.mtime
+                        end
+                    end
+                end
+            end
+        end
+        set lmf_sidecar to lmf_path + ".meta"
+        if files.exists(lmf_sidecar) is yes then
+            set lmf_text to ""
+            try
+                set lmf_text to files.read(lmf_sidecar)
+            catch error
+                set lmf_text to ""
+            end
+            if trim(lmf_text) is not "" then
+                set lmf_parsed to nothing
+                try
+                    set lmf_parsed to json.parse(lmf_text)
+                catch error
+                    set lmf_parsed to nothing
+                end
+                if is_record(lmf_parsed) then
+                    if is_number(lmf_parsed.mtime) then
+                        give back lmf_parsed.mtime
+                    end
+                    if is_number(lmf_parsed.last_modified) then
+                        give back lmf_parsed.last_modified
+                    end
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to resolve_static(rs_root, rs_path, rs_options)
+        if rs_root is nothing then
+            give back {ok: no, status: 404, path: nothing, content_type: "", last_modified: nothing}
+        end
+        if not is_text(rs_path) then
+            give back {ok: no, status: 400, path: nothing, content_type: "", last_modified: nothing}
+        end
+        if has_control_char(rs_path) is yes then
+            give back {ok: no, status: 400, path: nothing, content_type: "", last_modified: nothing}
+        end
+        if has_parent_segment(rs_path) is yes then
+            give back {ok: no, status: 403, path: nothing, content_type: "", last_modified: nothing}
+        end
+        set rs_index to CL_DEFAULT_INDEX
+        if is_record(rs_options) then
+            if is_text(rs_options.index) then
+                set rs_index to rs_options.index
+            end
+        end
+        set rs_clean to normalize_path(rs_path)
+        set rs_rel to slice_safe(rs_clean, 1, length(rs_clean) - 1)
+        if rs_rel is "" then
+            set rs_rel to rs_index
+        else if ends_with(rs_clean, "/") then
+            set rs_rel to rs_rel + rs_index
+        end
+        set rs_full to to_text(path.join(rs_root, rs_rel))
+        set rs_is_dir to no
+        if is_directory(rs_full) is yes then
+            set rs_is_dir to yes
+        end
+        if rs_is_dir is yes then
+            set rs_full to to_text(path.join(rs_full, rs_index))
+        end
+        set rs_candidates to [rs_full]
+        if files.exists(rs_full) is no and ends_with(rs_clean, "/") is no and rs_is_dir is no then
+            set rs_candidates to push(rs_candidates, to_text(path.join(rs_full, rs_index)))
+            if path.extension(rs_full) is nothing then
+                set rs_candidates to push(rs_candidates, rs_full + ".html")
+            end
+        end
+        set rs_chosen to nothing
+        for each rs_candidate in rs_candidates
+            if files.exists(rs_candidate) is yes and rs_chosen is nothing then
+                set rs_chosen to rs_candidate
+            end
+        end
+        if rs_chosen is nothing then
+            give back {ok: no, status: 404, path: nothing, content_type: "", last_modified: nothing}
+        end
+        if static_path_confined(rs_root, rs_chosen) is no then
+            give back {ok: no, status: 403, path: nothing, content_type: "", last_modified: nothing}
+        end
+        give back {ok: yes, status: 200, path: rs_chosen, content_type: mime_type(rs_chosen), last_modified: last_modified_for(rs_chosen, rs_options)}
+    end
+
+    to serve_static(ss_request, ss_root, ss_options)
+        if not is_record(ss_request) then
+            give back make_response(400, header_add([], "Content-Type", CL_TEXT_TYPE), "Bad Request\n")
+        end
+        if ss_request.method is not "GET" and ss_request.method is not "HEAD" then
+            set ss_wrong_headers to header_add([], "Allow", "GET, HEAD")
+            set ss_wrong_headers to header_add(ss_wrong_headers, "Content-Type", CL_TEXT_TYPE)
+            give back make_response(405, ss_wrong_headers, "Method Not Allowed\n")
+        end
+        set ss_path to ss_request.path
+        if is_text(ss_request.raw_path) then
+            set ss_path to ss_request.raw_path
+        else if is_text(ss_path) then
+            set ss_path to percent_decode(ss_path, no)
+        else
+            set ss_path to "/"
+        end
+        set ss_resolved to resolve_static(ss_root, ss_path, ss_options)
+        if ss_resolved.ok is no then
+            if ss_resolved.status is 403 then
+                give back make_response(403, header_add([], "Content-Type", CL_TEXT_TYPE), "Forbidden\n")
+            end
+            if ss_resolved.status is 400 then
+                give back make_response(400, header_add([], "Content-Type", CL_TEXT_TYPE), "Bad Request\n")
+            end
+            give back make_response(404, header_add([], "Content-Type", CL_TEXT_TYPE), "Not Found\n")
+        end
+        set ss_body to ""
+        try
+            set ss_body to files.read(ss_resolved.path)
+        catch error
+            give back make_response(500, header_add([], "Content-Type", CL_TEXT_TYPE), "Internal Server Error\n")
+        end
+        set ss_etag to "\"" + hash.sha256(ss_body) + "\""
+        set ss_headers to header_add([], "Content-Type", ss_resolved.content_type)
+        set ss_headers to header_add(ss_headers, "ETag", ss_etag)
+        set ss_headers to header_add(ss_headers, "Accept-Ranges", "bytes")
+        set ss_headers to header_add(ss_headers, "Cache-Control", "no-cache")
+        if is_number(ss_resolved.last_modified) then
+            set ss_headers to header_add(ss_headers, "Last-Modified", http_date_format(ss_resolved.last_modified))
+        end
+        set ss_cond to evaluate_conditionals(ss_request, ss_etag, ss_resolved.last_modified, ss_request.method)
+        if ss_cond.handled is yes then
+            set ss_cond_headers to ss_cond.response.headers
+            set ss_cond_headers to header_set(ss_cond_headers, "ETag", ss_etag)
+            set ss_cond_headers to header_set(ss_cond_headers, "Accept-Ranges", "bytes")
+            if is_number(ss_resolved.last_modified) then
+                set ss_cond_headers to header_set(ss_cond_headers, "Last-Modified", http_date_format(ss_resolved.last_modified))
+            end
+            if ss_cond.response.status is 304 then
+                set ss_cond_headers to header_set(ss_cond_headers, "Cache-Control", "no-cache")
+            end
+            give back make_response(ss_cond.response.status, ss_cond_headers, ss_cond.response.body)
+        end
+        set ss_range to range_response(ss_request, ss_body, ss_resolved.content_type, ss_etag, ss_resolved.last_modified)
+        if ss_range is not nothing then
+            give back ss_range
+        end
+        give back make_response(200, ss_headers, ss_body)
+    end
+
+    // ---- declarative configuration -----------------------------------------
+
+    to new_config(nc_marker)
+        give back {
+            ok: yes,
+            sites: [],
+            routes: [],
+            options: {
+                graceful_timeout: CL_DEFAULT_GRACEFUL_TIMEOUT,
+                index: CL_DEFAULT_INDEX,
+                access_log: "",
+                log_format: "json",
+                max_header: CL_DEFAULT_MAX_HEADER_BYTES,
+                max_body: CL_DEFAULT_MAX_BODY_BYTES
+            },
+            errors: [],
+            message: ""
+        }
+    end
+
+    to parse_address(pad_address)
+        set pad_value to trim(pad_address)
+        set pad_value to text.replace(pad_value, "{", "")
+        set pad_value to trim(pad_value)
+        if pad_value is "" or pad_value is "*" then
+            give back {host: "*", port: 80, raw: pad_value}
+        end
+        set pad_lower to lowercase(pad_value)
+        if starts_with(pad_lower, "http://") then
+            set pad_value to slice_safe(pad_value, 7, length(pad_value) - 7)
+        else if starts_with(pad_lower, "https://") then
+            set pad_value to slice_safe(pad_value, 8, length(pad_value) - 8)
+        end
+        set pad_slash to text.index_of(pad_value, "/")
+        if pad_slash is not nothing then
+            set pad_value to slice_safe(pad_value, 0, pad_slash)
+        end
+        if starts_with(pad_value, ":") then
+            set pad_port to parse_int(slice_safe(pad_value, 1, length(pad_value) - 1))
+            if pad_port is nothing then
+                set pad_port to 80
+            end
+            give back {host: "*", port: pad_port, raw: pad_address}
+        end
+        set pad_colon to text.index_of(pad_value, ":")
+        if pad_colon is not nothing then
+            set pad_host to lowercase(slice_safe(pad_value, 0, pad_colon))
+            set pad_port to parse_int(slice_safe(pad_value, pad_colon + 1, length(pad_value) - pad_colon - 1))
+            if pad_port is nothing then
+                set pad_port to 80
+            end
+            give back {host: pad_host, port: pad_port, raw: pad_address}
+        end
+        give back {host: lowercase(pad_value), port: 80, raw: pad_address}
+    end
+
+    to matcher_match(mm_pattern, mm_path)
+        set mm_pat to normalize_path(mm_pattern)
+        if mm_pattern is "*" or mm_pattern is "" then
+            give back {ok: yes, params: [], kind: "catchall", length: 0}
+        end
+        if ends_with(mm_pat, "/") and mm_pat is not "/" then
+            set mm_pat to slice_safe(mm_pat, 0, length(mm_pat) - 1)
+        end
+        if ends_with(mm_pat, "/*") then
+            set mm_base to slice_safe(mm_pat, 0, length(mm_pat) - 2)
+            if mm_base is "" then
+                set mm_base to "/"
+            end
+            if mm_base is "/" then
+                give back {ok: yes, params: [], kind: "prefix", length: 0}
+            end
+            if mm_path is mm_base or starts_with(mm_path, mm_base + "/") then
+                give back {ok: yes, params: [], kind: "prefix", length: length(mm_base)}
+            end
+            give back {ok: no, params: [], kind: "prefix", length: length(mm_base)}
+        end
+        if ends_with(mm_pat, "*") then
+            set mm_base to slice_safe(mm_pat, 0, length(mm_pat) - 1)
+            if starts_with(mm_path, mm_base) then
+                give back {ok: yes, params: [], kind: "prefix", length: length(mm_base)}
+            end
+            give back {ok: no, params: [], kind: "prefix", length: length(mm_base)}
+        end
+        set mm_want_parts to []
+        if mm_pat is not "/" then
+            set mm_want_parts to text.split(slice_safe(mm_pat, 1, length(mm_pat) - 1), "/")
+        end
+        set mm_has_param to no
+        for each mm_part in mm_want_parts
+            if starts_with(mm_part, ":") then
+                set mm_has_param to yes
+            end
+        end
+        set mm_clean_path to mm_path
+        set mm_q to text.index_of(mm_clean_path, "?")
+        if mm_q is not nothing then
+            set mm_clean_path to slice_safe(mm_clean_path, 0, mm_q)
+        end
+        if mm_has_param is no then
+            if mm_clean_path is mm_pat then
+                give back {ok: yes, params: [], kind: "exact", length: length(mm_pat)}
+            end
+            give back {ok: no, params: [], kind: "exact", length: length(mm_pat)}
+        end
+        set mm_actual_parts to []
+        if mm_clean_path is not "/" then
+            set mm_actual_parts to text.split(slice_safe(mm_clean_path, 1, length(mm_clean_path) - 1), "/")
+        end
+        if length(mm_want_parts) is not length(mm_actual_parts) then
+            give back {ok: no, params: [], kind: "param", length: length(mm_pat)}
+        end
+        set mm_params to []
+        set mm_i to 0
+        while mm_i < length(mm_want_parts)
+            set mm_want to mm_want_parts[mm_i]
+            set mm_actual to mm_actual_parts[mm_i]
+            if starts_with(mm_want, ":") then
+                set mm_params to push(mm_params, {name: slice_safe(mm_want, 1, length(mm_want) - 1), value: mm_actual})
+            else if mm_want is not mm_actual then
+                give back {ok: no, params: [], kind: "param", length: length(mm_pat)}
+            end
+            set mm_i to mm_i + 1
+        end
+        give back {ok: yes, params: mm_params, kind: "param", length: length(mm_pat)}
+    end
+
+    to request_host(rh_request)
+        if not is_record(rh_request) then
+            give back "*"
+        end
+        set rh_host to header_get(rh_request.headers, "host")
+        if not is_text(rh_host) or trim(rh_host) is "" then
+            give back "*"
+        end
+        set rh_value to lowercase(trim(rh_host))
+        set rh_colon to text.index_of(rh_value, ":")
+        if rh_colon is not nothing then
+            set rh_value to slice_safe(rh_value, 0, rh_colon)
+        end
+        if rh_value is "" then
+            give back "*"
+        end
+        give back rh_value
+    end
+
+    to route_host_score(rhs_route_host, rhs_request_host)
+        if rhs_route_host is "*" or rhs_route_host is "" then
+            give back 0
+        end
+        if starts_with(rhs_route_host, "*.") then
+            set rhs_suffix to slice_safe(rhs_route_host, 1, length(rhs_route_host) - 1)
+            if ends_with(rhs_request_host, rhs_suffix) and rhs_request_host is not slice_safe(rhs_suffix, 1, length(rhs_suffix) - 1) then
+                give back 50000
+            end
+            give back -1
+        end
+        if rhs_route_host is rhs_request_host then
+            give back 100000
+        end
+        give back -1
+    end
+
+    to route_method_match(rmm_route_method, rmm_request_method)
+        if rmm_route_method is "*" or rmm_route_method is "" then
+            give back 0
+        end
+        if rmm_route_method is rmm_request_method then
+            give back 100
+        end
+        if rmm_route_method is "GET" and rmm_request_method is "HEAD" then
+            give back 90
+        end
+        give back -1
+    end
+
+    to add_config_route(acr_config, acr_route)
+        set acr_result to acr_config
+        set acr_next to acr_route
+        set acr_next.order to length(acr_result.routes)
+        if not is_text(acr_next.method) then
+            set acr_next.method to "*"
+        end
+        if not is_text(acr_next.pattern) or acr_next.pattern is "" then
+            set acr_next.pattern to "*"
+        end
+        if not is_text(acr_next.host) or acr_next.host is "" then
+            set acr_next.host to "*"
+        end
+        set acr_result.routes to push(acr_result.routes, acr_next)
+        give back acr_result
+    end
+
+    to matcher_token(mt_token)
+        if mt_token is "*" then
+            give back yes
+        end
+        if starts_with(mt_token, "/") then
+            give back yes
+        end
+        give back no
+    end
+
+    to parse_config(pcfg_text)
+        set pcfg_config to new_config(0)
+        if not is_text(pcfg_text) then
+            set pcfg_config.ok to no
+            set pcfg_config.message to "configuration is not text"
+            set pcfg_config.errors to push(pcfg_config.errors, pcfg_config.message)
+            give back pcfg_config
+        end
+        set pcfg_lines to text.split(pcfg_text, "\n")
+        set pcfg_in_site to no
+        set pcfg_site to {hosts: [], root: "", index: CL_DEFAULT_INDEX, graceful_timeout: nothing, order: 0}
+        set pcfg_route_match to nothing
+        set pcfg_route_depth to 0
+        set pcfg_line_no to 0
+        for each pcfg_line in pcfg_lines
+            set pcfg_line_no to pcfg_line_no + 1
+            set pcfg_work to pcfg_line
+            set pcfg_hash to text.index_of(pcfg_work, "#")
+            if pcfg_hash is not nothing then
+                set pcfg_work to slice_safe(pcfg_work, 0, pcfg_hash)
+            end
+            set pcfg_work to trim(pcfg_work)
+            if pcfg_work is not "" then
+                if pcfg_in_site is no then
+                    set pcfg_open to ends_with(pcfg_work, "{")
+                    set pcfg_head to trim(text.replace(pcfg_work, "{", ""))
+                    if pcfg_open is yes then
+                        set pcfg_site to {hosts: [], root: "", index: CL_DEFAULT_INDEX, graceful_timeout: nothing, order: length(pcfg_config.sites)}
+                        if pcfg_head is not "" then
+                            for each pcfg_addr_part in text.split(pcfg_head, ",")
+                                set pcfg_addr to parse_address(pcfg_addr_part)
+                                set pcfg_site.hosts to push(pcfg_site.hosts, pcfg_addr.host)
+                                set pcfg_site.port to pcfg_addr.port
+                            end
+                        end
+                        if length(pcfg_site.hosts) is 0 then
+                            set pcfg_site.hosts to ["*"]
+                        end
+                        set pcfg_config.sites to push(pcfg_config.sites, pcfg_site)
+                        set pcfg_in_site to yes
+                    else
+                        set pcfg_tokens to split_whitespace(pcfg_work)
+                        if length(pcfg_tokens) >= 2 and pcfg_tokens[0] is "graceful_timeout" then
+                            set pcfg_timeout to parse_int(pcfg_tokens[1])
+                            if pcfg_timeout is nothing or pcfg_timeout < 0 then
+                                set pcfg_config.errors to push(pcfg_config.errors, "line " + to_text(pcfg_line_no) + ": invalid graceful_timeout")
+                            else
+                                set pcfg_opt_a to pcfg_config.options
+                                set pcfg_opt_a.graceful_timeout to pcfg_timeout
+                                set pcfg_config.options to pcfg_opt_a
+                            end
+                        else if length(pcfg_tokens) >= 2 and pcfg_tokens[0] is "access_log" then
+                            set pcfg_opt_b to pcfg_config.options
+                            set pcfg_opt_b.access_log to pcfg_tokens[1]
+                            set pcfg_config.options to pcfg_opt_b
+                        else if pcfg_work is "}" then
+                            set pcfg_in_site to no
+                        else
+                            set pcfg_config.errors to push(pcfg_config.errors, "line " + to_text(pcfg_line_no) + ": directive outside site block")
+                        end
+                    end
+                else
+                    if pcfg_work is "}" then
+                        if pcfg_route_depth > 0 then
+                            set pcfg_route_depth to pcfg_route_depth - 1
+                            set pcfg_route_match to nothing
+                        else
+                            set pcfg_site_has_static to no
+                            for each pcfg_existing in pcfg_config.routes
+                                if pcfg_existing.kind is "static" and pcfg_existing.pattern is "*" then
+                                    if contains(pcfg_site.hosts, pcfg_existing.host) then
+                                        set pcfg_site_has_static to yes
+                                    end
+                                end
+                            end
+                            if pcfg_site.root is not "" and pcfg_site_has_static is no then
+                                for each pcfg_host in pcfg_site.hosts
+                                    set pcfg_fallback to {kind: "static", host: pcfg_host, port: pcfg_site.port, pattern: "*", method: "*", root: pcfg_site.root, upstreams: [], index: pcfg_site.index, status: 200, body: "", location: ""}
+                                    set pcfg_config to add_config_route(pcfg_config, pcfg_fallback)
+                                end
+                            end
+                            set pcfg_in_site to no
+                            set pcfg_route_match to nothing
+                        end
+                    else
+                        set pcfg_tokens to split_whitespace(pcfg_work)
+                        set pcfg_directive to ""
+                        if length(pcfg_tokens) > 0 then
+                            set pcfg_directive to lowercase(pcfg_tokens[0])
+                        end
+                        if pcfg_directive is "route" or pcfg_directive is "handle" or pcfg_directive is "handle_path" then
+                            if ends_with(pcfg_work, "{") then
+                                set pcfg_route_depth to pcfg_route_depth + 1
+                                if length(pcfg_tokens) >= 2 then
+                                    set pcfg_route_match to pcfg_tokens[1]
+                                else
+                                    set pcfg_route_match to "*"
+                                end
+                            else
+                                set pcfg_route_tokens to pcfg_tokens
+                                if length(pcfg_route_tokens) >= 3 then
+                                    set pcfg_matcher to pcfg_route_tokens[1]
+                                    set pcfg_action to lowercase(pcfg_route_tokens[2])
+                                    set pcfg_arg_start to 3
+                                    set pcfg_route_hosts to pcfg_site.hosts
+                                    if pcfg_matcher is "static" or pcfg_matcher is "file_server" then
+                                        set pcfg_matcher to "*"
+                                        set pcfg_action to "static"
+                                        set pcfg_arg_start to 2
+                                    end
+                                    for each pcfg_host in pcfg_route_hosts
+                                        if pcfg_action is "reverse_proxy" or pcfg_action is "proxy" then
+                                            set pcfg_upstreams to []
+                                            set pcfg_k to pcfg_arg_start
+                                            while pcfg_k < length(pcfg_route_tokens)
+                                                set pcfg_upstreams to push(pcfg_upstreams, pcfg_route_tokens[pcfg_k])
+                                                set pcfg_k to pcfg_k + 1
+                                            end
+                                            set pcfg_new to {kind: "proxy", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: "", upstreams: pcfg_upstreams, index: pcfg_site.index, status: 502, body: "", location: ""}
+                                            set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                                        else if pcfg_action is "static" or pcfg_action is "file_server" then
+                                            set pcfg_static_root to pcfg_site.root
+                                            if pcfg_arg_start < length(pcfg_route_tokens) then
+                                                set pcfg_static_root to pcfg_route_tokens[pcfg_arg_start]
+                                            end
+                                            set pcfg_new to {kind: "static", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: pcfg_static_root, upstreams: [], index: pcfg_site.index, status: 200, body: "", location: ""}
+                                            set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                                        else if pcfg_action is "respond" then
+                                            set pcfg_status to 200
+                                            if pcfg_arg_start < length(pcfg_route_tokens) then
+                                                set pcfg_status_parse to parse_int(pcfg_route_tokens[pcfg_arg_start])
+                                                if pcfg_status_parse is not nothing then
+                                                    set pcfg_status to pcfg_status_parse
+                                                end
+                                            end
+                                            set pcfg_body_tokens to []
+                                            set pcfg_k to pcfg_arg_start + 1
+                                            while pcfg_k < length(pcfg_route_tokens)
+                                                set pcfg_body_tokens to push(pcfg_body_tokens, pcfg_route_tokens[pcfg_k])
+                                                set pcfg_k to pcfg_k + 1
+                                            end
+                                            set pcfg_new to {kind: "respond", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: "", upstreams: [], index: pcfg_site.index, status: pcfg_status, body: join(pcfg_body_tokens, " "), location: ""}
+                                            set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                                        end
+                                    end
+                                else
+                                    set pcfg_config.errors to push(pcfg_config.errors, "line " + to_text(pcfg_line_no) + ": incomplete route")
+                                end
+                            end
+                        else if pcfg_directive is "root" then
+                            if length(pcfg_tokens) >= 2 then
+                                set pcfg_site.root to pcfg_tokens[length(pcfg_tokens) - 1]
+                            end
+                        else if pcfg_directive is "index" then
+                            if length(pcfg_tokens) >= 2 then
+                                set pcfg_site.index to pcfg_tokens[1]
+                                set pcfg_opt_c to pcfg_config.options
+                                set pcfg_opt_c.index to pcfg_tokens[1]
+                                set pcfg_config.options to pcfg_opt_c
+                            end
+                        else if pcfg_directive is "file_server" then
+                            set pcfg_matcher to "*"
+                            if length(pcfg_tokens) >= 2 then
+                                if matcher_token(pcfg_tokens[1]) is yes then
+                                    set pcfg_matcher to pcfg_tokens[1]
+                                end
+                            end
+                            if pcfg_route_match is not nothing then
+                                set pcfg_matcher to pcfg_route_match
+                            end
+                            for each pcfg_host in pcfg_site.hosts
+                                set pcfg_new to {kind: "static", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: pcfg_site.root, upstreams: [], index: pcfg_site.index, status: 200, body: "", location: ""}
+                                set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                            end
+                        else if pcfg_directive is "reverse_proxy" or pcfg_directive is "proxy" then
+                            set pcfg_matcher to "*"
+                            set pcfg_upstream_start to 1
+                            if pcfg_route_match is not nothing then
+                                set pcfg_matcher to pcfg_route_match
+                            else if length(pcfg_tokens) >= 2 then
+                                if matcher_token(pcfg_tokens[1]) is yes then
+                                    set pcfg_matcher to pcfg_tokens[1]
+                                    set pcfg_upstream_start to 2
+                                end
+                            end
+                            set pcfg_upstreams to []
+                            set pcfg_k to pcfg_upstream_start
+                            while pcfg_k < length(pcfg_tokens)
+                                set pcfg_upstreams to push(pcfg_upstreams, pcfg_tokens[pcfg_k])
+                                set pcfg_k to pcfg_k + 1
+                            end
+                            if length(pcfg_upstreams) is 0 then
+                                set pcfg_config.errors to push(pcfg_config.errors, "line " + to_text(pcfg_line_no) + ": reverse_proxy needs an upstream")
+                            else
+                                for each pcfg_host in pcfg_site.hosts
+                                    set pcfg_new to {kind: "proxy", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: "", upstreams: pcfg_upstreams, index: pcfg_site.index, status: 502, body: "", location: ""}
+                                    set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                                end
+                            end
+                        else if pcfg_directive is "static" then
+                            set pcfg_matcher to "*"
+                            set pcfg_static_root to pcfg_site.root
+                            if pcfg_route_match is not nothing then
+                                set pcfg_matcher to pcfg_route_match
+                                if length(pcfg_tokens) >= 2 then
+                                    set pcfg_static_root to pcfg_tokens[length(pcfg_tokens) - 1]
+                                end
+                            else if length(pcfg_tokens) >= 3 then
+                                set pcfg_matcher to pcfg_tokens[1]
+                                set pcfg_static_root to pcfg_tokens[2]
+                            else if length(pcfg_tokens) is 2 then
+                                set pcfg_static_root to pcfg_tokens[1]
+                            end
+                            if pcfg_static_root is "" then
+                                set pcfg_config.errors to push(pcfg_config.errors, "line " + to_text(pcfg_line_no) + ": static needs a root")
+                            else
+                                for each pcfg_host in pcfg_site.hosts
+                                    set pcfg_new to {kind: "static", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: pcfg_static_root, upstreams: [], index: pcfg_site.index, status: 200, body: "", location: ""}
+                                    set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                                end
+                            end
+                        else if pcfg_directive is "respond" then
+                            set pcfg_matcher to "*"
+                            set pcfg_arg_start to 1
+                            if pcfg_route_match is not nothing then
+                                set pcfg_matcher to pcfg_route_match
+                            else if length(pcfg_tokens) >= 2 then
+                                if matcher_token(pcfg_tokens[1]) is yes then
+                                    set pcfg_matcher to pcfg_tokens[1]
+                                    set pcfg_arg_start to 2
+                                end
+                            end
+                            set pcfg_status to 200
+                            if pcfg_arg_start < length(pcfg_tokens) then
+                                set pcfg_status_parse to parse_int(pcfg_tokens[pcfg_arg_start])
+                                if pcfg_status_parse is not nothing then
+                                    set pcfg_status to pcfg_status_parse
+                                end
+                            end
+                            set pcfg_body_tokens to []
+                            set pcfg_k to pcfg_arg_start + 1
+                            while pcfg_k < length(pcfg_tokens)
+                                set pcfg_body_tokens to push(pcfg_body_tokens, pcfg_tokens[pcfg_k])
+                                set pcfg_k to pcfg_k + 1
+                            end
+                            for each pcfg_host in pcfg_site.hosts
+                                set pcfg_new to {kind: "respond", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: "", upstreams: [], index: pcfg_site.index, status: pcfg_status, body: join(pcfg_body_tokens, " "), location: ""}
+                                set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                            end
+                        else if pcfg_directive is "redirect" then
+                            set pcfg_matcher to "*"
+                            set pcfg_arg_start to 1
+                            if pcfg_route_match is not nothing then
+                                set pcfg_matcher to pcfg_route_match
+                            else if length(pcfg_tokens) >= 3 then
+                                set pcfg_matcher to pcfg_tokens[1]
+                                set pcfg_arg_start to 2
+                            end
+                            set pcfg_location to "/"
+                            if pcfg_arg_start < length(pcfg_tokens) then
+                                set pcfg_location to pcfg_tokens[pcfg_arg_start]
+                            end
+                            set pcfg_status to 302
+                            if pcfg_arg_start + 1 < length(pcfg_tokens) then
+                                set pcfg_status_parse to parse_int(pcfg_tokens[pcfg_arg_start + 1])
+                                if pcfg_status_parse is not nothing then
+                                    set pcfg_status to pcfg_status_parse
+                                end
+                            end
+                            for each pcfg_host in pcfg_site.hosts
+                                set pcfg_new to {kind: "redirect", host: pcfg_host, port: pcfg_site.port, pattern: pcfg_matcher, method: "*", root: "", upstreams: [], index: pcfg_site.index, status: pcfg_status, body: "", location: pcfg_location}
+                                set pcfg_config to add_config_route(pcfg_config, pcfg_new)
+                            end
+                        else if pcfg_directive is "log" or pcfg_directive is "access_log" then
+                            if length(pcfg_tokens) >= 2 then
+                                set pcfg_opt_d to pcfg_config.options
+                                if not starts_with(pcfg_tokens[1], "{") then
+                                    set pcfg_opt_d.access_log to pcfg_tokens[1]
+                                end
+                                if length(pcfg_tokens) >= 3 then
+                                    set pcfg_opt_d.log_format to lowercase(pcfg_tokens[2])
+                                end
+                                set pcfg_config.options to pcfg_opt_d
+                            end
+                        else if pcfg_directive is "graceful_timeout" or pcfg_directive is "shutdown_timeout" then
+                            if length(pcfg_tokens) >= 2 then
+                                set pcfg_timeout to parse_int(pcfg_tokens[1])
+                                if pcfg_timeout is nothing or pcfg_timeout < 0 then
+                                    set pcfg_config.errors to push(pcfg_config.errors, "line " + to_text(pcfg_line_no) + ": invalid timeout")
+                                else
+                                    set pcfg_opt_e to pcfg_config.options
+                                    set pcfg_opt_e.graceful_timeout to pcfg_timeout
+                                    set pcfg_config.options to pcfg_opt_e
+                                    set pcfg_site.graceful_timeout to pcfg_timeout
+                                end
+                            end
+                        else if pcfg_directive is "header" or pcfg_directive is "encode" or pcfg_directive is "gzip" or pcfg_directive is "bind" then
+                            set pcfg_site.index to pcfg_site.index
+                        else if pcfg_directive is "{" then
+                            set pcfg_route_depth to pcfg_route_depth + 1
+                        else
+                            set pcfg_config.errors to push(pcfg_config.errors, "line " + to_text(pcfg_line_no) + ": unknown directive " + pcfg_directive)
+                        end
+                    end
+                end
+            end
+        end
+        if pcfg_in_site is yes then
+            set pcfg_config.errors to push(pcfg_config.errors, "unclosed site block")
+        end
+        if length(pcfg_config.errors) > 0 then
+            set pcfg_config.ok to no
+            set pcfg_config.message to join(pcfg_config.errors, "; ")
+        end
+        give back pcfg_config
+    end
+
+    to default_config(dc_root)
+        set dc_config to new_config(0)
+        set dc_root_text to dc_root
+        if not is_text(dc_root_text) or dc_root_text is "" then
+            set dc_root_text to "."
+        end
+        set dc_config.routes to [{kind: "static", host: "*", port: 80, pattern: "*", method: "*", root: dc_root_text, upstreams: [], index: CL_DEFAULT_INDEX, status: 200, body: "", location: "", order: 0}]
+        give back dc_config
+    end
+
+    to config_from_file(cff_path)
+        set cff_text to ""
+        try
+            set cff_text to files.read(cff_path)
+        catch error of Error cff_problem
+            set cff_config to new_config(0)
+            set cff_config.ok to no
+            set cff_config.message to cff_problem.message
+            set cff_config.errors to push(cff_config.errors, cff_problem.message)
+            give back cff_config
+        end
+        give back parse_config(cff_text)
+    end
+
+    to select_route(selr_routes, selr_method, selr_host, selr_path)
+        set selr_best to nothing
+        set selr_best_score to -1
+        set selr_best_params to []
+        if not is_list(selr_routes) then
+            give back {ok: no, route: nothing, params: [], allowed: []}
+        end
+        for each selr_route in selr_routes
+            if is_record(selr_route) then
+                set selr_hs to route_host_score(selr_route.host, selr_host)
+                if selr_hs >= 0 then
+                    set selr_ms to route_method_match(selr_route.method, selr_method)
+                    if selr_ms >= 0 then
+                        set selr_mm to matcher_match(selr_route.pattern, selr_path)
+                        if selr_mm.ok is yes then
+                            set selr_kind_score to 0
+                            if selr_mm.kind is "exact" then
+                                set selr_kind_score to 4000
+                            else if selr_mm.kind is "prefix" then
+                                set selr_kind_score to 3000 + selr_mm.length
+                            else if selr_mm.kind is "param" then
+                                set selr_kind_score to 2000 + selr_mm.length
+                            end
+                            set selr_score to selr_hs * 1000000 + selr_kind_score * 1000 + selr_ms * 10
+                            set selr_take to no
+                            if selr_best is nothing then
+                                set selr_take to yes
+                            else if selr_score > selr_best_score then
+                                set selr_take to yes
+                            end
+                            if selr_take is yes then
+                                set selr_best to selr_route
+                                set selr_best_score to selr_score
+                                set selr_best_params to selr_mm.params
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if selr_best is nothing then
+            give back {ok: no, route: nothing, params: [], allowed: []}
+        end
+        give back {ok: yes, route: selr_best, params: selr_best_params, allowed: []}
+    end
+
+    to allowed_methods(am_routes, am_host, am_path)
+        set am_result to []
+        if not is_list(am_routes) then
+            give back am_result
+        end
+        for each am_route in am_routes
+            if is_record(am_route) then
+                if route_host_score(am_route.host, am_host) >= 0 then
+                    set am_mm to matcher_match(am_route.pattern, am_path)
+                    if am_mm.ok is yes then
+                        set am_method to am_route.method
+                        if am_method is "*" then
+                            set am_method to "GET"
+                        end
+                        if contains(am_result, am_method) is no then
+                            set am_result to push(am_result, am_method)
+                        end
+                        if am_method is "GET" and contains(am_result, "HEAD") is no then
+                            set am_result to push(am_result, "HEAD")
+                        end
+                        if contains(am_result, "OPTIONS") is no then
+                            set am_result to push(am_result, "OPTIONS")
+                        end
+                    end
+                end
+            end
+        end
+        give back am_result
+    end
+
+    // ---- reverse proxy ------------------------------------------------------
+
+    to proxy_upstream(pu_route, pu_options)
+        set pu_upstreams to []
+        if is_record(pu_route) then
+            if is_list(pu_route.upstreams) then
+                set pu_upstreams to pu_route.upstreams
+            end
+        end
+        if length(pu_upstreams) is 0 then
+            give back CL_DEFAULT_UPSTREAM
+        end
+        if is_record(pu_options) then
+            if is_number(pu_options.upstream_index) then
+                set pu_index to floor(pu_options.upstream_index)
+                if pu_index >= 0 and pu_index < length(pu_upstreams) then
+                    give back pu_upstreams[pu_index]
+                end
+            end
+        end
+        give back pu_upstreams[0]
+    end
+
+    to build_proxy_request(bpr_request, bpr_route, bpr_options)
+        set bpr_upstream to proxy_upstream(bpr_route, bpr_options)
+        set bpr_path to "/"
+        if is_text(bpr_request.path) then
+            set bpr_path to bpr_request.path
+        end
+        set bpr_query to ""
+        if is_text(bpr_request.query) and bpr_request.query is not "" then
+            set bpr_query to "?" + bpr_request.query
+        end
+        set bpr_target to bpr_path + bpr_query
+        set bpr_url to bpr_upstream
+        if ends_with(bpr_url, "/") then
+            set bpr_url to slice_safe(bpr_url, 0, length(bpr_url) - 1)
+        end
+        set bpr_url to bpr_url + bpr_target
+        set bpr_headers to []
+        for each bpr_header in bpr_request.headers
+            if is_record(bpr_header) then
+                set bpr_name to lowercase(bpr_header.name)
+                if bpr_name is not "host" and bpr_name is not "connection" and bpr_name is not "content-length" then
+                    set bpr_headers to header_add(bpr_headers, bpr_header.name, bpr_header.value)
+                end
+            end
+        end
+        set bpr_headers to header_set(bpr_headers, "Host", bpr_upstream)
+        set bpr_headers to header_add(bpr_headers, "X-Forwarded-For", request_host(bpr_request))
+        set bpr_headers to header_add(bpr_headers, "X-Forwarded-Proto", "http")
+        give back {ok: yes, upstream: bpr_upstream, url: bpr_url, target: bpr_target, method: bpr_request.method, headers: bpr_headers, body: bpr_request.body, original: bpr_request}
+    end
+
+    to response_from_replay(rfr_options, rfr_upstream, rfr_method, rfr_path)
+        if not is_record(rfr_options) then
+            give back nothing
+        end
+        set rfr_table to nothing
+        if is_list(rfr_options.replay) then
+            set rfr_table to rfr_options.replay
+        else if is_list(rfr_options.proxy_responses) then
+            set rfr_table to rfr_options.proxy_responses
+        end
+        if not is_list(rfr_table) then
+            give back nothing
+        end
+        for each rfr_entry in rfr_table
+            if is_record(rfr_entry) then
+                set rfr_entry_path to ""
+                if is_text(rfr_entry.path) then
+                    set rfr_entry_path to rfr_entry.path
+                end
+                set rfr_entry_upstream to ""
+                if is_text(rfr_entry.upstream) then
+                    set rfr_entry_upstream to rfr_entry.upstream
+                end
+                set rfr_entry_method to ""
+                if is_text(rfr_entry.method) then
+                    set rfr_entry_method to uppercase(rfr_entry.method)
+                end
+                set rfr_path_ok to yes
+                if rfr_entry_path is not "" and rfr_entry_path is not rfr_path then
+                    set rfr_path_ok to no
+                end
+                set rfr_upstream_ok to yes
+                if rfr_entry_upstream is not "" and rfr_entry_upstream is not rfr_upstream then
+                    set rfr_upstream_ok to no
+                end
+                set rfr_method_ok to yes
+                if rfr_entry_method is not "" and rfr_entry_method is not rfr_method then
+                    set rfr_method_ok to no
+                end
+                if rfr_path_ok is yes and rfr_upstream_ok is yes and rfr_method_ok is yes then
+                    if is_record(rfr_entry.response) then
+                        give back rfr_entry.response
+                    end
+                    if is_number(rfr_entry.status) then
+                        set rfr_body to ""
+                        if is_text(rfr_entry.body) then
+                            set rfr_body to rfr_entry.body
+                        end
+                        give back make_response(rfr_entry.status, header_add([], "Content-Type", CL_TEXT_TYPE), rfr_body)
+                    end
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to proxy_response(prx_route, prx_request, prx_options)
+        set prx_upweb to build_proxy_request(prx_request, prx_route, prx_options)
+        set prx_response to nothing
+        if is_record(prx_options) then
+            if prx_options.transport is not nothing then
+                try
+                    set prx_response to prx_options.transport(prx_upweb, prx_route)
+                catch error
+                    set prx_response to nothing
+                end
+            end
+        end
+        if prx_response is nothing then
+            set prx_response to response_from_replay(prx_options, prx_upweb.upstream, prx_request.method, prx_request.path)
+        end
+        if prx_response is nothing then
+            set prx_headers to header_add([], "Content-Type", CL_TEXT_TYPE)
+            set prx_headers to header_add(prx_headers, "X-Proxy-Upstream", prx_upweb.upstream)
+            give back make_response(502, prx_headers, "Bad Gateway\n")
+        end
+        if not is_record(prx_response) then
+            give back make_response(502, header_add([], "Content-Type", CL_TEXT_TYPE), "Bad Gateway\n")
+        end
+        set prx_result to prx_response
+        if not is_list(prx_result.headers) then
+            set prx_result.headers to []
+        end
+        set prx_result.headers to header_set(prx_result.headers, "X-Proxy-Upstream", prx_upweb.upstream)
+        if is_text(prx_options.trace_id) then
+            set prx_result.headers to header_set(prx_result.headers, "X-Caddy-Trace", prx_options.trace_id)
+        end
+        give back prx_result
+    end
+
+    // ---- request handling ---------------------------------------------------
+
+    to handle_request(hr_config, hr_request, hr_options)
+        if not is_record(hr_request) then
+            give back make_response(400, header_add([], "Content-Type", CL_TEXT_TYPE), "Bad Request\n")
+        end
+        set hr_check_path to hr_request.path
+        if is_text(hr_request.raw_path) then
+            set hr_check_path to hr_request.raw_path
+        else if is_text(hr_check_path) then
+            set hr_check_path to percent_decode(hr_check_path, no)
+        else
+            set hr_check_path to "/"
+        end
+        if has_parent_segment(hr_check_path) is yes then
+            give back make_response(403, header_add([], "Content-Type", CL_TEXT_TYPE), "Forbidden\n")
+        end
+        set hr_host to request_host(hr_request)
+        set hr_path to hr_request.path
+        if not is_text(hr_path) then
+            set hr_path to "/"
+        end
+        set hr_routes to []
+        if is_record(hr_config) then
+            if is_list(hr_config.routes) then
+                set hr_routes to hr_config.routes
+            end
+        end
+        set hr_selected to select_route(hr_routes, hr_request.method, hr_host, hr_path)
+        if hr_selected.ok is no then
+            set hr_allowed to allowed_methods(hr_routes, hr_host, hr_path)
+            if length(hr_allowed) > 0 then
+                set hr_headers to header_add([], "Allow", join(hr_allowed, ", "))
+                set hr_headers to header_add(hr_headers, "Content-Type", CL_TEXT_TYPE)
+                give back make_response(405, hr_headers, "Method Not Allowed\n")
+            end
+            give back make_response(404, header_add([], "Content-Type", CL_TEXT_TYPE), "Not Found\n")
+        end
+        set hr_route to hr_selected.route
+        set hr_request.params to hr_selected.params
+        if hr_route.kind is "static" then
+            set hr_static_options to {}
+            if is_record(hr_options) then
+                set hr_static_options to hr_options
+            end
+            set hr_static_options.index to hr_route.index
+            give back serve_static(hr_request, hr_route.root, hr_static_options)
+        else if hr_route.kind is "proxy" then
+            give back proxy_response(hr_route, hr_request, hr_options)
+        else if hr_route.kind is "respond" then
+            set hr_headers to header_add([], "Content-Type", CL_TEXT_TYPE)
+            give back make_response(hr_route.status, hr_headers, hr_route.body)
+        else if hr_route.kind is "redirect" then
+            give back redirect_response(hr_route.status, hr_route.location)
+        end
+        give back make_response(404, header_add([], "Content-Type", CL_TEXT_TYPE), "Not Found\n")
+    end
+
+    // ---- access journal -----------------------------------------------------
+
+    to access_log_sanitize(als_value)
+        if not is_text(als_value) then
+            give back ""
+        end
+        set als_text to text.replace(als_value, "\r", " ")
+        set als_text to text.replace(als_text, "\n", " ")
+        set als_text to text.replace(als_text, "\"", "'")
+        give back als_text
+    end
+
+    to new_access_log(nal_options)
+        set nal_path to ""
+        set nal_format to "json"
+        set nal_enabled to yes
+        if is_record(nal_options) then
+            if is_text(nal_options.path) then
+                set nal_path to nal_options.path
+            end
+            if is_text(nal_options.format) then
+                set nal_format to lowercase(nal_options.format)
+            end
+            if nal_options.enabled is no then
+                set nal_enabled to no
+            end
+        end
+        if nal_format is not "json" and nal_format is not "common" and nal_format is not "combined" then
+            set nal_format to "json"
+        end
+        give back {path: nal_path, format: nal_format, enabled: nal_enabled, entries: [], written: 0, failed: 0, bytes: 0}
+    end
+
+    to access_log_record(alr_request, alr_response, alr_options)
+        set alr_clock to 0
+        set alr_remote to "-"
+        set alr_duration to 0
+        if is_record(alr_options) then
+            if is_number(alr_options.clock) then
+                set alr_clock to alr_options.clock
+            end
+            if is_text(alr_options.remote) then
+                set alr_remote to alr_options.remote
+            end
+            if is_number(alr_options.duration_ms) then
+                set alr_duration to alr_options.duration_ms
+            end
+        end
+        set alr_method to "GET"
+        set alr_target to "/"
+        set alr_version to "HTTP/1.1"
+        set alr_host to ""
+        set alr_user_agent to ""
+        set alr_referer to ""
+        if is_record(alr_request) then
+            if is_text(alr_request.method) then
+                set alr_method to alr_request.method
+            end
+            if is_text(alr_request.target) then
+                set alr_target to alr_request.target
+            else if is_text(alr_request.path) then
+                set alr_target to alr_request.path
+            end
+            if is_text(alr_request.version) then
+                set alr_version to alr_request.version
+            end
+            set alr_host_header to header_get(alr_request.headers, "host")
+            if is_text(alr_host_header) then
+                set alr_host to alr_host_header
+            end
+            set alr_user_agent_header to header_get(alr_request.headers, "user-agent")
+            if is_text(alr_user_agent_header) then
+                set alr_user_agent to alr_user_agent_header
+            end
+            set alr_referer_header to header_get(alr_request.headers, "referer")
+            if is_text(alr_referer_header) then
+                set alr_referer to alr_referer_header
+            end
+        end
+        set alr_status to 200
+        set alr_bytes to 0
+        if is_record(alr_response) then
+            if is_number(alr_response.status) then
+                set alr_status to floor(alr_response.status)
+            end
+            if is_text(alr_response.body) then
+                set alr_bytes to byte_length(alr_response.body)
+            end
+        end
+        give back {
+            version: 1,
+            ts: alr_clock,
+            method: alr_method,
+            target: access_log_sanitize(alr_target),
+            http_version: alr_version,
+            status: alr_status,
+            bytes: alr_bytes,
+            remote: access_log_sanitize(alr_remote),
+            host: access_log_sanitize(alr_host),
+            referer: access_log_sanitize(alr_referer),
+            user_agent: access_log_sanitize(alr_user_agent),
+            duration_ms: alr_duration
+        }
+    end
+
+    to access_log_line(all_entry, all_format)
+        set all_method to "GET"
+        set all_target to "/"
+        set all_version to "HTTP/1.1"
+        set all_status to 200
+        set all_bytes to 0
+        set all_remote to "-"
+        set all_referer to "-"
+        set all_user_agent to "-"
+        set all_ts to 0
+        set all_duration to 0
+        set all_host to ""
+        if is_record(all_entry) then
+            if is_text(all_entry.method) then
+                set all_method to access_log_sanitize(all_entry.method)
+            end
+            if is_text(all_entry.target) then
+                set all_target to access_log_sanitize(all_entry.target)
+            end
+            if is_text(all_entry.http_version) then
+                set all_version to access_log_sanitize(all_entry.http_version)
+            end
+            if is_number(all_entry.status) then
+                set all_status to floor(all_entry.status)
+            end
+            if is_number(all_entry.bytes) then
+                set all_bytes to floor(all_entry.bytes)
+            end
+            if is_text(all_entry.remote) then
+                set all_remote to access_log_sanitize(all_entry.remote)
+            end
+            if is_text(all_entry.referer) then
+                set all_referer to access_log_sanitize(all_entry.referer)
+            end
+            if is_text(all_entry.user_agent) then
+                set all_user_agent to access_log_sanitize(all_entry.user_agent)
+            end
+            if is_number(all_entry.ts) then
+                set all_ts to all_entry.ts
+            end
+            if is_number(all_entry.duration_ms) then
+                set all_duration to floor(all_entry.duration_ms)
+            end
+            if is_text(all_entry.host) then
+                set all_host to access_log_sanitize(all_entry.host)
+            end
+        end
+        if all_format is "common" or all_format is "combined" then
+            set all_stamp to time.format(all_ts, "%d/%b/%Y:%H:%M:%S +0000")
+            set all_line to all_remote + " - - [" + all_stamp + "] \"" + all_method + " " + all_target + " " + all_version + "\" " + to_text(all_status) + " " + to_text(all_bytes)
+            if all_format is "combined" then
+                set all_line to all_line + " \"" + all_referer + "\" \"" + all_user_agent + "\""
+            end
+            give back all_line
+        end
+        set all_json to {
+            version: 1,
+            ts: all_ts,
+            method: all_method,
+            target: all_target,
+            http_version: all_version,
+            status: all_status,
+            bytes: all_bytes,
+            remote: all_remote,
+            host: all_host,
+            referer: all_referer,
+            user_agent: all_user_agent,
+            duration_ms: all_duration
+        }
+        give back json.stringify(all_json)
+    end
+
+    to access_log_append(ala_log, ala_entry)
+        set ala_result to ala_log
+        if not is_record(ala_result) then
+            set ala_result to new_access_log({})
+        end
+        set ala_format to "json"
+        if is_text(ala_result.format) then
+            set ala_format to ala_result.format
+        end
+        set ala_line to access_log_line(ala_entry, ala_format)
+        if is_text(ala_line) is no then
+            give back {ok: no, log: ala_result, line: "", message: "invalid access log entry"}
+        end
+        set ala_path to ""
+        if is_text(ala_result.path) then
+            set ala_path to ala_result.path
+        end
+        if ala_result.enabled is yes and ala_path is not "" then
+            set ala_ok to yes
+            set ala_message to ""
+            try
+                if files.exists(ala_path) then
+                    files.append(ala_path, ala_line + "\n")
+                else
+                    files.write(ala_path, ala_line + "\n")
+                end
+            catch error of Error ala_problem
+                set ala_ok to no
+                set ala_message to ala_problem.message
+            end
+            if ala_ok is no then
+                set ala_result.failed to ala_result.failed + 1
+                give back {ok: no, log: ala_result, line: ala_line, message: ala_message}
+            end
+        end
+        set ala_result.entries to push(ala_result.entries, ala_entry)
+        if length(ala_result.entries) > 512 then
+            set ala_result.entries to skip(ala_result.entries, 1)
+        end
+        set ala_result.written to ala_result.written + 1
+        set ala_result.bytes to ala_result.bytes + byte_length(ala_line + "\n")
+        give back {ok: yes, log: ala_result, line: ala_line, message: ""}
+    end
+
+    to access_log_stats(als_log)
+        if not is_record(als_log) then
+            give back {path: "", format: "json", enabled: no, entries: 0, written: 0, failed: 0, bytes: 0}
+        end
+        set als_entries to 0
+        if is_list(als_log.entries) then
+            set als_entries to length(als_log.entries)
+        end
+        give back {path: als_log.path, format: als_log.format, enabled: als_log.enabled, entries: als_entries, written: als_log.written, failed: als_log.failed, bytes: als_log.bytes}
+    end
+
+    // ---- graceful shutdown and request serving ------------------------------
+
+    to new_server(ns_config, ns_options)
+        set ns_timeout to CL_DEFAULT_GRACEFUL_TIMEOUT
+        if is_record(ns_config) then
+            if is_record(ns_config.options) then
+                if is_number(ns_config.options.graceful_timeout) then
+                    set ns_timeout to ns_config.options.graceful_timeout
+                end
+            end
+        end
+        if is_record(ns_options) then
+            if is_number(ns_options.graceful_timeout) then
+                set ns_timeout to ns_options.graceful_timeout
+            end
+        end
+        if ns_timeout < 0 then
+            set ns_timeout to 0
+        end
+        give back {
+            config: ns_config,
+            options: {graceful_timeout: ns_timeout},
+            inflight: [],
+            next_id: 1,
+            clock: 0,
+            accepting: yes,
+            shutting_down: no,
+            shutdown_started: nothing,
+            signal: "",
+            requests: 0,
+            stopped: no,
+            forced: no,
+            exit_code: nothing
+        }
+    end
+
+    to server_accept(sa_server, sa_request)
+        if not is_record(sa_server) then
+            give back {accepted: no, server: sa_server, id: 0, response: make_response(503, header_add([], "Content-Type", CL_TEXT_TYPE), "Service Unavailable\n")}
+        end
+        if sa_server.accepting is no then
+            set sa_headers to header_add([], "Content-Type", CL_TEXT_TYPE)
+            set sa_headers to header_add(sa_headers, "Connection", "close")
+            give back {accepted: no, server: sa_server, id: 0, response: make_response(503, sa_headers, "Service Unavailable\n")}
+        end
+        set sa_id to sa_server.next_id
+        set sa_server.next_id to sa_id + 1
+        set sa_server.inflight to push(sa_server.inflight, {id: sa_id, started: sa_server.clock, request: sa_request})
+        give back {accepted: yes, server: sa_server, id: sa_id, response: nothing}
+    end
+
+    to server_complete(sco_server, sco_id, sco_response)
+        set sco_found to no
+        if not is_record(sco_server) then
+            give back {ok: no, server: sco_server, found: no, response: sco_response, log: nothing}
+        end
+        set sco_remaining to []
+        for each sco_entry in sco_server.inflight
+            if is_record(sco_entry) then
+                if sco_entry.id is sco_id then
+                    set sco_found to yes
+                else
+                    set sco_remaining to push(sco_remaining, sco_entry)
+                end
+            end
+        end
+        set sco_server.inflight to sco_remaining
+        if sco_found is yes then
+            set sco_server.requests to sco_server.requests + 1
+        end
+        give back {ok: sco_found, server: sco_server, found: sco_found, response: sco_response, log: nothing}
+    end
+
+    to server_signal(ssig_server, ssig_signal)
+        if not is_record(ssig_server) then
+            give back {ok: no, server: ssig_server, signal: "", message: "server is not a record"}
+        end
+        set ssig_name to uppercase(trim(ssig_signal))
+        if ssig_name is "SIGTERM" or ssig_name is "SIGINT" or ssig_name is "SIGQUIT" then
+            if ssig_server.shutting_down is no then
+                set ssig_server.shutting_down to yes
+                set ssig_server.accepting to no
+                set ssig_server.shutdown_started to ssig_server.clock
+                set ssig_server.signal to ssig_name
+            end
+            give back {ok: yes, server: ssig_server, signal: ssig_name, message: ""}
+        end
+        give back {ok: no, server: ssig_server, signal: ssig_name, message: "ignored signal"}
+    end
+
+    to server_drain(sdr_server)
+        if not is_record(sdr_server) then
+            give back {stopped: yes, waiting: no, forced: yes, timed_out: yes, exit_code: 1, inflight: 0, elapsed: 0, server: sdr_server}
+        end
+        set sdr_count to 0
+        if is_list(sdr_server.inflight) then
+            set sdr_count to length(sdr_server.inflight)
+        end
+        if sdr_server.shutting_down is no then
+            give back {stopped: no, waiting: no, forced: no, timed_out: no, exit_code: nothing, inflight: sdr_count, elapsed: 0, server: sdr_server}
+        end
+        set sdr_timeout to CL_DEFAULT_GRACEFUL_TIMEOUT
+        if is_record(sdr_server.options) then
+            if is_number(sdr_server.options.graceful_timeout) then
+                set sdr_timeout to sdr_server.options.graceful_timeout
+            end
+        end
+        set sdr_elapsed to 0
+        if is_number(sdr_server.shutdown_started) then
+            set sdr_elapsed to sdr_server.clock - sdr_server.shutdown_started
+        end
+        if sdr_count is 0 then
+            set sdr_server.stopped to yes
+            set sdr_server.exit_code to 0
+            give back {stopped: yes, waiting: no, forced: no, timed_out: no, exit_code: 0, inflight: 0, elapsed: sdr_elapsed, server: sdr_server}
+        end
+        if sdr_elapsed >= sdr_timeout then
+            set sdr_server.stopped to yes
+            set sdr_server.forced to yes
+            set sdr_server.exit_code to 1
+            give back {stopped: yes, waiting: no, forced: yes, timed_out: yes, exit_code: 1, inflight: sdr_count, elapsed: sdr_elapsed, server: sdr_server}
+        end
+        give back {stopped: no, waiting: yes, forced: no, timed_out: no, exit_code: nothing, inflight: sdr_count, elapsed: sdr_elapsed, server: sdr_server}
+    end
+
+    to server_tick(stk_server, stk_seconds)
+        if not is_record(stk_server) then
+            give back {server: stk_server, state: server_drain(stk_server)}
+        end
+        if is_number(stk_seconds) then
+            set stk_server.clock to stk_server.clock + stk_seconds
+        end
+        give back {server: stk_server, state: server_drain(stk_server)}
+    end
+
+    to server_stats(sst_server)
+        if not is_record(sst_server) then
+            give back {accepting: no, shutting_down: no, inflight: 0, requests: 0, clock: 0, stopped: yes, forced: yes, exit_code: 1}
+        end
+        set sst_count to 0
+        if is_list(sst_server.inflight) then
+            set sst_count to length(sst_server.inflight)
+        end
+        give back {accepting: sst_server.accepting, shutting_down: sst_server.shutting_down, inflight: sst_count, requests: sst_server.requests, clock: sst_server.clock, stopped: sst_server.stopped, forced: sst_server.forced, exit_code: sst_server.exit_code}
+    end
+
+    to shutdown_timeout_for(stf_config, stf_options)
+        set stf_timeout to CL_DEFAULT_GRACEFUL_TIMEOUT
+        if is_record(stf_config) then
+            if is_record(stf_config.options) then
+                if is_number(stf_config.options.graceful_timeout) then
+                    set stf_timeout to stf_config.options.graceful_timeout
+                end
+            end
+        end
+        if is_record(stf_options) then
+            if is_number(stf_options.graceful_timeout) then
+                set stf_timeout to stf_options.graceful_timeout
+            end
+        end
+        give back stf_timeout
+    end
+
+    to process_request(prc_raw, prc_config, prc_options)
+        set prc_parsed to parse_request(prc_raw)
+        if prc_parsed.ok is no then
+            if prc_parsed.need_more is yes then
+                give back {ok: no, need_more: yes, consumed: 0, request: nothing, response: nothing, output: "", message: prc_parsed.message}
+            end
+            set prc_headers to header_add([], "Content-Type", CL_TEXT_TYPE)
+            set prc_headers to header_set(prc_headers, "Connection", "close")
+            set prc_response to make_response(400, prc_headers, "Bad Request\n")
+            if prc_parsed.header_oversized is yes then
+                set prc_response to make_response(431, prc_headers, "Request Header Fields Too Large\n")
+            end
+            if prc_parsed.oversized is yes then
+                set prc_response to make_response(413, prc_headers, "Payload Too Large\n")
+            end
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, response: prc_response, output: serialize_response(prc_response, "GET"), message: prc_parsed.message}
+        end
+        set prc_response to handle_request(prc_config, prc_parsed.request, prc_options)
+        set prc_output to serialize_response(prc_response, prc_parsed.request.method)
+        give back {ok: yes, need_more: no, consumed: prc_parsed.consumed, request: prc_parsed.request, response: prc_response, output: prc_output, message: ""}
+    end
+
+    to serve_text(sft_server, sft_raw, sft_options)
+        set sft_output to ""
+        set sft_count to 0
+        set sft_errors to []
+        set sft_offset to 0
+        set sft_server_result to sft_server
+        set sft_log to nothing
+        if is_record(sft_options) then
+            if is_record(sft_options.access_log) then
+                set sft_log to sft_options.access_log
+            end
+        end
+        if not is_text(sft_raw) then
+            give back {output: "", count: 0, errors: ["request stream is not text"], server: sft_server_result, log: sft_log}
+        end
+        while sft_offset < length(sft_raw)
+            set sft_rest to slice_safe(sft_raw, sft_offset, length(sft_raw) - sft_offset)
+            if trim(sft_rest) is "" then
+                set sft_offset to length(sft_raw)
+            else
+                set sft_result to process_request(sft_rest, sft_server_result.config, sft_options)
+                if sft_result.need_more is yes then
+                    set sft_errors to push(sft_errors, sft_result.message)
+                    set sft_offset to length(sft_raw)
+                else
+                    set sft_output to sft_output + sft_result.output
+                    set sft_count to sft_count + 1
+                    if sft_result.ok is no then
+                        set sft_errors to push(sft_errors, sft_result.message)
+                    end
+                    if sft_log is not nothing and is_record(sft_result.request) then
+                        set sft_clock to 0
+                        if is_record(sft_server_result) then
+                            set sft_clock to sft_server_result.clock
+                        end
+                        set sft_entry to access_log_record(sft_result.request, sft_result.response, {clock: sft_clock, remote: "-"})
+                        set sft_appended to access_log_append(sft_log, sft_entry)
+                        set sft_log to sft_appended.log
+                    end
+                    if sft_result.consumed <= 0 then
+                        set sft_offset to length(sft_raw)
+                    else
+                        set sft_offset to sft_offset + sft_result.consumed
+                    end
+                end
+            end
+        end
+        give back {output: sft_output, count: sft_count, errors: sft_errors, server: sft_server_result, log: sft_log}
+    end
+
+    // ---- command line -------------------------------------------------------
+
+    to config_snapshot(cs_marker)
+        give back {
+            name: CL_SERVER_NAME,
+            version: CL_SERVER_VERSION,
+            defaults: {
+                index: CL_DEFAULT_INDEX,
+                graceful_timeout: CL_DEFAULT_GRACEFUL_TIMEOUT,
+                max_header: CL_DEFAULT_MAX_HEADER_BYTES,
+                max_body: CL_DEFAULT_MAX_BODY_BYTES
+            }
+        }
+    end
+
+    to usage(us_marker)
+        set us_lines to [
+            "app-caddy-lite - declarative static file server and reverse proxy",
+            "",
+            "Usage:",
+            "  rb run src/app-caddy-lite.rbl --config Caddyfile --request FILE",
+            "  rb run src/app-caddy-lite.rbl --config Caddyfile --serve",
+            "  rb run src/app-caddy-lite.rbl --root DIR --request FILE",
+            "  rb run src/app-caddy-lite.rbl --check --config Caddyfile",
+            "  rb run src/app-caddy-lite.rbl --print-config",
+            "  rb run src/app-caddy-lite.rbl --version",
+            "  rb run src/app-caddy-lite.rbl --help",
+            "",
+            "Options:",
+            "  --config FILE        load a Caddyfile-like configuration",
+            "  --root DIR           serve unmatched static requests from DIR",
+            "  --request FILE       parse and answer the request(s) in FILE",
+            "  --serve              read a request stream from standard input",
+            "  --shutdown-timeout N configure the graceful drain timeout in seconds",
+            "  --access-log FILE    append durable json, common, or combined entries",
+            "  --log-format FORM    access log format (json, common, combined)",
+            "  --check              parse the configuration and report errors",
+            "  --print-config       print effective defaults as JSON",
+            "  --version            print the server name and version",
+            "  --help               show this help",
+            "",
+            "Route precedence: exact host, then wildcard host, then default host;",
+            "path exact, then longest prefix, then :param, then catch-all; earlier",
+            "declarations win only when all specificity scores are equal.",
+            "Redblue has no TCP listener, signal, stat, or realpath API; see",
+            "docs/ledger/app-caddy-lite.md for the tracked core limitations."
+        ]
+        give back join(us_lines, "\n")
+    end
+
+    to read_file_text(rft_path)
+        set rft_text to ""
+        try
+            set rft_text to files.read(rft_path)
+        catch error of Error rft_problem
+            give back {ok: no, text: "", message: rft_problem.message}
+        end
+        give back {ok: yes, text: rft_text, message: ""}
+    end
+
+    to run_command(rc_arguments)
+        set rc_args to rc_arguments
+        if not is_list(rc_args) then
+            set rc_args to []
+        end
+        set rc_config_path to ""
+        set rc_root to "."
+        set rc_request_path to ""
+        set rc_serve to no
+        set rc_check to no
+        set rc_print_config to no
+        set rc_access_log_path to ""
+        set rc_log_format to "json"
+        set rc_timeout to CL_DEFAULT_GRACEFUL_TIMEOUT
+        set rc_i to 0
+        while rc_i < length(rc_args)
+            set rc_arg to rc_args[rc_i]
+            if rc_arg is "--help" or rc_arg is "-h" then
+                give back {ok: yes, output: usage(0), message: ""}
+            else if rc_arg is "--version" then
+                give back {ok: yes, output: CL_SERVER_NAME + " " + CL_SERVER_VERSION, message: ""}
+            else if rc_arg is "--print-config" then
+                set rc_print_config to yes
+            else if rc_arg is "--check" or rc_arg is "--test-config" then
+                set rc_check to yes
+            else if rc_arg is "--serve" then
+                set rc_serve to yes
+            else if rc_arg is "--config" or rc_arg is "--config-file" then
+                if rc_i + 1 >= length(rc_args) then
+                    give back {ok: no, output: "", message: "--config requires a file"}
+                end
+                set rc_config_path to rc_args[rc_i + 1]
+                set rc_i to rc_i + 1
+            else if rc_arg is "--root" then
+                if rc_i + 1 >= length(rc_args) then
+                    give back {ok: no, output: "", message: "--root requires a directory"}
+                end
+                set rc_root to rc_args[rc_i + 1]
+                set rc_i to rc_i + 1
+            else if rc_arg is "--request" then
+                if rc_i + 1 >= length(rc_args) then
+                    give back {ok: no, output: "", message: "--request requires a file"}
+                end
+                set rc_request_path to rc_args[rc_i + 1]
+                set rc_i to rc_i + 1
+            else if rc_arg is "--shutdown-timeout" or rc_arg is "--graceful-timeout" then
+                if rc_i + 1 >= length(rc_args) then
+                    give back {ok: no, output: "", message: "--shutdown-timeout requires seconds"}
+                end
+                set rc_timeout_parse to parse_int(rc_args[rc_i + 1])
+                if rc_timeout_parse is nothing or rc_timeout_parse < 0 then
+                    give back {ok: no, output: "", message: "invalid shutdown timeout"}
+                end
+                set rc_timeout to rc_timeout_parse
+                set rc_i to rc_i + 1
+            else if rc_arg is "--access-log" then
+                if rc_i + 1 >= length(rc_args) then
+                    give back {ok: no, output: "", message: "--access-log requires a file"}
+                end
+                set rc_access_log_path to rc_args[rc_i + 1]
+                set rc_i to rc_i + 1
+            else if rc_arg is "--log-format" then
+                if rc_i + 1 >= length(rc_args) then
+                    give back {ok: no, output: "", message: "--log-format requires a value"}
+                end
+                set rc_log_format to lowercase(rc_args[rc_i + 1])
+                set rc_i to rc_i + 1
+            else
+                give back {ok: no, output: "", message: "unknown option " + rc_arg}
+            end
+            set rc_i to rc_i + 1
+        end
+        if rc_print_config is yes then
+            give back {ok: yes, output: json.stringify(config_snapshot(0)), message: ""}
+        end
+        set rc_config to nothing
+        if rc_config_path is not "" then
+            set rc_config to config_from_file(rc_config_path)
+            if rc_config.ok is no then
+                give back {ok: no, output: "", message: "config error: " + rc_config.message}
+            end
+        else
+            set rc_config to default_config(rc_root)
+        end
+        if is_record(rc_config) then
+            if is_record(rc_config.options) then
+                set rc_options to rc_config.options
+                set rc_options.graceful_timeout to rc_timeout
+                if rc_access_log_path is not "" then
+                    set rc_options.access_log to rc_access_log_path
+                    set rc_options.log_format to rc_log_format
+                end
+                set rc_config.options to rc_options
+            end
+        end
+        if rc_check is yes then
+            give back {ok: yes, output: "configuration ok: " + to_text(length(rc_config.routes)) + " route(s)", message: ""}
+        end
+        if rc_request_path is not "" then
+            set rc_read to read_file_text(rc_request_path)
+            if rc_read.ok is no then
+                give back {ok: no, output: "", message: rc_read.message}
+            end
+            set rc_log to nothing
+            if rc_access_log_path is not "" then
+                set rc_log to new_access_log({path: rc_access_log_path, format: rc_log_format})
+            end
+            set rc_server to new_server(rc_config, {graceful_timeout: rc_timeout})
+            set rc_served to serve_text(rc_server, rc_read.text, {access_log: rc_log})
+            give back {ok: yes, output: rc_served.output, message: ""}
+        end
+        if rc_serve is yes then
+            set rc_stream to ""
+            try
+                set rc_stream to files.read("/dev/stdin")
+            catch error
+                set rc_lines to []
+                while yes
+                    set rc_line to input()
+                    if rc_line is "" then
+                        break
+                    end
+                    set rc_lines to push(rc_lines, rc_line)
+                end
+                set rc_stream to join(rc_lines, "\n")
+            end
+            set rc_log to nothing
+            if rc_access_log_path is not "" then
+                set rc_log to new_access_log({path: rc_access_log_path, format: rc_log_format})
+            end
+            set rc_server to new_server(rc_config, {graceful_timeout: rc_timeout})
+            set rc_served to serve_text(rc_server, rc_stream, {access_log: rc_log})
+            give back {ok: yes, output: rc_served.output, message: ""}
+        end
+        give back {ok: no, output: usage(0), message: "nothing to do; pass --request, --serve, --check, or --print-config"}
+    end
+
+    to main(mn_arguments)
+        set mn_result to run_command(mn_arguments)
+        if is_record(mn_result) then
+            if is_text(mn_result.output) and mn_result.output is not "" then
+                say mn_result.output
+            end
+            if mn_result.ok is no then
+                if is_text(mn_result.message) and mn_result.message is not "" then
+                    say "Error: " + mn_result.message
+                end
+            end
+        end
+        give back mn_result
+    end
+end

@@ -1,0 +1,4 @@
+[package]
+name = "app-caddy-lite"
+version = "0.1.0"
+description = "Declarative Caddyfile-like static file server and reverse proxy with ranges, conditionals, containment, logging, and graceful shutdown"
