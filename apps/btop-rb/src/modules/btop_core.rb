@@ -9,6 +9,7 @@
 import BtopState
 constant APP_NAME to "btop-rb"
 constant APP_VERSION to "0.2.0"
+constant MAX_FINITE_NUMBER to 1.7976931348623157e308
 constant SPARK_LEVELS to ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 constant ASCII_LEVELS to [".", ":", "-", "=", "+", "*", "#", "@"]
 // ---- Shared helpers ------------------------------------------------------
@@ -23,6 +24,9 @@ to is_digits(idg_value)
 end
 to number_or(nor_value, nor_fallback)
     if is_number(nor_value) then
+        if nor_value > MAX_FINITE_NUMBER or nor_value < -MAX_FINITE_NUMBER then
+            give back nor_fallback
+        end
         give back nor_value
     end
     if is_text(nor_value) is no then
@@ -30,7 +34,19 @@ to number_or(nor_value, nor_fallback)
     end
     set nor_text to text.trim(nor_value)
     if regex.is_match(nor_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
-        give back to_number(nor_text)
+        set nor_number to nothing
+        try
+            set nor_number to to_number(nor_text)
+        catch nor_error
+            set nor_number to nothing
+        end
+        if nor_number is nothing then
+            give back nor_fallback
+        end
+        if nor_number > MAX_FINITE_NUMBER or nor_number < -MAX_FINITE_NUMBER then
+            give back nor_fallback
+        end
+        give back nor_number
     end
     give back nor_fallback
 end
@@ -207,17 +223,25 @@ to add_cpu(acp_left, acp_right)
 end
 to parse_cpu_lines(pcs_lines)
     if is_list(pcs_lines) is no then
-        give back {aggregate: zero_cpu("cpu"), cores: []}
+        give back {aggregate: zero_cpu("cpu"), cores: [], duplicate_aggregate: no, duplicate_cores: no}
     end
     set pcs_aggregate to nothing
     set pcs_cores to []
+    set pcs_duplicate_aggregate to no
+    set pcs_duplicate_cores to no
     for each pcs_line in pcs_lines
         set pcs_words to split_words(pcs_line)
         if length(pcs_words) > 0 then
             if text.starts_with(pcs_words[0], "cpu") then
                 if pcs_words[0] is "cpu" then
+                    if pcs_aggregate is not nothing then
+                        set pcs_duplicate_aggregate to yes
+                    end
                     set pcs_aggregate to parse_cpu_line(pcs_line)
                 else
+                    if find_core(pcs_cores, pcs_words[0]) is not nothing then
+                        set pcs_duplicate_cores to yes
+                    end
                     set pcs_cores to push(pcs_cores, parse_cpu_line(pcs_line))
                 end
             end
@@ -229,7 +253,7 @@ to parse_cpu_lines(pcs_lines)
             set pcs_aggregate to add_cpu(pcs_aggregate, pcs_core)
         end
     end
-    give back {aggregate: pcs_aggregate, cores: pcs_cores}
+    give back {aggregate: pcs_aggregate, cores: pcs_cores, duplicate_aggregate: pcs_duplicate_aggregate, duplicate_cores: pcs_duplicate_cores}
 end
 to find_core(fcr_cores, fcr_name)
     for each fcr_core in fcr_cores
@@ -315,12 +339,12 @@ to parse_loadavg(pla_value)
     end
     if length(pla_counts) > 0 then
         if is_digits(pla_counts[0]) then
-            set pla_load.running to to_number(pla_counts[0])
+            set pla_load.running to nonnegative(number_or(pla_counts[0], 0))
         end
     end
     if length(pla_counts) > 1 then
         if is_digits(pla_counts[1]) then
-            set pla_load.total_tasks to to_number(pla_counts[1])
+            set pla_load.total_tasks to nonnegative(number_or(pla_counts[1], 0))
         end
     end
     give back pla_load
@@ -435,6 +459,12 @@ to collect_snapshot_from(csf_root)
     if csf_stat_text is not "" and length(csf_parsed.cores) is 0 then
         set csf_degraded to yes
     end
+    if csf_stat_text is not "" and csf_parsed.duplicate_aggregate is yes then
+        set csf_degraded to yes
+    end
+    if csf_stat_text is not "" and csf_parsed.duplicate_cores is yes then
+        set csf_degraded to yes
+    end
     if csf_meminfo_text is not "" then
         if csf_memory.total <= 0 then
             set csf_degraded to yes
@@ -480,6 +510,12 @@ to collect_snapshot_from(csf_root)
     end
     if csf_uptime_file.ok is no then
         set csf_errors to push(csf_errors, "uptime unavailable: " + csf_uptime_file.message)
+    end
+    if csf_parsed.duplicate_aggregate is yes then
+        set csf_errors to push(csf_errors, "duplicate aggregate cpu rows in stat")
+    end
+    if csf_parsed.duplicate_cores is yes then
+        set csf_errors to push(csf_errors, "duplicate per-core rows in stat")
     end
     if csf_degraded is yes and length(csf_errors) is 0 then
         set csf_errors to push(csf_errors, "proc data is incomplete or malformed")
@@ -1179,7 +1215,7 @@ end
 to csv_escape(csv_value)
     set csv_text to to_text(csv_value)
     set csv_text to text.replace(csv_text, "\"", "\"\"")
-    if text.contains(csv_text, ",") or text.contains(csv_text, "\"") or text.contains(csv_text, "\n") then
+    if text.contains(csv_text, ",") or text.contains(csv_text, "\"") or text.contains(csv_text, "\n") or text.contains(csv_text, "\r") then
         give back "\"" + csv_text + "\""
     end
     give back csv_text
