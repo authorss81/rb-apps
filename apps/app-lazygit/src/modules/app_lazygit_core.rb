@@ -1472,12 +1472,17 @@ module LazyGit
             if trim(metadata_valid__text) is "" then
                 give back yes
             end
+            set metadata_valid__seen to []
             for each metadata_valid__line in text.split(metadata_valid__text, "\n")
                 if trim(metadata_valid__line) is not "" then
                     set metadata_valid__parsed to parse_object_line(metadata_valid__line)
                     if metadata_valid__parsed.ok is no then
                         give back no
                     end
+                    if metadata_valid__parsed.id is in metadata_valid__seen then
+                        give back no
+                    end
+                    set metadata_valid__seen to push(metadata_valid__seen, metadata_valid__parsed.id)
                 end
             end
             give back yes
@@ -1573,6 +1578,36 @@ module LazyGit
                         set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Invalid object " + short_id(validate_repo_for_save__item.id) + ": " + validate_repo_for_save__checked.message)
                     else if object_id(validate_repo_for_save__item.obj) is not validate_repo_for_save__item.id then
                         set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Object id mismatch: " + short_id(validate_repo_for_save__item.id))
+                    else
+                        // Cross-object references are checked before the write so a
+                        // partially pruned or hand-edited store cannot be persisted.
+                        if validate_repo_for_save__item.obj.type is OBJ_TREE then
+                            for each validate_repo_for_save__entry in validate_repo_for_save__item.obj.entries
+                                if is_record(validate_repo_for_save__entry) then
+                                    set validate_repo_for_save__target to find_object(validate_repo_for_save__repo, validate_repo_for_save__entry.id)
+                                    if validate_repo_for_save__target is nothing then
+                                        set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Tree " + short_id(validate_repo_for_save__item.id) + " references missing blob: " + text_value(validate_repo_for_save__entry.path))
+                                    else if validate_repo_for_save__target.type is not OBJ_BLOB then
+                                        set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Tree " + short_id(validate_repo_for_save__item.id) + " references a non-blob: " + text_value(validate_repo_for_save__entry.path))
+                                    end
+                                end
+                            end
+                        else if validate_repo_for_save__item.obj.type is OBJ_COMMIT then
+                            set validate_repo_for_save__tree_target to find_object(validate_repo_for_save__repo, validate_repo_for_save__item.obj.tree)
+                            if validate_repo_for_save__tree_target is nothing then
+                                set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Commit " + short_id(validate_repo_for_save__item.id) + " references missing tree.")
+                            else if validate_repo_for_save__tree_target.type is not OBJ_TREE then
+                                set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Commit " + short_id(validate_repo_for_save__item.id) + " references a non-tree object.")
+                            end
+                            for each validate_repo_for_save__parent in validate_repo_for_save__item.obj.parents
+                                set validate_repo_for_save__parent_target to find_object(validate_repo_for_save__repo, validate_repo_for_save__parent)
+                                if validate_repo_for_save__parent_target is nothing then
+                                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Commit " + short_id(validate_repo_for_save__item.id) + " references missing parent: " + short_id(validate_repo_for_save__parent))
+                                else if validate_repo_for_save__parent_target.type is not OBJ_COMMIT then
+                                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Commit " + short_id(validate_repo_for_save__item.id) + " references a non-commit parent: " + short_id(validate_repo_for_save__parent))
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -1580,13 +1615,67 @@ module LazyGit
         set validate_repo_for_save__refs to validate_refs(validate_repo_for_save__repo.refs)
         if validate_repo_for_save__refs.ok is no then
             set validate_repo_for_save__issues to push(validate_repo_for_save__issues, validate_repo_for_save__refs.message)
+        else
+            for each validate_repo_for_save__ref in validate_repo_for_save__repo.refs
+                if not starts_with(validate_repo_for_save__ref.name, "refs/") then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Ref name is not under refs/: " + validate_repo_for_save__ref.name)
+                end
+                set validate_repo_for_save__ref_target to find_object(validate_repo_for_save__repo, validate_repo_for_save__ref.id)
+                if validate_repo_for_save__ref_target is nothing then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Ref " + validate_repo_for_save__ref.name + " points to a missing commit: " + short_id(validate_repo_for_save__ref.id))
+                else if validate_repo_for_save__ref_target.type is not OBJ_COMMIT then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Ref " + validate_repo_for_save__ref.name + " points to a non-commit: " + short_id(validate_repo_for_save__ref.id))
+                end
+            end
         end
         if is_blank_text(head_ref(validate_repo_for_save__repo)) then
             set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "HEAD target must be non-empty text.")
+        else
+            set validate_repo_for_save__head_target to head_ref(validate_repo_for_save__repo)
+            if starts_with(validate_repo_for_save__head_target, "refs/") then
+                set validate_repo_for_save__head_ref to ref_get(validate_repo_for_save__repo, validate_repo_for_save__head_target)
+                if validate_repo_for_save__head_ref.id is nothing then
+                    set validate_repo_for_save__has_commit to no
+                    set validate_repo_for_save__has_branch to no
+                    for each validate_repo_for_save__candidate in validate_repo_for_save__repo.objects
+                        if is_record(validate_repo_for_save__candidate) and is_record(validate_repo_for_save__candidate.obj) and validate_repo_for_save__candidate.obj.type is OBJ_COMMIT then
+                            set validate_repo_for_save__has_commit to yes
+                        end
+                    end
+                    for each validate_repo_for_save__branch_ref in validate_repo_for_save__repo.refs
+                        if is_record(validate_repo_for_save__branch_ref) and is_text(validate_repo_for_save__branch_ref.name) and starts_with(validate_repo_for_save__branch_ref.name, "refs/heads/") then
+                            set validate_repo_for_save__has_branch to yes
+                        end
+                    end
+                    // An unborn default branch is valid (for example a repository
+                    // whose commits are retained only by tags), but a HEAD that
+                    // names a missing branch must not be persisted once history
+                    // or other branches exist.
+                    if validate_repo_for_save__has_commit is yes and (validate_repo_for_save__head_target is not DEFAULT_HEAD or validate_repo_for_save__has_branch is yes) then
+                        set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "HEAD points to a missing ref: " + validate_repo_for_save__head_target)
+                    end
+                end
+            else if validate_repo_for_save__head_target is not "HEAD" then
+                set validate_repo_for_save__head_obj to find_object(validate_repo_for_save__repo, validate_repo_for_save__head_target)
+                if validate_repo_for_save__head_obj is nothing then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "HEAD points to a missing commit: " + short_id(validate_repo_for_save__head_target))
+                else if validate_repo_for_save__head_obj.type is not OBJ_COMMIT then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "HEAD points to a non-commit object: " + short_id(validate_repo_for_save__head_target))
+                end
+            end
         end
         set validate_repo_for_save__index to validate_index(validate_repo_for_save__repo.index)
         if validate_repo_for_save__index.ok is no then
             set validate_repo_for_save__issues to push(validate_repo_for_save__issues, validate_repo_for_save__index.message)
+        else
+            for each validate_repo_for_save__index_entry in validate_repo_for_save__repo.index
+                set validate_repo_for_save__index_target to find_object(validate_repo_for_save__repo, validate_repo_for_save__index_entry.id)
+                if validate_repo_for_save__index_target is nothing then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Index references a missing blob: " + validate_repo_for_save__index_entry.path)
+                else if validate_repo_for_save__index_target.type is not OBJ_BLOB then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Index references a non-blob: " + validate_repo_for_save__index_entry.path)
+                end
+            end
         end
         if not is_record(validate_repo_for_save__repo.rebase) then
             set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Rebase state must be an object.")
@@ -1939,6 +2028,7 @@ module LazyGit
             give back {ok: no, repo: nothing, message: "Cannot read object database: " + load_repo__problem.message}
         end
         set load_repo__objects to []
+        set load_repo__object_ids to []
         if trim(load_repo__object_text) is not "" then
             for each load_repo__line in files.lines(load_repo__paths.objects_path)
                 if trim(load_repo__line) is not "" then
@@ -1946,6 +2036,10 @@ module LazyGit
                     if load_repo__parsed.ok is no then
                         give back {ok: no, repo: nothing, message: "Corrupt object database: " + load_repo__parsed.message}
                     end
+                    if load_repo__parsed.id is in load_repo__object_ids then
+                        give back {ok: no, repo: nothing, message: "Corrupt object database: duplicate object id " + short_id(load_repo__parsed.id)}
+                    end
+                    set load_repo__object_ids to push(load_repo__object_ids, load_repo__parsed.id)
                     set load_repo__objects to push(load_repo__objects, {id: load_repo__parsed.id, obj: load_repo__parsed.obj})
                 end
             end
@@ -4311,7 +4405,7 @@ module LazyGit
     // ---- CLI ----------------------------------------------------------------
 
     to usage()
-        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph [--oneline] [--max-count N]\n                                    Render the commit graph\n  cat-file | show TARGET           Print an object body (id, prefix, or ref)\n  rev-parse TARGET [--short]       Resolve a ref or object prefix to an id\n  diff [PATH]                      Show line diffs for PATH or changed paths\n  ls-files | index [PATH...]       List indexed paths\n  count-objects | stats            Count objects, refs and index entries\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch --show-current            Print the current branch\n  branch-delete NAME [--force]     Delete a branch\n  tags | tag [-l] [NAME [TARGET]]  List or create tags; -d NAME deletes\n  tag-delete NAME                  Delete a tag\n  show-ref | refs                  List all refs\n  rm [--cached] PATH...            Remove paths from the index and work tree\n  reset [PATH...]                  Reset paths or the whole index to HEAD\n  checkout NAME                    Move HEAD to a branch, tag or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  repair                           Drop corrupt or duplicate object records\n  recover                          Restore metadata from backups and repairs\n  gc [--dry-run]                   Remove unreachable objects\n  lock | unlock                    Inspect or remove the repository lock\n  lock-acquire | lock-refresh TOKEN | lock-release TOKEN\n                                    Acquire, refresh or release the lock\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit structured JSON where supported\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n  --short              Print short object ids\n  --oneline            One line per commit for log\n  --show-current       Print the checked out branch name\n  --cached             Keep the work tree file when running rm\n  --max-count N        Limit log and graph output to N commits\n  --dry-run, -n        Report changes without writing them\n  --repair             Repair the object database before continuing\n  --stale-lock-age N   Treat locks older than N seconds as stale\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-002.\n"
+        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph [--oneline] [--max-count N]\n                                    Render the commit graph\n  cat-file | show TARGET           Print an object body (id, prefix, or ref)\n  rev-parse TARGET [--short]       Resolve a ref or object prefix to an id\n  diff [PATH]                      Show line diffs for PATH or changed paths\n  ls-files | index [PATH...]       List indexed paths\n  count-objects | stats            Count objects, refs and index entries\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch [--list|-l]               List branches\n  branch --show-current            Print the current branch\n  branch-delete NAME [--force]     Delete a branch\n  tags | tag [-l] [NAME [TARGET]]  List or create tags; -d NAME deletes\n  tag-delete NAME                  Delete a tag\n  show-ref | refs                  List all refs\n  rm [--cached] PATH...            Remove paths from the index and work tree\n  reset [PATH...]                  Reset paths or the whole index to HEAD\n  checkout NAME                    Move HEAD to a branch, tag or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  repair                           Drop corrupt or duplicate object records\n  recover                          Restore metadata from backups and repairs\n  gc [--dry-run]                   Remove unreachable objects\n  lock | unlock                    Inspect or remove the repository lock\n  lock-acquire | lock-refresh TOKEN | lock-release TOKEN\n                                    Acquire, refresh or release the lock\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit structured JSON where supported\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n  --short              Print short object ids\n  --oneline            One line per commit for log\n  --show-current       Print the checked out branch name\n  --cached             Keep the work tree file when running rm\n  --max-count N        Limit log and graph output to N commits\n  --dry-run, -n        Report changes without writing them\n  --repair             Repair the object database before continuing\n  --stale-lock-age N   Treat locks older than N seconds as stale\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-002.\n"
     end
 
     to default_options()
@@ -4660,24 +4754,24 @@ module LazyGit
     to cli_repair(cli_repair__root)
         set cli_repair__result to repair_root(cli_repair__root)
         if cli_repair__result.ok is no then
-            give back {ok: no, output: "", changed: no, message: cli_repair__result.message}
+            give back {ok: no, output: "", changed: no, before: cli_repair__result.before, after: cli_repair__result.after, dropped: cli_repair__result.dropped, ok_repo: no, issues: [], message: cli_repair__result.message}
         end
         set cli_repair__loaded to load_repo(cli_repair__root)
         if cli_repair__loaded.ok is no then
-            give back {ok: no, output: "", changed: cli_repair__result.dropped > 0, message: cli_repair__loaded.message}
+            give back {ok: no, output: "", changed: cli_repair__result.dropped > 0, before: cli_repair__result.before, after: cli_repair__result.after, dropped: cli_repair__result.dropped, ok_repo: no, issues: [cli_repair__loaded.message], message: cli_repair__loaded.message}
         end
         set cli_repair__checked to fsck_repo(cli_repair__loaded.repo)
         set cli_repair__text to "Repaired object database: " + to_text(cli_repair__result.before) + " -> " + to_text(cli_repair__result.after) + " records, dropped " + to_text(cli_repair__result.dropped) + "."
         if cli_repair__checked.ok is no then
             set cli_repair__text to cli_repair__text + " Remaining issue: " + cli_repair__checked.message
         end
-        give back {ok: cli_repair__checked.ok, output: cli_repair__text, changed: cli_repair__result.dropped > 0, message: cli_repair__checked.message}
+        give back {ok: cli_repair__checked.ok, output: cli_repair__text, changed: cli_repair__result.dropped > 0, before: cli_repair__result.before, after: cli_repair__result.after, dropped: cli_repair__result.dropped, ok_repo: cli_repair__checked.ok, issues: cli_repair__checked.issues, message: cli_repair__checked.message}
     end
 
     to cli_recover(cli_recover__root)
         set cli_recover__result to load_repo_recovering(cli_recover__root)
         if cli_recover__result.ok is no then
-            give back {ok: no, output: "", changed: no, message: cli_recover__result.message}
+            give back {ok: no, output: "", changed: no, recovered: no, repaired: cli_recover__result.repaired, restored: cli_recover__result.restored, ok_repo: no, issues: [], message: cli_recover__result.message}
         end
         set cli_recover__checked to fsck_repo(cli_recover__result.repo)
         set cli_recover__parts to ["Recovered repository."]
@@ -4692,7 +4786,7 @@ module LazyGit
         if cli_recover__result.recovered is no then
             set cli_recover__output to "Repository loaded without recovery.\n" + cli_recover__output
         end
-        give back {ok: cli_recover__checked.ok, output: cli_recover__output, changed: cli_recover__result.recovered, message: cli_recover__checked.message}
+        give back {ok: cli_recover__checked.ok, output: cli_recover__output, changed: cli_recover__result.recovered, recovered: cli_recover__result.recovered, repaired: cli_recover__result.repaired, restored: cli_recover__result.restored, ok_repo: cli_recover__checked.ok, issues: cli_recover__checked.issues, message: cli_recover__checked.message}
     end
 
     to cli_gc(cli_gc__repo, cli_gc__options)
@@ -4840,10 +4934,18 @@ module LazyGit
             give back {ok: yes, output: "Released repository lock.", changed: yes, message: ""}
         end
         if run_cli__options.command is "repair" then
-            give back cli_repair(run_cli__options.repo)
+            set run_cli__repaired to cli_repair(run_cli__options.repo)
+            if run_cli__options.json is yes then
+                give back {ok: run_cli__repaired.ok, output: json.stringify({ok: run_cli__repaired.ok, before: run_cli__repaired.before, after: run_cli__repaired.after, dropped: run_cli__repaired.dropped, repo_ok: run_cli__repaired.ok_repo, issues: run_cli__repaired.issues, message: run_cli__repaired.message}), changed: run_cli__repaired.changed, message: run_cli__repaired.message}
+            end
+            give back run_cli__repaired
         end
         if run_cli__options.command is "recover" then
-            give back cli_recover(run_cli__options.repo)
+            set run_cli__recovered to cli_recover(run_cli__options.repo)
+            if run_cli__options.json is yes then
+                give back {ok: run_cli__recovered.ok, output: json.stringify({ok: run_cli__recovered.ok, recovered: run_cli__recovered.recovered, repaired: run_cli__recovered.repaired, restored: run_cli__recovered.restored, repo_ok: run_cli__recovered.ok_repo, issues: run_cli__recovered.issues, message: run_cli__recovered.message}), changed: run_cli__recovered.changed, message: run_cli__recovered.message}
+            end
+            give back run_cli__recovered
         end
         if run_cli__options.repair is yes then
             set run_cli__loaded to load_repo_recovering(run_cli__options.repo)
@@ -4955,6 +5057,12 @@ module LazyGit
         if run_cli__command is "branch" then
             if run_cli__options.show_current is yes then
                 give back cli_branch_current(run_cli__repo, run_cli__options)
+            end
+            if run_cli__options.list is yes then
+                if run_cli__options.json is yes then
+                    give back {ok: yes, output: json.stringify(list_branches(run_cli__repo)), changed: no, message: ""}
+                end
+                give back {ok: yes, output: format_branches(run_cli__repo), changed: no, message: ""}
             end
             if length(run_cli__options.positional) is 0 then
                 give back {ok: no, output: "", changed: no, message: "branch needs a name"}
@@ -5106,6 +5214,9 @@ module LazyGit
         end
         if run_cli__command is "fsck" then
             set run_cli__checked to fsck_repo(run_cli__repo)
+            if run_cli__options.json is yes then
+                give back {ok: run_cli__checked.ok, output: json.stringify({ok: run_cli__checked.ok, objects: run_cli__checked.objects, refs: run_cli__checked.refs, index: run_cli__checked.index, issues: run_cli__checked.issues, message: run_cli__checked.message}), changed: no, message: run_cli__checked.message}
+            end
             if run_cli__checked.ok is no then
                 give back {ok: no, output: join(run_cli__checked.issues, "\n"), changed: no, message: run_cli__checked.message}
             end

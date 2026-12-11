@@ -32,3 +32,14 @@ One core semantic shaped the implementation: a function in an imported module
 must be defined before it is called directly. `atomic_write_text`,
 `load_repo_recovering`, the CLI helpers, and `run_cli` are therefore ordered
 before their callers.
+
+Slice 3 completion added no new `[BLOCKED_BY_CORE]` items. Save preflight now
+validates tree, commit, parent, ref, indexed-blob, and detached-HEAD targets
+before touching disk, while still permitting an unborn default branch for
+tag-only repositories. Object loading rejects duplicate record ids, and object
+metadata validation treats duplicates as repairable so `recover` can quarantine
+them. Lock refresh and release remain token-owned and refuse replacement locks.
+Backup recovery only restores primaries that validate, leaving invalid copies
+untouched. `fsck`, `repair`, and `recover` emit JSON summaries, and `branch
+--list`/`-l` lists branches without requiring a name. Coverage lives in
+`tests/app-lazygit_slice3_completion_test.rbl`.

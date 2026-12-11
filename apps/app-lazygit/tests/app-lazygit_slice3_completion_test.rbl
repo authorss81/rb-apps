@@ -1,0 +1,206 @@
+// Slice 3 completion: referential preflight, duplicate-record load guards,
+// token-safe lock operations, validated backup recovery, and JSON CLI output.
+
+test "app-lazygit: save preflight rejects dangling refs index and object references"
+    import app_lazygit_core
+    set pf_root to "tests/.app_lazygit_slice3_preflight"
+    app_lazygit_core.remove_repo(pf_root)
+    set pf_repo to app_lazygit_core.init_repo(pf_root).repo
+    set pf_staged to app_lazygit_core.stage_blob(pf_repo, "a.txt", "one\n", "100644")
+    set pf_committed to app_lazygit_core.commit_index(pf_staged.repo, "first", "Ada", 10)
+    set pf_repo to pf_committed.repo
+    expect app_lazygit_core.save_repo(pf_repo).ok to be yes
+    expect app_lazygit_core.validate_repo_for_save(pf_repo).ok to be yes
+
+    set pf_head_before to files.read(pf_repo.paths.head_path)
+    set pf_missing_head to pf_repo
+    set pf_missing_head.head to "refs/heads/ghost"
+    set pf_missing_head_checked to app_lazygit_core.validate_repo_for_save(pf_missing_head)
+    expect pf_missing_head_checked.ok to be no
+    expect contains(join(pf_missing_head_checked.issues, "\n"), "HEAD points to a missing ref") to be yes
+    expect app_lazygit_core.save_repo(pf_missing_head).ok to be no
+    expect files.read(pf_repo.paths.head_path) to be pf_head_before
+
+    set pf_dangling to pf_repo
+    set pf_dangling.refs to push(pf_dangling.refs, {name: "refs/heads/ghost", id: "deadbeef"})
+    set pf_dangling_checked to app_lazygit_core.validate_repo_for_save(pf_dangling)
+    expect pf_dangling_checked.ok to be no
+    expect contains(join(pf_dangling_checked.issues, "\n"), "points to a missing commit") to be yes
+
+    set pf_bad_index to pf_repo
+    set pf_bad_index.index to [{path: "x.txt", mode: "100644", id: "deadbeef"}]
+    set pf_bad_index_checked to app_lazygit_core.validate_repo_for_save(pf_bad_index)
+    expect pf_bad_index_checked.ok to be no
+    expect contains(join(pf_bad_index_checked.issues, "\n"), "Index references a missing blob") to be yes
+
+    set pf_no_blobs to []
+    for each pf_item in pf_repo.objects
+        if pf_item.obj.type is not "blob" then
+            set pf_no_blobs to push(pf_no_blobs, pf_item)
+        end
+    end
+    set pf_bad_tree to pf_repo
+    set pf_bad_tree.objects to pf_no_blobs
+    set pf_bad_tree_checked to app_lazygit_core.validate_repo_for_save(pf_bad_tree)
+    expect pf_bad_tree_checked.ok to be no
+    expect contains(join(pf_bad_tree_checked.issues, "\n"), "references missing blob") to be yes
+
+    set pf_no_trees to []
+    for each pf_item in pf_repo.objects
+        if pf_item.obj.type is not "tree" then
+            set pf_no_trees to push(pf_no_trees, pf_item)
+        end
+    end
+    set pf_bad_commit to pf_repo
+    set pf_bad_commit.objects to pf_no_trees
+    set pf_bad_commit_checked to app_lazygit_core.validate_repo_for_save(pf_bad_commit)
+    expect pf_bad_commit_checked.ok to be no
+    expect contains(join(pf_bad_commit_checked.issues, "\n"), "references missing tree") to be yes
+    app_lazygit_core.remove_repo(pf_root)
+end
+
+test "app-lazygit: load rejects duplicate object records and repair restores health"
+    import app_lazygit_core
+    set pd_root to "tests/.app_lazygit_slice3_dup_objects"
+    app_lazygit_core.remove_repo(pd_root)
+    set pd_repo to app_lazygit_core.init_repo(pd_root).repo
+    set pd_staged to app_lazygit_core.stage_blob(pd_repo, "a.txt", "one\n", "100644")
+    set pd_committed to app_lazygit_core.commit_index(pd_staged.repo, "first", "Ada", 10)
+    set pd_repo to pd_committed.repo
+    expect app_lazygit_core.save_repo(pd_repo).ok to be yes
+    set pd_objects to files.read(pd_repo.paths.objects_path)
+    set pd_first_line to text.split(pd_objects, "\n")[0]
+    files.write(pd_repo.paths.objects_path, pd_objects + "\n" + pd_first_line)
+    set pd_loaded to app_lazygit_core.load_repo(pd_root)
+    expect pd_loaded.ok to be no
+    expect contains(pd_loaded.message, "duplicate object id") to be yes
+    set pd_repaired to app_lazygit_core.repair_root(pd_root)
+    expect pd_repaired.ok to be yes
+    expect pd_repaired.dropped to be 1
+    expect app_lazygit_core.load_repo(pd_root).ok to be yes
+    expect app_lazygit_core.fsck_repo(app_lazygit_core.load_repo(pd_root).repo).ok to be yes
+    set pd_clean to files.read(pd_repo.paths.objects_path)
+    set pd_clean_first to text.split(pd_clean, "\n")[0]
+    files.write(pd_repo.paths.objects_path, pd_clean + "\n" + pd_clean_first)
+    set pd_recovered to app_lazygit_core.load_repo_recovering(pd_root)
+    expect pd_recovered.ok to be yes
+    expect pd_recovered.recovered to be yes
+    expect pd_recovered.repaired to be yes
+    expect app_lazygit_core.fsck_repo(pd_recovered.repo).ok to be yes
+    app_lazygit_core.remove_repo(pd_root)
+end
+
+test "app-lazygit: lock ownership cannot release or refresh a replacement token"
+    import app_lazygit_core
+    set lo_root to "tests/.app_lazygit_slice3_lock_owner"
+    app_lazygit_core.remove_repo(lo_root)
+    expect app_lazygit_core.init_repo(lo_root).ok to be yes
+    set lo_repo to app_lazygit_core.load_repo(lo_root).repo
+    set lo_first to app_lazygit_core.acquire_lock(lo_repo)
+    expect lo_first.ok to be yes
+    set lo_now to floor(time.now().seconds)
+    files.write(lo_repo.paths.lock_path, json.stringify({pid: app_lazygit_core.current_pid("/proc"), token: "replacement", time: lo_now}))
+    set lo_before to files.read(lo_repo.paths.lock_path)
+    expect app_lazygit_core.refresh_lock(lo_repo, lo_first.token) to be no
+    expect files.read(lo_repo.paths.lock_path) to be lo_before
+    expect app_lazygit_core.release_lock_owned(lo_repo, lo_first.token) to be no
+    expect files.exists(lo_repo.paths.lock_path) to be yes
+    expect app_lazygit_core.refresh_lock(lo_repo, "replacement") to be yes
+    expect app_lazygit_core.release_lock_owned(lo_repo, "replacement") to be yes
+    expect files.exists(lo_repo.paths.lock_path) to be no
+
+    set lo_future to app_lazygit_core.acquire_lock(lo_repo)
+    expect lo_future.ok to be yes
+    files.write(lo_repo.paths.lock_path, json.stringify({pid: app_lazygit_core.current_pid("/proc"), token: "future", time: lo_now + 1000}))
+    set lo_future_status to app_lazygit_core.lock_status(lo_repo, 60)
+    expect lo_future_status.locked to be yes
+    expect lo_future_status.stale to be no
+    expect lo_future_status.age to be 0
+    files.write(lo_repo.paths.lock_path, json.stringify({pid: app_lazygit_core.current_pid("/proc"), token: "partial"}))
+    set lo_partial to app_lazygit_core.lock_status(lo_repo, 60)
+    expect lo_partial.corrupt to be yes
+    expect lo_partial.stale to be yes
+    expect app_lazygit_core.release_lock(lo_repo) to be yes
+    app_lazygit_core.remove_repo(lo_root)
+end
+
+test "app-lazygit: recovery restores only valid backups and leaves bad copies alone"
+    import app_lazygit_core
+    set rv_root to "tests/.app_lazygit_slice3_valid_backup"
+    app_lazygit_core.remove_repo(rv_root)
+    set rv_repo to app_lazygit_core.init_repo(rv_root).repo
+    set rv_staged to app_lazygit_core.stage_blob(rv_repo, "a.txt", "one\n", "100644")
+    set rv_committed to app_lazygit_core.commit_index(rv_staged.repo, "first", "Ada", 10)
+    set rv_repo to rv_committed.repo
+    expect app_lazygit_core.save_repo(rv_repo).ok to be yes
+    files.write(rv_repo.paths.refs_path, "not json")
+    files.write(rv_repo.paths.refs_path + ".bak", "still not json")
+    set rv_restored to app_lazygit_core.restore_invalid_backups(rv_root, no)
+    expect length(rv_restored) to be 0
+    expect files.read(rv_repo.paths.refs_path) to be "not json"
+    files.write(rv_repo.paths.refs_path + ".bak", "[]")
+    set rv_restored_valid to app_lazygit_core.restore_invalid_backups(rv_root, no)
+    expect "refs" is in rv_restored_valid to be yes
+    expect files.read(rv_repo.paths.refs_path) to be "[]"
+    app_lazygit_core.remove_repo(rv_root)
+end
+
+test "app-lazygit: JSON CLI covers fsck repair recover and branch listing"
+    import app_lazygit_core
+    set cj_root to "tests/.app_lazygit_slice3_cli_json"
+    app_lazygit_core.remove_repo(cj_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cj_root, "init"])).ok to be yes
+    set cj_repo to app_lazygit_core.load_repo(cj_root).repo
+    set cj_staged to app_lazygit_core.stage_blob(cj_repo, "a.txt", "one\n", "100644")
+    set cj_committed to app_lazygit_core.commit_index(cj_staged.repo, "first", "Ada", 10)
+    set cj_repo to cj_committed.repo
+    expect app_lazygit_core.save_repo(cj_repo).ok to be yes
+
+    set cj_fsck to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cj_root, "--json", "fsck"]))
+    expect cj_fsck.ok to be yes
+    expect json.parse(cj_fsck.output).ok to be yes
+    expect json.parse(cj_fsck.output).objects >= 3 to be yes
+    expect length(json.parse(cj_fsck.output).issues) to be 0
+
+    set cj_branch_list to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cj_root, "--json", "branch", "--list"]))
+    expect cj_branch_list.ok to be yes
+    expect length(json.parse(cj_branch_list.output)) to be 1
+    expect json.parse(cj_branch_list.output)[0].name to be "main"
+    set cj_branch_plain to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cj_root, "branch", "-l"]))
+    expect contains(cj_branch_plain.output, "main") to be yes
+
+    set cj_repair to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cj_root, "--json", "repair"]))
+    expect cj_repair.ok to be yes
+    expect json.parse(cj_repair.output).dropped to be 0
+    expect json.parse(cj_repair.output).repo_ok to be yes
+
+    set cj_recover to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cj_root, "--json", "recover"]))
+    expect cj_recover.ok to be yes
+    expect json.parse(cj_recover.output).recovered to be no
+    expect json.parse(cj_recover.output).repo_ok to be yes
+
+    set cj_log to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", cj_root, "--json", "log", "--max-count", "1"]))
+    expect length(json.parse(cj_log.output).nodes) to be 1
+    expect json.parse(cj_log.output).nodes[0].subject to be "first"
+    app_lazygit_core.remove_repo(cj_root)
+end
+
+test "app-lazygit: fsck JSON reports semantic problems while loading succeeds"
+    import app_lazygit_core
+    set fj_root to "tests/.app_lazygit_slice3_fsck_json"
+    app_lazygit_core.remove_repo(fj_root)
+    set fj_repo to app_lazygit_core.init_repo(fj_root).repo
+    set fj_staged to app_lazygit_core.stage_blob(fj_repo, "a.txt", "one\n", "100644")
+    set fj_committed to app_lazygit_core.commit_index(fj_staged.repo, "first", "Ada", 10)
+    set fj_repo to fj_committed.repo
+    expect app_lazygit_core.save_repo(fj_repo).ok to be yes
+    files.write(fj_repo.paths.refs_path, json.stringify([{name: "refs/heads/main", id: "deadbeef"}]))
+    set fj_loaded to app_lazygit_core.load_repo(fj_root)
+    expect fj_loaded.ok to be yes
+    set fj_fsck to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", fj_root, "--json", "fsck"]))
+    expect fj_fsck.ok to be no
+    expect json.parse(fj_fsck.output).ok to be no
+    expect length(json.parse(fj_fsck.output).issues) > 0 to be yes
+    expect contains(join(json.parse(fj_fsck.output).issues, "\n"), "missing commit") to be yes
+    app_lazygit_core.remove_repo(fj_root)
+end

@@ -41,9 +41,11 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   refreshed `.bak` snapshots.
 - Transactional metadata saves through temporary files and renames, with a
   preflight validation pass that refuses duplicate objects, invalid object ids,
-  malformed refs/index entries, and missing HEAD targets before touching disk;
-  rollback restores originals when a later write fails and `.bak` copies are
-  refreshed after every successful save.
+  dangling tree/commit/parent references, refs outside `refs/` or pointing at
+  missing commits, index entries without blobs, malformed refs/index entries,
+  and missing detached-HEAD targets before touching disk; rollback restores
+  originals when a later write fails and `.bak` copies are refreshed after every
+  successful save.
 - Recovery restores both corrupt and entirely missing metadata files from
   validated `.bak` snapshots, then verifies the result with `fsck`.
 - Lightweight tags under `refs/tags/`, including list/create/delete, tag-name
@@ -80,6 +82,9 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 - `tests/app-lazygit_slice3_hardening_test.rbl` - save preflight validation,
   missing-file backup recovery, tags and tag reachability, rm/reset, bounded
   log output, and explicit lock lifecycle tests.
+- `tests/app-lazygit_slice3_completion_test.rbl` - referential preflight,
+  duplicate-object load guards, token-safe lock operations, validated backup
+  recovery, and JSON output for fsck/repair/recover/branch listing.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Run
@@ -157,7 +162,7 @@ line-oriented input. Press Enter after each key or command.
 | `stage-all` / `unstage-all` | Stage or reset the whole index. |
 | `commit -m MESSAGE [--author WHO]` | Commit the staged snapshot. |
 | `commit --amend -m MESSAGE` | Replace the tip commit and move HEAD. |
-| `branches` | List branches. |
+| `branches` / `branch --list` | List branches. |
 | `branch NAME` | Create a branch at HEAD. |
 | `branch-delete NAME [--force]` | Delete a branch, protecting the checked-out one. |
 | `tags` / `tag [-l] [NAME [TARGET]]` | List tags or create a tag at HEAD/TARGET. |
@@ -169,7 +174,7 @@ line-oriented input. Press Enter after each key or command.
 | `todo [--base ID]` | Print a default rebase todo. |
 | `rebase --base ID [--todo FILE]` | Run an interactive rebase. |
 | `continue` / `abort` | Resume or abort a paused rebase. |
-| `fsck` | Verify object, ref, index, and rebase integrity. |
+| `fsck [--json]` | Verify object, ref, index, and rebase integrity. |
 | `cat-file` / `show TARGET` | Print an object body by id, prefix, or ref. |
 | `rev-parse TARGET [--short]` | Resolve a ref or object prefix to an id. |
 | `diff [PATH]` | Show line diffs for one path or all changed paths. |
@@ -177,8 +182,8 @@ line-oriented input. Press Enter after each key or command.
 | `count-objects` / `stats` | Count objects, refs, and index entries. |
 | `branch --show-current` | Print the checked-out branch name. |
 | `log --oneline [--max-count N]` | Render one line per commit, optionally bounded. |
-| `repair` | Drop corrupt or duplicate object records into quarantine. |
-| `recover` | Restore metadata from backups and repair the object database. |
+| `repair [--json]` | Drop corrupt or duplicate object records into quarantine. |
+| `recover [--json]` | Restore metadata from backups and repair the object database. |
 | `gc [--dry-run]` | Remove unreachable objects; `--dry-run` reports only. |
 | `lock` / `unlock` | Inspect or remove the repository lock. |
 | `lock-acquire` / `lock-refresh TOKEN` / `lock-release TOKEN` | Acquire, refresh, or token-release the lock. |
