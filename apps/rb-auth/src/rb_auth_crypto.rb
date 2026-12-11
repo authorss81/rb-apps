@@ -45,6 +45,44 @@ module RbAuthCrypto
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3]
     ]
+    constant RC_XOR_TABLE to [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+        5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10,
+        6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+        9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6,
+        10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5,
+        11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
+        12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
+    ]
+    constant RC_ROW_INDEXES to [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],
+        [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
+        [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63],
+        [64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79],
+        [80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95],
+        [96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111],
+        [112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127]
+    ]
+    constant RC_COL_INDEXES to [
+        [0, 1, 16, 17, 32, 33, 48, 49, 64, 65, 80, 81, 96, 97, 112, 113],
+        [2, 3, 18, 19, 34, 35, 50, 51, 66, 67, 82, 83, 98, 99, 114, 115],
+        [4, 5, 20, 21, 36, 37, 52, 53, 68, 69, 84, 85, 100, 101, 116, 117],
+        [6, 7, 22, 23, 38, 39, 54, 55, 70, 71, 86, 87, 102, 103, 118, 119],
+        [8, 9, 24, 25, 40, 41, 56, 57, 72, 73, 88, 89, 104, 105, 120, 121],
+        [10, 11, 26, 27, 42, 43, 58, 59, 74, 75, 90, 91, 106, 107, 122, 123],
+        [12, 13, 28, 29, 44, 45, 60, 61, 76, 77, 92, 93, 108, 109, 124, 125],
+        [14, 15, 30, 31, 46, 47, 62, 63, 78, 79, 94, 95, 110, 111, 126, 127]
+    ]
 
     // ---- byte and list helpers ------------------------------------------------
 
@@ -84,22 +122,17 @@ module RbAuthCrypto
     end
 
     to rc_replace4(items, ia, va, ib, vb, ic, vc, id, vd)
-        set rq_out to []
-        set rq_i to 0
-        while rq_i < length(items)
-            if rq_i is ia then
-                append("rq_out", va)
-            else if rq_i is ib then
-                append("rq_out", vb)
-            else if rq_i is ic then
-                append("rq_out", vc)
-            else if rq_i is id then
-                append("rq_out", vd)
-            else
-                append("rq_out", items[rq_i])
-            end
-            set rq_i to rq_i + 1
-        end
+        // The callers always pass four increasing indexes, so rebuild the list
+        // from slices instead of testing every position four times.
+        set rq_out to rc_byte_slice(items, 0, ia)
+        append("rq_out", va)
+        set rq_out to chain(rq_out, rc_byte_slice(items, ia + 1, ib - ia - 1))
+        append("rq_out", vb)
+        set rq_out to chain(rq_out, rc_byte_slice(items, ib + 1, ic - ib - 1))
+        append("rq_out", vc)
+        set rq_out to chain(rq_out, rc_byte_slice(items, ic + 1, id - ic - 1))
+        append("rq_out", vd)
+        set rq_out to chain(rq_out, rc_byte_slice(items, id + 1, length(items) - id - 1))
         give back rq_out
     end
 
@@ -119,27 +152,7 @@ module RbAuthCrypto
     end
 
     to rc_xor_table()
-        set rx_out to []
-        set rx_a to 0
-        while rx_a < 16
-            set rx_b to 0
-            while rx_b < 16
-                set rx_v to 0
-                set rx_bit to 1
-                set rx_i to 0
-                while rx_i < 4
-                    if floor(rx_a / rx_bit) mod 2 is not floor(rx_b / rx_bit) mod 2 then
-                        set rx_v to rx_v + rx_bit
-                    end
-                    set rx_bit to rx_bit * 2
-                    set rx_i to rx_i + 1
-                end
-                append("rx_out", rx_v)
-                set rx_b to rx_b + 1
-            end
-            set rx_a to rx_a + 1
-        end
-        give back rx_out
+        give back RC_XOR_TABLE
     end
 
     to rc_xor16(left, right, table)
@@ -158,57 +171,80 @@ module RbAuthCrypto
         give back r6_out
     end
 
+    to rc_xor_limb(left, right, table)
+        set rl_v0 to table[(left mod 16) * 16 + (right mod 16)]
+        set rl_v1 to table[(floor(left / 16) mod 16) * 16 + (floor(right / 16) mod 16)]
+        set rl_v2 to table[(floor(left / 256) mod 16) * 16 + (floor(right / 256) mod 16)]
+        set rl_v3 to table[(floor(left / 4096) mod 16) * 16 + (floor(right / 4096) mod 16)]
+        give back rl_v0 + rl_v1 * 16 + rl_v2 * 256 + rl_v3 * 4096
+    end
+
     to rc_xor_word(left, right, table)
-        set rw_out to []
-        set rw_i to 0
-        while rw_i < 4
-            append("rw_out", rc_xor16(left[rw_i], right[rw_i], table))
-            set rw_i to rw_i + 1
-        end
-        give back rw_out
+        give back [
+            rc_xor_limb(left[0], right[0], table),
+            rc_xor_limb(left[1], right[1], table),
+            rc_xor_limb(left[2], right[2], table),
+            rc_xor_limb(left[3], right[3], table)
+        ]
     end
 
     to rc_add_word(left, right)
-        set ra_out to []
-        set ra_carry to 0
-        set ra_i to 0
-        while ra_i < 4
-            set ra_sum to left[ra_i] + right[ra_i] + ra_carry
-            append("ra_out", ra_sum mod 65536)
-            set ra_carry to floor(ra_sum / 65536)
-            set ra_i to ra_i + 1
-        end
-        give back ra_out
+        set ra_s0 to left[0] + right[0]
+        set ra_s1 to left[1] + right[1] + floor(ra_s0 / 65536)
+        set ra_s2 to left[2] + right[2] + floor(ra_s1 / 65536)
+        set ra_s3 to left[3] + right[3] + floor(ra_s2 / 65536)
+        give back [ra_s0 mod 65536, ra_s1 mod 65536, ra_s2 mod 65536, ra_s3 mod 65536]
     end
 
     to rc_rotr_word(word, amount)
         set rr_shift to amount mod 64
+        // BLAKE2b and Argon2 only rotate by these fixed amounts.  Handling
+        // them directly avoids the per-limb shift loops in the hot path.
+        if rr_shift is 32 then
+            give back [word[2], word[3], word[0], word[1]]
+        end
+        if rr_shift is 16 then
+            give back [word[1], word[2], word[3], word[0]]
+        end
+        if rr_shift is 24 then
+            give back [
+                floor(word[1] / 256) + (word[2] mod 256) * 256,
+                floor(word[2] / 256) + (word[3] mod 256) * 256,
+                floor(word[3] / 256) + (word[0] mod 256) * 256,
+                floor(word[0] / 256) + (word[1] mod 256) * 256
+            ]
+        end
+        if rr_shift is 63 then
+            give back [
+                (word[0] * 2) mod 65536 + floor(word[3] / 32768),
+                (word[1] * 2) mod 65536 + floor(word[0] / 32768),
+                (word[2] * 2) mod 65536 + floor(word[1] / 32768),
+                (word[3] * 2) mod 65536 + floor(word[2] / 32768)
+            ]
+        end
+        if rr_shift is 0 then
+            give back [word[0], word[1], word[2], word[3]]
+        end
         set rr_limb_shift to floor(rr_shift / 16)
         set rr_bit_shift to rr_shift mod 16
+        set rr_divisor to 1
+        set rr_multiplier to 1
+        set rr_j to 0
+        while rr_j < rr_bit_shift
+            set rr_divisor to rr_divisor * 2
+            set rr_j to rr_j + 1
+        end
+        set rr_j to 0
+        while rr_j < 16 - rr_bit_shift
+            set rr_multiplier to rr_multiplier * 2
+            set rr_j to rr_j + 1
+        end
         set rr_out to []
         set rr_i to 0
         while rr_i < 4
             set rr_low to word[(rr_i + rr_limb_shift) mod 4]
-            set rr_value to 0
-            if rr_bit_shift is 0 then
-                set rr_value to rr_low
-            else
-                set rr_divisor to 1
-                set rr_multiplier to 1
-                set rr_j to 0
-                while rr_j < rr_bit_shift
-                    set rr_divisor to rr_divisor * 2
-                    set rr_j to rr_j + 1
-                end
-                set rr_j to 0
-                while rr_j < 16 - rr_bit_shift
-                    set rr_multiplier to rr_multiplier * 2
-                    set rr_j to rr_j + 1
-                end
-                set rr_high to word[(rr_i + rr_limb_shift + 1) mod 4]
-                set rr_value to floor(rr_low / rr_divisor) + (rr_high mod rr_divisor) * rr_multiplier
-            end
-            append("rr_out", rr_value mod 65536)
+            set rr_high to word[(rr_i + rr_limb_shift + 1) mod 4]
+            append("rr_out", (floor(rr_low / rr_divisor) + (rr_high mod rr_divisor) * rr_multiplier) mod 65536)
             set rr_i to rr_i + 1
         end
         give back rr_out
@@ -444,25 +480,12 @@ module RbAuthCrypto
         end
         set rf_row to 0
         while rf_row < 8
-            set rf_indexes to []
-            set rf_j to 0
-            while rf_j < 16
-                append("rf_indexes", rf_row * 16 + rf_j)
-                set rf_j to rf_j + 1
-            end
-            set rf_r to rc_argon_round(rf_r, rf_indexes, rf_table)
+            set rf_r to rc_argon_round(rf_r, RC_ROW_INDEXES[rf_row], rf_table)
             set rf_row to rf_row + 1
         end
         set rf_row to 0
         while rf_row < 8
-            set rf_indexes to []
-            set rf_j to 0
-            while rf_j < 8
-                append("rf_indexes", rf_row * 2 + rf_j * 16)
-                append("rf_indexes", rf_row * 2 + rf_j * 16 + 1)
-                set rf_j to rf_j + 1
-            end
-            set rf_r to rc_argon_round(rf_r, rf_indexes, rf_table)
+            set rf_r to rc_argon_round(rf_r, RC_COL_INDEXES[rf_row], rf_table)
             set rf_row to rf_row + 1
         end
         set rf_out to []

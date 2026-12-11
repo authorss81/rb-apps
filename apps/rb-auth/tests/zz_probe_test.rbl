@@ -10,5 +10,5 @@ test "dryrun probe"
     expect dry.ok to be yes
     expect dry.changed to be no
     expect contains(dry.output, "dry run") to be yes
-    expect contains(info.output, "\"users\":0") to be yes
+    expect contains(info.output, "\"users\": 0") to be yes
 end

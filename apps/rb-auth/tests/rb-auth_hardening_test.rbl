@@ -51,7 +51,7 @@ test "store load reports missing empty corrupt and wrong format"
     expect lb.ok to be no
     expect lb.kind to be "parse"
     set wrong_path to base + "_wrong.json"
-    files.write(wrong_path, json.stringify({format: "other", version: 1, app: "rb-auth", service: {}, integrity: "sha256:" + "0" * 64}))
+    files.write(wrong_path, json.stringify({format: "other", version: 1, app: "rb-auth", service: {}, integrity: "sha256:" + "0000000000000000000000000000000000000000000000000000000000000000"}))
     set lw to RbAuthStore.store_load(wrong_path)
     expect lw.ok to be no
     expect lw.kind to be "schema"
@@ -66,7 +66,7 @@ test "store load rejects integrity mismatch and unsupported version"
     set saved to RbAuthStore.store_save(svc, path)
     expect saved.ok to be yes
     set raw to json.parse(files.read(path))
-    set tampered to {format: raw.format, version: raw.version, app: raw.app, service: raw.service, integrity: "sha256:" + "f" * 64}
+    set tampered to {format: raw.format, version: raw.version, app: raw.app, service: raw.service, integrity: "sha256:" + "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}
     files.write(path, json.stringify(tampered))
     set li to RbAuthStore.store_load(path)
     expect li.ok to be no
@@ -164,7 +164,7 @@ test "cli init register login verify refresh revoke and stats json flow"
     expect refreshed.refresh_token is not login.refresh_token to be yes
     set stats to RbAuthCli.run_command(path, ["--json", "stats", "--now", "1012"], 1012)
     expect stats.ok to be yes
-    expect contains(stats.output, "\"active\":1") to be yes
+    expect contains(stats.output, "\"active\": 1") to be yes
     set revoked to RbAuthCli.run_command(path, ["--json", "revoke", refreshed.refresh_token, "--now", "1013"], 1013)
     expect revoked.ok to be yes
     expect revoked.changed to be yes
@@ -185,7 +185,7 @@ test "cli handles bad login missing args unknown command and dry-run"
     expect contains(dry.output, "dry run") to be yes
     set info to RbAuthCli.run_command(path, ["--json", "info"], 12)
     expect info.ok to be yes
-    expect contains(info.output, "\"users\":0") to be yes
+    expect contains(info.output, "\"users\": 0") to be yes
 end
 
 test "cli backup recover restore and token-hash commands work"
