@@ -90,12 +90,14 @@ module MarkdownHtml
         import MarkdownInline
         import MarkdownParser
         for each f2_heading in f2_document.outline
-            if f2_heading.level is 1 then
+            if f2_heading.level is 1 and trim(to_text(f2_heading.text)) is not "" then
                 give back f2_heading.text
             end
         end
         for each f2_heading in f2_document.outline
-            give back f2_heading.text
+            if trim(to_text(f2_heading.text)) is not "" then
+                give back f2_heading.text
+            end
         end
         give back "Markdown"
     end

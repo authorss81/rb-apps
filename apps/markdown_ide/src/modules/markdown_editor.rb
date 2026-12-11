@@ -244,6 +244,10 @@ module MarkdownEditor
         if f21_value is "" then
             give back f21_state
         end
+        set f21_value to MarkdownParser.normalize(f21_value)
+        if f21_value is "" then
+            give back f21_state
+        end
         set f21_current to f21_state.lines[f21_state.cursor_line]
         set f21_before to MarkdownEditor.safe_slice(f21_current, 0, f21_state.cursor_col)
         set f21_after to MarkdownEditor.safe_slice(f21_current, f21_state.cursor_col, length(f21_current) - f21_state.cursor_col)

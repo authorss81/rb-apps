@@ -13,7 +13,7 @@ Live terminal markdown editor for Redblue with an AST outline and HTML preview.
 - Editing helpers for duplicate/move/indent/dedent/trim/search/replace-all
 - Non-interactive CLI commands for outline/html/preview/check/init/edit/stats/search/replace operations
 - Atomic saves, SHA-256 content hashes, `.bak` backups, and recovery or quarantine of unreadable files
-- Advisory lock files with stale-owner detection, lock refresh/liveness reporting, and locked saves that reject stale expected hashes
+- Advisory lock files with stale-owner detection, lock acquire/refresh/release/status CLI commands, and locked saves that reject stale expected hashes
 - Session save/load/clear/restore with integrity validation, backup recovery, and `:session`/`:restore` live commands
 - Temporary-file and stale-lock cleanup through `--clean` and `:clean`
 
@@ -26,6 +26,11 @@ rb run src/main.rb --html FILE
 rb run src/main.rb --preview FILE
 rb run src/main.rb --check FILE
 rb run src/main.rb --init FILE [TITLE]
+rb run src/main.rb --set-line FILE N TEXT
+rb run src/main.rb --delete-line FILE N
+rb run src/main.rb --append FILE TEXT
+rb run src/main.rb --insert FILE N COL TEXT
+rb run src/main.rb --get-line FILE N
 rb run src/main.rb --verify FILE
 rb run src/main.rb --hash FILE
 rb run src/main.rb --backup FILE
@@ -35,6 +40,10 @@ rb run src/main.rb --stats FILE
 rb run src/main.rb --search FILE TEXT
 rb run src/main.rb --replace FILE FROM TO
 rb run src/main.rb --lock-status FILE
+rb run src/main.rb --lock-acquire FILE [SESSION]
+rb run src/main.rb --lock-refresh FILE [SESSION]
+rb run src/main.rb --lock-release FILE [SESSION]
+rb run src/main.rb --lock-remove-stale FILE
 rb run src/main.rb --clean FILE
 rb run src/main.rb --session-save FILE [SESSION]
 rb run src/main.rb --session-load SESSION

@@ -1,0 +1,364 @@
+test "slice2 hardening: CLI edit operations and multi-word arguments"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_cli.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "One", "Two"]).ok to be yes
+    expect MarkdownStore.load_document(path).text to be "# One Two\n"
+    set deleted to MarkdownIde.run(["--delete-line", path, "1"])
+    expect deleted.ok to be yes
+    expect MarkdownStore.load_document(path).text to be ""
+    set inserted to MarkdownIde.run(["--insert", path, "1", "1", "Hello", "world"])
+    expect inserted.ok to be yes
+    expect MarkdownStore.load_document(path).text to be "Hello world"
+    set replaced_line to MarkdownIde.run(["--set-line", path, "1", "Two", "Words"])
+    expect replaced_line.ok to be yes
+    expect MarkdownStore.load_document(path).text to be "Two Words"
+    set fetched to MarkdownIde.run(["--get-line", path, "1"])
+    expect fetched.ok to be yes
+    expect fetched.output to be "Two Words"
+    set appended to MarkdownIde.run(["--append", path, "tail", "here"])
+    expect appended.ok to be yes
+    expect MarkdownStore.load_document(path).text to be "Two Words\ntail here"
+    set search to MarkdownIde.run(["--search", path, "tail here"])
+    expect search.ok to be yes
+    expect contains(search.output, "1 match(es)") to be yes
+    set replaced to MarkdownIde.run(["--replace", path, "tail", "end"])
+    expect replaced.ok to be yes
+    expect MarkdownStore.load_document(path).text to be "Two Words\nend here"
+    expect MarkdownIde.run(["--delete-line", path, "0"]).ok to be no
+    expect MarkdownIde.run(["--delete-line", path, "abc"]).ok to be no
+    expect MarkdownIde.run(["--delete-line", path, "99"]).ok to be no
+    expect MarkdownIde.run(["--insert", path, "1", "99", "x"]).ok to be no
+    expect MarkdownIde.run(["--insert", path, "99", "1", "x"]).ok to be no
+    expect MarkdownIde.run(["--set-line", path, "1"]).ok to be no
+    expect MarkdownIde.run(["--append", path]).ok to be no
+    set absent to "tests/.markdown_ide_s2h_absent.md"
+    if files.exists(absent) then
+        files.delete(absent)
+    end
+    expect MarkdownIde.run(["--outline", absent]).ok to be no
+    expect MarkdownIde.run(["--preview", absent]).ok to be no
+    expect MarkdownIde.run(["--html", absent]).ok to be no
+    expect MarkdownIde.run(["--check", absent]).ok to be no
+    expect MarkdownIde.run(["--stats", absent]).ok to be no
+    expect MarkdownIde.run(["--search", absent, "x"]).ok to be no
+    set defaulted to MarkdownIde.run(["--init", "tests/.markdown_ide_s2h_default.md"])
+    expect defaulted.ok to be yes
+    expect MarkdownStore.load_document("tests/.markdown_ide_s2h_default.md").text to be "# Untitled\n"
+    for each candidate in [path, backup, lock_path, "tests/.markdown_ide_s2h_default.md", "tests/.markdown_ide_s2h_default.md.bak", "tests/.markdown_ide_s2h_default.md.lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 hardening: stats whitespace, unicode bytes and non-text saves"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_stats.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect MarkdownStore.save_document(path, "a\tb c\r\nd\n").ok to be yes
+    set stats to MarkdownStore.document_stats(path)
+    expect stats.ok to be yes
+    expect stats.lines to be 2
+    expect stats.words to be 4
+    expect stats.characters to be 9
+    expect stats.bytes to be 9
+    expect MarkdownStore.save_document(path, "café 日本\n").ok to be yes
+    set unicode_stats to MarkdownStore.document_stats(path)
+    expect unicode_stats.words to be 2
+    expect unicode_stats.characters to be 8
+    expect unicode_stats.bytes to be 13
+    expect MarkdownStore.save_document(path, 42).ok to be no
+    expect MarkdownStore.save_document_if_changed(path, 42).ok to be no
+    expect MarkdownStore.save_document_if_changed(path, "same").changed to be yes
+    expect MarkdownStore.save_document_if_changed(path, "same").changed to be no
+    files.delete(path)
+end
+
+test "slice2 hardening: session application identity and empty payloads"
+    import MarkdownStore
+    set session_path to "tests/.markdown_ide_s2h_session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set core to {path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x"}
+    set integrity to MarkdownStore.session_integrity(core)
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, app: "other_app", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: integrity}))
+    set foreign to MarkdownStore.load_session(session_path)
+    expect foreign.ok to be no
+    expect foreign.kind to be "schema"
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: integrity}))
+    set missing_app to MarkdownStore.load_session(session_path)
+    expect missing_app.ok to be no
+    expect missing_app.kind to be "schema"
+    files.write(session_path, "")
+    set empty to MarkdownStore.load_session(session_path)
+    expect empty.ok to be no
+    expect empty.kind to be "empty"
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: 42, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: integrity}))
+    set bad_path to MarkdownStore.load_session(session_path)
+    expect bad_path.ok to be no
+    expect bad_path.kind to be "schema"
+    files.delete(session_path)
+end
+
+test "slice2 hardening: session clear removes temporary and backup artifacts"
+    import MarkdownStore
+    set session_path to "tests/.markdown_ide_s2h_clear.json"
+    set backup to session_path + ".bak"
+    set lock_path to session_path + ".lock"
+    set session_temp to session_path + ".tmp.7"
+    set lock_temp to lock_path + ".tmp.8"
+    for each candidate in [session_path, backup, lock_path, session_temp, lock_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(session_path, "primary")
+    files.write(backup, "backup")
+    files.write(lock_path, "lock")
+    files.write(session_temp, "temp")
+    files.write(lock_temp, "lock temp")
+    expect MarkdownStore.clear_session("tests").ok to be no
+    set cleared to MarkdownStore.clear_session(session_path)
+    expect cleared.ok to be yes
+    expect cleared.removed to be 5
+    for each candidate in [session_path, backup, lock_path, session_temp, lock_temp]
+        expect files.exists(candidate) to be no
+    end
+end
+
+test "slice2 hardening: cleanup removes document and lock temp files only"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_clean.md"
+    set doc_temp to path + ".tmp.1"
+    set lock_temp to path + ".lock.tmp.2"
+    set other_temp to path + ".keep.tmp"
+    for each candidate in [path, doc_temp, lock_temp, other_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "# Doc\n")
+    files.write(doc_temp, "junk")
+    files.write(lock_temp, "junk")
+    files.write(other_temp, "keep")
+    set cleaned to MarkdownStore.cleanup_temporary_files(path)
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be 2
+    expect files.exists(doc_temp) to be no
+    expect files.exists(lock_temp) to be no
+    expect files.exists(other_temp) to be yes
+    for each candidate in [path, other_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 hardening: future lock epochs are stale and directory locks stay visible"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_lock.md"
+    set lock_path to path + ".lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set fresh_future to time.now().seconds + 1000
+    files.write(lock_path, json.stringify({app: "markdown_ide", pid: MarkdownStore.current_pid(), session: "future", epoch: fresh_future}) + "\n")
+    expect MarkdownStore.lock_stale(lock_path) to be yes
+    set future_status to MarkdownStore.lock_status(path)
+    expect future_status.ok to be yes
+    expect future_status.present to be yes
+    expect future_status.stale to be yes
+    files.delete(lock_path)
+end
+
+test "slice2 hardening: empty heading titles fall back safely and HTML escapes attributes"
+    import MarkdownHtml
+    import MarkdownParser
+    set empty_title to MarkdownParser.parse("#\n\nbody\n")
+    set page to MarkdownHtml.render_document(empty_title, nothing)
+    expect contains(page, "<title>Markdown</title>") to be yes
+    set h2_title to MarkdownParser.parse("## Release Notes\n")
+    set h2_page to MarkdownHtml.render_document(h2_title, nothing)
+    expect contains(h2_page, "<title>Release Notes</title>") to be yes
+    set hostile to MarkdownParser.parse("[x](<https://e.test/\" onmouseover=\"x>)\n")
+    set hostile_html to MarkdownHtml.render_fragment(hostile)
+    expect contains(hostile_html, "onmouseover=&quot;x") to be yes
+    expect contains(hostile_html, "onmouseover=\"x") to be no
+    set escaped_title to MarkdownHtml.render_document(MarkdownParser.parse("body\n"), "<t&g>")
+    expect contains(escaped_title, "<title>&lt;t&amp;g&gt;</title>") to be yes
+end
+
+test "slice2 hardening: editor inserts normalized line endings"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("alpha\nbeta", nothing)
+    set state to MarkdownEditor.goto_position(state, 1, 6)
+    set state to MarkdownEditor.insert_text(state, "X\r\nY\rZ")
+    expect MarkdownEditor.text_of(state) to be "alphaX\nY\nZ\nbeta"
+    expect state.cursor_line to be 2
+    expect state.cursor_col to be 1
+    expect state.dirty to be yes
+    set state to MarkdownEditor.insert_text(state, "\r\n")
+    expect MarkdownEditor.line_count(state) to be 5
+end
+
+test "slice2 hardening: code spans use matching backtick runs"
+    import MarkdownInline
+    set html to MarkdownInline.render(MarkdownInline.parse("``a`b``"))
+    expect html to be "<code>a`b</code>"
+    set padded to MarkdownInline.render(MarkdownInline.parse("` code `"))
+    expect padded to be "<code>code</code>"
+    set spaces to MarkdownInline.render(MarkdownInline.parse("`   `"))
+    expect spaces to be "<code>   </code>"
+    set unclosed to MarkdownInline.render(MarkdownInline.parse("``tail"))
+    expect unclosed to be "``tail"
+    set mixed to MarkdownInline.render(MarkdownInline.parse("``x`` and `y`"))
+    expect mixed to be "<code>x</code> and <code>y</code>"
+end
+
+
+test "slice2 hardening: size limits, missing directories and atomic failures"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_limits.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document_limited(path, "abcd", 3).ok to be no
+    expect files.exists(path) to be no
+    expect MarkdownStore.save_document(path, "ok").ok to be yes
+    expect MarkdownStore.load_document(path).text to be "ok"
+    set large_backup to MarkdownStore.save_document_with_backup_limited(path, "toolarge", 3)
+    expect large_backup.ok to be no
+    expect MarkdownStore.load_document(path).text to be "ok"
+    expect files.exists(backup) to be no
+    expect MarkdownStore.save_document("tests/.markdown_ide_s2h_missing_dir/doc.md", "x").ok to be no
+    expect MarkdownStore.save_document_checked_limited(path, "next", MarkdownStore.document_hash("ok"), 3).ok to be no
+    expect MarkdownStore.load_document(path).text to be "ok"
+    files.delete(path)
+end
+
+test "slice2 hardening: lock ownership, verification and empty lock reclaim"
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_lock.md"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path, lock_path + ".tmp.1"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    set first to MarkdownStore.acquire_lock(lock_path, pid, "session-a")
+    expect first.ok to be yes
+    expect first.acquired to be yes
+    expect first.stale to be no
+    set other to MarkdownStore.acquire_lock(lock_path, pid, "session-b")
+    expect other.ok to be no
+    set same to MarkdownStore.acquire_lock(lock_path, pid, "session-a")
+    expect same.ok to be yes
+    expect same.stale to be no
+    set status to MarkdownStore.lock_status(path)
+    expect status.ok to be yes
+    expect status.present to be yes
+    expect status.pid to be pid
+    expect status.session to be "session-a"
+    expect status.epoch > 0 to be yes
+    expect status.age >= 0 to be yes
+    expect MarkdownStore.refresh_lock(lock_path, pid, "session-b").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, pid, "session-a").ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "session-b").ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, pid, "session-a").ok to be yes
+    expect files.exists(lock_path) to be no
+    files.write(lock_path, "")
+    set empty to MarkdownStore.read_lock(lock_path)
+    expect empty.ok to be no
+    expect contains(empty.error, "lock is empty") to be yes
+    set reclaimed to MarkdownStore.acquire_lock(lock_path, pid, "empty-reclaim")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "empty-reclaim").ok to be yes
+    files.write(lock_path, json.stringify(MarkdownStore.lock_payload(999999, "stale")))
+    set removed to MarkdownStore.remove_stale_lock(path)
+    expect removed.ok to be yes
+    expect removed.removed to be yes
+    expect files.exists(lock_path) to be no
+end
+
+test "slice2 hardening: lock CLI commands and cleanup of backup temp files"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_lock_cli.md"
+    set lock_path to path + ".lock"
+    set backup_temp to path + ".bak.tmp.10"
+    set doc_temp to path + ".tmp.11"
+    set lock_temp to lock_path + ".tmp.12"
+    for each candidate in [path, lock_path, backup_temp, doc_temp, lock_temp]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set acquired to MarkdownIde.run(["--lock-acquire", path, "cli-token"])
+    expect acquired.ok to be yes
+    expect contains(acquired.output, "Acquired lock") to be yes
+    expect files.exists(lock_path) to be yes
+    set status to MarkdownIde.run(["--lock-status", path])
+    expect status.ok to be yes
+    expect contains(status.output, "is live") to be yes
+    expect MarkdownIde.run(["--lock-acquire", path, "other-token"]).ok to be no
+    expect MarkdownIde.run(["--lock-refresh", path, "other-token"]).ok to be no
+    expect MarkdownIde.run(["--lock-refresh", path, "cli-token"]).ok to be yes
+    expect MarkdownIde.run(["--lock-release", path, "other-token"]).ok to be no
+    set released to MarkdownIde.run(["--lock-release", path, "cli-token"])
+    expect released.ok to be yes
+    expect contains(released.output, "Released lock") to be yes
+    expect files.exists(lock_path) to be no
+    files.write(lock_path, json.stringify(MarkdownStore.lock_payload(999999, "cli-stale")))
+    set removed_stale to MarkdownIde.run(["--lock-remove-stale", path])
+    expect removed_stale.ok to be yes
+    expect contains(removed_stale.output, "Removed stale lock") to be yes
+    expect files.exists(lock_path) to be no
+    files.write(backup_temp, "backup temp")
+    files.write(doc_temp, "doc temp")
+    files.write(lock_temp, "lock temp")
+    set cleaned to MarkdownStore.cleanup_temporary_files(path)
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be 3
+    for each candidate in [backup_temp, doc_temp, lock_temp]
+        expect files.exists(candidate) to be no
+    end
+end
+
+test "slice2 hardening: stats separators and session save refuses missing documents"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2h_stats_sep.md"
+    set session_path to "tests/.markdown_ide_s2h_missing_session.json"
+    for each candidate in [path, session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "a" + bytes.text([12]) + "b" + bytes.text([11]) + "c\n").ok to be yes
+    set stats to MarkdownStore.document_stats(path)
+    expect stats.ok to be yes
+    expect stats.words to be 3
+    set missing to MarkdownIde.run(["--session-save", "tests/.markdown_ide_s2h_no_document.md", session_path])
+    expect missing.ok to be no
+    expect files.exists(session_path) to be no
+    files.delete(path)
+end

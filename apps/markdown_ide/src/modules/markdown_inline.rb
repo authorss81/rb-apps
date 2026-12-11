@@ -41,6 +41,38 @@ module MarkdownInline
         give back push(f2_nodes, {type: "text", text: f2_buffer})
     end
 
+    to backtick_run(bt_source, bt_start)
+        set bt_count to 0
+        while bt_start + bt_count < length(bt_source) and MarkdownInline.safe_slice(bt_source, bt_start + bt_count, 1) is "`"
+            set bt_count to bt_count + 1
+        end
+        give back bt_count
+    end
+
+    to find_code_close(bt_source, bt_start, bt_run)
+        set bt_i to bt_start
+        while bt_i < length(bt_source)
+            if MarkdownInline.safe_slice(bt_source, bt_i, 1) is "`" then
+                set bt_count to MarkdownInline.backtick_run(bt_source, bt_i)
+                if bt_count is bt_run then
+                    give back bt_i
+                end
+                set bt_i to bt_i + bt_count
+            else
+                set bt_i to bt_i + 1
+            end
+        end
+        give back nothing
+    end
+
+    to code_span_text(bt_value)
+        set bt_text to text.replace(bt_value, "\n", " ")
+        if starts_with(bt_text, " ") and ends_with(bt_text, " ") and trim(bt_text) is not "" then
+            set bt_text to MarkdownInline.safe_slice(bt_text, 1, length(bt_text) - 2)
+        end
+        give back bt_text
+    end
+
     to find_link_paren(f3_source, f3_start)
         set f3_depth to 1
         set f3_i to f3_start
@@ -194,16 +226,17 @@ module MarkdownInline
                         set ip_i to ip_i + 1
                     end
                 else if ip_ch is "`" then
-                    set ip_close_at to MarkdownInline.find_from(f4_source, "`", ip_i + 1)
+                    set ip_run to MarkdownInline.backtick_run(f4_source, ip_i)
+                    set ip_close_at to MarkdownInline.find_code_close(f4_source, ip_i + ip_run, ip_run)
                     if ip_close_at is nothing then
-                        set ip_frame.buffer to ip_frame.buffer + ip_ch
-                        set ip_i to ip_i + 1
+                        set ip_frame.buffer to ip_frame.buffer + MarkdownInline.safe_slice(f4_source, ip_i, ip_run)
+                        set ip_i to ip_i + ip_run
                     else
-                        set ip_code_text to MarkdownInline.safe_slice(f4_source, ip_i + 1, ip_close_at - ip_i - 1)
+                        set ip_code_text to MarkdownInline.safe_slice(f4_source, ip_i + ip_run, ip_close_at - ip_i - ip_run)
                         set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
                         set ip_frame.buffer to ""
-                        set ip_frame.nodes to push(ip_frame.nodes, {type: "code", text: ip_code_text})
-                        set ip_i to ip_close_at + 1
+                        set ip_frame.nodes to push(ip_frame.nodes, {type: "code", text: MarkdownInline.code_span_text(ip_code_text)})
+                        set ip_i to ip_close_at + ip_run
                     end
                 else if ip_ch is "!" and ip_i + 1 < ip_total and MarkdownInline.safe_slice(f4_source, ip_i + 1, 1) is "[" then
                     set ip_parsed to MarkdownInline.parse_link(f4_source, ip_i + 1, yes)
@@ -341,16 +374,17 @@ module MarkdownInline
                         set is_i to is_i + 1
                     end
                 else if is_ch is "`" then
-                    set is_close_at to MarkdownInline.find_from(is_source, "`", is_i + 1)
+                    set is_run to MarkdownInline.backtick_run(is_source, is_i)
+                    set is_close_at to MarkdownInline.find_code_close(is_source, is_i + is_run, is_run)
                     if is_close_at is nothing then
-                        set is_frame.buffer to is_frame.buffer + is_ch
-                        set is_i to is_i + 1
+                        set is_frame.buffer to is_frame.buffer + MarkdownInline.safe_slice(is_source, is_i, is_run)
+                        set is_i to is_i + is_run
                     else
-                        set is_code_text to MarkdownInline.safe_slice(is_source, is_i + 1, is_close_at - is_i - 1)
+                        set is_code_text to MarkdownInline.safe_slice(is_source, is_i + is_run, is_close_at - is_i - is_run)
                         set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
                         set is_frame.buffer to ""
-                        set is_frame.nodes to push(is_frame.nodes, {type: "code", text: is_code_text})
-                        set is_i to is_close_at + 1
+                        set is_frame.nodes to push(is_frame.nodes, {type: "code", text: MarkdownInline.code_span_text(is_code_text)})
+                        set is_i to is_close_at + is_run
                     end
                 else if MarkdownInline.safe_slice(is_source, is_i, 2) is "~~" then
                     set is_strike_close to MarkdownInline.find_from(is_source, "~~", is_i + 2)

@@ -210,6 +210,10 @@ module MarkdownIde
         set f7_lines to push(f7_lines, "  rb run src/main.rb --replace FILE FROM TO")
         set f7_lines to push(f7_lines, "  rb run src/main.rb --restore FILE      restore FILE from FILE.bak")
         set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-status FILE  show the advisory lock state")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-acquire FILE [SESSION]  take the advisory lock")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-refresh FILE [SESSION]  renew the advisory lock")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-release FILE [SESSION]  release the advisory lock")
+        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-remove-stale FILE        remove only a stale lock")
         set f7_lines to push(f7_lines, "  rb run src/main.rb --clean FILE        remove stale locks and temp files")
         set f7_lines to push(f7_lines, "  rb run src/main.rb -- FILE              open a file whose name starts with '-'")
         set f7_lines to push(f7_lines, "  rb run src/main.rb --version            show the version")
@@ -675,12 +679,14 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
-        set f16_loaded to MarkdownEditor.open_file(f16_path)
+        import MarkdownStore
+        set f16_loaded to MarkdownStore.load_document(f16_path)
         if f16_loaded.ok is no then
-            give back {ok: no, document: nothing, state: nothing, message: f16_loaded.message}
+            give back {ok: no, document: nothing, state: nothing, message: f16_loaded.error}
         end
-        set f16_document to MarkdownEditor.editor_document(f16_loaded.state)
-        give back {ok: yes, document: f16_document, state: f16_loaded.state, message: ""}
+        set f16_state to MarkdownEditor.new_editor(f16_loaded.text, f16_path)
+        set f16_document to MarkdownEditor.editor_document(f16_state)
+        give back {ok: yes, document: f16_document, state: f16_state, message: ""}
     end
 
     to check_text(f17_path, f17_document)
@@ -880,6 +886,67 @@ module MarkdownIde
         give back MarkdownIde.ok_result(ls2_path + ": lock " + ls2_status.lock_path + " is " + ls2_stale_text + ".", no)
     end
 
+    to lock_acquire_file(la2_path, la2_session)
+        import MarkdownStore
+        set la2_lock_path to MarkdownStore.default_lock_path(la2_path)
+        set la2_pid to MarkdownStore.current_pid()
+        set la2_token to la2_session
+        if la2_token is nothing or trim(to_text(la2_token)) is "" then
+            set la2_token to MarkdownStore.lock_token(la2_pid, time.now().nanoseconds)
+        end
+        set la2_acquired to MarkdownStore.acquire_lock(la2_lock_path, la2_pid, la2_token)
+        if la2_acquired.ok is no then
+            give back MarkdownIde.error_result(la2_acquired.error)
+        end
+        set la2_text to "Acquired lock " + la2_lock_path + " as " + to_text(la2_token) + "."
+        if la2_acquired.stale is yes then
+            set la2_text to la2_text + " Reclaimed a stale lock."
+        end
+        give back MarkdownIde.ok_result(la2_text, no)
+    end
+
+    to lock_refresh_file(lr2_path, lr2_session)
+        import MarkdownStore
+        set lr2_lock_path to MarkdownStore.default_lock_path(lr2_path)
+        set lr2_pid to MarkdownStore.current_pid()
+        set lr2_token to nothing
+        if lr2_session is not nothing and trim(to_text(lr2_session)) is not "" then
+            set lr2_token to to_text(lr2_session)
+        end
+        set lr2_refreshed to MarkdownStore.refresh_lock(lr2_lock_path, lr2_pid, lr2_token)
+        if lr2_refreshed.ok is no then
+            give back MarkdownIde.error_result(lr2_refreshed.error)
+        end
+        give back MarkdownIde.ok_result("Refreshed lock " + lr2_lock_path + ".", no)
+    end
+
+    to lock_release_file(lrel_path, lrel_session)
+        import MarkdownStore
+        set lrel_lock_path to MarkdownStore.default_lock_path(lrel_path)
+        set lrel_pid to MarkdownStore.current_pid()
+        set lrel_token to nothing
+        if lrel_session is not nothing and trim(to_text(lrel_session)) is not "" then
+            set lrel_token to to_text(lrel_session)
+        end
+        set lrel_released to MarkdownStore.release_lock_token(lrel_lock_path, lrel_pid, lrel_token)
+        if lrel_released.ok is no then
+            give back MarkdownIde.error_result(lrel_released.error)
+        end
+        give back MarkdownIde.ok_result("Released lock " + lrel_lock_path + ".", no)
+    end
+
+    to lock_remove_stale_file(lrs2_path)
+        import MarkdownStore
+        set lrs2_removed to MarkdownStore.remove_stale_lock(lrs2_path)
+        if lrs2_removed.ok is no then
+            give back MarkdownIde.error_result(lrs2_removed.error)
+        end
+        if lrs2_removed.removed is yes then
+            give back MarkdownIde.ok_result("Removed stale lock for " + lrs2_path + ".", no)
+        end
+        give back MarkdownIde.ok_result("No stale lock for " + lrs2_path + ".", no)
+    end
+
     to clean_file(cl2_path)
         import MarkdownStore
         set cl2_temporary to MarkdownStore.cleanup_temporary_files(cl2_path)
@@ -941,15 +1008,16 @@ module MarkdownIde
         import MarkdownStore
         import MarkdownParser
         import MarkdownEditor
-        set ssf_loaded to MarkdownEditor.open_file(ssf_path)
+        set ssf_loaded to MarkdownStore.load_document(ssf_path)
         if ssf_loaded.ok is no then
-            give back MarkdownIde.error_result(ssf_loaded.message)
+            give back MarkdownIde.error_result(ssf_loaded.error)
         end
+        set ssf_state to MarkdownEditor.new_editor(ssf_loaded.text, ssf_path)
         set ssf_target to ssf_session
         if ssf_target is nothing or trim(to_text(ssf_target)) is "" then
             set ssf_target to MarkdownStore.default_session_path(ssf_path)
         end
-        set ssf_saved to MarkdownStore.save_session_locked(ssf_loaded.state, ssf_target, {backup: yes})
+        set ssf_saved to MarkdownStore.save_session_locked(ssf_state, ssf_target, {backup: yes})
         if ssf_saved.ok is no then
             give back MarkdownIde.error_result(ssf_saved.error)
         end
@@ -1040,6 +1108,9 @@ module MarkdownIde
             if f20_path is nothing or length(f20_arguments) < 3 then
                 give back MarkdownIde.error_result(f20_command + " needs a file path and a line number.")
             end
+            if f20_command is "--set-line" and length(f20_arguments) < 4 then
+                give back MarkdownIde.error_result("--set-line needs a file path, line number and text.")
+            end
             set f20_line_number to MarkdownIde.parse_int(f20_arguments[2])
             if f20_line_number is nothing then
                 give back MarkdownIde.error_result("Line number must be a whole number.")
@@ -1070,8 +1141,8 @@ module MarkdownIde
         end
         if f20_command is "--append" then
             set f20_path to MarkdownIde.require_path(f20_arguments)
-            if f20_path is nothing then
-                give back MarkdownIde.error_result("--append needs a file path.")
+            if f20_path is nothing or length(f20_arguments) < 3 then
+                give back MarkdownIde.error_result("--append needs a file path and text.")
             end
             give back MarkdownIde.append_to_file(f20_path, join(skip(f20_arguments, 2), " "))
         end
@@ -1196,6 +1267,46 @@ module MarkdownIde
                 give back MarkdownIde.error_result("--lock-status needs a file path.")
             end
             give back MarkdownIde.lock_status_file(f20_path)
+        end
+        if f20_command is "--lock-acquire" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--lock-acquire needs a file path.")
+            end
+            set f20_session_id to nothing
+            if length(f20_arguments) > 2 then
+                set f20_session_id to f20_arguments[2]
+            end
+            give back MarkdownIde.lock_acquire_file(f20_path, f20_session_id)
+        end
+        if f20_command is "--lock-refresh" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--lock-refresh needs a file path.")
+            end
+            set f20_session_id to nothing
+            if length(f20_arguments) > 2 then
+                set f20_session_id to f20_arguments[2]
+            end
+            give back MarkdownIde.lock_refresh_file(f20_path, f20_session_id)
+        end
+        if f20_command is "--lock-release" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--lock-release needs a file path.")
+            end
+            set f20_session_id to nothing
+            if length(f20_arguments) > 2 then
+                set f20_session_id to f20_arguments[2]
+            end
+            give back MarkdownIde.lock_release_file(f20_path, f20_session_id)
+        end
+        if f20_command is "--lock-remove-stale" then
+            set f20_path to MarkdownIde.require_path(f20_arguments)
+            if f20_path is nothing then
+                give back MarkdownIde.error_result("--lock-remove-stale needs a file path.")
+            end
+            give back MarkdownIde.lock_remove_stale_file(f20_path)
         end
         if f20_command is "--clean" then
             set f20_path to MarkdownIde.require_path(f20_arguments)
