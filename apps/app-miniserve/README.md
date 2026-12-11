@@ -56,6 +56,22 @@ performs TLS termination.
 - Uploads through `PUT`, raw `POST`, `multipart/form-data` `POST`, and
   `DELETE`, with size limits, filename sanitization, incremental multipart
   parsing with a part cap, and lexical document-root containment checks.
+- Optional crash-safe upload writes (`--atomic-uploads`) that stage bytes in a
+  unique sibling `.ms-tmp-*` file and rename it into place after a successful
+  write, so readers never observe a half-written upload.
+- Optional checksummed upload journal (`--journal FILE` / `--state FILE`) that
+  appends one SHA-256 record for every `PUT`, raw `POST`, multipart part, and
+  `DELETE`. Journals are verified with `--journal-check`, and
+  `--journal-repair` drops corrupt records while preserving a `.bak` copy.
+- Durable option files with a SHA-256 envelope. `--write-config FILE` writes
+  the fully merged options atomically, `--check-config FILE` validates a file,
+  and `--config FILE` loads it before later command-line flags override it.
+- Single-instance lock support (`--lock FILE` while serving, plus
+  `--lock-status FILE`). Locks are checksummed JSON records with PID, token,
+  and creation time; stale owners are reclaimed when `/proc/<pid>` is gone.
+- Stale temporary-file recovery with `--recover DIR`, which walks a bounded
+  directory tree and removes `.ms-tmp-*` files left by interrupted atomic
+  writes without touching live uploads.
 - TLS configuration validation for PEM framing/base64, certificate DER
   structure, private-key parsing, certificate/key public-key matching, and
   certificate validity dates (including ASN.1 UTC offsets), plus a
@@ -81,9 +97,13 @@ apps/app-miniserve/
   src/modules/miniserve_http.rb     HTTP parsing, response, ranges, conditionals
   src/modules/miniserve_files.rb    static files, listings, uploads, MIME types
   src/modules/miniserve_tls.rb      TLS policy, ClientHello, redirects
-  modules/*.rb                      import links used by `rb test`
+  src/modules/miniserve_state.rbl   atomic writes, journals, config, locks
+  modules/*.rbl, modules/*.rb       import links used by `rb test`
   tests/app-miniserve_test.rb       deterministic unit and integration tests
-  tests/fixtures/                   static, listing, upload, and TLS fixtures
+  tests/app-miniserve_hardening_test.rbl
+                                    persistence, lock, recovery, CLI edge cases
+  tests/fixtures/                   static, listing, upload, recovery, and TLS
+                                    fixtures
 ```
 
 ## Run
@@ -98,18 +118,28 @@ rb run src/app-miniserve.rb --request request.txt --redirect-tls --public-host e
 rb run src/app-miniserve.rb --list public
 rb run src/app-miniserve.rb --tls-check --tls-cert cert.pem --tls-key key.pem
 rb run src/app-miniserve.rb --client-hello hello.bin
+rb run src/app-miniserve.rb --write-config server.conf --root public --uploads --journal uploads.journal
+rb run src/app-miniserve.rb --check-config server.conf
+rb run src/app-miniserve.rb --config server.conf --serve
+rb run src/app-miniserve.rb --journal-check uploads.journal
+rb run src/app-miniserve.rb --journal-repair uploads.journal
+rb run src/app-miniserve.rb --recover public
+rb run src/app-miniserve.rb --lock-status /tmp/app-miniserve.lock
 ```
 
 `--request FILE` replays one raw HTTP request. `--serve` reads HTTP from
 standard input and writes responses to standard output. `--uploads` enables
 uploads (they are disabled by default) and `--no-uploads` disables them
-explicitly. `--redirect-tls` turns plain HTTP replay or stdin requests into
-`308` redirects when `--public-host HOST` names the canonical HTTPS host; an
-unset or mismatched host is rejected. `--list DIR` prints the generated
-listing HTML. `--tls-check`
-validates certificate/key structure, matching keys, validity dates, and the
-version window. `--client-hello FILE` prints parsed SNI metadata from a
-captured TLS record.
+explicitly. `--atomic-uploads` chooses staged write-and-rename uploads and
+`--journal FILE` records every mutation in a checksummed append-only journal.
+`--redirect-tls` turns plain HTTP replay or stdin requests into `308`
+redirects when `--public-host HOST` names the canonical HTTPS host; an unset
+or mismatched host is rejected. `--list DIR` prints the generated listing
+HTML. `--tls-check` validates certificate/key structure, matching keys,
+validity dates, and the version window. `--client-hello FILE` prints parsed
+SNI metadata from a captured TLS record. `--write-config`, `--check-config`,
+`--journal-check`, `--journal-repair`, `--recover`, `--lock-status`, and
+`--config` cover persistence and recovery operations without a live socket.
 
 Example request file:
 
@@ -134,7 +164,11 @@ multipart part caps, TLS negative cases, upload opt-in, HTTPS redirects, baselin
 `Expect` handling, connection policy, decoded-path control/traversal
 rejection, query-preserving directory redirects, listing conditionals,
 request-target limits, CLI limit flags, unsafe TLS redirect hosts, and
-documented final-component symlink read/write behavior.
+documented final-component symlink read/write behavior. The hardening suite
+adds atomic-write and recovery coverage, journal round-trip/tamper/repair
+cases, config checksum validation, live/stale/malformed lock handling,
+journaled upload/delete integration, journal-failure responses, and CLI
+config/journal/recovery/lock workflows.
 
 ## Module API
 
@@ -164,6 +198,19 @@ say result.output
 | `path_has_control(text)` | `yes` when a decoded path has control bytes |
 | `expect_is_acceptable(headers)` | `yes` for absent or single `100-continue` |
 | `host_is_safe(host)` | `yes` for redirect-safe host values |
+| `atomic_write(path, text)` | stage text in a sibling file and rename it |
+| `journal_record(op, path, body)` | checksummed upload/delete journal record |
+| `journal_append(path, record)` | append one journal record |
+| `journal_load(path, options)` | load valid records with corruption counts |
+| `journal_verify(path, options)` | verify journal checksums |
+| `journal_repair(path, options)` | drop corrupt records and keep a `.bak` |
+| `journal_summary(entries)` | count journal operations and bytes |
+| `config_write(path, data)` | write a checksummed atomic config file |
+| `config_read(path)` | validate and load a config file |
+| `acquire_lock(path)` | best-effort single-instance lock acquisition |
+| `release_lock(path, token)` | release a lock owned by this process |
+| `lock_status(path)` | report lock existence, liveness, and staleness |
+| `recover_temps(root, options)` | remove bounded stale `.ms-tmp-*` files |
 | `process_request(raw, options)` | one parsed and served request |
 | `drain_buffer(raw, options)` | batch of complete requests plus leftover bytes |
 | `serve_text(raw, options)` | pipelined request summary; stops at `max_requests` |
@@ -174,10 +221,11 @@ say result.output
 | `main(arguments)` | CLI entry point |
 
 Helper modules (`MiniServeText`, `MiniServeHttp`, `MiniServeFiles`,
-`MiniServeTls`) export the lower-level parsers, header helpers, range helpers,
-MIME map, listing builder, upload handlers, and TLS validation routines. The
-`MiniServe` module re-exports those helpers, so callers can use
-`MiniServe.parse_request`, `MiniServe.header_get`, `MiniServe.mime_type`, and
+`MiniServeTls`, `MiniServeState`) export the lower-level parsers, header
+helpers, range helpers, MIME map, listing builder, upload handlers, TLS
+validation routines, and persistence/lock primitives. The `MiniServe` module
+re-exports those helpers, so callers can use `MiniServe.parse_request`,
+`MiniServe.header_get`, `MiniServe.mime_type`, `MiniServe.config_read`, and
 similar functions directly.
 
 ## Core limitations

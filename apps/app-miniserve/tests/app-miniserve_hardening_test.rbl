@@ -1,0 +1,394 @@
+test "atomic writes config files and temporary-file recovery"
+    import MiniServeState
+    import MiniServe
+    set root to "tests/fixtures/public/uploads"
+    set target to root + "/hardening-atomic.txt"
+    set recovery to "tests/fixtures/state/recovery"
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
+    if files.exists(recovery + "/keep.txt") is yes then
+        files.delete(recovery + "/keep.txt")
+    end
+    if files.exists(recovery + "/a.ms-tmp-write.1") is yes then
+        files.delete(recovery + "/a.ms-tmp-write.1")
+    end
+    if files.exists(recovery + "/sub/b.ms-tmp-write.2") is yes then
+        files.delete(recovery + "/sub/b.ms-tmp-write.2")
+    end
+    set written to MiniServeState.atomic_write(target, "payload")
+    expect written.ok to be yes
+    expect files.read(target) to be "payload"
+    set missing to MiniServeState.atomic_write(root + "/hardening-missing/x.txt", "x")
+    expect missing.ok to be no
+    expect contains(missing.message, "cannot write") to be yes
+    files.write(recovery + "/keep.txt", "keep")
+    files.write(recovery + "/a.ms-tmp-write.1", "temp")
+    set sub_names to path.list(recovery)
+    expect contains(sub_names, "keep.txt") to be yes
+    files.write(recovery + "/sub/b.ms-tmp-write.2", "temp")
+    set recovered to MiniServeState.recover_temps(recovery, {max_entries: 100})
+    expect recovered.ok to be yes
+    expect recovered.removed to be 2
+    expect files.exists(recovery + "/keep.txt") to be yes
+    expect files.exists(recovery + "/a.ms-tmp-write.1") to be no
+    expect files.exists(recovery + "/sub/b.ms-tmp-write.2") to be no
+    set bounded to MiniServeState.recover_temps(recovery, {max_entries: 0})
+    expect bounded.ok to be yes
+    expect bounded.removed to be 0
+    set via_main to MiniServe.atomic_write(target, "again")
+    expect via_main.ok to be yes
+    expect files.read(target) to be "again"
+    files.delete(target)
+    files.delete(recovery + "/keep.txt")
+end
+
+test "journal records round trip and reject tampering"
+    import MiniServeState
+    set made to MiniServeState.journal_record("put", "/uploads/a.txt", "hello")
+    expect made.ok to be yes
+    expect made.record.op to be "put"
+    expect made.record.path to be "/uploads/a.txt"
+    expect made.record.bytes to be 5
+    expect made.record.sha256 to be "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    set encoded to MiniServeState.journal_encode(made.record)
+    expect encoded.ok to be yes
+    set decoded to MiniServeState.journal_decode(encoded.line)
+    expect decoded.ok to be yes
+    expect decoded.record.path to be "/uploads/a.txt"
+    set tampered to "0" + text.slice(encoded.line, 1, length(encoded.line) - 1)
+    set bad to MiniServeState.journal_decode(tampered)
+    expect bad.ok to be no
+    expect contains(bad.message, "checksum") to be yes
+    expect MiniServeState.journal_decode("").ok to be no
+    expect MiniServeState.journal_decode("no-separator").ok to be no
+    set bogus to MiniServeState.journal_record("bogus", "/x", "x")
+    expect bogus.ok to be yes
+    expect MiniServeState.journal_encode(bogus.record).ok to be no
+    set deleted to MiniServeState.journal_record("delete", "/uploads/a.txt", "")
+    expect deleted.ok to be yes
+    expect deleted.record.bytes to be 0
+    expect MiniServeState.journal_encode(deleted.record).ok to be yes
+end
+
+test "journal append load verify and repair preserve good records"
+    import MiniServeState
+    set journal to "tests/fixtures/public/uploads/hardening-journal.txt"
+    set backup to journal + ".bak"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(backup) is yes then
+        files.delete(backup)
+    end
+    set first to MiniServeState.journal_record("put", "/uploads/one.txt", "one")
+    set second to MiniServeState.journal_record("delete", "/uploads/one.txt", "")
+    expect MiniServeState.journal_append(journal, first.record).ok to be yes
+    expect MiniServeState.journal_append(journal, second.record).ok to be yes
+    files.append(journal, "deadbeef {\"not\": \"a record\"}\n")
+    set loaded to MiniServeState.journal_load(journal, {})
+    expect loaded.ok to be yes
+    expect loaded.enabled to be yes
+    expect loaded.exists to be yes
+    expect loaded.total to be 3
+    expect loaded.valid to be 2
+    expect loaded.invalid to be 1
+    expect length(loaded.entries) to be 2
+    set verified to MiniServeState.journal_verify(journal, {})
+    expect verified.ok to be no
+    expect verified.invalid to be 1
+    set repaired to MiniServeState.journal_repair(journal, {})
+    expect repaired.ok to be yes
+    expect repaired.valid to be 2
+    expect repaired.dropped to be 1
+    expect files.exists(backup) to be yes
+    set clean to MiniServeState.journal_verify(journal, {})
+    expect clean.ok to be yes
+    expect clean.invalid to be 0
+    set summary to MiniServeState.journal_summary(loaded.entries)
+    expect summary.put to be 1
+    expect summary.delete to be 1
+    files.append(journal, "tail-without-newline")
+    set truncated to MiniServeState.journal_load(journal, {})
+    expect truncated.truncated to be yes
+    expect truncated.invalid to be 1
+    files.delete(journal)
+    files.delete(backup)
+end
+
+test "config files are checksummed atomic and strict"
+    import MiniServeState
+    import MiniServe
+    set config to "tests/fixtures/public/uploads/hardening-config.txt"
+    if files.exists(config) is yes then
+        files.delete(config)
+    end
+    set written to MiniServeState.config_write(config, {root: "site", uploads: yes, journal: "j.log", atomic_uploads: yes})
+    expect written.ok to be yes
+    set loaded to MiniServeState.config_read(config)
+    expect loaded.ok to be yes
+    expect loaded.data.root to be "site"
+    expect loaded.data.uploads to be yes
+    expect loaded.data.journal to be "j.log"
+    expect loaded.data.atomic_uploads to be yes
+    set raw to files.read(config)
+    set tampered to text.replace(raw, "\"root\": \"site\"", "\"root\": \"evil\"")
+    files.write(config, tampered)
+    set rejected to MiniServeState.config_read(config)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "checksum") to be yes
+    expect MiniServeState.config_write(config, "not-record").ok to be no
+    set missing to MiniServeState.config_read("tests/fixtures/public/uploads/hardening-no-config.txt")
+    expect missing.ok to be no
+    expect contains(missing.message, "not found") to be yes
+    set via_main to MiniServe.config_write(config, {root: "again"})
+    expect via_main.ok to be yes
+    set read_again to MiniServe.config_read(config)
+    expect read_again.ok to be yes
+    expect read_again.data.root to be "again"
+    files.delete(config)
+end
+
+test "locks detect live owners reclaim stale files and release only owners"
+    import MiniServeState
+    set lock_path to "tests/fixtures/public/uploads/hardening-lock.json"
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    set empty_status to MiniServeState.lock_status(lock_path, 0)
+    expect empty_status.exists to be no
+    expect empty_status.stale to be yes
+    set acquired to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect acquired.ok to be yes
+    expect acquired.acquired to be yes
+    expect acquired.recovered to be no
+    set held to MiniServeState.lock_status(lock_path, 0)
+    expect held.exists to be yes
+    expect held.alive to be yes
+    expect held.owned to be yes
+    expect held.stale to be no
+    set wrong to MiniServeState.release_lock(lock_path, "wrong-token")
+    expect wrong.ok to be no
+    expect files.exists(lock_path) to be yes
+    set released to MiniServeState.release_lock(lock_path, acquired.lock.token)
+    expect released.ok to be yes
+    expect released.released to be yes
+    expect files.exists(lock_path) to be no
+    set stale_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 999999, token: "stale", created: 1})
+    files.write(lock_path, hash_sha256(stale_payload) + " " + stale_payload + "\n")
+    set stale_status to MiniServeState.lock_status(lock_path, 0)
+    expect stale_status.exists to be yes
+    expect stale_status.stale to be yes
+    expect stale_status.alive to be no
+    set recovered to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect recovered.ok to be yes
+    expect recovered.acquired to be yes
+    expect recovered.recovered to be yes
+    set released_recovered to MiniServeState.release_lock(lock_path, recovered.lock.token)
+    expect released_recovered.released to be yes
+    set live_payload to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 1, token: "live", created: 1})
+    files.write(lock_path, hash_sha256(live_payload) + " " + live_payload + "\n")
+    if MiniServeState.process_alive(1) is yes then
+        set blocked to MiniServeState.acquire_lock(lock_path, 0, 0)
+        expect blocked.ok to be no
+        expect blocked.acquired to be no
+        expect contains(blocked.message, "live") to be yes
+    end
+    files.write(lock_path, "not a valid lock\n")
+    set malformed to MiniServeState.lock_status(lock_path, 0)
+    expect malformed.exists to be yes
+    expect malformed.stale to be yes
+    set reclaimed to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect reclaimed.ok to be yes
+    expect reclaimed.recovered to be yes
+    MiniServeState.release_lock(lock_path, reclaimed.lock.token)
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+end
+
+test "upload journal records put post multipart and delete with atomic writes"
+    import MiniServeFiles
+    import MiniServeHttp
+    import MiniServeState
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set journal to root + "/uploads/hardening-upload-journal.txt"
+    set put_target to root + "/uploads/hardening-put.txt"
+    set post_target to root + "/uploads/hardening-post.txt"
+    set mp_first to root + "/uploads/hardening-mp-a.txt"
+    set mp_second to root + "/uploads/hardening-mp-b.txt"
+    set targets to [put_target, post_target, mp_first, mp_second, journal]
+    for each target in targets
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set options to MiniServe.new_options({uploads: yes, atomic_uploads: yes, journal: journal})
+    set put_request to {method: "PUT", path: "/uploads/hardening-put.txt", raw_path: "/uploads/hardening-put.txt", headers: [], body: "alpha", params: []}
+    set created to MiniServeFiles.handle_upload(put_request, root, options)
+    expect created.status to be 201
+    expect MiniServeHttp.header_get(created.headers, "X-Journal") to be "recorded"
+    expect files.read(put_target) to be "alpha"
+    set overwritten to MiniServeFiles.handle_upload({method: "PUT", path: "/uploads/hardening-put.txt", raw_path: "/uploads/hardening-put.txt", headers: [], body: "beta", params: []}, root, options)
+    expect overwritten.status to be 204
+    set post_request to {method: "POST", path: "/uploads/hardening-post.txt", raw_path: "/uploads/hardening-post.txt", headers: [{name: "Content-Type", value: "text/plain"}], body: "raw", params: []}
+    set posted to MiniServeFiles.handle_upload(post_request, root, options)
+    expect posted.status to be 201
+    set mp_body to "--HARDENING\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hardening-mp-a.txt\"\r\n\r\nAAA\r\n--HARDENING\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hardening-mp-b.txt\"\r\n\r\nBBB\r\n--HARDENING--\r\n"
+    set mp_request to {method: "POST", path: "/uploads/", raw_path: "/uploads/", headers: [{name: "Content-Type", value: "multipart/form-data; boundary=HARDENING"}], body: mp_body, params: []}
+    set multiplied to MiniServeFiles.handle_upload(mp_request, root, options)
+    expect multiplied.status to be 201
+    expect files.read(mp_first) to be "AAA"
+    expect files.read(mp_second) to be "BBB"
+    set deleted to MiniServeFiles.handle_upload({method: "DELETE", path: "/uploads/hardening-put.txt", raw_path: "/uploads/hardening-put.txt", headers: [], body: "", params: []}, root, options)
+    expect deleted.status to be 204
+    expect MiniServeHttp.header_get(deleted.headers, "X-Journal") to be "recorded"
+    expect files.exists(put_target) to be no
+    set names to path.list(root + "/uploads")
+    set temp_count to 0
+    for each name in names
+        if contains(name, ".ms-tmp-") is yes then
+            set temp_count to temp_count + 1
+        end
+    end
+    expect temp_count to be 0
+    set loaded to MiniServeState.journal_load(journal, {})
+    expect loaded.ok to be yes
+    expect loaded.invalid to be 0
+    expect loaded.total to be 6
+    set summary to MiniServeState.journal_summary(loaded.entries)
+    expect summary.put to be 2
+    expect summary.post to be 1
+    expect summary.multipart to be 2
+    expect summary.delete to be 1
+    set saw_delete to no
+    for each entry in loaded.entries
+        if entry.op is "delete" then
+            set saw_delete to yes
+            expect entry.path to be "/uploads/hardening-put.txt"
+        end
+    end
+    expect saw_delete to be yes
+    for each target in targets
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "journal failure surfaces an error and still cleans up atomically"
+    import MiniServeFiles
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set target to root + "/uploads/hardening-journal-fail.txt"
+    set missing_journal to root + "/uploads/hardening-missing-dir/journal.txt"
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
+    if files.exists(missing_journal) is yes then
+        files.delete(missing_journal)
+        files.delete(root + "/uploads/hardening-missing-dir")
+    end
+    set options to MiniServe.new_options({uploads: yes, atomic_uploads: yes, journal: missing_journal})
+    set request to {method: "PUT", path: "/uploads/hardening-journal-fail.txt", raw_path: "/uploads/hardening-journal-fail.txt", headers: [], body: "body", params: []}
+    set responded to MiniServeFiles.handle_upload(request, root, options)
+    expect responded.status to be 500
+    expect contains(responded.body, "journal write failed") to be yes
+    expect files.read(target) to be "body"
+    files.delete(target)
+end
+
+test "CLI completes config journal lock and recovery modes"
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set config to root + "/uploads/hardening-cli-config.txt"
+    set journal to root + "/uploads/hardening-cli-journal.txt"
+    set lock_path to root + "/uploads/hardening-cli-lock.json"
+    set recovery to "tests/fixtures/state/cli-recovery"
+    set cleanup to [config, journal, lock_path, recovery + "/gone.ms-tmp-write.1"]
+    for each target in cleanup
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set written to MiniServe.run_command(["--write-config", config, "--root", root, "--journal", journal, "--atomic-uploads"])
+    expect written.ok to be yes
+    expect contains(written.output, "\"atomic_uploads\": true") to be yes
+    set checked to MiniServe.run_command(["--check-config", config])
+    expect checked.ok to be yes
+    expect contains(checked.output, "\"root\": \"tests/fixtures/public\"") to be yes
+    set shown to MiniServe.run_command(["--config", config])
+    expect shown.ok to be yes
+    expect contains(shown.output, "\"journal\": \"" + journal + "\"") to be yes
+    set missing_check to MiniServe.run_command(["--check-config", root + "/uploads/hardening-no-such-config.txt"])
+    expect missing_check.ok to be no
+    expect contains(missing_check.message, "not found") to be yes
+    set empty_journal to MiniServe.run_command(["--journal-check", root + "/uploads/hardening-no-journal.txt"])
+    expect empty_journal.ok to be no
+    expect contains(empty_journal.message, "not found") to be yes
+    files.write(recovery + "/gone.ms-tmp-write.1", "x")
+    set recovered to MiniServe.run_command(["--recover", recovery])
+    expect recovered.ok to be yes
+    expect contains(recovered.output, "\"removed\": 1") to be yes
+    expect files.exists(recovery + "/gone.ms-tmp-write.1") to be no
+    set lock_status to MiniServe.run_command(["--lock-status", lock_path])
+    expect lock_status.ok to be yes
+    expect contains(lock_status.output, "\"exists\": false") to be yes
+    set lock_run to MiniServe.run_command(["--lock", lock_path])
+    expect lock_run.ok to be yes
+    expect contains(lock_run.output, "\"acquired\": true") to be yes
+    expect contains(lock_run.output, "\"released\": true") to be yes
+    expect files.exists(lock_path) to be no
+    set missing_write to MiniServe.run_command(["--write-config"])
+    expect missing_write.ok to be no
+    set missing_recover to MiniServe.run_command(["--recover"])
+    expect missing_recover.ok to be no
+    set missing_lock to MiniServe.run_command(["--lock-status"])
+    expect missing_lock.ok to be no
+    set help to MiniServe.run_command(["--help"])
+    expect contains(help.output, "--journal") to be yes
+    expect contains(help.output, "--atomic-uploads") to be yes
+    expect contains(help.output, "--journal-repair") to be yes
+    for each target in cleanup
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "CLI applies a config file before replaying a request"
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set config to root + "/uploads/hardening-config-replay.txt"
+    set journal to root + "/uploads/hardening-config-replay-journal.txt"
+    set request_file to root + "/uploads/hardening-config-request.txt"
+    set target to root + "/uploads/hardening-config-target.txt"
+    set cleanup to [config, journal, request_file, target]
+    for each item in cleanup
+        if files.exists(item) is yes then
+            files.delete(item)
+        end
+    end
+    files.write(request_file, "PUT /uploads/hardening-config-target.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody")
+    set written to MiniServe.run_command(["--write-config", config, "--root", root, "--uploads", "--atomic-uploads", "--journal", journal])
+    expect written.ok to be yes
+    set replayed to MiniServe.run_command(["--config", config, "--request", request_file])
+    expect replayed.ok to be yes
+    expect starts_with(replayed.output, "HTTP/1.1 201 Created\r\n") to be yes
+    expect contains(replayed.output, "X-Journal: recorded\r\n") to be yes
+    expect files.read(target) to be "body"
+    set verified to MiniServe.run_command(["--journal-check", journal])
+    expect verified.ok to be yes
+    set repaired to MiniServe.run_command(["--journal-repair", journal])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "\"dropped\": 0") to be yes
+    for each item in cleanup
+        if files.exists(item) is yes then
+            files.delete(item)
+        end
+    end
+    if files.exists(journal + ".bak") is yes then
+        files.delete(journal + ".bak")
+    end
+end

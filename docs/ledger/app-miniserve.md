@@ -16,9 +16,15 @@ edited by this slice.
 | MS-008 | [BLOCKED_BY_CORE] | app-miniserve / stdlib output | No newline-free stdout writer exists. The `--serve` adapter writes serialized responses with `console.log`, which appends one extra newline after each response body, so exact HTTP byte streams require a front proxy or supervisor to normalize the output. |
 | MS-009 | [BLOCKED_BY_CORE] | app-miniserve / stdlib files | No `fsync`/`fdatasync` or explicit flush API exists. An upload reports `201` or `204` after `files.write`, but the write cannot be forced to stable storage before the response is sent, so power-loss durability depends on the operating system's writeback policy. |
 | MS-010 | [BLOCKED_BY_CORE] | app-miniserve / core bytes | Redblue text and the files API are UTF-8-only and expose no binary-safe byte-string type. Byte ranges over non-UTF-8 assets, or ranges that split a multibyte character, are computed over decoded text and cannot be served byte-for-byte. |
+| MS-011 | [BLOCKED_BY_CORE] | app-miniserve / stdlib files | No `fsync`/`fdatasync` or explicit flush API exists. Atomic uploads, config writes, journal repairs, and lock replacements use a unique sibling `.ms-tmp-*` file followed by `files.rename`, which recovers from process crashes, but no write can be forced to stable storage before success. Power-loss durability depends on the operating system writeback policy, and an interrupted rename can leave a `.ms-tmp-*` file that `--recover` removes later. |
+| MS-012 | [BLOCKED_BY_CORE] | app-miniserve / core concurrency | No exclusive-create, file-locking, thread, async, select, or poll API exists. `--lock FILE` writes a checksummed PID/token record, probes `/proc/<pid>` for liveness, reclaims stale owners, and re-reads its token after the rename to detect the common race. Two processes can still pass the stale check and write the lock concurrently, and journal appends are best-effort without an inter-process lock. |
+| MS-013 | [BLOCKED_BY_CORE] | app-miniserve / stdlib crypto | No keyed MAC or HMAC API is exposed. Config files and journals carry an unkeyed SHA-256 checksum, so accidental corruption, truncation, and version mismatches are rejected, but an attacker who can rewrite a state file can recompute the digest and forge a record that passes verification. |
 
 The HTTP, upload, listing, range, conditional-request, response,
 decoded-path safety, `OPTIONS`, `Expect`, connection-policy, and TLS
 redirect-validation features are implemented with existing Redblue text,
 record, list, JSON, hashing, and file APIs and do not require new core
-features.
+features. Persistence, atomic rename, checksummed journals, config envelopes,
+best-effort single-instance locks, and stale temporary-file recovery are also
+implemented within the existing file, hashing, time, and random APIs; their
+remaining durability and exclusivity limits are recorded above.

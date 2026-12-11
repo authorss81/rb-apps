@@ -29,6 +29,9 @@ module MiniServe
             max_header: MS_DEFAULT_MAX_HEADER_BYTES,
             max_requests: MSH_DEFAULT_MAX_REQUESTS,
             listing_size_limit: MSF_MAX_LISTING_SIZE_ENTRIES,
+            journal: "",
+            atomic_uploads: no,
+            lock: "",
             tls: {cert: "", key: "", min_version: "1.2", max_version: "1.3"}
         }
     end
@@ -85,6 +88,19 @@ module MiniServe
         end
         if is_number(no_options.max_requests) then
             set no_result.max_requests to floor(no_options.max_requests)
+        end
+        if is_text(no_options.journal) then
+            set no_result.journal to trim(no_options.journal)
+        else if is_text(no_options.state) then
+            set no_result.journal to trim(no_options.state)
+        end
+        if no_options.atomic_uploads is yes then
+            set no_result.atomic_uploads to yes
+        else if no_options.atomic_uploads is no then
+            set no_result.atomic_uploads to no
+        end
+        if is_text(no_options.lock) then
+            set no_result.lock to trim(no_options.lock)
         end
         if is_record(no_options.tls) then
             set no_tls to no_result.tls
@@ -252,7 +268,13 @@ module MiniServe
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
             give back {ok: no, need_more: no, consumed: 0, request: pr_parsed.request, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method), message: "unsupported expectation"}
         end
-        set pr_response to serve_request(pr_parsed.request, pr_config)
+        set pr_response to nothing
+        try
+            set pr_response to serve_request(pr_parsed.request, pr_config)
+        catch error
+            set pr_response to error_response(500, "Internal Server Error")
+            set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
+        end
         set pr_keep_alive to MiniServeHttp.request_keep_alive(pr_parsed.request)
         if pr_keep_alive is no then
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
@@ -438,6 +460,12 @@ module MiniServe
             "  rb run src/app-miniserve.rb --list DIR",
             "  rb run src/app-miniserve.rb --tls-check --tls-cert FILE --tls-key FILE [--tls-min VERSION] [--tls-max VERSION]",
             "  rb run src/app-miniserve.rb --client-hello FILE",
+            "  rb run src/app-miniserve.rb --write-config FILE [options]",
+            "  rb run src/app-miniserve.rb --check-config FILE",
+            "  rb run src/app-miniserve.rb --journal-check FILE",
+            "  rb run src/app-miniserve.rb --journal-repair FILE",
+            "  rb run src/app-miniserve.rb --recover DIR",
+            "  rb run src/app-miniserve.rb --lock-status FILE",
             "  rb run src/app-miniserve.rb --help",
             "",
             "Options:",
@@ -451,6 +479,12 @@ module MiniServe
             "  --max-body N        maximum request body in bytes",
             "  --max-header N      maximum request header block in bytes",
             "  --max-requests N    maximum pipelined requests per connection",
+            "  --journal FILE      append checksummed upload/delete journal records",
+            "  --state FILE        alias for --journal",
+            "  --atomic-uploads    write uploads through a temporary file and rename",
+            "  --no-atomic-uploads keep direct upload writes (the default)",
+            "  --config FILE       load options from a checksummed config file",
+            "  --lock FILE         hold a single-instance lock while serving",
             "  --no-redirect-tls   disable HTTPS redirects",
             "  --public-host HOST  canonical host required for HTTPS redirects",
             "  --tls-cert FILE     PEM certificate for TLS policy validation",
@@ -463,6 +497,12 @@ module MiniServe
             "  --list DIR          print the directory listing as HTML",
             "  --tls-check         validate the configured certificate and key",
             "  --client-hello FILE parse a TLS ClientHello and print SNI metadata",
+            "  --write-config FILE write the merged options to a config file",
+            "  --check-config FILE validate a checksummed config file",
+            "  --journal-check FILE verify journal checksums without rewriting",
+            "  --journal-repair FILE drop corrupt journal records and keep a .bak",
+            "  --recover DIR       remove stale .ms-tmp- upload/config temp files",
+            "  --lock-status FILE  report lock owner, liveness and staleness",
             "  --help              show this help",
             "",
             "Redblue has no TCP listener or TLS server API, so this binary speaks HTTP",
@@ -509,6 +549,7 @@ module MiniServe
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
+        import MiniServeState
         if not is_list(rc_arguments) then
             give back {ok: no, output: "", message: "arguments must be a list"}
         end
@@ -533,7 +574,18 @@ module MiniServe
         end
         set rc_config to new_options(nothing)
         set rc_i to 1
-        if rc_mode is "request" then
+        if rc_first is "--config" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--config needs a file."}
+            end
+            set rc_loaded to MiniServeState.config_read(rc_arguments[1])
+            if rc_loaded.ok is no then
+                give back {ok: no, output: "", message: rc_loaded.message}
+            end
+            set rc_config to new_options(rc_loaded.data)
+            set rc_mode to "config"
+            set rc_i to 2
+        else if rc_mode is "request" then
             set rc_i to 2
         else if rc_first is "--list" then
             if length(rc_arguments) < 2 then
@@ -551,6 +603,55 @@ module MiniServe
             end
             set rc_request_path to rc_arguments[1]
             set rc_mode to "client-hello"
+            set rc_i to 2
+        else if rc_first is "--write-config" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--write-config needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "write-config"
+            set rc_i to 2
+        else if rc_first is "--check-config" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--check-config needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "check-config"
+            set rc_i to 2
+        else if rc_first is "--journal-check" or rc_first is "--verify-journal" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: rc_first + " needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "journal-check"
+            set rc_i to 2
+        else if rc_first is "--journal-repair" or rc_first is "--repair-journal" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: rc_first + " needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "journal-repair"
+            set rc_i to 2
+        else if rc_first is "--recover" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--recover needs a directory."}
+            end
+            set rc_config.root to rc_arguments[1]
+            set rc_mode to "recover"
+            set rc_i to 2
+        else if rc_first is "--lock-status" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--lock-status needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "lock-status"
+            set rc_i to 2
+        else if rc_first is "--lock" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--lock needs a file."}
+            end
+            set rc_config.lock to rc_arguments[1]
+            set rc_mode to "lock"
             set rc_i to 2
         else if rc_first is "--serve" or rc_first is "serve" then
             set rc_mode to "serve"
@@ -695,6 +796,86 @@ module MiniServe
                 set rc_request_path to rc_arguments[rc_i + 1]
                 set rc_mode to "client-hello"
                 set rc_i to rc_i + 2
+            else if rc_arg is "--request" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--request needs a file path."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "request"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--config" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--config needs a file."}
+                end
+                set rc_loaded to MiniServeState.config_read(rc_arguments[rc_i + 1])
+                if rc_loaded.ok is no then
+                    give back {ok: no, output: "", message: rc_loaded.message}
+                end
+                set rc_config to new_options(rc_loaded.data)
+                if rc_mode is "--config" then
+                    set rc_mode to "config"
+                end
+                set rc_i to rc_i + 2
+            else if rc_arg is "--journal" or rc_arg is "--state" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: rc_arg + " needs a file."}
+                end
+                set rc_config.journal to rc_arguments[rc_i + 1]
+                set rc_i to rc_i + 2
+            else if rc_arg is "--atomic-uploads" then
+                set rc_config.atomic_uploads to yes
+                set rc_i to rc_i + 1
+            else if rc_arg is "--no-atomic-uploads" then
+                set rc_config.atomic_uploads to no
+                set rc_i to rc_i + 1
+            else if rc_arg is "--lock" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--lock needs a file."}
+                end
+                set rc_config.lock to rc_arguments[rc_i + 1]
+                set rc_i to rc_i + 2
+            else if rc_arg is "--lock-status" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--lock-status needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "lock-status"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--write-config" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--write-config needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "write-config"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--check-config" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--check-config needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "check-config"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--journal-check" or rc_arg is "--verify-journal" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: rc_arg + " needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "journal-check"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--journal-repair" or rc_arg is "--repair-journal" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: rc_arg + " needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "journal-repair"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--recover" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--recover needs a directory."}
+                end
+                set rc_config.root to rc_arguments[rc_i + 1]
+                set rc_mode to "recover"
+                set rc_i to rc_i + 2
             else if rc_arg is "--serve" or rc_arg is "serve" then
                 set rc_mode to "serve"
                 set rc_i to rc_i + 1
@@ -720,6 +901,64 @@ module MiniServe
             end
             give back {ok: yes, output: json.stringify({ok: yes, sni: rc_hello.sni, legacy_version: rc_hello.legacy_version, versions: rc_hello.versions, cipher_count: rc_hello.cipher_count}), message: ""}
         end
+        if rc_mode is "config" then
+            give back {ok: yes, output: json.stringify({ok: yes, root: rc_config.root, index: rc_config.index, listing: rc_config.listing, uploads: rc_config.uploads, journal: rc_config.journal, atomic_uploads: rc_config.atomic_uploads, lock: rc_config.lock, max_body: rc_config.max_body, max_header: rc_config.max_header, max_requests: rc_config.max_requests}), message: ""}
+        end
+        if rc_mode is "write-config" then
+            set rc_written to MiniServeState.config_write(rc_request_path, rc_config)
+            if rc_written.ok is no then
+                give back {ok: no, output: "", message: rc_written.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, path: rc_written.path, journal: rc_config.journal, atomic_uploads: rc_config.atomic_uploads}), message: ""}
+        end
+        if rc_mode is "check-config" then
+            set rc_checked_config to MiniServeState.config_read(rc_request_path)
+            if rc_checked_config.ok is no then
+                give back {ok: no, output: "", message: rc_checked_config.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, path: rc_checked_config.path, config: rc_checked_config.data}), message: ""}
+        end
+        if rc_mode is "journal-check" then
+            set rc_verified to MiniServeState.journal_verify(rc_request_path, {})
+            if rc_verified.ok is no then
+                set rc_verify_message to rc_verified.message
+                if rc_verify_message is "" then
+                    set rc_verify_message to "journal contains " + to_text(rc_verified.invalid) + " invalid record(s)"
+                end
+                give back {ok: no, output: json.stringify({ok: no, valid: rc_verified.valid, invalid: rc_verified.invalid, total: rc_verified.total, truncated: rc_verified.truncated, message: rc_verify_message}), message: rc_verify_message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, valid: rc_verified.valid, invalid: rc_verified.invalid, total: rc_verified.total, truncated: rc_verified.truncated}), message: ""}
+        end
+        if rc_mode is "journal-repair" then
+            set rc_repaired to MiniServeState.journal_repair(rc_request_path, {})
+            if rc_repaired.ok is no then
+                give back {ok: no, output: "", message: rc_repaired.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, valid: rc_repaired.valid, dropped: rc_repaired.dropped, backup: rc_repaired.backup}), message: ""}
+        end
+        if rc_mode is "recover" then
+            set rc_recovered to MiniServeState.recover_temps(rc_config.root, {})
+            if rc_recovered.ok is no then
+                give back {ok: no, output: json.stringify({ok: no, root: rc_recovered.root, scanned: rc_recovered.scanned, removed: rc_recovered.removed, failed: rc_recovered.failed, message: rc_recovered.message}), message: rc_recovered.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, root: rc_recovered.root, scanned: rc_recovered.scanned, removed: rc_recovered.removed, failed: rc_recovered.failed}), message: ""}
+        end
+        if rc_mode is "lock-status" then
+            set rc_lock_status to MiniServeState.lock_status(rc_request_path, 0)
+            set rc_lock_json to {ok: yes, exists: rc_lock_status.exists, stale: rc_lock_status.stale, alive: rc_lock_status.alive, owned: rc_lock_status.owned}
+            if rc_lock_status.lock is not nothing then
+                set rc_lock_json to {ok: yes, exists: rc_lock_status.exists, stale: rc_lock_status.stale, alive: rc_lock_status.alive, owned: rc_lock_status.owned, pid: rc_lock_status.lock.pid, created: rc_lock_status.lock.created}
+            end
+            give back {ok: yes, output: json.stringify(rc_lock_json), message: rc_lock_status.message}
+        end
+        if rc_mode is "lock" then
+            set rc_acquired to MiniServeState.acquire_lock(rc_config.lock, 0, 0)
+            if rc_acquired.ok is no then
+                give back {ok: no, output: "", message: rc_acquired.message}
+            end
+            set rc_released to MiniServeState.release_lock(rc_config.lock, rc_acquired.lock.token)
+            give back {ok: yes, output: json.stringify({ok: yes, acquired: rc_acquired.acquired, recovered: rc_acquired.recovered, released: rc_released.released, pid: rc_acquired.lock.pid}), message: rc_released.message}
+        end
         if rc_mode is "list" then
             set rc_request to {method: "GET", path: "/", raw_path: "/", headers: [], body: "", params: []}
             set rc_response to MiniServeFiles.directory_listing_html(rc_request, rc_config.root, rc_config)
@@ -740,13 +979,27 @@ module MiniServe
             give back {ok: yes, output: rc_result.output, message: rc_result.message}
         end
         if rc_mode is "serve" or rc_first is "--serve" or rc_first is "serve" then
+            set rc_lock_token to ""
+            if rc_config.lock is not "" then
+                set rc_acquired to MiniServeState.acquire_lock(rc_config.lock, 0, 0)
+                if rc_acquired.ok is no then
+                    give back {ok: no, output: "", message: rc_acquired.message}
+                end
+                set rc_lock_token to rc_acquired.lock.token
+            end
             if rc_config.tls.cert is not "" or rc_config.tls.key is not "" then
                 set rc_checked to apply_tls_cli(rc_config)
                 if rc_checked.ok is no then
+                    if rc_lock_token is not "" then
+                        MiniServeState.release_lock(rc_config.lock, rc_lock_token)
+                    end
                     give back {ok: no, output: "", message: rc_checked.message}
                 end
             end
             serve_stdio(rc_config)
+            if rc_lock_token is not "" then
+                MiniServeState.release_lock(rc_config.lock, rc_lock_token)
+            end
             give back {ok: yes, output: "", message: ""}
         end
         give back {ok: no, output: "", message: "unknown option: " + rc_first + ". Try --help."}
@@ -1469,6 +1722,75 @@ module MiniServe
         import MiniServeFiles
         import MiniServeTls
         give back MiniServeFiles.handle_upload(hu_request, hu_root, hu_options)
+    end
+
+    to atomic_write(aw_path, aw_text)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        import MiniServeState
+        give back MiniServeState.atomic_write(aw_path, aw_text)
+    end
+
+    to journal_record(jr_op, jr_path, jr_body)
+        import MiniServeState
+        give back MiniServeState.journal_record(jr_op, jr_path, jr_body)
+    end
+
+    to journal_append(ja_path, ja_record)
+        import MiniServeState
+        give back MiniServeState.journal_append(ja_path, ja_record)
+    end
+
+    to journal_load(jl_path, jl_options)
+        import MiniServeState
+        give back MiniServeState.journal_load(jl_path, jl_options)
+    end
+
+    to journal_verify(jv_path, jv_options)
+        import MiniServeState
+        give back MiniServeState.journal_verify(jv_path, jv_options)
+    end
+
+    to journal_repair(jr_path, jr_options)
+        import MiniServeState
+        give back MiniServeState.journal_repair(jr_path, jr_options)
+    end
+
+    to journal_summary(js_entries)
+        import MiniServeState
+        give back MiniServeState.journal_summary(js_entries)
+    end
+
+    to config_write(cw_path, cw_data)
+        import MiniServeState
+        give back MiniServeState.config_write(cw_path, cw_data)
+    end
+
+    to config_read(cr_path)
+        import MiniServeState
+        give back MiniServeState.config_read(cr_path)
+    end
+
+    to lock_status(ls_path)
+        import MiniServeState
+        give back MiniServeState.lock_status(ls_path, 0)
+    end
+
+    to acquire_lock(al_path)
+        import MiniServeState
+        give back MiniServeState.acquire_lock(al_path, 0, 0)
+    end
+
+    to release_lock(rl_path, rl_token)
+        import MiniServeState
+        give back MiniServeState.release_lock(rl_path, rl_token)
+    end
+
+    to recover_temps(rt_root, rt_options)
+        import MiniServeState
+        give back MiniServeState.recover_temps(rt_root, rt_options)
     end
 
     to tls_version_text(tv_code)

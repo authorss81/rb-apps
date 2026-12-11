@@ -785,18 +785,59 @@ module MiniServeFiles
         give back bf_value
     end
 
-    to upload_write(uw_path, uw_body, uw_existed)
+    to upload_write_with(uww_path, uww_body, uww_existed, uww_options)
         import MiniServeText
         import MiniServeHttp
-        try
-            files.write(uw_path, uw_body)
-        catch error of Error uw_problem
-            give back {ok: no, status: 500, message: uw_problem.message}
+        import MiniServeState
+        set uww_atomic to no
+        if is_record(uww_options) then
+            if uww_options.atomic_uploads is yes then
+                set uww_atomic to yes
+            end
         end
-        if uw_existed is yes then
-            give back {ok: yes, status: 204, message: ""}
+        if uww_atomic is yes then
+            set uww_saved to MiniServeState.atomic_write(uww_path, uww_body)
+            if uww_saved.ok is no then
+                give back {ok: no, status: 500, message: uww_saved.message, atomic: yes}
+            end
+        else
+            try
+                files.write(uww_path, uww_body)
+            catch error of Error uww_problem
+                give back {ok: no, status: 500, message: uww_problem.message, atomic: no}
+            end
         end
-        give back {ok: yes, status: 201, message: ""}
+        if uww_existed is yes then
+            give back {ok: yes, status: 204, message: "", atomic: uww_atomic}
+        end
+        give back {ok: yes, status: 201, message: "", atomic: uww_atomic}
+    end
+
+    to upload_write(uw_path, uw_body, uw_existed)
+        give back upload_write_with(uw_path, uw_body, uw_existed, nothing)
+    end
+
+    to upload_journal(uj_options, uj_op, uj_path, uj_body)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeState
+        set uj_journal to ""
+        if is_record(uj_options) then
+            if is_text(uj_options.journal) then
+                set uj_journal to trim(uj_options.journal)
+            else if is_text(uj_options.state) then
+                set uj_journal to trim(uj_options.state)
+            end
+        end
+        if uj_journal is "" then
+            give back {ok: yes, skipped: yes, path: "", message: ""}
+        end
+        set uj_record to MiniServeState.journal_record(uj_op, uj_path, uj_body)
+        if uj_record.ok is no then
+            give back {ok: no, skipped: no, path: uj_journal, message: uj_record.message}
+        end
+        set uj_result to MiniServeState.journal_append(uj_journal, uj_record.record)
+        give back {ok: uj_result.ok, skipped: uj_result.skipped, path: uj_journal, message: uj_result.message}
     end
 
     to put_upload(pu_request, pu_root, pu_options)
@@ -816,12 +857,19 @@ module MiniServeFiles
             give back MiniServeHttp.make_response(pu_target.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(pu_target.status) + ": " + pu_target.message + "\n")
         end
         set pu_existed to files.exists(pu_target.path)
-        set pu_saved to upload_write(pu_target.path, pu_request.body, pu_existed)
+        set pu_saved to upload_write_with(pu_target.path, pu_request.body, pu_existed, pu_options)
         if pu_saved.ok is no then
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error\n")
         end
+        set pu_journal to upload_journal(pu_options, "put", "/" + pu_target.rel, pu_request.body)
+        if pu_journal.ok is no then
+            give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
+        end
         set pu_headers to MiniServeHttp.header_add([], "ETag", "\"" + hash.sha256(pu_request.body) + "\"")
         set pu_headers to MiniServeHttp.header_add(pu_headers, "Location", "/" + pu_target.rel)
+        if pu_journal.skipped is no then
+            set pu_headers to MiniServeHttp.header_add(pu_headers, "X-Journal", "recorded")
+        end
         if pu_saved.status is 201 then
             set pu_body to "Created " + pu_target.rel + "\n"
         else
@@ -849,11 +897,18 @@ module MiniServeFiles
         if pr_target.ok is no then
             give back MiniServeHttp.make_response(pr_target.status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), MiniServeHttp.reason_phrase(pr_target.status) + ": " + pr_target.message + "\n")
         end
-        set pr_saved to upload_write(pr_target.path, pr_request.body, files.exists(pr_target.path))
+        set pr_saved to upload_write_with(pr_target.path, pr_request.body, files.exists(pr_target.path), pr_options)
         if pr_saved.ok is no then
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error\n")
         end
+        set pr_journal to upload_journal(pr_options, "post", "/" + pr_target.rel, pr_request.body)
+        if pr_journal.ok is no then
+            give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
+        end
         set pr_headers to MiniServeHttp.header_add([], "Location", "/" + pr_target.rel)
+        if pr_journal.skipped is no then
+            set pr_headers to MiniServeHttp.header_add(pr_headers, "X-Journal", "recorded")
+        end
         set pr_headers to MiniServeHttp.header_add(pr_headers, "Content-Type", MST_JSON_TYPE)
         give back MiniServeHttp.make_response(201, pr_headers, json.stringify({ok: yes, path: "/" + pr_target.rel, bytes: MiniServeText.byte_length(pr_request.body)}))
     end
@@ -912,10 +967,17 @@ module MiniServeFiles
             give back MiniServeHttp.make_response(400, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Bad Request: no file parts\n")
         end
         for each mu_item in mu_planned
-            try
-                files.write(mu_item.path, mu_item.body)
-            catch error
+            set mu_saved to upload_write_with(mu_item.path, mu_item.body, files.exists(mu_item.path), mu_options)
+            if mu_saved.ok is no then
                 give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error\n")
+            end
+            set mu_item_path to "/" + mu_item.name
+            if mu_directory.rel is not "" then
+                set mu_item_path to "/" + mu_directory.rel + "/" + mu_item.name
+            end
+            set mu_item_journal to upload_journal(mu_options, "multipart", mu_item_path, mu_item.body)
+            if mu_item_journal.ok is no then
+                give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
             end
         end
         set mu_headers to MiniServeHttp.header_add([], "Content-Type", MST_JSON_TYPE)
@@ -953,7 +1015,15 @@ module MiniServeFiles
         catch error
             give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error\n")
         end
-        give back MiniServeHttp.empty_response(204)
+        set du_journal to upload_journal(du_options, "delete", "/" + du_rel, "")
+        if du_journal.ok is no then
+            give back MiniServeHttp.make_response(500, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), "Internal Server Error: journal write failed\n")
+        end
+        set du_response to MiniServeHttp.empty_response(204)
+        if du_journal.skipped is no then
+            set du_response.headers to MiniServeHttp.header_add(du_response.headers, "X-Journal", "recorded")
+        end
+        give back du_response
     end
 
     to handle_upload(hu_request, hu_root, hu_options)

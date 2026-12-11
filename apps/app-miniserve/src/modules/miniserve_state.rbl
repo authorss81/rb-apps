@@ -1,0 +1,676 @@
+module MiniServeState
+    constant MSS_FORMAT_VERSION to 1
+    constant MSS_CONFIG_FORMAT to "app-miniserve-config"
+    constant MSS_JOURNAL_FORMAT to "app-miniserve-journal"
+    constant MSS_LOCK_FORMAT to "app-miniserve-lock"
+    constant MSS_APP_NAME to "app-miniserve"
+    constant MSS_TEMP_TOKEN to ".ms-tmp-"
+    constant MSS_MAX_JOURNAL_LINE to 65536
+    constant MSS_MAX_JOURNAL_RECORDS to 10000
+    constant MSS_MAX_RECOVERY_DEPTH to 8
+    constant MSS_MAX_RECOVERY_ENTRIES to 10000
+
+    to mss_nonblank(mss_value)
+        if not is_text(mss_value) then
+            give back no
+        end
+        give back trim(mss_value) is not ""
+    end
+
+    to current_pid()
+        set cp_text to ""
+        try
+            set cp_text to files.read("/proc/self/stat")
+        catch error
+            give back 0
+        end
+        set cp_space to text.index_of(cp_text, " ")
+        if cp_space is nothing then
+            give back 0
+        end
+        set cp_value to 0
+        try
+            set cp_value to to_number(text.slice(cp_text, 0, cp_space))
+        catch error
+            give back 0
+        end
+        if floor(cp_value) is not cp_value then
+            give back 0
+        end
+        if cp_value <= 0 then
+            give back 0
+        end
+        give back cp_value
+    end
+
+    to process_alive(pa_value)
+        if not is_number(pa_value) then
+            give back no
+        end
+        set pa_pid to floor(pa_value)
+        if pa_pid <= 0 then
+            give back no
+        end
+        if pa_pid is current_pid() then
+            give back yes
+        end
+        try
+            if files.exists("/proc/" + to_text(pa_pid)) is yes then
+                give back yes
+            end
+        catch error
+            give back no
+        end
+        give back no
+    end
+
+    to unique_temp_path(ut_base, ut_tag)
+        if not mss_nonblank(ut_base) then
+            give back ""
+        end
+        set ut_now to time.now()
+        set ut_seed to to_text(current_pid()) + "." + to_text(ut_now.seconds) + "." + to_text(ut_now.nanoseconds) + "." + to_text(random())
+        set ut_candidate to ut_base + MSS_TEMP_TOKEN + to_text(ut_tag) + "." + ut_seed
+        set ut_tries to 0
+        while files.exists(ut_candidate) is yes and ut_tries < 100
+            set ut_tries to ut_tries + 1
+            set ut_candidate to ut_base + MSS_TEMP_TOKEN + to_text(ut_tag) + "." + ut_seed + "." + to_text(ut_tries)
+        end
+        if files.exists(ut_candidate) is yes then
+            give back ""
+        end
+        give back ut_candidate
+    end
+
+    to remove_quiet(rq_path)
+        if not mss_nonblank(rq_path) then
+            give back yes
+        end
+        try
+            if files.exists(rq_path) is yes then
+                files.delete(rq_path)
+            end
+        catch error
+            give back no
+        end
+        give back yes
+    end
+
+    to atomic_write(aw_path, aw_text)
+        if not mss_nonblank(aw_path) then
+            give back {ok: no, path: "", message: "no path given"}
+        end
+        if not is_text(aw_text) then
+            give back {ok: no, path: aw_path, message: "content is not text"}
+        end
+        set aw_temporary to unique_temp_path(aw_path, "write")
+        if aw_temporary is "" then
+            give back {ok: no, path: aw_path, message: "cannot choose a temporary path for " + aw_path}
+        end
+        try
+            files.write(aw_temporary, aw_text)
+            files.rename(aw_temporary, aw_path)
+        catch error of Error aw_problem
+            remove_quiet(aw_temporary)
+            give back {ok: no, path: aw_path, message: "cannot write " + aw_path + ": " + aw_problem.message}
+        end
+        give back {ok: yes, path: aw_path, message: ""}
+    end
+
+    to safe_checksum_match(scm_left, scm_right)
+        if not is_text(scm_left) or not is_text(scm_right) then
+            give back no
+        end
+        set scm_left_bytes to bytes_from_text(scm_left)
+        set scm_right_bytes to bytes_from_text(scm_right)
+        if length(scm_left_bytes) is not length(scm_right_bytes) then
+            give back no
+        end
+        set scm_diff to 0
+        set scm_i to 0
+        while scm_i < length(scm_left_bytes)
+            set scm_diff to scm_diff + (scm_left_bytes[scm_i] - scm_right_bytes[scm_i])
+            set scm_i to scm_i + 1
+        end
+        give back scm_diff is 0
+    end
+
+    to split_checksum_line(scl_line)
+        if not is_text(scl_line) then
+            give back {ok: no, checksum: "", payload: "", message: "line is not text"}
+        end
+        set scl_text to scl_line
+        if ends_with(scl_text, "\r") then
+            set scl_text to text.slice(scl_text, 0, length(scl_text) - 1)
+        end
+        set scl_separator to text.index_of(scl_text, " ")
+        if scl_separator is nothing then
+            give back {ok: no, checksum: "", payload: "", message: "missing checksum separator"}
+        end
+        if scl_separator is 0 then
+            give back {ok: no, checksum: "", payload: "", message: "empty checksum"}
+        end
+        set scl_checksum to text.slice(scl_text, 0, scl_separator)
+        set scl_payload to text.slice(scl_text, scl_separator + 1, length(scl_text) - scl_separator - 1)
+        if safe_checksum_match(hash_sha256(scl_payload), scl_checksum) is no then
+            give back {ok: no, checksum: scl_checksum, payload: scl_payload, message: "checksum mismatch"}
+        end
+        give back {ok: yes, checksum: scl_checksum, payload: scl_payload, message: ""}
+    end
+
+    to journal_record(jr_op, jr_path, jr_body)
+        if not is_text(jr_op) then
+            give back {ok: no, record: nothing, message: "journal op must be text"}
+        end
+        if not is_text(jr_path) then
+            give back {ok: no, record: nothing, message: "journal path must be text"}
+        end
+        set jr_bytes to 0
+        set jr_sha to ""
+        if is_text(jr_body) then
+            set jr_bytes to length(bytes_from_text(jr_body))
+            set jr_sha to hash_sha256(jr_body)
+        end
+        set jr_now to time.now()
+        set jr_value to {v: MSS_FORMAT_VERSION, format: MSS_JOURNAL_FORMAT, op: jr_op, path: jr_path, bytes: jr_bytes, sha256: jr_sha, time: jr_now.seconds}
+        give back {ok: yes, record: jr_value, message: ""}
+    end
+
+    to journal_record_valid(jrv_record)
+        if not is_record(jrv_record) then
+            give back no
+        end
+        if not is_number(jrv_record.v) then
+            give back no
+        end
+        if not is_text(jrv_record.op) then
+            give back no
+        end
+        if not is_text(jrv_record.path) then
+            give back no
+        end
+        if not is_number(jrv_record.bytes) then
+            give back no
+        end
+        if not is_text(jrv_record.sha256) then
+            give back no
+        end
+        if jrv_record.op is not "put" and jrv_record.op is not "post" and jrv_record.op is not "multipart" and jrv_record.op is not "delete" then
+            give back no
+        end
+        give back yes
+    end
+
+    to journal_encode(je_record)
+        if journal_record_valid(je_record) is no then
+            give back {ok: no, line: "", message: "invalid journal record"}
+        end
+        set je_payload to json.stringify(je_record)
+        give back {ok: yes, line: hash_sha256(je_payload) + " " + je_payload, message: ""}
+    end
+
+    to journal_decode(jd_line)
+        set jd_split to split_checksum_line(jd_line)
+        if jd_split.ok is no then
+            give back {ok: no, record: nothing, message: jd_split.message}
+        end
+        set jd_record to nothing
+        try
+            set jd_record to json.parse(jd_split.payload)
+        catch error
+            give back {ok: no, record: nothing, message: "record is not valid JSON"}
+        end
+        if journal_record_valid(jd_record) is no then
+            give back {ok: no, record: nothing, message: "record has invalid fields"}
+        end
+        give back {ok: yes, record: jd_record, message: ""}
+    end
+
+    to journal_append(ja_path, ja_record)
+        if not mss_nonblank(ja_path) then
+            give back {ok: yes, skipped: yes, message: ""}
+        end
+        set ja_encoded to journal_encode(ja_record)
+        if ja_encoded.ok is no then
+            give back {ok: no, skipped: no, message: ja_encoded.message}
+        end
+        try
+            files.append(ja_path, ja_encoded.line + "\n")
+        catch error of Error ja_problem
+            give back {ok: no, skipped: no, message: ja_problem.message}
+        end
+        give back {ok: yes, skipped: no, message: ""}
+    end
+
+    to journal_load(jl_path, jl_options)
+        set jl_result to {ok: yes, enabled: no, exists: no, path: jl_path, entries: [], total: 0, valid: 0, invalid: 0, truncated: no, dropped: 0, message: ""}
+        if not mss_nonblank(jl_path) then
+            give back jl_result
+        end
+        set jl_result.enabled to yes
+        set jl_text to ""
+        if files.exists(jl_path) is no then
+            give back jl_result
+        end
+        set jl_result.exists to yes
+        try
+            set jl_text to files.read(jl_path)
+        catch error of Error jl_problem
+            set jl_result.ok to no
+            set jl_result.message to jl_problem.message
+            give back jl_result
+        end
+        if jl_text is not "" and ends_with(jl_text, "\n") is no then
+            set jl_result.truncated to yes
+        end
+        set jl_entries to []
+        for each jl_line in text.split(jl_text, "\n")
+            if trim(jl_line) is not "" then
+                set jl_result.total to jl_result.total + 1
+                if length(bytes_from_text(jl_line)) > MSS_MAX_JOURNAL_LINE then
+                    set jl_result.invalid to jl_result.invalid + 1
+                else
+                    set jl_decoded to journal_decode(jl_line)
+                    if jl_decoded.ok is yes then
+                        set jl_result.valid to jl_result.valid + 1
+                        set jl_entries to push(jl_entries, jl_decoded.record)
+                    else
+                        set jl_result.invalid to jl_result.invalid + 1
+                    end
+                end
+            end
+        end
+        set jl_limit to MSS_MAX_JOURNAL_RECORDS
+        if is_record(jl_options) then
+            if is_number(jl_options.max_records) then
+                set jl_limit to floor(jl_options.max_records)
+            end
+        end
+        if jl_limit < 0 then
+            set jl_limit to 0
+        end
+        if length(jl_entries) > jl_limit then
+            set jl_result.dropped to length(jl_entries) - jl_limit
+            set jl_entries to skip(jl_entries, length(jl_entries) - jl_limit)
+        end
+        set jl_result.entries to jl_entries
+        give back jl_result
+    end
+
+    to journal_verify(jv_path, jv_options)
+        set jv_loaded to journal_load(jv_path, jv_options)
+        if jv_loaded.ok is no then
+            give back {ok: no, valid: jv_loaded.valid, invalid: jv_loaded.invalid, total: jv_loaded.total, truncated: jv_loaded.truncated, message: jv_loaded.message}
+        end
+        if jv_loaded.enabled is no then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, truncated: no, message: "no journal path given"}
+        end
+        if jv_loaded.exists is no then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, truncated: no, message: "journal not found: " + jv_path}
+        end
+        set jv_ok to jv_loaded.invalid is 0
+        give back {ok: jv_ok, valid: jv_loaded.valid, invalid: jv_loaded.invalid, total: jv_loaded.total, truncated: jv_loaded.truncated, message: ""}
+    end
+
+    to journal_repair(jrp_path, jrp_options)
+        if not mss_nonblank(jrp_path) then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "no journal path given"}
+        end
+        if files.exists(jrp_path) is no then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "journal not found: " + jrp_path}
+        end
+        set jrp_text to ""
+        try
+            set jrp_text to files.read(jrp_path)
+        catch error of Error jrp_problem
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_problem.message}
+        end
+        set jrp_backup to ""
+        if jrp_text is not "" then
+            set jrp_backup to jrp_path + ".bak"
+            set jrp_backup_write to atomic_write(jrp_backup, jrp_text)
+            if jrp_backup_write.ok is no then
+                give back {ok: no, valid: 0, dropped: 0, backup: "", message: jrp_backup_write.message}
+            end
+        end
+        set jrp_lines to []
+        set jrp_valid to 0
+        set jrp_dropped to 0
+        for each jrp_line in text.split(jrp_text, "\n")
+            if trim(jrp_line) is not "" then
+                if length(bytes_from_text(jrp_line)) > MSS_MAX_JOURNAL_LINE then
+                    set jrp_dropped to jrp_dropped + 1
+                else
+                    set jrp_decoded to journal_decode(jrp_line)
+                    if jrp_decoded.ok is yes then
+                        set jrp_valid to jrp_valid + 1
+                        set jrp_lines to push(jrp_lines, jrp_line)
+                    else
+                        set jrp_dropped to jrp_dropped + 1
+                    end
+                end
+            end
+        end
+        set jrp_content to ""
+        if length(jrp_lines) > 0 then
+            set jrp_content to join(jrp_lines, "\n") + "\n"
+        end
+        set jrp_written to atomic_write(jrp_path, jrp_content)
+        if jrp_written.ok is no then
+            give back {ok: no, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: jrp_written.message}
+        end
+        give back {ok: yes, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: ""}
+    end
+
+    to journal_summary(js_entries)
+        set js_counts to {put: 0, post: 0, multipart: 0, delete: 0, bytes: 0}
+        if not is_list(js_entries) then
+            give back js_counts
+        end
+        for each js_entry in js_entries
+            if journal_record_valid(js_entry) is yes then
+                if js_entry.op is "put" then
+                    set js_counts.put to js_counts.put + 1
+                else if js_entry.op is "post" then
+                    set js_counts.post to js_counts.post + 1
+                else if js_entry.op is "multipart" then
+                    set js_counts.multipart to js_counts.multipart + 1
+                else if js_entry.op is "delete" then
+                    set js_counts.delete to js_counts.delete + 1
+                end
+                if js_entry.op is not "delete" then
+                    set js_counts.bytes to js_counts.bytes + js_entry.bytes
+                end
+            end
+        end
+        give back js_counts
+    end
+
+    to config_encode(ce_data)
+        if not is_record(ce_data) then
+            give back {ok: no, line: "", message: "config data must be a record"}
+        end
+        set ce_payload to {format: MSS_CONFIG_FORMAT, version: MSS_FORMAT_VERSION, app: MSS_APP_NAME, saved: time.now().seconds, data: ce_data}
+        set ce_body to json.stringify(ce_payload)
+        give back {ok: yes, line: hash_sha256(ce_body) + " " + ce_body, message: ""}
+    end
+
+    to config_decode(cd_text)
+        if not mss_nonblank(cd_text) then
+            give back {ok: no, data: nothing, message: "config is empty"}
+        end
+        set cd_trimmed to trim(cd_text)
+        set cd_split to split_checksum_line(cd_trimmed)
+        if cd_split.ok is no then
+            give back {ok: no, data: nothing, message: cd_split.message}
+        end
+        set cd_payload to nothing
+        try
+            set cd_payload to json.parse(cd_split.payload)
+        catch error
+            give back {ok: no, data: nothing, message: "config is not valid JSON"}
+        end
+        if not is_record(cd_payload) then
+            give back {ok: no, data: nothing, message: "config payload is not a record"}
+        end
+        if cd_payload.format is not MSS_CONFIG_FORMAT then
+            give back {ok: no, data: nothing, message: "config format mismatch"}
+        end
+        if not is_number(cd_payload.version) then
+            give back {ok: no, data: nothing, message: "config version is missing"}
+        end
+        if floor(cd_payload.version) > MSS_FORMAT_VERSION then
+            give back {ok: no, data: nothing, message: "config version is newer than this binary"}
+        end
+        if not is_record(cd_payload.data) then
+            give back {ok: no, data: nothing, message: "config data is not a record"}
+        end
+        give back {ok: yes, data: cd_payload.data, message: ""}
+    end
+
+    to config_write(cw_path, cw_data)
+        if not mss_nonblank(cw_path) then
+            give back {ok: no, path: "", message: "no config path given"}
+        end
+        set cw_encoded to config_encode(cw_data)
+        if cw_encoded.ok is no then
+            give back {ok: no, path: cw_path, message: cw_encoded.message}
+        end
+        set cw_written to atomic_write(cw_path, cw_encoded.line + "\n")
+        if cw_written.ok is no then
+            give back {ok: no, path: cw_path, message: cw_written.message}
+        end
+        give back {ok: yes, path: cw_path, message: ""}
+    end
+
+    to config_read(cr_path)
+        if not mss_nonblank(cr_path) then
+            give back {ok: no, data: nothing, path: cr_path, message: "no config path given"}
+        end
+        if files.exists(cr_path) is no then
+            give back {ok: no, data: nothing, path: cr_path, message: "config not found: " + cr_path}
+        end
+        set cr_text to ""
+        try
+            set cr_text to files.read(cr_path)
+        catch error of Error cr_problem
+            give back {ok: no, data: nothing, path: cr_path, message: cr_problem.message}
+        end
+        set cr_decoded to config_decode(cr_text)
+        if cr_decoded.ok is no then
+            give back {ok: no, data: nothing, path: cr_path, message: cr_decoded.message}
+        end
+        give back {ok: yes, data: cr_decoded.data, path: cr_path, message: ""}
+    end
+
+    to new_lock(nl_marker)
+        set nl_now to time.now()
+        set nl_seed to to_text(current_pid()) + "-" + to_text(nl_now.seconds) + "-" + to_text(nl_now.nanoseconds) + "-" + to_text(random())
+        set nl_value to {format: MSS_LOCK_FORMAT, version: MSS_FORMAT_VERSION, app: MSS_APP_NAME, pid: current_pid(), token: hash_sha256(nl_seed), created: nl_now.seconds}
+        give back nl_value
+    end
+
+    to lock_decode(ld_text)
+        if not mss_nonblank(ld_text) then
+            give back {ok: no, lock: nothing, message: "lock is empty"}
+        end
+        set ld_trimmed to trim(ld_text)
+        set ld_split to split_checksum_line(ld_trimmed)
+        if ld_split.ok is no then
+            give back {ok: no, lock: nothing, message: ld_split.message}
+        end
+        set ld_payload to nothing
+        try
+            set ld_payload to json.parse(ld_split.payload)
+        catch error
+            give back {ok: no, lock: nothing, message: "lock is not valid JSON"}
+        end
+        if not is_record(ld_payload) then
+            give back {ok: no, lock: nothing, message: "lock payload is not a record"}
+        end
+        if ld_payload.format is not MSS_LOCK_FORMAT then
+            give back {ok: no, lock: nothing, message: "lock format mismatch"}
+        end
+        if not is_number(ld_payload.pid) then
+            give back {ok: no, lock: nothing, message: "lock pid is missing"}
+        end
+        if not is_text(ld_payload.token) then
+            give back {ok: no, lock: nothing, message: "lock token is missing"}
+        end
+        give back {ok: yes, lock: ld_payload, message: ""}
+    end
+
+    to lock_read(lr_path)
+        if not mss_nonblank(lr_path) then
+            give back {ok: no, exists: no, lock: nothing, message: "no lock path given"}
+        end
+        if files.exists(lr_path) is no then
+            give back {ok: yes, exists: no, lock: nothing, message: ""}
+        end
+        set lr_text to ""
+        try
+            set lr_text to files.read(lr_path)
+        catch error of Error lr_problem
+            give back {ok: no, exists: yes, lock: nothing, message: lr_problem.message}
+        end
+        set lr_decoded to lock_decode(lr_text)
+        if lr_decoded.ok is no then
+            give back {ok: no, exists: yes, lock: nothing, message: lr_decoded.message}
+        end
+        give back {ok: yes, exists: yes, lock: lr_decoded.lock, message: ""}
+    end
+
+    to lock_status(ls_path, ls_marker)
+        set ls_read to lock_read(ls_path)
+        if ls_read.ok is no then
+            give back {ok: yes, exists: ls_read.exists, stale: yes, alive: no, owned: no, lock: nothing, message: ls_read.message}
+        end
+        if ls_read.exists is no then
+            give back {ok: yes, exists: no, stale: yes, alive: no, owned: no, lock: nothing, message: ""}
+        end
+        set ls_alive to process_alive(ls_read.lock.pid)
+        set ls_owned to ls_read.lock.pid is current_pid()
+        give back {ok: yes, exists: yes, stale: ls_alive is no, alive: ls_alive, owned: ls_owned, lock: ls_read.lock, message: ""}
+    end
+
+    to acquire_lock(al_path, al_marker, al_stale_seconds)
+        if not mss_nonblank(al_path) then
+            give back {ok: no, acquired: no, recovered: no, lock: nothing, message: "no lock path given"}
+        end
+        set al_status to lock_status(al_path, al_marker)
+        set al_recovered to no
+        if al_status.exists is yes and al_status.alive is yes and al_status.owned is no then
+            give back {ok: no, acquired: no, recovered: no, lock: al_status.lock, message: "lock is held by a live process"}
+        end
+        if al_status.exists is yes and al_status.owned is yes then
+            give back {ok: yes, acquired: yes, recovered: no, lock: al_status.lock, message: "lock is already held by this process"}
+        end
+        if al_status.exists is yes and al_status.alive is no then
+            set al_recovered to yes
+        end
+        set al_lock to new_lock(al_marker)
+        set al_encoded to json.stringify(al_lock)
+        set al_written to atomic_write(al_path, hash_sha256(al_encoded) + " " + al_encoded + "\n")
+        if al_written.ok is no then
+            give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: al_written.message}
+        end
+        set al_check to lock_read(al_path)
+        if al_check.ok is no then
+            give back {ok: no, acquired: no, recovered: al_recovered, lock: nothing, message: al_check.message}
+        end
+        if al_check.lock.token is not al_lock.token then
+            remove_quiet(al_path)
+            give back {ok: no, acquired: no, recovered: al_recovered, lock: al_check.lock, message: "lock was acquired by another process"}
+        end
+        give back {ok: yes, acquired: yes, recovered: al_recovered, lock: al_lock, message: ""}
+    end
+
+    to release_lock(rl_path, rl_token)
+        if not mss_nonblank(rl_path) then
+            give back {ok: no, released: no, message: "no lock path given"}
+        end
+        set rl_read to lock_read(rl_path)
+        if rl_read.ok is no then
+            give back {ok: no, released: no, message: rl_read.message}
+        end
+        if rl_read.exists is no then
+            give back {ok: yes, released: no, message: "lock is not held"}
+        end
+        if rl_read.lock.pid is not current_pid() then
+            give back {ok: no, released: no, message: "lock is owned by another process"}
+        end
+        if is_text(rl_token) and rl_token is not "" then
+            if rl_read.lock.token is not rl_token then
+                give back {ok: no, released: no, message: "lock token does not match"}
+            end
+        end
+        try
+            files.delete(rl_path)
+        catch error of Error rl_problem
+            give back {ok: no, released: no, message: rl_problem.message}
+        end
+        give back {ok: yes, released: yes, message: ""}
+    end
+
+    to is_temp_name(it_name)
+        if not is_text(it_name) then
+            give back no
+        end
+        give back contains(it_name, MSS_TEMP_TOKEN)
+    end
+
+    to recover_temps(rt_root, rt_options)
+        set rt_result to {ok: yes, root: rt_root, scanned: 0, removed: 0, failed: 0, failures: [], message: ""}
+        if not mss_nonblank(rt_root) then
+            set rt_result.ok to no
+            set rt_result.message to "no recovery directory given"
+            give back rt_result
+        end
+        if files.exists(rt_root) is no then
+            set rt_result.ok to no
+            set rt_result.message to "recovery directory not found: " + rt_root
+            give back rt_result
+        end
+        set rt_max to MSS_MAX_RECOVERY_ENTRIES
+        if is_record(rt_options) then
+            if is_number(rt_options.max_entries) then
+                set rt_max to floor(rt_options.max_entries)
+            end
+        end
+        if rt_max < 0 then
+            set rt_max to 0
+        end
+        set rt_stack to [{path: rt_root, depth: 0}]
+        set rt_scanned to 0
+        set rt_removed to 0
+        set rt_failed to 0
+        set rt_failures to []
+        while length(rt_stack) > 0 and rt_scanned < rt_max
+            set rt_frame to rt_stack[length(rt_stack) - 1]
+            set rt_stack to take(rt_stack, length(rt_stack) - 1)
+            set rt_names to []
+            try
+                set rt_names to sort(path.list(rt_frame.path))
+            catch error
+                set rt_failed to rt_failed + 1
+                set rt_failures to push(rt_failures, rt_frame.path)
+                set rt_names to []
+            end
+            for each rt_name in rt_names
+                if rt_scanned < rt_max then
+                    set rt_scanned to rt_scanned + 1
+                    set rt_full to to_text(path.join(rt_frame.path, rt_name))
+                    set rt_child_names to nothing
+                    try
+                        set rt_child_names to path.list(rt_full)
+                    catch error
+                        set rt_child_names to nothing
+                    end
+                    if is_list(rt_child_names) then
+                        if rt_frame.depth < MSS_MAX_RECOVERY_DEPTH then
+                            set rt_stack to push(rt_stack, {path: rt_full, depth: rt_frame.depth + 1})
+                        end
+                    else if is_temp_name(rt_name) is yes then
+                        if remove_quiet(rt_full) is yes then
+                            set rt_removed to rt_removed + 1
+                        else
+                            set rt_failed to rt_failed + 1
+                            set rt_failures to push(rt_failures, rt_full)
+                        end
+                    end
+                end
+            end
+        end
+        set rt_result.scanned to rt_scanned
+        set rt_result.removed to rt_removed
+        set rt_result.failed to rt_failed
+        set rt_result.failures to rt_failures
+        if rt_failed > 0 then
+            set rt_result.ok to no
+            set rt_result.message to "some temporary files could not be removed"
+        end
+        give back rt_result
+    end
+
+    export all
+end
