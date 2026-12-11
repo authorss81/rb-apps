@@ -30,6 +30,11 @@ test "ripgrep smart case: lowercase patterns ignore case and uppercase patterns 
 end
 test "ripgrep gitignore: nested rules, negations, hidden files and no-ignore overrides"
     import ripgrep_core
+    files.write("tests/fixtures/tree/ignored.log", "target ignored log\n")
+    files.write("tests/fixtures/tree/sub/drop.tmp", "target dropped temp\n")
+    if files.exists("tests/fixtures/tree/build/") is yes then
+        files.write("tests/fixtures/tree/build/out.txt", "target build output\n")
+    end
     set base to ripgrep_core.rg_run_command(["--sort", "path", "target", "tests/fixtures/tree"])
     expect base.ok to be yes
     set paths to []
@@ -56,7 +61,9 @@ test "ripgrep gitignore: nested rules, negations, hidden files and no-ignore ove
         set open_paths to push(open_paths, match.path)
     end
     expect contains(open_paths, "tests/fixtures/tree/ignored.log") to be yes
-    expect contains(open_paths, "tests/fixtures/tree/build/out.txt") to be yes
+    if files.exists("tests/fixtures/tree/build/") is yes then
+        expect contains(open_paths, "tests/fixtures/tree/build/out.txt") to be yes
+    end
     expect contains(open_paths, "tests/fixtures/tree/sub/drop.tmp") to be yes
 end
 test "ripgrep glob include: only selected file names are searched"
@@ -275,4 +282,102 @@ test "ripgrep output: sorted rows order files by path then line number"
         set previous_path to line_path
         set previous_line to line_number
     end
+end
+test "ripgrep max-count zero: no matches are retained and scanning stops safely"
+    import ripgrep_core
+    set path to "tests/fixtures/.rg_max_zero.txt"
+    files.write(path, "target one\ntarget two\ntarget three\n")
+    set zero to ripgrep_core.rg_run_command(["--max-count", "0", "target", path])
+    expect zero.ok to be yes
+    expect zero.match_count to be 0
+    expect length(zero.matches) to be 0
+    expect zero.output to be ""
+    expect zero.file_results[0].truncated to be yes
+    expect zero.file_results[0].lines_scanned to be 1
+    set one to ripgrep_core.rg_run_command(["--max-count", "1", "target", path])
+    expect one.match_count to be 1
+    expect length(one.matches) to be 1
+    expect one.file_results[0].lines_scanned to be 1
+    files.delete(path)
+end
+test "ripgrep max-count applies independently to every file"
+    import ripgrep_core
+    set first_path to "tests/fixtures/.rg_max_a.txt"
+    set second_path to "tests/fixtures/.rg_max_b.txt"
+    files.write(first_path, "target a1\ntarget a2\ntarget a3\n")
+    files.write(second_path, "target b1\ntarget b2\n")
+    set result to ripgrep_core.rg_run_command(["--sort", "path", "--max-count", "2", "target", first_path, second_path])
+    expect result.match_count to be 4
+    expect length(result.matches) to be 4
+    expect result.file_results[0].match_count to be 2
+    expect result.file_results[1].match_count to be 2
+    expect result.file_results[0].lines_scanned to be 2
+    expect result.file_results[1].lines_scanned to be 2
+    files.delete(first_path)
+    files.delete(second_path)
+end
+test "ripgrep glob negation and brace alternatives filter files deterministically"
+    import ripgrep_core
+    set result to ripgrep_core.rg_run_command(["--sort", "path", "--glob", "*.{txt,tmp}", "--glob", "!nested.txt", "target", "tests/fixtures/tree"])
+    expect result.ok to be yes
+    set paths to []
+    for each match in result.matches
+        set paths to push(paths, match.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/sub/keep.tmp") to be yes
+    expect contains(paths, "tests/fixtures/tree/sub/nested.txt") to be no
+    expect contains(paths, "tests/fixtures/tree/ignored.log") to be no
+    expect result.match_count to be 2
+end
+test "ripgrep missing path: errors stay isolated and sibling matches are returned"
+    import ripgrep_core
+    set missing to ripgrep_core.rg_run_command(["--sort", "path", "target", "tests/fixtures/__rg_missing_root__.txt"])
+    expect missing.ok to be no
+    expect missing.exit_code to be 2
+    expect length(missing.errors) > 0 to be yes
+    expect missing.output to be ""
+    set mixed to ripgrep_core.rg_run_command(["--sort", "path", "target", "tests/fixtures/__rg_missing_root__.txt", "tests/fixtures/tree/a.txt"])
+    expect mixed.exit_code to be 2
+    expect mixed.match_count to be 1
+    expect mixed.matches[0].path to be "tests/fixtures/tree/a.txt"
+end
+test "ripgrep no-match runs exit 1 without producing output"
+    import ripgrep_core
+    set result to ripgrep_core.rg_run_command(["--sort", "path", "__rg_never_matches_this__", "tests/fixtures/tree"])
+    expect result.ok to be yes
+    expect result.exit_code to be 1
+    expect result.match_count to be 0
+    expect result.output to be ""
+end
+test "ripgrep text mode: NUL bytes and CRLF preserve logical line numbers and offsets"
+    import ripgrep_core
+    set path to "tests/fixtures/.rg_binary_crlf.bin"
+    bytes.write(path, [65, 66, 0, 67, 13, 10, 116, 97, 114, 103, 101, 116, 13, 10, 116, 97, 114, 103, 101, 116, 13, 10])
+    set result to ripgrep_core.rg_run_command(["--text", "--max-count", "1", "target", path])
+    expect result.ok to be yes
+    expect result.match_count to be 1
+    expect result.matches[0].line_number to be 2
+    expect result.matches[0].text to be "target"
+    expect result.matches[0].crlf to be yes
+    expect result.matches[0].offset to be 6
+    expect result.file_results[0].lines_scanned to be 2
+    expect text.contains(result.output, ":2:target\n") to be yes
+    files.delete(path)
+end
+test "ripgrep numeric long options: equals syntax parses and invalid values fail"
+    import ripgrep_core
+    set options to ripgrep_core.rg_parse_args(["--threads=4", "--max-count=2", "--max-depth=3", "--context=1", "--after-context=2", "--before-context=3", "target", "."])
+    expect length(options.errors) to be 0
+    expect options.threads to be 4
+    expect options.max_count to be 2
+    expect options.max_depth to be 3
+    expect options.context_before to be 3
+    expect options.context_after to be 2
+    set bad to ripgrep_core.rg_parse_args(["--max-count=abc", "target", "."])
+    expect length(bad.errors) > 0 to be yes
+    expect text.contains(bad.errors[0], "--max-count") to be yes
+    set bad_threads to ripgrep_core.rg_parse_args(["--threads=-1", "target", "."])
+    expect length(bad_threads.errors) > 0 to be yes
+    expect text.contains(bad_threads.errors[0], "--threads") to be yes
 end

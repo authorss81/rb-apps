@@ -171,6 +171,16 @@ module RipgrepCore
         give back rg_append_ignore_rules__result
     end
 
+    to rg_join_prefix_segments(segments, count)
+        set rg_join_prefix_segments__parts to []
+        set rg_join_prefix_segments__index to 0
+        while rg_join_prefix_segments__index < count
+            set rg_join_prefix_segments__parts to push(rg_join_prefix_segments__parts, segments[rg_join_prefix_segments__index])
+            set rg_join_prefix_segments__index to rg_join_prefix_segments__index + 1
+        end
+        give back text.join(rg_join_prefix_segments__parts, "/")
+    end
+
     // ---- Glob and gitignore matching ------------------------------------
 
     to rg_brace_end(pattern, start)
@@ -456,7 +466,7 @@ module RipgrepCore
             if rule.dir_only is yes then
                 set rg_ignore_rule_matches__index to 1
                 while rg_ignore_rule_matches__index < length(rg_ignore_rule_matches__segments)
-                    set rg_ignore_rule_matches__prefix to text.join(text.slice(rg_ignore_rule_matches__segments, 0, rg_ignore_rule_matches__index), "/")
+                    set rg_ignore_rule_matches__prefix to rg_join_prefix_segments(rg_ignore_rule_matches__segments, rg_ignore_rule_matches__index)
                     if rg_glob_match_matcher(rule.matcher, rg_ignore_rule_matches__prefix) then
                         give back yes
                     end
@@ -724,18 +734,29 @@ module RipgrepCore
             end
             if rg_scan_content__is_match is yes then
                 if rg_scan_content__want_without is no then
-                    if rg_scan_content__max is nothing or rg_scan_content__match_count < rg_scan_content__max then
+                    set rg_scan_content__within to no
+                    if rg_scan_content__max is nothing then
+                        set rg_scan_content__within to yes
+                    else if rg_scan_content__match_count < rg_scan_content__max then
+                        set rg_scan_content__within to yes
+                    end
+                    if rg_scan_content__within is yes then
                         set rg_scan_content__matches to push(rg_scan_content__matches, {kind: "match", path: file_path, line_number: rg_scan_content__line.line_number, column: rg_line_match_start(rg_scan_content__line.text, matcher) + 1, text: rg_scan_content__line.text, offset: rg_scan_content__line.offset, is_match: yes, crlf: rg_scan_content__line.crlf})
                         set rg_scan_content__match_count to rg_scan_content__match_count + 1
                     else
                         set rg_scan_content__truncated to yes
                     end
+                else
+                    set rg_scan_content__match_count to rg_scan_content__match_count + 1
                 end
                 if rg_scan_content__want_files is yes or rg_scan_content__want_without is yes then
                     set rg_scan_content__index to length(rg_scan_content__lines)
+                    set rg_scan_content__scanned to 1
                 end
-                if rg_scan_content__max is not nothing and rg_scan_content__match_count >= rg_scan_content__max then
-                    set rg_scan_content__index to length(rg_scan_content__lines)
+                if rg_scan_content__max is not nothing then
+                    if rg_scan_content__match_count >= rg_scan_content__max then
+                        set rg_scan_content__index to length(rg_scan_content__lines)
+                    end
                 end
             end
             set rg_scan_content__index to rg_scan_content__index + 1
@@ -750,7 +771,18 @@ module RipgrepCore
         catch rg_scan_file__problem
             set rg_scan_file__message to to_text(rg_scan_file__problem)
             set rg_scan_file__lower to text.lowercase(rg_scan_file__message)
+            set rg_scan_file__decode to no
             if text.contains(rg_scan_file__lower, "utf-8") is yes or text.contains(rg_scan_file__lower, "utf8") is yes then
+                set rg_scan_file__decode to yes
+            end
+            if files.exists(file_path) is yes and files.exists(file_path + "/") is no then
+                set rg_scan_file__decode to yes
+            end
+            if rg_scan_file__decode is yes then
+                set rg_scan_file__mode to rg_option(options, "binary_mode", "skip")
+                if rg_scan_file__mode is "text" then
+                    give back {ok: no, path: file_path, matches: [], lines: [], binary: yes, invalid_utf8: yes, skipped: no, match_count: 0, lines_scanned: 0, truncated: no, decode_error: "invalid UTF-8 content: " + rg_scan_file__message, binary_reason: "invalid UTF-8", size: 0}
+                end
                 give back {ok: no, path: file_path, matches: [], lines: [], binary: yes, invalid_utf8: yes, skipped: yes, match_count: 0, lines_scanned: 0, truncated: no, decode_error: rg_scan_file__message, binary_reason: "invalid UTF-8", size: 0}
             end
             if text.contains(rg_scan_file__lower, "is a directory") is yes then
@@ -914,8 +946,10 @@ module RipgrepCore
                                 if rg_collect_files__is_dir is yes then
                                     set rg_collect_files__max_depth to rg_option(options, "max_depth", nothing)
                                     set rg_collect_files__descend to yes
-                                    if rg_collect_files__max_depth is not nothing and rg_collect_files__frame.depth >= rg_collect_files__max_depth then
-                                        set rg_collect_files__descend to no
+                                    if rg_collect_files__max_depth is not nothing then
+                                        if rg_collect_files__frame.depth >= rg_collect_files__max_depth then
+                                            set rg_collect_files__descend to no
+                                        end
                                     end
                                     if rg_collect_files__frame.depth >= RG_MAX_WALK_DEPTH then
                                         set rg_collect_files__errors to push(rg_collect_files__errors, {path: rg_collect_files__child, message: "maximum walk depth reached"})
@@ -970,7 +1004,9 @@ module RipgrepCore
 
     to rg_worker_batches(items, size)
         set rg_worker_batches__size to size
-        if is_number(rg_worker_batches__size) is no or rg_worker_batches__size < 1 then
+        if is_number(rg_worker_batches__size) is no then
+            set rg_worker_batches__size to 1
+        else if rg_worker_batches__size < 1 then
             set rg_worker_batches__size to 1
         end
         set rg_worker_batches__result to []
@@ -1292,6 +1328,29 @@ module RipgrepCore
         give back {options: options, index: index, consumed: yes}
     end
 
+    to rg_apply_uint_text(options, value, flag, field_name)
+        set rg_apply_uint_text__number to rg_parse_uint(value)
+        if rg_apply_uint_text__number is nothing then
+            set options.errors to push(options.errors, "invalid value for " + flag + ": " + rg_text(value))
+            give back options
+        end
+        if field_name is "context_before" then
+            set options.context_before to rg_apply_uint_text__number
+        else if field_name is "context_after" then
+            set options.context_after to rg_apply_uint_text__number
+        else if field_name is "context_both" then
+            set options.context_before to rg_apply_uint_text__number
+            set options.context_after to rg_apply_uint_text__number
+        else if field_name is "max_count" then
+            set options.max_count to rg_apply_uint_text__number
+        else if field_name is "threads" then
+            set options.threads to rg_apply_uint_text__number
+        else if field_name is "max_depth" then
+            set options.max_depth to rg_apply_uint_text__number
+        end
+        give back options
+    end
+
     to rg_parse_args(arguments)
         set rg_parse_args__options to rg_default_options()
         set rg_parse_args__positionals to []
@@ -1370,7 +1429,7 @@ module RipgrepCore
                     set rg_parse_args__index to rg_parse_args__index + 1
                 end
             else if text.starts_with(rg_parse_args__argument, "--threads=") then
-                set rg_parse_args__options.threads to rg_parse_uint(text.slice(rg_parse_args__argument, 10, length(rg_parse_args__argument) - 10))
+                set rg_parse_args__options to rg_apply_uint_text(rg_parse_args__options, text.slice(rg_parse_args__argument, 10, length(rg_parse_args__argument) - 10), "--threads", "threads")
             else if rg_parse_args__argument is "--max-count" or rg_parse_args__argument is "-m" then
                 set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "max_count")
                 set rg_parse_args__options to rg_parse_args__applied.options
@@ -1378,7 +1437,7 @@ module RipgrepCore
                     set rg_parse_args__index to rg_parse_args__index + 1
                 end
             else if text.starts_with(rg_parse_args__argument, "--max-count=") then
-                set rg_parse_args__options.max_count to rg_parse_uint(text.slice(rg_parse_args__argument, 12, length(rg_parse_args__argument) - 12))
+                set rg_parse_args__options to rg_apply_uint_text(rg_parse_args__options, text.slice(rg_parse_args__argument, 12, length(rg_parse_args__argument) - 12), "--max-count", "max_count")
             else if rg_parse_args__argument is "--max-depth" then
                 set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "max_depth")
                 set rg_parse_args__options to rg_parse_args__applied.options
@@ -1386,13 +1445,19 @@ module RipgrepCore
                     set rg_parse_args__index to rg_parse_args__index + 1
                 end
             else if text.starts_with(rg_parse_args__argument, "--max-depth=") then
-                set rg_parse_args__options.max_depth to rg_parse_uint(text.slice(rg_parse_args__argument, 12, length(rg_parse_args__argument) - 12))
+                set rg_parse_args__options to rg_apply_uint_text(rg_parse_args__options, text.slice(rg_parse_args__argument, 12, length(rg_parse_args__argument) - 12), "--max-depth", "max_depth")
             else if rg_parse_args__argument is "--context" or rg_parse_args__argument is "-C" then
                 set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "context_both")
                 set rg_parse_args__options to rg_parse_args__applied.options
                 if rg_parse_args__applied.consumed is yes then
                     set rg_parse_args__index to rg_parse_args__index + 1
                 end
+            else if text.starts_with(rg_parse_args__argument, "--context=") then
+                set rg_parse_args__options to rg_apply_uint_text(rg_parse_args__options, text.slice(rg_parse_args__argument, 10, length(rg_parse_args__argument) - 10), "--context", "context_both")
+            else if text.starts_with(rg_parse_args__argument, "--after-context=") then
+                set rg_parse_args__options to rg_apply_uint_text(rg_parse_args__options, text.slice(rg_parse_args__argument, 16, length(rg_parse_args__argument) - 16), "--after-context", "context_after")
+            else if text.starts_with(rg_parse_args__argument, "--before-context=") then
+                set rg_parse_args__options to rg_apply_uint_text(rg_parse_args__options, text.slice(rg_parse_args__argument, 17, length(rg_parse_args__argument) - 17), "--before-context", "context_before")
             else if rg_parse_args__argument is "--after-context" or rg_parse_args__argument is "-A" then
                 set rg_parse_args__applied to rg_apply_uint_option(rg_parse_args__options, arguments, rg_parse_args__index, rg_parse_args__argument, "context_after")
                 set rg_parse_args__options to rg_parse_args__applied.options
