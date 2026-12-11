@@ -1,0 +1,368 @@
+// app-dust Slice 1: interactive tree, apparent/allocated sizes, hard links,
+// sparse files, permission errors, mount boundaries and streaming events.
+test "dust slice1: advanced CLI options are parsed"
+    import dust_core
+    set options to dust_core.parse_args(["--allocated", "--hard-links=unique", "--one-file-system", "--concurrency", "3", "--stream-batch=16", "--tui", "tests/fixtures/tree"])
+    expect options.size_mode to be "allocated"
+    expect options.hard_links to be "unique"
+    expect options.one_file_system to be yes
+    expect options.concurrency to be 3
+    expect options.stream_batch to be 16
+    expect options.tui to be yes
+    expect options.targets to be ["tests/fixtures/tree"]
+    expect options.errors to be []
+    set apparent to dust_core.parse_args(["--apparent", "--hard-links", "count", "--size-mode=apparent"])
+    expect apparent.size_mode to be "apparent"
+    expect apparent.hard_links to be "count"
+end
+test "dust slice1: advanced CLI options reject bad values"
+    import dust_core
+    set options to dust_core.parse_args(["--size-mode=bogus", "--hard-links=bogus", "--concurrency=0", "--stream-batch=0"])
+    expect length(options.errors) to be 4
+    expect options.size_mode to be "apparent"
+    expect options.hard_links to be "count"
+    expect options.concurrency to be 4
+    expect options.stream_batch to be 128
+    set missing to dust_core.parse_args(["--size-mode", "--hard-links"])
+    expect length(missing.errors) to be 2
+end
+test "dust slice1: worker_count is bounded"
+    import dust_core
+    expect dust_core.worker_count({concurrency: 0}) to be 1
+    expect dust_core.worker_count({concurrency: 3}) to be 3
+    expect dust_core.worker_count({concurrency: 1000}) to be 32
+    expect dust_core.worker_count({}) to be 1
+end
+test "dust slice1: mount tables decode escaped paths"
+    import dust_core
+    set mounts to dust_core.mount_points_from_text("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/data\\040disk ext4 rw 0 0\n")
+    expect contains(mounts, "/") to be yes
+    expect contains(mounts, path.resolve("/mnt/data disk")) to be yes
+end
+test "dust slice1: allocated mode uses metadata blocks and sparse sizes"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/a.txt") then
+            give back {exists: yes, is_file: yes, size: 1048576, blocks: 8, block_size: 512, sparse: yes, inode: 11, device: 7}
+        end
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set apparent to dust_core.build_tree("tests/fixtures/tree/a.txt", options)
+    expect apparent.apparent_size to be 1048576
+    expect apparent.allocated_size to be 4096
+    expect apparent.size to be 1048576
+    expect apparent.sparse to be yes
+    set options.size_mode to "allocated"
+    set allocated to dust_core.build_tree("tests/fixtures/tree/a.txt", options)
+    expect allocated.size to be 4096
+    expect allocated.apparent_size to be 1048576
+    expect allocated.allocated_size to be 4096
+end
+test "dust slice1: sparse metadata with no blocks reports zero allocated"
+    import dust_core
+    set probe to to (candidate)
+        give back {exists: yes, is_file: yes, size: 999999, allocated: 0, sparse: yes, inode: 3, device: 2}
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set options.size_mode to "allocated"
+    set tree to dust_core.build_tree("tests/fixtures/tree/a.txt", options)
+    expect tree.apparent_size to be 999999
+    expect tree.allocated_size to be 0
+    expect tree.size to be 0
+    expect tree.sparse to be yes
+end
+test "dust slice1: hard links count once under the unique policy"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/a.txt") or text.ends_with(candidate, "/b.txt") then
+            give back {exists: yes, is_file: yes, size: 4096, inode: 42, device: 9}
+        end
+        give back nothing
+    end
+    set counted to dust_core.default_options()
+    set counted.metadata to probe
+    set counted_tree to dust_core.build_tree("tests/fixtures/tree", counted)
+    expect counted_tree.apparent_size to be 8214
+    expect counted_tree.files to be 6
+    set unique to dust_core.default_options()
+    set unique.metadata to probe
+    set unique.hard_links to "unique"
+    set unique_tree to dust_core.build_tree("tests/fixtures/tree", unique)
+    expect unique_tree.apparent_size to be 4118
+    expect unique_tree.files to be 5
+    set duplicates to []
+    for each child in unique_tree.children
+        if child.duplicate is yes then
+            set duplicates to push(duplicates, child.name)
+        end
+    end
+    expect length(duplicates) to be 1
+    expect duplicates[0] to be "b.txt"
+end
+test "dust slice1: hard links without identity are not merged"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/a.txt") or text.ends_with(candidate, "/b.txt") then
+            give back {exists: yes, is_file: yes, size: 10}
+        end
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set options.hard_links to "unique"
+    set tree to dust_core.build_tree("tests/fixtures/tree", options)
+    expect tree.apparent_size to be 42
+    expect tree.files to be 6
+end
+test "dust slice1: permission-denied directories become explicit error nodes"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/dir1") then
+            give back {exists: yes, is_dir: yes, readable: no, error: "permission denied opening dir1"}
+        end
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set tree to dust_core.build_tree("tests/fixtures/tree", options)
+    expect tree.apparent_size to be 9
+    expect tree.files to be 3
+    expect length(tree.errors) to be 1
+    set denied to nothing
+    for each child in tree.children
+        if child.name is "dir1" then
+            set denied to child
+        end
+    end
+    expect denied is not nothing to be yes
+    expect denied.is_dir to be yes
+    expect denied.error_node to be yes
+    expect denied.truncated to be yes
+    expect length(denied.errors) to be 1
+    expect contains(denied.errors[0].message, "permission denied") to be yes
+    expect contains(text.join(text.split(dust_core.render_tree(tree, options), "\n"), " "), "dir1") to be yes
+end
+test "dust slice1: permission text classification is case-insensitive"
+    import dust_core
+    expect dust_core.is_permission_text("Permission denied") to be yes
+    expect dust_core.is_permission_text("EACCES") to be yes
+    expect dust_core.is_permission_text("operation not permitted") to be yes
+    expect dust_core.is_permission_text("no such file") to be no
+    expect dust_core.is_permission_text(nothing) to be no
+end
+test "dust slice1: one-file-system stops at a different device"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/dir1") then
+            give back {exists: yes, is_dir: yes, device: 2}
+        end
+        if text.ends_with(candidate, "/tree") then
+            give back {exists: yes, is_dir: yes, device: 1}
+        end
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set options.one_file_system to yes
+    set tree to dust_core.build_tree("tests/fixtures/tree", options)
+    expect tree.apparent_size to be 9
+    expect length(tree.errors) to be 1
+    set boundary to nothing
+    for each child in tree.children
+        if child.name is "dir1" then
+            set boundary to child
+        end
+    end
+    expect boundary is not nothing to be yes
+    expect boundary.mount_boundary to be yes
+    expect boundary.truncated to be yes
+    expect boundary.children to be []
+    expect contains(boundary.errors[0].message, "mount point boundary") to be yes
+end
+test "dust slice1: mount-table boundaries match resolved paths"
+    import dust_core
+    set options to dust_core.default_options()
+    set options.one_file_system to yes
+    set options.mount_table to [path.resolve("tests/fixtures/tree/dir1")]
+    set tree to dust_core.build_tree("tests/fixtures/tree", options)
+    expect tree.apparent_size to be 9
+    set boundary to nothing
+    for each child in tree.children
+        if child.name is "dir1" then
+            set boundary to child
+        end
+    end
+    expect boundary.mount_boundary to be yes
+    expect boundary.children to be []
+end
+test "dust slice1: streaming events cover every node in completion order"
+    import dust_core
+    set events to []
+    set sink to to (event)
+        set events to push(events, event)
+    end
+    set tree to dust_core.scan_tree("tests/fixtures/tree", dust_core.default_options(), sink)
+    expect tree.name to be "tree"
+    expect length(events) to be 10
+    expect events[0].event to be "node"
+    expect events[length(events) - 1].node.name to be "tree"
+    expect events[length(events) - 1].done to be yes
+    expect events[length(events) - 1].visited to be 10
+end
+test "dust slice1: streaming can be disabled without changing the tree"
+    import dust_core
+    set events to []
+    set sink to to (event)
+        set events to push(events, event)
+    end
+    set options to dust_core.default_options()
+    set options.stream to no
+    set tree to dust_core.scan_tree("tests/fixtures/tree", options, sink)
+    expect length(events) to be 0
+    expect tree.apparent_size to be 31
+    expect tree.name to be "tree"
+    set parsed to dust_core.parse_args(["--no-stream"])
+    expect parsed.stream to be no
+    set parsed to dust_core.parse_args(["--stream"])
+    expect parsed.stream to be yes
+end
+test "dust slice1: analyze_stream preserves apparent and allocated totals"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/a.txt") then
+            give back {exists: yes, is_file: yes, size: 600, allocated: 300, inode: 1, device: 1}
+        end
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set options.size_mode to "allocated"
+    set result to dust_core.analyze_stream(["tests/fixtures/tree"], options, nothing)
+    expect result.total to be 325
+    expect result.apparent_total to be 625
+    expect result.allocated_total to be 325
+end
+test "dust slice1: TUI navigation does not rescan unchanged subtrees"
+    import dust_core
+    set calls to {count: 0}
+    set probe to to (candidate)
+        set calls.count to calls.count + 1
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set state to dust_core.tui_open(["tests/fixtures/tree"], options)
+    set scanned to calls.count
+    expect scanned > 0 to be yes
+    expect length(state.rows) > 1 to be yes
+    set collapsed to dust_core.tui_apply_key(state, "c")
+    expect length(collapsed.rows) to be 1
+    expect calls.count to be scanned
+    set expanded to dust_core.tui_apply_key(collapsed, "enter")
+    expect length(expanded.rows) > 1 to be yes
+    expect calls.count to be scanned
+    set moved to dust_core.tui_apply_key(expanded, "j")
+    expect moved.selected to be 1
+    set selected to dust_core.tui_selected_row(moved)
+    expect selected is not nothing to be yes
+    set expanded_selected to dust_core.tui_apply_key(moved, "enter")
+    expect calls.count to be scanned
+    set scanned_again to dust_core.tui_apply_key(expanded_selected, "r")
+    expect calls.count > scanned to be yes
+    expect scanned_again.message to be "rescanned"
+end
+test "dust slice1: TUI keys move, collapse to parent and sort in memory"
+    import dust_core
+    set options to dust_core.default_options()
+    set state to dust_core.tui_open(["tests/fixtures/tree"], options)
+    set state to dust_core.tui_apply_key(state, "end")
+    expect state.selected to be length(state.rows) - 1
+    set state to dust_core.tui_apply_key(state, "home")
+    expect state.selected to be 0
+    set state to dust_core.tui_apply_key(state, "down")
+    expect state.selected to be 1
+    set state to dust_core.tui_apply_key(state, "left")
+    expect state.selected to be 1
+    expect length(state.rows) to be 6
+    set state to dust_core.tui_apply_key(state, "a")
+    expect length(state.expanded) > 1 to be yes
+    set state to dust_core.tui_apply_key(state, "s")
+    expect state.options.sort_field to be "files"
+    set state to dust_core.tui_apply_key(state, "s")
+    expect state.options.sort_field to be "name"
+    set state to dust_core.tui_apply_key(state, "s")
+    expect state.options.sort_field to be "size"
+    set state to dust_core.tui_apply_key(state, "?")
+    expect contains(state.message, "j/k move") to be yes
+    set state to dust_core.tui_apply_key(state, "z")
+    expect contains(state.message, "unknown key") to be yes
+    set state to dust_core.tui_apply_key(state, "q")
+    expect state.running to be no
+end
+test "dust slice1: TUI render marks expansion state and errors"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/dir1") then
+            give back {exists: yes, is_dir: yes, readable: no, error: "permission denied"}
+        end
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set state to dust_core.tui_open(["tests/fixtures/tree"], options)
+    set screen to dust_core.tui_render(state)
+    expect contains(screen, "[-]") to be yes
+    expect contains(screen, "dir1/") to be yes
+    expect contains(screen, "permission denied") to be yes
+    expect contains(screen, "q quit") to be yes
+end
+test "dust slice1: JSON exposes apparent, allocated and policy fields"
+    import dust_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/a.txt") then
+            give back {exists: yes, is_file: yes, size: 2048, allocated: 1024, inode: 4, device: 2}
+        end
+        give back nothing
+    end
+    set options to dust_core.default_options()
+    set options.metadata to probe
+    set options.size_mode to "allocated"
+    set options.hard_links to "unique"
+    set result to dust_core.analyze(["tests/fixtures/tree"], options)
+    set parsed to json.parse(json.stringify(dust_core.report_to_json(result, options)))
+    expect parsed.size_mode to be "allocated"
+    expect parsed.hard_links to be "unique"
+    expect parsed.apparent_total to be 2073
+    expect parsed.allocated_total to be 1049
+    expect parsed.targets[0].apparent_size to be 2073
+    expect parsed.targets[0].allocated_size to be 1049
+    set json_a to nothing
+    for each child in parsed.targets[0].children
+        if child.name is "a.txt" then
+            set json_a to child
+        end
+    end
+    expect json_a.apparent_size to be 2048
+end
+test "dust slice1: non-interactive allocated output remains deterministic"
+    import dust_core
+    set apparent to dust_core.run_command(["--depth=1", "tests/fixtures/tree"])
+    set allocated to dust_core.run_command(["--allocated", "--depth=1", "tests/fixtures/tree"])
+    expect apparent.ok to be yes
+    expect allocated.ok to be yes
+    expect contains(allocated.output, "tree/") to be yes
+    expect contains(allocated.output, "31 B") to be yes
+    expect allocated.options.size_mode to be "allocated"
+end
+test "dust slice1: help documents the new interaction and size options"
+    import dust_core
+    set help to dust_core.help_text(0)
+    expect contains(help, "--allocated") to be yes
+    expect contains(help, "--hard-links") to be yes
+    expect contains(help, "--one-file-system") to be yes
+    expect contains(help, "--tui") to be yes
+    expect contains(help, "TUI keys") to be yes
+end

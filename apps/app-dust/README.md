@@ -12,6 +12,14 @@ sorted by size by default, so the largest consumers appear first.
 ## Features
 
 - Recursive directory walk with aggregated file, directory, and byte totals.
+- Interactive tree browser (`--tui`) that expands, collapses, moves, sorts,
+  and rescans without re-reading unchanged subtrees during navigation.
+- Apparent (logical) or allocated (on-disk) sizes through `--apparent`,
+  `--allocated`, and `--size-mode`.
+- Hard-link policies `--hard-links count` and `--hard-links unique`.
+- Sparse-file, permission-error, and mount-boundary annotations.
+- `--one-file-system` traversal guards with optional `--mount-table`.
+- Streaming node events for partial results and bounded concurrency.
 - Tree view with ASCII branch connectors and a depth limit.
 - Proportional size bars relative to each root's total.
 - Human-readable binary sizes from bytes through exabytes.
@@ -25,12 +33,13 @@ sorted by size by default, so the largest consumers appear first.
 From `apps/app-dust`:
 
 ```sh
-rb run src/app-dust.rb
-rb run src/app-dust.rb tests/fixtures/tree
-rb run src/app-dust.rb --depth=2 src tests
-rb run src/app-dust.rb --hidden --sort=name tests/fixtures/tree
-rb run src/app-dust.rb --exclude=node_modules,dist .
-rb run src/app-dust.rb --json --depth=1 .
+rb run src/app-dust.rbl
+rb run src/app-dust.rbl --tui tests/fixtures/tree
+rb run src/app-dust.rbl --depth=2 src tests
+rb run src/app-dust.rbl --allocated --hard-links=unique .
+rb run src/app-dust.rbl --hidden --sort=name tests/fixtures/tree
+rb run src/app-dust.rbl --exclude=node_modules,dist .
+rb run src/app-dust.rbl --json --depth=1 .
 ```
 
 Run from the application directory, or use the full path to the entry file.
@@ -53,8 +62,24 @@ starts with `-`.
 | `--bar-width N` | Size bar width in characters. `0` hides the bar. Default `10`. |
 | `--no-bars` | Hide size bars. |
 | `--json` | Print the report as JSON instead of a text tree. |
+| `--tui` | Open the interactive tree browser. |
+| `--apparent` | Report apparent (logical) sizes. Default. |
+| `--allocated` | Report allocated (on-disk) sizes when metadata provides them. |
+| `--size-mode MODE` | Select `apparent` or `allocated`. |
+| `--hard-links POLICY` | Count every path (`count`) or unique inode/device pairs (`unique`). |
+| `--one-file-system` | Do not descend across mount-point boundaries. |
+| `--mount-table FILE` | Mount table text or a file path used for mount boundaries. |
+| `-j, --concurrency N` | Bounded traversal worker count, clamped to 1-32. |
+| `--stream-batch N` | Partial-result event batch size. |
+| `--stream`, `--no-stream` | Enable or suppress streaming node events. |
 | `-h, --help` | Show help text. |
 | `-V, --version` | Show the version. |
+
+`--tui` starts a line-oriented interactive browser. Use `j`/`k` or the arrow
+keys to move, `enter`/`space`/`right` to expand, `left` to collapse, `a`/`c`
+to expand or collapse all, `s` to cycle sorting, `r` to rescan, and `q` to
+quit. Navigation, expansion, collapse, and sorting reuse the current tree; only
+`r` rescans.
 
 Depth counts levels below the root. With `--depth=1` the root and its direct
 children are shown; with `--depth=2` grandchildren are shown as well. A depth
@@ -84,7 +109,10 @@ file as UTF-8 text and counts `bytes.from_text(text)`, which is exact for valid
 UTF-8 files and empty files. Binary or invalid-UTF-8 files cannot be sized
 through the current API; they are counted as zero bytes and reported as an
 error. Directory metadata is not counted because no `stat` API is available.
-These limitations are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+Allocated sizes, sparse detection, inode/device hard-link identity, permission
+metadata, and mount devices require an embedder-provided `metadata` callback.
+The standalone CLI keeps apparent-size behavior and documents the missing
+stat/lstat surface in `docs/ledger/app-dust.md`.
 
 Symlinks are followed by the filesystem helpers. Because Redblue exposes no
 `lstat`, `readlink`, or `realpath`, app-dust cannot distinguish a symlink from
@@ -109,5 +137,9 @@ rb format --check src/modules/dust_core.rb
 
 The tests use the deterministic fixture trees under `tests/fixtures/` and the
 deep `fixtures-deep/` chain that exercises the walk-depth cap; they also
-exercise the pure parsing, size-formatting, bar, sorting, rendering, and JSON
-helpers directly.
+exercise the pure parsing, size-formatting, bar, sorting, rendering, JSON,
+allocated-size, hard-link, sparse, permission-error, mount-boundary, streaming,
+and TUI navigation helpers directly with injected metadata.
+
+Both `src/app-dust.rbl` (canonical) and `src/app-dust.rb` (legacy) are supported
+entry points and delegate to the same `src/modules/dust_core.rb` module.
