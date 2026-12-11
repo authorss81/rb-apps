@@ -1,0 +1,108 @@
+test "multi-select accept emits newline-joined selections and match status"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["alpha", "beta", "gamma"], {multi: yes, print_query: no}, [])
+    set state to app_fzf_core.fz_apply_key(state, "tab")
+    set state to app_fzf_core.fz_apply_key(state, "down")
+    set state to app_fzf_core.fz_apply_key(state, "tab")
+    set state to app_fzf_core.fz_apply_key(state, "enter")
+    expect state.accepted to be yes
+    expect state.output to be "alpha\nbeta"
+    set result to app_fzf_core.fz_attach_exit_status({ok: yes, output: state.output, message: "", accepted: state.accepted, count: 2})
+    expect result.status to be "match"
+    expect result.exit_code to be 0
+end
+
+test "filter mode emits selected lines to stdout semantics with exit status"
+    import app_fzf_core
+    set path to "tests/_acc_fzf_lines.txt"
+    files.write(path, "alpha\nbeta\ngamma\ndelta\n")
+    set result to app_fzf_core.fz_run(["--filter", "a", "--input", path])
+    expect result.ok to be yes
+    expect result.exit_code to be 0
+    expect result.status to be "match"
+    expect result.output to be "alpha\nbeta\ngamma\ndelta"
+    set miss to app_fzf_core.fz_run(["--filter", "zzz", "--input", path])
+    expect miss.ok to be yes
+    expect miss.exit_code to be 1
+    expect miss.status to be "no-match"
+    expect miss.output to be ""
+    files.delete(path)
+end
+
+test "preview updates on cursor move and cleanup runs on quit"
+    import app_fzf_core
+    set path to "tests/_acc_fzf_preview.txt"
+    files.write(path, "one\ntwo\nthree\n")
+    set state to app_fzf_core.fz_initial_state([path + ":1", path + ":3"], {preview: yes, preview_lines: 2, preview_width: 30, preview_offset: 0, preview_numbers: yes}, [])
+    set state to app_fzf_core.fz_preview_begin(state)
+    expect state.preview_cleanup_pending to be yes
+    set p1 to app_fzf_core.fz_render_preview(app_fzf_core.fz_current_item(state), state.options)
+    expect text.contains(p1, "one") to be yes
+    set state to app_fzf_core.fz_apply_key(state, "down")
+    set p2 to app_fzf_core.fz_render_preview(app_fzf_core.fz_current_item(state), state.options)
+    expect text.contains(p2, "three") to be yes
+    expect text.contains(p2, "one") to be no
+    set cleaned to app_fzf_core.fz_preview_cleanup(state)
+    expect cleaned.ok to be yes
+    expect cleaned.cleaned to be yes
+    expect cleaned.killed to be 1
+    expect cleaned.state.preview_cleanup_pending to be no
+    set state2 to app_fzf_core.fz_initial_state([path], {preview: yes}, [])
+    set state2 to app_fzf_core.fz_apply_key(state2, "q")
+    expect state2.running to be no
+    files.delete(path)
+end
+
+test "100k input lazy initial state materializes small window and filter works"
+    import app_fzf_core
+    set chunk to ""
+    set i to 0
+    while i < 1000
+        set chunk to chunk + "src/file_" + to_text(i) + ".rb\n"
+        set i to i + 1
+    end
+    set text100 to ""
+    set j to 0
+    while j < 100
+        set text100 to text100 + chunk
+        set j to j + 1
+    end
+    set path to "tests/_acc_fzf_100k.txt"
+    files.write(path, text100)
+    set candidates to app_fzf_core.fz_read_lines(path)
+    expect length(candidates) to be 100000
+    set state to app_fzf_core.fz_initial_state(candidates, {preview: yes, width: 100, height: 24, multi: yes}, [])
+    expect state.lazy to be yes
+    expect app_fzf_core.fz_matched_count(state) to be 100000
+    expect length(state.filtered) < 200 to be yes
+    set moved to app_fzf_core.fz_move_cursor(state, 50)
+    expect moved.cursor to be 50
+    expect app_fzf_core.fz_current_item(moved) to be "src/file_50.rb"
+    set filtered to app_fzf_core.fz_run(["--filter", "file_999", "--input", path])
+    expect filtered.ok to be yes
+    expect filtered.exit_code to be 0
+    expect filtered.count > 0 to be yes
+    expect text.contains(filtered.output, "file_999.rb") to be yes
+    files.delete(path)
+end
+
+test "deterministic ranked results for fixed corpus and query set"
+    import app_fzf_core
+    set corpus to ["src/app_test.rb", "src/app.rb", "docs/app.md", "lib/appliance.rb", "app.rb"]
+    set queries to ["app", "src app", "^app", "app !test"]
+    set first to []
+    for each q in queries
+        set out to app_fzf_core.fz_filter_with_options(corpus, q, {})
+        set names to map(out, to(r) give back r.item end)
+        set first to push(first, names)
+    end
+    set second to []
+    for each q in queries
+        set out to app_fzf_core.fz_filter_with_options(corpus, q, {})
+        set names to map(out, to(r) give back r.item end)
+        set second to push(second, names)
+    end
+    expect second to be first
+    expect first[0][0] to be "app.rb"
+    expect first[3] to be ["app.rb", "src/app.rb", "docs/app.md", "lib/appliance.rb"]
+end
