@@ -157,6 +157,46 @@ module Bandwhich
         end
         give back yes
     end
+    to record_field_value(rfv_record, rfv_field)
+        if is_record(rfv_record) is no then
+            give back nothing
+        end
+        for each rfv_key in keys(rfv_record)
+            if rfv_key is rfv_field then
+                give back collections.field(rfv_record, rfv_key)
+            end
+        end
+        give back nothing
+    end
+    to sort_kind(srt_values)
+        set srt_has_number to no
+        for each srt_value in srt_values
+            if srt_value is not nothing then
+                if type_of(srt_value) is "number" then
+                    set srt_has_number to yes
+                end
+            end
+        end
+        if srt_has_number is yes then
+            give back "number"
+        end
+        give back "text"
+    end
+    to sort_value(srt_value, srt_kind)
+        if srt_kind is "number" then
+            if is_number(srt_value) is yes then
+                give back srt_value
+            end
+            give back 0
+        end
+        if srt_value is nothing then
+            give back ""
+        end
+        if is_text(srt_value) is yes then
+            give back srt_value
+        end
+        give back to_text(srt_value)
+    end
     to sort_records(srt_records, srt_field, srt_descending)
         if length(srt_records) is 0 then
             give back []
@@ -174,11 +214,25 @@ module Bandwhich
                 give back srt_records
             end
         end
-        set srt_ordered to sort(srt_records, srt_effective)
-        if srt_descending is yes then
-            give back reverse(srt_ordered)
+        set srt_values to []
+        for each srt_record in srt_records
+            set srt_values to push(srt_values, record_field_value(srt_record, srt_effective))
         end
-        give back srt_ordered
+        set srt_kind to sort_kind(srt_values)
+        set srt_wrapped to []
+        for each srt_record in srt_records
+            set srt_key to sort_value(record_field_value(srt_record, srt_effective), srt_kind)
+            set srt_wrapped to push(srt_wrapped, {sort_key: srt_key, sort_record: srt_record})
+        end
+        set srt_ordered to sort(srt_wrapped, "sort_key")
+        if srt_descending is yes then
+            set srt_ordered to reverse(srt_ordered)
+        end
+        set srt_result to []
+        for each srt_wrapper in srt_ordered
+            set srt_result to push(srt_result, srt_wrapper.sort_record)
+        end
+        give back srt_result
     end
     to hex_group_text(hgt_value)
         set hgt_digits to "0123456789abcdef"
@@ -425,6 +479,9 @@ module Bandwhich
         give back cky_connection.protocol + "|" + cky_connection.local_ip + ":" + to_text(cky_connection.local_port) + "|" + cky_connection.remote_ip + ":" + to_text(cky_connection.remote_port) + "|" + to_text(cky_connection.inode)
     end
     to is_loopback_ip(ili_ip)
+        if is_text(ili_ip) is no then
+            give back no
+        end
         if ili_ip is "::1" then
             give back yes
         end
@@ -437,22 +494,37 @@ module Bandwhich
         give back no
     end
     to is_loopback_connection(ilc_connection)
-        if is_loopback_ip(ilc_connection.local_ip) is yes then
+        set ilc_local to record_field_value(ilc_connection, "local_ip")
+        set ilc_remote to record_field_value(ilc_connection, "remote_ip")
+        if is_loopback_ip(ilc_local) is yes then
             give back yes
         end
-        give back is_loopback_ip(ilc_connection.remote_ip)
+        give back is_loopback_ip(ilc_remote)
     end
     to is_active_connection(iac_connection)
-        if iac_connection.remote_port is 0 then
+        set iac_remote_port to record_field_value(iac_connection, "remote_port")
+        if is_number(iac_remote_port) is no then
+            set iac_remote_port to 0
+        end
+        if iac_remote_port is 0 then
             give back no
         end
-        if iac_connection.state is "0A" then
+        set iac_state to record_field_value(iac_connection, "state")
+        if iac_state is "0A" then
             give back no
         end
         give back yes
     end
     to connection_weight(cwt_connection)
-        set cwt_pending to cwt_connection.tx_queue + cwt_connection.rx_queue
+        set cwt_tx to record_field_value(cwt_connection, "tx_queue")
+        set cwt_rx to record_field_value(cwt_connection, "rx_queue")
+        if is_number(cwt_tx) is no then
+            set cwt_tx to 0
+        end
+        if is_number(cwt_rx) is no then
+            set cwt_rx to 0
+        end
+        set cwt_pending to cwt_tx + cwt_rx
         if cwt_pending < 0 then
             set cwt_pending to 0
         end
@@ -929,6 +1001,9 @@ module Bandwhich
         give back {tab: "processes", selected: 0, offset: 0, page_size: ins_page_size, sort_field: "rx_rate", sort_desc: yes, paused: no, show_help: no, show_all: no, message: "", running: yes, filter: "", host_filter: "", show_history: no, dns_enabled: yes, auto: no}
     end
     to keep_visible(kpv_state, kpv_count)
+        if kpv_state.page_size <= 0 then
+            set kpv_state.page_size to 1
+        end
         if kpv_count <= 0 then
             set kpv_state.selected to 0
             set kpv_state.offset to 0
@@ -1092,7 +1167,7 @@ module Bandwhich
             set apk_state.filter to ""
             set apk_state.host_filter to ""
             set apk_state.message to "Filters cleared"
-        else if apk_command is "" or apk_command is "r" or apk_command is "refresh" then
+        else if apk_command is "" or apk_command is "r" or apk_command is "refresh" or apk_command is "enter" or apk_command is "return" then
             set apk_state.message to "Refreshed"
         else
             set apk_state.message to "Unknown key: " + apk_command
@@ -1279,7 +1354,17 @@ module Bandwhich
     end
     to parse_args(par_arguments)
         set par_options to {once: no, json: no, help: no, interval: 1, page_size: 15, all: no, tab: "processes", filter: "", host_filter: "", hosts_file: "/etc/hosts", sort_field: "", sort_set: no, dns: yes, history_ttl: 30, max_connections: 2048, frames: 0, auto: no, pcap: "", local_ips: [], diagnose: no, dns_step: 8}
-        for each par_argument in par_arguments
+        set par_index to 0
+        while par_index < length(par_arguments)
+            set par_argument to par_arguments[par_index]
+            set par_next to nothing
+            set par_has_value to no
+            if par_index + 1 < length(par_arguments) then
+                set par_next to par_arguments[par_index + 1]
+                if text.starts_with(par_next, "--") is no then
+                    set par_has_value to yes
+                end
+            end
             if par_argument is "--once" or par_argument is "-1" then
                 set par_options.once to yes
             else if par_argument is "--json" then
@@ -1302,6 +1387,17 @@ module Bandwhich
                 set par_options.tab to "connections"
             else if par_argument is "--processes" then
                 set par_options.tab to "processes"
+            else if par_argument is "--interval" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_interval to nothing
+                try
+                    set par_interval to to_number(par_next)
+                catch error
+                    set par_interval to nothing
+                end
+                if par_interval is not nothing and par_interval >= 0 then
+                    set par_options.interval to par_interval
+                end
             else if text.starts_with(par_argument, "--interval=") then
                 set par_interval to nothing
                 try
@@ -1309,8 +1405,19 @@ module Bandwhich
                 catch error
                     set par_interval to nothing
                 end
-                if par_interval is not nothing and par_interval > 0 then
+                if par_interval is not nothing and par_interval >= 0 then
                     set par_options.interval to par_interval
+                end
+            else if par_argument is "--page-size" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_page_size to nothing
+                try
+                    set par_page_size to to_number(par_next)
+                catch error
+                    set par_page_size to nothing
+                end
+                if par_page_size is not nothing and par_page_size > 0 then
+                    set par_options.page_size to math.floor(par_page_size)
                 end
             else if text.starts_with(par_argument, "--page-size=") then
                 set par_page_size to nothing
@@ -1321,6 +1428,20 @@ module Bandwhich
                 end
                 if par_page_size is not nothing and par_page_size > 0 then
                     set par_options.page_size to math.floor(par_page_size)
+                end
+            else if par_argument is "--frames" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_frames to nothing
+                try
+                    set par_frames to to_number(par_next)
+                catch error
+                    set par_frames to nothing
+                end
+                if par_frames is not nothing and par_frames >= 0 then
+                    set par_options.frames to math.floor(par_frames)
+                    if par_options.frames > 0 then
+                        set par_options.auto to yes
+                    end
                 end
             else if text.starts_with(par_argument, "--frames=") then
                 set par_frames to nothing
@@ -1335,20 +1456,51 @@ module Bandwhich
                         set par_options.auto to yes
                     end
                 end
+            else if par_argument is "--filter" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_options.filter to par_next
             else if text.starts_with(par_argument, "--filter=") then
                 set par_options.filter to text.slice(par_argument, 9, length(par_argument) - 9)
+            else if par_argument is "--host" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_options.host_filter to par_next
             else if text.starts_with(par_argument, "--host=") then
                 set par_options.host_filter to text.slice(par_argument, 7, length(par_argument) - 7)
+            else if par_argument is "--hosts-file" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_options.hosts_file to par_next
             else if text.starts_with(par_argument, "--hosts-file=") then
                 set par_options.hosts_file to text.slice(par_argument, 13, length(par_argument) - 13)
+            else if par_argument is "--sort" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_options.sort_field to normalize_sort_field(par_next, "rx_rate")
+                set par_options.sort_set to yes
             else if text.starts_with(par_argument, "--sort=") then
                 set par_options.sort_field to normalize_sort_field(text.slice(par_argument, 7, length(par_argument) - 7), "rx_rate")
                 set par_options.sort_set to yes
+            else if par_argument is "--pcap" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_options.pcap to par_next
+                set par_options.once to yes
             else if text.starts_with(par_argument, "--pcap=") then
                 set par_options.pcap to text.slice(par_argument, 7, length(par_argument) - 7)
                 set par_options.once to yes
+            else if par_argument is "--local" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_options.local_ips to push(par_options.local_ips, par_next)
             else if text.starts_with(par_argument, "--local=") then
                 set par_options.local_ips to push(par_options.local_ips, text.slice(par_argument, 8, length(par_argument) - 8))
+            else if par_argument is "--history-ttl" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_ttl to nothing
+                try
+                    set par_ttl to to_number(par_next)
+                catch error
+                    set par_ttl to nothing
+                end
+                if par_ttl is not nothing and par_ttl >= 0 then
+                    set par_options.history_ttl to par_ttl
+                end
             else if text.starts_with(par_argument, "--history-ttl=") then
                 set par_ttl to nothing
                 try
@@ -1359,6 +1511,17 @@ module Bandwhich
                 if par_ttl is not nothing and par_ttl >= 0 then
                     set par_options.history_ttl to par_ttl
                 end
+            else if par_argument is "--max-connections" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_max to nothing
+                try
+                    set par_max to to_number(par_next)
+                catch error
+                    set par_max to nothing
+                end
+                if par_max is not nothing and par_max >= 0 then
+                    set par_options.max_connections to math.floor(par_max)
+                end
             else if text.starts_with(par_argument, "--max-connections=") then
                 set par_max to nothing
                 try
@@ -1366,8 +1529,19 @@ module Bandwhich
                 catch error
                     set par_max to nothing
                 end
-                if par_max is not nothing and par_max > 0 then
+                if par_max is not nothing and par_max >= 0 then
                     set par_options.max_connections to math.floor(par_max)
+                end
+            else if par_argument is "--dns-step" and par_has_value is yes then
+                set par_index to par_index + 1
+                set par_step to nothing
+                try
+                    set par_step to to_number(par_next)
+                catch error
+                    set par_step to nothing
+                end
+                if par_step is not nothing and par_step > 0 then
+                    set par_options.dns_step to math.floor(par_step)
                 end
             else if text.starts_with(par_argument, "--dns-step=") then
                 set par_step to nothing
@@ -1380,6 +1554,7 @@ module Bandwhich
                     set par_options.dns_step to math.floor(par_step)
                 end
             end
+            set par_index to par_index + 1
         end
         give back par_options
     end

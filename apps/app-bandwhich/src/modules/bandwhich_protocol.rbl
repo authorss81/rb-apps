@@ -697,20 +697,18 @@ module bandwhich_protocol
         if length(b35_data) < 4 then
             give back {ok: no, little: no, nano: no, reason: "pcap header too short"}
         end
-        set b35_b0 to bp_byte(b35_data, 0, 0)
-        set b35_b1 to bp_byte(b35_data, 1, 0)
-        set b35_b2 to bp_byte(b35_data, 2, 0)
-        set b35_b3 to bp_byte(b35_data, 3, 0)
-        if b35_b0 is 212 and b35_b1 is 195 and b35_b2 is 178 and b35_b3 is 161 then
+        set b35_magic_little to bp_u32_le(b35_data, 0)
+        set b35_magic_big to bp_u32(b35_data, 0)
+        if b35_magic_little is PCAP_MAGIC_MICRO then
             give back {ok: yes, little: yes, nano: no, reason: ""}
         end
-        if b35_b0 is 161 and b35_b1 is 178 and b35_b2 is 195 and b35_b3 is 212 then
+        if b35_magic_big is PCAP_MAGIC_MICRO then
             give back {ok: yes, little: no, nano: no, reason: ""}
         end
-        if b35_b0 is 77 and b35_b1 is 60 and b35_b2 is 178 and b35_b3 is 161 then
+        if b35_magic_little is PCAP_MAGIC_NANO then
             give back {ok: yes, little: yes, nano: yes, reason: ""}
         end
-        if b35_b0 is 161 and b35_b1 is 178 and b35_b2 is 60 and b35_b3 is 77 then
+        if b35_magic_big is PCAP_MAGIC_NANO then
             give back {ok: yes, little: no, nano: yes, reason: ""}
         end
         give back {ok: no, little: no, nano: no, reason: "unrecognised pcap magic"}
@@ -815,6 +813,147 @@ module bandwhich_protocol
         end
         give back yes
     end
+    to bp_ipv4_text_valid(b41a_value)
+        if is_text(b41a_value) is no then
+            give back no
+        end
+        set b41a_trimmed to text.trim(b41a_value)
+        if b41a_trimmed is "" then
+            give back no
+        end
+        set b41a_parts to text.split(b41a_trimmed, ".")
+        if length(b41a_parts) is not 4 then
+            give back no
+        end
+        for each b41a_part in b41a_parts
+            if bp_is_ipv4_part(b41a_part) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to bp_ipv6_group_valid(b41c_group)
+        if is_text(b41c_group) is no then
+            give back no
+        end
+        if b41c_group is "" then
+            give back no
+        end
+        if text.contains(b41c_group, ".") is yes then
+            give back bp_ipv4_text_valid(b41c_group)
+        end
+        if length(b41c_group) > 4 then
+            give back no
+        end
+        set b41c_index to 0
+        while b41c_index < length(b41c_group)
+            set b41c_char to text.slice(b41c_group, b41c_index, 1)
+            if text.index_of("0123456789abcdefABCDEF", b41c_char) is nothing then
+                give back no
+            end
+            set b41c_index to b41c_index + 1
+        end
+        give back yes
+    end
+    to bp_ipv6_split_valid(b41d_text)
+        if b41d_text is "" then
+            give back []
+        end
+        set b41d_groups to text.split(b41d_text, ":")
+        for each b41d_group in b41d_groups
+            if bp_ipv6_group_valid(b41d_group) is no then
+                give back nothing
+            end
+        end
+        give back b41d_groups
+    end
+    to bp_ipv6_group_weight(b41e_group)
+        if text.contains(b41e_group, ".") is yes then
+            give back 2
+        end
+        give back 1
+    end
+    to bp_ipv6_group_total(b41f_groups)
+        set b41f_total to 0
+        for each b41f_group in b41f_groups
+            set b41f_total to b41f_total + bp_ipv6_group_weight(b41f_group)
+        end
+        give back b41f_total
+    end
+    to bp_ipv6_has_dotted(b41h_groups)
+        for each b41h_group in b41h_groups
+            if text.contains(b41h_group, ".") is yes then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to bp_ipv6_dotted_last(b41i_groups)
+        set b41i_index to 0
+        while b41i_index < length(b41i_groups)
+            if text.contains(b41i_groups[b41i_index], ".") is yes then
+                if b41i_index is not length(b41i_groups) - 1 then
+                    give back no
+                end
+            end
+            set b41i_index to b41i_index + 1
+        end
+        give back yes
+    end
+    to bp_ipv6_text_valid(b41g_value)
+        if is_text(b41g_value) is no then
+            give back no
+        end
+        set b41g_trimmed to text.trim(b41g_value)
+        if b41g_trimmed is "" then
+            give back no
+        end
+        if text.contains(b41g_trimmed, ":") is no then
+            give back no
+        end
+        set b41g_index to 0
+        while b41g_index < length(b41g_trimmed)
+            set b41g_char to text.slice(b41g_trimmed, b41g_index, 1)
+            if text.index_of("0123456789abcdefABCDEF:.", b41g_char) is nothing then
+                give back no
+            end
+            set b41g_index to b41g_index + 1
+        end
+        set b41g_double to text.index_of(b41g_trimmed, "::")
+        if b41g_double is nothing then
+            set b41g_groups to bp_ipv6_split_valid(b41g_trimmed)
+            if b41g_groups is nothing then
+                give back no
+            end
+            if bp_ipv6_dotted_last(b41g_groups) is no then
+                give back no
+            end
+            if bp_ipv6_group_total(b41g_groups) is 8 then
+                give back yes
+            end
+            give back no
+        end
+        set b41g_after to text.slice(b41g_trimmed, b41g_double + 2, length(b41g_trimmed) - b41g_double - 2)
+        if text.contains(b41g_after, "::") is yes then
+            give back no
+        end
+        set b41g_left_text to text.slice(b41g_trimmed, 0, b41g_double)
+        set b41g_left to bp_ipv6_split_valid(b41g_left_text)
+        set b41g_right to bp_ipv6_split_valid(b41g_after)
+        if b41g_left is nothing or b41g_right is nothing then
+            give back no
+        end
+        if bp_ipv6_has_dotted(b41g_left) is yes then
+            give back no
+        end
+        if bp_ipv6_dotted_last(b41g_right) is no then
+            give back no
+        end
+        if bp_ipv6_group_total(b41g_left) + bp_ipv6_group_total(b41g_right) > 7 then
+            give back no
+        end
+        give back yes
+    end
     to bp_valid_host_ip(b41b_value)
         if is_text(b41b_value) is no then
             give back no
@@ -823,28 +962,11 @@ module bandwhich_protocol
         if b41b_trimmed is "" then
             give back no
         end
-        if text.contains(b41b_trimmed, ".") is yes and text.contains(b41b_trimmed, ":") is no then
-            set b41b_parts to text.split(b41b_trimmed, ".")
-            if length(b41b_parts) is not 4 then
-                give back no
-            end
-            for each b41b_part in b41b_parts
-                if bp_is_ipv4_part(b41b_part) is no then
-                    give back no
-                end
-            end
-            give back yes
-        end
         if text.contains(b41b_trimmed, ":") is yes then
-            set b41b_index to 0
-            while b41b_index < length(b41b_trimmed)
-                set b41b_char to text.slice(b41b_trimmed, b41b_index, 1)
-                if text.index_of("0123456789abcdefABCDEF:.", b41b_char) is nothing then
-                    give back no
-                end
-                set b41b_index to b41b_index + 1
-            end
-            give back yes
+            give back bp_ipv6_text_valid(b41b_trimmed)
+        end
+        if text.contains(b41b_trimmed, ".") is yes then
+            give back bp_ipv4_text_valid(b41b_trimmed)
         end
         give back no
     end
@@ -1198,8 +1320,6 @@ module bandwhich_protocol
         set b62_retired to 0
         for each b62_connection in b62_connections
             set b62_key to bp_connection_key(b62_connection)
-            set b62_seen_keys to push(b62_seen_keys, b62_key)
-            set b62_previous to bp_find_history(b62_state.entries, b62_key)
             set b62_rx_rate to 0
             set b62_tx_rate to 0
             if b62_connection.rx_rate is not nothing then
@@ -1208,26 +1328,47 @@ module bandwhich_protocol
             if b62_connection.tx_rate is not nothing then
                 set b62_tx_rate to b62_connection.tx_rate
             end
-            set b62_entry to {key: b62_key, protocol: b62_connection.protocol, local_ip: b62_connection.local_ip, local_port: b62_connection.local_port, remote_ip: b62_connection.remote_ip, remote_port: b62_connection.remote_port, process: b62_connection.process, host: b62_connection.host, pid: b62_connection.pid, state_text: b62_connection.state_text, active: yes, first_seen: b62_now, last_seen: b62_now, rx_total: 0, tx_total: 0, rx_rate: 0, tx_rate: 0, samples: 0}
-            if b62_previous is not nothing then
-                set b62_entry to bp_history_copy(b62_previous)
+            if bp_name_in(b62_seen_keys, b62_key) is yes then
+                set b62_merged to []
+                for each b62_existing_work in b62_work
+                    if b62_existing_work.key is b62_key then
+                        set b62_copy to bp_history_copy(b62_existing_work)
+                        set b62_copy.rx_rate to b62_copy.rx_rate + b62_rx_rate
+                        set b62_copy.tx_rate to b62_copy.tx_rate + b62_tx_rate
+                        set b62_copy.rx_total to b62_copy.rx_total + b62_rx_rate * b62_seconds
+                        set b62_copy.tx_total to b62_copy.tx_total + b62_tx_rate * b62_seconds
+                        set b62_copy.samples to b62_copy.samples + 1
+                        set b62_copy.last_seen to b62_now
+                        set b62_merged to push(b62_merged, b62_copy)
+                    else
+                        set b62_merged to push(b62_merged, b62_existing_work)
+                    end
+                end
+                set b62_work to b62_merged
+            else
+                set b62_seen_keys to push(b62_seen_keys, b62_key)
+                set b62_previous to bp_find_history(b62_state.entries, b62_key)
+                set b62_entry to {key: b62_key, protocol: b62_connection.protocol, local_ip: b62_connection.local_ip, local_port: b62_connection.local_port, remote_ip: b62_connection.remote_ip, remote_port: b62_connection.remote_port, process: b62_connection.process, host: b62_connection.host, pid: b62_connection.pid, state_text: b62_connection.state_text, active: yes, first_seen: b62_now, last_seen: b62_now, rx_total: 0, tx_total: 0, rx_rate: 0, tx_rate: 0, samples: 0}
+                if b62_previous is not nothing then
+                    set b62_entry to bp_history_copy(b62_previous)
+                end
+                set b62_entry.local_ip to b62_connection.local_ip
+                set b62_entry.local_port to b62_connection.local_port
+                set b62_entry.remote_ip to b62_connection.remote_ip
+                set b62_entry.remote_port to b62_connection.remote_port
+                set b62_entry.process to b62_connection.process
+                set b62_entry.host to b62_connection.host
+                set b62_entry.pid to b62_connection.pid
+                set b62_entry.state_text to b62_connection.state_text
+                set b62_entry.active to yes
+                set b62_entry.last_seen to b62_now
+                set b62_entry.rx_rate to b62_rx_rate
+                set b62_entry.tx_rate to b62_tx_rate
+                set b62_entry.rx_total to b62_entry.rx_total + b62_rx_rate * b62_seconds
+                set b62_entry.tx_total to b62_entry.tx_total + b62_tx_rate * b62_seconds
+                set b62_entry.samples to b62_entry.samples + 1
+                set b62_work to push(b62_work, b62_entry)
             end
-            set b62_entry.local_ip to b62_connection.local_ip
-            set b62_entry.local_port to b62_connection.local_port
-            set b62_entry.remote_ip to b62_connection.remote_ip
-            set b62_entry.remote_port to b62_connection.remote_port
-            set b62_entry.process to b62_connection.process
-            set b62_entry.host to b62_connection.host
-            set b62_entry.pid to b62_connection.pid
-            set b62_entry.state_text to b62_connection.state_text
-            set b62_entry.active to yes
-            set b62_entry.last_seen to b62_now
-            set b62_entry.rx_rate to b62_rx_rate
-            set b62_entry.tx_rate to b62_tx_rate
-            set b62_entry.rx_total to b62_entry.rx_total + b62_rx_rate * b62_seconds
-            set b62_entry.tx_total to b62_entry.tx_total + b62_tx_rate * b62_seconds
-            set b62_entry.samples to b62_entry.samples + 1
-            set b62_work to push(b62_work, b62_entry)
         end
         for each b62_existing in b62_state.entries
             if bp_name_in(b62_seen_keys, b62_existing.key) is no then
@@ -1350,13 +1491,10 @@ module bandwhich_protocol
             end
             set b69_messages to push(b69_messages, error.source + ": " + error.message)
         end
-        set b69_healthy to length(b69_interfaces) > 0
+        set b69_healthy to length(b69_interfaces) > 0 or length(b69_connections) > 0
         set b69_mode to "proc"
         if b69_platform is "macos" then
             set b69_mode to "pcap"
-        end
-        if b69_healthy is no and length(b69_connections) is 0 then
-            set b69_healthy to no
         end
         if b69_permission_denied is yes then
             set b69_healthy to no

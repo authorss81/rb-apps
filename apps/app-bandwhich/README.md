@@ -25,9 +25,16 @@ per-process, and per-connection usage with an ANSI terminal UI.
 - A bounded, deduplicating DNS queue with positive and negative TTLs. Lookups
   advance cooperatively between samples and never block capture.
 - Bounded short-lived connection history with TTL and entry caps so retired
-  sockets remain visible without unbounded memory growth.
+  sockets remain visible without unbounded memory growth. Duplicate live rows
+  are merged and retired sockets can reactivate without losing their totals.
 - Interface add/remove/counter-reset detection with automatic rate recovery.
 - Capture diagnostics that classify permission failures and suggest a recovery.
+- Strict `/etc/hosts` parsing that validates IPv4 and compressed IPv6 forms
+  before adding a name mapping.
+- Sorting that tolerates null or mixed row values through the live capture
+  instead of raising a comparison error.
+- CLI options accept both `--flag=value` and `--flag value`, ignore invalid
+  numbers, and allow zero interval/history bounds for deterministic runs.
 - One-shot text and JSON reports for scripts, health checks, and tests.
 - No third-party dependencies and no network access.
 
@@ -64,7 +71,9 @@ connection panel, and `--all` includes idle or unowned connections instead of
 filtering them out. `--filter`, `--host`, and `--sort` set the initial view;
 `--history-ttl` and `--max-connections` bound retained short-lived rows.
 `--pcap` replays a capture and `--local` marks local addresses for direction.
-`--diagnose` prints capture source health and permission recovery steps.
+`--diagnose` prints capture source health and permission recovery steps. Value
+options can be written as `--interval=2` or `--interval 2`; a missing value does
+not swallow the following flag.
 
 ## Keys
 
@@ -142,8 +151,11 @@ loopback classification, interface delta math, weighted rate attribution,
 process aggregation, formatting, sorting, navigation, rendering, argument
 parsing, Ethernet/SLL/SLL2/raw pcap decoding, DNS queue bounds, history caps,
 permission classification, missing-field sorting fallbacks, and live `/proc`
-collection. The live tests assert types and ranges rather than machine-specific
-traffic values.
+collection. `tests/app-bandwhich_edge_test.rbl` adds malformed IPv6 host
+validation, duplicate-flow merging, zero-bound CLI handling, separated option
+values, null-safe sorting, truncated transport headers, and empty pcap
+regression coverage. The live tests assert types and ranges rather than
+machine-specific traffic values.
 
 ## Notes
 

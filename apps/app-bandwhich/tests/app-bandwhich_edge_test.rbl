@@ -1,0 +1,341 @@
+// Production-hardening edge cases for app-bandwhich.
+//
+// These tests complement tests/app-bandwhich_test.rbl and focus on malformed
+// input, bounded queues, mixed-type sorting, duplicate short-lived flows and
+// CLI forms that used to fall through silently.
+// ---- host and DNS validation ---------------------------------------------
+test "bandwhich edge: host IP validation rejects malformed IPv6 forms"
+    import bandwhich_protocol as bp
+    expect bp.bp_valid_host_ip("::") to be yes
+    expect bp.bp_valid_host_ip("::1") to be yes
+    expect bp.bp_valid_host_ip("2001:db8::1") to be yes
+    expect bp.bp_valid_host_ip("::ffff:10.1.1.71") to be yes
+    expect bp.bp_valid_host_ip("1:2:3:4:5:6:1.2.3.4") to be yes
+    expect bp.bp_valid_host_ip(":::") to be no
+    expect bp.bp_valid_host_ip("1:2:3") to be no
+    expect bp.bp_valid_host_ip("1:2:3:4:5:6:7:8:9") to be no
+    expect bp.bp_valid_host_ip("1::2::3") to be no
+    expect bp.bp_valid_host_ip("1.2.3.4::") to be no
+    expect bp.bp_valid_host_ip("1.2.3.4::1") to be no
+    expect bp.bp_valid_host_ip("::ffff:1.2.3.4:80") to be no
+    expect bp.bp_valid_host_ip("12345::1") to be no
+    expect bp.bp_valid_host_ip("999.1.1.1") to be no
+end
+test "bandwhich edge: hosts parsing keeps valid IPv6 rows and drops bad ones"
+    import bandwhich_protocol as bp
+    set entries to bp.bp_parse_hosts("# comment\n999.1.1.1 bad\n1.2.3.4 good alias\n::1 loopback6\n::: broken\nnotip name\n1.2.3.4\n")
+    expect length(entries) to be 2
+    expect entries[0].primary to be "good"
+    expect entries[0].names[1] to be "alias"
+    expect entries[1].ip to be "::1"
+    expect bp.bp_hosts_lookup(entries, "1.2.3.4") to be "good"
+end
+test "bandwhich edge: DNS negative cache retries only after its TTL"
+    import bandwhich_protocol as bp
+    set dns to bp.bp_empty_dns(8, 30, 5, 8)
+    set dns to bp.bp_dns_request(dns, "9.9.9.9", 1)
+    set dns to bp.bp_dns_fail(dns, "9.9.9.9", 1)
+    expect dns.failed to be 1
+    set again to bp.bp_dns_request(dns, "9.9.9.9", 2)
+    expect length(again.pending) to be 0
+    set later to bp.bp_dns_request(dns, "9.9.9.9", 10)
+    expect length(later.pending) to be 1
+end
+test "bandwhich edge: DNS enrichment deduplicates repeated remote addresses"
+    import bandwhich_protocol as bp
+    set a to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 1, process: "a", host: "", pid: 1}
+    set b to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 2, remote_ip: "8.8.8.8", remote_port: 2, process: "b", host: "", pid: 2}
+    set result to bp.bp_dns_enrich(bp.bp_dns_default(), [a, b], 10, 0, [])
+    expect result.requested to be 2
+    expect result.pending to be 1
+    expect length(result.state.pending) to be 1
+    expect result.connections[0].host to be ""
+    expect result.connections[1].host to be ""
+end
+test "bandwhich edge: DNS enrichment with no connections keeps pending bounded"
+    import bandwhich_protocol as bp
+    set result to bp.bp_dns_enrich(bp.bp_dns_default(), [], 10, 8, [])
+    expect length(result.connections) to be 0
+    expect result.pending to be 0
+    expect result.requested to be 0
+end
+// ---- short-lived connection history --------------------------------------
+test "bandwhich edge: duplicate live connections merge instead of multiplying rows"
+    import bandwhich_protocol as bp
+    set connection to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "", pid: 10, inode: 5, state_text: "ESTABLISHED", rx_rate: 1, tx_rate: 2}
+    set history to bp.bp_empty_history(30, 8)
+    set history to bp.bp_track_connections(history, [connection, connection], 1, 2)
+    expect length(history.entries) to be 1
+    expect history.entries[0].samples to be 2
+    expect history.entries[0].rx_total to be 4
+    expect history.entries[0].tx_total to be 8
+    expect history.entries[0].rx_rate to be 2
+end
+test "bandwhich edge: retired connection reactivates without losing totals"
+    import bandwhich_protocol as bp
+    set connection to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1, remote_ip: "8.8.8.8", remote_port: 443, process: "alpha", host: "", pid: 10, inode: 5, state_text: "ESTABLISHED", rx_rate: 1, tx_rate: 1}
+    set history to bp.bp_empty_history(30, 8)
+    set history to bp.bp_track_connections(history, [connection], 1, 1)
+    set history to bp.bp_track_connections(history, [], 2, 1)
+    expect history.entries[0].active to be no
+    expect history.retired to be 1
+    set history to bp.bp_track_connections(history, [connection], 3, 1)
+    expect history.entries[0].active to be yes
+    expect history.entries[0].samples to be 2
+    expect length(bp.bp_history_records(history, 3, yes)) to be 1
+    expect length(bp.bp_history_records(history, 3, no)) to be 0
+end
+test "bandwhich edge: history TTL and capacity prune without growth"
+    import bandwhich_protocol as bp
+    set history to bp.bp_empty_history(5, 2)
+    set index to 0
+    while index < 8
+        set connection to {protocol: "tcp", local_ip: "10.0.0.2", local_port: 1000 + index, remote_ip: "8.8.8.8", remote_port: 443, process: "p" + to_text(index), host: "", pid: index, inode: index, state_text: "ESTABLISHED", rx_rate: 1, tx_rate: 1}
+        set history to bp.bp_track_connections(history, [connection], index, 1)
+        expect length(history.entries) <= 2 to be yes
+        set index to index + 1
+    end
+    set history to bp.bp_track_connections(history, [], 50, 1)
+    expect length(history.entries) to be 0
+end
+// ---- interface and capture lifecycle -------------------------------------
+test "bandwhich edge: interface diff handles empty and multiple changes"
+    import bandwhich_protocol as bp
+    set empty to bp.bp_diff_interfaces([], [])
+    expect empty.added_count to be 0
+    expect empty.removed_count to be 0
+    expect bp.bp_interface_event(empty) to be ""
+    set previous to [{name: "eth0", rx_bytes: 10, tx_bytes: 10}, {name: "wlan0", rx_bytes: 5, tx_bytes: 5}]
+    set current to [{name: "eth0", rx_bytes: 20, tx_bytes: 30}, {name: "en0", rx_bytes: 1, tx_bytes: 1}]
+    set diff to bp.bp_diff_interfaces(previous, current)
+    expect diff.added_count to be 1
+    expect diff.removed_count to be 1
+    expect diff.added[0] to be "en0"
+    expect diff.removed[0] to be "wlan0"
+end
+test "bandwhich edge: capture status accepts connection-only capture and denies permissions"
+    import bandwhich_protocol as bp
+    set only_connections to bp.bp_capture_status("linux", [], [{local_port: 1}], [])
+    expect only_connections.healthy to be yes
+    set denied to bp.bp_capture_status("linux", [{name: "eth0"}], [], [bp.bp_capture_error("/proc/net/tcp", "EACCES")])
+    expect denied.healthy to be no
+    expect denied.permission_denied to be yes
+    expect text.contains(denied.recovery, "CAP_NET") to be yes
+end
+// ---- sorting mixed and missing values ------------------------------------
+test "bandwhich edge: sorting handles missing and mixed host values"
+    import bandwhich_core
+    set rows to [{pid: 1, host: "b"}, {pid: 2, host: ""}, {pid: 3, host: "a"}]
+    set ordered to bandwhich_core.sort_records(rows, "host", no)
+    expect length(ordered) to be 3
+    expect ordered[0].host to be ""
+    expect ordered[1].host to be "a"
+    expect ordered[2].host to be "b"
+    set mixed to [{pid: 1, host: "b"}, {pid: 2, host: nothing}, {pid: 3, host: "a"}]
+    set ordered_mixed to bandwhich_core.sort_records(mixed, "host", no)
+    expect length(ordered_mixed) to be 3
+    expect ordered_mixed[0].host is nothing to be yes
+    expect ordered_mixed[2].host to be "b"
+end
+test "bandwhich edge: numeric sorting still works with null values and descending"
+    import bandwhich_core
+    set rows to [{pid: 1, rx_rate: 5}, {pid: 2, rx_rate: nothing}, {pid: 3, rx_rate: 9}]
+    set ascending to bandwhich_core.sort_records(rows, "rx_rate", no)
+    expect ascending[0].pid to be 2
+    expect ascending[1].pid to be 1
+    expect ascending[2].pid to be 3
+    set descending to bandwhich_core.sort_records(rows, "rx_rate", yes)
+    expect descending[0].pid to be 3
+    expect descending[2].pid to be 2
+end
+// ---- CLI and navigation hardening ----------------------------------------
+test "bandwhich edge: CLI accepts separated values and keeps flags intact"
+    import bandwhich_core
+    set options to bandwhich_core.parse_args(["--interval", "2", "--page-size", "4", "--filter", "ssh", "--host", "example", "--sort", "upload", "--history-ttl", "9", "--max-connections", "7", "--dns-step", "3"])
+    expect options.interval to be 2
+    expect options.page_size to be 4
+    expect options.filter to be "ssh"
+    expect options.host_filter to be "example"
+    expect options.sort_field to be "tx_rate"
+    expect options.sort_set to be yes
+    expect options.history_ttl to be 9
+    expect options.max_connections to be 7
+    expect options.dns_step to be 3
+    set guarded to bandwhich_core.parse_args(["--interval", "--json", "--filter", "--once"])
+    expect guarded.interval to be 1
+    expect guarded.json to be yes
+    expect guarded.filter to be ""
+    expect guarded.once to be yes
+end
+test "bandwhich edge: CLI allows zero interval and zero retained connections"
+    import bandwhich_core
+    set options to bandwhich_core.parse_args(["--interval=0", "--history-ttl=0", "--max-connections=0", "--frames=0"])
+    expect options.interval to be 0
+    expect options.history_ttl to be 0
+    expect options.max_connections to be 0
+    expect options.frames to be 0
+    expect options.auto to be no
+    set invalid to bandwhich_core.parse_args(["--interval=-1", "--page-size=0", "--max-connections=-2", "--history-ttl=-3", "--dns-step=0"])
+    expect invalid.interval to be 1
+    expect invalid.page_size to be 15
+    expect invalid.max_connections to be 2048
+    expect invalid.history_ttl to be 30
+    expect invalid.dns_step to be 8
+end
+test "bandwhich edge: zero-page navigation stays visible and clamps selection"
+    import bandwhich_core
+    set state to bandwhich_core.initial_state(0)
+    set state.selected to 5
+    set state to bandwhich_core.keep_visible(state, 10)
+    expect state.page_size to be 1
+    expect state.selected to be 5
+    expect state.offset to be 5
+    set state to bandwhich_core.keep_visible(state, 0)
+    expect state.selected to be 0
+    expect state.offset to be 0
+end
+test "bandwhich edge: enter and return refresh while movement keys stay bounded"
+    import bandwhich_core
+    set state to bandwhich_core.initial_state(2)
+    set state to bandwhich_core.apply_key(state, "j", 3)
+    set state to bandwhich_core.apply_key(state, "j", 3)
+    set state to bandwhich_core.apply_key(state, "j", 3)
+    expect state.selected to be 2
+    expect state.offset to be 1
+    set state to bandwhich_core.apply_key(state, "end", 3)
+    expect state.selected to be 2
+    set state to bandwhich_core.apply_key(state, "home", 3)
+    expect state.selected to be 0
+    set state to bandwhich_core.apply_key(state, "enter", 3)
+    expect state.message to be "Refreshed"
+    set state to bandwhich_core.apply_key(state, "return", 3)
+    expect state.message to be "Refreshed"
+end
+// ---- parser and rate edge cases ------------------------------------------
+test "bandwhich edge: helper functions tolerate minimal records"
+    import bandwhich_core
+    expect bandwhich_core.connection_weight({}) to be 1
+    expect bandwhich_core.is_active_connection({}) to be no
+    set connection to {remote_port: 443, state: "01", tx_queue: 5, rx_queue: 6}
+    expect bandwhich_core.connection_weight(connection) to be 12
+    expect bandwhich_core.is_active_connection(connection) to be yes
+    expect bandwhich_core.is_loopback_connection({local_ip: "::1", remote_ip: "1.1.1.1"}) to be yes
+    expect bandwhich_core.is_loopback_connection({local_ip: "10.0.0.1", remote_ip: "8.8.8.8"}) to be no
+end
+test "bandwhich edge: rate math clamps resets and zero elapsed time"
+    import bandwhich_core
+    set before to [{name: "eth0", rx_bytes: 100, tx_bytes: 100}]
+    set current to [{name: "eth0", rx_bytes: 50, tx_bytes: 200}]
+    set zero to bandwhich_core.compute_interface_rates(before, current, 0)
+    expect zero[0].rx_delta to be 0
+    expect zero[0].tx_delta to be 100
+    expect zero[0].rx_rate to be 0
+    expect zero[0].tx_rate to be 0
+    set timed to bandwhich_core.compute_interface_rates(before, current, 2)
+    expect timed[0].rx_rate to be 0
+    expect timed[0].tx_rate to be 50
+    expect bandwhich_core.elapsed_seconds({time_seconds: 10}, {time_seconds: 5}) to be 0
+end
+test "bandwhich edge: endpoint and byte formatting remain stable"
+    import bandwhich_core
+    expect bandwhich_core.endpoint_text("10.0.0.1", 80) to be "10.0.0.1:80"
+    expect bandwhich_core.endpoint_text("::1", 80) to be "[::1]:80"
+    expect bandwhich_core.format_bytes(-5) to be "0 B"
+    expect bandwhich_core.format_bytes(1024) to be "1 kB"
+    expect bandwhich_core.bar(50, 4) to be "==--"
+    expect bandwhich_core.bar(-10, 4) to be "----"
+    expect bandwhich_core.bar(200, 4) to be "===="
+end
+test "bandwhich edge: net device and socket table parsers skip malformed rows"
+    import bandwhich_core
+    set devices to "face |bytes packets\n lo: 100 1 0 0 0 0 0 0 200 2 0 0 0 0 0 0\nbad line\n eth0: 1 2 3 4 5 6 7 8 9 10 11 12\n"
+    set interfaces to bandwhich_core.parse_net_dev(devices)
+    expect length(interfaces) to be 2
+    expect interfaces[0].name to be "lo"
+    expect interfaces[0].tx_bytes to be 200
+    expect interfaces[1].name to be "eth0"
+    set table to "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 999 1\nbad\n   1: zz:1 00000000:0 01\n"
+    set connections to bandwhich_core.parse_net_table(table, "tcp", "ipv4")
+    expect length(connections) to be 1
+    expect connections[0].local_port to be 53
+    expect connections[0].state_text to be "LISTEN"
+end
+// ---- packet and pcap hardening -------------------------------------------
+test "bandwhich edge: truncated transport headers never crash"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set udp to BwFixtures.ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 1234, 53, 5)
+    set short_udp to []
+    set index to 0
+    while index < 34
+        set short_udp to push(short_udp, udp[index])
+        set index to index + 1
+    end
+    set packet to bp.bp_parse_packet(short_udp)
+    expect packet.ok to be yes
+    expect packet.payload_length to be 0
+    expect bp.bp_decode_tcp([], 0, 0).ok to be no
+    expect bp.bp_decode_udp([], 0, 0).ok to be no
+    expect bp.bp_decode_icmp([], 0, 0, 1).ok to be no
+    expect bp.bp_parse_packet([0, 0, 0]).ok to be no
+end
+test "bandwhich edge: stacked VLAN tags decode to the IPv4 payload"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set tcp to BwFixtures.slice_from(BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 1, 2, 3, 24), 14)
+    set frame to [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 129, 0, 0, 1, 129, 0, 0, 2, 8, 0]
+    for each byte in tcp
+        set frame to push(frame, byte)
+    end
+    set link to bp.bp_decode_ethernet(frame)
+    expect link.ok to be yes
+    expect link.offset to be 22
+    set packet to bp.bp_parse_packet(frame)
+    expect packet.ok to be yes
+    expect packet.dst_port to be 2
+end
+test "bandwhich edge: pcap endianness and nanosecond variants parse packets"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set frame to BwFixtures.ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 1, 2, 3)
+    set big_nano to bp.bp_parse_pcap(BwFixtures.pcap([frame], no, yes), 10)
+    expect big_nano.ok to be yes
+    expect big_nano.nano to be yes
+    expect big_nano.packet_count to be 1
+    set packets to bp.bp_pcap_packets(big_nano)
+    expect packets[0].ok to be yes
+    expect packets[0].timestamp >= 1000 to be yes
+    set empty to bp.bp_parse_pcap(BwFixtures.pcap([], yes, no), 10)
+    expect empty.ok to be yes
+    expect empty.packet_count to be 0
+    expect bp.bp_pcap_duration([]) to be 0
+end
+test "bandwhich edge: empty pcap report falls back to a one-second window"
+    import bandwhich_core
+    import bandwhich_testkit as BwFixtures
+    set empty to BwFixtures.pcap([], yes, no)
+    set result to bandwhich_core.pcap_report_from_text(empty, [], 10, 0)
+    expect result.ok to be yes
+    expect result.report.seconds to be 1
+    expect result.report.totals.rx_rate to be 0
+    expect result.report.totals.tx_rate to be 0
+    expect result.report.pcap.packet_count to be 0
+end
+test "bandwhich edge: external capture traffic counts on both directions"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set packet to bp.bp_parse_packet(BwFixtures.ipv4_udp(BwFixtures.public_net(), BwFixtures.public_net(), 1, 2, 3))
+    set flows to bp.bp_aggregate_flows([packet], ["10.0.0.2"])
+    expect length(flows) to be 1
+    expect flows[0].rx_bytes to be packet.wire_length
+    expect flows[0].tx_bytes to be packet.wire_length
+end
+test "bandwhich edge: filters are case-insensitive and tolerate missing fields"
+    import bandwhich_protocol as bp
+    set row to {protocol: "TCP", local_ip: "10.0.0.2", local_port: 5000, remote_ip: "8.8.8.8", remote_port: 443, process: "Alpha", host: "DNS.Example", state_text: "ESTABLISHED", pid: 10}
+    expect length(bp.bp_filter_connections([row], "alpha")) to be 1
+    expect length(bp.bp_filter_connections([row], "dns.example")) to be 1
+    expect length(bp.bp_filter_connections([row], "missing")) to be 0
+    expect length(bp.bp_filter_hosts([row], "EXAMPLE")) to be 1
+    expect length(bp.bp_filter_processes([{pid: 1, name: "Alpha"}], "ALP")) to be 1
+end
