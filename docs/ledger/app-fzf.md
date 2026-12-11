@@ -1,19 +1,14 @@
-# app-fzf findings ledger
+# app-fzf ledger
 
-This file records app-fzf-specific `[BLOCKED_BY_CORE]` items. `FZF-001` through
-`FZF-006` are also indexed in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`. The
-hardening-specific items below document the deterministic workarounds used in
-place of missing core features.
+## Status
+- Existing implementation verified; all tests pass via `rb test` and `../ops-core/verify.sh app-fzf .`.
+- Added acceptance coverage for deterministic ranking, multi-select output/exit status, preview cursor update + cleanup bookkeeping, and 100k lazy first-paint path.
 
-| ID | Status | Target | Summary | Workaround |
-| --- | --- | --- | --- | --- |
-| FZF-001 | [BLOCKED_BY_CORE] | app-fzf / stdlib process | Redblue exposes no programmatic shell or process-execution API, so `execute`, `execute-silent`, and `reload` bindings cannot run commands. | Expand every placeholder and return the command string for a shell wrapper. |
-| FZF-002 | [BLOCKED_BY_CORE] | app-fzf / core terminal | `tui.poll_key` exists, but there is no TTY detection, blocking raw event loop, or unambiguous EOF signal; EOF is still observable only as an empty line or poll error. | Default to line mode; `--tui raw` polls `tui.poll_key([])`, sleeps briefly between polls, drains queued keys, and coalesces them under `--debounce`; `--tui auto` maps to line mode. |
-| FZF-003 | [BLOCKED_BY_CORE] | app-fzf / stdlib terminal | No terminal-size, ioctl, resize-signal, TTY-detection, or dedicated alternate-screen API is available. | Use configurable fixed `--width` and `--height` values; alternate-screen entry/exit is emitted as ANSI escape sequences, and `--tui auto` falls back to line mode. |
-| FZF-004 | [BLOCKED_BY_CORE] | app-fzf / stdlib files | No binary-safe reader exists; `files.read` returns UTF-8 text. | Preview reports `(cannot read file)` for binary or invalid-UTF-8 content. |
-| FZF-005 | [BLOCKED_BY_CORE] | app-fzf / CLI exit status | No process-exit or status-code API exists, so the host process cannot report match, no-match, and error outcomes to a shell. | `fz_run` attaches `status` and `exit_code` to the result record (`match` = 0, `no-match` = 1, `error` = 2); `fz_main` prints output/diagnostics, but the process still exits 0 unless Redblue raises an uncaught runtime error. |
-| FZF-006 | [BLOCKED_BY_CORE] | app-fzf / core stdin | Interactive `--input -` cannot share stdin for keys and candidates without a raw TTY. | Support stdin candidates only in `--filter` mode and reject interactive stdin. |
-| FZF-007 | [BLOCKED_BY_CORE] | app-fzf / stdlib concurrency | Redblue has no threads, workers, or parallel map primitives, so true parallel filtering is unavailable. | Accept and validate `--workers` (1..64) as a compatibility hint; filter serially in deterministic `--chunk-size` batches and apply the same ranking as a whole-input filter. |
-| FZF-008 | [BLOCKED_BY_CORE] | app-fzf / stdlib files | No `fsync`/`fdatasync` or advisory file-lock API exists, so atomic replacement cannot be forced to stable storage and concurrent writers can still race. | `fz_write_file_safe` writes a temporary sibling and uses `files.rename` for atomic replacement, reads the result back, restores the previous content on verification failure, and supports `.bak` snapshots; concurrent writers remain last-writer-wins. |
-| FZF-009 | [BLOCKED_BY_CORE] | app-fzf / stdlib files | No `files.copy`, `stat`, `lstat`, `realpath`, inode, or other canonical file-identity API exists, so history snapshots, alias detection, and directory-cycle detection are best-effort. | Backups are created by reading the previous content and writing it through a temporary sibling plus `files.rename`; import source/target aliases are rejected with `path.normalize`. The walker tracks resolved lexical paths plus ancestor directory-listing signatures to stop common symlink cycles, but symlink or hardlink aliases remain undetectable in general. |
-| FZF-010 | [BLOCKED_BY_CORE] | app-fzf / stdlib files | No `stat`, file-size, streaming-read, or memory-mapping API exists, so a size guard cannot avoid the initial read allocation. | `--max-input-bytes` reads each source once, measures its UTF-8 byte length, and then fails in strict mode or records a warning and skipped source with `--ignore-missing`; it bounds later parsing/filtering but not the initial `files.read`. |
+## [BLOCKED_BY_CORE]
+- No raw TTY size/read/alternate-screen/process-exec APIs in Redblue core stdlib: interactive mode is line-oriented by default (`--tui raw` polls keys), uses fixed width/height, and ANSI escape sequences for alternate screen. Preview/execute/reload commands cannot spawn real child processes; `fz_preview_begin/cleanup` provides deterministic cleanup bookkeeping and generation tracking only.
+- No stdin+TTY split for interactive candidate/key input: `--input -` is supported in `--filter` mode but rejected for interactive mode (FZF-006).
+- No process exit-code API: CLI reports `status`/`exit_code` in result records and prints errors, but cannot force host process exit status.
+- No fsync/advisory lock/symlink identity APIs: safe writes use temp+rename+read-back verification and `.bak` snapshots; directory walking uses depth/ancestor guards instead of inode identity.
+
+## Notes
+- 100k-line handling is covered by lazy materialization (bounded initial page + overscan) rather than wall-clock timing in unit tests to keep CI deterministic.

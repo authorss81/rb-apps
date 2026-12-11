@@ -1,0 +1,80 @@
+test "deterministic ranked results for fixed corpus and query set"
+    import app_fzf_core
+    set corpus to ["src/app.rb", "src/app_test.rb", "lib/app_util.rb", "docs/readme.md", "test/app_spec.rb"]
+    set a to app_fzf_core.fz_filter(corpus, "app")
+    set b to app_fzf_core.fz_filter(corpus, "app")
+    expect length(a) to be length(b)
+    expect a[0].item to be b[0].item
+    expect a[0].score to be b[0].score
+    expect a[1].item to be b[1].item
+    set ranked to app_fzf_core.fz_filter(corpus, "src app")
+    expect length(ranked) >= 1 to be yes
+    expect ranked[0].item to be "src/app.rb"
+end
+
+test "multi-select emits all chosen lines to stdout and status match"
+    import app_fzf_core
+    set state to app_fzf_core.fz_initial_state(["one", "two", "three"], {multi: yes}, [])
+    set state to app_fzf_core.fz_apply_key(state, "tab")
+    set state to app_fzf_core.fz_apply_key(state, "down")
+    set state to app_fzf_core.fz_apply_key(state, "tab")
+    set state to app_fzf_core.fz_apply_key(state, "enter")
+    expect state.accepted to be yes
+    expect state.output to be "one\ntwo"
+    set result to app_fzf_core.fz_attach_exit_status({ok: yes, output: state.output, count: 2, accepted: yes})
+    expect result.status to be "match"
+    expect result.exit_code to be 0
+end
+
+test "no-match and error exit codes are encoded in result"
+    import app_fzf_core
+    set no_match to app_fzf_core.fz_run(["--filter", "zzz", "--input", "tests/fixtures/walk_v1/a.txt"])
+    expect no_match.ok to be yes
+    expect no_match.status to be "no-match"
+    expect no_match.exit_code to be 1
+    set err to app_fzf_core.fz_run(["--filter", "x"])
+    expect err.ok to be no
+    expect err.status to be "error"
+    expect err.exit_code to be 2
+end
+
+test "preview pane updates on cursor move and cleanup is tracked on quit"
+    import app_fzf_core
+    set path_a to "/tmp/fzf_accept_a.txt"
+    set path_b to "/tmp/fzf_accept_b.txt"
+    files.write(path_a, "alpha-line\n")
+    files.write(path_b, "beta-line\n")
+    set options to {preview: yes, preview_lines: 5, preview_width: 40, preview_offset: 0, preview_numbers: yes}
+    set state to app_fzf_core.fz_initial_state([path_a, path_b], options, [])
+    set p1 to app_fzf_core.fz_render_preview(app_fzf_core.fz_current_item(state), options)
+    expect text.contains(p1, "alpha-line") to be yes
+    set state to app_fzf_core.fz_apply_key(state, "down")
+    set p2 to app_fzf_core.fz_render_preview(app_fzf_core.fz_current_item(state), options)
+    expect text.contains(p2, "beta-line") to be yes
+    set state to app_fzf_core.fz_preview_begin(state)
+    expect state.preview_cleanup_pending to be yes
+    set cleaned to app_fzf_core.fz_preview_cleanup(state)
+    expect cleaned.ok to be yes
+    expect cleaned.cleaned to be yes
+    expect cleaned.killed to be 1
+    expect cleaned.state.preview_cleanup_pending to be no
+    files.delete(path_a)
+    files.delete(path_b)
+end
+
+test "handles 100k-line input with lazy bounded first paint"
+    import app_fzf_core
+    set lines to []
+    set i to 0
+    while i < 100000
+        set lines to push(lines, "candidate-" + to_text(i) + "-value")
+        set i to i + 1
+    end
+    set state to app_fzf_core.fz_initial_state(lines, {height: 24, width: 100, preview: no}, [])
+    set screen to app_fzf_core.fz_render(state)
+    expect length(lines) to be 100000
+    expect text.contains(screen, "candidate-0-value") to be yes
+    expect app_fzf_core.fz_matched_count(state) to be 100000
+    expect state.lazy to be yes
+    expect length(state.filtered) < 200 to be yes
+end
