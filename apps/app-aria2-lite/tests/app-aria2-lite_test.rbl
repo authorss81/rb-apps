@@ -1,0 +1,362 @@
+test "url parsing and redirect resolution are strict"
+    import AppAria2Lite
+    set t1_url to AppAria2Lite.parse_url("http://example.test:8080/a/b.txt?x=1")
+    expect t1_url.ok to be yes
+    expect t1_url.scheme to be "http"
+    expect t1_url.host to be "example.test"
+    expect t1_url.port to be 8080
+    expect t1_url.path to be "/a/b.txt"
+    expect t1_url.query to be "x=1"
+    expect AppAria2Lite.parse_url("ftp://example.test/x").ok to be no
+    expect AppAria2Lite.parse_url("").ok to be no
+    expect AppAria2Lite.resolve_location("http://example.test/a/b.txt", "/c.txt") to be "http://example.test/c.txt"
+    expect AppAria2Lite.resolve_location("http://example.test/a/b.txt", "c.txt") to be "http://example.test/a/c.txt"
+    expect AppAria2Lite.resolve_location("http://example.test/a/b.txt", "../c.txt") to be "http://example.test/c.txt"
+    expect AppAria2Lite.resolve_location("http://example.test/a/b.txt", "https://cdn.test/z") to be "https://cdn.test/z"
+    expect AppAria2Lite.default_output_name("http://example.test/files/archive.bin") to be "archive.bin"
+end
+
+test "response parsing exposes status headers body ranges and retry policy"
+    import AppAria2Lite
+    set t2_raw to "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 10\r\nETag: \"abc\"\r\n\r\n0123456789"
+    set t2_response to AppAria2Lite.parse_response(t2_raw)
+    expect t2_response.ok to be yes
+    expect t2_response.status to be 206
+    expect t2_response.reason to be "Partial Content"
+    expect AppAria2Lite.header_get(t2_response.headers, "content-range", "") to be "bytes 10-19/100"
+    expect AppAria2Lite.header_get(t2_response.headers, "ETAG", "") to be "\"abc\""
+    expect t2_response.body to be "0123456789"
+    set t2_range to AppAria2Lite.parse_content_range("bytes 10-19/100")
+    expect t2_range.ok to be yes
+    expect t2_range.start to be 10
+    expect t2_range.stop to be 19
+    expect t2_range.total to be 100
+    set t2_star to AppAria2Lite.parse_content_range("bytes */42")
+    expect t2_star.ok to be yes
+    expect t2_star.start to be nothing
+    expect t2_star.total to be 42
+    expect AppAria2Lite.parse_content_range("items 0-1/2").ok to be no
+    expect AppAria2Lite.is_redirect_status(302) to be yes
+    expect AppAria2Lite.is_redirect_status(304) to be no
+    expect AppAria2Lite.is_retryable_status(503) to be yes
+    expect AppAria2Lite.is_retryable_status(404) to be no
+    expect AppAria2Lite.backoff_delay(1, 100, 1000) to be 100
+    expect AppAria2Lite.backoff_delay(2, 100, 1000) to be 200
+    expect AppAria2Lite.backoff_delay(4, 100, 1000) to be 800
+    expect AppAria2Lite.backoff_delay(9, 100, 1000) to be 1000
+end
+
+test "range planner partitions bytes without gaps and respects minimum size"
+    import AppAria2Lite
+    set t3_empty to AppAria2Lite.plan_ranges(0, 4, 1)
+    expect t3_empty to be []
+    set t3_four to AppAria2Lite.plan_ranges(100, 4, 1)
+    expect length(t3_four) to be 4
+    expect t3_four[0].start to be 0
+    expect t3_four[0].stop to be 25
+    expect t3_four[1].start to be 25
+    expect t3_four[3].stop to be 100
+    expect t3_four[3].length to be 25
+    set t3_coarse to AppAria2Lite.plan_ranges(10, 8, 4)
+    expect length(t3_coarse) to be 3
+    expect t3_coarse[0].length to be 4
+    expect t3_coarse[1].length to be 4
+    expect t3_coarse[2].length to be 2
+    set t3_total to 0
+    for each t3_segment in t3_coarse
+        expect t3_segment.start to be t3_total
+        set t3_total to t3_total + t3_segment.length
+    end
+    expect t3_total to be 10
+end
+
+test "segmented download uses every range and assembles parts in order"
+    import AppAria2Lite
+    set t4_origin to "tests/.aria2_t4.origin"
+    set t4_output to "tests/.aria2_t4.out"
+    set t4_state to "tests/.aria2_t4.state"
+    set t4_text to ""
+    set t4_i to 0
+    while t4_i < 40
+        set t4_text to t4_text + "segment-owner-" + to_text(t4_i) + "\n"
+        set t4_i to t4_i + 1
+    end
+    files.write(t4_origin, t4_text)
+    AppAria2Lite.remove_quiet(t4_output)
+    AppAria2Lite.remove_quiet(t4_state)
+    set t4_transport to AppAria2Lite.transport_local(t4_origin, {})
+    set t4_result to AppAria2Lite.download("http://origin.test/file", t4_output, {transport: t4_transport, connections: 4, min_segment_size: 1, state_path: t4_state, sleep: no, clock: 100})
+    expect t4_result.ok to be yes
+    expect t4_result.status to be "complete"
+    expect t4_result.mode to be "range"
+    expect t4_result.segments to be 4
+    expect t4_result.completed_segments to be 4
+    expect t4_result.total to be AppAria2Lite.byte_length(t4_text)
+    expect t4_result.downloaded to be t4_result.total
+    expect t4_result.attempts >= 5 to be yes
+    expect files.read(t4_output) to be t4_text
+    expect files.exists(t4_state) to be no
+    expect files.exists(t4_state + ".part0") to be no
+    AppAria2Lite.remove_quiet(t4_origin)
+    AppAria2Lite.remove_quiet(t4_output)
+end
+
+test "server without range support falls back to a single connection"
+    import AppAria2Lite
+    set t5_origin to "tests/.aria2_t5.origin"
+    set t5_output to "tests/.aria2_t5.out"
+    set t5_state to "tests/.aria2_t5.state"
+    set t5_text to "no-range-server-body\nsecond-line\n"
+    files.write(t5_origin, t5_text)
+    AppAria2Lite.remove_quiet(t5_output)
+    AppAria2Lite.remove_quiet(t5_state)
+    set t5_transport to AppAria2Lite.transport_local(t5_origin, {range_support: no})
+    set t5_result to AppAria2Lite.download("http://origin.test/file", t5_output, {transport: t5_transport, connections: 4, min_segment_size: 1, state_path: t5_state, sleep: no})
+    expect t5_result.ok to be yes
+    expect t5_result.mode to be "single"
+    expect t5_result.status to be "complete"
+    expect t5_result.downloaded to be AppAria2Lite.byte_length(t5_text)
+    expect files.read(t5_output) to be t5_text
+    expect files.exists(t5_state) to be no
+    AppAria2Lite.remove_quiet(t5_origin)
+    AppAria2Lite.remove_quiet(t5_output)
+end
+
+test "transient failures retry with bounded exponential backoff"
+    import AppAria2Lite
+    set t6_origin to "tests/.aria2_t6.origin"
+    set t6_output to "tests/.aria2_t6.out"
+    set t6_state to "tests/.aria2_t6.state"
+    set t6_text to "retry-body-0123456789-abcdefghijklmnopqrstuvwxyz\n"
+    files.write(t6_origin, t6_text)
+    AppAria2Lite.remove_quiet(t6_output)
+    AppAria2Lite.remove_quiet(t6_state)
+    set t6_transport to AppAria2Lite.transport_local(t6_origin, {fail_statuses: [0, 503]})
+    set t6_result to AppAria2Lite.download("http://origin.test/file", t6_output, {transport: t6_transport, connections: 2, min_segment_size: 1, max_retries: 2, base_delay_ms: 10, max_delay_ms: 100, state_path: t6_state, sleep: no})
+    expect t6_result.ok to be yes
+    expect t6_result.retries >= 1 to be yes
+    expect length(t6_result.delays) >= 1 to be yes
+    expect t6_result.delays[0] to be 10
+    expect files.read(t6_output) to be t6_text
+    AppAria2Lite.remove_quiet(t6_origin)
+    AppAria2Lite.remove_quiet(t6_output)
+    AppAria2Lite.remove_quiet(t6_state)
+end
+
+test "persistent retryable status reports a final failure with attempt count"
+    import AppAria2Lite
+    set t7_origin to "tests/.aria2_t7.origin"
+    set t7_output to "tests/.aria2_t7.out"
+    set t7_state to "tests/.aria2_t7.state"
+    files.write(t7_origin, "persistent failure body\n")
+    AppAria2Lite.remove_quiet(t7_output)
+    AppAria2Lite.remove_quiet(t7_state)
+    set t7_transport to AppAria2Lite.transport_local(t7_origin, {fail_all_status: 503})
+    set t7_result to AppAria2Lite.download("http://origin.test/file", t7_output, {transport: t7_transport, connections: 2, min_segment_size: 1, max_retries: 1, base_delay_ms: 5, max_delay_ms: 20, state_path: t7_state, sleep: no})
+    expect t7_result.ok to be no
+    expect t7_result.status to be "failed"
+    expect t7_result.code to be "http_error"
+    expect t7_result.attempts to be 2
+    expect t7_result.retries to be 1
+    expect t7_result.delays[0] to be 5
+    expect files.exists(t7_output) to be no
+    AppAria2Lite.remove_quiet(t7_origin)
+    AppAria2Lite.remove_quiet(t7_output)
+    AppAria2Lite.remove_quiet(t7_state)
+end
+
+test "non-retryable http errors fail immediately"
+    import AppAria2Lite
+    set t8_origin to "tests/.aria2_t8.origin"
+    set t8_output to "tests/.aria2_t8.out"
+    files.write(t8_origin, "not found body\n")
+    AppAria2Lite.remove_quiet(t8_output)
+    set t8_transport to AppAria2Lite.transport_local(t8_origin, {fail_statuses: [404]})
+    set t8_result to AppAria2Lite.download("http://origin.test/missing", t8_output, {transport: t8_transport, connections: 2, min_segment_size: 1, max_retries: 5, sleep: no})
+    expect t8_result.ok to be no
+    expect t8_result.code to be "http_error"
+    expect t8_result.attempts to be 1
+    expect t8_result.retries to be 0
+    AppAria2Lite.remove_quiet(t8_origin)
+    AppAria2Lite.remove_quiet(t8_output)
+end
+
+test "interrupted download resumes from persisted per-segment offsets"
+    import AppAria2Lite
+    set t9_origin to "tests/.aria2_t9.origin"
+    set t9_output to "tests/.aria2_t9.out"
+    set t9_state to "tests/.aria2_t9.state"
+    set t9_text to ""
+    set t9_i to 0
+    while t9_i < 25
+        set t9_text to t9_text + "resume-line-" + to_text(t9_i) + "\n"
+        set t9_i to t9_i + 1
+    end
+    files.write(t9_origin, t9_text)
+    AppAria2Lite.remove_quiet(t9_output)
+    AppAria2Lite.remove_quiet(t9_state)
+    set t9_transport1 to AppAria2Lite.transport_local(t9_origin, {fail_statuses: [0, 0, 0, 503]})
+    set t9_first to AppAria2Lite.download("http://origin.test/file", t9_output, {transport: t9_transport1, connections: 4, min_segment_size: 1, max_retries: 0, state_path: t9_state, sleep: no})
+    expect t9_first.ok to be no
+    expect t9_first.status to be "failed"
+    expect files.exists(t9_state) to be yes
+    set t9_saved to json.parse(files.read(t9_state))
+    expect t9_saved.format to be "app-aria2-lite-state"
+    expect length(t9_saved.segments) to be 4
+    set t9_complete to 0
+    for each t9_segment in t9_saved.segments
+        if t9_segment.complete is yes then
+            set t9_complete to t9_complete + 1
+        end
+    end
+    expect t9_complete > 0 to be yes
+    expect t9_complete < 4 to be yes
+    set t9_transport2 to AppAria2Lite.transport_local(t9_origin, {})
+    set t9_second to AppAria2Lite.download("http://origin.test/file", t9_output, {transport: t9_transport2, connections: 4, min_segment_size: 1, max_retries: 1, state_path: t9_state, sleep: no})
+    expect t9_second.ok to be yes
+    expect t9_second.resumed to be yes
+    expect t9_second.status to be "complete"
+    expect files.read(t9_output) to be t9_text
+    expect files.exists(t9_state) to be no
+    AppAria2Lite.remove_quiet(t9_origin)
+    AppAria2Lite.remove_quiet(t9_output)
+end
+
+test "partial-write crash leaves extra bytes that resume trims safely"
+    import AppAria2Lite
+    set t10_origin to "tests/.aria2_t10.origin"
+    set t10_output to "tests/.aria2_t10.out"
+    set t10_state to "tests/.aria2_t10.state"
+    set t10_text to ""
+    set t10_i to 0
+    while t10_i < 30
+        set t10_text to t10_text + "crash-safe-" + to_text(t10_i) + "\n"
+        set t10_i to t10_i + 1
+    end
+    files.write(t10_origin, t10_text)
+    AppAria2Lite.remove_quiet(t10_output)
+    AppAria2Lite.remove_quiet(t10_state)
+    set t10_total to AppAria2Lite.byte_length(t10_text)
+    set t10_segments to AppAria2Lite.plan_ranges(t10_total, 3, 1)
+    set t10_seg0 to t10_segments[0]
+    set t10_seg0.offset to t10_seg0.length
+    set t10_seg0.complete to yes
+    set t10_segments to AppAria2Lite.list_set_at(t10_segments, 0, t10_seg0)
+    set t10_seg1 to t10_segments[1]
+    set t10_seg1.offset to 20
+    set t10_seg1.complete to no
+    set t10_segments to AppAria2Lite.list_set_at(t10_segments, 1, t10_seg1)
+    files.write(AppAria2Lite.segment_part_path(t10_state, 0), AppAria2Lite.take_text_bytes(t10_text, t10_seg0.length))
+    files.write(AppAria2Lite.segment_part_path(t10_state, 1), AppAria2Lite.slice_bytes_text(t10_text, t10_seg1.start, 24))
+    set t10_saved to {format: "app-aria2-lite-state", version: 1, url: "http://origin.test/file", final_url: "http://origin.test/file", output: t10_output, total: t10_total, etag: "", last_modified: "", mode: "range", connections: 3, segment_size: t10_segments[0].length, created: 1, updated: 1, status: "downloading", completed_bytes: t10_seg0.length + 20, segments: t10_segments}
+    files.write(t10_state, json.stringify(t10_saved))
+    set t10_transport to AppAria2Lite.transport_local(t10_origin, {})
+    set t10_result to AppAria2Lite.download("http://origin.test/file", t10_output, {transport: t10_transport, connections: 3, min_segment_size: 1, state_path: t10_state, sleep: no})
+    expect t10_result.ok to be yes
+    expect t10_result.resumed to be yes
+    expect files.read(t10_output) to be t10_text
+    expect AppAria2Lite.byte_length(files.read(t10_output)) to be t10_total
+    expect files.exists(t10_state) to be no
+    AppAria2Lite.remove_quiet(t10_origin)
+    AppAria2Lite.remove_quiet(t10_output)
+end
+
+test "checksum mismatch never replaces an existing output file"
+    import AppAria2Lite
+    set t11_origin to "tests/.aria2_t11.origin"
+    set t11_output to "tests/.aria2_t11.out"
+    set t11_state to "tests/.aria2_t11.state"
+    files.write(t11_origin, "checksum payload\n")
+    files.write(t11_output, "sentinel-output\n")
+    AppAria2Lite.remove_quiet(t11_state)
+    set t11_transport to AppAria2Lite.transport_local(t11_origin, {})
+    set t11_result to AppAria2Lite.download("http://origin.test/file", t11_output, {transport: t11_transport, connections: 2, min_segment_size: 1, state_path: t11_state, expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000", sleep: no})
+    expect t11_result.ok to be no
+    expect t11_result.code to be "checksum_mismatch"
+    expect files.read(t11_output) to be "sentinel-output\n"
+    AppAria2Lite.cleanup_parts(AppAria2Lite.load_state(t11_state).state, t11_state)
+    AppAria2Lite.remove_quiet(t11_origin)
+    AppAria2Lite.remove_quiet(t11_output)
+end
+
+test "corrupt sidecar state is discarded and download restarts cleanly"
+    import AppAria2Lite
+    set t12_origin to "tests/.aria2_t12.origin"
+    set t12_output to "tests/.aria2_t12.out"
+    set t12_state to "tests/.aria2_t12.state"
+    files.write(t12_origin, "corrupt-state-payload\n")
+    AppAria2Lite.remove_quiet(t12_output)
+    files.write(t12_state, "this is not json\n")
+    expect AppAria2Lite.load_state(t12_state).ok to be no
+    set t12_transport to AppAria2Lite.transport_local(t12_origin, {})
+    set t12_result to AppAria2Lite.download("http://origin.test/file", t12_output, {transport: t12_transport, connections: 2, min_segment_size: 1, state_path: t12_state, sleep: no})
+    expect t12_result.ok to be yes
+    expect t12_result.resumed to be no
+    expect files.read(t12_output) to be "corrupt-state-payload\n"
+    expect files.exists(t12_state) to be no
+    AppAria2Lite.remove_quiet(t12_origin)
+    AppAria2Lite.remove_quiet(t12_output)
+end
+
+test "redirects are followed before ranged probing and segment fetches"
+    import AppAria2Lite
+    set t13_output to "tests/.aria2_t13.out"
+    AppAria2Lite.remove_quiet(t13_output)
+    set t13_responses to [
+        {status: 302, headers: [{name: "Location", value: "http://redirect.test/file"}], body: ""},
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-0/6"}, {name: "Content-Length", value: "1"}], body: "A"},
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 0-2/6"}, {name: "Content-Length", value: "3"}], body: "ABC"},
+        {status: 206, headers: [{name: "Content-Range", value: "bytes 3-5/6"}, {name: "Content-Length", value: "3"}], body: "DEF"}
+    ]
+    set t13_transport to AppAria2Lite.transport_scripted(t13_responses)
+    set t13_result to AppAria2Lite.download("http://origin.test/file", t13_output, {transport: t13_transport, connections: 2, min_segment_size: 1, sleep: no})
+    expect t13_result.ok to be yes
+    expect t13_result.final_url to be "http://redirect.test/file"
+    expect t13_result.mode to be "range"
+    expect t13_result.segments to be 2
+    expect files.read(t13_output) to be "ABCDEF"
+    AppAria2Lite.remove_quiet(t13_output)
+end
+
+test "empty origins complete without creating files or state"
+    import AppAria2Lite
+    set t14_origin to "tests/.aria2_t14.origin"
+    set t14_output to "tests/.aria2_t14.out"
+    set t14_state to "tests/.aria2_t14.state"
+    files.write(t14_origin, "")
+    AppAria2Lite.remove_quiet(t14_output)
+    AppAria2Lite.remove_quiet(t14_state)
+    set t14_transport to AppAria2Lite.transport_local(t14_origin, {})
+    set t14_result to AppAria2Lite.download("http://origin.test/empty", t14_output, {transport: t14_transport, connections: 4, min_segment_size: 1, state_path: t14_state, sleep: no})
+    expect t14_result.ok to be yes
+    expect t14_result.total to be 0
+    expect t14_result.percent to be 100
+    expect files.read(t14_output) to be ""
+    expect files.exists(t14_state) to be no
+    AppAria2Lite.remove_quiet(t14_origin)
+    AppAria2Lite.remove_quiet(t14_output)
+end
+
+test "range requests and state helpers expose deterministic contracts"
+    import AppAria2Lite
+    set t15_request to AppAria2Lite.make_range_request("http://example.test/a?q=1", 10, 19, [])
+    expect t15_request.ok to be yes
+    expect t15_request.target to be "/a?q=1"
+    expect AppAria2Lite.header_get(t15_request.headers, "Range", "") to be "bytes=10-19"
+    expect AppAria2Lite.header_get(t15_request.headers, "Host", "") to be "example.test"
+    set t15_state to AppAria2Lite.new_state("http://example.test/a", "tests/a.out", {final_url: "http://example.test/a", total: 100, etag: "", last_modified: ""}, {connections: 4, min_segment_size: 1, clock: 5}, "tests/a.state")
+    expect t15_state.format to be "app-aria2-lite-state"
+    expect t15_state.version to be 1
+    expect t15_state.created to be 5
+    expect length(t15_state.segments) to be 4
+    set t15_saved to AppAria2Lite.save_state(t15_state, "tests/.aria2_t15.state")
+    expect t15_saved.ok to be yes
+    set t15_loaded to AppAria2Lite.load_state("tests/.aria2_t15.state")
+    expect t15_loaded.ok to be yes
+    expect t15_loaded.state.total to be 100
+    expect t15_loaded.state.segments[0].start to be 0
+    AppAria2Lite.remove_quiet("tests/.aria2_t15.state")
+    expect AppAria2Lite.byte_length("hé") to be 3
+    expect AppAria2Lite.take_text_bytes("abcdef", 3) to be "abc"
+    expect AppAria2Lite.slice_bytes_text("abcdef", 2, 3) to be "cde"
+end

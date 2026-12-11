@@ -1,0 +1,4 @@
+[package]
+name = "app_aria2_lite"
+version = "0.1.0"
+description = "Multi-connection segmented downloader with resume, retry and fallback support"
