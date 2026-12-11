@@ -1,0 +1,423 @@
+test "parser builds a structured request from method url headers query fields and raw json"
+    import httpie_parser
+    set parsed to httpie_parser.parse_args(["POST", "http://api.test:8080/v1/items?existing=1", "Content-Type:application/json", "X-Trace: abc", "q==search", "tag==a", "name=Ada", "count:=3"])
+    expect parsed.ok to be yes
+    expect parsed.request.method to be "POST"
+    expect parsed.request.url to be "http://api.test:8080/v1/items?existing=1&q=search&tag=a"
+    expect length(parsed.request.headers) to be 2
+    expect parsed.request.headers[0].name to be "Content-Type"
+    expect parsed.request.headers[0].value to be "application/json"
+    expect parsed.request.headers[1].value to be "abc"
+    expect length(parsed.request.query) to be 2
+    expect parsed.request.query[0].name to be "q"
+    expect parsed.request.query[0].value to be "search"
+    expect length(parsed.request.fields) to be 2
+    expect parsed.request.fields[0].name to be "name"
+    expect parsed.request.fields[0].value to be "Ada"
+    expect parsed.request.fields[0].raw to be no
+    expect parsed.request.fields[1].raw to be yes
+end
+
+test "parser defaults to GET and accepts shorthand method detection"
+    import httpie_parser
+    set plain to httpie_parser.parse_args(["http://example.test/path"])
+    expect plain.ok to be yes
+    expect plain.request.method to be "GET"
+    set explicit to httpie_parser.parse_args(["delete", "http://example.test/items/1"])
+    expect explicit.ok to be yes
+    expect explicit.request.method to be "DELETE"
+end
+
+test "parser rejects invalid syntax with deterministic messages and usage code"
+    import httpie_parser
+    set missing to httpie_parser.parse_args([])
+    expect missing.ok to be no
+    expect missing.errors[0] to be "missing URL"
+    set no_scheme to httpie_parser.parse_args(["GET", "example.test"])
+    expect no_scheme.ok to be no
+    expect text.contains(no_scheme.errors[0], "http://") to be yes
+    set bad_scheme to httpie_parser.parse_args(["GET", "ftp://example.test"])
+    expect text.contains(bad_scheme.errors[0], "unsupported URL scheme: ftp") to be yes
+    set bad_host to httpie_parser.parse_args(["GET", "http://"])
+    expect text.contains(bad_host.errors[0], "host") to be yes
+end
+
+test "parser rejects malformed headers and items without panicking"
+    import httpie_parser
+    set empty_name to httpie_parser.parse_args(["GET", "http://example.test", ":value"])
+    expect empty_name.ok to be no
+    expect text.contains(empty_name.errors[0], "invalid header: missing name") to be yes
+    set bad_name to httpie_parser.parse_args(["GET", "http://example.test", "Bad Header:value"])
+    expect text.contains(bad_name.errors[0], "invalid header name") to be yes
+    set bad_value to httpie_parser.parse_args(["GET", "http://example.test", "X-Test:bad\nvalue"])
+    expect text.contains(bad_value.errors[0], "invalid header value") to be yes
+    set bare to httpie_parser.parse_args(["GET", "http://example.test", "novalue"])
+    expect text.contains(bare.errors[0], "invalid item") to be yes
+    set no_field to httpie_parser.parse_args(["GET", "http://example.test", "=value"])
+    expect text.contains(no_field.errors[0], "invalid field: missing name") to be yes
+    set unknown to httpie_parser.parse_args(["GET", "http://example.test", "--nope"])
+    expect text.contains(unknown.errors[0], "unknown option: --nope") to be yes
+end
+
+test "parser rejects malformed JSON raw fields and empty upload paths"
+    import httpie_parser
+    set bad_json to httpie_parser.parse_args(["POST", "http://example.test", "payload:=broken-json"])
+    expect bad_json.ok to be no
+    expect text.contains(bad_json.errors[0], "invalid JSON value for field payload") to be yes
+    set bad_file to httpie_parser.parse_args(["POST", "http://example.test", "upload@"])
+    expect text.contains(bad_file.errors[0], "missing file path") to be yes
+    set missing_file to httpie_parser.parse_args(["POST", "http://example.test", "upload@tests/does-not-exist.txt"])
+    expect text.contains(missing_file.errors[0], "file not found") to be yes
+end
+
+test "parser normalizes timeout auth form redirects and output flags"
+    import httpie_parser
+    set parsed to httpie_parser.parse_args(["GET", "http://example.test", "--timeout", "2", "--auth", "alice:secret", "-f", "--max-redirects", "3", "--no-follow", "--format", "raw", "--color", "never", "--body", "hello"])
+    expect parsed.ok to be yes
+    expect parsed.request.timeout_ms to be 2000
+    expect parsed.request.auth.kind to be "basic"
+    expect parsed.request.auth.user to be "alice"
+    expect parsed.request.auth.password to be "secret"
+    expect parsed.request.form to be yes
+    expect parsed.request.max_redirects to be 3
+    expect parsed.request.follow_redirects to be no
+    expect parsed.request.output_format to be "raw"
+    expect parsed.request.color_mode to be "never"
+    expect parsed.request.body to be "hello"
+    set ms to httpie_parser.parse_args(["GET", "http://example.test", "--timeout", "250ms"])
+    expect ms.request.timeout_ms to be 250
+end
+
+test "parser supports bearer auth and rejects invalid auth and flags"
+    import httpie_parser
+    set bearer to httpie_parser.parse_args(["GET", "http://example.test", "--auth", "token-123"])
+    expect bearer.ok to be yes
+    expect bearer.request.auth.kind to be "bearer"
+    expect bearer.request.auth.token to be "token-123"
+    set basic_missing to httpie_parser.parse_args(["GET", "http://example.test", "--auth", "alice", "--auth-type", "basic"])
+    expect basic_missing.ok to be no
+    set zero_timeout to httpie_parser.parse_args(["GET", "http://example.test", "--timeout", "0"])
+    expect zero_timeout.ok to be no
+    expect text.contains(zero_timeout.errors[0], "--timeout must be > 0") to be yes
+    set bad_redirects to httpie_parser.parse_args(["GET", "http://example.test", "--max-redirects", "-1"])
+    expect bad_redirects.ok to be no
+    set bad_format to httpie_parser.parse_args(["GET", "http://example.test", "--format", "xml"])
+    expect text.contains(bad_format.errors[0], "unsupported output format: xml") to be yes
+    set bad_color to httpie_parser.parse_args(["GET", "http://example.test", "--color=rainbow"])
+    expect text.contains(bad_color.errors[0], "unsupported color mode") to be yes
+end
+
+test "transport serializes JSON bodies hosts headers lengths and auth"
+    import httpie_parser
+    import httpie_transport
+    set parsed to httpie_parser.parse_args(["POST", "http://example.test/items?q=1", "X-Test: 1", "name=Ada", "admin:=true"])
+    set built to httpie_transport.build_request_bytes(parsed.request)
+    expect built.ok to be yes
+    expect text.contains(built.wire, "POST /items?q=1 HTTP/1.1\r\n") to be yes
+    expect text.contains(built.wire, "Host: example.test\r\n") to be yes
+    expect text.contains(built.wire, "X-Test: 1\r\n") to be yes
+    expect text.contains(built.wire, "Content-Type: application/json\r\n") to be yes
+    expect text.contains(built.wire, "Content-Length: 27\r\n") to be yes
+    expect ends_with(built.wire, "{\"name\":\"Ada\",\"admin\":true}") to be yes
+    set auth_parsed to httpie_parser.parse_args(["GET", "http://example.test", "--auth", "alice:secret"])
+    set auth_built to httpie_transport.build_request_bytes(auth_parsed.request)
+    expect text.contains(auth_built.wire, "Authorization: Basic YWxpY2U6c2VjcmV0\r\n") to be yes
+    set bearer_parsed to httpie_parser.parse_args(["GET", "http://example.test", "--auth", "token-123"])
+    set bearer_built to httpie_transport.build_request_bytes(bearer_parsed.request)
+    expect text.contains(bearer_built.wire, "Authorization: Bearer token-123\r\n") to be yes
+end
+
+test "transport serializes urlencoded form bodies"
+    import httpie_parser
+    import httpie_transport
+    set parsed to httpie_parser.parse_args(["POST", "http://example.test/form", "-f", "name=Ada Lovelace", "city=New York", "word=café"])
+    set built to httpie_transport.build_request_bytes(parsed.request)
+    expect built.ok to be yes
+    expect text.contains(built.wire, "Content-Type: application/x-www-form-urlencoded\r\n") to be yes
+    expect ends_with(built.wire, "name=Ada%20Lovelace&city=New%20York&word=caf%C3%A9") to be yes
+end
+
+test "transport builds deterministic multipart uploads"
+    import httpie_parser
+    import httpie_transport
+    files.write("tests/.httpie_upload_tmp.txt", "hello upload")
+    set parsed to httpie_parser.parse_args(["POST", "http://example.test/upload", "title=demo", "file@tests/.httpie_upload_tmp.txt"])
+    expect parsed.ok to be yes
+    set built to httpie_transport.build_request_bytes(parsed.request)
+    expect built.ok to be yes
+    expect text.contains(built.wire, "Content-Type: multipart/form-data; boundary=----rb-httpie-boundary-7MA4YWxkTrZu0gW\r\n") to be yes
+    expect text.contains(built.wire, "name=\"title\"") to be yes
+    expect text.contains(built.wire, "name=\"file\"; filename=\".httpie_upload_tmp.txt\"") to be yes
+    expect text.contains(built.wire, "hello upload\r\n") to be yes
+    files.delete("tests/.httpie_upload_tmp.txt")
+end
+
+test "transport parses CRLF LF and chunked response streams"
+    import httpie_parser
+    import httpie_transport
+    set crlf to httpie_transport.parse_response_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Test: yes\r\n\r\nhello")
+    expect crlf.ok to be yes
+    expect crlf.status to be 200
+    expect crlf.reason to be "OK"
+    expect crlf.body to be "hello"
+    expect httpie_transport.header_get(crlf.headers, "x-test") to be "yes"
+    set lf to httpie_transport.parse_response_bytes("HTTP/1.0 404 Not Found\nContent-Length: 4\n\nnope")
+    expect lf.ok to be yes
+    expect lf.status to be 404
+    expect lf.body to be "nope"
+    set chunked to httpie_transport.parse_response_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;part=a\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    expect chunked.ok to be yes
+    expect chunked.body to be "hello world"
+end
+
+test "transport rejects malformed responses with deterministic errors"
+    import httpie_parser
+    import httpie_transport
+    set missing to httpie_transport.parse_response_bytes("HTTP/1.1 200 OK\r\n")
+    expect missing.ok to be no
+    expect text.contains(missing.error, "missing header terminator") to be yes
+    set status to httpie_transport.parse_response_bytes("NOPE\r\n\r\n")
+    expect status.ok to be no
+    expect text.contains(status.error, "status line") to be yes
+    set header to httpie_transport.parse_response_bytes("HTTP/1.1 200 OK\r\nBrokenHeader\r\n\r\n")
+    expect header.ok to be no
+    expect text.contains(header.error, "malformed response header") to be yes
+    set bad_chunk to httpie_transport.parse_response_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nx\r\n")
+    expect bad_chunk.ok to be no
+    expect text.contains(bad_chunk.error, "invalid chunk size") to be yes
+end
+
+test "scripted transport executes GET POST PUT and DELETE with headers and bodies"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set methods to ["GET", "POST", "PUT", "DELETE"]
+    for each method in methods
+        set transport to httpie_transport.scripted_transport([{status: 200, reason: "OK", version: "HTTP/1.1", headers: [{name: "Content-Type", value: "text/plain"}], body: "ok"}])
+        set args to [method, "http://example.test/items", "X-Test: 1"]
+        if method is not "GET" then
+            set args to push(args, "name=Ada")
+        end
+        set result to httpie_core.run_with_transport(args, transport)
+        expect result.exit_code to be 0
+        expect result.response.status to be 200
+        expect length(result.response.calls) to be 1
+        expect result.response.calls[0].method to be method
+        expect httpie_transport.header_get(result.response.calls[0].headers, "x-test") to be "1"
+        if method is not "GET" then
+            expect text.contains(result.response.calls[0].body, "Ada") to be yes
+        end
+    end
+end
+
+test "redirects are followed by default and final metadata is reported"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set transport to httpie_transport.scripted_transport([
+        {status: 302, reason: "Found", version: "HTTP/1.1", headers: [{name: "Location", value: "/next"}], body: ""},
+        {status: 200, reason: "OK", version: "HTTP/1.1", headers: [{name: "Content-Type", value: "text/plain"}], body: "done"}
+    ])
+    set result to httpie_core.run_with_transport(["GET", "http://api.test/start"], transport)
+    expect result.exit_code to be 0
+    expect result.response.status to be 200
+    expect result.response.redirects to be 1
+    expect length(result.response.calls) to be 2
+    expect result.response.calls[1].url to be "http://api.test/next"
+    expect text.contains(result.output, "done") to be yes
+end
+
+test "relative and absolute redirect locations resolve correctly"
+    import httpie_parser
+    import httpie_transport
+    set relative to httpie_transport.resolve_location("http://api.test/a/b/start?x=1", "../next?y=2")
+    expect relative to be "http://api.test/a/next?y=2"
+    set absolute to httpie_transport.resolve_location("http://api.test/a/b", "/root")
+    expect absolute to be "http://api.test/root"
+    set full to httpie_transport.resolve_location("http://api.test/a", "https://other.test/z")
+    expect full to be "https://other.test/z"
+    set port to httpie_transport.resolve_location("http://api.test:8080/a/start", "/next")
+    expect port to be "http://api.test:8080/next"
+    set normalized to httpie_transport.resolve_location("http://api.test/a/./b/../c", "d")
+    expect normalized to be "http://api.test/a/d"
+end
+
+test "303 and 302 POST redirects switch to GET while 307 preserves the entity"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set t303 to httpie_transport.scripted_transport([
+        {status: 303, reason: "See Other", version: "HTTP/1.1", headers: [{name: "Location", value: "/done"}], body: ""},
+        {status: 200, reason: "OK", version: "HTTP/1.1", headers: [], body: "ok"}
+    ])
+    set r303 to httpie_core.run_with_transport(["POST", "http://api.test/action", "name=Ada"], t303)
+    expect r303.exit_code to be 0
+    expect r303.response.calls[1].method to be "GET"
+    expect r303.response.calls[1].body to be ""
+    set t307 to httpie_transport.scripted_transport([
+        {status: 307, reason: "Temporary Redirect", version: "HTTP/1.1", headers: [{name: "Location", value: "/action"}], body: ""},
+        {status: 200, reason: "OK", version: "HTTP/1.1", headers: [], body: "ok"}
+    ])
+    set r307 to httpie_core.run_with_transport(["POST", "http://api.test/action", "name=Ada"], t307)
+    expect r307.exit_code to be 0
+    expect r307.response.calls[1].method to be "POST"
+    expect text.contains(r307.response.calls[1].body, "Ada") to be yes
+end
+
+test "redirect limits and no-follow behavior are deterministic"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set looping to httpie_transport.scripted_transport([
+        {status: 302, reason: "Found", version: "HTTP/1.1", headers: [{name: "Location", value: "/a"}], body: ""},
+        {status: 302, reason: "Found", version: "HTTP/1.1", headers: [{name: "Location", value: "/b"}], body: ""},
+        {status: 302, reason: "Found", version: "HTTP/1.1", headers: [{name: "Location", value: "/c"}], body: ""}
+    ])
+    set limited to httpie_core.run_with_transport(["GET", "http://api.test/start", "--max-redirects", "2"], looping)
+    expect limited.exit_code to be 1
+    expect limited.ok to be no
+    expect text.contains(limited.error, "too many redirects (max 2)") to be yes
+    expect length(limited.response.calls) to be 3
+    set stopped to httpie_transport.scripted_transport([
+        {status: 302, reason: "Found", version: "HTTP/1.1", headers: [{name: "Location", value: "/next"}], body: ""}
+    ])
+    set nofollow to httpie_core.run_with_transport(["GET", "http://api.test/start", "--no-follow"], stopped)
+    expect nofollow.exit_code to be 0
+    expect nofollow.response.status to be 302
+    expect length(nofollow.response.calls) to be 1
+end
+
+test "formatted JSON responses are pretty printed and non-JSON falls back to raw"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set json_transport to httpie_transport.scripted_transport([{status: 200, reason: "OK", version: "HTTP/1.1", headers: [{name: "Content-Type", value: "application/json"}], body: "{\"ok\":true,\"count\":2}"}])
+    set json_result to httpie_core.run_with_transport(["GET", "http://api.test/data", "--no-color"], json_transport)
+    expect json_result.exit_code to be 0
+    expect text.contains(json_result.output, "\"ok\": true") to be yes
+    expect text.contains(json_result.output, "\"count\": 2") to be yes
+    set raw_transport to httpie_transport.scripted_transport([{status: 200, reason: "OK", version: "HTTP/1.1", headers: [{name: "Content-Type", value: "text/plain"}], body: "plain <text>"}])
+    set raw_result to httpie_core.run_with_transport(["GET", "http://api.test/raw", "--no-color"], raw_transport)
+    expect raw_result.exit_code to be 0
+    expect text.contains(raw_result.output, "plain <text>") to be yes
+    set forced_transport to httpie_transport.scripted_transport([{status: 200, reason: "OK", version: "HTTP/1.1", headers: [{name: "Content-Type", value: "text/plain"}], body: "not json"}])
+    set forced_result to httpie_core.run_with_transport(["GET", "http://api.test/raw", "--format", "json", "--no-color"], forced_transport)
+    expect text.contains(forced_result.output, "not json") to be yes
+end
+
+test "raw and html formatters are pluggable and color is opt-in"
+    import httpie_format
+    set request_without_color to {color_mode: "never", output_format: "auto"}
+    set json_response to {version: "HTTP/1.1", status: 200, reason: "OK", headers: [{name: "Content-Type", value: "application/json"}], body: "{\"a\":1}"}
+    set plain to httpie_format.format_response(json_response, request_without_color)
+    expect text.contains(plain, "\u001b[") to be no
+    set request_color to {color_mode: "always", output_format: "auto"}
+    set colored to httpie_format.format_response(json_response, request_color)
+    expect text.contains(colored, "\u001b[") to be yes
+    set raw_response to {version: "HTTP/1.1", status: 200, reason: "OK", headers: [], body: "<b>raw</b>"}
+    set raw_request to {color_mode: "never", output_format: "raw"}
+    expect text.contains(httpie_format.format_response(raw_response, raw_request), "<b>raw</b>") to be yes
+    set html_request to {color_mode: "never", output_format: "html"}
+    expect text.contains(httpie_format.format_response(raw_response, html_request), "<b>raw</b>") to be yes
+end
+
+test "CLI run returns usage and version without sending requests"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set empty_transport to httpie_transport.scripted_transport([])
+    set help_result to httpie_core.run_with_transport(["--help"], empty_transport)
+    expect help_result.exit_code to be 0
+    expect text.contains(help_result.output, "Usage:") to be yes
+    expect text.contains(help_result.output, "app-httpie") to be yes
+    set version_result to httpie_core.run_with_transport(["--version"], empty_transport)
+    expect version_result.exit_code to be 0
+    expect text.contains(version_result.output, "app-httpie 0.1.0") to be yes
+end
+
+test "CLI run errors exit 2 for invalid syntax and exit 1 for transport failures"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set usage to httpie_core.run_with_transport(["GET", "http://example.test", "Bad Header:value"], httpie_transport.scripted_transport([]))
+    expect usage.ok to be no
+    expect usage.exit_code to be 2
+    expect text.contains(usage.output, "invalid header name") to be yes
+    set failing to httpie_transport.scripted_transport([{ok: no, error: "timeout after 2000ms"}])
+    set failure to httpie_core.run_with_transport(["GET", "http://example.test", "--timeout", "2"], failing)
+    expect failure.ok to be no
+    expect failure.exit_code to be 1
+    expect text.contains(failure.output, "timeout after 2000ms") to be yes
+end
+
+test "CLI dry-run and check-status are deterministic"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set dry_transport to httpie_transport.scripted_transport([])
+    set dry to httpie_core.run_with_transport(["POST", "http://example.test/items", "name=Ada", "--dry-run"], dry_transport)
+    expect dry.exit_code to be 0
+    expect text.contains(dry.output, "POST http://example.test/items") to be yes
+    expect text.contains(dry.output, "Content-Type: application/json") to be yes
+    set failing_transport to httpie_transport.scripted_transport([{status: 500, reason: "Server Error", version: "HTTP/1.1", headers: [], body: "boom"}])
+    set checked to httpie_core.run_with_transport(["GET", "http://example.test/fail", "--check-status", "--no-color"], failing_transport)
+    expect checked.exit_code to be 1
+    expect checked.response.status to be 500
+    expect text.contains(checked.output, "500 Server Error") to be yes
+end
+
+test "scripted transport reports missing responses instead of hanging"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set result to httpie_core.run_with_transport(["GET", "http://example.test/missing"], httpie_transport.scripted_transport([]))
+    expect result.ok to be no
+    expect result.exit_code to be 1
+    expect text.contains(result.error, "scripted transport has no response for call 1") to be yes
+end
+
+test "header removal syntax drops a previously declared header"
+    import httpie_parser
+    import httpie_transport
+    set parsed to httpie_parser.parse_args(["GET", "http://example.test", "X-Test: 1", "X-Test:"])
+    expect parsed.ok to be yes
+    expect httpie_transport.header_get(parsed.request.headers, "X-Test") to be nothing
+end
+
+test "URL validation handles IPv6 ports and query merging"
+    import httpie_parser
+    set ipv6 to httpie_parser.split_url("https://[::1]:8443/v1?x=1")
+    expect ipv6.ok to be yes
+    expect ipv6.scheme to be "https"
+    expect ipv6.host to be "::1"
+    expect ipv6.host_header to be "[::1]:8443"
+    expect ipv6.authority to be "[::1]:8443"
+    expect ipv6.path_and_query to be "/v1?x=1"
+    set merged to httpie_parser.parse_args(["GET", "http://example.test/a?x=1#frag", "y==2"])
+    expect merged.ok to be yes
+    expect merged.request.url to be "http://example.test/a?x=1&y=2#frag"
+end
+
+test "query parameters are percent encoded as UTF-8"
+    import httpie_parser
+    set parsed to httpie_parser.parse_args(["GET", "http://example.test/search", "q==hello world", "weird==a+b%c/d", "word==café"])
+    expect parsed.ok to be yes
+    expect parsed.request.url to be "http://example.test/search?q=hello%20world&weird=a%2Bb%25c%2Fd&word=caf%C3%A9"
+end
+
+test "stream transport wraps an injected sender record"
+    import httpie_parser
+    import httpie_transport
+    set transport to httpie_transport.stream_transport(nothing)
+    expect transport.kind to be "stream"
+    expect transport.sender to be nothing
+end

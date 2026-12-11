@@ -1,0 +1,7 @@
+// app-httpie canonical entry point. Modules are imported explicitly because
+// Redblue imports are lexical to the running file rather than re-exported.
+import httpie_parser
+import httpie_format
+import httpie_transport
+import httpie_core
+httpie_core.main(sys.argv())

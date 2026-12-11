@@ -1,0 +1,813 @@
+// Streaming transport abstraction for app-httpie.
+//
+// Redblue exposes no raw TCP or HTTP-metadata API, so the live default path
+// uses network.get/network.post for simple GET/POST calls and reports the
+// streaming-socket requirement as [BLOCKED_BY_CORE] for everything else.
+// Tests provide a scripted transport, an injected function, or a raw stream
+// adapter, keeping request framing, redirects, timeouts, auth, and response
+// parsing fully deterministic.
+import httpie_parser
+
+module httpie_transport
+    constant USER_AGENT to "app-httpie/0.1.0"
+    constant MULTIPART_BOUNDARY to "----rb-httpie-boundary-7MA4YWxkTrZu0gW"
+    constant FORM_UNRESERVED to "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-"
+
+    to rec_field(ht1_record, ht1_name, ht1_fallback)
+        if is_record(ht1_record) is no then
+            give back ht1_fallback
+        end
+        for each ht1_key in keys(ht1_record)
+            if ht1_key is ht1_name then
+                set ht1_found to collections.field(ht1_record, ht1_key)
+                if ht1_found is nothing then
+                    give back ht1_fallback
+                end
+                give back ht1_found
+            end
+        end
+        give back ht1_fallback
+    end
+
+    to copy_list(ht2_source)
+        set ht2_result to []
+        for each ht2_item in ht2_source
+            set ht2_result to push(ht2_result, ht2_item)
+        end
+        give back ht2_result
+    end
+
+    to ascii_lower(ht3_value)
+        return httpie_parser.ascii_lower(ht3_value)
+    end
+
+    to header_get(ht4_headers, ht4_name)
+        set ht4_target to ascii_lower(ht4_name)
+        for each ht4_header in ht4_headers
+            if ascii_lower(ht4_header.name) is ht4_target then
+                give back ht4_header.value
+            end
+        end
+        give back nothing
+    end
+
+    to header_has(ht5_headers, ht5_name)
+        if header_get(ht5_headers, ht5_name) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to add_header_once(ht6_headers, ht6_name, ht6_value)
+        if header_has(ht6_headers, ht6_name) is yes then
+            give back ht6_headers
+        end
+        give back push(ht6_headers, {name: ht6_name, value: ht6_value})
+    end
+
+    to remove_header(ht7_headers, ht7_name)
+        set ht7_target to ascii_lower(ht7_name)
+        set ht7_result to []
+        for each ht7_header in ht7_headers
+            if ascii_lower(ht7_header.name) is not ht7_target then
+                set ht7_result to push(ht7_result, ht7_header)
+            end
+        end
+        give back ht7_result
+    end
+
+    to replace_header(ht8_headers, ht8_name, ht8_value)
+        set ht8_result to remove_header(ht8_headers, ht8_name)
+        give back push(ht8_result, {name: ht8_name, value: ht8_value})
+    end
+
+    to basename(ht9_file_path)
+        set ht9_normalized to text.replace(ht9_file_path, "\\", "/")
+        set ht9_last to 0
+        set ht9_i to 0
+        while ht9_i < length(ht9_normalized)
+            if text.slice(ht9_normalized, ht9_i, 1) is "/" then
+                set ht9_last to ht9_i
+            end
+            set ht9_i to ht9_i + 1
+        end
+        give back text.slice(ht9_normalized, ht9_last + 1, length(ht9_normalized) - ht9_last - 1)
+    end
+
+    to form_unreserved_position(ht45_byte)
+        if ht45_byte >= 65 and ht45_byte <= 90 then
+            give back ht45_byte - 65
+        end
+        if ht45_byte >= 97 and ht45_byte <= 122 then
+            give back 26 + ht45_byte - 97
+        end
+        if ht45_byte >= 48 and ht45_byte <= 57 then
+            give back 52 + ht45_byte - 48
+        end
+        if ht45_byte is 46 then
+            give back 62
+        end
+        if ht45_byte is 95 then
+            give back 63
+        end
+        if ht45_byte is 126 then
+            give back 64
+        end
+        if ht45_byte is 45 then
+            give back 65
+        end
+        give back -1
+    end
+
+    to percent_encode(ht11_value)
+        set ht11_source to to_text(ht11_value)
+        set ht11_encoded to bytes.from_text(ht11_source)
+        set ht11_parts to []
+        set ht11_i to 0
+        while ht11_i < length(ht11_encoded)
+            set ht11_byte to ht11_encoded[ht11_i]
+            set ht11_position to form_unreserved_position(ht11_byte)
+            if ht11_position >= 0 then
+                set ht11_parts to push(ht11_parts, text.slice(FORM_UNRESERVED, ht11_position, 1))
+            else
+                set ht11_hex to "0123456789ABCDEF"
+                set ht11_high to math.floor(ht11_byte / 16)
+                set ht11_low to ht11_byte % 16
+                set ht11_parts to push(ht11_parts, "%" + text.slice(ht11_hex, ht11_high, 1) + text.slice(ht11_hex, ht11_low, 1))
+            end
+            set ht11_i to ht11_i + 1
+        end
+        give back text.join(ht11_parts, "")
+    end
+
+    to clone_request(ht12_request)
+        return {
+            method: ht12_request.method,
+            url: ht12_request.url,
+            original_url: ht12_request.original_url,
+            headers: copy_list(ht12_request.headers),
+            query: copy_list(ht12_request.query),
+            fields: copy_list(ht12_request.fields),
+            files: copy_list(ht12_request.files),
+            body: ht12_request.body,
+            content_type: ht12_request.content_type,
+            timeout_ms: ht12_request.timeout_ms,
+            follow_redirects: ht12_request.follow_redirects,
+            max_redirects: ht12_request.max_redirects,
+            auth: ht12_request.auth,
+            form: ht12_request.form,
+            multipart: ht12_request.multipart,
+            output_format: ht12_request.output_format,
+            color_mode: ht12_request.color_mode,
+            verbose: ht12_request.verbose,
+            check_status: ht12_request.check_status,
+            redirect_count: ht12_request.redirect_count
+        }
+    end
+
+    to json_field_parts(ht13_request)
+        set ht13_parts to []
+        for each ht13_field in ht13_request.fields
+            if ht13_field.raw is yes then
+                set ht13_encoded_value to to_text(ht13_field.value)
+            else
+                set ht13_encoded_value to json.stringify(to_text(ht13_field.value))
+            end
+            set ht13_parts to push(ht13_parts, json.stringify(ht13_field.name) + ":" + ht13_encoded_value)
+        end
+        give back ht13_parts
+    end
+
+    to form_field_parts(ht14_request)
+        set ht14_parts to []
+        for each ht14_field in ht14_request.fields
+            set ht14_parts to push(ht14_parts, percent_encode(ht14_field.name) + "=" + percent_encode(ht14_field.value))
+        end
+        give back ht14_parts
+    end
+
+    to multipart_body(ht15_request)
+        set ht15_parts to []
+        for each ht15_field in ht15_request.fields
+            set ht15_parts to push(ht15_parts, "--" + MULTIPART_BOUNDARY + "\r\n")
+            set ht15_parts to push(ht15_parts, "Content-Disposition: form-data; name=\"" + ht15_field.name + "\"\r\n\r\n")
+            set ht15_parts to push(ht15_parts, to_text(ht15_field.value) + "\r\n")
+        end
+        for each ht15_upload in ht15_request.files
+            set ht15_content to ""
+            try
+                set ht15_content to files.read(ht15_upload.path)
+            catch read_error
+                give back {ok: no, body: "", content_type: "", error: "cannot read upload: " + ht15_upload.path}
+            end
+            set ht15_parts to push(ht15_parts, "--" + MULTIPART_BOUNDARY + "\r\n")
+            set ht15_parts to push(ht15_parts, "Content-Disposition: form-data; name=\"" + ht15_upload.name + "\"; filename=\"" + basename(ht15_upload.path) + "\"\r\n")
+            set ht15_parts to push(ht15_parts, "Content-Type: application/octet-stream\r\n\r\n")
+            set ht15_parts to push(ht15_parts, ht15_content + "\r\n")
+        end
+        set ht15_parts to push(ht15_parts, "--" + MULTIPART_BOUNDARY + "--\r\n")
+        give back {ok: yes, body: text.join(ht15_parts, ""), content_type: "multipart/form-data; boundary=" + MULTIPART_BOUNDARY, error: ""}
+    end
+
+    to prepare_body(ht16_request)
+        if length(ht16_request.files) > 0 then
+            set ht16_multipart to multipart_body(ht16_request)
+            if ht16_multipart.ok is no then
+                give back ht16_multipart
+            end
+            set ht16_request.body to ht16_multipart.body
+            set ht16_request.content_type to ht16_multipart.content_type
+            give back {ok: yes, request: ht16_request, error: ""}
+        end
+        if length(ht16_request.fields) > 0 then
+            if ht16_request.form is yes then
+                set ht16_request.body to text.join(form_field_parts(ht16_request), "&")
+                set ht16_request.content_type to "application/x-www-form-urlencoded"
+            else
+                set ht16_request.body to "{" + text.join(json_field_parts(ht16_request), ",") + "}"
+                set ht16_request.content_type to "application/json"
+            end
+            give back {ok: yes, request: ht16_request, error: ""}
+        end
+        if ht16_request.body is not "" and ht16_request.content_type is "" then
+            set ht16_request.content_type to "text/plain; charset=utf-8"
+        end
+        give back {ok: yes, request: ht16_request, error: ""}
+    end
+
+    to effective_headers(ht17_request)
+        set ht17_headers to copy_list(ht17_request.headers)
+        set split to httpie_parser.split_url(ht17_request.url)
+        if split.ok is yes then
+            set ht17_headers to add_header_once(ht17_headers, "Host", split.host_header)
+        end
+        set ht17_headers to add_header_once(ht17_headers, "User-Agent", USER_AGENT)
+        set ht17_headers to add_header_once(ht17_headers, "Accept", "application/json, */*")
+        if ht17_request.content_type is not "" then
+            set ht17_headers to add_header_once(ht17_headers, "Content-Type", ht17_request.content_type)
+        end
+        if ht17_request.auth.kind is "basic" then
+            set ht17_token to base64.encode(ht17_request.auth.user + ":" + ht17_request.auth.password)
+            set ht17_headers to add_header_once(ht17_headers, "Authorization", "Basic " + ht17_token)
+        else if ht17_request.auth.kind is "bearer" then
+            set ht17_headers to add_header_once(ht17_headers, "Authorization", "Bearer " + ht17_request.auth.token)
+        end
+        if ht17_request.body is not "" then
+            set ht17_headers to add_header_once(ht17_headers, "Content-Length", to_text(length(bytes.from_text(ht17_request.body))))
+        end
+        set ht17_headers to add_header_once(ht17_headers, "Connection", "close")
+        give back ht17_headers
+    end
+
+    to prepare(ht18_request)
+        set ht18_prepared to prepare_body(ht18_request)
+        if ht18_prepared.ok is no then
+            give back {ok: no, request: ht18_request, error: ht18_prepared.error}
+        end
+        set ht18_request to ht18_prepared.request
+        set ht18_request.headers to effective_headers(ht18_request)
+        give back {ok: yes, request: ht18_request, error: ""}
+    end
+
+    to request_target(ht19_url)
+        set split to httpie_parser.split_url(ht19_url)
+        if split.ok is no then
+            give back "/"
+        end
+        give back split.path_and_query
+    end
+
+    to build_request_bytes(ht20_request)
+        set ht20_prepared to prepare(ht20_request)
+        if ht20_prepared.ok is no then
+            give back {ok: no, wire: "", request: ht20_request, error: ht20_prepared.error}
+        end
+        set ht20_request to ht20_prepared.request
+        set ht20_parts to []
+        set ht20_parts to push(ht20_parts, ht20_request.method + " " + request_target(ht20_request.url) + " HTTP/1.1\r\n")
+        for each ht20_header in ht20_request.headers
+            set ht20_parts to push(ht20_parts, ht20_header.name + ": " + ht20_header.value + "\r\n")
+        end
+        set ht20_parts to push(ht20_parts, "\r\n")
+        if ht20_request.body is not "" then
+            set ht20_parts to push(ht20_parts, ht20_request.body)
+        end
+        give back {ok: yes, wire: text.join(ht20_parts, ""), request: ht20_request, error: ""}
+    end
+
+    to normalize_response(ht21_value, ht21_url)
+        if is_text(ht21_value) then
+            set ht21_body_text to ht21_value
+            set ht21_content_type to ""
+            if starts_with(text.trim(ht21_body_text), "{") or starts_with(text.trim(ht21_body_text), "[") then
+                set ht21_content_type to "application/json"
+            end
+            give back {
+                ok: yes,
+                status: 200,
+                reason: "OK",
+                version: "HTTP/1.1",
+                headers: [{name: "Content-Type", value: ht21_content_type}],
+                body: ht21_body_text,
+                final_url: ht21_url,
+                redirects: 0,
+                error: ""
+            }
+        end
+        if is_record(ht21_value) is no then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht21_url, redirects: 0, error: "transport must return text or a response object"}
+        end
+        set ht21_ok_value to rec_field(ht21_value, "ok", yes)
+        set ht21_status_value to rec_field(ht21_value, "status", 200)
+        set ht21_reason_value to rec_field(ht21_value, "reason", "")
+        set ht21_version_value to rec_field(ht21_value, "version", "HTTP/1.1")
+        set ht21_headers_value to rec_field(ht21_value, "headers", [])
+        set ht21_body_value to rec_field(ht21_value, "body", "")
+        set ht21_error_value to rec_field(ht21_value, "error", "")
+        set ht21_blocked_value to rec_field(ht21_value, "blocked", no)
+        set ht21_final_value to rec_field(ht21_value, "final_url", ht21_url)
+        set ht21_redirects_value to rec_field(ht21_value, "redirects", 0)
+        if is_number(ht21_status_value) is no then
+            set ht21_status_value to 200
+        end
+        set ht21_status_value to math.floor(ht21_status_value)
+        if not is_text(ht21_reason_value) then
+            set ht21_reason_value to ""
+        end
+        if not is_text(ht21_version_value) then
+            set ht21_version_value to "HTTP/1.1"
+        end
+        if is_list(ht21_headers_value) is no then
+            set ht21_headers_value to []
+        end
+        if not is_text(ht21_body_value) then
+            set ht21_body_value to to_text(ht21_body_value)
+        end
+        if ht21_ok_value is no then
+            set ht21_body_value to ""
+        end
+        give back {
+            ok: ht21_ok_value,
+            status: ht21_status_value,
+            reason: ht21_reason_value,
+            version: ht21_version_value,
+            headers: ht21_headers_value,
+            body: ht21_body_value,
+            final_url: ht21_final_value,
+            redirects: ht21_redirects_value,
+            blocked: ht21_blocked_value,
+            error: ht21_error_value
+        }
+    end
+
+    to scripted_transport(ht22_responses)
+        give back {kind: "scripted", responses: ht22_responses, index: 0, calls: []}
+    end
+
+    to stream_transport(ht23_raw_sender)
+        give back {kind: "stream", sender: ht23_raw_sender, calls: []}
+    end
+
+    to only_default_headers(ht40_headers)
+        for each ht40_header in ht40_headers
+            set ht40_name to ascii_lower(ht40_header.name)
+            if ht40_name is not "host" and ht40_name is not "user-agent" and ht40_name is not "accept" and ht40_name is not "connection" and ht40_name is not "content-length" and ht40_name is not "content-type" then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to default_transport(ht24_request)
+        if ht24_request.method is "GET" and length(ht24_request.body) is 0 and only_default_headers(ht24_request.headers) is yes then
+            try
+                set ht24_body_text to network.get(ht24_request.url)
+                give back {ok: yes, status: 200, reason: "OK", version: "HTTP/1.1", headers: [], body: to_text(ht24_body_text), final_url: ht24_request.url, redirects: 0, error: ""}
+            catch get_error
+                give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht24_request.url, redirects: 0, error: "request failed: " + to_text(get_error)}
+            end
+        end
+        if ht24_request.method is "POST" and only_default_headers(ht24_request.headers) is yes then
+            try
+                set ht24_body_text to network.post(ht24_request.url, ht24_request.body)
+                give back {ok: yes, status: 200, reason: "OK", version: "HTTP/1.1", headers: [], body: to_text(ht24_body_text), final_url: ht24_request.url, redirects: 0, error: ""}
+            catch post_error
+                give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht24_request.url, redirects: 0, error: "request failed: " + to_text(post_error)}
+            end
+        end
+        give back {
+            ok: no,
+            status: 0,
+            reason: "",
+            version: "",
+            headers: [],
+            body: "",
+            final_url: ht24_request.url,
+            redirects: 0,
+            blocked: yes,
+            error: "[BLOCKED_BY_CORE] live " + ht24_request.method + " with headers, auth, timeout, or redirects needs a streaming HTTP socket API; inject a transport for deterministic runs"
+        }
+    end
+
+    to send_once(ht25_request, ht25_transport)
+        if ht25_transport is nothing then
+            give back normalize_response(default_transport(ht25_request), ht25_request.url)
+        end
+        if is_record(ht25_transport) is yes then
+            set ht25_kind to rec_field(ht25_transport, "kind", "")
+            if ht25_kind is "scripted" then
+                set ht25_responses to rec_field(ht25_transport, "responses", [])
+                set ht25_index to ht25_request.redirect_count
+                if ht25_index >= length(ht25_responses) then
+                    return {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht25_request.url, redirects: ht25_index, error: "scripted transport has no response for call " + to_text(ht25_index + 1)}
+                end
+                give back normalize_response(ht25_responses[ht25_index], ht25_request.url)
+            end
+            if ht25_kind is "stream" then
+                set ht25_built to build_request_bytes(ht25_request)
+                if ht25_built.ok is no then
+                    return {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht25_request.url, redirects: 0, error: ht25_built.error}
+                end
+                set ht25_sender to rec_field(ht25_transport, "sender", nothing)
+                if ht25_sender is nothing then
+                    return {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht25_request.url, redirects: 0, error: "stream transport has no sender"}
+                end
+                try
+                    set ht25_raw to ht25_sender(ht25_built.wire)
+                    set ht25_parsed to parse_response_bytes(to_text(ht25_raw))
+                    if ht25_parsed.ok is no then
+                        return ht25_parsed
+                    end
+                    set ht25_parsed.final_url to ht25_request.url
+                    give back ht25_parsed
+                catch stream_error
+                    give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht25_request.url, redirects: 0, error: "stream transport failed: " + to_text(stream_error)}
+                end
+            end
+            if ht25_kind is "network" then
+                return normalize_response(default_transport(ht25_request), ht25_request.url)
+            end
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht25_request.url, redirects: 0, error: "unsupported transport: " + ht25_kind}
+        end
+        set ht25_result to nothing
+        try
+            set ht25_result to ht25_transport(ht25_request)
+        catch call_error
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht25_request.url, redirects: 0, error: "transport failed: " + to_text(call_error)}
+        end
+        give back normalize_response(ht25_result, ht25_request.url)
+    end
+
+    to is_redirect_status(ht26_status)
+        if ht26_status is 301 or ht26_status is 302 or ht26_status is 303 or ht26_status is 307 or ht26_status is 308 then
+            give back yes
+        end
+        give back no
+    end
+
+    to strip_entity_headers(ht27_headers)
+        set ht27_result to remove_header(ht27_headers, "Content-Length")
+        set ht27_result to remove_header(ht27_result, "Content-Type")
+        set ht27_result to remove_header(ht27_result, "Transfer-Encoding")
+        give back ht27_result
+    end
+
+    to normalize_path(ht42_path)
+        set ht42_parts to []
+        for each ht42_segment in text.split(ht42_path, "/")
+            if ht42_segment is "" or ht42_segment is "." then
+                set ht42_segment to ""
+            else if ht42_segment is ".." then
+                if length(ht42_parts) > 0 then
+                    set ht44_kept to []
+                    set ht44_i to 0
+                    while ht44_i < length(ht42_parts) - 1
+                        set ht44_kept to push(ht44_kept, ht42_parts[ht44_i])
+                        set ht44_i to ht44_i + 1
+                    end
+                    set ht42_parts to ht44_kept
+                end
+                set ht42_segment to ""
+            end
+            if ht42_segment is not "" then
+                set ht42_parts to push(ht42_parts, ht42_segment)
+            end
+        end
+        set ht42_result to text.join(ht42_parts, "/")
+        if starts_with(ht42_path, "/") then
+            set ht42_result to "/" + ht42_result
+        end
+        if ht42_result is "" then
+            set ht42_result to "/"
+        end
+        give back ht42_result
+    end
+
+    to normalize_location(ht43_url)
+        set ht43_split to httpie_parser.split_url(ht43_url)
+        if ht43_split.ok is no then
+            give back ht43_url
+        end
+        set ht43_result to ht43_split.scheme + "://" + ht43_split.authority + normalize_path(ht43_split.path)
+        if ht43_split.query is not "" then
+            set ht43_result to ht43_result + "?" + ht43_split.query
+        end
+        if ht43_split.fragment is not "" then
+            set ht43_result to ht43_result + "#" + ht43_split.fragment
+        end
+        give back ht43_result
+    end
+
+    to resolve_location_raw(ht28_base_url, ht28_location)
+        if not is_text(ht28_location) then
+            give back ht28_base_url
+        end
+        set ht28_target to text.trim(ht28_location)
+        if starts_with(ht28_target, "http://") or starts_with(ht28_target, "https://") then
+            give back ht28_target
+        end
+        set split to httpie_parser.split_url(ht28_base_url)
+        if split.ok is no then
+            give back ht28_target
+        end
+        set ht28_prefix to split.scheme + "://" + split.authority
+        if starts_with(ht28_target, "//") then
+            give back split.scheme + ":" + ht28_target
+        end
+        if starts_with(ht28_target, "/") then
+            give back ht28_prefix + ht28_target
+        end
+        if starts_with(ht28_target, "?") then
+            give back ht28_prefix + split.path + ht28_target
+        end
+        if starts_with(ht28_target, "#") then
+            give back ht28_prefix + split.path_and_query + ht28_target
+        end
+        set path to split.path
+        set ht28_last to 0
+        set ht28_i to 0
+        while ht28_i < length(path)
+            if text.slice(path, ht28_i, 1) is "/" then
+                set ht28_last to ht28_i
+            end
+            set ht28_i to ht28_i + 1
+        end
+        set ht28_directory to text.slice(path, 0, ht28_last + 1)
+        give back ht28_prefix + ht28_directory + ht28_target
+    end
+
+
+    to resolve_location(ht28_base_url, ht28_location)
+        give back normalize_location(resolve_location_raw(ht28_base_url, ht28_location))
+    end
+
+    to redirect_method(ht29_request, ht29_status)
+        if ht29_status is 303 then
+            if ht29_request.method is "HEAD" then
+                give back "HEAD"
+            end
+            give back "GET"
+        end
+        if ht29_status is 301 or ht29_status is 302 then
+            if ht29_request.method is "POST" then
+                give back "GET"
+            end
+        end
+        give back ht29_request.method
+    end
+
+    to build_redirect(ht30_request, ht30_response)
+        set ht30_location to header_get(ht30_response.headers, "Location")
+        if ht30_location is nothing then
+            give back nothing
+        end
+        set ht30_next to clone_request(ht30_request)
+        set ht30_next.url to resolve_location(ht30_request.url, ht30_location)
+        set ht30_next.original_url to ht30_next.url
+        set ht30_next.redirect_count to ht30_request.redirect_count + 1
+        set ht30_next_method to redirect_method(ht30_request, ht30_response.status)
+        if ht30_next_method is not ht30_request.method then
+            set ht30_next.method to ht30_next_method
+            set ht30_next.body to ""
+            set ht30_next.fields to []
+            set ht30_next.files to []
+            set ht30_next.content_type to ""
+            set ht30_next.headers to strip_entity_headers(ht30_next.headers)
+        end
+        give back ht30_next
+    end
+
+    to execute(ht31_request, ht31_transport)
+        set ht31_prepared to prepare(ht31_request)
+        if ht31_prepared.ok is no then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: ht31_request.url, redirects: 0, error: ht31_prepared.error}
+        end
+        set ht31_current to ht31_prepared.request
+        set ht31_redirects to 0
+        set ht31_finished to no
+        set ht31_final_response to nothing
+        set ht31_calls to []
+        while ht31_finished is no
+            set ht31_calls to push(ht31_calls, ht31_current)
+            set ht31_response to send_once(ht31_current, ht31_transport)
+            if ht31_response.ok is no then
+                set ht31_response.calls to ht31_calls
+                give back ht31_response
+            end
+            set ht31_response.final_url to ht31_current.url
+            set ht31_response.redirects to ht31_redirects
+            set ht31_response.calls to ht31_calls
+            set ht31_next to nothing
+            if ht31_current.follow_redirects is yes and is_redirect_status(ht31_response.status) is yes then
+                set ht31_next to build_redirect(ht31_current, ht31_response)
+            end
+            if ht31_next is nothing then
+                set ht31_final_response to ht31_response
+                set ht31_finished to yes
+            else if ht31_redirects >= ht31_current.max_redirects then
+                give back {
+                    ok: no,
+                    status: ht31_response.status,
+                    reason: ht31_response.reason,
+                    version: ht31_response.version,
+                    headers: ht31_response.headers,
+                    body: "",
+                    final_url: ht31_current.url,
+                    redirects: ht31_redirects,
+                    calls: ht31_calls,
+                    error: "too many redirects (max " + to_text(ht31_current.max_redirects) + ")"
+                }
+            else
+                set ht31_current to ht31_next
+                set ht31_redirects to ht31_redirects + 1
+            end
+        end
+        set ht31_final_response.calls to ht31_calls
+        give back ht31_final_response
+    end
+
+    to hex_value(ht32_ch)
+        set ht32_pos to text.index_of("0123456789abcdef", httpie_parser.ascii_lower(ht32_ch))
+        give back ht32_pos
+    end
+
+    to parse_chunk_size(ht33_line)
+        set ht33_code_part to text.trim(ht33_line)
+        set ht33_semi to text.index_of(ht33_code_part, ";")
+        if ht33_semi is not nothing then
+            set ht33_code_part to text.slice(ht33_code_part, 0, ht33_semi)
+        end
+        set ht33_code_part to text.trim(ht33_code_part)
+        if ht33_code_part is "" then
+            give back {ok: no, size: 0}
+        end
+        set ht33_size to 0
+        set ht33_i to 0
+        while ht33_i < length(ht33_code_part)
+            set ht33_digit to hex_value(text.slice(ht33_code_part, ht33_i, 1))
+            if ht33_digit is nothing then
+                give back {ok: no, size: 0}
+            end
+            set ht33_size to ht33_size * 16 + ht33_digit
+            set ht33_i to ht33_i + 1
+        end
+        give back {ok: yes, size: ht33_size}
+    end
+
+    to decode_chunked(ht34_body)
+        set ht34_position to 0
+        set ht34_parts to []
+        while ht34_position < length(ht34_body)
+            set ht34_remainder to text.slice(ht34_body, ht34_position, length(ht34_body) - ht34_position)
+            set ht34_line_end to text.index_of(ht34_remainder, "\r\n")
+            set ht34_separator to 2
+            if ht34_line_end is nothing then
+                set ht34_line_end to text.index_of(ht34_remainder, "\n")
+                set ht34_separator to 1
+            end
+            if ht34_line_end is nothing then
+                give back {ok: no, body: "", error: "malformed chunked body: missing chunk size line"}
+            end
+            set ht34_line to text.slice(ht34_remainder, 0, ht34_line_end)
+            set ht34_size_result to parse_chunk_size(ht34_line)
+            if ht34_size_result.ok is no then
+                give back {ok: no, body: "", error: "malformed chunked body: invalid chunk size"}
+            end
+            set ht34_position to ht34_position + ht34_line_end + ht34_separator
+            if ht34_size_result.size is 0 then
+                give back {ok: yes, body: text.join(ht34_parts, ""), error: ""}
+            end
+            if ht34_position + ht34_size_result.size > length(ht34_body) then
+                give back {ok: no, body: "", error: "malformed chunked body: incomplete chunk"}
+            end
+            set ht34_parts to push(ht34_parts, text.slice(ht34_body, ht34_position, ht34_size_result.size))
+            set ht34_position to ht34_position + ht34_size_result.size
+            if starts_with(text.slice(ht34_body, ht34_position, length(ht34_body) - ht34_position), "\r\n") then
+                set ht34_position to ht34_position + 2
+            else if starts_with(text.slice(ht34_body, ht34_position, length(ht34_body) - ht34_position), "\n") then
+                set ht34_position to ht34_position + 1
+            end
+        end
+        give back {ok: yes, body: text.join(ht34_parts, ""), error: ""}
+    end
+
+    to find_header_end(ht35_raw)
+        set ht35_crlf to text.index_of(ht35_raw, "\r\n\r\n")
+        set ht35_lf to text.index_of(ht35_raw, "\n\n")
+        if ht35_crlf is not nothing then
+            if ht35_lf is nothing then
+                give back {ok: yes, index: ht35_crlf, length: 4}
+            end
+            if ht35_crlf <= ht35_lf then
+                give back {ok: yes, index: ht35_crlf, length: 4}
+            end
+        end
+        if ht35_lf is not nothing then
+            give back {ok: yes, index: ht35_lf, length: 2}
+        end
+        give back {ok: no, index: nothing, length: 0}
+    end
+
+    to parse_response_bytes(ht36_raw)
+        if not is_text(ht36_raw) then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "response must be text"}
+        end
+        set ht36_header_end to find_header_end(ht36_raw)
+        if ht36_header_end.ok is no then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response: missing header terminator"}
+        end
+        set ht36_head to text.slice(ht36_raw, 0, ht36_header_end.index)
+        set ht36_body to text.slice(ht36_raw, ht36_header_end.index + ht36_header_end.length, length(ht36_raw) - ht36_header_end.index - ht36_header_end.length)
+        set ht36_lines to text.split(ht36_head, "\n")
+        if length(ht36_lines) is 0 then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response: empty"}
+        end
+        set ht36_first to text.trim(text.replace(ht36_lines[0], "\r", ""))
+        set ht36_status_parts to text.split(ht36_first, " ")
+        if length(ht36_status_parts) < 2 then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response status line"}
+        end
+        set ht36_version to ht36_status_parts[0]
+        if starts_with(ht36_version, "HTTP/") is no then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response status line"}
+        end
+        set ht36_status_number to nothing
+        try
+            set ht36_status_number to to_number(ht36_status_parts[1])
+        catch status_error
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response status line"}
+        end
+        set ht36_status to math.floor(ht36_status_number)
+        if ht36_status < 100 or ht36_status > 599 then
+            give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response status line"}
+        end
+        set ht36_reason_parts to []
+        set ht36_rp_i to 2
+        while ht36_rp_i < length(ht36_status_parts)
+            set ht36_reason_parts to push(ht36_reason_parts, ht36_status_parts[ht36_rp_i])
+            set ht36_rp_i to ht36_rp_i + 1
+        end
+        set ht36_reason to text.join(ht36_reason_parts, " ")
+        set ht36_headers to []
+        set ht36_line_index to 1
+        while ht36_line_index < length(ht36_lines)
+            set ht36_line to text.trim(text.replace(ht36_lines[ht36_line_index], "\r", ""))
+            if ht36_line is not "" then
+                set ht36_colon to text.index_of(ht36_line, ":")
+                if ht36_colon is nothing then
+                    give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response header: " + ht36_line}
+                end
+                set ht36_name to text.trim(text.slice(ht36_line, 0, ht36_colon))
+                set ht36_value to text.trim(text.slice(ht36_line, ht36_colon + 1, length(ht36_line) - ht36_colon - 1))
+                if ht36_name is "" then
+                    give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response header: missing name"}
+                end
+                set ht36_headers to push(ht36_headers, {name: ht36_name, value: ht36_value})
+            end
+            set ht36_line_index to ht36_line_index + 1
+        end
+        set ht36_transfer to header_get(ht36_headers, "Transfer-Encoding")
+        if ht36_transfer is not nothing then
+            if text.contains(ascii_lower(ht36_transfer), "chunked") then
+                set ht36_decoded to decode_chunked(ht36_body)
+                if ht36_decoded.ok is no then
+                    give back {ok: no, status: ht36_status, reason: ht36_reason, version: ht36_version, headers: ht36_headers, body: "", final_url: "", redirects: 0, error: ht36_decoded.error}
+                end
+                set ht36_body to ht36_decoded.body
+            end
+        else
+            set ht36_length_text to header_get(ht36_headers, "Content-Length")
+            if ht36_length_text is not nothing then
+                if regex.is_match(text.trim(ht36_length_text), "^[0-9]+$") then
+                    set ht36_wanted to math.floor(to_number(text.trim(ht36_length_text)))
+                    if length(bytes.from_text(ht36_body)) > ht36_wanted then
+                        set ht36_body to text.slice(ht36_body, 0, ht36_wanted)
+                    end
+                end
+            end
+        end
+        give back {ok: yes, status: ht36_status, reason: ht36_reason, version: ht36_version, headers: ht36_headers, body: ht36_body, final_url: "", redirects: 0, error: ""}
+    end
+
+    export all
+end

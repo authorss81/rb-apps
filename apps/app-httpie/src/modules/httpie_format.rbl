@@ -1,0 +1,352 @@
+// Response formatters for app-httpie.
+//
+// The auto formatter pretty-prints JSON object/array bodies, returns HTML
+// through the HTML formatter, and falls back to raw text for everything else.
+module httpie_format
+    constant MAX_PRETTY_BYTES to 262144
+    constant MAX_PRETTY_DEPTH to 128
+    constant RESET to "\u001b[0m"
+    constant COLOR_STRING to "32"
+    constant COLOR_NUMBER to "36"
+    constant COLOR_BOOLEAN to "35"
+    constant COLOR_NULL to "31"
+    constant COLOR_PUNCT to "90"
+    constant COLOR_HEADER to "1"
+
+    to rec_field(hf1_record, hf1_name, hf1_fallback)
+        if is_record(hf1_record) is no then
+            give back hf1_fallback
+        end
+        for each hf1_key in keys(hf1_record)
+            if hf1_key is hf1_name then
+                set hf1_found to collections.field(hf1_record, hf1_key)
+                if hf1_found is nothing then
+                    give back hf1_fallback
+                end
+                give back hf1_found
+            end
+        end
+        give back hf1_fallback
+    end
+
+    to header_get(hf2_headers, hf2_name)
+        if is_list(hf2_headers) is no then
+            give back nothing
+        end
+        set hf2_target to text.lowercase(hf2_name)
+        for each hf2_header in hf2_headers
+            if text.lowercase(hf2_header.name) is hf2_target then
+                give back hf2_header.value
+            end
+        end
+        give back nothing
+    end
+
+    to color_enabled(hf3_mode)
+        if hf3_mode is "always" then
+            give back yes
+        end
+        give back no
+    end
+
+    to colorize(hf4_value, hf4_code, hf4_enabled)
+        if hf4_enabled is no then
+            give back hf4_value
+        end
+        give back "\u001b[" + hf4_code + "m" + hf4_value + RESET
+    end
+
+    to indent_text(hf5_level)
+        set hf5_parts to []
+        set hf5_i to 0
+        while hf5_i < hf5_level
+            set hf5_parts to push(hf5_parts, "  ")
+            set hf5_i to hf5_i + 1
+        end
+        give back text.join(hf5_parts, "")
+    end
+
+    to strip_bom(hf6_source)
+        if is_text(hf6_source) is no then
+            give back ""
+        end
+        if length(hf6_source) >= 1 then
+            if text.slice(hf6_source, 0, 1) is "\uFEFF" then
+                give back text.slice(hf6_source, 1, length(hf6_source) - 1)
+            end
+        end
+        give back hf6_source
+    end
+
+    to pretty_text(hf7_source)
+        if length(bytes.from_text(hf7_source)) > MAX_PRETTY_BYTES then
+            give back hf7_source
+        end
+        set hf7_parts to []
+        set hf7_depth to 0
+        set hf7_in_string to no
+        set hf7_escaped to no
+        set hf7_i to 0
+        set hf7_out_chars to 0
+        while hf7_i < length(hf7_source)
+            set hf7_ch to text.slice(hf7_source, hf7_i, 1)
+            if hf7_in_string is yes then
+                set hf7_parts to push(hf7_parts, hf7_ch)
+                set hf7_out_chars to hf7_out_chars + 1
+                if hf7_escaped is yes then
+                    set hf7_escaped to no
+                else if hf7_ch is "\\" then
+                    set hf7_escaped to yes
+                else if hf7_ch is "\"" then
+                    set hf7_in_string to no
+                end
+            else if hf7_ch is "\"" then
+                set hf7_in_string to yes
+                set hf7_parts to push(hf7_parts, hf7_ch)
+                set hf7_out_chars to hf7_out_chars + 1
+            else if hf7_ch is "{" or hf7_ch is "[" then
+                set hf7_parts to push(hf7_parts, hf7_ch)
+                set hf7_out_chars to hf7_out_chars + 1
+                set hf7_depth to hf7_depth + 1
+                if hf7_depth > MAX_PRETTY_DEPTH then
+                    give back hf7_source
+                end
+                set hf7_next_ch to ""
+                if hf7_i + 1 < length(hf7_source) then
+                    set hf7_next_ch to text.slice(hf7_source, hf7_i + 1, 1)
+                end
+                if (hf7_ch is "{" and hf7_next_ch is "}") or (hf7_ch is "[" and hf7_next_ch is "]") then
+                    set hf7_parts to push(hf7_parts, hf7_next_ch)
+                    set hf7_out_chars to hf7_out_chars + 1
+                    set hf7_depth to hf7_depth - 1
+                    set hf7_i to hf7_i + 1
+                else
+                    set hf7_parts to push(hf7_parts, "\n")
+                    set hf7_parts to push(hf7_parts, indent_text(hf7_depth))
+                    set hf7_out_chars to hf7_out_chars + 1 + hf7_depth * 2
+                end
+            else if hf7_ch is "}" or hf7_ch is "]" then
+                set hf7_depth to hf7_depth - 1
+                set hf7_parts to push(hf7_parts, "\n")
+                set hf7_parts to push(hf7_parts, indent_text(hf7_depth))
+                set hf7_parts to push(hf7_parts, hf7_ch)
+                set hf7_out_chars to hf7_out_chars + 2 + hf7_depth * 2
+            else if hf7_ch is "," then
+                set hf7_parts to push(hf7_parts, ",\n")
+                set hf7_parts to push(hf7_parts, indent_text(hf7_depth))
+                set hf7_out_chars to hf7_out_chars + 2 + hf7_depth * 2
+            else if hf7_ch is ":" then
+                set hf7_parts to push(hf7_parts, ": ")
+                set hf7_out_chars to hf7_out_chars + 2
+            else if hf7_ch is " " or hf7_ch is "\t" or hf7_ch is "\n" or hf7_ch is "\r" then
+                set hf7_parts to hf7_parts
+            else
+                set hf7_parts to push(hf7_parts, hf7_ch)
+                set hf7_out_chars to hf7_out_chars + 1
+            end
+            if hf7_out_chars > MAX_PRETTY_BYTES then
+                give back hf7_source
+            end
+            set hf7_i to hf7_i + 1
+        end
+        give back text.join(hf7_parts, "")
+    end
+
+    to colorize_json(hf8_source, hf8_enabled)
+        if hf8_enabled is no then
+            give back hf8_source
+        end
+        set hf8_parts to []
+        set hf8_in_string to no
+        set hf8_escaped to no
+        set hf8_token to ""
+        set hf8_i to 0
+        while hf8_i < length(hf8_source)
+            set hf8_ch to text.slice(hf8_source, hf8_i, 1)
+            if hf8_in_string is yes then
+                set hf8_token to hf8_token + hf8_ch
+                if hf8_escaped is yes then
+                    set hf8_escaped to no
+                else if hf8_ch is "\\" then
+                    set hf8_escaped to yes
+                else if hf8_ch is "\"" then
+                    set hf8_in_string to no
+                    set hf8_parts to push(hf8_parts, colorize(hf8_token, COLOR_STRING, hf8_enabled))
+                    set hf8_token to ""
+                end
+            else if hf8_ch is "\"" then
+                set hf8_in_string to yes
+                set hf8_token to hf8_ch
+            else if regex.is_match(hf8_ch, "^[0-9-]$") and hf8_token is "" then
+                set hf8_token to hf8_ch
+            else if hf8_token is not "" and regex.is_match(hf8_ch, "^[0-9.eE+-]$") then
+                set hf8_token to hf8_token + hf8_ch
+            else
+                if hf8_token is not "" then
+                    set hf8_parts to push(hf8_parts, colorize(hf8_token, COLOR_NUMBER, hf8_enabled))
+                    set hf8_token to ""
+                end
+                set hf8_word_end to hf8_i
+                while hf8_word_end < length(hf8_source)
+                    set hf8_word_ch to text.slice(hf8_source, hf8_word_end, 1)
+                    if regex.is_match(hf8_word_ch, "^[A-Za-z]$") is no then
+                        break
+                    end
+                    set hf8_word_end to hf8_word_end + 1
+                end
+                if hf8_word_end > hf8_i then
+                    set hf8_word to text.slice(hf8_source, hf8_i, hf8_word_end - hf8_i)
+                    if hf8_word is "true" or hf8_word is "false" then
+                        set hf8_parts to push(hf8_parts, colorize(hf8_word, COLOR_BOOLEAN, hf8_enabled))
+                    else if hf8_word is "null" then
+                        set hf8_parts to push(hf8_parts, colorize(hf8_word, COLOR_NULL, hf8_enabled))
+                    else
+                        set hf8_parts to push(hf8_parts, hf8_word)
+                    end
+                    set hf8_i to hf8_word_end - 1
+                else if hf8_ch is "{" or hf8_ch is "}" or hf8_ch is "[" or hf8_ch is "]" or hf8_ch is "," or hf8_ch is ":" then
+                    set hf8_parts to push(hf8_parts, colorize(hf8_ch, COLOR_PUNCT, hf8_enabled))
+                else
+                    set hf8_parts to push(hf8_parts, hf8_ch)
+                end
+            end
+            set hf8_i to hf8_i + 1
+        end
+        if hf8_token is not "" then
+            set hf8_parts to push(hf8_parts, colorize(hf8_token, COLOR_NUMBER, hf8_enabled))
+        end
+        give back text.join(hf8_parts, "")
+    end
+
+    to format_json(hf9_body, hf9_enabled)
+        set hf9_source to text.trim(strip_bom(hf9_body))
+        if hf9_source is "" then
+            give back hf9_body
+        end
+        try
+            set hf9_parsed to json.parse(hf9_source)
+            if is_record(hf9_parsed) or is_list(hf9_parsed) then
+                set hf9_pretty to pretty_text(json.stringify(hf9_parsed))
+                give back colorize_json(hf9_pretty, hf9_enabled)
+            end
+        catch json_error
+            give back hf9_body
+        end
+        give back hf9_body
+    end
+
+    to format_html(hf10_body, hf10_enabled)
+        if hf10_enabled is no then
+            give back hf10_body
+        end
+        set hf10_result to hf10_body
+        set hf10_result to text.replace(hf10_result, "&", "&amp;")
+        set hf10_result to text.replace(hf10_result, "<", "&lt;")
+        set hf10_result to text.replace(hf10_result, ">", "&gt;")
+        set hf10_result to text.replace(hf10_result, "\"", "&quot;")
+        give back hf10_result
+    end
+
+    to format_raw(hf11_body, hf11_enabled)
+        give back hf11_body
+    end
+
+    to looks_json(hf12_source)
+        if hf12_source is "" then
+            give back no
+        end
+        set hf12_trimmed to text.trim(hf12_source)
+        if starts_with(hf12_trimmed, "{") or starts_with(hf12_trimmed, "[") then
+            give back yes
+        end
+        give back no
+    end
+
+    to format_body(hf13_body, hf13_content_type, hf13_mode, hf13_color_mode)
+        set hf13_enabled to color_enabled(hf13_color_mode)
+        if hf13_mode is "raw" or hf13_mode is "text" then
+            give back format_raw(hf13_body, hf13_enabled)
+        end
+        if hf13_mode is "html" then
+            give back format_html(hf13_body, hf13_enabled)
+        end
+        if hf13_mode is "json" then
+            give back format_json(hf13_body, hf13_enabled)
+        end
+        set hf13_type_text to ""
+        if is_text(hf13_content_type) then
+            set hf13_type_text to text.lowercase(hf13_content_type)
+        end
+        if text.contains(hf13_type_text, "json") then
+            give back format_json(hf13_body, hf13_enabled)
+        end
+        if text.contains(hf13_type_text, "html") then
+            give back format_html(hf13_body, hf13_enabled)
+        end
+        if looks_json(hf13_body) is yes then
+            give back format_json(hf13_body, hf13_enabled)
+        end
+        give back format_raw(hf13_body, hf13_enabled)
+    end
+
+    to format_response(hf14_response, hf14_request)
+        set hf14_color_mode to rec_field(hf14_request, "color_mode", "auto")
+        set hf14_output_format to rec_field(hf14_request, "output_format", "auto")
+        set hf14_enabled to color_enabled(hf14_color_mode)
+        set hf14_version to rec_field(hf14_response, "version", "HTTP/1.1")
+        set hf14_status to rec_field(hf14_response, "status", 0)
+        set hf14_reason to rec_field(hf14_response, "reason", "")
+        set hf14_headers to rec_field(hf14_response, "headers", [])
+        set hf14_body to rec_field(hf14_response, "body", "")
+        set hf14_status_line to hf14_version + " " + to_text(hf14_status)
+        if hf14_reason is not "" then
+            set hf14_status_line to hf14_status_line + " " + hf14_reason
+        end
+        if hf14_enabled is yes then
+            set hf14_code_color to "32"
+            if hf14_status >= 400 then
+                set hf14_code_color to "31"
+            else if hf14_status >= 300 then
+                set hf14_code_color to "33"
+            end
+            set hf14_status_line to colorize(hf14_status_line, hf14_code_color, hf14_enabled)
+        end
+        set hf14_lines to [hf14_status_line]
+        if is_list(hf14_headers) then
+            for each hf14_header in hf14_headers
+                set hf14_line to hf14_header.name + ": " + hf14_header.value
+                if hf14_enabled is yes then
+                    set hf14_line to colorize(hf14_header.name, COLOR_HEADER, hf14_enabled) + ": " + hf14_header.value
+                end
+                set hf14_lines to push(hf14_lines, hf14_line)
+            end
+        end
+        set hf14_lines to push(hf14_lines, "")
+        if hf14_body is not "" then
+            set hf14_content_type to header_get(hf14_headers, "Content-Type")
+            set hf14_formatted to format_body(hf14_body, hf14_content_type, hf14_output_format, hf14_color_mode)
+            set hf14_body_lines to text.split(hf14_formatted, "\n")
+            for each hf14_body_line in hf14_body_lines
+                set hf14_lines to push(hf14_lines, hf14_body_line)
+            end
+        end
+        give back text.join(hf14_lines, "\n") + "\n"
+    end
+
+    to format_request(hf15_request)
+        set hf15_lines to [hf15_request.method + " " + hf15_request.url]
+        for each hf15_header in hf15_request.headers
+            set hf15_lines to push(hf15_lines, hf15_header.name + ": " + hf15_header.value)
+        end
+        set hf15_lines to push(hf15_lines, "")
+        if hf15_request.body is not "" then
+            set hf15_body_lines to text.split(hf15_request.body, "\n")
+            for each hf15_body_line in hf15_body_lines
+                set hf15_lines to push(hf15_lines, hf15_body_line)
+            end
+        end
+        give back text.join(hf15_lines, "\n") + "\n"
+    end
+
+    export all
+end

@@ -1,0 +1,915 @@
+// Request DSL parser for app-httpie.
+//
+// Grammar:
+//   METHOD URL [header:value] [query==value] [field=value] [field:=json]
+//   [upload@path] [flags]
+//
+// Items are parsed into a structured request so the transport and formatter
+// layers never need to inspect command-line text.
+module httpie_parser
+    constant DEFAULT_TIMEOUT_MS to 30000
+    constant DEFAULT_MAX_REDIRECTS to 10
+    constant SUPPORTED_METHODS to ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+    constant QUERY_UNRESERVED to "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-"
+
+    to text_or(hp1_value, hp1_fallback)
+        if is_text(hp1_value) then
+            give back hp1_value
+        end
+        give back hp1_fallback
+    end
+
+    to rec_field(hp2_record, hp2_name, hp2_fallback)
+        if is_record(hp2_record) is no then
+            give back hp2_fallback
+        end
+        for each hp2_key in keys(hp2_record)
+            if hp2_key is hp2_name then
+                set hp2_found to collections.field(hp2_record, hp2_key)
+                if hp2_found is nothing then
+                    give back hp2_fallback
+                end
+                give back hp2_found
+            end
+        end
+        give back hp2_fallback
+    end
+
+    to ascii_upper(hp3_value)
+        set hp3_source to text_or(hp3_value, "")
+        set hp3_lower_chars to "abcdefghijklmnopqrstuvwxyz"
+        set hp3_upper_chars to "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        set hp3_result to ""
+        set hp3_i to 0
+        while hp3_i < length(hp3_source)
+            set hp3_ch to text.slice(hp3_source, hp3_i, 1)
+            set hp3_pos to text.index_of(hp3_lower_chars, hp3_ch)
+            if hp3_pos is nothing then
+                set hp3_result to hp3_result + hp3_ch
+            else
+                set hp3_result to hp3_result + text.slice(hp3_upper_chars, hp3_pos, 1)
+            end
+            set hp3_i to hp3_i + 1
+        end
+        give back hp3_result
+    end
+
+    to ascii_lower(hp4_value)
+        set hp4_source to text_or(hp4_value, "")
+        set hp4_lower_chars to "abcdefghijklmnopqrstuvwxyz"
+        set hp4_upper_chars to "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        set hp4_result to ""
+        set hp4_i to 0
+        while hp4_i < length(hp4_source)
+            set hp4_ch to text.slice(hp4_source, hp4_i, 1)
+            set hp4_pos to text.index_of(hp4_upper_chars, hp4_ch)
+            if hp4_pos is nothing then
+                set hp4_result to hp4_result + hp4_ch
+            else
+                set hp4_result to hp4_result + text.slice(hp4_lower_chars, hp4_pos, 1)
+            end
+            set hp4_i to hp4_i + 1
+        end
+        give back hp4_result
+    end
+
+    to normalize_method(hp5_value)
+        set hp5_normalized to ascii_upper(text.trim(text_or(hp5_value, "GET")))
+        if hp5_normalized is "" then
+            give back "GET"
+        end
+        give back hp5_normalized
+    end
+
+    to is_method(hp6_value)
+        if not is_text(hp6_value) then
+            give back no
+        end
+        set hp6_normalized to normalize_method(hp6_value)
+        for each hp6_method in SUPPORTED_METHODS
+            if hp6_normalized is hp6_method then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to is_color_mode(hp7_value)
+        if not is_text(hp7_value) then
+            give back no
+        end
+        set hp7_mode to ascii_lower(text.trim(hp7_value))
+        if hp7_mode is "auto" or hp7_mode is "always" or hp7_mode is "never" then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_output_format(hp8_value)
+        if not is_text(hp8_value) then
+            give back no
+        end
+        set hp8_mode to ascii_lower(text.trim(hp8_value))
+        if hp8_mode is "auto" or hp8_mode is "json" or hp8_mode is "html" or hp8_mode is "raw" or hp8_mode is "text" then
+            give back yes
+        end
+        give back no
+    end
+
+    to header_name_valid(hp9_name)
+        if not is_text(hp9_name) then
+            give back no
+        end
+        if hp9_name is "" then
+            give back no
+        end
+        give back regex.is_match(hp9_name, "^[A-Za-z0-9!#$%&'*+.^_|~-]+$")
+    end
+
+    to header_value_valid(hp10_value)
+        if not is_text(hp10_value) then
+            give back no
+        end
+        if text.contains(hp10_value, "\r") or text.contains(hp10_value, "\n") or text.contains(hp10_value, "\u0000") then
+            give back no
+        end
+        set hp10_i to 0
+        while hp10_i < length(hp10_value)
+            set hp10_code to utf8_codepoint(text.slice(hp10_value, hp10_i, 1))
+            if hp10_code < 32 and hp10_code is not 9 then
+                give back no
+            end
+            set hp10_i to hp10_i + 1
+        end
+        give back yes
+    end
+
+    to utf8_codepoint(hp11_value)
+        set hp11_encoded to bytes.from_text(to_text(hp11_value))
+        set hp11_count to length(hp11_encoded)
+        if hp11_count <= 0 then
+            give back 0
+        end
+        if hp11_count is 1 then
+            give back hp11_encoded[0]
+        end
+        if hp11_count is 2 then
+            give back hp11_encoded[0] % 32 * 64 + hp11_encoded[1] % 64
+        end
+        if hp11_count is 3 then
+            give back hp11_encoded[0] % 16 * 4096 + hp11_encoded[1] % 64 * 64 + hp11_encoded[2] % 64
+        end
+        if hp11_count is 4 then
+            give back hp11_encoded[0] % 8 * 262144 + hp11_encoded[1] % 64 * 4096 + hp11_encoded[2] % 64 * 64 + hp11_encoded[3] % 64
+        end
+        give back 0
+    end
+
+    to token_valid(hp12_name)
+        if not is_text(hp12_name) then
+            give back no
+        end
+        if hp12_name is "" then
+            give back no
+        end
+        set hp12_i to 0
+        while hp12_i < length(hp12_name)
+            set hp12_ch to text.slice(hp12_name, hp12_i, 1)
+            if regex.is_match(hp12_ch, "^[A-Za-z0-9_.~-]$") is no then
+                give back no
+            end
+            set hp12_i to hp12_i + 1
+        end
+        give back yes
+    end
+
+    to first_index_in(hp13_value, hp13_needles, hp13_fallback)
+        set hp13_best to hp13_fallback
+        for each hp13_needle in hp13_needles
+            set hp13_found to text.index_of(hp13_value, hp13_needle)
+            if hp13_found is not nothing then
+                if hp13_best is hp13_fallback or hp13_found < hp13_best then
+                    set hp13_best to hp13_found
+                end
+            end
+        end
+        give back hp13_best
+    end
+
+    to split_url(hp14_url)
+        if not is_text(hp14_url) then
+            give back {ok: no, error: "URL must be text"}
+        end
+        set hp14_source to text.trim(hp14_url)
+        if hp14_source is "" then
+            give back {ok: no, error: "missing URL"}
+        end
+        set hp14_scheme to ""
+        set hp14_rest to ""
+        if starts_with(hp14_source, "http://") then
+            set hp14_scheme to "http"
+            set hp14_rest to text.slice(hp14_source, 7, length(hp14_source) - 7)
+        else if starts_with(hp14_source, "https://") then
+            set hp14_scheme to "https"
+            set hp14_rest to text.slice(hp14_source, 8, length(hp14_source) - 8)
+        else
+            set hp14_scheme_end to text.index_of(hp14_source, "://")
+            if hp14_scheme_end is not nothing then
+                set hp14_explicit to ascii_lower(text.slice(hp14_source, 0, hp14_scheme_end))
+                give back {ok: no, error: "unsupported URL scheme: " + hp14_explicit + " (use http or https)"}
+            end
+            give back {ok: no, error: "URL must include http:// or https://"}
+        end
+        set hp14_authority_end to first_index_in(hp14_rest, ["/", "?", "#"], length(hp14_rest))
+        set hp14_authority to text.slice(hp14_rest, 0, hp14_authority_end)
+        if hp14_authority is "" then
+            give back {ok: no, error: "URL must include a host"}
+        end
+        set hp14_hostport to hp14_authority
+        set hp14_at to text.index_of(hp14_authority, "@")
+        if hp14_at is not nothing then
+            set hp14_hostport to text.slice(hp14_authority, hp14_at + 1, length(hp14_authority) - hp14_at - 1)
+        end
+        if hp14_hostport is "" then
+            give back {ok: no, error: "URL must include a host"}
+        end
+        set hp14_host to hp14_hostport
+        set hp14_port_text to ""
+        set hp14_port_present to no
+        if starts_with(hp14_hostport, "[") then
+            set hp14_close to text.index_of(hp14_hostport, "]")
+            if hp14_close is nothing then
+                give back {ok: no, error: "URL has an invalid IPv6 host"}
+            end
+            set hp14_host to text.slice(hp14_hostport, 1, hp14_close - 1)
+            set hp14_after to text.slice(hp14_hostport, hp14_close + 1, length(hp14_hostport) - hp14_close - 1)
+            if hp14_after is not "" then
+                if starts_with(hp14_after, ":") is no then
+                    give back {ok: no, error: "URL has an invalid host"}
+                end
+                set hp14_port_text to text.slice(hp14_after, 1, length(hp14_after) - 1)
+                set hp14_port_present to yes
+            end
+        else
+            set hp14_colon to text.index_of(hp14_hostport, ":")
+            if hp14_colon is not nothing then
+                set hp14_host to text.slice(hp14_hostport, 0, hp14_colon)
+                set hp14_port_text to text.slice(hp14_hostport, hp14_colon + 1, length(hp14_hostport) - hp14_colon - 1)
+                set hp14_port_present to yes
+                if text.index_of(hp14_port_text, ":") is not nothing then
+                    give back {ok: no, error: "URL has an invalid host"}
+                end
+            end
+        end
+        if hp14_host is "" then
+            give back {ok: no, error: "URL must include a host"}
+        end
+        if text.contains(hp14_host, " ") or text.contains(hp14_host, "\t") then
+            give back {ok: no, error: "URL has an invalid host"}
+        end
+        set hp14_port to 80
+        if hp14_scheme is "https" then
+            set hp14_port to 443
+        end
+        if hp14_port_present is yes then
+            if regex.is_match(hp14_port_text, "^[0-9]+$") is no then
+                give back {ok: no, error: "URL has an invalid port"}
+            end
+            set hp14_parsed_port to nothing
+            try
+                set hp14_parsed_port to to_number(hp14_port_text)
+            catch port_error
+                give back {ok: no, error: "URL has an invalid port"}
+            end
+            if hp14_parsed_port < 1 or hp14_parsed_port > 65535 then
+                give back {ok: no, error: "URL has an invalid port"}
+            end
+            set hp14_port to math.floor(hp14_parsed_port)
+        end
+        set hp14_tail to text.slice(hp14_rest, hp14_authority_end, length(hp14_rest) - hp14_authority_end)
+        set hp14_fragment to ""
+        set hp14_hash_at to text.index_of(hp14_tail, "#")
+        if hp14_hash_at is not nothing then
+            set hp14_fragment to text.slice(hp14_tail, hp14_hash_at + 1, length(hp14_tail) - hp14_hash_at - 1)
+            set hp14_tail to text.slice(hp14_tail, 0, hp14_hash_at)
+        end
+        set hp14_query to ""
+        set hp14_question_at to text.index_of(hp14_tail, "?")
+        if hp14_question_at is not nothing then
+            set hp14_query to text.slice(hp14_tail, hp14_question_at + 1, length(hp14_tail) - hp14_question_at - 1)
+            set hp14_tail to text.slice(hp14_tail, 0, hp14_question_at)
+        end
+        set path to hp14_tail
+        if path is "" then
+            set path to "/"
+        end
+        set hp14_host_display to hp14_host
+        if text.contains(hp14_host, ":") then
+            set hp14_host_display to "[" + hp14_host + "]"
+        end
+        set hp14_host_header to hp14_host_display
+        set hp14_default_port to no
+        if hp14_scheme is "http" and hp14_port is 80 then
+            set hp14_default_port to yes
+        end
+        if hp14_scheme is "https" and hp14_port is 443 then
+            set hp14_default_port to yes
+        end
+        if hp14_default_port is no then
+            set hp14_host_header to hp14_host_display + ":" + to_text(hp14_port)
+        end
+        set hp14_path_and_query to path
+        if hp14_query is not "" then
+            set hp14_path_and_query to hp14_path_and_query + "?" + hp14_query
+        end
+        give back {
+            ok: yes,
+            scheme: hp14_scheme,
+            host: hp14_host,
+            host_header: hp14_host_header,
+            authority: hp14_host_header,
+            port: hp14_port,
+            path: path,
+            query: hp14_query,
+            fragment: hp14_fragment,
+            path_and_query: hp14_path_and_query,
+            error: ""
+        }
+    end
+
+    to default_auth()
+        give back {kind: "none", user: "", password: "", token: ""}
+    end
+
+    to build_auth(hp16_spec, hp16_kind_override)
+        set hp16_result to default_auth()
+        if not is_text(hp16_spec) then
+            give back {ok: no, auth: hp16_result, error: "--auth needs a value"}
+        end
+        if hp16_spec is "" then
+            give back {ok: no, auth: hp16_result, error: "--auth needs a value"}
+        end
+        set hp16_kind to ascii_lower(text_or(hp16_kind_override, ""))
+        if hp16_kind is "" or hp16_kind is "auto" then
+            if text.index_of(hp16_spec, ":") is nothing then
+                set hp16_kind to "bearer"
+            else
+                set hp16_kind to "basic"
+            end
+        end
+        if hp16_kind is "bearer" then
+            set hp16_result.kind to "bearer"
+            set hp16_result.token to hp16_spec
+            give back {ok: yes, auth: hp16_result, error: ""}
+        end
+        if hp16_kind is "basic" then
+            set hp16_colon to text.index_of(hp16_spec, ":")
+            if hp16_colon is nothing then
+                give back {ok: no, auth: hp16_result, error: "--auth basic credentials must be user:password"}
+            end
+            set hp16_result.kind to "basic"
+            set hp16_result.user to text.slice(hp16_spec, 0, hp16_colon)
+            set hp16_result.password to text.slice(hp16_spec, hp16_colon + 1, length(hp16_spec) - hp16_colon - 1)
+            give back {ok: yes, auth: hp16_result, error: ""}
+        end
+        give back {ok: no, auth: hp16_result, error: "unsupported --auth-type: " + hp16_kind + " (use basic or bearer)"}
+    end
+
+    to default_options()
+        give back {
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            follow_redirects: yes,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            color: "auto",
+            format: "auto",
+            verbose: no,
+            check_status: no,
+            form: no,
+            dry_run: no,
+            show_help: no,
+            show_version: no,
+            auth: default_auth(),
+            body: ""
+        }
+    end
+
+    to default_request()
+        give back {
+            method: "GET",
+            url: "",
+            original_url: "",
+            headers: [],
+            query: [],
+            fields: [],
+            files: [],
+            body: "",
+            content_type: "",
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            follow_redirects: yes,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            auth: default_auth(),
+            form: no,
+            multipart: no,
+            output_format: "auto",
+            color_mode: "auto",
+            verbose: no,
+            check_status: no,
+            redirect_count: 0
+        }
+    end
+
+    to copy_list(hp19_source)
+        set hp19_result to []
+        for each hp19_item in hp19_source
+            set hp19_result to push(hp19_result, hp19_item)
+        end
+        give back hp19_result
+    end
+
+    to header_index(hp20_headers, hp20_name)
+        set hp20_target to ascii_lower(hp20_name)
+        set hp20_i to 0
+        while hp20_i < length(hp20_headers)
+            if ascii_lower(hp20_headers[hp20_i].name) is hp20_target then
+                give back hp20_i
+            end
+            set hp20_i to hp20_i + 1
+        end
+        give back nothing
+    end
+
+    to remove_header(hp21_headers, hp21_name)
+        set hp21_target to ascii_lower(hp21_name)
+        set hp21_result to []
+        for each hp21_header in hp21_headers
+            if ascii_lower(hp21_header.name) is not hp21_target then
+                set hp21_result to push(hp21_result, hp21_header)
+            end
+        end
+        give back hp21_result
+    end
+
+    to add_header(hp22_request, hp22_name, hp22_value)
+        set hp22_trimmed_name to text.trim(hp22_name)
+        set hp22_trimmed_value to text.trim(hp22_value)
+        if hp22_trimmed_value is "" then
+            set hp22_request.headers to remove_header(hp22_request.headers, hp22_trimmed_name)
+            give back {ok: yes, request: hp22_request, error: ""}
+        end
+        if header_name_valid(hp22_trimmed_name) is no then
+            give back {ok: no, request: hp22_request, error: "invalid header name: " + hp22_trimmed_name}
+        end
+        if header_value_valid(hp22_trimmed_value) is no then
+            give back {ok: no, request: hp22_request, error: "invalid header value for " + hp22_trimmed_name}
+        end
+        set hp22_request.headers to push(hp22_request.headers, {name: hp22_trimmed_name, value: hp22_trimmed_value})
+        give back {ok: yes, request: hp22_request, error: ""}
+    end
+
+    to add_query(hp23_request, hp23_name, hp23_value)
+        set hp23_trimmed_name to text.trim(hp23_name)
+        if hp23_trimmed_name is "" then
+            give back {ok: no, request: hp23_request, error: "invalid query parameter: missing name"}
+        end
+        set hp23_request.query to push(hp23_request.query, {name: hp23_trimmed_name, value: hp23_value})
+        give back {ok: yes, request: hp23_request, error: ""}
+    end
+
+    to add_field(hp24_request, hp24_name, hp24_value, hp24_raw)
+        set hp24_trimmed_name to text.trim(hp24_name)
+        if hp24_trimmed_name is "" then
+            give back {ok: no, request: hp24_request, error: "invalid field: missing name"}
+        end
+        if hp24_raw is yes then
+            try
+                json.parse(hp24_value)
+            catch raw_error
+                give back {ok: no, request: hp24_request, error: "invalid JSON value for field " + hp24_trimmed_name}
+            end
+        end
+        set hp24_request.fields to push(hp24_request.fields, {name: hp24_trimmed_name, value: hp24_value, raw: hp24_raw})
+        give back {ok: yes, request: hp24_request, error: ""}
+    end
+
+    to add_file(hp25_request, hp25_name, hp25_file_path)
+        set hp25_trimmed_name to text.trim(hp25_name)
+        set hp25_trimmed_path to text.trim(hp25_file_path)
+        if hp25_trimmed_name is "" then
+            give back {ok: no, request: hp25_request, error: "invalid upload: missing field name"}
+        end
+        if hp25_trimmed_path is "" then
+            give back {ok: no, request: hp25_request, error: "invalid upload: missing file path"}
+        end
+        if files.exists(hp25_trimmed_path) is no then
+            give back {ok: no, request: hp25_request, error: "file not found: " + hp25_trimmed_path}
+        end
+        set hp25_request.files to push(hp25_request.files, {name: hp25_trimmed_name, path: hp25_trimmed_path})
+        set hp25_request.multipart to yes
+        give back {ok: yes, request: hp25_request, error: ""}
+    end
+
+    to parse_item(hp26_request, hp26_item)
+        set hp26_source to text_or(hp26_item, "")
+        if hp26_source is "" then
+            give back {ok: no, request: hp26_request, error: "invalid item: empty"}
+        end
+        if starts_with(hp26_source, "--") then
+            give back {ok: no, request: hp26_request, error: "unknown option: " + hp26_source}
+        end
+        set hp26_query_at to text.index_of(hp26_source, "==")
+        if hp26_query_at is not nothing then
+            set hp26_name to text.slice(hp26_source, 0, hp26_query_at)
+            set hp26_value to text.slice(hp26_source, hp26_query_at + 2, length(hp26_source) - hp26_query_at - 2)
+            give back add_query(hp26_request, hp26_name, hp26_value)
+        end
+        set hp26_raw_at to text.index_of(hp26_source, ":=")
+        if hp26_raw_at is not nothing then
+            set hp26_name to text.slice(hp26_source, 0, hp26_raw_at)
+            set hp26_value to text.slice(hp26_source, hp26_raw_at + 2, length(hp26_source) - hp26_raw_at - 2)
+            give back add_field(hp26_request, hp26_name, hp26_value, yes)
+        end
+        set hp26_field_at to text.index_of(hp26_source, "=")
+        if hp26_field_at is not nothing then
+            set hp26_name to text.slice(hp26_source, 0, hp26_field_at)
+            set hp26_value to text.slice(hp26_source, hp26_field_at + 1, length(hp26_source) - hp26_field_at - 1)
+            give back add_field(hp26_request, hp26_name, hp26_value, no)
+        end
+        set hp26_file_at to text.index_of(hp26_source, "@")
+        if hp26_file_at is not nothing then
+            set hp26_name to text.slice(hp26_source, 0, hp26_file_at)
+            set hp26_file_path to text.slice(hp26_source, hp26_file_at + 1, length(hp26_source) - hp26_file_at - 1)
+            give back add_file(hp26_request, hp26_name, hp26_file_path)
+        end
+        set hp26_header_at to text.index_of(hp26_source, ":")
+        if hp26_header_at is not nothing then
+            set hp26_name to text.slice(hp26_source, 0, hp26_header_at)
+            set hp26_value to text.slice(hp26_source, hp26_header_at + 1, length(hp26_source) - hp26_header_at - 1)
+            if hp26_name is "" then
+                give back {ok: no, request: hp26_request, error: "invalid header: missing name"}
+            end
+            give back add_header(hp26_request, hp26_name, hp26_value)
+        end
+        give back {ok: no, request: hp26_request, error: "invalid item: " + hp26_source}
+    end
+
+    to timeout_from_text(hp27_value)
+        if not is_text(hp27_value) then
+            give back {ok: no, value: DEFAULT_TIMEOUT_MS, error: "--timeout must be a positive number of seconds or milliseconds"}
+        end
+        set hp27_source to ascii_lower(text.trim(hp27_value))
+        if hp27_source is "" then
+            give back {ok: no, value: DEFAULT_TIMEOUT_MS, error: "--timeout needs a value"}
+        end
+        set hp27_multiplier to 1000
+        if ends_with(hp27_source, "ms") then
+            set hp27_multiplier to 1
+            set hp27_source to text.slice(hp27_source, 0, length(hp27_source) - 2)
+        else if ends_with(hp27_source, "s") then
+            set hp27_multiplier to 1000
+            set hp27_source to text.slice(hp27_source, 0, length(hp27_source) - 1)
+        end
+        if regex.is_match(hp27_source, "^[0-9]+(\\.[0-9]+)?$") is no then
+            give back {ok: no, value: DEFAULT_TIMEOUT_MS, error: "--timeout must be a positive number of seconds or milliseconds"}
+        end
+        set hp27_parsed to nothing
+        try
+            set hp27_parsed to to_number(hp27_source)
+        catch timeout_error
+            give back {ok: no, value: DEFAULT_TIMEOUT_MS, error: "--timeout must be a positive number of seconds or milliseconds"}
+        end
+        set hp27_result to math.floor(hp27_parsed * hp27_multiplier)
+        if hp27_result <= 0 then
+            give back {ok: no, value: DEFAULT_TIMEOUT_MS, error: "--timeout must be > 0"}
+        end
+        give back {ok: yes, value: hp27_result, error: ""}
+    end
+
+    to nonnegative_int(hp28_value, hp28_label)
+        if not is_text(hp28_value) then
+            give back {ok: no, value: 0, error: hp28_label + " needs an integer"}
+        end
+        set hp28_source to text.trim(hp28_value)
+        if regex.is_match(hp28_source, "^[0-9]+$") is no then
+            give back {ok: no, value: 0, error: hp28_label + " must be a non-negative integer"}
+        end
+        set hp28_parsed to nothing
+        try
+            set hp28_parsed to to_number(hp28_source)
+        catch int_error
+            give back {ok: no, value: 0, error: hp28_label + " must be a non-negative integer"}
+        end
+        give back {ok: yes, value: math.floor(hp28_parsed), error: ""}
+    end
+
+    to unreserved_position(hp41_byte)
+        if hp41_byte >= 65 and hp41_byte <= 90 then
+            give back hp41_byte - 65
+        end
+        if hp41_byte >= 97 and hp41_byte <= 122 then
+            give back 26 + hp41_byte - 97
+        end
+        if hp41_byte >= 48 and hp41_byte <= 57 then
+            give back 52 + hp41_byte - 48
+        end
+        if hp41_byte is 46 then
+            give back 62
+        end
+        if hp41_byte is 95 then
+            give back 63
+        end
+        if hp41_byte is 126 then
+            give back 64
+        end
+        if hp41_byte is 45 then
+            give back 65
+        end
+        give back -1
+    end
+
+    to encode_query_component(hp40_value)
+        set hp40_source to text_or(hp40_value, "")
+        set hp40_raw to bytes.from_text(hp40_source)
+        set hp40_parts to []
+        set hp40_i to 0
+        while hp40_i < length(hp40_raw)
+            set hp40_byte to hp40_raw[hp40_i]
+            set hp40_position to unreserved_position(hp40_byte)
+            if hp40_position >= 0 then
+                set hp40_parts to push(hp40_parts, text.slice(QUERY_UNRESERVED, hp40_position, 1))
+            else
+                set hp40_hex to "0123456789ABCDEF"
+                set hp40_high to math.floor(hp40_byte / 16)
+                set hp40_low to hp40_byte % 16
+                set hp40_parts to push(hp40_parts, "%" + text.slice(hp40_hex, hp40_high, 1) + text.slice(hp40_hex, hp40_low, 1))
+            end
+            set hp40_i to hp40_i + 1
+        end
+        give back text.join(hp40_parts, "")
+    end
+
+    to url_with_query(hp29_url, hp29_params)
+        if length(hp29_params) is 0 then
+            give back hp29_url
+        end
+        set hp29_extra_parts to []
+        for each hp29_param in hp29_params
+            set hp29_extra_parts to push(hp29_extra_parts, encode_query_component(hp29_param.name) + "=" + encode_query_component(hp29_param.value))
+        end
+        set hp29_extra to text.join(hp29_extra_parts, "&")
+        set hp29_fragment to ""
+        set hp29_base to hp29_url
+        set hp29_hash_at to text.index_of(hp29_url, "#")
+        if hp29_hash_at is not nothing then
+            set hp29_fragment to text.slice(hp29_url, hp29_hash_at, length(hp29_url) - hp29_hash_at)
+            set hp29_base to text.slice(hp29_url, 0, hp29_hash_at)
+        end
+        if text.index_of(hp29_base, "?") is nothing then
+            give back hp29_base + "?" + hp29_extra + hp29_fragment
+        end
+        give back hp29_base + "&" + hp29_extra + hp29_fragment
+    end
+
+    to parse_args(hp30_args)
+        set hp30_options to default_options()
+        set hp30_request to default_request()
+        set hp30_errors to []
+        set hp30_positionals to []
+        set hp30_i to 0
+        set hp30_flags_done to no
+        set hp30_auth_spec to ""
+        set hp30_auth_kind to ""
+        while hp30_i < length(hp30_args)
+            set hp30_arg to hp30_args[hp30_i]
+            if hp30_flags_done is yes then
+                set hp30_positionals to push(hp30_positionals, hp30_arg)
+            else if hp30_arg is "--" then
+                set hp30_flags_done to yes
+            else if starts_with(hp30_arg, "--") then
+                set hp30_opt_name to hp30_arg
+                set hp30_opt_value to nothing
+                set hp30_eq_at to text.index_of(hp30_arg, "=")
+                if hp30_eq_at is not nothing then
+                    set hp30_opt_name to text.slice(hp30_arg, 0, hp30_eq_at)
+                    set hp30_opt_value to text.slice(hp30_arg, hp30_eq_at + 1, length(hp30_arg) - hp30_eq_at - 1)
+                end
+                if hp30_opt_name is "--help" then
+                    set hp30_options.show_help to yes
+                else if hp30_opt_name is "--version" then
+                    set hp30_options.show_version to yes
+                else if hp30_opt_name is "--form" then
+                    set hp30_options.form to yes
+                else if hp30_opt_name is "--follow" then
+                    set hp30_options.follow_redirects to yes
+                else if hp30_opt_name is "--no-follow" then
+                    set hp30_options.follow_redirects to no
+                else if hp30_opt_name is "--dry-run" then
+                    set hp30_options.dry_run to yes
+                else if hp30_opt_name is "--verbose" then
+                    set hp30_options.verbose to yes
+                else if hp30_opt_name is "--check-status" then
+                    set hp30_options.check_status to yes
+                else if hp30_opt_name is "--no-color" then
+                    set hp30_options.color to "never"
+                else if hp30_opt_name is "--pretty" then
+                    set hp30_options.format to "json"
+                else if hp30_opt_name is "--raw" then
+                    set hp30_options.format to "raw"
+                else if hp30_opt_name is "--json" then
+                    set hp30_options.format to "json"
+                else if hp30_opt_name is "--html" then
+                    set hp30_options.format to "html"
+                else if hp30_opt_name is "--color" then
+                    if hp30_opt_value is not nothing then
+                        if is_color_mode(hp30_opt_value) is no then
+                            set hp30_errors to push(hp30_errors, "unsupported color mode: " + hp30_opt_value + " (use auto, always, never)")
+                        else
+                            set hp30_options.color to ascii_lower(text.trim(hp30_opt_value))
+                        end
+                    else if hp30_i + 1 < length(hp30_args) and is_color_mode(hp30_args[hp30_i + 1]) is yes then
+                        set hp30_i to hp30_i + 1
+                        set hp30_options.color to ascii_lower(text.trim(hp30_args[hp30_i]))
+                    else
+                        set hp30_options.color to "always"
+                    end
+                else if hp30_opt_name is "--format" or hp30_opt_name is "--output" then
+                    if hp30_opt_value is nothing then
+                        if hp30_i + 1 >= length(hp30_args) then
+                            set hp30_errors to push(hp30_errors, hp30_opt_name + " needs a value")
+                        else
+                            set hp30_i to hp30_i + 1
+                            set hp30_opt_value to hp30_args[hp30_i]
+                        end
+                    end
+                    if hp30_opt_value is not nothing then
+                        if is_output_format(hp30_opt_value) is no then
+                            set hp30_errors to push(hp30_errors, "unsupported output format: " + hp30_opt_value + " (use auto, json, html, raw)")
+                        else
+                            set hp30_options.format to ascii_lower(text.trim(hp30_opt_value))
+                        end
+                    end
+                else if hp30_opt_name is "--timeout" then
+                    if hp30_opt_value is nothing then
+                        if hp30_i + 1 >= length(hp30_args) then
+                            set hp30_errors to push(hp30_errors, "--timeout needs a value")
+                        else
+                            set hp30_i to hp30_i + 1
+                            set hp30_opt_value to hp30_args[hp30_i]
+                        end
+                    end
+                    if hp30_opt_value is not nothing then
+                        set hp30_timeout_result to timeout_from_text(hp30_opt_value)
+                        set hp30_options.timeout_ms to hp30_timeout_result.value
+                        if hp30_timeout_result.ok is no then
+                            set hp30_errors to push(hp30_errors, hp30_timeout_result.error)
+                        end
+                    end
+                else if hp30_opt_name is "--max-redirects" then
+                    if hp30_opt_value is nothing then
+                        if hp30_i + 1 >= length(hp30_args) then
+                            set hp30_errors to push(hp30_errors, "--max-redirects needs a value")
+                        else
+                            set hp30_i to hp30_i + 1
+                            set hp30_opt_value to hp30_args[hp30_i]
+                        end
+                    end
+                    if hp30_opt_value is not nothing then
+                        set hp30_redirect_result to nonnegative_int(hp30_opt_value, "--max-redirects")
+                        set hp30_options.max_redirects to hp30_redirect_result.value
+                        if hp30_redirect_result.ok is no then
+                            set hp30_errors to push(hp30_errors, hp30_redirect_result.error)
+                        end
+                    end
+                else if hp30_opt_name is "--auth" then
+                    if hp30_opt_value is nothing then
+                        if hp30_i + 1 >= length(hp30_args) then
+                            set hp30_errors to push(hp30_errors, "--auth needs a value")
+                        else
+                            set hp30_i to hp30_i + 1
+                            set hp30_opt_value to hp30_args[hp30_i]
+                        end
+                    end
+                    if hp30_opt_value is not nothing then
+                        set hp30_auth_spec to hp30_opt_value
+                    end
+                else if hp30_opt_name is "--auth-type" then
+                    if hp30_opt_value is nothing then
+                        if hp30_i + 1 >= length(hp30_args) then
+                            set hp30_errors to push(hp30_errors, "--auth-type needs a value")
+                        else
+                            set hp30_i to hp30_i + 1
+                            set hp30_opt_value to hp30_args[hp30_i]
+                        end
+                    end
+                    if hp30_opt_value is not nothing then
+                        set hp30_auth_kind to ascii_lower(text.trim(hp30_opt_value))
+                    end
+                else if hp30_opt_name is "--body" or hp30_opt_name is "--data" then
+                    if hp30_opt_value is nothing then
+                        if hp30_i + 1 >= length(hp30_args) then
+                            set hp30_errors to push(hp30_errors, hp30_opt_name + " needs a value")
+                        else
+                            set hp30_i to hp30_i + 1
+                            set hp30_opt_value to hp30_args[hp30_i]
+                        end
+                    end
+                    if hp30_opt_value is not nothing then
+                        set hp30_options.body to hp30_opt_value
+                    end
+                else if hp30_opt_name is "--method" then
+                    if hp30_opt_value is nothing then
+                        if hp30_i + 1 >= length(hp30_args) then
+                            set hp30_errors to push(hp30_errors, "--method needs a value")
+                        else
+                            set hp30_i to hp30_i + 1
+                            set hp30_opt_value to hp30_args[hp30_i]
+                        end
+                    end
+                    if hp30_opt_value is not nothing then
+                        if is_method(hp30_opt_value) is no then
+                            set hp30_errors to push(hp30_errors, "unsupported method: " + hp30_opt_value)
+                        else
+                            set hp30_request.method to normalize_method(hp30_opt_value)
+                        end
+                    end
+                else
+                    set hp30_errors to push(hp30_errors, "unknown option: " + hp30_opt_name)
+                end
+            else if hp30_arg is "-h" then
+                set hp30_options.show_help to yes
+            else if hp30_arg is "-V" then
+                set hp30_options.show_version to yes
+            else if hp30_arg is "-f" then
+                set hp30_options.form to yes
+            else if hp30_arg is "-v" then
+                set hp30_options.verbose to yes
+            else if starts_with(hp30_arg, "-") and length(hp30_arg) > 1 then
+                set hp30_errors to push(hp30_errors, "unknown option: " + hp30_arg)
+            else
+                set hp30_positionals to push(hp30_positionals, hp30_arg)
+            end
+            set hp30_i to hp30_i + 1
+        end
+        if hp30_auth_spec is not "" or hp30_auth_kind is not "" then
+            set hp30_auth_result to build_auth(hp30_auth_spec, hp30_auth_kind)
+            set hp30_options.auth to hp30_auth_result.auth
+            if hp30_auth_result.ok is no then
+                set hp30_errors to push(hp30_errors, hp30_auth_result.error)
+            end
+        end
+        set hp30_p to 0
+        if length(hp30_positionals) > 0 then
+            if is_method(hp30_positionals[0]) then
+                set hp30_request.method to normalize_method(hp30_positionals[0])
+                set hp30_p to 1
+            end
+        end
+        if hp30_p >= length(hp30_positionals) then
+            if hp30_options.show_help is no and hp30_options.show_version is no then
+                set hp30_errors to push(hp30_errors, "missing URL")
+            end
+        else
+            set hp30_request.url to hp30_positionals[hp30_p]
+            set hp30_request.original_url to hp30_positionals[hp30_p]
+            set hp30_p to hp30_p + 1
+            set hp30_url_result to split_url(hp30_request.url)
+            if hp30_url_result.ok is no then
+                set hp30_errors to push(hp30_errors, hp30_url_result.error)
+            else
+                set hp30_request.url to url_with_query(hp30_request.url, hp30_request.query)
+            end
+        end
+        while hp30_p < length(hp30_positionals)
+            set hp30_item_result to parse_item(hp30_request, hp30_positionals[hp30_p])
+            set hp30_request to hp30_item_result.request
+            if hp30_item_result.ok is no then
+                set hp30_errors to push(hp30_errors, hp30_item_result.error)
+            end
+            set hp30_p to hp30_p + 1
+        end
+        set hp30_request.query to copy_list(hp30_request.query)
+        set hp30_request.timeout_ms to hp30_options.timeout_ms
+        set hp30_request.follow_redirects to hp30_options.follow_redirects
+        set hp30_request.max_redirects to hp30_options.max_redirects
+        set hp30_request.auth to hp30_options.auth
+        set hp30_request.form to hp30_options.form
+        set hp30_request.output_format to hp30_options.format
+        set hp30_request.color_mode to hp30_options.color
+        set hp30_request.verbose to hp30_options.verbose
+        set hp30_request.check_status to hp30_options.check_status
+        if hp30_options.body is not "" then
+            set hp30_request.body to hp30_options.body
+        end
+        if length(hp30_request.query) > 0 then
+            set hp30_request.url to url_with_query(hp30_request.original_url, hp30_request.query)
+        end
+        give back {
+            ok: length(hp30_errors) is 0,
+            request: hp30_request,
+            options: hp30_options,
+            errors: hp30_errors,
+            error: ""
+        }
+    end
+
+    export all
+end

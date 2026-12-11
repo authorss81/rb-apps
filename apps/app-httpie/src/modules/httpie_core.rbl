@@ -1,0 +1,125 @@
+// CLI orchestration for app-httpie.
+import httpie_parser
+import httpie_transport
+import httpie_format
+
+module httpie_core
+    constant APP_NAME to "app-httpie"
+    constant APP_VERSION to "0.1.0"
+    constant EXIT_OK to 0
+    constant EXIT_ERROR to 1
+    constant EXIT_USAGE to 2
+
+    to rec_field(hc1_record, hc1_name, hc1_fallback)
+        if is_record(hc1_record) is no then
+            give back hc1_fallback
+        end
+        for each hc1_key in keys(hc1_record)
+            if hc1_key is hc1_name then
+                set hc1_found to collections.field(hc1_record, hc1_key)
+                if hc1_found is nothing then
+                    give back hc1_fallback
+                end
+                give back hc1_found
+            end
+        end
+        give back hc1_fallback
+    end
+
+    to error_text(hc2_errors)
+        if is_list(hc2_errors) is no then
+            give back "Error: invalid request\n"
+        end
+        set hc2_parts to []
+        for each hc2_message in hc2_errors
+            set hc2_parts to push(hc2_parts, "Error: " + hc2_message)
+        end
+        give back text.join(hc2_parts, "\n") + "\n"
+    end
+
+    to usage_text()
+        set hc3_lines to []
+        set hc3_lines to push(hc3_lines, APP_NAME + " " + APP_VERSION + " - an HTTPie-style HTTP client")
+        set hc3_lines to push(hc3_lines, "")
+        set hc3_lines to push(hc3_lines, "Usage:")
+        set hc3_lines to push(hc3_lines, "  rb run src/app-httpie.rbl [METHOD] URL [ITEMS...] [FLAGS]")
+        set hc3_lines to push(hc3_lines, "")
+        set hc3_lines to push(hc3_lines, "Items:")
+        set hc3_lines to push(hc3_lines, "  Header:value          request header")
+        set hc3_lines to push(hc3_lines, "  key==value            query string parameter")
+        set hc3_lines to push(hc3_lines, "  key=value             JSON field (form field with -f)")
+        set hc3_lines to push(hc3_lines, "  key:=json             raw JSON field")
+        set hc3_lines to push(hc3_lines, "  upload@file           multipart file upload")
+        set hc3_lines to push(hc3_lines, "")
+        set hc3_lines to push(hc3_lines, "Flags:")
+        set hc3_lines to push(hc3_lines, "  --timeout SECONDS     request timeout, or use a ms suffix")
+        set hc3_lines to push(hc3_lines, "  --auth USER:PASS      basic authentication")
+        set hc3_lines to push(hc3_lines, "  --auth TOKEN          bearer token when no colon is present")
+        set hc3_lines to push(hc3_lines, "  --auth-type TYPE      basic or bearer")
+        set hc3_lines to push(hc3_lines, "  -f, --form            send fields as a form instead of JSON")
+        set hc3_lines to push(hc3_lines, "  --max-redirects N     redirect limit (default 10)")
+        set hc3_lines to push(hc3_lines, "  --no-follow           do not follow redirects")
+        set hc3_lines to push(hc3_lines, "  --format MODE         auto, json, html, or raw")
+        set hc3_lines to push(hc3_lines, "  --color[=MODE]        auto, always, or never")
+        set hc3_lines to push(hc3_lines, "  --no-color            disable ANSI output")
+        set hc3_lines to push(hc3_lines, "  --check-status        exit 1 for HTTP status >= 400")
+        set hc3_lines to push(hc3_lines, "  --dry-run             print the prepared request only")
+        set hc3_lines to push(hc3_lines, "  -v, --verbose         include request headers in dry runs")
+        set hc3_lines to push(hc3_lines, "  -h, --help            show this help")
+        set hc3_lines to push(hc3_lines, "  -V, --version         show the version")
+        set hc3_lines to push(hc3_lines, "")
+        set hc3_lines to push(hc3_lines, "Invalid DSL syntax exits 2 from run_with_transport; transport failures exit 1.")
+        set hc3_lines to push(hc3_lines, "The core has no process-exit call, so the process wrapper itself exits 0 after")
+        set hc3_lines to push(hc3_lines, "printing an Error line. Live raw sockets are [BLOCKED_BY_CORE]; see")
+        set hc3_lines to push(hc3_lines, "docs/ledger/app-httpie.md.")
+        give back text.join(hc3_lines, "\n") + "\n"
+    end
+
+    to version_text()
+        give back APP_NAME + " " + APP_VERSION + "\n"
+    end
+
+    to run_with_transport(hc5_args, hc5_transport)
+        set hc5_parsed to httpie_parser.parse_args(hc5_args)
+        set hc5_options to hc5_parsed.options
+        if hc5_options.show_help is yes then
+            give back {ok: yes, exit_code: EXIT_OK, output: usage_text(), error: "", request: hc5_parsed.request, response: nothing}
+        end
+        if hc5_options.show_version is yes then
+            give back {ok: yes, exit_code: EXIT_OK, output: version_text(), error: "", request: hc5_parsed.request, response: nothing}
+        end
+        if hc5_parsed.ok is no then
+            give back {ok: no, exit_code: EXIT_USAGE, output: error_text(hc5_parsed.errors), error: "invalid request", request: hc5_parsed.request, response: nothing}
+        end
+        set hc5_request to hc5_parsed.request
+        if hc5_options.dry_run is yes then
+            set hc5_prepared to httpie_transport.prepare(hc5_request)
+            if hc5_prepared.ok is no then
+                give back {ok: no, exit_code: EXIT_ERROR, output: "Error: " + hc5_prepared.error + "\n", error: hc5_prepared.error, request: hc5_request, response: nothing}
+            end
+            set hc5_request to hc5_prepared.request
+            give back {ok: yes, exit_code: EXIT_OK, output: httpie_format.format_request(hc5_request), error: "", request: hc5_request, response: nothing}
+        end
+        set hc5_response to httpie_transport.execute(hc5_request, hc5_transport)
+        if hc5_response.ok is no then
+            give back {ok: no, exit_code: EXIT_ERROR, output: "Error: " + hc5_response.error + "\n", error: hc5_response.error, request: hc5_request, response: hc5_response}
+        end
+        set hc5_output to httpie_format.format_response(hc5_response, hc5_request)
+        set hc5_code to EXIT_OK
+        if hc5_request.check_status is yes and hc5_response.status >= 400 then
+            set hc5_code to EXIT_ERROR
+        end
+        give back {ok: hc5_code is EXIT_OK, exit_code: hc5_code, output: hc5_output, error: "", request: hc5_request, response: hc5_response}
+    end
+
+    to run(hc6_args)
+        give back run_with_transport(hc6_args, nothing)
+    end
+
+    to main(hc7_args)
+        set hc7_result to run_with_transport(hc7_args, nothing)
+        print hc7_result.output
+    end
+
+    export all
+end

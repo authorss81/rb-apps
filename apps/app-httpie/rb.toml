@@ -1,0 +1,4 @@
+[package]
+name = "app-httpie"
+version = "0.1.0"
+description = "HTTPie-style CLI client with request DSL parsing, redirects, auth, multipart uploads and JSON/HTML/raw response formatting"
