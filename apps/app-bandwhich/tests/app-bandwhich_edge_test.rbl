@@ -375,3 +375,79 @@ test "bandwhich edge: filters are case-insensitive and tolerate missing fields"
     expect length(bp.bp_filter_hosts([row], "EXAMPLE")) to be 1
     expect length(bp.bp_filter_processes([{pid: 1, name: "Alpha"}], "ALP")) to be 1
 end
+test "bandwhich edge: flow aggregation collapses duplicate bursts and keeps first-seen order"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set udp_frame to BwFixtures.ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 53000, 53, 8)
+    set tcp_frame to BwFixtures.ipv4_tcp(BwFixtures.private_net(), BwFixtures.public_net(), 54000, 443, 8, 24)
+    set packets to []
+    set i to 0
+    while i < 400
+        set packets to push(packets, bp.bp_parse_packet(udp_frame))
+        set packets to push(packets, bp.bp_parse_packet(tcp_frame))
+        set i to i + 1
+    end
+    set flows to bp.bp_aggregate_flows(packets, ["10.0.0.2"])
+    expect length(flows) to be 2
+    expect flows[0].protocol to be "udp"
+    expect flows[1].protocol to be "tcp"
+    expect flows[0].packets to be 400
+    expect flows[1].packets to be 400
+    expect flows[0].first_seen to be 0
+    expect flows[0].last_seen to be 798
+    expect flows[1].first_seen to be 1
+    expect flows[1].last_seen to be 799
+end
+test "bandwhich edge: flow aggregation tolerates malformed packet records"
+    import bandwhich_protocol as bp
+    set flows to bp.bp_aggregate_flows([{ok: yes}], [])
+    expect length(flows) to be 1
+    expect flows[0].protocol to be ""
+    expect flows[0].packets to be 1
+    expect flows[0].rx_bytes to be 0
+    expect flows[0].tx_bytes to be 0
+    set ignored to bp.bp_aggregate_flows([nothing, "junk", {ok: no}], [])
+    expect length(ignored) to be 0
+end
+test "bandwhich edge: pcap record limits reject invalid bounds safely"
+    import bandwhich_protocol as bp
+    import bandwhich_testkit as BwFixtures
+    set frame to BwFixtures.ipv4_udp(BwFixtures.private_net(), BwFixtures.public_net(), 1, 2, 3)
+    set data to BwFixtures.pcap([frame, frame], yes, no)
+    set missing to bp.bp_parse_pcap(data, nothing)
+    expect missing.ok to be yes
+    expect missing.packet_count to be 0
+    set negative to bp.bp_parse_pcap(data, -5)
+    expect negative.ok to be yes
+    expect negative.packet_count to be 0
+    set zero to bp.bp_parse_pcap(data, 0)
+    expect zero.ok to be yes
+    expect zero.packet_count to be 0
+    set one to bp.bp_parse_pcap(data, 1)
+    expect one.ok to be yes
+    expect one.packet_count to be 1
+    expect length(bp.bp_pcap_packets(nothing)) to be 0
+    expect bp.bp_pcap_duration([{ok: yes}]) to be 0
+end
+test "bandwhich edge: permission diagnostics cover common denied messages"
+    import bandwhich_protocol as bp
+    expect bp.bp_is_permission_error("permission denied") to be yes
+    expect bp.bp_is_permission_error("Operation not permitted") to be yes
+    expect bp.bp_is_permission_error("access denied: /proc/net/dev") to be yes
+    expect bp.bp_is_permission_error("user is not authorized") to be yes
+    expect bp.bp_is_permission_error("insufficient privileges") to be yes
+    expect bp.bp_is_permission_error("EACCES") to be yes
+    expect bp.bp_is_permission_error("no such file or directory") to be no
+    expect bp.bp_is_permission_error(nothing) to be no
+end
+test "bandwhich edge: history tolerates malformed connection records"
+    import bandwhich_protocol as bp
+    set state to bp.bp_empty_history(30, 10)
+    set state to bp.bp_track_connections(state, [{protocol: "tcp"}], 100, 1)
+    expect length(state.entries) to be 1
+    expect state.entries[0].local_ip to be ""
+    expect state.entries[0].remote_port to be 0
+    expect state.entries[0].rx_total to be 0
+    expect state.entries[0].tx_total to be 0
+    expect state.entries[0].process to be ""
+end

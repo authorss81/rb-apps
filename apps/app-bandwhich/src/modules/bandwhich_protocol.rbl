@@ -491,6 +491,22 @@ module bandwhich_protocol
     to link_get(b26_record, b26_field, b26_fallback)
         give back bp_record_get(b26_record, b26_field, b26_fallback)
     end
+    to bp_map_new()
+        give back collections.defaultdict(nothing)
+    end
+    to bp_map_get(bmp_map, bmp_key, bmp_fallback)
+        set bmp_found to collections.get(bmp_map, bmp_key)
+        if bmp_found is nothing then
+            give back bmp_fallback
+        end
+        if bmp_found.value is nothing then
+            give back bmp_fallback
+        end
+        give back bmp_found.value
+    end
+    to bp_map_put(bmp_map, bmp_key, bmp_value)
+        give back collections.put(bmp_map, bmp_key, bmp_value)
+    end
     to bp_finish_packet(b27_data, b27_ip_offset, b27_link_type, b27_link)
         set b27_ip to bp_parse_ip(b27_data, b27_ip_offset)
         if b27_ip.ok is no then
@@ -650,50 +666,69 @@ module bandwhich_protocol
     end
     to bp_aggregate_flows(b33_packets, b33_local_ips)
         set b33_flows to []
+        set b33_lookup to bp_map_new()
+        set b33_order to []
         set b33_index to 0
         for each b33_packet in b33_packets
-            if b33_packet.ok is yes then
-                set b33_direction to bp_direction(b33_packet.src_ip, b33_packet.dst_ip, b33_local_ips)
-                set b33_local_ip to b33_packet.src_ip
-                set b33_local_port to b33_packet.src_port
-                set b33_remote_ip to b33_packet.dst_ip
-                set b33_remote_port to b33_packet.dst_port
+            if bp_record_get(b33_packet, "ok", no) is yes then
+                set b33_protocol to bp_record_get(b33_packet, "protocol", "")
+                set b33_src_ip to bp_record_get(b33_packet, "src_ip", "")
+                set b33_src_port to bp_record_get(b33_packet, "src_port", 0)
+                set b33_dst_ip to bp_record_get(b33_packet, "dst_ip", "")
+                set b33_dst_port to bp_record_get(b33_packet, "dst_port", 0)
+                set b33_wire_length to bp_record_get(b33_packet, "wire_length", 0)
+                if is_number(b33_wire_length) is no then
+                    set b33_wire_length to 0
+                end
+                set b33_direction to bp_direction(b33_src_ip, b33_dst_ip, b33_local_ips)
+                set b33_local_ip to b33_src_ip
+                set b33_local_port to b33_src_port
+                set b33_remote_ip to b33_dst_ip
+                set b33_remote_port to b33_dst_port
                 if b33_direction is "download" then
-                    set b33_local_ip to b33_packet.dst_ip
-                    set b33_local_port to b33_packet.dst_port
-                    set b33_remote_ip to b33_packet.src_ip
-                    set b33_remote_port to b33_packet.src_port
+                    set b33_local_ip to b33_dst_ip
+                    set b33_local_port to b33_dst_port
+                    set b33_remote_ip to b33_src_ip
+                    set b33_remote_port to b33_src_port
                 end
                 if b33_direction is "external" then
-                    set b33_local_ip to b33_packet.src_ip
-                    set b33_local_port to b33_packet.src_port
-                    set b33_remote_ip to b33_packet.dst_ip
-                    set b33_remote_port to b33_packet.dst_port
+                    set b33_local_ip to b33_src_ip
+                    set b33_local_port to b33_src_port
+                    set b33_remote_ip to b33_dst_ip
+                    set b33_remote_port to b33_dst_port
                 end
-                set b33_key to bp_flow_key(b33_packet.protocol, b33_local_ip, b33_local_port, b33_remote_ip, b33_remote_port)
-                set b33_previous to bp_find_flow(b33_flows, b33_key)
+                set b33_key to bp_flow_key(b33_protocol, b33_local_ip, b33_local_port, b33_remote_ip, b33_remote_port)
+                set b33_previous to bp_map_get(b33_lookup, b33_key, nothing)
                 set b33_packets_count to 1
                 set b33_rx_bytes to 0
                 set b33_tx_bytes to 0
                 set b33_first_seen to b33_index
                 if b33_previous is not nothing then
-                    set b33_packets_count to b33_previous.packets + 1
-                    set b33_rx_bytes to b33_previous.rx_bytes
-                    set b33_tx_bytes to b33_previous.tx_bytes
-                    set b33_first_seen to b33_previous.first_seen
+                    set b33_packets_count to bp_record_get(b33_previous, "packets", 1) + 1
+                    set b33_rx_bytes to bp_record_get(b33_previous, "rx_bytes", 0)
+                    set b33_tx_bytes to bp_record_get(b33_previous, "tx_bytes", 0)
+                    set b33_first_seen to bp_record_get(b33_previous, "first_seen", b33_index)
+                else
+                    set b33_order to push(b33_order, b33_key)
                 end
                 if b33_direction is "upload" then
-                    set b33_tx_bytes to b33_tx_bytes + b33_packet.wire_length
+                    set b33_tx_bytes to b33_tx_bytes + b33_wire_length
                 else if b33_direction is "download" then
-                    set b33_rx_bytes to b33_rx_bytes + b33_packet.wire_length
+                    set b33_rx_bytes to b33_rx_bytes + b33_wire_length
                 else
-                    set b33_rx_bytes to b33_rx_bytes + b33_packet.wire_length
-                    set b33_tx_bytes to b33_tx_bytes + b33_packet.wire_length
+                    set b33_rx_bytes to b33_rx_bytes + b33_wire_length
+                    set b33_tx_bytes to b33_tx_bytes + b33_wire_length
                 end
-                set b33_flow to {key: b33_key, protocol: b33_packet.protocol, family: b33_packet.family, local_ip: b33_local_ip, local_port: b33_local_port, remote_ip: b33_remote_ip, remote_port: b33_remote_port, process: "", host: "", pid: 0, packets: b33_packets_count, rx_bytes: b33_rx_bytes, tx_bytes: b33_tx_bytes, first_seen: b33_first_seen, last_seen: b33_index, state_text: b33_packet.state_text}
-                set b33_flows to bp_replace_flow(b33_flows, b33_flow)
+                set b33_flow to {key: b33_key, protocol: b33_protocol, family: bp_record_get(b33_packet, "family", ""), local_ip: b33_local_ip, local_port: b33_local_port, remote_ip: b33_remote_ip, remote_port: b33_remote_port, process: "", host: "", pid: 0, packets: b33_packets_count, rx_bytes: b33_rx_bytes, tx_bytes: b33_tx_bytes, first_seen: b33_first_seen, last_seen: b33_index, state_text: bp_record_get(b33_packet, "state_text", "")}
+                set b33_lookup to bp_map_put(b33_lookup, b33_key, b33_flow)
             end
             set b33_index to b33_index + 1
+        end
+        for each b33_key in b33_order
+            set b33_flow to bp_map_get(b33_lookup, b33_key, nothing)
+            if b33_flow is not nothing then
+                set b33_flows to push(b33_flows, b33_flow)
+            end
         end
         give back b33_flows
     end
@@ -748,12 +783,19 @@ module bandwhich_protocol
             give back {ok: no, reason: "pcap global header too short", records: [], packet_count: 0, byte_count: 0, linktype: 0, truncated: no}
         end
         set b37_linktype to bp_pcap_u32(b37_data, 20, b37_endian.little)
+        set b37_limit to b37_max_records
+        if is_number(b37_limit) is no then
+            set b37_limit to 0
+        end
+        if b37_limit < 0 then
+            set b37_limit to 0
+        end
         set b37_records to []
         set b37_offset to 24
         set b37_truncated to no
         set b37_byte_count to 0
         while b37_offset + 16 <= length(b37_data)
-            if length(b37_records) >= b37_max_records then
+            if length(b37_records) >= b37_limit then
                 break
             end
             set b37_ts_sec to bp_pcap_u32(b37_data, b37_offset, b37_endian.little)
@@ -776,12 +818,14 @@ module bandwhich_protocol
     end
     to bp_pcap_packets(b38_parsed)
         set b38_packets to []
-        if b38_parsed.ok is yes then
-            for each b38_record in b38_parsed.records
-                set b38_packet to bp_parse_packet_link(b38_record.frame, b38_parsed.linktype)
-                set b38_packet.timestamp to b38_record.ts_sec + b38_record.ts_fraction / 1000000000
-                if b38_parsed.nano is no then
-                    set b38_packet.timestamp to b38_record.ts_sec + b38_record.ts_fraction / 1000000
+        if bp_record_get(b38_parsed, "ok", no) is yes then
+            set b38_linktype to bp_record_get(b38_parsed, "linktype", 0)
+            set b38_nano to bp_record_get(b38_parsed, "nano", no)
+            for each b38_record in bp_record_get(b38_parsed, "records", [])
+                set b38_packet to bp_parse_packet_link(bp_record_get(b38_record, "frame", []), b38_linktype)
+                set b38_packet.timestamp to bp_record_get(b38_record, "ts_sec", 0) + bp_record_get(b38_record, "ts_fraction", 0) / 1000000000
+                if b38_nano is no then
+                    set b38_packet.timestamp to bp_record_get(b38_record, "ts_sec", 0) + bp_record_get(b38_record, "ts_fraction", 0) / 1000000
                 end
                 set b38_packets to push(b38_packets, b38_packet)
             end
@@ -789,18 +833,25 @@ module bandwhich_protocol
         give back b38_packets
     end
     to bp_pcap_duration(b39_packets)
-        if length(b39_packets) is 0 then
-            give back 0
-        end
-        set b39_first to b39_packets[0].timestamp
-        set b39_last to b39_packets[0].timestamp
+        set b39_first to nothing
+        set b39_last to nothing
         for each b39_packet in b39_packets
-            if b39_packet.timestamp < b39_first then
-                set b39_first to b39_packet.timestamp
+            set b39_stamp to bp_record_get(b39_packet, "timestamp", nothing)
+            if is_number(b39_stamp) is yes then
+                if b39_first is nothing then
+                    set b39_first to b39_stamp
+                else if b39_stamp < b39_first then
+                    set b39_first to b39_stamp
+                end
+                if b39_last is nothing then
+                    set b39_last to b39_stamp
+                else if b39_stamp > b39_last then
+                    set b39_last to b39_stamp
+                end
             end
-            if b39_packet.timestamp > b39_last then
-                set b39_last to b39_packet.timestamp
-            end
+        end
+        if b39_first is nothing or b39_last is nothing then
+            give back 0
         end
         if b39_last < b39_first then
             give back 0
@@ -1254,19 +1305,10 @@ module bandwhich_protocol
         give back no
     end
     to bp_connection_key(b56_connection)
-        set b56_protocol to ""
-        if b56_connection.protocol is not nothing then
-            set b56_protocol to b56_connection.protocol
-        end
-        set b56_inode to 0
-        if b56_connection.inode is not nothing then
-            set b56_inode to b56_connection.inode
-        end
-        set b56_pid to 0
-        if b56_connection.pid is not nothing then
-            set b56_pid to b56_connection.pid
-        end
-        give back b56_protocol + "|" + to_text(b56_connection.local_ip) + ":" + to_text(b56_connection.local_port) + "|" + to_text(b56_connection.remote_ip) + ":" + to_text(b56_connection.remote_port) + "|" + to_text(b56_inode) + "|" + to_text(b56_pid)
+        set b56_protocol to bp_record_get(b56_connection, "protocol", "")
+        set b56_inode to bp_record_get(b56_connection, "inode", 0)
+        set b56_pid to bp_record_get(b56_connection, "pid", 0)
+        give back b56_protocol + "|" + to_text(bp_record_get(b56_connection, "local_ip", "")) + ":" + to_text(bp_record_get(b56_connection, "local_port", 0)) + "|" + to_text(bp_record_get(b56_connection, "remote_ip", "")) + ":" + to_text(bp_record_get(b56_connection, "remote_port", 0)) + "|" + to_text(b56_inode) + "|" + to_text(b56_pid)
     end
     to bp_empty_history(b57_ttl, b57_max_entries)
         give back {ttl: b57_ttl, max: b57_max_entries, entries: [], seen: 0, retired: 0, dropped: 0, expired: 0}
@@ -1334,20 +1376,20 @@ module bandwhich_protocol
         give back {key: b61_entry.key, protocol: b61_entry.protocol, local_ip: b61_entry.local_ip, local_port: b61_entry.local_port, remote_ip: b61_entry.remote_ip, remote_port: b61_entry.remote_port, process: b61_entry.process, host: b61_entry.host, pid: b61_entry.pid, state_text: b61_entry.state_text, active: b61_entry.active, first_seen: b61_entry.first_seen, last_seen: b61_entry.last_seen, rx_total: b61_entry.rx_total, tx_total: b61_entry.tx_total, rx_rate: b61_entry.rx_rate, tx_rate: b61_entry.tx_rate, samples: b61_entry.samples}
     end
     to bp_track_connections(b62_state, b62_connections, b62_now, b62_seconds)
-        set b62_seen_keys to []
+        set b62_seen_keys to bp_map_new()
         set b62_work to []
         set b62_retired to 0
         for each b62_connection in b62_connections
             set b62_key to bp_connection_key(b62_connection)
-            set b62_rx_rate to 0
-            set b62_tx_rate to 0
-            if b62_connection.rx_rate is not nothing then
-                set b62_rx_rate to b62_connection.rx_rate
+            set b62_rx_rate to bp_record_get(b62_connection, "rx_rate", 0)
+            if is_number(b62_rx_rate) is no then
+                set b62_rx_rate to 0
             end
-            if b62_connection.tx_rate is not nothing then
-                set b62_tx_rate to b62_connection.tx_rate
+            set b62_tx_rate to bp_record_get(b62_connection, "tx_rate", 0)
+            if is_number(b62_tx_rate) is no then
+                set b62_tx_rate to 0
             end
-            if bp_name_in(b62_seen_keys, b62_key) is yes then
+            if bp_map_get(b62_seen_keys, b62_key, no) is yes then
                 set b62_merged to []
                 for each b62_existing_work in b62_work
                     if b62_existing_work.key is b62_key then
@@ -1356,9 +1398,9 @@ module bandwhich_protocol
                         set b62_copy.tx_rate to b62_copy.tx_rate + b62_tx_rate
                         set b62_copy.rx_total to b62_copy.rx_total + b62_rx_rate * b62_seconds
                         set b62_copy.tx_total to b62_copy.tx_total + b62_tx_rate * b62_seconds
-                        set b62_copy.process to b62_connection.process
-                        set b62_copy.host to b62_connection.host
-                        set b62_copy.state_text to b62_connection.state_text
+                        set b62_copy.process to bp_record_get(b62_connection, "process", b62_copy.process)
+                        set b62_copy.host to bp_record_get(b62_connection, "host", b62_copy.host)
+                        set b62_copy.state_text to bp_record_get(b62_connection, "state_text", b62_copy.state_text)
                         set b62_copy.samples to b62_copy.samples + 1
                         set b62_copy.last_seen to b62_now
                         set b62_merged to push(b62_merged, b62_copy)
@@ -1368,20 +1410,20 @@ module bandwhich_protocol
                 end
                 set b62_work to b62_merged
             else
-                set b62_seen_keys to push(b62_seen_keys, b62_key)
+                set b62_seen_keys to bp_map_put(b62_seen_keys, b62_key, yes)
                 set b62_previous to bp_find_history(b62_state.entries, b62_key)
-                set b62_entry to {key: b62_key, protocol: b62_connection.protocol, local_ip: b62_connection.local_ip, local_port: b62_connection.local_port, remote_ip: b62_connection.remote_ip, remote_port: b62_connection.remote_port, process: b62_connection.process, host: b62_connection.host, pid: b62_connection.pid, state_text: b62_connection.state_text, active: yes, first_seen: b62_now, last_seen: b62_now, rx_total: 0, tx_total: 0, rx_rate: 0, tx_rate: 0, samples: 0}
+                set b62_entry to {key: b62_key, protocol: bp_record_get(b62_connection, "protocol", ""), local_ip: bp_record_get(b62_connection, "local_ip", ""), local_port: bp_record_get(b62_connection, "local_port", 0), remote_ip: bp_record_get(b62_connection, "remote_ip", ""), remote_port: bp_record_get(b62_connection, "remote_port", 0), process: bp_record_get(b62_connection, "process", ""), host: bp_record_get(b62_connection, "host", ""), pid: bp_record_get(b62_connection, "pid", 0), state_text: bp_record_get(b62_connection, "state_text", ""), active: yes, first_seen: b62_now, last_seen: b62_now, rx_total: 0, tx_total: 0, rx_rate: 0, tx_rate: 0, samples: 0}
                 if b62_previous is not nothing then
                     set b62_entry to bp_history_copy(b62_previous)
                 end
-                set b62_entry.local_ip to b62_connection.local_ip
-                set b62_entry.local_port to b62_connection.local_port
-                set b62_entry.remote_ip to b62_connection.remote_ip
-                set b62_entry.remote_port to b62_connection.remote_port
-                set b62_entry.process to b62_connection.process
-                set b62_entry.host to b62_connection.host
-                set b62_entry.pid to b62_connection.pid
-                set b62_entry.state_text to b62_connection.state_text
+                set b62_entry.local_ip to bp_record_get(b62_connection, "local_ip", b62_entry.local_ip)
+                set b62_entry.local_port to bp_record_get(b62_connection, "local_port", b62_entry.local_port)
+                set b62_entry.remote_ip to bp_record_get(b62_connection, "remote_ip", b62_entry.remote_ip)
+                set b62_entry.remote_port to bp_record_get(b62_connection, "remote_port", b62_entry.remote_port)
+                set b62_entry.process to bp_record_get(b62_connection, "process", b62_entry.process)
+                set b62_entry.host to bp_record_get(b62_connection, "host", b62_entry.host)
+                set b62_entry.pid to bp_record_get(b62_connection, "pid", b62_entry.pid)
+                set b62_entry.state_text to bp_record_get(b62_connection, "state_text", b62_entry.state_text)
                 set b62_entry.active to yes
                 set b62_entry.last_seen to b62_now
                 set b62_entry.rx_rate to b62_rx_rate
@@ -1393,7 +1435,7 @@ module bandwhich_protocol
             end
         end
         for each b62_existing in b62_state.entries
-            if bp_name_in(b62_seen_keys, b62_existing.key) is no then
+            if bp_map_get(b62_seen_keys, b62_existing.key, no) is no then
                 if b62_existing.active is yes then
                     set b62_copy to bp_history_copy(b62_existing)
                     set b62_copy.active to no
@@ -1483,6 +1525,15 @@ module bandwhich_protocol
             give back yes
         end
         if text.contains(b67_lowered, "operation not permitted") then
+            give back yes
+        end
+        if text.contains(b67_lowered, "access denied") then
+            give back yes
+        end
+        if text.contains(b67_lowered, "not authorized") then
+            give back yes
+        end
+        if text.contains(b67_lowered, "insufficient privilege") then
             give back yes
         end
         if text.contains(b67_lowered, "eacces") then
