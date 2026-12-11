@@ -1,0 +1,186 @@
+test "hardening: automatic append-only logging skips no-op writes"
+    import RbRedis
+    set path to "tests/.rb_redis_slice2_noop.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET keep original\r\n").server
+    set blocked to RbRedis.execute_text(server, 1, "SET keep changed NX\r\nSETNX keep changed\r\nSET absent value XX\r\nDEL absent\r\n")
+    expect blocked.response to be "$-1\r\n:0\r\n$-1\r\n:0\r\n"
+    set server to blocked.server
+    set first_expire to RbRedis.execute_text(server, 1, "EXPIRE keep 100 NX\r\n")
+    expect first_expire.response to be ":1\r\n"
+    set server to first_expire.server
+    set no_expire to RbRedis.execute_text(server, 1, "EXPIRE keep 200 NX\r\n")
+    expect no_expire.response to be ":0\r\n"
+    set server to no_expire.server
+    set second_expire to RbRedis.execute_text(server, 1, "EXPIRE keep 50 XX\r\n")
+    expect second_expire.response to be ":1\r\n"
+    set server to second_expire.server
+    set missing_expire to RbRedis.execute_text(server, 1, "EXPIRE absent 10 XX\r\n")
+    expect missing_expire.response to be ":0\r\n"
+    set server to missing_expire.server
+    set persisted to RbRedis.execute_text(server, 1, "PERSIST keep\r\n")
+    expect persisted.response to be ":1\r\n"
+    set server to persisted.server
+    set no_persist to RbRedis.execute_text(server, 1, "PERSIST keep\r\n")
+    expect no_persist.response to be ":0\r\n"
+    set server to no_persist.server
+    set getex to RbRedis.execute_text(server, 1, "GETEX keep EX 30\r\n")
+    expect getex.response to be "$8\r\noriginal\r\n"
+    set server to getex.server
+    set getex_persist to RbRedis.execute_text(server, 1, "GETEX keep PERSIST\r\n")
+    expect getex_persist.response to be "$8\r\noriginal\r\n"
+    set server to getex_persist.server
+    set expiring to RbRedis.execute_text(server, 1, "SET expiring value EX 20\r\n")
+    expect expiring.response to be "+OK\r\n"
+    set server to expiring.server
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 7
+    expect verified.truncated to be no
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 7
+    expect RbRedis.store_get(replayed.server.store, "keep").value to be "original"
+    expect RbRedis.store_get(replayed.server.store, "expiring").value to be "value"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL keep\r\n").response to be ":-1\r\n"
+    expect RbRedis.execute_text(replayed.server, 1, "TTL expiring\r\n").response to be ":20\r\n"
+    expect RbRedis.store_get(replayed.server.store, "absent").found to be no
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "hardening: automatic append-only transactions log only effective writes"
+    import RbRedis
+    set path to "tests/.rb_redis_slice2_txnoop.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename " + path + "\r\n").server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n").server
+    set server to RbRedis.execute_text(server, 1, "SET keep original\r\n").server
+    set queued to RbRedis.execute_text(server, 1, "MULTI\r\nSET keep changed NX\r\nSET written yes\r\nINCR counter\r\nEXEC\r\n")
+    expect queued.response to be "+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n$-1\r\n+OK\r\n:1\r\n"
+    set server to queued.server
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 3
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect RbRedis.store_get(replayed.server.store, "keep").value to be "original"
+    expect RbRedis.store_get(replayed.server.store, "written").value to be "yes"
+    expect RbRedis.store_get(replayed.server.store, "counter").value to be "1"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "hardening: EXPIRE mutations participate in WATCH conflict detection"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "SET watched value\r\n").server
+    set server to RbRedis.execute_text(server, 1, "WATCH watched\r\n").server
+    set server to RbRedis.execute_text(server, 2, "EXPIRE watched 100\r\n").server
+    set conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET lost 1\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(conflict.server.store, "lost").found to be no
+    expect conflict.server.stats.watch_conflicts to be 1
+end
+test "hardening: PERSIST mutations participate in WATCH conflict detection"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "SET watched value EX 100\r\n").server
+    set server to RbRedis.execute_text(server, 1, "WATCH watched\r\n").server
+    set server to RbRedis.execute_text(server, 2, "PERSIST watched\r\n").server
+    set conflict to RbRedis.execute_text(server, 1, "MULTI\r\nSET lost 1\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(conflict.server.store, "lost").found to be no
+    expect conflict.server.stats.watch_conflicts to be 1
+end
+test "hardening: GETEX mutations participate in WATCH conflict detection"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "SET watched value\r\n").server
+    set server to RbRedis.execute_text(server, 1, "WATCH watched\r\n").server
+    set changed to RbRedis.execute_text(server, 2, "GETEX watched EX 25\r\n")
+    expect changed.response to be "$5\r\nvalue\r\n"
+    set conflict to RbRedis.execute_text(changed.server, 1, "MULTI\r\nSET lost 1\r\nEXEC\r\n")
+    expect conflict.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    expect RbRedis.store_get(conflict.server.store, "lost").found to be no
+    expect conflict.server.stats.watch_conflicts to be 1
+end
+test "hardening: no-op expiry conditions leave WATCH versions untouched"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "SET watched value EX 100\r\n").server
+    set server to RbRedis.execute_text(server, 1, "WATCH watched\r\n").server
+    set no_op to RbRedis.execute_text(server, 2, "EXPIRE watched 50 NX\r\n")
+    expect no_op.response to be ":0\r\n"
+    set allowed to RbRedis.execute_text(no_op.server, 1, "MULTI\r\nSET kept 1\r\nEXEC\r\n")
+    expect allowed.response to be "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n"
+    expect RbRedis.store_get(allowed.server.store, "kept").value to be "1"
+    expect allowed.server.stats.watch_conflicts to be 0
+    set server to RbRedis.execute_text(allowed.server, 1, "SET plain value\r\n").server
+    set server to RbRedis.execute_text(server, 1, "WATCH plain\r\n").server
+    set plain to RbRedis.execute_text(server, 2, "GETEX plain PERSIST\r\n")
+    expect plain.response to be "$5\r\nvalue\r\n"
+    set still_allowed to RbRedis.execute_text(plain.server, 1, "MULTI\r\nSET kept2 2\r\nEXEC\r\n")
+    expect still_allowed.response to be "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n"
+    expect still_allowed.server.stats.watch_conflicts to be 0
+end
+test "hardening: append-only replay round trips empty and special byte payloads"
+    import RbRedis
+    set path to "tests/.rb_redis_slice2_special.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbRedis.aof_append(path, ["SET", "", ""]).ok to be yes
+    expect RbRedis.aof_append(path, ["SET", "lines", "first\r\nsecond\nthird"]).ok to be yes
+    expect RbRedis.aof_append(path, ["MSET", "tab", "a\tb", "quote", "say \"hi\""]).ok to be yes
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 3
+    expect replayed.recovered to be no
+    expect RbRedis.store_get(replayed.server.store, "").value to be ""
+    expect RbRedis.store_get(replayed.server.store, "lines").value to be "first\r\nsecond\nthird"
+    expect RbRedis.store_get(replayed.server.store, "tab").value to be "a\tb"
+    expect RbRedis.store_get(replayed.server.store, "quote").value to be "say \"hi\""
+    set rewritten to RbRedis.aof_rewrite(replayed.server, path)
+    expect rewritten.ok to be yes
+    expect rewritten.commands to be 4
+    set restored to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect restored.ok to be yes
+    expect RbRedis.store_get(restored.server.store, "").value to be ""
+    expect RbRedis.store_get(restored.server.store, "lines").value to be "first\r\nsecond\nthird"
+    expect RbRedis.store_get(restored.server.store, "tab").value to be "a\tb"
+    expect RbRedis.store_get(restored.server.store, "quote").value to be "say \"hi\""
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

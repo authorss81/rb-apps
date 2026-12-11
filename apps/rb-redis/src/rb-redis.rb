@@ -100,6 +100,25 @@ module RbRedis
         end
         give back take_bytes(ttb_value, ttb_safe)
     end
+    to char_index_for_bytes(cib_value, cib_target)
+        if not is_text(cib_value) then
+            give back 0
+        end
+        set cib_limit to cib_target
+        if cib_limit < 0 then
+            set cib_limit to 0
+        end
+        set cib_seen to 0
+        set cib_i to 0
+        while cib_i < length(cib_value)
+            if cib_seen >= cib_limit then
+                break
+            end
+            set cib_seen to cib_seen + byte_length(char_at(cib_value, cib_i))
+            set cib_i to cib_i + 1
+        end
+        give back cib_i
+    end
     to strip_cr(stc_line)
         if not is_text(stc_line) then
             give back ""
@@ -504,7 +523,7 @@ module RbRedis
         give back enc_output
     end
     to command_specs()
-        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "config", arity: -2, flags: ["admin", "loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "getex", arity: -2, flags: ["write", "fast"]}, {name: "rename", arity: 3, flags: ["write"]}, {name: "renamenx", arity: 3, flags: ["write", "fast"]}, {name: "copy", arity: -3, flags: ["write"]}, {name: "touch", arity: -2, flags: ["readonly", "fast"]}, {name: "unlink", arity: -2, flags: ["write"]}, {name: "randomkey", arity: 1, flags: ["readonly", "fast"]}, {name: "scan", arity: -2, flags: ["readonly"]}, {name: "getrange", arity: 4, flags: ["readonly"]}, {name: "setrange", arity: 4, flags: ["write", "denyoom"]}, {name: "substr", arity: 4, flags: ["readonly"]}, {name: "expire", arity: -3, flags: ["write", "fast"]}, {name: "pexpire", arity: -3, flags: ["write", "fast"]}, {name: "expireat", arity: -3, flags: ["write", "fast"]}, {name: "pexpireat", arity: -3, flags: ["write", "fast"]}, {name: "ttl", arity: 2, flags: ["readonly", "fast"]}, {name: "pttl", arity: 2, flags: ["readonly", "fast"]}, {name: "persist", arity: 2, flags: ["write", "fast"]}, {name: "expiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "pexpiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
+        give back [{name: "ping", arity: -1, flags: ["fast"]}, {name: "echo", arity: 2, flags: ["fast"]}, {name: "set", arity: -3, flags: ["write", "denyoom"]}, {name: "get", arity: 2, flags: ["readonly", "fast"]}, {name: "getset", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "getdel", arity: 2, flags: ["write", "fast"]}, {name: "setnx", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "del", arity: -2, flags: ["write"]}, {name: "exists", arity: -2, flags: ["readonly", "fast"]}, {name: "incr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "decr", arity: 2, flags: ["write", "denyoom", "fast"]}, {name: "incrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "decrby", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "append", arity: 3, flags: ["write", "denyoom", "fast"]}, {name: "strlen", arity: 2, flags: ["readonly", "fast"]}, {name: "keys", arity: 2, flags: ["readonly"]}, {name: "mget", arity: -2, flags: ["readonly", "fast"]}, {name: "mset", arity: -3, flags: ["write", "denyoom"]}, {name: "dbsize", arity: 1, flags: ["readonly", "fast"]}, {name: "flushdb", arity: -1, flags: ["write"]}, {name: "flushall", arity: -1, flags: ["write"]}, {name: "type", arity: 2, flags: ["readonly", "fast"]}, {name: "select", arity: 2, flags: ["loading", "fast"]}, {name: "client", arity: -2, flags: ["admin"]}, {name: "command", arity: -1, flags: ["loading", "stale"]}, {name: "config", arity: -2, flags: ["admin", "loading", "stale"]}, {name: "info", arity: -1, flags: ["loading", "stale"]}, {name: "save", arity: -1, flags: ["admin", "write"]}, {name: "bgsave", arity: -1, flags: ["admin", "write"]}, {name: "lastsave", arity: 1, flags: ["admin", "fast"]}, {name: "bgrewriteaof", arity: -1, flags: ["admin", "write"]}, {name: "multi", arity: 1, flags: ["fast"]}, {name: "exec", arity: 1, flags: ["slow"]}, {name: "discard", arity: 1, flags: ["fast"]}, {name: "watch", arity: -2, flags: ["fast"]}, {name: "unwatch", arity: 1, flags: ["fast"]}, {name: "getex", arity: -2, flags: ["write", "fast"]}, {name: "rename", arity: 3, flags: ["write"]}, {name: "renamenx", arity: 3, flags: ["write", "fast"]}, {name: "copy", arity: -3, flags: ["write"]}, {name: "touch", arity: -2, flags: ["readonly", "fast"]}, {name: "unlink", arity: -2, flags: ["write"]}, {name: "randomkey", arity: 1, flags: ["readonly", "fast"]}, {name: "scan", arity: -2, flags: ["readonly"]}, {name: "getrange", arity: 4, flags: ["readonly"]}, {name: "setrange", arity: 4, flags: ["write", "denyoom"]}, {name: "substr", arity: 4, flags: ["readonly"]}, {name: "expire", arity: -3, flags: ["write", "fast"]}, {name: "pexpire", arity: -3, flags: ["write", "fast"]}, {name: "expireat", arity: -3, flags: ["write", "fast"]}, {name: "pexpireat", arity: -3, flags: ["write", "fast"]}, {name: "ttl", arity: 2, flags: ["readonly", "fast"]}, {name: "pttl", arity: 2, flags: ["readonly", "fast"]}, {name: "persist", arity: 2, flags: ["write", "fast"]}, {name: "expiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "pexpiretime", arity: 2, flags: ["readonly", "fast"]}, {name: "quit", arity: 1, flags: ["fast"]}]
     end
     to command_spec_find(csf_name)
         set csf_lower to lowercase(csf_name)
@@ -598,12 +617,13 @@ module RbRedis
                 give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete bulk payload"}
             end
             set pre_value to nothing
+            set pre_after to pre_next
             try
                 set pre_value to take_bytes(pre_remainder, pre_length)
+                set pre_after to pre_next + char_index_for_bytes(pre_remainder, pre_length)
             catch error
                 give back {ok: no, need_more: no, next: pre_next, value: nothing, message: "invalid bulk payload"}
             end
-            set pre_after to pre_next + length(pre_value)
             if pre_after >= length(pre_raw) then
                 give back {ok: no, need_more: yes, next: pre_offset, value: nothing, message: "incomplete bulk terminator"}
             end
@@ -926,6 +946,7 @@ module RbRedis
             set exa_server to expire_delete(exa_server, exa_key)
         else
             set exa_server to expire_set(exa_server, exa_key, exa_at)
+            set exa_server to touch_key(exa_server, exa_key)
         end
         give back {server: exa_server, response: encode_integer(1)}
     end
@@ -2079,10 +2100,12 @@ module RbRedis
             set exc_out to "*" + to_text(length(exc_queued)) + CRLF
             set exc_close to no
             for each exc_queued_command in exc_queued
+                set exc_server to purge_expired(exc_server)
+                set exc_inner_before to exc_server.dirty
                 set exc_inner to execute_command_direct(exc_server, exc_id, exc_queued_command)
                 set exc_server to exc_inner.server
                 set exc_out to exc_out + exc_inner.response
-                if starts_with(exc_inner.response, "-") is no then
+                if starts_with(exc_inner.response, "-") is no and exc_server.dirty > exc_inner_before then
                     set exc_logged to aof_log_command(exc_server, exc_queued_command)
                     set exc_server to exc_logged.server
                 end
@@ -2142,9 +2165,11 @@ module RbRedis
             set exc_server to replace_client(exc_server, exc_id, exc_client)
             give back {server: exc_server, response: encode_simple("QUEUED"), close: no}
         end
+        set exc_server to purge_expired(exc_server)
+        set exc_direct_before to exc_server.dirty
         set exc_direct to execute_command_direct(exc_server, exc_id, exc_command)
         set exc_server to exc_direct.server
-        if starts_with(exc_direct.response, "-") is no then
+        if starts_with(exc_direct.response, "-") is no and exc_server.dirty > exc_direct_before then
             set exc_logged to aof_log_command(exc_server, exc_command)
             set exc_server to exc_logged.server
             if exc_logged.ok is no then
@@ -2319,10 +2344,14 @@ module RbRedis
                 give back {server: exc_server, response: encode_bulk(nothing), close: no}
             end
             if exc_getex_mode is "PERSIST" then
-                set exc_server to expire_delete(exc_server, exc_getex_key)
+                if expire_at(exc_server, exc_getex_key) is not nothing then
+                    set exc_server to expire_delete(exc_server, exc_getex_key)
+                    set exc_server to touch_key(exc_server, exc_getex_key)
+                end
             else if exc_getex_mode is not "" then
                 set exc_getex_at to expiry_deadline(exc_getex_mode, exc_getex_value, now_millis(exc_server))
                 set exc_server to expire_set(exc_server, exc_getex_key, exc_getex_at)
+                set exc_server to touch_key(exc_server, exc_getex_key)
                 set exc_server to purge_expired(exc_server)
             end
             give back {server: exc_server, response: encode_bulk(exc_getex_found.value), close: no}
@@ -2500,9 +2529,9 @@ module RbRedis
             end
             give back {server: exc_server, response: encode_integer(length(exc_server.store)), close: no}
         end
-        if exc_name is "FLUSHDB" then
+        if exc_name is "FLUSHDB" or exc_name is "FLUSHALL" then
             if length(exc_command) is not 1 then
-                give back {server: exc_server, response: encode_error("wrong number of arguments for 'flushdb' command"), close: no}
+                give back {server: exc_server, response: encode_error("wrong number of arguments for '" + lowercase(exc_name) + "' command"), close: no}
             end
             for each exc_flush_entry in exc_server.store
                 set exc_server to touch_key(exc_server, exc_flush_entry.key)
@@ -2868,6 +2897,7 @@ module RbRedis
                 give back {server: exc_server, response: encode_integer(0), close: no}
             end
             set exc_server to expire_delete(exc_server, arg_text(exc_command[1]))
+            set exc_server to touch_key(exc_server, arg_text(exc_command[1]))
             give back {server: exc_server, response: encode_integer(1), close: no}
         end
         if exc_name is "SELECT" then

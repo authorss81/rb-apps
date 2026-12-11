@@ -1,0 +1,122 @@
+test "hardening: multibyte bulk strings parse with correct byte lengths"
+    import RbRedis
+    set raw to "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$3\r\nhé\r\n"
+    set parsed to RbRedis.parse_command(raw)
+    expect parsed.ok to be yes
+    expect parsed.consumed to be length(raw)
+    expect parsed.command[0] to be "SET"
+    expect parsed.command[1] to be "k1"
+    expect parsed.command[2] to be "hé"
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set ran to RbRedis.execute_text(server, 1, raw)
+    expect ran.response to be "+OK\r\n"
+    set got to RbRedis.execute_text(ran.server, 1, "GET k1\r\n")
+    expect got.response to be "$3\r\nhé\r\n"
+end
+test "hardening: FLUSHALL clears the shared keyspace like FLUSHDB in single-db mode"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MSET a 1 b 2\r\n").server
+    set server to RbRedis.execute_text(server, 1, "EXPIRE a 100\r\n").server
+    set flushed to RbRedis.execute_text(server, 1, "FLUSHALL\r\n")
+    expect flushed.response to be "+OK\r\n"
+    expect flushed.server.dirty > 0 to be yes
+    expect RbRedis.execute_text(flushed.server, 1, "DBSIZE\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(flushed.server, 1, "EXISTS a b\r\n").response to be ":0\r\n"
+end
+test "hardening: CONFIG rejects enabling appendonly without a path and validates names"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set no_path to RbRedis.execute_text(server, 1, "CONFIG SET appendonly yes\r\n")
+    expect starts_with(no_path.response, "-ERR ") to be yes
+    expect contains(no_path.response, "append-only file path") to be yes
+    set bad_db to RbRedis.execute_text(server, 1, "CONFIG SET dbfilename   \r\n")
+    expect starts_with(bad_db.response, "-ERR ") to be yes
+    set bad_aof to RbRedis.execute_text(server, 1, "CONFIG SET appendfilename   \r\n")
+    expect starts_with(bad_aof.response, "-ERR ") to be yes
+    set unknown to RbRedis.execute_text(server, 1, "CONFIG GET definitely-missing\r\n")
+    expect unknown.response to be "*0\r\n"
+end
+test "hardening: command-file and --appendonly CLI modes persist and report errors"
+    import RbRedis
+    set aof_path to "tests/.rb_redis_cli_hardening.aof"
+    set snapshot_path to "tests/.rb_redis_cli_hardening.snapshot"
+    set command_path to "tests/.rb_redis_cli_hardening.cmd"
+    for each stale in [aof_path, aof_path + ".bak", aof_path + ".tmp", snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", command_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(command_path, "SET fromfile yes\r\nINCR filecount\r\n")
+    set ran to RbRedis.run_command(["--appendonly", "yes", "--aof", aof_path, "--save", snapshot_path, "--command-file", command_path])
+    expect ran.ok to be yes
+    expect contains(ran.output, "+OK\r\n") to be yes
+    expect contains(ran.output, ":1\r\n") to be yes
+    expect ran.aof_appended to be 2
+    set verified to RbRedis.aof_verify(aof_path)
+    expect verified.ok to be yes
+    expect verified.frames to be 2
+    set loaded to RbRedis.run_command(["--load", snapshot_path, "--command", "GET", "fromfile"])
+    expect loaded.ok to be yes
+    expect loaded.output to be "$3\r\nyes\r\n"
+    set missing_file to RbRedis.run_command(["--command-file", "tests/.nope.cmd"])
+    expect missing_file.ok to be no
+    expect contains(missing_file.message, "command file not found") to be yes
+    set bad_appendonly to RbRedis.run_command(["--appendonly", "maybe", "--command", "PING"])
+    expect bad_appendonly.ok to be no
+    expect contains(bad_appendonly.message, "yes or no") to be yes
+    set needs_aof to RbRedis.run_command(["--appendonly", "yes", "--command", "PING"])
+    expect needs_aof.ok to be no
+    expect contains(needs_aof.message, "requires --aof") to be yes
+    for each stale in [aof_path, aof_path + ".bak", aof_path + ".tmp", snapshot_path, snapshot_path + ".bak", snapshot_path + ".tmp", command_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "hardening: snapshot decode ignores malformed expires and keeps valid entries"
+    import RbRedis
+    set payload to {format: "rb-redis-snapshot", version: 1, clock: 5, entries: [{key: "keep", value: "1"}, {key: "bad", value: 2}], expires: [{key: "keep", at: 5000}, {key: "keep", at: "nope"}, {key: "missing", at: 1000}]}
+    set body to json.stringify(payload)
+    set text to hash_sha256(body) + " " + body
+    set decoded to RbRedis.snapshot_decode(text)
+    expect decoded.ok to be yes
+    expect decoded.entries to be 1
+    expect decoded.skipped to be 1
+    expect RbRedis.store_get(decoded.store, "keep").value to be "1"
+    set server to RbRedis.new_server(0)
+    set server.store to decoded.store
+    set server.expires to decoded.expires
+    set server.clock to 4
+    expect RbRedis.expire_at(server, "keep") to be 5000
+    expect RbRedis.expire_at(server, "missing") is nothing to be yes
+end
+test "hardening: execute_text returns protocol errors but keeps server usable"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set bad to RbRedis.execute_text(server, 1, "*1\r\n$3\r\nabcXX")
+    expect bad.ok to be no
+    expect contains(bad.response, "Protocol error") to be yes
+    expect contains(join(bad.errors, ";"), "invalid bulk terminator") to be yes
+    set after to RbRedis.execute_text(bad.server, 1, "PING\r\n")
+    expect after.ok to be yes
+    expect after.response to be "+PONG\r\n"
+end
+test "hardening: WATCH conflict is cleared after EXEC and can be rearmed"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "SET k v1\r\nWATCH k\r\n").server
+    set server to RbRedis.execute_text(server, 2, "SET k v2\r\n").server
+    set aborted to RbRedis.execute_text(server, 1, "MULTI\r\nGET k\r\nEXEC\r\n")
+    expect aborted.response to be "+OK\r\n+QUEUED\r\n*-1\r\n"
+    set server to aborted.server
+    set server to RbRedis.execute_text(server, 1, "WATCH k\r\n").server
+    set ok to RbRedis.execute_text(server, 1, "MULTI\r\nGET k\r\nEXEC\r\n")
+    expect contains(ok.response, "$2\r\nv2\r\n") to be yes
+    expect ok.server.stats.watch_conflicts to be 1
+end
