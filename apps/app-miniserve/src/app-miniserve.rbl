@@ -1,0 +1,2 @@
+import MiniServe
+MiniServe.main(sys.argv())

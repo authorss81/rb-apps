@@ -2,6 +2,7 @@ import MiniServeText
 import MiniServeHttp
 import MiniServeFiles
 import MiniServeTls
+import MiniServeOps
 
 module MiniServe
     constant MS_SERVER_NAME to "app-miniserve"
@@ -16,6 +17,7 @@ module MiniServe
         import MiniServeHttp
         import MiniServeFiles
         import MiniServeTls
+        import MiniServeOps
         give back {
             root: MS_DEFAULT_ROOT,
             index: MS_DEFAULT_INDEX,
@@ -32,6 +34,19 @@ module MiniServe
             journal: "",
             atomic_uploads: no,
             lock: "",
+            access_log: "",
+            log_format: "json",
+            log_limit: MOPS_DEFAULT_LOG_LIMIT,
+            log_backups: MOPS_DEFAULT_LOG_BACKUPS,
+            log_max_line: MOPS_DEFAULT_LOG_MAX_LINE,
+            log_max_memory: MOPS_DEFAULT_LOG_MEMORY,
+            state_path: "",
+            recovery_attempts: MOPS_DEFAULT_RECOVERY_ATTEMPTS,
+            scheduler_concurrency: MOPS_DEFAULT_SCHEDULER_CONCURRENCY,
+            scheduler_queue: MOPS_DEFAULT_SCHEDULER_QUEUE,
+            scheduler_attempts: MOPS_DEFAULT_SCHEDULER_ATTEMPTS,
+            breaker_threshold: MOPS_DEFAULT_BREAKER_THRESHOLD,
+            breaker_reset: MOPS_DEFAULT_BREAKER_RESET,
             tls: {cert: "", key: "", min_version: "1.2", max_version: "1.3"}
         }
     end
@@ -121,6 +136,85 @@ module MiniServe
         end
         if is_text(no_options.lock) then
             set no_result.lock to trim(no_options.lock)
+        end
+        if is_text(no_options.access_log) then
+            set no_result.access_log to trim(no_options.access_log)
+        end
+        if is_text(no_options.log_format) then
+            set no_result.log_format to trim(no_options.log_format)
+        end
+        if is_text(no_options.state_path) then
+            set no_result.state_path to trim(no_options.state_path)
+        end
+        if is_number(no_options.log_limit) then
+            set no_limit to floor(no_options.log_limit)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.log_limit to no_limit
+        end
+        if is_number(no_options.log_backups) then
+            set no_limit to floor(no_options.log_backups)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.log_backups to no_limit
+        end
+        if is_number(no_options.log_max_line) then
+            set no_limit to floor(no_options.log_max_line)
+            if no_limit < 1 then
+                set no_limit to 1
+            end
+            set no_result.log_max_line to no_limit
+        end
+        if is_number(no_options.log_max_memory) then
+            set no_limit to floor(no_options.log_max_memory)
+            if no_limit < 1 then
+                set no_limit to 1
+            end
+            set no_result.log_max_memory to no_limit
+        end
+        if is_number(no_options.recovery_attempts) then
+            set no_limit to floor(no_options.recovery_attempts)
+            if no_limit < 1 then
+                set no_limit to 1
+            end
+            set no_result.recovery_attempts to no_limit
+        end
+        if is_number(no_options.scheduler_concurrency) then
+            set no_limit to floor(no_options.scheduler_concurrency)
+            if no_limit < 1 then
+                set no_limit to 1
+            end
+            set no_result.scheduler_concurrency to no_limit
+        end
+        if is_number(no_options.scheduler_queue) then
+            set no_limit to floor(no_options.scheduler_queue)
+            if no_limit < 1 then
+                set no_limit to 1
+            end
+            set no_result.scheduler_queue to no_limit
+        end
+        if is_number(no_options.scheduler_attempts) then
+            set no_limit to floor(no_options.scheduler_attempts)
+            if no_limit < 1 then
+                set no_limit to 1
+            end
+            set no_result.scheduler_attempts to no_limit
+        end
+        if is_number(no_options.breaker_threshold) then
+            set no_limit to floor(no_options.breaker_threshold)
+            if no_limit < 1 then
+                set no_limit to 1
+            end
+            set no_result.breaker_threshold to no_limit
+        end
+        if is_number(no_options.breaker_reset) then
+            set no_limit to floor(no_options.breaker_reset)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.breaker_reset to no_limit
         end
         if is_record(no_options.tls) then
             set no_tls to no_result.tls
@@ -258,6 +352,33 @@ module MiniServe
         give back MiniServeHttp.make_response(er_status, MiniServeHttp.header_add([], "Content-Type", MST_TEXT_TYPE), er_message + "\n")
     end
 
+    to log_exchange(lg_config, lg_request, lg_response)
+        import MiniServeOps
+        if not is_record(lg_config) then
+            give back nothing
+        end
+        set lg_path to lg_config.access_log
+        if not is_text(lg_path) or lg_path is "" then
+            give back nothing
+        end
+        set lg_options to {
+            path: lg_path,
+            format: lg_config.log_format,
+            limit_bytes: lg_config.log_limit,
+            backups: lg_config.log_backups,
+            max_line: lg_config.log_max_line,
+            max_memory: lg_config.log_max_memory
+        }
+        set lg_entry to MiniServeOps.access_log_record(lg_request, lg_response, {})
+        set lg_log to MiniServeOps.new_access_log(lg_options)
+        try
+            set lg_written to MiniServeOps.access_log_append(lg_log, lg_entry)
+        catch error
+            give back nothing
+        end
+        give back lg_written
+    end
+
     to process_request(pr_raw, pr_options)
         import MiniServeText
         import MiniServeHttp
@@ -281,11 +402,13 @@ module MiniServe
             end
             set pr_response to error_response(pr_status, MiniServeHttp.reason_phrase(pr_status))
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
+            log_exchange(pr_config, nothing, pr_response)
             give back {ok: no, need_more: no, consumed: 0, request: nothing, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, "GET"), message: pr_parsed.message}
         end
         if MiniServeHttp.expect_is_acceptable(pr_parsed.request.headers) is no then
             set pr_response to error_response(417, MiniServeHttp.reason_phrase(417))
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "close")
+            log_exchange(pr_config, pr_parsed.request, pr_response)
             give back {ok: no, need_more: no, consumed: 0, request: pr_parsed.request, response: pr_response, output: MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method), message: "unsupported expectation"}
         end
         set pr_response to nothing
@@ -302,6 +425,7 @@ module MiniServe
             set pr_response.headers to MiniServeHttp.header_set(pr_response.headers, "Connection", "keep-alive")
         end
         set pr_output to MiniServeHttp.serialize_response(pr_response, pr_parsed.request.method)
+        log_exchange(pr_config, pr_parsed.request, pr_response)
         give back {ok: yes, need_more: no, consumed: pr_parsed.consumed, request: pr_parsed.request, response: pr_response, output: pr_output, message: ""}
     end
 
@@ -486,6 +610,14 @@ module MiniServe
             "  rb run src/app-miniserve.rb --journal-repair FILE",
             "  rb run src/app-miniserve.rb --journal-summary FILE",
             "  rb run src/app-miniserve.rb --journal-compact FILE [--journal-keep N]",
+            "  rb run src/app-miniserve.rb --access-log-check FILE",
+            "  rb run src/app-miniserve.rb --access-log-repair FILE",
+            "  rb run src/app-miniserve.rb --access-log-summary FILE",
+            "  rb run src/app-miniserve.rb --access-log-rotate FILE [--log-backups N]",
+            "  rb run src/app-miniserve.rb --state-check FILE",
+            "  rb run src/app-miniserve.rb --state-repair FILE",
+            "  rb run src/app-miniserve.rb --defaults",
+            "  rb run src/app-miniserve.rb --breaker-status",
             "  rb run src/app-miniserve.rb --recover DIR",
             "  rb run src/app-miniserve.rb --lock-status FILE",
             "  rb run src/app-miniserve.rb --help",
@@ -507,6 +639,19 @@ module MiniServe
             "  --no-atomic-uploads keep direct upload writes (the default)",
             "  --config FILE       load options from a checksummed config file",
             "  --lock FILE         hold a single-instance lock while serving",
+            "  --access-log FILE   append one JSON/common/combined access record per response",
+            "  --log-format NAME   access log format: json, common or combined (default json)",
+            "  --log-limit N       rotate the access log after N bytes (0 disables rotation)",
+            "  --log-backups N     number of rotated access log copies to retain",
+            "  --log-max-line N    reject access log records larger than N bytes",
+            "  --log-max-memory N  access log entries kept in memory",
+            "  --state-path FILE   checksummed server state snapshot path",
+            "  --recovery-attempts N retries for idempotent transient failures",
+            "  --scheduler-concurrency N cooperative scheduler batch size",
+            "  --scheduler-queue N maximum queued scheduler jobs",
+            "  --scheduler-attempts N maximum scheduler attempts per job",
+            "  --breaker-threshold N failures before the circuit opens",
+            "  --breaker-reset N   seconds before a half-open probe",
             "  --no-redirect-tls   disable HTTPS redirects",
             "  --public-host HOST  canonical host required for HTTPS redirects",
             "  --tls-cert FILE     PEM certificate for TLS policy validation",
@@ -526,6 +671,14 @@ module MiniServe
             "  --journal-summary FILE print journal operation and byte totals",
             "  --journal-compact FILE drop corrupt records and optionally keep only the newest N",
             "  --journal-keep N    newest valid records kept by --journal-compact (0 keeps all)",
+            "  --access-log-check FILE verify access log records without rewriting",
+            "  --access-log-repair FILE drop corrupt access log records and keep a .bak",
+            "  --access-log-summary FILE print access log counters",
+            "  --access-log-rotate FILE rotate the access log and keep numeric backups",
+            "  --state-check FILE  verify a checksummed server state snapshot",
+            "  --state-repair FILE rewrite a valid state snapshot and keep a .bak",
+            "  --defaults          print the effective option defaults as JSON",
+            "  --breaker-status    print the default circuit breaker state as JSON",
             "  --recover DIR       remove stale .ms-tmp- upload/config temp files",
             "  --lock-status FILE  report lock owner, liveness and staleness",
             "  --help              show this help",
@@ -575,6 +728,7 @@ module MiniServe
         import MiniServeFiles
         import MiniServeTls
         import MiniServeState
+        import MiniServeOps
         if not is_list(rc_arguments) then
             give back {ok: no, output: "", message: "arguments must be a list"}
         end
@@ -672,6 +826,54 @@ module MiniServe
             set rc_request_path to rc_arguments[1]
             set rc_mode to "journal-compact"
             set rc_i to 2
+        else if rc_first is "--access-log-check" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--access-log-check needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "access-log-check"
+            set rc_i to 2
+        else if rc_first is "--access-log-repair" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--access-log-repair needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "access-log-repair"
+            set rc_i to 2
+        else if rc_first is "--access-log-summary" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--access-log-summary needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "access-log-summary"
+            set rc_i to 2
+        else if rc_first is "--access-log-rotate" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--access-log-rotate needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "access-log-rotate"
+            set rc_i to 2
+        else if rc_first is "--state-check" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--state-check needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "state-check"
+            set rc_i to 2
+        else if rc_first is "--state-repair" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--state-repair needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "state-repair"
+            set rc_i to 2
+        else if rc_first is "--defaults" then
+            set rc_mode to "defaults"
+            set rc_i to 1
+        else if rc_first is "--breaker-status" then
+            set rc_mode to "breaker-status"
+            set rc_i to 1
         else if rc_first is "--recover" then
             if length(rc_arguments) < 2 then
                 give back {ok: no, output: "", message: "--recover needs a directory."}
@@ -696,6 +898,9 @@ module MiniServe
         else if rc_first is "--serve" or rc_first is "serve" then
             set rc_mode to "serve"
             set rc_i to 1
+        end
+        if rc_mode is rc_first then
+            set rc_i to 0
         end
         while rc_i < length(rc_arguments)
             set rc_arg to rc_arguments[rc_i]
@@ -936,6 +1141,100 @@ module MiniServe
                 end
                 set rc_journal_keep to rc_number
                 set rc_i to rc_i + 2
+            else if rc_arg is "--access-log" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--access-log needs a file."}
+                end
+                set rc_config.access_log to rc_arguments[rc_i + 1]
+                set rc_i to rc_i + 2
+            else if rc_arg is "--log-format" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--log-format needs a name."}
+                end
+                if MiniServeOps.access_log_format_ok(rc_arguments[rc_i + 1]) is no then
+                    give back {ok: no, output: "", message: "--log-format must be json, common or combined."}
+                end
+                set rc_config.log_format to rc_arguments[rc_i + 1]
+                set rc_i to rc_i + 2
+            else if rc_arg is "--log-limit" or rc_arg is "--log-backups" or rc_arg is "--log-max-line" or rc_arg is "--log-max-memory" or rc_arg is "--recovery-attempts" or rc_arg is "--scheduler-concurrency" or rc_arg is "--scheduler-queue" or rc_arg is "--scheduler-attempts" or rc_arg is "--breaker-threshold" or rc_arg is "--breaker-reset" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: rc_arg + " needs a number."}
+                end
+                set rc_number to MiniServeText.parse_int(rc_arguments[rc_i + 1])
+                if rc_number is nothing then
+                    give back {ok: no, output: "", message: rc_arg + " needs a non-negative number."}
+                end
+                if rc_number < 0 then
+                    give back {ok: no, output: "", message: rc_arg + " needs a non-negative number."}
+                end
+                if rc_arg is "--log-limit" then
+                    set rc_config.log_limit to rc_number
+                else if rc_arg is "--log-backups" then
+                    set rc_config.log_backups to rc_number
+                else if rc_arg is "--log-max-line" then
+                    if rc_number < 1 then
+                        give back {ok: no, output: "", message: "--log-max-line needs a positive number."}
+                    end
+                    set rc_config.log_max_line to rc_number
+                else if rc_arg is "--log-max-memory" then
+                    if rc_number < 1 then
+                        give back {ok: no, output: "", message: "--log-max-memory needs a positive number."}
+                    end
+                    set rc_config.log_max_memory to rc_number
+                else if rc_arg is "--recovery-attempts" then
+                    if rc_number < 1 then
+                        give back {ok: no, output: "", message: "--recovery-attempts needs a positive number."}
+                    end
+                    set rc_config.recovery_attempts to rc_number
+                else if rc_arg is "--scheduler-concurrency" then
+                    if rc_number < 1 then
+                        give back {ok: no, output: "", message: "--scheduler-concurrency needs a positive number."}
+                    end
+                    set rc_config.scheduler_concurrency to rc_number
+                else if rc_arg is "--scheduler-queue" then
+                    if rc_number < 1 then
+                        give back {ok: no, output: "", message: "--scheduler-queue needs a positive number."}
+                    end
+                    set rc_config.scheduler_queue to rc_number
+                else if rc_arg is "--scheduler-attempts" then
+                    if rc_number < 1 then
+                        give back {ok: no, output: "", message: "--scheduler-attempts needs a positive number."}
+                    end
+                    set rc_config.scheduler_attempts to rc_number
+                else if rc_arg is "--breaker-threshold" then
+                    if rc_number < 1 then
+                        give back {ok: no, output: "", message: "--breaker-threshold needs a positive number."}
+                    end
+                    set rc_config.breaker_threshold to rc_number
+                else
+                    set rc_config.breaker_reset to rc_number
+                end
+                set rc_i to rc_i + 2
+            else if rc_arg is "--state-path" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--state-path needs a file."}
+                end
+                set rc_config.state_path to rc_arguments[rc_i + 1]
+                set rc_i to rc_i + 2
+            else if rc_arg is "--access-log-check" or rc_arg is "--access-log-repair" or rc_arg is "--access-log-summary" or rc_arg is "--access-log-rotate" or rc_arg is "--state-check" or rc_arg is "--state-repair" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: rc_arg + " needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                if rc_arg is "--access-log-check" then
+                    set rc_mode to "access-log-check"
+                else if rc_arg is "--access-log-repair" then
+                    set rc_mode to "access-log-repair"
+                else if rc_arg is "--access-log-summary" then
+                    set rc_mode to "access-log-summary"
+                else if rc_arg is "--access-log-rotate" then
+                    set rc_mode to "access-log-rotate"
+                else if rc_arg is "--state-check" then
+                    set rc_mode to "state-check"
+                else
+                    set rc_mode to "state-repair"
+                end
+                set rc_i to rc_i + 2
             else if rc_arg is "--recover" then
                 if rc_i + 1 >= length(rc_arguments) then
                     give back {ok: no, output: "", message: "--recover needs a directory."}
@@ -1023,6 +1322,67 @@ module MiniServe
                 give back {ok: no, output: "", message: rc_compacted.message}
             end
             give back {ok: yes, output: json.stringify({ok: yes, kept: rc_compacted.kept, dropped: rc_compacted.dropped, invalid: rc_compacted.invalid, truncated: rc_compacted.truncated, backup: rc_compacted.backup}), message: ""}
+        end
+        if rc_mode is "access-log-check" then
+            set rc_log_options to {format: rc_config.log_format, max_line: rc_config.log_max_line, limit_bytes: rc_config.log_limit, backups: rc_config.log_backups}
+            set rc_checked_log to MiniServeOps.access_log_verify(rc_request_path, rc_log_options)
+            if rc_checked_log.ok is no then
+                give back {ok: no, output: json.stringify({ok: no, valid: rc_checked_log.valid, invalid: rc_checked_log.invalid, total: rc_checked_log.total, bytes: rc_checked_log.bytes, message: rc_checked_log.message}), message: rc_checked_log.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, valid: rc_checked_log.valid, invalid: rc_checked_log.invalid, total: rc_checked_log.total, bytes: rc_checked_log.bytes}), message: ""}
+        end
+        if rc_mode is "access-log-repair" then
+            set rc_log_options to {format: rc_config.log_format, max_line: rc_config.log_max_line, limit_bytes: rc_config.log_limit, backups: rc_config.log_backups}
+            set rc_repaired_log to MiniServeOps.access_log_repair(rc_request_path, rc_log_options)
+            if rc_repaired_log.ok is no then
+                give back {ok: no, output: json.stringify({ok: no, valid: rc_repaired_log.valid, dropped: rc_repaired_log.dropped, backup: rc_repaired_log.backup, message: rc_repaired_log.message}), message: rc_repaired_log.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, valid: rc_repaired_log.valid, dropped: rc_repaired_log.dropped, backup: rc_repaired_log.backup}), message: ""}
+        end
+        if rc_mode is "access-log-summary" then
+            set rc_log_options to {format: rc_config.log_format, max_line: rc_config.log_max_line, limit_bytes: rc_config.log_limit, backups: rc_config.log_backups}
+            set rc_loaded_log to MiniServeOps.access_log_load(rc_request_path, rc_log_options)
+            if rc_loaded_log.ok is no then
+                give back {ok: no, output: "", message: rc_loaded_log.message}
+            end
+            if rc_loaded_log.log.loaded is no then
+                give back {ok: no, output: "", message: "access log not found: " + rc_request_path}
+            end
+            set rc_log_stats to MiniServeOps.access_log_stats(rc_loaded_log.log)
+            give back {ok: yes, output: json.stringify({ok: yes, path: rc_log_stats.path, format: rc_log_stats.format, lines: rc_log_stats.lines, bytes: rc_log_stats.bytes, invalid: rc_log_stats.invalid, recovered: rc_log_stats.recovered}), message: ""}
+        end
+        if rc_mode is "access-log-rotate" then
+            set rc_log_options to {format: rc_config.log_format, max_line: rc_config.log_max_line, limit_bytes: rc_config.log_limit, backups: rc_config.log_backups}
+            set rc_loaded_log to MiniServeOps.access_log_load(rc_request_path, rc_log_options)
+            if rc_loaded_log.ok is no then
+                give back {ok: no, output: "", message: rc_loaded_log.message}
+            end
+            if rc_loaded_log.log.loaded is no then
+                give back {ok: no, output: "", message: "access log not found: " + rc_request_path}
+            end
+            set rc_rotated_log to MiniServeOps.access_log_rotate(rc_loaded_log.log)
+            give back {ok: yes, output: json.stringify({ok: yes, path: rc_rotated_log.path, rotations: rc_rotated_log.rotations, backups: rc_rotated_log.backups, last_error: rc_rotated_log.last_error}), message: ""}
+        end
+        if rc_mode is "state-check" then
+            set rc_state_checked to MiniServeOps.server_state_verify(rc_request_path)
+            if rc_state_checked.ok is no then
+                give back {ok: no, output: json.stringify({ok: no, valid: no, recovered: rc_state_checked.recovered, message: rc_state_checked.message}), message: rc_state_checked.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, valid: yes, recovered: rc_state_checked.recovered}), message: ""}
+        end
+        if rc_mode is "state-repair" then
+            set rc_state_repaired to MiniServeOps.server_state_repair(rc_request_path)
+            if rc_state_repaired.ok is no then
+                give back {ok: no, output: json.stringify({ok: no, backup: rc_state_repaired.backup, recovered: rc_state_repaired.recovered, message: rc_state_repaired.message}), message: rc_state_repaired.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, backup: rc_state_repaired.backup, recovered: rc_state_repaired.recovered}), message: ""}
+        end
+        if rc_mode is "defaults" then
+            give back {ok: yes, output: json.stringify(MiniServeOps.config_snapshot(0)), message: ""}
+        end
+        if rc_mode is "breaker-status" then
+            set rc_default_breaker to MiniServeOps.new_breaker({threshold: rc_config.breaker_threshold, reset_seconds: rc_config.breaker_reset})
+            give back {ok: yes, output: json.stringify(MiniServeOps.breaker_snapshot(rc_default_breaker)), message: ""}
         end
         if rc_mode is "recover" then
             set rc_recovered to MiniServeState.recover_temps(rc_config.root, {})
@@ -1967,6 +2327,211 @@ module MiniServe
         import MiniServeFiles
         import MiniServeTls
         give back MiniServeTls.host_is_safe(hi_host)
+    end
+
+    to new_access_log(mx00_options)
+        import MiniServeOps
+        give back MiniServeOps.new_access_log(mx00_options)
+    end
+
+    to access_log_normalize(mx01_value)
+        import MiniServeOps
+        give back MiniServeOps.access_log_normalize(mx01_value)
+    end
+
+    to access_log_format_ok(mx02_format_value)
+        import MiniServeOps
+        give back MiniServeOps.access_log_format_ok(mx02_format_value)
+    end
+
+    to access_log_record(mx03_request, mx03_response, mx03_options)
+        import MiniServeOps
+        give back MiniServeOps.access_log_record(mx03_request, mx03_response, mx03_options)
+    end
+
+    to access_log_line(mx04_entry, mx04_format_value)
+        import MiniServeOps
+        give back MiniServeOps.access_log_line(mx04_entry, mx04_format_value)
+    end
+
+    to access_log_append(mx05_log_value, mx05_entry)
+        import MiniServeOps
+        give back MiniServeOps.access_log_append(mx05_log_value, mx05_entry)
+    end
+
+    to access_log_load(mx06_path, mx06_options)
+        import MiniServeOps
+        give back MiniServeOps.access_log_load(mx06_path, mx06_options)
+    end
+
+    to access_log_verify(mx07_path, mx07_options)
+        import MiniServeOps
+        give back MiniServeOps.access_log_verify(mx07_path, mx07_options)
+    end
+
+    to access_log_repair(mx08_path, mx08_options)
+        import MiniServeOps
+        give back MiniServeOps.access_log_repair(mx08_path, mx08_options)
+    end
+
+    to access_log_rotate(mx09_log_value)
+        import MiniServeOps
+        give back MiniServeOps.access_log_rotate(mx09_log_value)
+    end
+
+    to access_log_stats(mx10_log_value)
+        import MiniServeOps
+        give back MiniServeOps.access_log_stats(mx10_log_value)
+    end
+
+    to new_server_state(mx11_marker)
+        import MiniServeOps
+        give back MiniServeOps.new_server_state(mx11_marker)
+    end
+
+    to server_state_normalize(mx12_value)
+        import MiniServeOps
+        give back MiniServeOps.server_state_normalize(mx12_value)
+    end
+
+    to server_state_encode(mx13_value)
+        import MiniServeOps
+        give back MiniServeOps.server_state_encode(mx13_value)
+    end
+
+    to server_state_decode(mx14_value)
+        import MiniServeOps
+        give back MiniServeOps.server_state_decode(mx14_value)
+    end
+
+    to server_state_save(mx15_path, mx15_value)
+        import MiniServeOps
+        give back MiniServeOps.server_state_save(mx15_path, mx15_value)
+    end
+
+    to server_state_load(mx16_path)
+        import MiniServeOps
+        give back MiniServeOps.server_state_load(mx16_path)
+    end
+
+    to server_state_verify(mx17_path)
+        import MiniServeOps
+        give back MiniServeOps.server_state_verify(mx17_path)
+    end
+
+    to server_state_repair(mx18_path)
+        import MiniServeOps
+        give back MiniServeOps.server_state_repair(mx18_path)
+    end
+
+    to server_state_stats(mx19_value)
+        import MiniServeOps
+        give back MiniServeOps.server_state_stats(mx19_value)
+    end
+
+    to new_breaker(mx20_options)
+        import MiniServeOps
+        give back MiniServeOps.new_breaker(mx20_options)
+    end
+
+    to breaker_allow(mx21_breaker, mx21_clock)
+        import MiniServeOps
+        give back MiniServeOps.breaker_allow(mx21_breaker, mx21_clock)
+    end
+
+    to breaker_record(mx22_breaker, mx22_success, mx22_clock)
+        import MiniServeOps
+        give back MiniServeOps.breaker_record(mx22_breaker, mx22_success, mx22_clock)
+    end
+
+    to breaker_snapshot(mx23_breaker)
+        import MiniServeOps
+        give back MiniServeOps.breaker_snapshot(mx23_breaker)
+    end
+
+    to new_scheduler(mx24_options)
+        import MiniServeOps
+        give back MiniServeOps.new_scheduler(mx24_options)
+    end
+
+    to scheduler_submit(mx25_scheduler, mx25_raw, mx25_options)
+        import MiniServeOps
+        give back MiniServeOps.scheduler_submit(mx25_scheduler, mx25_raw, mx25_options)
+    end
+
+    to scheduler_tick(mx26_scheduler, mx26_options)
+        import MiniServeOps
+        give back MiniServeOps.scheduler_tick(mx26_scheduler, mx26_options)
+    end
+
+    to scheduler_drain(mx27_scheduler, mx27_options)
+        import MiniServeOps
+        give back MiniServeOps.scheduler_drain(mx27_scheduler, mx27_options)
+    end
+
+    to scheduler_stats(mx28_scheduler)
+        import MiniServeOps
+        give back MiniServeOps.scheduler_stats(mx28_scheduler)
+    end
+
+    to serve_scheduler(mx29_raw, mx29_options)
+        import MiniServeOps
+        give back MiniServeOps.serve_scheduler(mx29_raw, mx29_options)
+    end
+
+    to idempotent_method(mx30_method)
+        import MiniServeOps
+        give back MiniServeOps.idempotent_method(mx30_method)
+    end
+
+    to scheduler_retryable(mx31_response)
+        import MiniServeOps
+        give back MiniServeOps.scheduler_retryable(mx31_response)
+    end
+
+    to process_request_recovering(mx32_raw, mx32_options)
+        import MiniServeOps
+        give back MiniServeOps.process_request_recovering(mx32_raw, mx32_options)
+    end
+
+    to serve_text_recovering(mx33_raw, mx33_options)
+        import MiniServeOps
+        give back MiniServeOps.serve_text_recovering(mx33_raw, mx33_options)
+    end
+
+    to serve_text_collect(mx34_raw, mx34_options)
+        import MiniServeOps
+        give back MiniServeOps.serve_text_collect(mx34_raw, mx34_options)
+    end
+
+    to config_snapshot(mx35_marker)
+        import MiniServeOps
+        give back MiniServeOps.config_snapshot(mx35_marker)
+    end
+
+    to access_log_summary(mx50_log)
+        import MiniServeOps
+        give back MiniServeOps.access_log_summary(mx50_log)
+    end
+
+    to load_server_state(mx51_path)
+        import MiniServeOps
+        give back MiniServeOps.load_server_state(mx51_path)
+    end
+
+    to save_server_state(mx52_path, mx52_value)
+        import MiniServeOps
+        give back MiniServeOps.save_server_state(mx52_path, mx52_value)
+    end
+
+    to verify_server_state(mx53_path)
+        import MiniServeOps
+        give back MiniServeOps.verify_server_state(mx53_path)
+    end
+
+    to repair_server_state(mx54_path)
+        import MiniServeOps
+        give back MiniServeOps.repair_server_state(mx54_path)
     end
 
     export all

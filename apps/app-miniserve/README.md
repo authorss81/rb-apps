@@ -65,6 +65,22 @@ performs TLS termination.
   `--journal-repair`, summarized with `--journal-summary`, and compacted with
   `--journal-compact` (optionally retaining only the newest N valid records
   with `--journal-keep N`). Repair and compaction preserve a `.bak` copy.
+- Durable access journal with `json`, `common`, and `combined` formats,
+  size-based rotation with numeric backups, memory caps, missing-primary
+  recovery from `FILE.1`, corrupt-line repair with a `.bak` copy, and
+  `--access-log-check`, `--access-log-repair`, `--access-log-summary`, and
+  `--access-log-rotate` CLI modes. `--access-log FILE` records one entry per
+  served response.
+- Checksummed server-state snapshots with bounded counters, atomic writes,
+  `.bak` rollback recovery, and `--state-check`/`--state-repair` validation.
+- A bounded cooperative request scheduler with FIFO job ids, configurable
+  concurrency and queue limits, idempotent-only retries for `500`/`502`/`503`/
+  `504`, and drain/stat helpers.
+- A deterministic circuit breaker with closed/open/half-open states driven by
+  an injected clock, plus `--breaker-status` introspection.
+- Idempotent request recovery helpers (`process_request_recovering`,
+  `serve_text_recovering`, and `serve_text_collect`) that retry transient
+  failures without repeating `POST` uploads.
 - Durable option files with a SHA-256 envelope. `--write-config FILE` writes
   the fully merged options atomically, `--check-config FILE` validates a file,
   and `--config FILE` loads it before later command-line flags override it.
@@ -94,16 +110,20 @@ apps/app-miniserve/
   README.md
   rb.toml
   redblue.manifest
+  src/app-miniserve.rbl             canonical entry wrapper (delegates to .rb)
   src/app-miniserve.rb              CLI, options, request pipeline
   src/modules/miniserve_text.rb     text, byte, path, and URL helpers
   src/modules/miniserve_http.rb     HTTP parsing, response, ranges, conditionals
   src/modules/miniserve_files.rb    static files, listings, uploads, MIME types
   src/modules/miniserve_tls.rb      TLS policy, ClientHello, redirects
   src/modules/miniserve_state.rbl   atomic writes, journals, config, locks
+  src/modules/miniserve_ops.rbl     access logs, snapshots, scheduler, breaker
   modules/*.rbl, modules/*.rb       import links used by `rb test`
   tests/app-miniserve_test.rb       deterministic unit and integration tests
   tests/app-miniserve_hardening_test.rbl
                                     persistence, lock, recovery, CLI edge cases
+  tests/app-miniserve_slice3_ops_test.rbl
+                                    access logs, snapshots, scheduling, breaker
   tests/fixtures/                   static, listing, upload, recovery, and TLS
                                     fixtures
 ```
@@ -127,6 +147,15 @@ rb run src/app-miniserve.rb --journal-check uploads.journal
 rb run src/app-miniserve.rb --journal-repair uploads.journal
 rb run src/app-miniserve.rb --journal-summary uploads.journal
 rb run src/app-miniserve.rb --journal-compact uploads.journal --journal-keep 1000
+rb run src/app-miniserve.rb --request request.txt --access-log access.log --log-format combined
+rb run src/app-miniserve.rb --access-log-check access.log
+rb run src/app-miniserve.rb --access-log-summary access.log
+rb run src/app-miniserve.rb --access-log-repair access.log
+rb run src/app-miniserve.rb --access-log-rotate access.log --log-backups 2
+rb run src/app-miniserve.rb --state-check state.json
+rb run src/app-miniserve.rb --state-repair state.json
+rb run src/app-miniserve.rb --defaults
+rb run src/app-miniserve.rb --breaker-status
 rb run src/app-miniserve.rb --recover public
 rb run src/app-miniserve.rb --lock-status /tmp/app-miniserve.lock
 ```
@@ -143,9 +172,15 @@ HTML. `--tls-check` validates certificate/key structure, matching keys,
 validity dates, and the version window. `--client-hello FILE` prints parsed
 SNI metadata from a captured TLS record. `--write-config`, `--check-config`,
 `--journal-check`, `--journal-repair`, `--journal-summary`,
-`--journal-compact`, `--recover`, `--lock-status`, and `--config` cover
-persistence and recovery operations without a live socket. Compaction rewrites
-only valid records and can cap a journal to the newest N entries.
+`--journal-compact`, `--access-log-check`, `--access-log-repair`,
+`--access-log-summary`, `--access-log-rotate`, `--state-check`,
+`--state-repair`, `--defaults`, `--breaker-status`, `--recover`,
+`--lock-status`, and `--config` cover persistence and recovery operations
+without a live socket. Compaction rewrites only valid records and can cap a
+journal to the newest N entries. Access log rotation keeps numbered backups
+and repairs recover a missing primary from `FILE.1`. The scheduler and circuit
+breaker expose cooperative concurrency and failure isolation without OS
+threads.
 
 Example request file:
 
@@ -176,7 +211,12 @@ compaction and retention-window cases, record-cap and oversized-line edges,
 append recovery after a truncated tail, oversized-record rejection,
 config checksum/format/version validation, live/stale/malformed/future-version
 lock handling, journaled upload/delete integration, journal-failure responses,
-and CLI config/journal/summary/compact/recovery/lock workflows.
+and CLI config/journal/summary/compact/recovery/lock workflows. The Slice 3
+operations suite adds access-log formats, append/load/verify/rotate/repair and
+missing-primary recovery, checksummed state snapshots with backup recovery,
+breaker transitions, bounded scheduler queues and drains, idempotent recovery
+pipelines, and CLI defaults/access-log/state/breaker modes with malformed-input
+guards.
 
 ## Module API
 
@@ -220,6 +260,32 @@ say result.output
 | `release_lock(path, token)` | release a lock owned by this process |
 | `lock_status(path)` | report lock existence, liveness, and staleness |
 | `recover_temps(root, options)` | remove bounded stale `.ms-tmp-*` files |
+| `new_access_log(options)` | access journal state with path/format/limits |
+| `access_log_record(request, response, options)` | access journal entry record |
+| `access_log_append(log, entry)` | append one access journal line with rotation |
+| `access_log_load(path, options)` | load entries and recover a missing primary |
+| `access_log_verify(path, options)` | verify access journal records |
+| `access_log_repair(path, options)` | drop corrupt lines and keep a `.bak` |
+| `access_log_rotate(log)` | rotate an access journal with numeric backups |
+| `access_log_stats(log)` | access journal counters |
+| `new_server_state(marker)` | default checksummed server-state record |
+| `server_state_save(path, state)` | atomically save a state snapshot |
+| `server_state_load(path)` | load a snapshot and recover a `.bak` |
+| `server_state_verify(path)` | verify a state snapshot envelope |
+| `server_state_repair(path)` | rewrite a valid snapshot and keep a `.bak` |
+| `new_scheduler(options)` | bounded cooperative scheduler state |
+| `scheduler_submit(scheduler, raw, options)` | queue complete requests in FIFO order |
+| `scheduler_tick(scheduler, options)` | process one bounded scheduler batch |
+| `scheduler_drain(scheduler, options)` | drain queued and retried jobs |
+| `scheduler_stats(scheduler)` | queue/completion/retry counters |
+| `serve_scheduler(raw, options)` | submit and drain a complete request stream |
+| `new_breaker(options)` | circuit-breaker state with an injected clock |
+| `breaker_allow(breaker, clock)` | ask whether a request may proceed |
+| `breaker_record(breaker, success, clock)` | record success or failure |
+| `breaker_snapshot(breaker)` | circuit-breaker introspection record |
+| `process_request_recovering(raw, options)` | parse/serve with idempotent retries |
+| `serve_text_recovering(raw, options)` | pipeline with recovery attempts |
+| `config_snapshot(marker)` | effective defaults for CLI introspection |
 | `process_request(raw, options)` | one parsed and served request |
 | `drain_buffer(raw, options)` | batch of complete requests plus leftover bytes |
 | `serve_text(raw, options)` | pipelined request summary; stops at `max_requests` |
@@ -230,7 +296,7 @@ say result.output
 | `main(arguments)` | CLI entry point |
 
 Helper modules (`MiniServeText`, `MiniServeHttp`, `MiniServeFiles`,
-`MiniServeTls`, `MiniServeState`) export the lower-level parsers, header
+`MiniServeTls`, `MiniServeState`, `MiniServeOps`) export the lower-level parsers, header
 helpers, range helpers, MIME map, listing builder, upload handlers, TLS
 validation routines, and persistence/lock primitives. The `MiniServe` module
 re-exports those helpers, so callers can use `MiniServe.parse_request`,

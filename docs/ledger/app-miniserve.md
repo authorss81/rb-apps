@@ -20,6 +20,29 @@ edited by this slice.
 | MS-012 | [BLOCKED_BY_CORE] | app-miniserve / core concurrency | No exclusive-create, file-locking, thread, async, select, or poll API exists. `--lock FILE` writes a checksummed PID/token record, probes `/proc/<pid>` for liveness, reclaims stale owners, and re-reads its token after the rename to detect the common race. Two processes can still pass the stale check and write the lock concurrently, and journal appends are best-effort without an inter-process lock. |
 | MS-013 | [BLOCKED_BY_CORE] | app-miniserve / stdlib crypto | No keyed MAC or HMAC API is exposed. Config files and journals carry an unkeyed SHA-256 checksum, so accidental corruption, truncation, and version mismatches are rejected; `--journal-verify`, `--journal-repair`, and `--journal-compact` re-check every record, but an attacker who can rewrite a state file can recompute the digest and forge a record that passes verification. |
 
+## Slice 3 additions
+
+Slice 3 adds production-hardening operations without new core blockers:
+
+- A durable access journal with `json`, `common`, and `combined` formats,
+  size-based rotation with numeric backups, bounded memory retention,
+  missing-primary recovery from `FILE.1`, corrupt-line repair with a `.bak`,
+  and access-log check/summary/rotate/repair CLI modes.
+- Checksummed server-state snapshots with atomic writes, bounded counters,
+  `.bak` rollback recovery, and check/repair CLI modes.
+- A bounded cooperative scheduler that queues complete requests in FIFO order,
+  enforces concurrency and queue limits, and retries only idempotent jobs with
+  transient `500`/`502`/`503`/`504` responses.
+- A deterministic circuit breaker with closed/open/half-open states and an
+  injected clock, plus `process_request_recovering`, `serve_text_recovering`,
+  and `serve_text_collect` recovery helpers.
+- CLI introspection for effective defaults and breaker state.
+
+These features use existing text, record, list, JSON, hashing, time, random,
+and file APIs. They do not remove any earlier feature or change the
+`[BLOCKED_BY_CORE]` findings above; cooperative scheduling remains in-process
+because MS-012 records the missing thread, async, select, and file-lock APIs.
+
 The HTTP, upload, listing, range, conditional-request, response,
 decoded-path safety, `OPTIONS`, `Expect`, connection-policy, and TLS
 redirect-validation features are implemented with existing Redblue text,

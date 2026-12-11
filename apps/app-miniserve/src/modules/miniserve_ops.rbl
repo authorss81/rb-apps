@@ -1,0 +1,1573 @@
+import MiniServeText
+import MiniServeHttp
+import MiniServeFiles
+import MiniServeTls
+import MiniServeState
+
+module MiniServeOps
+    constant MOPS_LOG_VERSION to 1
+    constant MOPS_DEFAULT_LOG_LIMIT to 1048576
+    constant MOPS_DEFAULT_LOG_BACKUPS to 2
+    constant MOPS_DEFAULT_LOG_MAX_LINE to 8192
+    constant MOPS_DEFAULT_LOG_MEMORY to 512
+    constant MOPS_STATE_VERSION to 1
+    constant MOPS_STATE_FORMAT to "app-miniserve-state"
+    constant MOPS_MAX_STATE_BYTES to 5242880
+    constant MOPS_DEFAULT_SCHEDULER_CONCURRENCY to 4
+    constant MOPS_DEFAULT_SCHEDULER_QUEUE to 1024
+    constant MOPS_DEFAULT_SCHEDULER_ATTEMPTS to 2
+    constant MOPS_DEFAULT_BREAKER_THRESHOLD to 5
+    constant MOPS_DEFAULT_BREAKER_RESET to 30
+    constant MOPS_DEFAULT_RECOVERY_ATTEMPTS to 2
+
+    to mops_get(z000_rec, z000_name, z000_fallback)
+        if not is_record(z000_rec) then
+            give back z000_fallback
+        end
+        for each z000_key in keys(z000_rec)
+            if z000_key is z000_name then
+                set z000_value to collections.field(z000_rec, z000_key)
+                if z000_value is not nothing then
+                    give back z000_value
+                end
+                give back z000_fallback
+            end
+        end
+        give back z000_fallback
+    end
+
+    to mops_nonblank(z001_value)
+        if not is_text(z001_value) then
+            give back no
+        end
+        give back trim(z001_value) is not ""
+    end
+
+    to mops_number(z002_value, z002_minimum)
+        if not is_number(z002_value) then
+            give back nothing
+        end
+        if z002_value < z002_minimum then
+            give back nothing
+        end
+        give back floor(z002_value)
+    end
+
+    to mops_tail(z003_items, z003_limit)
+        if not is_list(z003_items) then
+            give back []
+        end
+        if not is_number(z003_limit) then
+            give back []
+        end
+        set z003_count to floor(z003_limit)
+        if z003_count < 1 then
+            give back []
+        end
+        if length(z003_items) <= z003_count then
+            give back z003_items
+        end
+        give back skip(z003_items, length(z003_items) - z003_count)
+    end
+
+    to mops_concat(z004_left, z004_right)
+        set z004_out to []
+        if is_list(z004_left) then
+            for each z004_item in z004_left
+                set z004_out to push(z004_out, z004_item)
+            end
+        end
+        if is_list(z004_right) then
+            for each z004_item in z004_right
+                set z004_out to push(z004_out, z004_item)
+            end
+        end
+        give back z004_out
+    end
+
+    to mops_remove(z005_path)
+        try
+            if files.exists(z005_path) is yes then
+                files.delete(z005_path)
+            end
+        catch error
+            give back no
+        end
+        give back yes
+    end
+
+    to mops_read(z006_path)
+        if not mops_nonblank(z006_path) then
+            give back {ok: no, text: "", message: "no path given"}
+        end
+        if files.exists(z006_path) is no then
+            give back {ok: no, text: "", message: "file not found: " + z006_path}
+        end
+        set z006_text_value to ""
+        try
+            set z006_text_value to files.read(z006_path)
+        catch error of Error z006_problem
+            give back {ok: no, text: "", message: z006_problem.message}
+        end
+        give back {ok: yes, text: z006_text_value, message: ""}
+    end
+
+    to access_log_format_ok(z007_format_value)
+        if not is_text(z007_format_value) then
+            give back no
+        end
+        set z007_normalized to lowercase(trim(z007_format_value))
+        if z007_normalized is "json" or z007_normalized is "common" or z007_normalized is "combined" then
+            give back yes
+        end
+        give back no
+    end
+
+    to new_access_log(z008_options)
+        set z008_log to {
+            path: "",
+            enabled: no,
+            format: "json",
+            limit_bytes: MOPS_DEFAULT_LOG_LIMIT,
+            backups: MOPS_DEFAULT_LOG_BACKUPS,
+            max_line: MOPS_DEFAULT_LOG_MAX_LINE,
+            max_memory: MOPS_DEFAULT_LOG_MEMORY,
+            entries: [],
+            bytes: 0,
+            lines: 0,
+            dropped: 0,
+            invalid: 0,
+            rotations: 0,
+            loaded: no,
+            recovered: no,
+            errors: [],
+            last_error: ""
+        }
+        if is_record(z008_options) then
+            set z008_path_value to mops_get(z008_options, "path", "")
+            if mops_nonblank(z008_path_value) is yes then
+                set z008_log.path to z008_path_value
+                set z008_log.enabled to yes
+            end
+            set z008_format_value to mops_get(z008_options, "format", z008_log.format)
+            if access_log_format_ok(z008_format_value) is yes then
+                set z008_log.format to lowercase(trim(z008_format_value))
+            end
+            set z008_limit_value to mops_get(z008_options, "limit_bytes", z008_log.limit_bytes)
+            if mops_number(z008_limit_value, 0) is not nothing then
+                set z008_log.limit_bytes to floor(z008_limit_value)
+            end
+            set z008_backups_value to mops_get(z008_options, "backups", z008_log.backups)
+            if mops_number(z008_backups_value, 0) is not nothing then
+                set z008_log.backups to floor(z008_backups_value)
+            end
+            set z008_max_line_value to mops_get(z008_options, "max_line", z008_log.max_line)
+            if mops_number(z008_max_line_value, 1) is not nothing then
+                set z008_log.max_line to floor(z008_max_line_value)
+            end
+            set z008_max_memory_value to mops_get(z008_options, "max_memory", z008_log.max_memory)
+            if mops_number(z008_max_memory_value, 1) is not nothing then
+                set z008_log.max_memory to floor(z008_max_memory_value)
+            end
+            set z008_enabled_value to mops_get(z008_options, "enabled", nothing)
+            if z008_enabled_value is yes or z008_enabled_value is no then
+                set z008_log.enabled to z008_enabled_value
+            end
+        end
+        give back z008_log
+    end
+
+    to access_log_normalize(z009_value)
+        set z009_log to new_access_log({})
+        if not is_record(z009_value) then
+            give back z009_log
+        end
+        set z009_path_value to mops_get(z009_value, "path", z009_log.path)
+        if is_text(z009_path_value) then
+            set z009_log.path to z009_path_value
+            if trim(z009_path_value) is not "" then
+                set z009_log.enabled to yes
+            end
+        end
+        set z009_enabled_value to mops_get(z009_value, "enabled", z009_log.enabled)
+        if z009_enabled_value is yes or z009_enabled_value is no then
+            set z009_log.enabled to z009_enabled_value
+        end
+        set z009_format_value to mops_get(z009_value, "format", z009_log.format)
+        if access_log_format_ok(z009_format_value) is yes then
+            set z009_log.format to lowercase(trim(z009_format_value))
+        end
+        set z009_limit_value to mops_get(z009_value, "limit_bytes", z009_log.limit_bytes)
+        if mops_number(z009_limit_value, 0) is not nothing then
+            set z009_log.limit_bytes to floor(z009_limit_value)
+        end
+        set z009_backups_value to mops_get(z009_value, "backups", z009_log.backups)
+        if mops_number(z009_backups_value, 0) is not nothing then
+            set z009_log.backups to floor(z009_backups_value)
+        end
+        set z009_max_line_value to mops_get(z009_value, "max_line", z009_log.max_line)
+        if mops_number(z009_max_line_value, 1) is not nothing then
+            set z009_log.max_line to floor(z009_max_line_value)
+        end
+        set z009_max_memory_value to mops_get(z009_value, "max_memory", z009_log.max_memory)
+        if mops_number(z009_max_memory_value, 1) is not nothing then
+            set z009_log.max_memory to floor(z009_max_memory_value)
+        end
+        set z009_entries_value to mops_get(z009_value, "entries", z009_log.entries)
+        if is_list(z009_entries_value) then
+            set z009_log.entries to z009_entries_value
+        end
+        set z009_bytes_value to mops_get(z009_value, "bytes", z009_log.bytes)
+        if mops_number(z009_bytes_value, 0) is not nothing then
+            set z009_log.bytes to floor(z009_bytes_value)
+        end
+        set z009_lines_value to mops_get(z009_value, "lines", z009_log.lines)
+        if mops_number(z009_lines_value, 0) is not nothing then
+            set z009_log.lines to floor(z009_lines_value)
+        end
+        set z009_dropped_value to mops_get(z009_value, "dropped", z009_log.dropped)
+        if mops_number(z009_dropped_value, 0) is not nothing then
+            set z009_log.dropped to floor(z009_dropped_value)
+        end
+        set z009_invalid_value to mops_get(z009_value, "invalid", z009_log.invalid)
+        if mops_number(z009_invalid_value, 0) is not nothing then
+            set z009_log.invalid to floor(z009_invalid_value)
+        end
+        set z009_rotations_value to mops_get(z009_value, "rotations", z009_log.rotations)
+        if mops_number(z009_rotations_value, 0) is not nothing then
+            set z009_log.rotations to floor(z009_rotations_value)
+        end
+        set z009_loaded_value to mops_get(z009_value, "loaded", z009_log.loaded)
+        if z009_loaded_value is yes or z009_loaded_value is no then
+            set z009_log.loaded to z009_loaded_value
+        end
+        set z009_recovered_value to mops_get(z009_value, "recovered", z009_log.recovered)
+        if z009_recovered_value is yes or z009_recovered_value is no then
+            set z009_log.recovered to z009_recovered_value
+        end
+        set z009_errors_value to mops_get(z009_value, "errors", z009_log.errors)
+        if is_list(z009_errors_value) then
+            set z009_log.errors to z009_errors_value
+        end
+        set z009_last_error_value to mops_get(z009_value, "last_error", z009_log.last_error)
+        if is_text(z009_last_error_value) then
+            set z009_log.last_error to z009_last_error_value
+        end
+        give back z009_log
+    end
+
+    to access_log_sanitize(z010_value)
+        if not is_text(z010_value) then
+            give back ""
+        end
+        set z010_out to text.replace(z010_value, "\r", " ")
+        set z010_out to text.replace(z010_out, "\n", " ")
+        set z010_out to text.replace(z010_out, "\"", "'")
+        give back z010_out
+    end
+
+    to access_log_field(z011_entry, z011_name, z011_fallback)
+        set z011_value to mops_get(z011_entry, z011_name, z011_fallback)
+        if z011_value is nothing then
+            give back z011_fallback
+        end
+        give back z011_value
+    end
+
+    to access_log_record(z012_request, z012_response, z012_options)
+        import MiniServeText
+        import MiniServeHttp
+        set z012_clock to time.now().seconds
+        if is_record(z012_options) then
+            set z012_clock_value to mops_get(z012_options, "clock", nothing)
+            if mops_number(z012_clock_value, 0) is not nothing then
+                set z012_clock to z012_clock_value
+            end
+        end
+        set z012_method to ""
+        set z012_target to ""
+        set z012_version to ""
+        set z012_host to ""
+        set z012_agent to ""
+        set z012_referer to ""
+        if is_record(z012_request) then
+            set z012_method to mops_get(z012_request, "method", "")
+            set z012_target to mops_get(z012_request, "target", "")
+            if not is_text(z012_target) then
+                set z012_target to ""
+            end
+            if z012_target is "" then
+                set z012_target to mops_get(z012_request, "path", "/")
+                if not is_text(z012_target) then
+                    set z012_target to "/"
+                end
+                set z012_query to mops_get(z012_request, "query", "")
+                if is_text(z012_query) and z012_query is not "" then
+                    set z012_target to z012_target + "?" + z012_query
+                end
+            end
+            set z012_version to mops_get(z012_request, "version", "")
+            set z012_host to mops_get(z012_request, "host", "")
+            if is_list(z012_request.headers) then
+                set z012_host_header to MiniServeHttp.header_get(z012_request.headers, "host")
+                if z012_host_header is not nothing then
+                    set z012_host to z012_host_header
+                end
+                set z012_agent_header to MiniServeHttp.header_get(z012_request.headers, "user-agent")
+                if z012_agent_header is not nothing then
+                    set z012_agent to z012_agent_header
+                end
+                set z012_referer_header to MiniServeHttp.header_get(z012_request.headers, "referer")
+                if z012_referer_header is not nothing then
+                    set z012_referer to z012_referer_header
+                end
+            end
+        end
+        set z012_status to 0
+        set z012_bytes to 0
+        if is_record(z012_response) then
+            set z012_status_value to mops_get(z012_response, "status", 0)
+            if is_number(z012_status_value) then
+                set z012_status to floor(z012_status_value)
+            end
+            set z012_body_value to mops_get(z012_response, "body", "")
+            if is_text(z012_body_value) then
+                set z012_bytes to MiniServeText.byte_length(z012_body_value)
+            end
+        end
+        set z012_remote to ""
+        set z012_request_id to ""
+        set z012_duration to 0
+        if is_record(z012_options) then
+            set z012_remote_value to mops_get(z012_options, "remote", "")
+            if is_text(z012_remote_value) then
+                set z012_remote to z012_remote_value
+            end
+            set z012_id_value to mops_get(z012_options, "request_id", "")
+            if is_text(z012_id_value) then
+                set z012_request_id to z012_id_value
+            end
+            set z012_referer_value to mops_get(z012_options, "referer", "")
+            if is_text(z012_referer_value) then
+                set z012_referer to z012_referer_value
+            end
+            set z012_duration_value to mops_get(z012_options, "duration_ms", 0)
+            if mops_number(z012_duration_value, 0) is not nothing then
+                set z012_duration to floor(z012_duration_value)
+            end
+        end
+        give back {
+            version: MOPS_LOG_VERSION,
+            ts: z012_clock,
+            method: to_text(z012_method),
+            target: to_text(z012_target),
+            http_version: to_text(z012_version),
+            status: z012_status,
+            bytes: z012_bytes,
+            duration_ms: z012_duration,
+            remote: to_text(z012_remote),
+            host: to_text(z012_host),
+            user_agent: to_text(z012_agent),
+            referer: to_text(z012_referer),
+            request_id: to_text(z012_request_id)
+        }
+    end
+
+    to access_log_line(z013_entry, z013_format_value)
+        set z013_format_name to "json"
+        if access_log_format_ok(z013_format_value) is yes then
+            set z013_format_name to lowercase(trim(z013_format_value))
+        end
+        if z013_format_name is "json" then
+            give back json.stringify(z013_entry)
+        end
+        set z013_ts_value to access_log_field(z013_entry, "ts", 0)
+        if not is_number(z013_ts_value) then
+            set z013_ts_value to 0
+        end
+        set z013_remote to access_log_sanitize(access_log_field(z013_entry, "remote", ""))
+        if z013_remote is "" then
+            set z013_remote to "-"
+        end
+        set z013_method to access_log_sanitize(access_log_field(z013_entry, "method", ""))
+        set z013_target to access_log_sanitize(access_log_field(z013_entry, "target", ""))
+        set z013_version to access_log_sanitize(access_log_field(z013_entry, "http_version", ""))
+        set z013_status to access_log_field(z013_entry, "status", 0)
+        set z013_bytes to access_log_field(z013_entry, "bytes", 0)
+        set z013_line to z013_remote + " - - [" + time.format(z013_ts_value, "%d/%b/%Y:%H:%M:%S +0000") + "] \"" + z013_method + " " + z013_target + " " + z013_version + "\" " + to_text(z013_status) + " " + to_text(z013_bytes)
+        if z013_format_name is "combined" then
+            set z013_referer to access_log_sanitize(access_log_field(z013_entry, "referer", ""))
+            if z013_referer is "" then
+                set z013_referer to "-"
+            end
+            set z013_agent to access_log_sanitize(access_log_field(z013_entry, "user_agent", ""))
+            if z013_agent is "" then
+                set z013_agent to "-"
+            end
+            set z013_line to z013_line + " \"" + z013_referer + "\" \"" + z013_agent + "\""
+        end
+        give back z013_line
+    end
+
+    to access_log_common_valid(z014_line, z014_format_value)
+        set z014_pattern to "^[^ ]+ - - \\[[^]]+\\] \"[^\"]*\" [0-9]+ [0-9]+$"
+        if lowercase(trim(z014_format_value)) is "combined" then
+            set z014_pattern to "^[^ ]+ - - \\[[^]]+\\] \"[^\"]*\" [0-9]+ [0-9]+ \"[^\"]*\" \"[^\"]*\"$"
+        end
+        try
+            if regex.is_match(z014_line, z014_pattern) is yes then
+                give back yes
+            end
+        catch error
+            give back no
+        end
+        give back no
+    end
+
+    to access_log_line_valid(z015_line, z015_format_value)
+        if not is_text(z015_line) then
+            give back no
+        end
+        if trim(z015_line) is "" then
+            give back no
+        end
+        if not access_log_format_ok(z015_format_value) then
+            give back no
+        end
+        if lowercase(trim(z015_format_value)) is not "json" then
+            give back access_log_common_valid(z015_line, z015_format_value)
+        end
+        set z015_parsed to nothing
+        try
+            set z015_parsed to json.parse(z015_line)
+        catch error
+            give back no
+        end
+        if not is_record(z015_parsed) then
+            give back no
+        end
+        if not is_number(mops_get(z015_parsed, "status", nothing)) then
+            give back no
+        end
+        give back yes
+    end
+
+    to access_log_rotate(z016_log_value)
+        set z016_log to access_log_normalize(z016_log_value)
+        if not mops_nonblank(z016_log.path) then
+            give back z016_log
+        end
+        if z016_log.backups <= 0 then
+            mops_remove(z016_log.path)
+            set z016_log.bytes to 0
+            set z016_log.lines to 0
+            set z016_log.rotations to z016_log.rotations + 1
+            give back z016_log
+        end
+        set z016_index to z016_log.backups
+        while z016_index >= 1
+            set z016_from_path to z016_log.path
+            if z016_index > 1 then
+                set z016_from_path to z016_log.path + "." + to_text(z016_index - 1)
+            end
+            set z016_to_path to z016_log.path + "." + to_text(z016_index)
+            if files.exists(z016_to_path) is yes then
+                mops_remove(z016_to_path)
+            end
+            if files.exists(z016_from_path) is yes then
+                try
+                    files.rename(z016_from_path, z016_to_path)
+                catch error
+                    set z016_log.last_error to "cannot rotate " + z016_from_path
+                end
+            end
+            set z016_index to z016_index - 1
+        end
+        set z016_log.bytes to 0
+        set z016_log.lines to 0
+        set z016_log.rotations to z016_log.rotations + 1
+        give back z016_log
+    end
+
+    to access_log_append(z017_log_value, z017_entry)
+        import MiniServeText
+        if not is_record(z017_log_value) then
+            give back {ok: no, log: new_access_log({}), message: "access log state is not a record"}
+        end
+        set z017_log to access_log_normalize(z017_log_value)
+        set z017_line to access_log_line(z017_entry, z017_log.format)
+        if MiniServeText.byte_length(z017_line) > z017_log.max_line then
+            set z017_log.dropped to z017_log.dropped + 1
+            set z017_log.last_error to "access log line exceeds max_line"
+            set z017_log.errors to mops_tail(push(z017_log.errors, z017_log.last_error), 32)
+            give back {ok: no, log: z017_log, message: z017_log.last_error}
+        end
+        set z017_log.entries to mops_tail(push(z017_log.entries, z017_entry), z017_log.max_memory)
+        set z017_active to z017_log.enabled
+        if z017_active is yes and not mops_nonblank(z017_log.path) then
+            set z017_active to no
+        end
+        if z017_active is no then
+            set z017_log.lines to z017_log.lines + 1
+            give back {ok: yes, log: z017_log, message: ""}
+        end
+        if z017_log.bytes is 0 and files.exists(z017_log.path) is yes then
+            set z017_existing to mops_read(z017_log.path)
+            if z017_existing.ok is yes then
+                set z017_log.bytes to MiniServeText.byte_length(z017_existing.text)
+                set z017_log.lines to 0
+                for each z017_existing_line in text.split(z017_existing.text, "\n")
+                    if trim(z017_existing_line) is not "" then
+                        set z017_log.lines to z017_log.lines + 1
+                    end
+                end
+            end
+        end
+        if z017_log.limit_bytes > 0 and z017_log.bytes > 0 then
+            if z017_log.bytes + MiniServeText.byte_length(z017_line) + 1 > z017_log.limit_bytes then
+                set z017_log to access_log_rotate(z017_log)
+            end
+        end
+        try
+            if files.exists(z017_log.path) is yes then
+                files.append(z017_log.path, z017_line + "\n")
+            else
+                files.write(z017_log.path, z017_line + "\n")
+            end
+        catch error of Error z017_problem
+            set z017_log.dropped to z017_log.dropped + 1
+            set z017_log.last_error to "cannot append access log: " + z017_problem.message
+            set z017_log.errors to mops_tail(push(z017_log.errors, z017_log.last_error), 32)
+            give back {ok: no, log: z017_log, message: z017_log.last_error}
+        end
+        set z017_log.bytes to z017_log.bytes + MiniServeText.byte_length(z017_line) + 1
+        set z017_log.lines to z017_log.lines + 1
+        give back {ok: yes, log: z017_log, message: ""}
+    end
+
+    to access_log_load(z018_path, z018_options)
+        import MiniServeText
+        import MiniServeState
+        set z018_log to new_access_log(z018_options)
+        if not mops_nonblank(z018_path) then
+            set z018_log.enabled to no
+            give back {ok: yes, log: z018_log, recovered: no, message: ""}
+        end
+        set z018_log.path to z018_path
+        set z018_log.enabled to yes
+        set z018_source to z018_path
+        set z018_recovered to no
+        if files.exists(z018_path) is no then
+            set z018_backup to z018_path + ".1"
+            if files.exists(z018_backup) is yes then
+                set z018_source to z018_backup
+                set z018_recovered to yes
+            end
+        end
+        if files.exists(z018_source) is no then
+            set z018_log.loaded to yes
+            give back {ok: yes, log: z018_log, recovered: no, message: ""}
+        end
+        set z018_read to mops_read(z018_source)
+        if z018_read.ok is no then
+            set z018_log.last_error to z018_read.message
+            give back {ok: no, log: z018_log, recovered: no, message: z018_read.message}
+        end
+        if z018_recovered is yes then
+            set z018_restored to MiniServeState.atomic_write(z018_path, z018_read.text)
+            if z018_restored.ok is no then
+                set z018_log.last_error to z018_restored.message
+            end
+        end
+        set z018_log.bytes to MiniServeText.byte_length(z018_read.text)
+        set z018_stored to []
+        set z018_valid to 0
+        set z018_invalid to 0
+        set z018_total to 0
+        for each z018_line in text.split(z018_read.text, "\n")
+            if trim(z018_line) is not "" then
+                set z018_total to z018_total + 1
+                if MiniServeText.byte_length(z018_line) > z018_log.max_line then
+                    set z018_invalid to z018_invalid + 1
+                else if access_log_line_valid(z018_line, z018_log.format) is no then
+                    set z018_invalid to z018_invalid + 1
+                else
+                    set z018_valid to z018_valid + 1
+                    set z018_entry to {text: z018_line}
+                    if z018_log.format is "json" then
+                        try
+                            set z018_entry to json.parse(z018_line)
+                        catch error
+                            set z018_entry to {text: z018_line}
+                        end
+                    end
+                    set z018_stored to push(z018_stored, z018_entry)
+                end
+            end
+        end
+        set z018_log.entries to mops_tail(z018_stored, z018_log.max_memory)
+        set z018_log.lines to z018_total
+        set z018_log.invalid to z018_invalid
+        set z018_log.recovered to z018_recovered
+        set z018_log.loaded to yes
+        give back {ok: yes, log: z018_log, recovered: z018_recovered, message: ""}
+    end
+
+    to access_log_verify(z019_path, z019_options)
+        import MiniServeText
+        if not mops_nonblank(z019_path) then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: "no access log path given"}
+        end
+        if files.exists(z019_path) is no then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: "access log not found: " + z019_path}
+        end
+        set z019_log to new_access_log(z019_options)
+        set z019_read to mops_read(z019_path)
+        if z019_read.ok is no then
+            give back {ok: no, valid: 0, invalid: 0, total: 0, bytes: 0, message: z019_read.message}
+        end
+        set z019_valid to 0
+        set z019_invalid to 0
+        set z019_total to 0
+        for each z019_line in text.split(z019_read.text, "\n")
+            if trim(z019_line) is not "" then
+                set z019_total to z019_total + 1
+                if MiniServeText.byte_length(z019_line) > z019_log.max_line then
+                    set z019_invalid to z019_invalid + 1
+                else if access_log_line_valid(z019_line, z019_log.format) is no then
+                    set z019_invalid to z019_invalid + 1
+                else
+                    set z019_valid to z019_valid + 1
+                end
+            end
+        end
+        give back {ok: z019_invalid is 0, valid: z019_valid, invalid: z019_invalid, total: z019_total, bytes: MiniServeText.byte_length(z019_read.text), message: ""}
+    end
+
+    to access_log_repair(z020_path, z020_options)
+        import MiniServeText
+        import MiniServeState
+        if not mops_nonblank(z020_path) then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: "no access log path given"}
+        end
+        set z020_source to z020_path
+        if files.exists(z020_path) is no then
+            if files.exists(z020_path + ".1") is yes then
+                set z020_source to z020_path + ".1"
+            else
+                give back {ok: no, valid: 0, dropped: 0, backup: "", message: "access log not found: " + z020_path}
+            end
+        end
+        set z020_log to new_access_log(z020_options)
+        set z020_read to mops_read(z020_source)
+        if z020_read.ok is no then
+            give back {ok: no, valid: 0, dropped: 0, backup: "", message: z020_read.message}
+        end
+        set z020_backup to ""
+        if files.exists(z020_path) is yes then
+            set z020_current to mops_read(z020_path)
+            if z020_current.ok is yes then
+                set z020_backup to z020_path + ".bak"
+                set z020_backup_write to MiniServeState.atomic_write(z020_backup, z020_current.text)
+                if z020_backup_write.ok is no then
+                    give back {ok: no, valid: 0, dropped: 0, backup: "", message: z020_backup_write.message}
+                end
+            end
+        end
+        set z020_valid_lines to []
+        set z020_valid to 0
+        set z020_dropped to 0
+        for each z020_line in text.split(z020_read.text, "\n")
+            if trim(z020_line) is not "" then
+                if MiniServeText.byte_length(z020_line) > z020_log.max_line then
+                    set z020_dropped to z020_dropped + 1
+                else if access_log_line_valid(z020_line, z020_log.format) is no then
+                    set z020_dropped to z020_dropped + 1
+                else
+                    set z020_valid to z020_valid + 1
+                    set z020_valid_lines to push(z020_valid_lines, z020_line)
+                end
+            end
+        end
+        set z020_content to ""
+        if length(z020_valid_lines) > 0 then
+            set z020_content to join(z020_valid_lines, "\n") + "\n"
+        end
+        set z020_written to MiniServeState.atomic_write(z020_path, z020_content)
+        if z020_written.ok is no then
+            give back {ok: no, valid: z020_valid, dropped: z020_dropped, backup: z020_backup, message: z020_written.message}
+        end
+        give back {ok: yes, valid: z020_valid, dropped: z020_dropped, backup: z020_backup, message: ""}
+    end
+
+    to access_log_stats(z021_log_value)
+        set z021_log to access_log_normalize(z021_log_value)
+        give back {
+            path: z021_log.path,
+            enabled: z021_log.enabled,
+            format: z021_log.format,
+            lines: z021_log.lines,
+            bytes: z021_log.bytes,
+            dropped: z021_log.dropped,
+            invalid: z021_log.invalid,
+            rotations: z021_log.rotations,
+            loaded: z021_log.loaded,
+            recovered: z021_log.recovered
+        }
+    end
+
+    to new_server_state(z022_marker)
+        set z022_now to time.now().seconds
+        give back {
+            version: MOPS_STATE_VERSION,
+            format: MOPS_STATE_FORMAT,
+            app: "app-miniserve",
+            requests: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            errors: 0,
+            last_status: 0,
+            sessions: 0,
+            journal_records: 0,
+            started: z022_now,
+            clock: 0,
+            notes: []
+        }
+    end
+
+    to server_state_normalize(z023_value)
+        set z023_state to new_server_state(0)
+        if not is_record(z023_value) then
+            give back z023_state
+        end
+        set z023_requests_value to mops_get(z023_value, "requests", z023_state.requests)
+        if mops_number(z023_requests_value, 0) is not nothing then
+            set z023_state.requests to floor(z023_requests_value)
+        end
+        set z023_bytes_in_value to mops_get(z023_value, "bytes_in", z023_state.bytes_in)
+        if mops_number(z023_bytes_in_value, 0) is not nothing then
+            set z023_state.bytes_in to floor(z023_bytes_in_value)
+        end
+        set z023_bytes_out_value to mops_get(z023_value, "bytes_out", z023_state.bytes_out)
+        if mops_number(z023_bytes_out_value, 0) is not nothing then
+            set z023_state.bytes_out to floor(z023_bytes_out_value)
+        end
+        set z023_errors_value to mops_get(z023_value, "errors", z023_state.errors)
+        if mops_number(z023_errors_value, 0) is not nothing then
+            set z023_state.errors to floor(z023_errors_value)
+        end
+        set z023_status_value to mops_get(z023_value, "last_status", z023_state.last_status)
+        if mops_number(z023_status_value, 0) is not nothing then
+            set z023_state.last_status to floor(z023_status_value)
+        end
+        set z023_sessions_value to mops_get(z023_value, "sessions", z023_state.sessions)
+        if mops_number(z023_sessions_value, 0) is not nothing then
+            set z023_state.sessions to floor(z023_sessions_value)
+        end
+        set z023_journal_value to mops_get(z023_value, "journal_records", z023_state.journal_records)
+        if mops_number(z023_journal_value, 0) is not nothing then
+            set z023_state.journal_records to floor(z023_journal_value)
+        end
+        set z023_started_value to mops_get(z023_value, "started", z023_state.started)
+        if mops_number(z023_started_value, 0) is not nothing then
+            set z023_state.started to z023_started_value
+        end
+        set z023_clock_value to mops_get(z023_value, "clock", z023_state.clock)
+        if mops_number(z023_clock_value, 0) is not nothing then
+            set z023_state.clock to z023_clock_value
+        end
+        set z023_notes_value to mops_get(z023_value, "notes", z023_state.notes)
+        if is_list(z023_notes_value) then
+            set z023_state.notes to mops_tail(z023_notes_value, 32)
+        end
+        give back z023_state
+    end
+
+    to server_state_encode(z024_value)
+        if not is_record(z024_value) then
+            give back {ok: no, line: "", message: "server state must be a record"}
+        end
+        set z024_state to server_state_normalize(z024_value)
+        set z024_payload to {format: MOPS_STATE_FORMAT, version: MOPS_STATE_VERSION, app: "app-miniserve", saved: time.now().seconds, data: z024_state}
+        set z024_body to json.stringify(z024_payload)
+        give back {ok: yes, line: hash_sha256(z024_body) + " " + z024_body, message: ""}
+    end
+
+    to server_state_decode(z025_value)
+        import MiniServeText
+        import MiniServeState
+        if not mops_nonblank(z025_value) then
+            give back {ok: no, state: nothing, message: "state is empty"}
+        end
+        set z025_trimmed to trim(z025_value)
+        if MiniServeText.byte_length(z025_trimmed) > MOPS_MAX_STATE_BYTES then
+            give back {ok: no, state: nothing, message: "state is too large"}
+        end
+        set z025_separator to text.index_of(z025_trimmed, " ")
+        if z025_separator is nothing or z025_separator is 0 then
+            give back {ok: no, state: nothing, message: "state checksum separator is missing"}
+        end
+        set z025_checksum to text.slice(z025_trimmed, 0, z025_separator)
+        set z025_body to text.slice(z025_trimmed, z025_separator + 1, length(z025_trimmed) - z025_separator - 1)
+        if MiniServeState.safe_checksum_match(hash_sha256(z025_body), z025_checksum) is no then
+            give back {ok: no, state: nothing, message: "state checksum mismatch"}
+        end
+        set z025_payload to nothing
+        try
+            set z025_payload to json.parse(z025_body)
+        catch error
+            give back {ok: no, state: nothing, message: "state is not valid JSON"}
+        end
+        if not is_record(z025_payload) then
+            give back {ok: no, state: nothing, message: "state payload is not a record"}
+        end
+        if mops_get(z025_payload, "format", "") is not MOPS_STATE_FORMAT then
+            give back {ok: no, state: nothing, message: "state format mismatch"}
+        end
+        set z025_version_value to mops_get(z025_payload, "version", nothing)
+        if not is_number(z025_version_value) then
+            give back {ok: no, state: nothing, message: "state version is missing"}
+        end
+        if floor(z025_version_value) is not z025_version_value then
+            give back {ok: no, state: nothing, message: "state version is invalid"}
+        end
+        if z025_version_value < 1 then
+            give back {ok: no, state: nothing, message: "state version is invalid"}
+        end
+        if z025_version_value > MOPS_STATE_VERSION then
+            give back {ok: no, state: nothing, message: "state version is newer than this binary"}
+        end
+        set z025_data to mops_get(z025_payload, "data", nothing)
+        if not is_record(z025_data) then
+            give back {ok: no, state: nothing, message: "state data is not a record"}
+        end
+        give back {ok: yes, state: server_state_normalize(z025_data), message: ""}
+    end
+
+    to server_state_save(z026_path, z026_value)
+        import MiniServeState
+        if not mops_nonblank(z026_path) then
+            give back {ok: no, path: "", message: "no state path given"}
+        end
+        set z026_encoded to server_state_encode(z026_value)
+        if z026_encoded.ok is no then
+            give back {ok: no, path: z026_path, message: z026_encoded.message}
+        end
+        set z026_written to MiniServeState.atomic_write(z026_path, z026_encoded.line + "\n")
+        if z026_written.ok is no then
+            give back {ok: no, path: z026_path, message: z026_written.message}
+        end
+        give back {ok: yes, path: z026_path, message: ""}
+    end
+
+    to server_state_load(z027_path)
+        if not mops_nonblank(z027_path) then
+            give back {ok: no, state: nothing, recovered: no, path: z027_path, message: "no state path given"}
+        end
+        set z027_source to z027_path
+        set z027_recovered to no
+        if files.exists(z027_path) is no then
+            if files.exists(z027_path + ".bak") is yes then
+                set z027_source to z027_path + ".bak"
+                set z027_recovered to yes
+            else
+                give back {ok: no, state: nothing, recovered: no, path: z027_path, message: "state not found: " + z027_path}
+            end
+        end
+        set z027_read to mops_read(z027_source)
+        if z027_read.ok is no then
+            give back {ok: no, state: nothing, recovered: z027_recovered, path: z027_path, message: z027_read.message}
+        end
+        set z027_decoded to server_state_decode(z027_read.text)
+        if z027_decoded.ok is no then
+            if z027_source is z027_path and files.exists(z027_path + ".bak") is yes then
+                set z027_backup_read to mops_read(z027_path + ".bak")
+                if z027_backup_read.ok is yes then
+                    set z027_backup_decoded to server_state_decode(z027_backup_read.text)
+                    if z027_backup_decoded.ok is yes then
+                        set z027_restored to server_state_save(z027_path, z027_backup_decoded.state)
+                        if z027_restored.ok is yes then
+                            give back {ok: yes, state: z027_backup_decoded.state, recovered: yes, path: z027_path, message: ""}
+                        end
+                    end
+                end
+            end
+            give back {ok: no, state: nothing, recovered: no, path: z027_path, message: z027_decoded.message}
+        end
+        give back {ok: yes, state: z027_decoded.state, recovered: z027_recovered, path: z027_path, message: ""}
+    end
+
+    to server_state_verify(z028_path)
+        set z028_loaded to server_state_load(z028_path)
+        if z028_loaded.ok is no then
+            give back {ok: no, valid: no, recovered: z028_loaded.recovered, message: z028_loaded.message}
+        end
+        give back {ok: yes, valid: yes, recovered: z028_loaded.recovered, message: ""}
+    end
+
+    to server_state_repair(z029_path)
+        import MiniServeState
+        if not mops_nonblank(z029_path) then
+            give back {ok: no, state: nothing, backup: "", recovered: no, message: "no state path given"}
+        end
+        set z029_loaded to server_state_load(z029_path)
+        if z029_loaded.ok is no then
+            give back {ok: no, state: nothing, backup: "", recovered: no, message: z029_loaded.message}
+        end
+        set z029_backup to ""
+        if files.exists(z029_path) is yes then
+            set z029_current to mops_read(z029_path)
+            if z029_current.ok is yes then
+                set z029_backup to z029_path + ".bak"
+                set z029_backup_write to MiniServeState.atomic_write(z029_backup, z029_current.text)
+                if z029_backup_write.ok is no then
+                    give back {ok: no, state: nothing, backup: "", recovered: z029_loaded.recovered, message: z029_backup_write.message}
+                end
+            end
+        end
+        set z029_saved to server_state_save(z029_path, z029_loaded.state)
+        if z029_saved.ok is no then
+            give back {ok: no, state: nothing, backup: z029_backup, recovered: z029_loaded.recovered, message: z029_saved.message}
+        end
+        give back {ok: yes, state: z029_loaded.state, backup: z029_backup, recovered: z029_loaded.recovered, message: ""}
+    end
+
+    to server_state_stats(z030_value)
+        set z030_state to server_state_normalize(z030_value)
+        give back {
+            requests: z030_state.requests,
+            bytes_in: z030_state.bytes_in,
+            bytes_out: z030_state.bytes_out,
+            errors: z030_state.errors,
+            last_status: z030_state.last_status,
+            sessions: z030_state.sessions,
+            journal_records: z030_state.journal_records,
+            started: z030_state.started,
+            clock: z030_state.clock
+        }
+    end
+
+    to idempotent_method(z031_method)
+        set z031_value to uppercase(to_text(z031_method))
+        if z031_value is "GET" or z031_value is "HEAD" or z031_value is "PUT" or z031_value is "DELETE" or z031_value is "OPTIONS" or z031_value is "TRACE" then
+            give back yes
+        end
+        give back no
+    end
+
+    to new_breaker(z032_options)
+        set z032_breaker to {
+            threshold: MOPS_DEFAULT_BREAKER_THRESHOLD,
+            reset_seconds: MOPS_DEFAULT_BREAKER_RESET,
+            failures: 0,
+            state: "closed",
+            opened_at: 0,
+            clock: 0,
+            probes: 0,
+            last_error: ""
+        }
+        if is_record(z032_options) then
+            set z032_threshold_value to mops_get(z032_options, "threshold", z032_breaker.threshold)
+            if mops_number(z032_threshold_value, 1) is not nothing then
+                set z032_breaker.threshold to floor(z032_threshold_value)
+            end
+            set z032_reset_value to mops_get(z032_options, "reset_seconds", z032_breaker.reset_seconds)
+            if mops_number(z032_reset_value, 0) is not nothing then
+                set z032_breaker.reset_seconds to floor(z032_reset_value)
+            end
+            set z032_clock_value to mops_get(z032_options, "clock", 0)
+            if mops_number(z032_clock_value, 0) is not nothing then
+                set z032_breaker.clock to z032_clock_value
+                set z032_breaker.opened_at to z032_clock_value
+            end
+        end
+        give back z032_breaker
+    end
+
+    to breaker_normalize(z033_value)
+        set z033_breaker to new_breaker({})
+        if not is_record(z033_value) then
+            give back z033_breaker
+        end
+        set z033_threshold_value to mops_get(z033_value, "threshold", z033_breaker.threshold)
+        if mops_number(z033_threshold_value, 1) is not nothing then
+            set z033_breaker.threshold to floor(z033_threshold_value)
+        end
+        set z033_reset_value to mops_get(z033_value, "reset_seconds", z033_breaker.reset_seconds)
+        if mops_number(z033_reset_value, 0) is not nothing then
+            set z033_breaker.reset_seconds to floor(z033_reset_value)
+        end
+        set z033_failures_value to mops_get(z033_value, "failures", z033_breaker.failures)
+        if mops_number(z033_failures_value, 0) is not nothing then
+            set z033_breaker.failures to floor(z033_failures_value)
+        end
+        set z033_state_value to mops_get(z033_value, "state", z033_breaker.state)
+        if is_text(z033_state_value) then
+            if z033_state_value is "closed" or z033_state_value is "open" or z033_state_value is "half-open" then
+                set z033_breaker.state to z033_state_value
+            end
+        end
+        set z033_opened_value to mops_get(z033_value, "opened_at", z033_breaker.opened_at)
+        if mops_number(z033_opened_value, 0) is not nothing then
+            set z033_breaker.opened_at to z033_opened_value
+        end
+        set z033_clock_value to mops_get(z033_value, "clock", z033_breaker.clock)
+        if mops_number(z033_clock_value, 0) is not nothing then
+            set z033_breaker.clock to z033_clock_value
+        end
+        set z033_probes_value to mops_get(z033_value, "probes", z033_breaker.probes)
+        if mops_number(z033_probes_value, 0) is not nothing then
+            set z033_breaker.probes to floor(z033_probes_value)
+        end
+        set z033_error_value to mops_get(z033_value, "last_error", z033_breaker.last_error)
+        if is_text(z033_error_value) then
+            set z033_breaker.last_error to z033_error_value
+        end
+        give back z033_breaker
+    end
+
+    to breaker_allow(z034_value, z034_clock)
+        set z034_breaker to breaker_normalize(z034_value)
+        set z034_now to z034_clock
+        if mops_number(z034_now, 0) is nothing then
+            set z034_now to z034_breaker.clock
+        end
+        set z034_breaker.clock to z034_now
+        if z034_breaker.state is "closed" or z034_breaker.state is "half-open" then
+            give back {breaker: z034_breaker, allowed: yes}
+        end
+        set z034_elapsed to z034_now - z034_breaker.opened_at
+        if z034_elapsed < 0 then
+            set z034_elapsed to 0
+        end
+        if z034_breaker.reset_seconds <= 0 or z034_elapsed >= z034_breaker.reset_seconds then
+            set z034_breaker.state to "half-open"
+            set z034_breaker.probes to z034_breaker.probes + 1
+            give back {breaker: z034_breaker, allowed: yes}
+        end
+        give back {breaker: z034_breaker, allowed: no}
+    end
+
+    to breaker_record(z035_value, z035_success, z035_clock)
+        set z035_breaker to breaker_normalize(z035_value)
+        set z035_now to z035_clock
+        if mops_number(z035_now, 0) is nothing then
+            set z035_now to z035_breaker.clock
+        end
+        set z035_breaker.clock to z035_now
+        if z035_success is yes then
+            set z035_breaker.failures to 0
+            set z035_breaker.state to "closed"
+            set z035_breaker.opened_at to 0
+            give back z035_breaker
+        end
+        set z035_breaker.failures to z035_breaker.failures + 1
+        if z035_breaker.state is "half-open" or z035_breaker.failures >= z035_breaker.threshold then
+            set z035_breaker.state to "open"
+            set z035_breaker.opened_at to z035_now
+        end
+        give back z035_breaker
+    end
+
+    to breaker_snapshot(z036_value)
+        set z036_breaker to breaker_normalize(z036_value)
+        give back {
+            threshold: z036_breaker.threshold,
+            reset_seconds: z036_breaker.reset_seconds,
+            failures: z036_breaker.failures,
+            state: z036_breaker.state,
+            opened_at: z036_breaker.opened_at,
+            clock: z036_breaker.clock,
+            probes: z036_breaker.probes
+        }
+    end
+
+    to new_scheduler(z037_options)
+        set z037_scheduler to {
+            queue: [],
+            completed: [],
+            next_id: 1,
+            max_concurrency: MOPS_DEFAULT_SCHEDULER_CONCURRENCY,
+            max_queue: MOPS_DEFAULT_SCHEDULER_QUEUE,
+            max_attempts: MOPS_DEFAULT_SCHEDULER_ATTEMPTS,
+            total_submitted: 0,
+            total_completed: 0,
+            rejected: 0,
+            retried: 0,
+            clock: 0,
+            errors: []
+        }
+        if is_record(z037_options) then
+            set z037_concurrency_value to mops_get(z037_options, "max_concurrency", z037_scheduler.max_concurrency)
+            if mops_number(z037_concurrency_value, 1) is not nothing then
+                set z037_scheduler.max_concurrency to floor(z037_concurrency_value)
+                if z037_scheduler.max_concurrency > 64 then
+                    set z037_scheduler.max_concurrency to 64
+                end
+            end
+            set z037_queue_value to mops_get(z037_options, "max_queue", z037_scheduler.max_queue)
+            if mops_number(z037_queue_value, 1) is not nothing then
+                set z037_scheduler.max_queue to floor(z037_queue_value)
+            end
+            set z037_attempts_value to mops_get(z037_options, "max_attempts", z037_scheduler.max_attempts)
+            if mops_number(z037_attempts_value, 1) is not nothing then
+                set z037_scheduler.max_attempts to floor(z037_attempts_value)
+                if z037_scheduler.max_attempts > 10 then
+                    set z037_scheduler.max_attempts to 10
+                end
+            end
+            set z037_clock_value to mops_get(z037_options, "clock", 0)
+            if mops_number(z037_clock_value, 0) is not nothing then
+                set z037_scheduler.clock to z037_clock_value
+            end
+        end
+        give back z037_scheduler
+    end
+
+    to scheduler_normalize(z038_value)
+        set z038_scheduler to new_scheduler({})
+        if not is_record(z038_value) then
+            give back z038_scheduler
+        end
+        set z038_queue_value to mops_get(z038_value, "queue", z038_scheduler.queue)
+        if is_list(z038_queue_value) then
+            set z038_scheduler.queue to z038_queue_value
+        end
+        set z038_completed_value to mops_get(z038_value, "completed", z038_scheduler.completed)
+        if is_list(z038_completed_value) then
+            set z038_scheduler.completed to z038_completed_value
+        end
+        set z038_next_value to mops_get(z038_value, "next_id", z038_scheduler.next_id)
+        if mops_number(z038_next_value, 1) is not nothing then
+            set z038_scheduler.next_id to floor(z038_next_value)
+        end
+        set z038_concurrency_value to mops_get(z038_value, "max_concurrency", z038_scheduler.max_concurrency)
+        if mops_number(z038_concurrency_value, 1) is not nothing then
+            set z038_scheduler.max_concurrency to floor(z038_concurrency_value)
+            if z038_scheduler.max_concurrency > 64 then
+                set z038_scheduler.max_concurrency to 64
+            end
+        end
+        set z038_queue_max_value to mops_get(z038_value, "max_queue", z038_scheduler.max_queue)
+        if mops_number(z038_queue_max_value, 1) is not nothing then
+            set z038_scheduler.max_queue to floor(z038_queue_max_value)
+        end
+        set z038_attempts_value to mops_get(z038_value, "max_attempts", z038_scheduler.max_attempts)
+        if mops_number(z038_attempts_value, 1) is not nothing then
+            set z038_scheduler.max_attempts to floor(z038_attempts_value)
+            if z038_scheduler.max_attempts > 10 then
+                set z038_scheduler.max_attempts to 10
+            end
+        end
+        set z038_submitted_value to mops_get(z038_value, "total_submitted", z038_scheduler.total_submitted)
+        if mops_number(z038_submitted_value, 0) is not nothing then
+            set z038_scheduler.total_submitted to floor(z038_submitted_value)
+        end
+        set z038_total_completed_value to mops_get(z038_value, "total_completed", z038_scheduler.total_completed)
+        if mops_number(z038_total_completed_value, 0) is not nothing then
+            set z038_scheduler.total_completed to floor(z038_total_completed_value)
+        end
+        set z038_rejected_value to mops_get(z038_value, "rejected", z038_scheduler.rejected)
+        if mops_number(z038_rejected_value, 0) is not nothing then
+            set z038_scheduler.rejected to floor(z038_rejected_value)
+        end
+        set z038_retried_value to mops_get(z038_value, "retried", z038_scheduler.retried)
+        if mops_number(z038_retried_value, 0) is not nothing then
+            set z038_scheduler.retried to floor(z038_retried_value)
+        end
+        set z038_clock_value to mops_get(z038_value, "clock", z038_scheduler.clock)
+        if mops_number(z038_clock_value, 0) is not nothing then
+            set z038_scheduler.clock to z038_clock_value
+        end
+        set z038_errors_value to mops_get(z038_value, "errors", z038_scheduler.errors)
+        if is_list(z038_errors_value) then
+            set z038_scheduler.errors to z038_errors_value
+        end
+        give back z038_scheduler
+    end
+
+    to scheduler_submit(z039_scheduler_value, z039_raw, z039_options)
+        import MiniServeText
+        import MiniServeHttp
+        set z039_scheduler to scheduler_normalize(z039_scheduler_value)
+        set z039_ids to []
+        set z039_accepted to 0
+        set z039_rejected to 0
+        if not is_text(z039_raw) then
+            give back {ok: no, scheduler: z039_scheduler, ids: [], accepted: 0, rejected: 0, message: "request stream is not text"}
+        end
+        set z039_offset to 0
+        set z039_message to ""
+        while z039_offset < length(z039_raw)
+            set z039_rest to MiniServeText.slice_safe(z039_raw, z039_offset, length(z039_raw) - z039_offset)
+            if trim(z039_rest) is "" then
+                set z039_offset to length(z039_raw)
+            else
+                set z039_parsed to MiniServeHttp.parse_request(z039_rest)
+                if z039_parsed.ok is no then
+                    set z039_message to z039_parsed.message
+                    set z039_scheduler.errors to mops_tail(push(z039_scheduler.errors, z039_parsed.message), 32)
+                    set z039_offset to length(z039_raw)
+                else
+                    if length(z039_scheduler.queue) >= z039_scheduler.max_queue then
+                        set z039_rejected to z039_rejected + 1
+                        set z039_scheduler.rejected to z039_scheduler.rejected + 1
+                        set z039_scheduler.errors to mops_tail(push(z039_scheduler.errors, "scheduler queue is full"), 32)
+                    else
+                        set z039_job to {
+                            id: z039_scheduler.next_id,
+                            raw: MiniServeText.slice_safe(z039_rest, 0, z039_parsed.consumed),
+                            method: z039_parsed.request.method,
+                            path: z039_parsed.request.path,
+                            status: "queued",
+                            attempts: 0,
+                            created: z039_scheduler.clock,
+                            started: 0,
+                            finished: 0,
+                            response: nothing,
+                            output: "",
+                            error: ""
+                        }
+                        set z039_scheduler.next_id to z039_scheduler.next_id + 1
+                        set z039_scheduler.queue to push(z039_scheduler.queue, z039_job)
+                        set z039_scheduler.total_submitted to z039_scheduler.total_submitted + 1
+                        set z039_ids to push(z039_ids, z039_job.id)
+                        set z039_accepted to z039_accepted + 1
+                    end
+                    set z039_offset to z039_offset + z039_parsed.consumed
+                end
+            end
+        end
+        give back {ok: z039_accepted > 0, scheduler: z039_scheduler, ids: z039_ids, accepted: z039_accepted, rejected: z039_rejected, message: z039_message}
+    end
+
+    to scheduler_retryable(z040_response)
+        if not is_record(z040_response) then
+            give back no
+        end
+        set z040_status_value to mops_get(z040_response, "status", 0)
+        if not is_number(z040_status_value) then
+            give back no
+        end
+        if z040_status_value is 500 or z040_status_value is 502 or z040_status_value is 503 or z040_status_value is 504 then
+            give back yes
+        end
+        give back no
+    end
+
+    to process_request_basic(z041_raw, z041_options)
+        import MiniServeText
+        import MiniServeHttp
+        import MiniServeFiles
+        import MiniServeTls
+        set z041_config to {
+            root: mops_get(z041_options, "root", "public"),
+            index: mops_get(z041_options, "index", "index.html"),
+            listing: mops_get(z041_options, "listing", yes),
+            uploads: mops_get(z041_options, "uploads", no),
+            show_hidden: mops_get(z041_options, "show_hidden", no),
+            redirect_tls: mops_get(z041_options, "redirect_tls", no),
+            public_host: mops_get(z041_options, "public_host", ""),
+            max_upload: mops_get(z041_options, "max_upload", 16777216),
+            max_body: mops_get(z041_options, "max_body", 16777216),
+            max_header: mops_get(z041_options, "max_header", 65536)
+        }
+        set z041_parsed to MiniServeHttp.parse_request_bounded(z041_raw, z041_config.max_body, z041_config.max_header)
+        if z041_parsed.ok is no then
+            if z041_parsed.need_more is yes then
+                give back {ok: no, need_more: yes, consumed: 0, request: nothing, response: nothing, output: "", attempts: 1, message: z041_parsed.message}
+            end
+            set z041_status to 400
+            if z041_parsed.header_oversized is yes then
+                set z041_status to 431
+            else if z041_parsed.oversized is yes then
+                set z041_status to 413
+            else if z041_parsed.message is "forbidden target" then
+                set z041_status to 403
+            else if z041_parsed.message is "request target too large" then
+                set z041_status to 414
+            end
+            set z041_response to MiniServeHttp.text_response(z041_status, MiniServeHttp.reason_phrase(z041_status) + "\n", "text/plain; charset=utf-8")
+            set z041_response.headers to MiniServeHttp.header_set(z041_response.headers, "Connection", "close")
+            give back {ok: no, need_more: no, consumed: 0, request: nothing, response: z041_response, output: MiniServeHttp.serialize_response(z041_response, "GET"), attempts: 1, message: z041_parsed.message}
+        end
+        if MiniServeHttp.expect_is_acceptable(z041_parsed.request.headers) is no then
+            set z041_response to MiniServeHttp.text_response(417, MiniServeHttp.reason_phrase(417) + "\n", "text/plain; charset=utf-8")
+            set z041_response.headers to MiniServeHttp.header_set(z041_response.headers, "Connection", "close")
+            give back {ok: no, need_more: no, consumed: 0, request: z041_parsed.request, response: z041_response, output: MiniServeHttp.serialize_response(z041_response, z041_parsed.request.method), attempts: 1, message: "unsupported expectation"}
+        end
+        set z041_response to nothing
+        try
+            if z041_config.redirect_tls is yes then
+                set z041_host to MiniServeHttp.header_get(z041_parsed.request.headers, "host")
+                set z041_target to z041_parsed.request.raw_path
+                if not is_text(z041_target) or z041_target is "" then
+                    set z041_target to z041_parsed.request.path
+                end
+                if not is_text(z041_target) or z041_target is "" then
+                    set z041_target to "/"
+                end
+                if is_text(z041_parsed.request.query) and z041_parsed.request.query is not "" then
+                    if text.index_of(z041_target, "?") is nothing then
+                        set z041_target to z041_target + "?" + z041_parsed.request.query
+                    end
+                end
+                set z041_response to MiniServeTls.tls_redirect_response_allowed(z041_host, z041_target, z041_config.public_host)
+            else if z041_parsed.request.method is "OPTIONS" then
+                set z041_response to MiniServeFiles.options_response(z041_config)
+            else if z041_parsed.request.method is "GET" or z041_parsed.request.method is "HEAD" then
+                set z041_response to MiniServeFiles.serve_static(z041_parsed.request, z041_config.root, z041_config)
+            else
+                set z041_response to MiniServeFiles.handle_upload(z041_parsed.request, z041_config.root, z041_config)
+            end
+        catch error
+            set z041_response to MiniServeHttp.text_response(500, "Internal Server Error\n", "text/plain; charset=utf-8")
+            set z041_response.headers to MiniServeHttp.header_set(z041_response.headers, "Connection", "close")
+        end
+        if MiniServeHttp.request_keep_alive(z041_parsed.request) is no then
+            set z041_response.headers to MiniServeHttp.header_set(z041_response.headers, "Connection", "close")
+        else if z041_parsed.request.version is "HTTP/1.0" then
+            set z041_response.headers to MiniServeHttp.header_set(z041_response.headers, "Connection", "keep-alive")
+        end
+        give back {ok: yes, need_more: no, consumed: z041_parsed.consumed, request: z041_parsed.request, response: z041_response, output: MiniServeHttp.serialize_response(z041_response, z041_parsed.request.method), attempts: 1, message: ""}
+    end
+
+    to process_request_recovering(z042_raw, z042_options)
+        set z042_attempts to 1
+        set z042_max_attempts to MOPS_DEFAULT_RECOVERY_ATTEMPTS
+        if is_record(z042_options) then
+            set z042_configured to mops_get(z042_options, "max_attempts", nothing)
+            if mops_number(z042_configured, 1) is not nothing then
+                set z042_max_attempts to floor(z042_configured)
+            end
+            if z042_max_attempts > 10 then
+                set z042_max_attempts to 10
+            end
+        end
+        set z042_result to process_request_basic(z042_raw, z042_options)
+        set z042_running to yes
+        while z042_attempts < z042_max_attempts and z042_running is yes
+            set z042_retry to no
+            if scheduler_retryable(z042_result.response) is yes then
+                if is_record(z042_result.request) is yes then
+                    if idempotent_method(z042_result.request.method) is yes then
+                        set z042_retry to yes
+                    end
+                end
+            end
+            if z042_retry is yes then
+                set z042_attempts to z042_attempts + 1
+                set z042_result to process_request_basic(z042_raw, z042_options)
+            else
+                set z042_running to no
+            end
+        end
+        set z042_result.attempts to z042_attempts
+        give back z042_result
+    end
+
+    to serve_text_recovering(z043_raw, z043_options)
+        import MiniServeText
+        if not is_text(z043_raw) then
+            give back {output: "", count: 0, errors: ["request stream is not text"], buffered: "", attempts: 0}
+        end
+        set z043_rest to z043_raw
+        set z043_output to ""
+        set z043_count to 0
+        set z043_errors to []
+        set z043_total_attempts to 0
+        set z043_limit to 100
+        if is_record(z043_options) then
+            set z043_limit_value to mops_get(z043_options, "max_requests", 100)
+            if mops_number(z043_limit_value, 0) is not nothing then
+                set z043_limit to floor(z043_limit_value)
+            end
+        end
+        set z043_running to yes
+        while z043_running is yes
+            if trim(z043_rest) is "" then
+                set z043_rest to ""
+                set z043_running to no
+            else if z043_count >= z043_limit then
+                set z043_errors to push(z043_errors, "request limit reached")
+                set z043_running to no
+            else
+                set z043_result to process_request_recovering(z043_rest, z043_options)
+                if z043_result.need_more is yes then
+                    set z043_errors to push(z043_errors, "incomplete request")
+                    set z043_running to no
+                else
+                    set z043_output to z043_output + z043_result.output
+                    set z043_count to z043_count + 1
+                    set z043_total_attempts to z043_total_attempts + z043_result.attempts
+                    if z043_result.ok is no then
+                        set z043_errors to push(z043_errors, z043_result.message)
+                    end
+                    if z043_result.consumed <= 0 then
+                        set z043_rest to ""
+                        set z043_running to no
+                    else
+                        set z043_rest to MiniServeText.slice_safe(z043_rest, z043_result.consumed, length(z043_rest) - z043_result.consumed)
+                    end
+                end
+            end
+        end
+        give back {output: z043_output, count: z043_count, errors: z043_errors, buffered: z043_rest, attempts: z043_total_attempts}
+    end
+
+    to serve_text_collect(z044_raw, z044_options)
+        give back serve_text_recovering(z044_raw, z044_options)
+    end
+
+    to scheduler_tick(z045_scheduler_value, z045_options)
+        set z045_scheduler to scheduler_normalize(z045_scheduler_value)
+        set z045_scheduler.clock to z045_scheduler.clock + 1
+        set z045_slots to z045_scheduler.max_concurrency
+        set z045_done to []
+        set z045_retry to []
+        set z045_output to ""
+        set z045_retried to 0
+        set z045_errors to []
+        set z045_ticks to 0
+        while z045_ticks < z045_slots and length(z045_scheduler.queue) > 0
+            set z045_job to z045_scheduler.queue[0]
+            set z045_scheduler.queue to skip(z045_scheduler.queue, 1)
+            set z045_job.attempts to z045_job.attempts + 1
+            if z045_job.attempts is 1 then
+                set z045_job.started to z045_scheduler.clock
+            end
+            set z045_result to process_request_basic(z045_job.raw, z045_options)
+            if z045_result.need_more is yes then
+                set z045_job.status to "failed"
+                set z045_job.error to z045_result.message
+                set z045_job.finished to z045_scheduler.clock
+                set z045_done to push(z045_done, z045_job)
+                set z045_errors to push(z045_errors, z045_result.message)
+            else if scheduler_retryable(z045_result.response) is yes and idempotent_method(z045_job.method) is yes and z045_job.attempts < z045_scheduler.max_attempts then
+                set z045_job.status to "retry"
+                set z045_job.error to "transient status " + to_text(z045_result.response.status)
+                set z045_retry to push(z045_retry, z045_job)
+                set z045_retried to z045_retried + 1
+                set z045_scheduler.retried to z045_scheduler.retried + 1
+            else
+                set z045_job.status to "done"
+                set z045_job.response to z045_result.response
+                set z045_job.output to z045_result.output
+                set z045_job.finished to z045_scheduler.clock
+                if z045_result.ok is no then
+                    set z045_job.error to z045_result.message
+                    set z045_errors to push(z045_errors, z045_result.message)
+                end
+                set z045_output to z045_output + z045_result.output
+                set z045_done to push(z045_done, z045_job)
+                set z045_scheduler.completed to mops_tail(push(z045_scheduler.completed, z045_job), 512)
+                set z045_scheduler.total_completed to z045_scheduler.total_completed + 1
+            end
+            set z045_ticks to z045_ticks + 1
+        end
+        set z045_scheduler.queue to mops_concat(z045_scheduler.queue, z045_retry)
+        give back {scheduler: z045_scheduler, output: z045_output, completed: z045_done, errors: z045_errors, retried: z045_retried}
+    end
+
+    to scheduler_drain(z046_scheduler_value, z046_options)
+        set z046_scheduler to scheduler_normalize(z046_scheduler_value)
+        set z046_output to ""
+        set z046_completed to []
+        set z046_errors to []
+        set z046_rounds to 0
+        set z046_limit to z046_scheduler.max_queue * z046_scheduler.max_attempts + 16
+        while length(z046_scheduler.queue) > 0 and z046_rounds < z046_limit
+            set z046_tick to scheduler_tick(z046_scheduler, z046_options)
+            set z046_scheduler to z046_tick.scheduler
+            set z046_output to z046_output + z046_tick.output
+            set z046_completed to mops_concat(z046_completed, z046_tick.completed)
+            set z046_errors to mops_concat(z046_errors, z046_tick.errors)
+            set z046_rounds to z046_rounds + 1
+        end
+        if length(z046_scheduler.queue) > 0 then
+            set z046_errors to push(z046_errors, "scheduler drain limit reached")
+        end
+        give back {scheduler: z046_scheduler, output: z046_output, completed: z046_completed, errors: z046_errors}
+    end
+
+    to scheduler_stats(z047_scheduler_value)
+        set z047_scheduler to scheduler_normalize(z047_scheduler_value)
+        give back {
+            queued: length(z047_scheduler.queue),
+            completed: z047_scheduler.total_completed,
+            submitted: z047_scheduler.total_submitted,
+            rejected: z047_scheduler.rejected,
+            retried: z047_scheduler.retried,
+            concurrency: z047_scheduler.max_concurrency,
+            clock: z047_scheduler.clock
+        }
+    end
+
+    to serve_scheduler(z048_raw, z048_options)
+        set z048_scheduler to new_scheduler(z048_options)
+        set z048_submitted to scheduler_submit(z048_scheduler, z048_raw, z048_options)
+        set z048_drained to scheduler_drain(z048_submitted.scheduler, z048_options)
+        give back {
+            scheduler: z048_drained.scheduler,
+            submitted: z048_submitted.accepted,
+            rejected: z048_submitted.rejected,
+            output: z048_drained.output,
+            completed: length(z048_drained.completed),
+            errors: z048_drained.errors,
+            stats: scheduler_stats(z048_drained.scheduler)
+        }
+    end
+
+    to config_snapshot(z049_marker)
+        give back {
+            root: "public",
+            index: "index.html",
+            listing: yes,
+            uploads: no,
+            show_hidden: no,
+            redirect_tls: no,
+            public_host: "",
+            max_upload: 16777216,
+            max_body: 16777216,
+            max_header: 65536,
+            max_requests: 100,
+            journal: "",
+            atomic_uploads: no,
+            lock: "",
+            access_log: "",
+            log_format: "json",
+            log_limit: MOPS_DEFAULT_LOG_LIMIT,
+            log_backups: MOPS_DEFAULT_LOG_BACKUPS,
+            log_max_line: MOPS_DEFAULT_LOG_MAX_LINE,
+            log_max_memory: MOPS_DEFAULT_LOG_MEMORY,
+            recovery_attempts: MOPS_DEFAULT_RECOVERY_ATTEMPTS,
+            scheduler_concurrency: MOPS_DEFAULT_SCHEDULER_CONCURRENCY,
+            scheduler_queue: MOPS_DEFAULT_SCHEDULER_QUEUE,
+            scheduler_attempts: MOPS_DEFAULT_SCHEDULER_ATTEMPTS,
+            breaker_threshold: MOPS_DEFAULT_BREAKER_THRESHOLD,
+            breaker_reset: MOPS_DEFAULT_BREAKER_RESET
+        }
+    end
+
+    to access_log_summary(z050_log_value)
+        give back access_log_stats(z050_log_value)
+    end
+
+    to load_server_state(z051_path)
+        give back server_state_load(z051_path)
+    end
+
+    to save_server_state(z052_path, z052_value)
+        give back server_state_save(z052_path, z052_value)
+    end
+
+    to verify_server_state(z053_path)
+        give back server_state_verify(z053_path)
+    end
+
+    to repair_server_state(z054_path)
+        give back server_state_repair(z054_path)
+    end
+
+    export all
+end

@@ -1,0 +1,382 @@
+test "slice3 access log appends loads verifies rotates and repairs"
+    import MiniServeText
+    import MiniServeHttp
+    import MiniServeFiles
+    import MiniServeTls
+    import MiniServeState
+    import MiniServeOps
+    set root to "tests/fixtures/public/uploads"
+    set log_path to root + "/slice3-access.log"
+    set backup to log_path + ".1"
+    set repair_backup to log_path + ".bak"
+    for each target in [log_path, backup, log_path + ".2", repair_backup]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set options to {path: log_path, format: "json", limit_bytes: 0, backups: 2, max_line: 8192, max_memory: 8}
+    set first_request to {method: "GET", path: "/index.html", query: "", version: "HTTP/1.1", headers: [{name: "Host", value: "example.test"}]}
+    set first_entry to MiniServeOps.access_log_record(first_request, {status: 200, body: "hello"}, {clock: 100, remote: "127.0.0.1", request_id: "r1"})
+    set second_entry to MiniServeOps.access_log_record({method: "POST", path: "/uploads/a.txt", query: "x=1", version: "HTTP/1.1", headers: []}, {status: 201, body: "ok"}, {clock: 101, remote: "10.0.0.1"})
+    expect first_entry.status to be 200
+    expect first_entry.bytes to be 5
+    expect first_entry.host to be "example.test"
+    set first_append to MiniServeOps.access_log_append(MiniServeOps.new_access_log(options), first_entry)
+    expect first_append.ok to be yes
+    set second_append to MiniServeOps.access_log_append(first_append.log, second_entry)
+    expect second_append.ok to be yes
+    set verified to MiniServeOps.access_log_verify(log_path, options)
+    expect verified.ok to be yes
+    expect verified.valid to be 2
+    expect verified.invalid to be 0
+    set loaded to MiniServeOps.access_log_load(log_path, options)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be no
+    expect loaded.log.lines to be 2
+    expect loaded.log.bytes > 0 to be yes
+    set stats to MiniServeOps.access_log_stats(loaded.log)
+    expect stats.lines to be 2
+    expect stats.invalid to be 0
+    files.append(log_path, "corrupt-record\n")
+    set corrupt to MiniServeOps.access_log_verify(log_path, options)
+    expect corrupt.ok to be no
+    expect corrupt.invalid to be 1
+    set repaired to MiniServeOps.access_log_repair(log_path, options)
+    expect repaired.ok to be yes
+    expect repaired.valid to be 2
+    expect repaired.dropped to be 1
+    expect repaired.backup to be repair_backup
+    expect files.exists(repair_backup) to be yes
+    expect MiniServeOps.access_log_verify(log_path, options).ok to be yes
+    set rotating to {path: log_path, format: "json", limit_bytes: 300, backups: 2, max_line: 8192}
+    set rotating_log to MiniServeOps.new_access_log(rotating)
+    set appended_count to 0
+    while appended_count < 6
+        set append_result to MiniServeOps.access_log_append(rotating_log, first_entry)
+        expect append_result.ok to be yes
+        set rotating_log to append_result.log
+        set appended_count to appended_count + 1
+    end
+    expect rotating_log.rotations > 0 to be yes
+    expect rotating_log.bytes > 0 to be yes
+    expect files.exists(log_path + ".1") to be yes
+    if files.exists(log_path) is yes then
+        files.delete(log_path)
+    end
+    set recovered_load to MiniServeOps.access_log_load(log_path, options)
+    expect recovered_load.ok to be yes
+    expect recovered_load.recovered to be yes
+    expect recovered_load.log.recovered to be yes
+    expect files.exists(log_path) to be yes
+    for each target in [log_path, backup, log_path + ".2", repair_backup]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "slice3 access log formats and malformed input are bounded"
+    import MiniServeText
+    import MiniServeHttp
+    import MiniServeFiles
+    import MiniServeTls
+    import MiniServeState
+    import MiniServeOps
+    set entry to {version: 1, ts: 1700000000, method: "GET", target: "/a", http_version: "HTTP/1.1", status: 200, bytes: 12, remote: "1.2.3.4", referer: "http://ref", user_agent: "probe"}
+    set common to MiniServeOps.access_log_line(entry, "common")
+    set combined to MiniServeOps.access_log_line(entry, "combined")
+    expect contains(common, "\"GET /a HTTP/1.1\" 200 12") to be yes
+    expect contains(combined, "\"http://ref\" \"probe\"") to be yes
+    expect MiniServeOps.access_log_line_valid(common, "common") to be yes
+    expect MiniServeOps.access_log_line_valid(combined, "combined") to be yes
+    expect MiniServeOps.access_log_line_valid(common, "combined") to be no
+    expect MiniServeOps.access_log_line_valid("{\"status\": 200}", "json") to be yes
+    expect MiniServeOps.access_log_line_valid("{\"no_status\": 1}", "json") to be no
+    expect MiniServeOps.access_log_line_valid("not json", "json") to be no
+    expect MiniServeOps.access_log_format_ok("COMMON") to be yes
+    expect MiniServeOps.access_log_format_ok("xml") to be no
+    set fallback to MiniServeOps.new_access_log({format: "xml", limit_bytes: -4, backups: -2, max_line: 0, max_memory: 0})
+    expect fallback.format to be "json"
+    expect fallback.limit_bytes to be 1048576
+    expect fallback.backups to be 2
+    expect fallback.max_line to be 8192
+    expect MiniServeOps.access_log_append(nothing, entry).ok to be no
+    set disabled to MiniServeOps.new_access_log({format: "json"})
+    set disabled_append to MiniServeOps.access_log_append(disabled, entry)
+    expect disabled_append.ok to be yes
+    expect disabled_append.log.lines to be 1
+    set tiny to MiniServeOps.new_access_log({format: "json", max_line: 10})
+    set rejected to MiniServeOps.access_log_append(tiny, entry)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "max_line") to be yes
+    expect MiniServeOps.access_log_verify("", {}).ok to be no
+    expect MiniServeOps.access_log_repair("tests/fixtures/public/uploads/slice3-missing.log", {}).ok to be no
+    expect MiniServeOps.access_log_load("", {}).log.enabled to be no
+    expect MiniServeOps.access_log_line_valid("x", "xml") to be no
+    expect MiniServeOps.access_log_line_valid(42, "json") to be no
+end
+
+test "slice3 server state snapshots recover backups and reject tampering"
+    import MiniServeText
+    import MiniServeHttp
+    import MiniServeFiles
+    import MiniServeTls
+    import MiniServeState
+    import MiniServeOps
+    set root to "tests/fixtures/public/uploads"
+    set state_path to root + "/slice3-state.json"
+    set backup to state_path + ".bak"
+    for each target in [state_path, backup]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    set state to MiniServeOps.new_server_state(0)
+    set state.requests to 7
+    set state.bytes_in to 100
+    set state.bytes_out to 250
+    set state.errors to 2
+    set state.last_status to 201
+    set state.sessions to 3
+    set state.journal_records to 4
+    set state.clock to 90
+    set state.notes to ["boot", "ready"]
+    set saved to MiniServeOps.server_state_save(state_path, state)
+    expect saved.ok to be yes
+    set loaded to MiniServeOps.server_state_load(state_path)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be no
+    expect loaded.state.requests to be 7
+    expect loaded.state.bytes_out to be 250
+    expect loaded.state.notes[1] to be "ready"
+    set stats to MiniServeOps.server_state_stats(loaded.state)
+    expect stats.requests to be 7
+    expect stats.last_status to be 201
+    expect MiniServeOps.server_state_verify(state_path).ok to be yes
+    set raw to files.read(state_path)
+    files.write(state_path, text.replace(raw, "\"requests\": 7", "\"requests\": 8"))
+    set tampered to MiniServeOps.server_state_verify(state_path)
+    expect tampered.ok to be no
+    expect contains(tampered.message, "checksum") to be yes
+    set good_line to MiniServeOps.server_state_encode(loaded.state).line
+    files.write(backup, good_line + "\n")
+    set recovered to MiniServeOps.server_state_load(state_path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.state.requests to be 7
+    files.write(state_path, "broken state\n")
+    set repaired to MiniServeOps.server_state_repair(state_path)
+    expect repaired.ok to be yes
+    expect repaired.recovered to be yes
+    expect repaired.backup to be backup
+    expect MiniServeOps.server_state_verify(state_path).ok to be yes
+    expect MiniServeOps.server_state_save("", state).ok to be no
+    expect MiniServeOps.server_state_save(state_path, 42).ok to be no
+    expect MiniServeOps.server_state_load("").ok to be no
+    expect MiniServeOps.server_state_load(root + "/slice3-no-state.json").ok to be no
+    expect MiniServeOps.server_state_decode("").ok to be no
+    set future_payload to json.stringify({format: "app-miniserve-state", version: 999, app: "app-miniserve", data: {requests: 1}})
+    set future to MiniServeOps.server_state_decode(hash_sha256(future_payload) + " " + future_payload)
+    expect future.ok to be no
+    expect contains(future.message, "newer") to be yes
+    set wrong_format_payload to json.stringify({format: "other", version: 1, app: "app-miniserve", data: {requests: 1}})
+    set wrong_format to MiniServeOps.server_state_decode(hash_sha256(wrong_format_payload) + " " + wrong_format_payload)
+    expect wrong_format.ok to be no
+    expect contains(wrong_format.message, "format") to be yes
+    expect MiniServeOps.server_state_normalize(nothing).requests to be 0
+    for each target in [state_path, backup]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "slice3 circuit breaker opens probes and resets deterministically"
+    import MiniServeText
+    import MiniServeHttp
+    import MiniServeFiles
+    import MiniServeTls
+    import MiniServeState
+    import MiniServeOps
+    set breaker to MiniServeOps.new_breaker({threshold: 2, reset_seconds: 10, clock: 0})
+    expect breaker.state to be "closed"
+    expect MiniServeOps.breaker_allow(breaker, 1).allowed to be yes
+    set breaker to MiniServeOps.breaker_record(breaker, no, 1)
+    expect breaker.state to be "closed"
+    set breaker to MiniServeOps.breaker_record(breaker, no, 2)
+    expect breaker.state to be "open"
+    expect breaker.failures to be 2
+    set blocked to MiniServeOps.breaker_allow(breaker, 5)
+    expect blocked.allowed to be no
+    expect blocked.breaker.state to be "open"
+    set probing to MiniServeOps.breaker_allow(breaker, 12)
+    expect probing.allowed to be yes
+    expect probing.breaker.state to be "half-open"
+    expect probing.breaker.probes to be 1
+    set reopened to MiniServeOps.breaker_record(probing.breaker, no, 13)
+    expect reopened.state to be "open"
+    set closed to MiniServeOps.breaker_record(reopened, yes, 14)
+    expect closed.state to be "closed"
+    expect closed.failures to be 0
+    set snapshot to MiniServeOps.breaker_snapshot(closed)
+    expect snapshot.threshold to be 2
+    expect snapshot.reset_seconds to be 10
+    expect snapshot.state to be "closed"
+    set defaults to MiniServeOps.breaker_normalize(nothing)
+    expect defaults.threshold to be 5
+    expect defaults.reset_seconds to be 30
+    set malformed to MiniServeOps.breaker_normalize({threshold: -1, reset_seconds: -3, failures: -2, state: "bogus", probes: -4})
+    expect malformed.threshold to be 5
+    expect malformed.reset_seconds to be 30
+    expect malformed.failures to be 0
+    expect malformed.state to be "closed"
+    expect malformed.probes to be 0
+end
+
+test "slice3 scheduler queues bounded batches and drains in order"
+    import MiniServeText
+    import MiniServeHttp
+    import MiniServeFiles
+    import MiniServeTls
+    import MiniServeState
+    import MiniServeOps
+    set first to "GET /index.html HTTP/1.1\r\nHost: x\r\n\r\n"
+    set second to "GET /about.html HTTP/1.1\r\nHost: x\r\n\r\n"
+    set third to "GET /assets/app.css HTTP/1.1\r\nHost: x\r\n\r\n"
+    set scheduler to MiniServeOps.new_scheduler({max_concurrency: 2, max_queue: 2, max_attempts: 2, clock: 5})
+    set submitted to MiniServeOps.scheduler_submit(scheduler, first + second + third, {})
+    expect submitted.accepted to be 2
+    expect submitted.rejected to be 1
+    expect length(submitted.ids) to be 2
+    expect submitted.ids[0] < submitted.ids[1] to be yes
+    expect length(submitted.scheduler.queue) to be 2
+    expect submitted.scheduler.next_id to be 3
+    set stats_before to MiniServeOps.scheduler_stats(submitted.scheduler)
+    expect stats_before.queued to be 2
+    expect stats_before.submitted to be 2
+    expect stats_before.rejected to be 1
+    set drained to MiniServeOps.scheduler_drain(submitted.scheduler, {root: "tests/fixtures/public"})
+    expect length(drained.completed) to be 2
+    expect drained.scheduler.total_completed to be 2
+    expect length(drained.scheduler.queue) to be 0
+    expect starts_with(drained.output, "HTTP/1.1 200 OK") to be yes
+    expect drained.scheduler.clock > 5 to be yes
+    set stats_after to MiniServeOps.scheduler_stats(drained.scheduler)
+    expect stats_after.completed to be 2
+    expect stats_after.queued to be 0
+    expect MiniServeOps.scheduler_submit(scheduler, 42, {}).ok to be no
+    expect MiniServeOps.scheduler_submit(scheduler, "not a request\r\n\r\n", {}).ok to be no
+    expect MiniServeOps.idempotent_method("get") to be yes
+    expect MiniServeOps.idempotent_method("POST") to be no
+    expect MiniServeOps.scheduler_retryable({status: 503}) to be yes
+    expect MiniServeOps.scheduler_retryable({status: 404}) to be no
+    expect MiniServeOps.scheduler_retryable(nothing) to be no
+    set tiny to MiniServeOps.new_scheduler({max_concurrency: 1, max_queue: 1})
+    set one to MiniServeOps.scheduler_submit(tiny, first + second, {})
+    expect one.accepted to be 1
+    expect one.rejected to be 1
+end
+
+test "slice3 recovering pipelines retry idempotent requests and stop cleanly"
+    import MiniServeText
+    import MiniServeHttp
+    import MiniServeFiles
+    import MiniServeTls
+    import MiniServeState
+    import MiniServeOps
+    set options to {root: "tests/fixtures/public", max_attempts: 3}
+    set served to MiniServeOps.serve_text_recovering("GET /index.html HTTP/1.1\r\nHost: x\r\n\r\nGET /about.html HTTP/1.1\r\nHost: x\r\n\r\n", options)
+    expect served.count to be 2
+    expect served.attempts to be 2
+    expect served.errors to be []
+    expect starts_with(served.output, "HTTP/1.1 200 OK") to be yes
+    set incomplete to MiniServeOps.serve_text_recovering("GET /index.html HTTP/1.1\r\nHost: x\r\n", options)
+    expect incomplete.count to be 0
+    expect contains(incomplete.errors, "incomplete request") to be yes
+    set invalid to MiniServeOps.serve_text_recovering(nothing, options)
+    expect length(invalid.errors) to be 1
+    expect invalid.count to be 0
+    set single to MiniServeOps.process_request_recovering("GET /index.html HTTP/1.1\r\nHost: x\r\n\r\n", options)
+    expect single.ok to be yes
+    expect single.attempts to be 1
+    expect single.response.status to be 200
+    set limited to MiniServeOps.serve_text_recovering("GET /index.html HTTP/1.1\r\nHost: x\r\n\r\nGET /about.html HTTP/1.1\r\nHost: x\r\n\r\n", {root: "tests/fixtures/public", max_requests: 1})
+    expect limited.count to be 1
+    expect contains(limited.errors, "request limit reached") to be yes
+    set scheduled to MiniServeOps.serve_scheduler("GET /index.html HTTP/1.1\r\nHost: x\r\n\r\n", {root: "tests/fixtures/public", max_concurrency: 1})
+    expect scheduled.submitted to be 1
+    expect scheduled.completed to be 1
+    expect scheduled.stats.completed to be 1
+end
+
+test "slice3 CLI exposes access log state defaults and breaker modes"
+    import MiniServeText
+    import MiniServeHttp
+    import MiniServeFiles
+    import MiniServeTls
+    import MiniServeState
+    import MiniServeOps
+    import MiniServe
+    set root to "tests/fixtures/public"
+    set log_path to root + "/uploads/slice3-cli-access.log"
+    set request_file to root + "/uploads/slice3-cli-request.txt"
+    set state_path to root + "/uploads/slice3-cli-state.json"
+    set cleanup to [log_path, log_path + ".1", log_path + ".2", log_path + ".bak", request_file, state_path, state_path + ".bak"]
+    for each target in cleanup
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+    files.write(request_file, "GET /index.html HTTP/1.1\r\nHost: x\r\n\r\n")
+    set replayed to MiniServe.run_command(["--request", request_file, "--root", root, "--access-log", log_path, "--log-format", "json"])
+    expect replayed.ok to be yes
+    expect starts_with(replayed.output, "HTTP/1.1 200 OK") to be yes
+    expect files.exists(log_path) to be yes
+    set checked to MiniServe.run_command(["--access-log-check", log_path])
+    expect checked.ok to be yes
+    expect contains(checked.output, "\"valid\": 1") to be yes
+    set summary to MiniServe.run_command(["--access-log-summary", log_path])
+    expect summary.ok to be yes
+    expect contains(summary.output, "\"lines\": 1") to be yes
+    files.append(log_path, "bad line\n")
+    set repaired to MiniServe.run_command(["--access-log-repair", log_path])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "\"dropped\": 1") to be yes
+    set rotated to MiniServe.run_command(["--access-log-rotate", log_path, "--log-backups", "1"])
+    expect rotated.ok to be yes
+    expect contains(rotated.output, "\"rotations\": 1") to be yes
+    set state to MiniServeOps.new_server_state(0)
+    set state.requests to 3
+    expect MiniServeOps.server_state_save(state_path, state).ok to be yes
+    set state_checked to MiniServe.run_command(["--state-check", state_path])
+    expect state_checked.ok to be yes
+    expect contains(state_checked.output, "\"valid\": true") to be yes
+    set state_repaired to MiniServe.run_command(["--state-repair", state_path])
+    expect state_repaired.ok to be yes
+    set defaults to MiniServe.run_command(["--defaults"])
+    expect defaults.ok to be yes
+    expect contains(defaults.output, "\"scheduler_concurrency\": 4") to be yes
+    expect contains(defaults.output, "\"access_log\": \"\"") to be yes
+    set breaker to MiniServe.run_command(["--breaker-status"])
+    expect breaker.ok to be yes
+    expect contains(breaker.output, "\"state\": \"closed\"") to be yes
+    set missing_check to MiniServe.run_command(["--access-log-check"])
+    expect missing_check.ok to be no
+    set missing_state to MiniServe.run_command(["--state-check"])
+    expect missing_state.ok to be no
+    set missing_summary to MiniServe.run_command(["--access-log-summary"])
+    expect missing_summary.ok to be no
+    set missing_rotate to MiniServe.run_command(["--access-log-rotate"])
+    expect missing_rotate.ok to be no
+    set absent_state to MiniServe.run_command(["--state-check", root + "/uploads/slice3-absent-state.json"])
+    expect absent_state.ok to be no
+    set help to MiniServe.run_command(["--help"])
+    expect contains(help.output, "--access-log-check") to be yes
+    expect contains(help.output, "--state-repair") to be yes
+    expect contains(help.output, "--breaker-status") to be yes
+    for each target in cleanup
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
