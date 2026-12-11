@@ -1,0 +1,4 @@
+import RbAuthCrypto
+say "start"
+set h to RbAuthCrypto.rc_argon2id("password", "somesalt", 1, 8, 1, 32)
+say hex.encode(h)

@@ -1,0 +1,14 @@
+test "dryrun probe"
+    import RbAuthCli
+    set path to "/tmp/rb_auth_dry_" + to_text(time.now().nanoseconds) + ".json"
+    set init to RbAuthCli.run_command(path, ["init", "--now", "10", "--key-id", "k1", "--secret", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"], 10)
+    expect init.ok to be yes
+    set dry to RbAuthCli.run_command(path, ["--dry-run", "register", "alice", "password1", "--now", "12"], 12)
+    say "dry ok=" + to_text(dry.ok) + " changed=" + to_text(dry.changed) + " out=" + dry.output + " msg=" + dry.message
+    set info to RbAuthCli.run_command(path, ["--json", "info"], 12)
+    say "info=" + info.output
+    expect dry.ok to be yes
+    expect dry.changed to be no
+    expect contains(dry.output, "dry run") to be yes
+    expect contains(info.output, "\"users\":0") to be yes
+end

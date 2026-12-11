@@ -1,0 +1,13 @@
+import RbAuthCli
+set path to "/tmp/rb_auth_timing_" + to_text(time.now().nanoseconds) + ".json"
+say "init start"
+set init to RbAuthCli.run_command(path, ["init", "--now", "10", "--key-id", "k1", "--secret", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"], 10)
+say "init ok " + to_text(init.ok) + " msg " + init.message
+say "bad start"
+set bad to RbAuthCli.run_command(path, ["login", "ghost", "pw", "--now", "11"], 11)
+say "bad ok " + to_text(bad.ok) + " msg " + bad.message
+say "dry start"
+set dry to RbAuthCli.run_command(path, ["--dry-run", "register", "alice", "password1", "--now", "12"], 12)
+say "dry ok " + to_text(dry.ok) + " changed " + to_text(dry.changed) + " out " + dry.output + " msg " + dry.message
+set info to RbAuthCli.run_command(path, ["--json", "info"], 12)
+say "info " + info.output

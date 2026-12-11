@@ -1,0 +1,12 @@
+import RbAuthCli
+set path to "/tmp/rb_auth_probe_" + to_text(time.now().nanoseconds) + ".json"
+say "step init"
+set init to RbAuthCli.run_command(path, ["--json", "init", "--now", "1000", "--key-id", "k1", "--secret", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"], 1000)
+say "init ok " + to_text(init.ok)
+say "step register"
+set reg to RbAuthCli.run_command(path, ["--json", "register", "alice", "password1", "--now", "1001"], 1001)
+say "reg ok " + to_text(reg.ok) + " " + reg.message
+say "step login"
+set login to RbAuthCli.run_command(path, ["--json", "login", "alice", "password1", "--now", "1002", "--access-ttl", "300", "--refresh-ttl", "600"], 1002)
+say "login ok " + to_text(login.ok) + " " + login.message
+say "done"
