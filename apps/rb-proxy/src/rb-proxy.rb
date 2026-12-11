@@ -963,6 +963,9 @@ module RbProxy
         if pxpu_authority is "" then
             give back {ok: no, message: "URL has no host"}
         end
+        if contains(pxpu_authority, " ") or contains(pxpu_authority, "\t") or contains(pxpu_authority, "\n") or contains(pxpu_authority, "\r") then
+            give back {ok: no, message: "URL has an invalid host"}
+        end
         set pxpu_at to text.last_index_of(pxpu_authority, "@")
         if pxpu_at is not nothing then
             set pxpu_authority to slice_safe(pxpu_authority, pxpu_at + 1, length(pxpu_authority) - pxpu_at - 1)
@@ -3144,7 +3147,7 @@ module RbProxy
         if trim(pxsd_path) is "" then
             set pxsd_path to DEFAULT_HEALTH_PATH
         end
-        set pxsd_proxy.health_path to pxsd_path
+        set pxsd_proxy.health_path to trim(pxsd_path)
         set pxsd_method to uppercase(trim(record_text(pxsd_payload, "health_method", "GET")))
         if pxsd_method is "" then
             set pxsd_method to "GET"
@@ -3678,6 +3681,7 @@ module RbProxy
         end
         set pxjv_out.bytes to byte_length(pxjv_text)
         set pxjv_out.ok to yes
+        set pxjv_ends_newline to ends_with(pxjv_text, "\n")
         set pxjv_lines to text.split(pxjv_text, "\n")
         set pxjv_count to length(pxjv_lines)
         set pxjv_last to pxjv_count - 1
@@ -3707,6 +3711,9 @@ module RbProxy
                         set pxjv_j to pxjv_j + 1
                     end
                     if pxjv_later is yes then
+                        set pxjv_out.invalid to yes
+                        set pxjv_out.message to "invalid journal record: " + pxjv_decoded.message
+                    else if pxjv_ends_newline is yes then
                         set pxjv_out.invalid to yes
                         set pxjv_out.message to "invalid journal record: " + pxjv_decoded.message
                     else

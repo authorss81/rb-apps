@@ -1,0 +1,278 @@
+// rb-proxy Slice 3 recovery and concurrency edge-case tests.
+//
+// These deterministic tests extend the Slice 3 hardening coverage around
+// journal corruption classification, snapshot repair from a backup, hostile
+// snapshot metadata, multibyte torn journal tails, waiting-only deadline
+// expiry, client-wide cancellation ordering, and CLI recovery completeness.
+// Every temporary file lives below tests/ and is removed again.
+
+test "slice3 recovery: complete corrupt final journal record is invalid not truncated"
+    import RbProxy
+    set path to "tests/.rb_proxy_s3x_journal_classify"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbProxy.journal_append(path, {kind: "upstream", url: "http://a.test:1"}).ok to be yes
+    files.append(path, "corrupt record\n")
+    set damaged to RbProxy.journal_verify(path)
+    expect damaged.ok to be no
+    expect damaged.invalid to be yes
+    expect damaged.truncated to be no
+    expect damaged.records to be 1
+    expect contains(damaged.message, "invalid journal record") to be yes
+    set repaired to RbProxy.journal_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.records to be 1
+    expect repaired.dropped > 0 to be yes
+    set clean to RbProxy.journal_verify(path)
+    expect clean.ok to be yes
+    expect clean.invalid to be no
+    expect clean.truncated to be no
+    expect clean.records to be 1
+    files.append(path, "torn tail without newline")
+    set torn to RbProxy.journal_verify(path)
+    expect torn.ok to be yes
+    expect torn.truncated to be yes
+    expect torn.invalid to be no
+    expect RbProxy.journal_repair(path).dropped > 0 to be yes
+    files.delete(path)
+    files.delete(path + ".bak")
+end
+
+test "slice3 recovery: snapshot repair restores a backup when the primary is missing"
+    import RbProxy
+    set path to "tests/.rb_proxy_s3x_snapshot_missing_primary"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp", path + ".corrupt"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    set proxy to RbProxy.add_upstream(proxy, "http://b.test:2").proxy
+    expect RbProxy.save_snapshot(proxy, path).ok to be yes
+    expect RbProxy.save_snapshot(proxy, path).ok to be yes
+    expect files.exists(path + ".bak") to be yes
+    files.delete(path)
+    set repaired to RbProxy.snapshot_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.source to be "backup"
+    expect repaired.upstreams to be 2
+    expect files.exists(path) to be yes
+    expect RbProxy.snapshot_verify(path).ok to be yes
+    set loaded to RbProxy.load_snapshot(RbProxy.new_proxy(0), path)
+    expect loaded.ok to be yes
+    expect loaded.recovered to be no
+    expect loaded.upstreams to be 2
+    files.write(path + ".bak", "invalid backup\n")
+    files.write(path, "invalid primary\n")
+    set hopeless to RbProxy.snapshot_repair(path)
+    expect hopeless.ok to be no
+    expect hopeless.repaired to be no
+    expect contains(hopeless.message, "backup") to be yes
+    for each stale in [path, path + ".bak", path + ".corrupt"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "slice3 edge: snapshot verify reports duplicates skips bytes and clock"
+    import RbProxy
+    set path to "tests/.rb_proxy_s3x_snapshot_metadata"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".corrupt"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set payload to {
+        format: "rb-proxy-snapshot",
+        version: 1,
+        clock: 77,
+        health_path: " /ready ",
+        health_method: " post ",
+        upstreams: [
+            {id: 1, url: "http://a.test:1"},
+            {id: 2, url: "http://a.test:1/"},
+            {id: 3, url: "ftp://bad.test:1"}
+        ]
+    }
+    set body to json.stringify(payload)
+    set text to hash.sha256(body) + " " + body + "\n"
+    files.write(path, text)
+    set verified to RbProxy.snapshot_verify(path)
+    expect verified.ok to be yes
+    expect verified.upstreams to be 1
+    expect verified.duplicates to be 1
+    expect verified.skipped to be 1
+    expect verified.clock to be 77
+    expect verified.bytes to be RbProxy.byte_length(text)
+    expect length(verified.checksum) to be 64
+    expect verified.checksum to be RbProxy.slice_safe(text, 0, 64)
+    set decoded to RbProxy.snapshot_decode(text)
+    expect decoded.ok to be yes
+    expect decoded.upstreams to be 1
+    expect decoded.duplicates to be 1
+    expect decoded.skipped to be 1
+    expect decoded.proxy.clock to be 77
+    expect decoded.proxy.health_path to be "/ready"
+    expect decoded.proxy.health_method to be "POST"
+    files.write(path, "not a snapshot\n")
+    set corrupt to RbProxy.snapshot_verify(path)
+    expect corrupt.ok to be no
+    expect corrupt.upstreams to be 0
+    expect corrupt.checksum to be ""
+    expect contains(corrupt.message, "checksum") to be yes
+    files.delete(path)
+end
+
+test "slice3 recovery: journal append drops a multibyte torn tail and preserves records"
+    import RbProxy
+    set path to "tests/.rb_proxy_s3x_journal_multibyte"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbProxy.journal_append(path, {kind: "upstream", url: "http://a.test:1"}).ok to be yes
+    expect RbProxy.journal_append(path, {kind: "request", target: "/héllo"}).ok to be yes
+    files.append(path, "torn héllo ⋯")
+    set appended to RbProxy.journal_append(path, {kind: "request", target: "/next"})
+    expect appended.ok to be yes
+    expect appended.recovered to be yes
+    expect appended.dropped > 0 to be yes
+    set verified to RbProxy.journal_verify(path)
+    expect verified.ok to be yes
+    expect verified.records to be 3
+    expect verified.invalid to be no
+    expect verified.truncated to be no
+    expect verified.bytes to be verified.valid_bytes
+    set replayed to RbProxy.journal_replay(RbProxy.new_proxy(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 3
+    expect length(replayed.proxy.upstreams) to be 1
+    expect replayed.proxy.stats.requests to be 2
+    files.delete(path)
+end
+
+test "slice3 edge: expiry removes waiting tickets before capacity frees"
+    import RbProxy
+    set tuned to RbProxy.apply_config(RbProxy.new_proxy(0), {max_inflight: 1, queue_limit: 5})
+    set one to RbProxy.begin_request(tuned.proxy, "a")
+    set two to RbProxy.begin_request_with(one.proxy, "b", {deadline: 5})
+    set three to RbProxy.begin_request_with(two.proxy, "c", {priority: 5, deadline: 20})
+    set four to RbProxy.begin_request_with(three.proxy, "d", {priority: 1, deadline: 5})
+    expect four.ticket.id to be 4
+    expect four.proxy.waiting[0].id to be 3
+    expect four.proxy.waiting[1].id to be 4
+    expect four.proxy.waiting[2].id to be 2
+    set at_five to RbProxy.tick(four.proxy, 5).proxy
+    set expired to RbProxy.expire_requests(at_five)
+    expect expired.ok to be yes
+    expect expired.expired to be [4, 2]
+    expect length(expired.promoted) to be 0
+    expect length(expired.proxy.inflight) to be 1
+    expect length(expired.proxy.waiting) to be 1
+    expect expired.proxy.waiting[0].id to be 3
+    expect expired.proxy.stats.expired to be 2
+    expect expired.proxy.stats.cancelled to be 2
+    set finished to RbProxy.finish_request(expired.proxy, 1)
+    expect finished.ok to be yes
+    expect finished.promoted.id to be 3
+    set at_twenty to RbProxy.tick(finished.proxy, 15).proxy
+    set late to RbProxy.expire_requests(at_twenty)
+    expect late.ok to be yes
+    expect late.expired to be [3]
+    expect length(late.proxy.inflight) to be 0
+    expect length(late.proxy.waiting) to be 0
+    expect late.proxy.stats.expired to be 3
+    expect late.proxy.stats.cancelled to be 3
+end
+
+test "slice3 edge: cancel client preserves surviving priority order"
+    import RbProxy
+    set tuned to RbProxy.apply_config(RbProxy.new_proxy(0), {max_inflight: 1, queue_limit: 5})
+    set one to RbProxy.begin_request(tuned.proxy, "A")
+    set two to RbProxy.begin_request(one.proxy, "B")
+    expect two.ticket.id to be 2
+    set three to RbProxy.begin_request_with(two.proxy, "A", {priority: 5})
+    set four to RbProxy.begin_request_with(three.proxy, "C", {priority: 1})
+    expect four.proxy.waiting[0].id to be 3
+    expect four.proxy.waiting[1].id to be 4
+    expect four.proxy.waiting[2].id to be 2
+    set cancelled to RbProxy.cancel_client(four.proxy, "A")
+    expect cancelled.ok to be yes
+    expect cancelled.cancelled to be [1, 3]
+    expect length(cancelled.proxy.inflight) to be 1
+    expect cancelled.proxy.inflight[0].id to be 4
+    expect length(cancelled.proxy.waiting) to be 1
+    expect cancelled.proxy.waiting[0].id to be 2
+    expect cancelled.proxy.stats.cancelled to be 2
+    set finished to RbProxy.finish_request(cancelled.proxy, 4)
+    expect finished.promoted.id to be 2
+    expect length(finished.proxy.waiting) to be 0
+end
+
+test "slice3 edge: URL parser rejects whitespace in authorities"
+    import RbProxy
+    expect RbProxy.parse_url("http://bad host:80/x").ok to be no
+    expect RbProxy.parse_url("http://bad\thost/x").ok to be no
+    expect RbProxy.parse_url("http://bad\nhost/x").ok to be no
+    expect RbProxy.parse_url("http://user:p ass@host.test/x").ok to be no
+    expect RbProxy.parse_url("http://good.test:81/x").ok to be yes
+    set added to RbProxy.add_upstream(RbProxy.new_proxy(0), "http://bad host:80")
+    expect added.ok to be no
+    expect contains(added.message, "invalid host") to be yes
+end
+
+test "slice3 edge: CLI recovery aliases and malformed hardening inputs"
+    import RbProxy
+    set state_path to "tests/.rb_proxy_s3x_cli_state"
+    set journal_path to "tests/.rb_proxy_s3x_cli_journal"
+    set missing_path to "tests/.rb_proxy_s3x_cli_missing"
+    for each stale in [state_path, state_path + ".bak", state_path + ".tmp", journal_path, journal_path + ".bak", journal_path + ".tmp", missing_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set proxy to RbProxy.new_proxy(0)
+    set proxy to RbProxy.add_upstream(proxy, "http://a.test:1").proxy
+    expect RbProxy.save_snapshot(proxy, state_path).ok to be yes
+    set info to RbProxy.run_command(["--snapshot-info", state_path])
+    expect info.ok to be yes
+    set info_value to json.parse(info.output)
+    expect info_value.ok to be yes
+    expect info_value.upstreams to be 1
+    expect RbProxy.run_command(["--verify-snapshot", state_path]).output to be info.output
+    expect RbProxy.run_command(["--repair-snapshot", missing_path]).ok to be no
+    expect RbProxy.run_command(["--verify-journal", missing_path]).ok to be no
+    expect RbProxy.run_command(["--repair-journal", missing_path]).ok to be no
+    expect RbProxy.run_command(["--compact-journal", ""]).ok to be no
+    set ticked to RbProxy.run_command(["--tick", "-5"])
+    expect ticked.ok to be yes
+    expect json.parse(ticked.output).clock to be 0
+    expect RbProxy.run_command(["--recover-resilient"]).ok to be no
+    expect RbProxy.journal_append(journal_path, {kind: "upstream", url: "http://b.test:2"}).ok to be yes
+    set strict to RbProxy.run_command(["--recover", "--recover-snapshot", missing_path, "--recover-journal", journal_path])
+    expect strict.ok to be no
+    expect length(strict.output) > 0 to be yes
+    set resilient to RbProxy.run_command(["--recover-resilient", "--recover-snapshot", missing_path, "--recover-journal", journal_path])
+    expect resilient.ok to be yes
+    set resilient_value to json.parse(resilient.output)
+    expect resilient_value.ok to be yes
+    expect resilient_value.snapshot to be no
+    expect resilient_value.journal to be yes
+    expect resilient_value.degraded to be yes
+    expect resilient_value.applied to be 1
+    expect resilient_value.upstreams to be 1
+    expect length(resilient_value.warnings) to be 1
+    for each stale in [state_path, state_path + ".bak", journal_path, journal_path + ".bak"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end

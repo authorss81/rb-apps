@@ -43,3 +43,14 @@ health path/method fields to their defaults, matching snapshot decoding.
 primary rotation while saving, configuration normalization, scheduler shrinking
 under load, and malformed CLI/journal input. Durability is still bounded by
 PROXY-004 and the lack of a live listener/threads by PROXY-001/PROXY-003.
+
+A later Slice 3 recovery edge pass added no new blocked item. `journal_verify`
+now classifies a newline-terminated corrupt final record as invalid instead of
+truncated, while a torn unterminated tail remains truncated; both paths still
+repair to the valid prefix. Snapshot decoding now trims the health path exactly
+like `apply_config`, so hostile whitespace in a checksummed payload cannot leak
+into health-check URLs. `tests/rb-proxy_slice3_recovery_edge_test.rbl` covers
+that classification, missing-primary backup repair, hostile snapshot metadata,
+multibyte torn journal tails, waiting-only deadline expiry, client cancellation
+ordering, and CLI recovery aliases and failures. Durability remains bounded by
+PROXY-004, and the listener/threading gaps remain PROXY-001/PROXY-003.

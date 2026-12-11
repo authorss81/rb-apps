@@ -55,8 +55,9 @@ Slice 3 adds production hardening:
   upstream count, duplicates, and clock without mutating the proxy.
 - `snapshot_repair` promotes a valid `.bak` over a corrupt primary, preserves
   the corrupt bytes in a `.corrupt` file, and reports whether a repair ran.
-- `journal_verify` counts valid records and byte offsets and distinguishes a
-  truncated tail from mid-file corruption.
+- `journal_verify` counts valid records and byte offsets, distinguishes a
+  truncated torn tail from a complete corrupt record, and reports mid-file
+  corruption without discarding later valid records.
 - `journal_repair` keeps the valid prefix, moves the original journal to
   `.bak`, and drops corrupt or incomplete records atomically.
 - `journal_append` normalizes a valid final record that lacks a trailing newline
@@ -100,6 +101,10 @@ apps/rb-proxy/
                              scheduler priorities, deadlines, CLI introspection
   tests/rb-proxy_slice3_edge_test.rb
                              `.rb` mirror for `rb test` discovery
+  tests/rb-proxy_slice3_recovery_edge_test.rbl
+                             corrupt-record classification, missing-primary
+                             repair, hostile snapshot metadata, multibyte torn
+                             tails, waiting expiry, cancel ordering, CLI recovery
 ```
 
 ## Run
