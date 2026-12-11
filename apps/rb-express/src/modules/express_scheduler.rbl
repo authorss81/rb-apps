@@ -1,0 +1,470 @@
+module ExpressScheduler
+    constant DEFAULT_MAX_INFLIGHT to 8
+    constant DEFAULT_QUEUE_LIMIT to 64
+    constant SCHEDULER_VERSION to 1
+
+    to es_count(xec_value, xec_fallback)
+        set xec_number to xec_fallback
+        if is_number(xec_value) then
+            set xec_number to floor(xec_value)
+            if xec_number < 0 then
+                set xec_number to 0
+            end
+        end
+        give back xec_number
+    end
+
+    to es_positive(xep_value, xep_fallback)
+        set xep_number to es_count(xep_value, xep_fallback)
+        if xep_number < 1 then
+            set xep_number to xep_fallback
+        end
+        give back xep_number
+    end
+
+    to es_record_number(xern_value, xern_name, xern_fallback)
+        set xern_out to xern_fallback
+        if not is_record(xern_value) then
+            give back xern_out
+        end
+        set xern_candidate to nothing
+        if xern_name is "max_inflight" then
+            set xern_candidate to xern_value.max_inflight
+        else if xern_name is "queue_limit" then
+            set xern_candidate to xern_value.queue_limit
+        else if xern_name is "clock" then
+            set xern_candidate to xern_value.clock
+        else if xern_name is "next_ticket" then
+            set xern_candidate to xern_value.next_ticket
+        else if xern_name is "started" then
+            set xern_candidate to xern_value.started
+        else if xern_name is "priority" then
+            set xern_candidate to xern_value.priority
+        else if xern_name is "deadline" then
+            set xern_candidate to xern_value.deadline
+        else if xern_name is "admitted" then
+            set xern_candidate to xern_value.admitted
+        else if xern_name is "queued" then
+            set xern_candidate to xern_value.queued
+        else if xern_name is "queue_rejected" then
+            set xern_candidate to xern_value.queue_rejected
+        else if xern_name is "completed" then
+            set xern_candidate to xern_value.completed
+        else if xern_name is "expired" then
+            set xern_candidate to xern_value.expired
+        else if xern_name is "cancelled" then
+            set xern_candidate to xern_value.cancelled
+        end
+        if is_number(xern_candidate) then
+            set xern_out to xern_candidate
+        end
+        give back xern_out
+    end
+
+    to new_scheduler(scns_options)
+        set scns_max to DEFAULT_MAX_INFLIGHT
+        set scns_queue to DEFAULT_QUEUE_LIMIT
+        set scns_clock to 0
+        if is_record(scns_options) then
+            set scns_max to es_positive(scns_options.max_inflight, DEFAULT_MAX_INFLIGHT)
+            set scns_queue to es_count(scns_options.queue_limit, DEFAULT_QUEUE_LIMIT)
+            set scns_clock to es_count(scns_options.clock, 0)
+        end
+        give back {
+            version: SCHEDULER_VERSION,
+            max_inflight: scns_max,
+            queue_limit: scns_queue,
+            clock: scns_clock,
+            next_ticket: 1,
+            inflight: [],
+            waiting: [],
+            stats: {
+                admitted: 0,
+                queued: 0,
+                queue_rejected: 0,
+                completed: 0,
+                expired: 0,
+                cancelled: 0
+            }
+        }
+    end
+
+    to bump_stat(scbs_scheduler, scbs_name, scbs_amount)
+        set scbs_stats to scbs_scheduler.stats
+        if scbs_name is "admitted" then
+            set scbs_stats.admitted to scbs_stats.admitted + scbs_amount
+        else if scbs_name is "queued" then
+            set scbs_stats.queued to scbs_stats.queued + scbs_amount
+        else if scbs_name is "queue_rejected" then
+            set scbs_stats.queue_rejected to scbs_stats.queue_rejected + scbs_amount
+        else if scbs_name is "completed" then
+            set scbs_stats.completed to scbs_stats.completed + scbs_amount
+        else if scbs_name is "expired" then
+            set scbs_stats.expired to scbs_stats.expired + scbs_amount
+        else if scbs_name is "cancelled" then
+            set scbs_stats.cancelled to scbs_stats.cancelled + scbs_amount
+        end
+        set scbs_scheduler.stats to scbs_stats
+        give back scbs_scheduler
+    end
+
+    to promote_waiting(scpw_scheduler)
+        set scpw_promoted to []
+        set scpw_state to scpw_scheduler
+        while length(scpw_state.waiting) > 0 and length(scpw_state.inflight) < scpw_state.max_inflight
+            set scpw_ticket to scpw_state.waiting[0]
+            set scpw_ticket.state to "inflight"
+            set scpw_state.waiting to skip(scpw_state.waiting, 1)
+            set scpw_state.inflight to push(scpw_state.inflight, scpw_ticket)
+            set scpw_promoted to push(scpw_promoted, scpw_ticket)
+        end
+        give back {ok: yes, scheduler: scpw_state, promoted: scpw_promoted, message: ""}
+    end
+
+    to set_concurrency(scsc_scheduler, max_inflight, queue_limit)
+        set scsc_scheduler.max_inflight to es_positive(max_inflight, scsc_scheduler.max_inflight)
+        set scsc_scheduler.queue_limit to es_count(queue_limit, scsc_scheduler.queue_limit)
+        set scsc_promoted to promote_waiting(scsc_scheduler)
+        give back {ok: yes, scheduler: scsc_promoted.scheduler, promoted: scsc_promoted.promoted, message: ""}
+    end
+
+    to insert_waiting(sciw_list, sciw_ticket)
+        set sciw_out to []
+        set sciw_inserted to no
+        set sciw_priority to es_count(es_record_number(sciw_ticket, "priority", 0), 0)
+        if is_list(sciw_list) then
+            for each sciw_entry in sciw_list
+                if sciw_inserted is no then
+                    set sciw_entry_priority to es_count(es_record_number(sciw_entry, "priority", 0), 0)
+                    if sciw_priority > sciw_entry_priority then
+                        set sciw_out to push(sciw_out, sciw_ticket)
+                        set sciw_inserted to yes
+                    end
+                end
+                set sciw_out to push(sciw_out, sciw_entry)
+            end
+        end
+        if sciw_inserted is no then
+            set sciw_out to push(sciw_out, sciw_ticket)
+        end
+        give back sciw_out
+    end
+
+    to begin(scb_scheduler, scb_client, scb_options)
+        set scb_priority to 0
+        set scb_deadline to 0
+        set scb_label to ""
+        if is_record(scb_options) then
+            set scb_priority to es_count(scb_options.priority, 0)
+            set scb_deadline to es_count(scb_options.deadline, 0)
+            if is_text(scb_options.label) then
+                set scb_label to scb_options.label
+            end
+        end
+        set scb_id to scb_scheduler.next_ticket
+        set scb_ticket to {
+            id: scb_id,
+            client: scb_client,
+            label: scb_label,
+            state: "inflight",
+            started: scb_scheduler.clock,
+            priority: scb_priority,
+            deadline: scb_deadline
+        }
+        if length(scb_scheduler.inflight) < scb_scheduler.max_inflight then
+            set scb_scheduler.inflight to push(scb_scheduler.inflight, scb_ticket)
+            set scb_scheduler.next_ticket to scb_id + 1
+            set scb_scheduler to bump_stat(scb_scheduler, "admitted", 1)
+            give back {ok: yes, scheduler: scb_scheduler, ticket: scb_ticket, state: "inflight", message: ""}
+        end
+        if length(scb_scheduler.waiting) < scb_scheduler.queue_limit then
+            set scb_ticket.state to "waiting"
+            set scb_scheduler.waiting to insert_waiting(scb_scheduler.waiting, scb_ticket)
+            set scb_scheduler.next_ticket to scb_id + 1
+            set scb_scheduler to bump_stat(scb_scheduler, "queued", 1)
+            give back {ok: yes, scheduler: scb_scheduler, ticket: scb_ticket, state: "waiting", message: ""}
+        end
+        set scb_scheduler to bump_stat(scb_scheduler, "queue_rejected", 1)
+        give back {ok: no, scheduler: scb_scheduler, ticket: nothing, state: "rejected", message: "request queue is full"}
+    end
+
+    to begin_request(scbr_scheduler, scbr_client)
+        give back begin(scbr_scheduler, scbr_client, {})
+    end
+
+    to remove_ticket(scrt_list, scrt_id)
+        set scrt_out to []
+        if is_list(scrt_list) then
+            for each scrt_ticket in scrt_list
+                if scrt_ticket.id is not scrt_id then
+                    set scrt_out to push(scrt_out, scrt_ticket)
+                end
+            end
+        end
+        give back scrt_out
+    end
+
+    to finish(scf_scheduler, scf_id)
+        set scf_found to no
+        for each scf_ticket in scf_scheduler.inflight
+            if scf_ticket.id is scf_id then
+                set scf_found to yes
+            end
+        end
+        if scf_found is no then
+            give back {ok: no, scheduler: scf_scheduler, completed: nothing, promoted: nothing, message: "unknown inflight ticket: " + to_text(scf_id)}
+        end
+        set scf_scheduler.inflight to remove_ticket(scf_scheduler.inflight, scf_id)
+        set scf_scheduler to bump_stat(scf_scheduler, "completed", 1)
+        set scf_promote to promote_waiting(scf_scheduler)
+        set scf_scheduler to scf_promote.scheduler
+        set scf_promoted to nothing
+        if length(scf_promote.promoted) > 0 then
+            set scf_promoted to scf_promote.promoted[0]
+        end
+        give back {ok: yes, scheduler: scf_scheduler, completed: scf_id, promoted: scf_promoted, message: ""}
+    end
+
+    to cancel(scc_scheduler, scc_id)
+        set scc_inflight to length(scc_scheduler.inflight)
+        set scc_waiting to length(scc_scheduler.waiting)
+        set scc_scheduler.inflight to remove_ticket(scc_scheduler.inflight, scc_id)
+        set scc_scheduler.waiting to remove_ticket(scc_scheduler.waiting, scc_id)
+        if length(scc_scheduler.inflight) is scc_inflight and length(scc_scheduler.waiting) is scc_waiting then
+            give back {ok: no, scheduler: scc_scheduler, cancelled: nothing, promoted: [], message: "unknown ticket: " + to_text(scc_id)}
+        end
+        set scc_scheduler to bump_stat(scc_scheduler, "cancelled", 1)
+        set scc_promote to promote_waiting(scc_scheduler)
+        set scc_scheduler to scc_promote.scheduler
+        give back {ok: yes, scheduler: scc_scheduler, cancelled: scc_id, promoted: scc_promote.promoted, message: ""}
+    end
+
+    to expire(sce_scheduler)
+        set sce_inflight to []
+        set sce_waiting to []
+        set sce_expired to []
+        for each sce_ticket in sce_scheduler.inflight
+            set sce_deadline to es_count(es_record_number(sce_ticket, "deadline", 0), 0)
+            if sce_deadline > 0 and sce_deadline <= sce_scheduler.clock then
+                set sce_expired to push(sce_expired, sce_ticket.id)
+            else
+                set sce_inflight to push(sce_inflight, sce_ticket)
+            end
+        end
+        for each sce_ticket in sce_scheduler.waiting
+            set sce_deadline to es_count(es_record_number(sce_ticket, "deadline", 0), 0)
+            if sce_deadline > 0 and sce_deadline <= sce_scheduler.clock then
+                set sce_expired to push(sce_expired, sce_ticket.id)
+            else
+                set sce_waiting to push(sce_waiting, sce_ticket)
+            end
+        end
+        set sce_scheduler.inflight to sce_inflight
+        set sce_scheduler.waiting to sce_waiting
+        if length(sce_expired) > 0 then
+            set sce_scheduler to bump_stat(sce_scheduler, "expired", length(sce_expired))
+            set sce_scheduler to bump_stat(sce_scheduler, "cancelled", length(sce_expired))
+            set sce_promote to promote_waiting(sce_scheduler)
+            set sce_scheduler to sce_promote.scheduler
+            give back {ok: yes, scheduler: sce_scheduler, expired: sce_expired, promoted: sce_promote.promoted, message: ""}
+        end
+        give back {ok: yes, scheduler: sce_scheduler, expired: [], promoted: [], message: ""}
+    end
+
+    to tick(sct_scheduler, sct_seconds)
+        set sct_scheduler.clock to sct_scheduler.clock + es_count(sct_seconds, 0)
+        give back expire(sct_scheduler)
+    end
+
+    to cancel_client(sccc_scheduler, sccc_client)
+        set sccc_inflight to []
+        set sccc_waiting to []
+        set sccc_cancelled to []
+        for each sccc_ticket in sccc_scheduler.inflight
+            if sccc_ticket.client is sccc_client then
+                set sccc_cancelled to push(sccc_cancelled, sccc_ticket.id)
+            else
+                set sccc_inflight to push(sccc_inflight, sccc_ticket)
+            end
+        end
+        for each sccc_ticket in sccc_scheduler.waiting
+            if sccc_ticket.client is sccc_client then
+                set sccc_cancelled to push(sccc_cancelled, sccc_ticket.id)
+            else
+                set sccc_waiting to push(sccc_waiting, sccc_ticket)
+            end
+        end
+        if length(sccc_cancelled) is 0 then
+            give back {ok: no, scheduler: sccc_scheduler, cancelled: [], promoted: [], message: "no tickets for client: " + to_text(sccc_client)}
+        end
+        set sccc_scheduler.inflight to sccc_inflight
+        set sccc_scheduler.waiting to sccc_waiting
+        set sccc_scheduler to bump_stat(sccc_scheduler, "cancelled", length(sccc_cancelled))
+        set sccc_promote to promote_waiting(sccc_scheduler)
+        set sccc_scheduler to sccc_promote.scheduler
+        give back {ok: yes, scheduler: sccc_scheduler, cancelled: sccc_cancelled, promoted: sccc_promote.promoted, message: ""}
+    end
+
+    to status(scs_scheduler)
+        set scs_available to scs_scheduler.max_inflight - length(scs_scheduler.inflight)
+        if scs_available < 0 then
+            set scs_available to 0
+        end
+        set scs_oldest to nothing
+        if length(scs_scheduler.waiting) > 0 then
+            set scs_oldest to scs_scheduler.waiting[0].id
+        end
+        give back {
+            max_inflight: scs_scheduler.max_inflight,
+            queue_limit: scs_scheduler.queue_limit,
+            clock: scs_scheduler.clock,
+            inflight: length(scs_scheduler.inflight),
+            waiting: length(scs_scheduler.waiting),
+            available: scs_available,
+            oldest_waiting: scs_oldest,
+            next_ticket: scs_scheduler.next_ticket,
+            admitted: scs_scheduler.stats.admitted,
+            queued: scs_scheduler.stats.queued,
+            queue_rejected: scs_scheduler.stats.queue_rejected,
+            completed: scs_scheduler.stats.completed,
+            expired: scs_scheduler.stats.expired,
+            cancelled: scs_scheduler.stats.cancelled
+        }
+    end
+
+    to snapshot(scs2_scheduler)
+        if not is_record(scs2_scheduler) then
+            give back {ok: no, value: nothing, message: "scheduler is not an object"}
+        end
+        set scs2_inflight to []
+        for each scs2_ticket in scs2_scheduler.inflight
+            set scs2_inflight to push(scs2_inflight, {
+                id: scs2_ticket.id,
+                client: scs2_ticket.client,
+                label: scs2_ticket.label,
+                state: scs2_ticket.state,
+                started: scs2_ticket.started,
+                priority: scs2_ticket.priority,
+                deadline: scs2_ticket.deadline
+            })
+        end
+        set scs2_waiting to []
+        for each scs2_ticket in scs2_scheduler.waiting
+            set scs2_waiting to push(scs2_waiting, {
+                id: scs2_ticket.id,
+                client: scs2_ticket.client,
+                label: scs2_ticket.label,
+                state: scs2_ticket.state,
+                started: scs2_ticket.started,
+                priority: scs2_ticket.priority,
+                deadline: scs2_ticket.deadline
+            })
+        end
+        give back {
+            ok: yes,
+            value: {
+                version: SCHEDULER_VERSION,
+                max_inflight: scs2_scheduler.max_inflight,
+                queue_limit: scs2_scheduler.queue_limit,
+                clock: scs2_scheduler.clock,
+                next_ticket: scs2_scheduler.next_ticket,
+                inflight: scs2_inflight,
+                waiting: scs2_waiting,
+                stats: scs2_scheduler.stats
+            },
+            message: ""
+        }
+    end
+
+    to restore(scr_value)
+        set scr_scheduler to new_scheduler({})
+        if not is_record(scr_value) then
+            give back {ok: no, scheduler: scr_scheduler, tickets: 0, message: "scheduler state is not an object"}
+        end
+        set scr_scheduler.max_inflight to es_positive(es_record_number(scr_value, "max_inflight", DEFAULT_MAX_INFLIGHT), DEFAULT_MAX_INFLIGHT)
+        set scr_scheduler.queue_limit to es_count(es_record_number(scr_value, "queue_limit", DEFAULT_QUEUE_LIMIT), DEFAULT_QUEUE_LIMIT)
+        set scr_scheduler.clock to es_count(es_record_number(scr_value, "clock", 0), 0)
+        set scr_scheduler.next_ticket to es_positive(es_record_number(scr_value, "next_ticket", 1), 1)
+        set scr_inflight to []
+        set scr_seen to []
+        if is_list(scr_value.inflight) then
+            for each scr_item in scr_value.inflight
+                set scr_ok to no
+                if is_record(scr_item) then
+                    if is_number(scr_item.id) then
+                        if scr_item.id >= 1 then
+                            set scr_ok to yes
+                        end
+                    end
+                end
+                if scr_ok is yes then
+                    if not contains(scr_seen, scr_item.id) then
+                        set scr_seen to push(scr_seen, scr_item.id)
+                        set scr_inflight to push(scr_inflight, {
+                            id: scr_item.id,
+                            client: scr_item.client,
+                            label: scr_item.label,
+                            state: "inflight",
+                            started: es_count(es_record_number(scr_item, "started", 0), 0),
+                            priority: es_count(es_record_number(scr_item, "priority", 0), 0),
+                            deadline: es_count(es_record_number(scr_item, "deadline", 0), 0)
+                        })
+                        if scr_item.id >= scr_scheduler.next_ticket then
+                            set scr_scheduler.next_ticket to scr_item.id + 1
+                        end
+                    end
+                end
+            end
+        end
+        set scr_waiting to []
+        if is_list(scr_value.waiting) then
+            for each scr_item in scr_value.waiting
+                set scr_ok to no
+                if is_record(scr_item) then
+                    if is_number(scr_item.id) then
+                        if scr_item.id >= 1 then
+                            set scr_ok to yes
+                        end
+                    end
+                end
+                if scr_ok is yes then
+                    if not contains(scr_seen, scr_item.id) then
+                        set scr_seen to push(scr_seen, scr_item.id)
+                        set scr_waiting to insert_waiting(scr_waiting, {
+                            id: scr_item.id,
+                            client: scr_item.client,
+                            label: scr_item.label,
+                            state: "waiting",
+                            started: es_count(es_record_number(scr_item, "started", 0), 0),
+                            priority: es_count(es_record_number(scr_item, "priority", 0), 0),
+                            deadline: es_count(es_record_number(scr_item, "deadline", 0), 0)
+                        })
+                        if scr_item.id >= scr_scheduler.next_ticket then
+                            set scr_scheduler.next_ticket to scr_item.id + 1
+                        end
+                    end
+                end
+            end
+        end
+        set scr_scheduler.inflight to scr_inflight
+        set scr_scheduler.waiting to scr_waiting
+        set scr_scheduler.stats to {
+            admitted: es_count(es_record_number(scr_value.stats, "admitted", 0), 0),
+            queued: es_count(es_record_number(scr_value.stats, "queued", 0), 0),
+            queue_rejected: es_count(es_record_number(scr_value.stats, "queue_rejected", 0), 0),
+            completed: es_count(es_record_number(scr_value.stats, "completed", 0), 0),
+            expired: es_count(es_record_number(scr_value.stats, "expired", 0), 0),
+            cancelled: es_count(es_record_number(scr_value.stats, "cancelled", 0), 0)
+        }
+        set scr_promote to promote_waiting(scr_scheduler)
+        set scr_scheduler to scr_promote.scheduler
+        give back {
+            ok: yes,
+            scheduler: scr_scheduler,
+            tickets: length(scr_scheduler.inflight) + length(scr_scheduler.waiting),
+            message: ""
+        }
+    end
+
+    export all
+end

@@ -2,9 +2,12 @@ import ExpressHttp
 import ExpressErrors
 import ExpressBody
 import ExpressCors
+import ExpressStore
+import ExpressScheduler
 module RbExpress
-    constant VERSION to "0.2.0"
+    constant VERSION to "0.3.0"
     constant EXPRESS_NAME to "rb-express"
+    constant STATE_VERSION to 1
 
     to version(ve_marker)
         give back VERSION
@@ -21,6 +24,11 @@ module RbExpress
         if na_settings.body_parser_kind is not nothing then
             set na_body_parser to ExpressBody.new_body_parser(na_settings.body_parser_kind, na_settings.body_parser_options)
         end
+        import ExpressScheduler
+        set na_scheduler_options to {}
+        if is_record(na_settings.scheduler) then
+            set na_scheduler_options to na_settings.scheduler
+        end
         give back {
             routes: [],
             middlewares: [],
@@ -28,6 +36,17 @@ module RbExpress
             settings: na_settings,
             cors: na_cors,
             body_parser: na_body_parser,
+            scheduler: ExpressScheduler.new_scheduler(na_scheduler_options),
+            stats: {
+                requests: 0,
+                responses: 0,
+                errors: 0,
+                not_found: 0,
+                method_not_allowed: 0,
+                body_errors: 0,
+                handled_errors: 0,
+                rejected: 0
+            },
             version: VERSION
         }
     end
@@ -161,6 +180,534 @@ module RbExpress
         end
         set eb_app_value.body_parser to ExpressBody.new_body_parser(eb_kind, eb_options)
         give back eb_app_value
+    end
+
+    to bump_app_stat(bas_app, bas_name, bas_amount)
+        if not is_record(bas_app) then
+            give back bas_app
+        end
+        set bas_stats to bas_app.stats
+        if not is_record(bas_stats) then
+            set bas_stats to {
+                requests: 0,
+                responses: 0,
+                errors: 0,
+                not_found: 0,
+                method_not_allowed: 0,
+                body_errors: 0,
+                handled_errors: 0,
+                rejected: 0
+            }
+        end
+        if bas_name is "requests" then
+            set bas_stats.requests to bas_stats.requests + bas_amount
+        else if bas_name is "responses" then
+            set bas_stats.responses to bas_stats.responses + bas_amount
+        else if bas_name is "errors" then
+            set bas_stats.errors to bas_stats.errors + bas_amount
+        else if bas_name is "not_found" then
+            set bas_stats.not_found to bas_stats.not_found + bas_amount
+        else if bas_name is "method_not_allowed" then
+            set bas_stats.method_not_allowed to bas_stats.method_not_allowed + bas_amount
+        else if bas_name is "body_errors" then
+            set bas_stats.body_errors to bas_stats.body_errors + bas_amount
+        else if bas_name is "handled_errors" then
+            set bas_stats.handled_errors to bas_stats.handled_errors + bas_amount
+        else if bas_name is "rejected" then
+            set bas_stats.rejected to bas_stats.rejected + bas_amount
+        end
+        set bas_app.stats to bas_stats
+        give back bas_app
+    end
+
+    to ensure_request_id(erid_request)
+        if not is_record(erid_request) then
+            give back erid_request
+        end
+        set erid_headers to erid_request.headers
+        if not is_list(erid_headers) then
+            set erid_headers to []
+        end
+        set erid_method to "GET"
+        if is_text(erid_request.method) then
+            if trim(erid_request.method) is not "" then
+                set erid_method to trim(erid_request.method)
+            end
+        end
+        set erid_path to "/"
+        if is_text(erid_request.path) then
+            if trim(erid_request.path) is not "" then
+                set erid_path to erid_request.path
+            end
+        end
+        set erid_id to ExpressHttp.header_get(erid_headers, "x-request-id")
+        set erid_valid to no
+        if is_text(erid_id) then
+            if trim(erid_id) is not "" then
+                set erid_id to trim(erid_id)
+                set erid_valid to yes
+            end
+        end
+        if erid_valid is no then
+            set erid_seed to erid_method + " " + erid_path + " " + to_text(length(erid_headers))
+            set erid_digest to hash.sha256(erid_seed)
+            set erid_id to "req-" + ExpressHttp.slice_safe(erid_digest, 0, 16)
+            set erid_headers to ExpressHttp.header_set(erid_headers, "X-Request-Id", erid_id)
+        end
+        set erid_request.headers to erid_headers
+        set erid_request.request_id to erid_id
+        give back erid_request
+    end
+
+    to run_app_traced(rat_app, rat_request)
+        import ExpressErrors
+        set rat_app_value to rat_app
+        if not is_record(rat_app_value) then
+            set rat_app_value to new_app(nothing)
+        end
+        set rat_request_value to ensure_request_id(rat_request)
+        set rat_app_value to bump_app_stat(rat_app_value, "requests", 1)
+        set rat_response to run_app(rat_app_value, rat_request_value)
+        set rat_status to 0
+        if is_record(rat_response) then
+            if is_number(rat_response.status) then
+                set rat_status to rat_response.status
+            end
+        end
+        if rat_status >= 500 then
+            set rat_app_value to bump_app_stat(rat_app_value, "errors", 1)
+        else if rat_status is 404 then
+            set rat_app_value to bump_app_stat(rat_app_value, "not_found", 1)
+        else if rat_status is 405 then
+            set rat_app_value to bump_app_stat(rat_app_value, "method_not_allowed", 1)
+        else if rat_status >= 400 then
+            set rat_app_value to bump_app_stat(rat_app_value, "errors", 1)
+        end
+        set rat_app_value to bump_app_stat(rat_app_value, "responses", 1)
+        give back {ok: yes, app: rat_app_value, request: rat_request_value, response: rat_response, message: ""}
+    end
+
+    to run_app_safe(ras_app, ras_request)
+        import ExpressErrors
+        set ras_app_value to ras_app
+        if not is_record(ras_app_value) then
+            set ras_app_value to new_app(nothing)
+        end
+        set ras_response to nothing
+        try
+            set ras_response to run_app(ras_app_value, ras_request)
+        catch error of Error ras_problem
+            set ras_response to ExpressErrors.error_response(ExpressErrors.internal_error(ras_problem.message), ras_request)
+        end
+        give back ras_response
+    end
+
+    to handle_raw_safe(hrss_app, hrss_raw)
+        import ExpressHttp
+        import ExpressErrors
+        set hrss_result to nothing
+        try
+            set hrss_result to handle_raw(hrss_app, hrss_raw)
+        catch error of Error hrss_problem
+            set hrss_error to ExpressErrors.http_error(400, "Malformed request: " + hrss_problem.message, "bad_request", nothing)
+            set hrss_response to ExpressErrors.error_response(hrss_error, {method: "GET", path: "/", headers: []})
+            set hrss_result to {
+                ok: no,
+                need_more: no,
+                consumed: 0,
+                request: {method: "GET", path: "/", headers: []},
+                response: hrss_response,
+                output: ExpressHttp.serialize_response(hrss_response, "GET"),
+                error: hrss_error,
+                message: hrss_error.message
+            }
+        end
+        give back hrss_result
+    end
+
+    to route_table(rtab_marker)
+        set rtab_app_value to rtab_marker
+        set rtab_out to []
+        if not is_record(rtab_app_value) then
+            give back rtab_out
+        end
+        if not is_list(rtab_app_value.routes) then
+            give back rtab_out
+        end
+        for each rtab_route in rtab_app_value.routes
+            if is_record(rtab_route) then
+                set rtab_method to ""
+                if is_text(rtab_route.method) then
+                    set rtab_method to uppercase(rtab_route.method)
+                end
+                set rtab_pattern to ""
+                if is_text(rtab_route.pattern) then
+                    set rtab_pattern to rtab_route.pattern
+                end
+                set rtab_out to push(rtab_out, {method: rtab_method, pattern: rtab_pattern})
+            end
+        end
+        give back rtab_out
+    end
+
+    to routes_text(rtxt_marker)
+        set rtxt_lines to ["METHOD  PATTERN"]
+        set rtxt_routes to route_table(rtxt_marker)
+        for each rtxt_route in rtxt_routes
+            set rtxt_lines to push(rtxt_lines, rtxt_route.method + "  " + rtxt_route.pattern)
+        end
+        give back join(rtxt_lines, "\n")
+    end
+
+    to app_state(ast_app)
+        import ExpressScheduler
+        set ast_app_value to ast_app
+        set ast_stats to {}
+        set ast_settings to {}
+        set ast_routes to []
+        set ast_scheduler to nothing
+        if is_record(ast_app_value) then
+            if is_record(ast_app_value.stats) then
+                set ast_stats to ast_app_value.stats
+            end
+            if is_record(ast_app_value.settings) then
+                set ast_settings to ast_app_value.settings
+            end
+            set ast_routes to route_table(ast_app_value)
+            if is_record(ast_app_value.scheduler) then
+                set ast_snapshot to ExpressScheduler.snapshot(ast_app_value.scheduler)
+                if ast_snapshot.ok is yes then
+                    set ast_scheduler to ast_snapshot.value
+                end
+            end
+        end
+        give back {
+            format: "rb-express-app-state",
+            version: STATE_VERSION,
+            server_version: VERSION,
+            settings: ast_settings,
+            routes: ast_routes,
+            scheduler: ast_scheduler,
+            stats: ast_stats
+        }
+    end
+
+    to app_state_stat(asst_state, asst_name)
+        if not is_record(asst_state) then
+            give back 0
+        end
+        set asst_stats to asst_state.stats
+        if not is_record(asst_stats) then
+            give back 0
+        end
+        set asst_value to 0
+        if asst_name is "requests" then
+            set asst_value to asst_stats.requests
+        else if asst_name is "responses" then
+            set asst_value to asst_stats.responses
+        else if asst_name is "errors" then
+            set asst_value to asst_stats.errors
+        else if asst_name is "not_found" then
+            set asst_value to asst_stats.not_found
+        else if asst_name is "method_not_allowed" then
+            set asst_value to asst_stats.method_not_allowed
+        else if asst_name is "body_errors" then
+            set asst_value to asst_stats.body_errors
+        else if asst_name is "handled_errors" then
+            set asst_value to asst_stats.handled_errors
+        else if asst_name is "rejected" then
+            set asst_value to asst_stats.rejected
+        end
+        if is_number(asst_value) then
+            give back asst_value
+        end
+        give back 0
+    end
+
+    to set_app_state_stat(sass_state, sass_name, sass_value)
+        if not is_record(sass_state) then
+            give back sass_state
+        end
+        set sass_stats to sass_state.stats
+        if not is_record(sass_stats) then
+            set sass_stats to {requests: 0, responses: 0, errors: 0, not_found: 0, method_not_allowed: 0, body_errors: 0, handled_errors: 0, rejected: 0}
+        end
+        if sass_name is "requests" then
+            set sass_stats.requests to sass_value
+        else if sass_name is "responses" then
+            set sass_stats.responses to sass_value
+        else if sass_name is "errors" then
+            set sass_stats.errors to sass_value
+        else if sass_name is "not_found" then
+            set sass_stats.not_found to sass_value
+        else if sass_name is "method_not_allowed" then
+            set sass_stats.method_not_allowed to sass_value
+        else if sass_name is "body_errors" then
+            set sass_stats.body_errors to sass_value
+        else if sass_name is "handled_errors" then
+            set sass_stats.handled_errors to sass_value
+        else if sass_name is "rejected" then
+            set sass_stats.rejected to sass_value
+        end
+        set sass_state.stats to sass_stats
+        give back sass_state
+    end
+
+    to apply_app_state(apl_app, apl_state)
+        import ExpressScheduler
+        set apl_app_value to apl_app
+        if not is_record(apl_app_value) then
+            set apl_app_value to new_app(nothing)
+        end
+        set apl_warnings to []
+        if not is_record(apl_state) then
+            give back {ok: no, app: apl_app_value, warnings: ["state is not an object"], message: "state is not an object"}
+        end
+        if is_record(apl_state.stats) then
+            set apl_base to apl_app_value.stats
+            if not is_record(apl_base) then
+                set apl_base to {requests: 0, responses: 0, errors: 0, not_found: 0, method_not_allowed: 0, body_errors: 0, handled_errors: 0, rejected: 0}
+            end
+            set apl_stats to apl_base
+            for each apl_name in ["requests", "responses", "errors", "not_found", "method_not_allowed", "body_errors", "handled_errors", "rejected"]
+                set apl_value to app_state_stat({stats: apl_state.stats}, apl_name)
+                if apl_value >= 0 then
+                    set apl_holder to set_app_state_stat({stats: apl_stats}, apl_name, floor(apl_value))
+                    set apl_stats to apl_holder.stats
+                end
+            end
+            set apl_app_value.stats to apl_stats
+        end
+        if is_record(apl_state.scheduler) then
+            set apl_scheduler to ExpressScheduler.restore(apl_state.scheduler)
+            if apl_scheduler.ok is yes then
+                set apl_app_value.scheduler to apl_scheduler.scheduler
+            else
+                set apl_warnings to push(apl_warnings, apl_scheduler.message)
+            end
+        end
+        if is_list(apl_state.routes) then
+            set apl_current to route_table(apl_app_value)
+            if length(apl_current) is not length(apl_state.routes) then
+                set apl_warnings to push(apl_warnings, "saved route table differs from the in-memory route table")
+            end
+        end
+        give back {ok: yes, app: apl_app_value, warnings: apl_warnings, message: ""}
+    end
+
+    to save_app_state(svap_app, svap_path)
+        set svap_state to app_state(svap_app)
+        give back ExpressStore.save_snapshot(svap_path, svap_state)
+    end
+
+    to load_app_state(ldap_app, ldap_path)
+        set ldap_loaded to ExpressStore.load_snapshot(ldap_path)
+        if ldap_loaded.ok is no then
+            give back {ok: no, app: ldap_app, recovered: no, warnings: [], message: ldap_loaded.message}
+        end
+        set ldap_applied to apply_app_state(ldap_app, ldap_loaded.value)
+        give back {
+            ok: ldap_applied.ok,
+            app: ldap_applied.app,
+            recovered: ldap_loaded.recovered,
+            warnings: ldap_applied.warnings,
+            message: ldap_applied.message
+        }
+    end
+
+    to app_state_reducer(asr_state, asr_event)
+        set asr_out to asr_state
+        if not is_record(asr_out) then
+            give back asr_out
+        end
+        if not is_record(asr_event) then
+            give back asr_out
+        end
+        set asr_kind to ""
+        if is_text(asr_event.kind) then
+            set asr_kind to lowercase(asr_event.kind)
+        end
+        if asr_kind is "request" then
+            set asr_status to 0
+            if is_number(asr_event.status) then
+                set asr_status to asr_event.status
+            end
+            set asr_out to set_app_state_stat(asr_out, "requests", app_state_stat(asr_out, "requests") + 1)
+            set asr_out to set_app_state_stat(asr_out, "responses", app_state_stat(asr_out, "responses") + 1)
+            if asr_status >= 500 then
+                set asr_out to set_app_state_stat(asr_out, "errors", app_state_stat(asr_out, "errors") + 1)
+            else if asr_status is 404 then
+                set asr_out to set_app_state_stat(asr_out, "not_found", app_state_stat(asr_out, "not_found") + 1)
+            else if asr_status is 405 then
+                set asr_out to set_app_state_stat(asr_out, "method_not_allowed", app_state_stat(asr_out, "method_not_allowed") + 1)
+            end
+        else if asr_kind is "stat" then
+            set asr_name to ""
+            if is_text(asr_event.name) then
+                set asr_name to lowercase(trim(asr_event.name))
+            end
+            set asr_amount to 0
+            if is_number(asr_event.amount) then
+                set asr_amount to floor(asr_event.amount)
+            end
+            if asr_amount > 0 then
+                set asr_out to set_app_state_stat(asr_out, asr_name, app_state_stat(asr_out, asr_name) + asr_amount)
+            end
+        else if asr_kind is "scheduler" then
+            if is_record(asr_event.scheduler) then
+                set asr_out.scheduler to asr_event.scheduler
+            end
+        end
+        give back asr_out
+    end
+
+    to recover_app_state(rcv_app, rcv_snapshot, rcv_journal)
+        set rcv_state to app_state(rcv_app)
+        set rcv_recovered to ExpressStore.recover_state(rcv_snapshot, rcv_journal, rcv_state, app_state_reducer)
+        if rcv_recovered.ok is no then
+            give back {
+                ok: no,
+                app: rcv_app,
+                snapshot: no,
+                journal: no,
+                degraded: yes,
+                applied: 0,
+                skipped: 0,
+                warnings: rcv_recovered.warnings,
+                message: rcv_recovered.message
+            }
+        end
+        set rcv_applied to apply_app_state(rcv_app, rcv_recovered.state)
+        set rcv_warnings to rcv_recovered.warnings
+        for each rcv_warning in rcv_applied.warnings
+            set rcv_warnings to push(rcv_warnings, rcv_warning)
+        end
+        give back {
+            ok: yes,
+            app: rcv_applied.app,
+            snapshot: rcv_recovered.snapshot,
+            journal: rcv_recovered.journal,
+            degraded: rcv_recovered.degraded,
+            applied: rcv_recovered.applied,
+            skipped: rcv_recovered.skipped,
+            warnings: rcv_warnings,
+            message: ""
+        }
+    end
+
+    to request_event(rqev_request, rqev_response)
+        set rqev_status to 0
+        if is_record(rqev_response) then
+            if is_number(rqev_response.status) then
+                set rqev_status to rqev_response.status
+            end
+        end
+        set rqev_method to "GET"
+        set rqev_path to "/"
+        set rqev_id to ""
+        if is_record(rqev_request) then
+            if is_text(rqev_request.method) then
+                set rqev_method to rqev_request.method
+            end
+            if is_text(rqev_request.path) then
+                set rqev_path to rqev_request.path
+            end
+            if is_text(rqev_request.request_id) then
+                set rqev_id to rqev_request.request_id
+            end
+        end
+        give back {kind: "request", method: rqev_method, path: rqev_path, status: rqev_status, request_id: rqev_id}
+    end
+
+    to journal_request(jrq_path, jrq_request, jrq_response)
+        give back ExpressStore.journal_append(jrq_path, request_event(jrq_request, jrq_response))
+    end
+
+    to parse_config_text(pct_text)
+        set pct_clean to trim(pct_text)
+        if pct_clean is "" then
+            give back {ok: no, value: nothing, message: "configuration is empty"}
+        end
+        set pct_value to nothing
+        try
+            if starts_with(pct_clean, "{") or starts_with(pct_clean, "[") then
+                set pct_value to json.parse(pct_clean)
+            else
+                set pct_value to toml.parse(pct_clean)
+            end
+        catch error of Error pct_problem
+            give back {ok: no, value: nothing, message: "cannot parse configuration: " + pct_problem.message}
+        end
+        give back {ok: yes, value: pct_value, message: ""}
+    end
+
+    to check_config(chk_config)
+        set chk_errors to []
+        set chk_warnings to []
+        if not is_record(chk_config) then
+            give back {ok: no, errors: ["configuration must be an object"], warnings: [], config: chk_config, message: "configuration must be an object"}
+        end
+        if is_text(chk_config.body_parser_kind) then
+            set chk_kind to lowercase(trim(chk_config.body_parser_kind))
+            if not contains(["auto", "json", "urlencoded", "text", "raw"], chk_kind) then
+                set chk_errors to push(chk_errors, "unknown body_parser_kind: " + chk_config.body_parser_kind)
+            end
+        end
+        if chk_config.body_parser_options is not nothing then
+            if not is_record(chk_config.body_parser_options) then
+                set chk_errors to push(chk_errors, "body_parser_options must be an object")
+            end
+        end
+        if chk_config.cors is not nothing then
+            if not is_record(chk_config.cors) then
+                set chk_errors to push(chk_errors, "cors must be an object")
+            end
+        end
+        if chk_config.scheduler is not nothing then
+            if not is_record(chk_config.scheduler) then
+                set chk_errors to push(chk_errors, "scheduler must be an object")
+            end
+        end
+        if is_record(chk_config.scheduler) then
+            if is_number(chk_config.scheduler.max_inflight) then
+                if chk_config.scheduler.max_inflight < 1 then
+                    set chk_warnings to push(chk_warnings, "scheduler.max_inflight is below 1 and will use the default")
+                end
+            end
+            if is_number(chk_config.scheduler.queue_limit) then
+                if chk_config.scheduler.queue_limit < 0 then
+                    set chk_warnings to push(chk_warnings, "scheduler.queue_limit is negative and will use zero")
+                end
+            end
+        end
+        if is_record(chk_config.body_parser_options) then
+            if is_number(chk_config.body_parser_options.limit) then
+                if chk_config.body_parser_options.limit <= 0 then
+                    set chk_errors to push(chk_errors, "body_parser_options.limit must be positive")
+                end
+            end
+        end
+        set chk_ok to length(chk_errors) is 0
+        set chk_message to ""
+        if chk_ok is no then
+            set chk_message to chk_errors[0]
+        end
+        give back {ok: chk_ok, errors: chk_errors, warnings: chk_warnings, config: chk_config, message: chk_message}
+    end
+
+    to app_from_config(afc_config)
+        set afc_checked to check_config(afc_config)
+        if afc_checked.ok is no then
+            give back {ok: no, app: nothing, warnings: afc_checked.warnings, message: afc_checked.message}
+        end
+        set afc_app to new_app(afc_config)
+        if is_text(afc_config.body_parser_kind) then
+            set afc_app to enable_body_parser(afc_app, afc_config.body_parser_kind, afc_config.body_parser_options)
+        end
+        if is_record(afc_config.cors) then
+            set afc_app to enable_cors(afc_app, afc_config.cors)
+        end
+        give back {ok: yes, app: afc_app, warnings: afc_checked.warnings, message: ""}
     end
 
     to pattern_segments(ps_pattern)
@@ -771,12 +1318,31 @@ module RbExpress
             "",
             "Usage:",
             "  rb run src/rb-express.rb --request FILE",
+            "  rb run src/rb-express.rb --request -",
             "  rb run src/rb-express.rb --serve",
+            "  rb run src/rb-express.rb --check-config FILE",
+            "  rb run src/rb-express.rb --recover --state FILE --journal FILE",
             "  rb run src/rb-express.rb --help",
             "",
             "Options:",
             "  --request FILE   replay one raw HTTP request through the demo app",
+            "  --journal FILE   append a checksummed request record during replay",
+            "  --save-state FILE save the demo application state after replay",
             "  --serve          read pipelined HTTP requests from standard input",
+            "  --routes         print the demo application route table",
+            "  --check-config FILE validate a JSON or TOML application configuration",
+            "  --verify-state FILE validate a checksummed state snapshot",
+            "  --repair-state FILE promote a valid backup over a corrupt snapshot",
+            "  --verify-journal FILE validate journal records and byte offsets",
+            "  --repair-journal FILE drop a corrupt or truncated journal tail",
+            "  --compact-journal FILE replace a journal with a replayable checkpoint",
+            "  --load-state FILE restore application statistics and scheduler state",
+            "  --save-state FILE save application statistics and scheduler state",
+            "  --recover        combine a snapshot and journal into recovered state",
+            "  --scheduler      print a deterministic scheduler status object",
+            "  --max-inflight N set the scheduler admission limit",
+            "  --queue-limit N  set the scheduler waiting queue limit",
+            "  --version        print the framework name and version",
             "  --help           show this help",
             "",
             "The demo app exposes GET /, GET /health, GET /hello/:name,",
@@ -797,8 +1363,38 @@ module RbExpress
         give back {ok: yes, text: rft_text, message: ""}
     end
 
+    to command_text(cmdt_arguments, cmdt_index, cmdt_option)
+        if cmdt_index + 1 >= length(cmdt_arguments) then
+            give back {ok: no, value: "", message: cmdt_option + " needs a value"}
+        end
+        set cmdt_value to cmdt_arguments[cmdt_index + 1]
+        if not is_text(cmdt_value) then
+            give back {ok: no, value: "", message: cmdt_option + " needs a text value"}
+        end
+        give back {ok: yes, value: cmdt_value, message: ""}
+    end
+
+    to command_number(cmdn_arguments, cmdn_index, cmdn_option)
+        set cmdn_text to command_text(cmdn_arguments, cmdn_index, cmdn_option)
+        if cmdn_text.ok is no then
+            give back {ok: no, value: 0, message: cmdn_text.message}
+        end
+        set cmdn_number to 0
+        try
+            set cmdn_number to to_number(cmdn_text.value)
+        catch error of Error cmdn_problem
+            give back {ok: no, value: 0, message: cmdn_option + " needs a number"}
+        end
+        if not is_number(cmdn_number) then
+            give back {ok: no, value: 0, message: cmdn_option + " needs a number"}
+        end
+        give back {ok: yes, value: cmdn_number, message: ""}
+    end
+
     to run_command(rc_arguments)
         import ExpressHttp
+        import ExpressStore
+        import ExpressScheduler
         if not is_list(rc_arguments) then
             give back {ok: no, output: "", message: "arguments must be a list"}
         end
@@ -809,21 +1405,230 @@ module RbExpress
         if rc_first is "help" or rc_first is "--help" or rc_first is "-h" then
             give back {ok: yes, output: usage(0), message: ""}
         end
+        if rc_first is "version" or rc_first is "--version" or rc_first is "-v" then
+            give back {ok: yes, output: EXPRESS_NAME + " " + VERSION, message: ""}
+        end
+        if rc_first is "--routes" or rc_first is "routes" then
+            give back {ok: yes, output: routes_text(demo_app(0)), message: ""}
+        end
+        if rc_first is "--check-config" or rc_first is "check-config" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--check-config needs a file path"}
+            end
+            set rc_config_path to rc_arguments[1]
+            if files.exists(rc_config_path) is no then
+                give back {ok: no, output: "", message: "config file not found: " + rc_config_path}
+            end
+            set rc_config_read to read_file_text(rc_config_path)
+            if rc_config_read.ok is no then
+                give back {ok: no, output: "", message: "cannot read " + rc_config_path + ": " + rc_config_read.message}
+            end
+            set rc_config_parsed to parse_config_text(rc_config_read.text)
+            if rc_config_parsed.ok is no then
+                give back {ok: no, output: "", message: rc_config_parsed.message}
+            end
+            set rc_checked to check_config(rc_config_parsed.value)
+            give back {ok: rc_checked.ok, output: json.stringify(rc_checked), message: rc_checked.message}
+        end
+        if rc_first is "--verify-state" or rc_first is "verify-state" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--verify-state needs a file path"}
+            end
+            set rc_state_check to ExpressStore.snapshot_verify(rc_arguments[1])
+            give back {ok: rc_state_check.ok, output: json.stringify(rc_state_check), message: rc_state_check.message}
+        end
+        if rc_first is "--repair-state" or rc_first is "repair-state" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--repair-state needs a file path"}
+            end
+            set rc_state_repair to ExpressStore.repair_snapshot(rc_arguments[1])
+            give back {ok: rc_state_repair.ok, output: json.stringify(rc_state_repair), message: rc_state_repair.message}
+        end
+        if rc_first is "--verify-journal" or rc_first is "verify-journal" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--verify-journal needs a file path"}
+            end
+            set rc_journal_check to ExpressStore.journal_verify(rc_arguments[1])
+            give back {ok: rc_journal_check.ok, output: json.stringify(rc_journal_check), message: rc_journal_check.message}
+        end
+        if rc_first is "--repair-journal" or rc_first is "repair-journal" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--repair-journal needs a file path"}
+            end
+            set rc_journal_repair to ExpressStore.journal_repair(rc_arguments[1])
+            give back {ok: rc_journal_repair.ok, output: json.stringify(rc_journal_repair), message: rc_journal_repair.message}
+        end
+        if rc_first is "--compact-journal" or rc_first is "compact-journal" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--compact-journal needs a file path"}
+            end
+            set rc_compact_path to rc_arguments[1]
+            set rc_compact_value to {}
+            if length(rc_arguments) >= 3 then
+                set rc_compact_state to load_app_state(demo_app(0), rc_arguments[2])
+                if rc_compact_state.ok is no then
+                    give back {ok: no, output: "", message: rc_compact_state.message}
+                end
+                set rc_compact_value to app_state(rc_compact_state.app)
+            end
+            set rc_compacted to ExpressStore.journal_compact(rc_compact_path, rc_compact_value)
+            give back {ok: rc_compacted.ok, output: json.stringify(rc_compacted), message: rc_compacted.message}
+        end
+        if rc_first is "--scheduler" or rc_first is "scheduler" then
+            set rc_schedule_options to {}
+            set rc_i to 1
+            while rc_i < length(rc_arguments)
+                set rc_option to rc_arguments[rc_i]
+                if rc_option is "--max-inflight" then
+                    set rc_number to command_number(rc_arguments, rc_i, rc_option)
+                    if rc_number.ok is no then
+                        give back {ok: no, output: "", message: rc_number.message}
+                    end
+                    set rc_schedule_options.max_inflight to rc_number.value
+                    set rc_i to rc_i + 2
+                else if rc_option is "--queue-limit" then
+                    set rc_number to command_number(rc_arguments, rc_i, rc_option)
+                    if rc_number.ok is no then
+                        give back {ok: no, output: "", message: rc_number.message}
+                    end
+                    set rc_schedule_options.queue_limit to rc_number.value
+                    set rc_i to rc_i + 2
+                else
+                    give back {ok: no, output: "", message: "unknown scheduler option: " + rc_option}
+                end
+            end
+            set rc_scheduler to ExpressScheduler.new_scheduler(rc_schedule_options)
+            give back {ok: yes, output: json.stringify(ExpressScheduler.status(rc_scheduler)), message: ""}
+        end
+        if rc_first is "--recover" or rc_first is "recover" then
+            set rc_recover_snapshot to nothing
+            set rc_recover_journal to nothing
+            set rc_i to 1
+            while rc_i < length(rc_arguments)
+                set rc_option to rc_arguments[rc_i]
+                if rc_option is "--state" or rc_option is "--snapshot" then
+                    set rc_text to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text.ok is no then
+                        give back {ok: no, output: "", message: rc_text.message}
+                    end
+                    set rc_recover_snapshot to rc_text.value
+                    set rc_i to rc_i + 2
+                else if rc_option is "--journal" then
+                    set rc_text to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text.ok is no then
+                        give back {ok: no, output: "", message: rc_text.message}
+                    end
+                    set rc_recover_journal to rc_text.value
+                    set rc_i to rc_i + 2
+                else
+                    give back {ok: no, output: "", message: "unknown recovery option: " + rc_option}
+                end
+            end
+            set rc_recovered to recover_app_state(demo_app(0), rc_recover_snapshot, rc_recover_journal)
+            set rc_summary to {
+                ok: rc_recovered.ok,
+                snapshot: rc_recovered.snapshot,
+                journal: rc_recovered.journal,
+                degraded: rc_recovered.degraded,
+                applied: rc_recovered.applied,
+                skipped: rc_recovered.skipped,
+                warnings: rc_recovered.warnings,
+                stats: rc_recovered.app.stats,
+                message: rc_recovered.message
+            }
+            give back {ok: rc_recovered.ok, output: json.stringify(rc_summary), message: rc_recovered.message}
+        end
+        if rc_first is "--load-state" or rc_first is "load-state" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--load-state needs a file path"}
+            end
+            set rc_loaded to load_app_state(demo_app(0), rc_arguments[1])
+            if rc_loaded.ok is no then
+                give back {ok: no, output: "", message: rc_loaded.message}
+            end
+            give back {
+                ok: yes,
+                output: json.stringify({
+                    recovered: rc_loaded.recovered,
+                    routes: length(rc_loaded.app.routes),
+                    stats: rc_loaded.app.stats,
+                    warnings: rc_loaded.warnings
+                }),
+                message: ""
+            }
+        end
+        if rc_first is "--save-state" or rc_first is "save-state" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--save-state needs a file path"}
+            end
+            set rc_saved to save_app_state(demo_app(0), rc_arguments[1])
+            give back {ok: rc_saved.ok, output: json.stringify(rc_saved), message: rc_saved.message}
+        end
         if rc_first is "--request" or rc_first is "request" then
             if length(rc_arguments) < 2 then
                 give back {ok: no, output: "", message: "--request needs a file path."}
             end
             set rc_path to rc_arguments[1]
-            if files.exists(rc_path) is no then
-                give back {ok: no, output: "", message: "request file not found: " + rc_path}
+            set rc_text to ""
+            if rc_path is "-" then
+                set rc_stdin to read_stdin_text()
+                if rc_stdin is nothing then
+                    give back {ok: no, output: "", message: "cannot read a request from standard input"}
+                end
+                set rc_text to rc_stdin
+            else
+                if files.exists(rc_path) is no then
+                    give back {ok: no, output: "", message: "request file not found: " + rc_path}
+                end
+                set rc_read to read_file_text(rc_path)
+                if rc_read.ok is no then
+                    give back {ok: no, output: "", message: "cannot read " + rc_path + ": " + rc_read.message}
+                end
+                set rc_text to rc_read.text
             end
-            set rc_read to read_file_text(rc_path)
-            if rc_read.ok is no then
-                give back {ok: no, output: "", message: "cannot read " + rc_path + ": " + rc_read.message}
-            end
-            set rc_result to handle_raw(demo_app(0), rc_read.text)
+            set rc_app to demo_app(0)
+            set rc_result to handle_raw_safe(rc_app, rc_text)
             if rc_result.need_more is yes then
                 give back {ok: no, output: "", message: "incomplete request: " + rc_result.message}
+            end
+            set rc_journal_path to nothing
+            set rc_save_path to nothing
+            set rc_i to 2
+            while rc_i < length(rc_arguments)
+                set rc_option to rc_arguments[rc_i]
+                if rc_option is "--journal" then
+                    set rc_text_result to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text_result.ok is no then
+                        give back {ok: no, output: "", message: rc_text_result.message}
+                    end
+                    set rc_journal_path to rc_text_result.value
+                    set rc_i to rc_i + 2
+                else if rc_option is "--save-state" then
+                    set rc_text_result to command_text(rc_arguments, rc_i, rc_option)
+                    if rc_text_result.ok is no then
+                        give back {ok: no, output: "", message: rc_text_result.message}
+                    end
+                    set rc_save_path to rc_text_result.value
+                    set rc_i to rc_i + 2
+                else if rc_option is "--help" then
+                    give back {ok: yes, output: usage(0), message: ""}
+                else
+                    give back {ok: no, output: "", message: "unknown request option: " + rc_option}
+                end
+            end
+            set rc_traced to run_app_traced(rc_app, rc_result.request)
+            set rc_app to rc_traced.app
+            if rc_journal_path is not nothing then
+                set rc_journal_result to journal_request(rc_journal_path, rc_result.request, rc_result.response)
+                if rc_journal_result.ok is no then
+                    give back {ok: no, output: "", message: rc_journal_result.message}
+                end
+            end
+            if rc_save_path is not nothing then
+                set rc_after_save to save_app_state(rc_app, rc_save_path)
+                if rc_after_save.ok is no then
+                    give back {ok: no, output: "", message: rc_after_save.message}
+                end
             end
             give back {ok: yes, output: rc_result.output, message: rc_result.message}
         end

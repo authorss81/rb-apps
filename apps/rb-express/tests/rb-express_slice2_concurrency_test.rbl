@@ -1,0 +1,192 @@
+test "slice2 concurrency: bounded admission queues and promotes fairly"
+    import ExpressScheduler
+    set scheduler to ExpressScheduler.new_scheduler({max_inflight: 2, queue_limit: 2})
+    set status to ExpressScheduler.status(scheduler)
+    expect status.max_inflight to be 2
+    expect status.queue_limit to be 2
+    expect status.available to be 2
+    expect status.next_ticket to be 1
+
+    set a to ExpressScheduler.begin(scheduler, "client-a", {label: "a"})
+    expect a.ok to be yes
+    expect a.state to be "inflight"
+    expect a.ticket.id to be 1
+    set scheduler to a.scheduler
+    set b to ExpressScheduler.begin(scheduler, "client-b", {label: "b"})
+    expect b.ok to be yes
+    expect b.state to be "inflight"
+    set scheduler to b.scheduler
+    set c to ExpressScheduler.begin(scheduler, "client-c", {label: "c"})
+    expect c.ok to be yes
+    expect c.state to be "waiting"
+    set scheduler to c.scheduler
+    set d to ExpressScheduler.begin(scheduler, "client-d", {label: "d"})
+    expect d.ok to be yes
+    expect d.state to be "waiting"
+    set scheduler to d.scheduler
+    set rejected to ExpressScheduler.begin(scheduler, "client-e", {label: "e"})
+    expect rejected.ok to be no
+    expect rejected.state to be "rejected"
+    expect rejected.ticket is nothing to be yes
+    expect contains(rejected.message, "queue is full") to be yes
+    set scheduler to rejected.scheduler
+
+    set status to ExpressScheduler.status(scheduler)
+    expect status.inflight to be 2
+    expect status.waiting to be 2
+    expect status.available to be 0
+    expect status.oldest_waiting to be 3
+    expect status.admitted to be 2
+    expect status.queued to be 2
+    expect status.queue_rejected to be 1
+
+    set finished_a to ExpressScheduler.finish(scheduler, 1)
+    expect finished_a.ok to be yes
+    expect finished_a.completed to be 1
+    expect finished_a.promoted.id to be 3
+    set scheduler to finished_a.scheduler
+    expect ExpressScheduler.finish(scheduler, 99).ok to be no
+    set cancelled_b to ExpressScheduler.cancel(scheduler, 2)
+    expect cancelled_b.ok to be yes
+    expect cancelled_b.promoted.id to be 4
+    set scheduler to cancelled_b.scheduler
+    expect ExpressScheduler.cancel(scheduler, 999).ok to be no
+    set finished_c to ExpressScheduler.finish(scheduler, 3)
+    set scheduler to finished_c.scheduler
+    set finished_d to ExpressScheduler.finish(scheduler, 4)
+    set scheduler to finished_d.scheduler
+    set final to ExpressScheduler.status(scheduler)
+    expect final.inflight to be 0
+    expect final.waiting to be 0
+    expect final.completed to be 3
+    expect final.cancelled to be 1
+    expect final.next_ticket to be 6
+end
+
+test "slice2 concurrency: priority ordering and deadline expiry"
+    import ExpressScheduler
+    set scheduler to ExpressScheduler.new_scheduler({max_inflight: 1, queue_limit: 4})
+    set base to ExpressScheduler.begin(scheduler, "base", {deadline: 5})
+    expect base.ticket.id to be 1
+    set scheduler to base.scheduler
+    set low to ExpressScheduler.begin(scheduler, "low", {priority: 0, deadline: 20})
+    set scheduler to low.scheduler
+    set high to ExpressScheduler.begin(scheduler, "high", {priority: 9, deadline: 10})
+    set scheduler to high.scheduler
+    set mid to ExpressScheduler.begin(scheduler, "mid", {priority: 9, deadline: 30})
+    set scheduler to mid.scheduler
+    expect scheduler.waiting[0].id to be 3
+    expect scheduler.waiting[1].id to be 4
+    expect scheduler.waiting[2].id to be 2
+
+    set expired to ExpressScheduler.tick(scheduler, 5)
+    expect expired.ok to be yes
+    expect length(expired.expired) to be 1
+    expect expired.expired[0] to be 1
+    expect expired.promoted[0].id to be 3
+    set scheduler to expired.scheduler
+    expect ExpressScheduler.status(scheduler).clock to be 5
+    set expired_again to ExpressScheduler.tick(scheduler, 5)
+    expect length(expired_again.expired) to be 1
+    expect expired_again.expired[0] to be 3
+    expect expired_again.promoted[0].id to be 4
+    set scheduler to expired_again.scheduler
+    set status to ExpressScheduler.status(scheduler)
+    expect status.clock to be 10
+    expect status.expired to be 2
+    expect status.cancelled to be 2
+    expect status.inflight to be 1
+    expect status.waiting to be 2
+end
+
+test "slice2 concurrency: client cancellation and scheduler restoration"
+    import ExpressScheduler
+    import ExpressStore
+    set scheduler to ExpressScheduler.new_scheduler({max_inflight: 2, queue_limit: 4})
+    for each client in ["alpha", "alpha", "beta"]
+        set started to ExpressScheduler.begin(scheduler, client, {})
+        set scheduler to started.scheduler
+    end
+    set cancelled to ExpressScheduler.cancel_client(scheduler, "alpha")
+    expect cancelled.ok to be yes
+    expect length(cancelled.cancelled) to be 2
+    expect cancelled.cancelled[0] to be 1
+    expect cancelled.cancelled[1] to be 2
+    expect length(cancelled.promoted) to be 1
+    expect cancelled.promoted[0].id to be 3
+    set scheduler to cancelled.scheduler
+    set missing to ExpressScheduler.cancel_client(scheduler, "nobody")
+    expect missing.ok to be no
+    expect contains(missing.message, "no tickets") to be yes
+
+    set snapshot to ExpressScheduler.snapshot(scheduler)
+    expect snapshot.ok to be yes
+    set encoded to ExpressStore.snapshot_encode({scheduler: snapshot.value})
+    expect encoded.ok to be yes
+    set decoded to ExpressStore.snapshot_decode(encoded.text)
+    expect decoded.ok to be yes
+    set restored to ExpressScheduler.restore(decoded.value.scheduler)
+    expect restored.ok to be yes
+    expect restored.tickets to be 1
+    expect restored.scheduler.inflight[0].id to be 3
+    expect restored.scheduler.next_ticket to be 4
+    expect restored.scheduler.stats.cancelled to be 2
+
+    set hostile to ExpressScheduler.restore({
+        max_inflight: 0,
+        queue_limit: -5,
+        clock: -10,
+        next_ticket: -1,
+        inflight: [
+            {id: 7, client: "a", priority: -2, deadline: -1, started: -5},
+            {id: 7, client: "duplicate"},
+            {id: "bad"},
+            "nope"
+        ],
+        waiting: [
+            {id: 2, client: "b", priority: "high"},
+            {id: 7, client: "duplicate"}
+        ],
+        stats: {admitted: -1, queued: 2, completed: "many"}
+    })
+    expect hostile.ok to be yes
+    expect hostile.scheduler.max_inflight to be 8
+    expect hostile.scheduler.queue_limit to be 0
+    expect hostile.scheduler.clock to be 0
+    expect hostile.scheduler.next_ticket to be 8
+    expect length(hostile.scheduler.inflight) to be 1
+    expect length(hostile.scheduler.waiting) to be 1
+    expect hostile.scheduler.inflight[0].id to be 7
+    expect hostile.scheduler.waiting[0].id to be 2
+    expect hostile.scheduler.inflight[0].priority to be 0
+    expect hostile.scheduler.waiting[0].priority to be 0
+    expect hostile.scheduler.stats.admitted to be 0
+    expect hostile.scheduler.stats.queued to be 2
+    expect hostile.scheduler.stats.completed to be 0
+end
+
+test "slice2 concurrency: resizing promotes waiting work without losing tickets"
+    import ExpressScheduler
+    set scheduler to ExpressScheduler.new_scheduler({max_inflight: 1, queue_limit: 5})
+    for each client in ["one", "two", "three", "four"]
+        set started to ExpressScheduler.begin(scheduler, client, {})
+        set scheduler to started.scheduler
+    end
+    expect ExpressScheduler.status(scheduler).waiting to be 3
+    set grown to ExpressScheduler.set_concurrency(scheduler, 3, 5)
+    expect grown.ok to be yes
+    expect length(grown.promoted) to be 2
+    expect ExpressScheduler.status(grown.scheduler).inflight to be 3
+    expect ExpressScheduler.status(grown.scheduler).waiting to be 1
+    set shrunk to ExpressScheduler.set_concurrency(grown.scheduler, 1, 0)
+    expect shrunk.ok to be yes
+    expect shrunk.scheduler.max_inflight to be 1
+    expect shrunk.scheduler.queue_limit to be 0
+    expect ExpressScheduler.status(shrunk.scheduler).inflight to be 3
+    set rejected to ExpressScheduler.begin(shrunk.scheduler, "five", {})
+    expect rejected.ok to be no
+    set defaults to ExpressScheduler.new_scheduler({max_inflight: 0, queue_limit: -1})
+    expect defaults.max_inflight to be 8
+    expect defaults.queue_limit to be 0
+    expect ExpressScheduler.restore("nope").ok to be no
+end

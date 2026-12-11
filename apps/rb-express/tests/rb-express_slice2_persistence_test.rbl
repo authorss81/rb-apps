@@ -1,0 +1,222 @@
+test "slice2 persistence: snapshot round trips and rejects corruption"
+    import ExpressStore
+    set encoded to ExpressStore.snapshot_encode({name: "rb-express", count: 3, tags: ["a", "b"]})
+    expect encoded.ok to be yes
+    expect length(encoded.checksum) to be 64
+    expect ends_with(encoded.text, "\n") to be yes
+    set decoded to ExpressStore.snapshot_decode(encoded.text)
+    expect decoded.ok to be yes
+    expect decoded.value.name to be "rb-express"
+    expect decoded.value.count to be 3
+    expect decoded.value.tags[1] to be "b"
+    expect decoded.checksum to be encoded.checksum
+
+    expect ExpressStore.snapshot_encode("nope").ok to be no
+    expect ExpressStore.snapshot_decode("").ok to be no
+    expect contains(ExpressStore.snapshot_decode("not-a-snapshot").message, "checksum") to be yes
+    set separated to text.index_of(encoded.text, " ")
+    set body to text.slice(encoded.text, separated + 1, length(encoded.text) - separated - 2)
+    set tampered to "0000000000000000000000000000000000000000000000000000000000000000 " + body
+    set mismatch to ExpressStore.snapshot_decode(tampered)
+    expect mismatch.ok to be no
+    expect contains(mismatch.message, "mismatch") to be yes
+    set wrong_format_body to json.stringify({format: "other", version: 1, payload: {}})
+    set wrong_format to ExpressStore.snapshot_decode(hash.sha256(wrong_format_body) + " " + wrong_format_body)
+    expect wrong_format.ok to be no
+    expect contains(wrong_format.message, "format") to be yes
+    set wrong_version_body to json.stringify({format: "rb-express-state", version: 99, payload: {}})
+    set wrong_version to ExpressStore.snapshot_decode(hash.sha256(wrong_version_body) + " " + wrong_version_body)
+    expect wrong_version.ok to be no
+    expect contains(wrong_version.message, "version") to be yes
+    set no_payload_body to json.stringify({format: "rb-express-state", version: 1, payload: "nope"})
+    set no_payload to ExpressStore.snapshot_decode(hash.sha256(no_payload_body) + " " + no_payload_body)
+    expect no_payload.ok to be no
+end
+
+test "slice2 persistence: atomic save rotates backup and repairs corrupt primary"
+    import ExpressStore
+    set path to "tests/.rb_express_state.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+    if files.exists(path + ".corrupt") then
+        files.delete(path + ".corrupt")
+    end
+    set first to ExpressStore.save_snapshot(path, {generation: 1, items: ["a"]})
+    expect first.ok to be yes
+    expect first.bytes > 0 to be yes
+    set second to ExpressStore.save_snapshot(path, {generation: 2, items: ["a", "b"]})
+    expect second.ok to be yes
+    set loaded to ExpressStore.load_snapshot(path)
+    expect loaded.ok to be yes
+    expect loaded.value.generation to be 2
+    expect loaded.recovered to be no
+    expect ExpressStore.snapshot_verify(path).keys to be 2
+
+    set backup_path to path + ".bak"
+    expect files.exists(backup_path) to be yes
+    set backup_loaded to ExpressStore.load_snapshot(backup_path)
+    expect backup_loaded.ok to be yes
+    expect backup_loaded.value.generation to be 1
+
+    files.write(path, "broken state payload\n")
+    set recovered to ExpressStore.load_snapshot(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.value.generation to be 1
+    set primary_check to ExpressStore.snapshot_verify(path)
+    expect primary_check.ok to be no
+    set repaired to ExpressStore.repair_snapshot(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.source to be "backup"
+    expect files.exists(path + ".corrupt") to be yes
+    expect ExpressStore.snapshot_verify(path).ok to be yes
+    expect ExpressStore.repair_snapshot(path).repaired to be no
+    expect ExpressStore.load_snapshot("tests/.rb_express_missing_state.json").ok to be no
+    expect ExpressStore.snapshot_verify("").ok to be no
+    files.delete(path)
+    files.delete(backup_path)
+    files.delete(path + ".corrupt")
+end
+
+test "slice2 persistence: journal appends replays verifies and repairs"
+    import ExpressStore
+    set path to "tests/.rb_express_journal.log"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+    set first to ExpressStore.journal_append(path, {kind: "request", status: 200})
+    expect first.ok to be yes
+    expect first.recovered to be no
+    set second to ExpressStore.journal_append(path, {kind: "request", status: 404})
+    expect second.ok to be yes
+    set verified to ExpressStore.journal_verify(path)
+    expect verified.ok to be yes
+    expect verified.records to be 2
+    expect verified.invalid to be no
+    expect verified.truncated to be no
+    expect verified.valid_bytes to be verified.bytes
+
+    set replayed to ExpressStore.journal_replay(path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 2
+    expect replayed.events[0].status to be 200
+    expect replayed.events[1].status to be 404
+
+    set before to files.read(path)
+    files.write(path, before + "ff deadbeef\n" + ExpressStore.journal_encode({kind: "request", status: 500}))
+    set invalid to ExpressStore.journal_verify(path)
+    expect invalid.ok to be no
+    expect invalid.invalid to be yes
+    set repaired to ExpressStore.journal_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.records to be 2
+    expect repaired.dropped > 0 to be yes
+    expect files.exists(path + ".bak") to be yes
+    expect ExpressStore.journal_verify(path).ok to be yes
+    expect ExpressStore.journal_replay(path).applied to be 2
+
+    set torn to files.read(path) + "7f {\"kind\":\"torn\""
+    files.write(path, torn)
+    set append_recovered to ExpressStore.journal_append(path, {kind: "request", status: 201})
+    expect append_recovered.ok to be yes
+    expect append_recovered.recovered to be yes
+    expect append_recovered.dropped > 0 to be yes
+    set after_torn to ExpressStore.journal_replay(path)
+    expect after_torn.ok to be yes
+    expect after_torn.applied to be 3
+    expect after_torn.events[2].status to be 201
+
+    set valid_but_unterminated to text.join([ExpressStore.journal_encode({kind: "stat", name: "requests", amount: 1})], "")
+    set trimmed to text.trim(valid_but_unterminated)
+    files.write(path, files.read(path) + trimmed)
+    set normalized to ExpressStore.journal_append(path, {kind: "request", status: 202})
+    expect normalized.ok to be yes
+    expect normalized.recovered to be no
+    expect ExpressStore.journal_replay(path).applied to be 5
+
+    files.delete(path)
+    if files.exists(path + ".bak") then
+        files.delete(path + ".bak")
+    end
+end
+
+test "slice2 persistence: journal compaction and resilient recovery"
+    import ExpressStore
+    set state_path to "tests/.rb_express_recover_state.json"
+    set journal_path to "tests/.rb_express_recover_journal.log"
+    set missing_path to "tests/.rb_express_recover_missing.log"
+    for each cleanup in [state_path, state_path + ".bak", state_path + ".corrupt", journal_path, journal_path + ".bak", missing_path]
+        if files.exists(cleanup) then
+            files.delete(cleanup)
+        end
+    end
+    set base to {requests: 2, errors: 0, tags: ["base"]}
+    set saved to ExpressStore.save_snapshot(state_path, base)
+    expect saved.ok to be yes
+    set compacted to ExpressStore.journal_compact(journal_path, {requests: 5, errors: 1, tags: ["checkpoint"]})
+    expect compacted.ok to be yes
+    expect compacted.records to be 1
+    expect ExpressStore.journal_append(journal_path, {kind: "request", status: 200}).ok to be yes
+    expect ExpressStore.journal_append(journal_path, {kind: "request", status: 500}).ok to be yes
+
+    set reducer to to(rc_state, rc_event)
+        set rc_next to rc_state
+        set rc_status to 0
+        if is_number(rc_event.status) then
+            set rc_status to rc_event.status
+        end
+        set rc_next.requests to rc_next.requests + 1
+        if rc_status >= 500 then
+            set rc_next.errors to rc_next.errors + 1
+        end
+        give back rc_next
+    end
+    set events to ExpressStore.journal_read_events(journal_path)
+    expect events.ok to be yes
+    expect events.events[0].kind to be "checkpoint"
+    set applied to ExpressStore.apply_events(events.events, base, reducer)
+    expect applied.ok to be yes
+    expect applied.state.requests to be 7
+    expect applied.state.errors to be 2
+    expect applied.state.tags[0] to be "checkpoint"
+
+    set recovered to ExpressStore.recover_state(state_path, journal_path, base, reducer)
+    expect recovered.ok to be yes
+    expect recovered.snapshot to be yes
+    expect recovered.journal to be yes
+    expect recovered.degraded to be no
+    expect recovered.applied to be 3
+    expect recovered.state.requests to be 7
+    set journal_only to ExpressStore.recover_state(missing_path, journal_path, base, reducer)
+    expect journal_only.ok to be yes
+    expect journal_only.snapshot to be no
+    expect journal_only.degraded to be yes
+    expect journal_only.state.requests to be 7
+    set none to ExpressStore.recover_state(missing_path, missing_path, base, reducer)
+    expect none.ok to be no
+    expect none.degraded to be yes
+    expect contains(none.message, "no recovery source") to be yes
+
+    files.write(journal_path, files.read(journal_path) + "broken-tail\n")
+    set resilient to ExpressStore.recover_state(state_path, journal_path, base, reducer)
+    expect resilient.ok to be yes
+    expect resilient.skipped to be 1
+    expect length(resilient.warnings) > 0 to be yes
+    expect ExpressStore.journal_replay(journal_path).ok to be no
+    expect ExpressStore.journal_replay_resilient(journal_path).ok to be yes
+
+    for each cleanup in [state_path, state_path + ".bak", state_path + ".corrupt", journal_path, journal_path + ".bak", missing_path]
+        if files.exists(cleanup) then
+            files.delete(cleanup)
+        end
+    end
+end

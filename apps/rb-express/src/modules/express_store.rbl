@@ -1,0 +1,811 @@
+module ExpressStore
+    constant STORE_FORMAT to "rb-express-state"
+    constant STORE_VERSION to 1
+    constant TEMP_SUFFIX to ".tmp"
+    constant BACKUP_SUFFIX to ".bak"
+    constant CORRUPT_SUFFIX to ".corrupt"
+
+    to xs_slice_safe(xxss_value, xxss_start, xxss_count)
+        if not is_text(xxss_value) then
+            give back ""
+        end
+        set xxss_total to length(xxss_value)
+        if xxss_start < 0 then
+            set xxss_start to 0
+        end
+        if xxss_start > xxss_total then
+            give back ""
+        end
+        if xxss_count <= 0 then
+            give back ""
+        end
+        if xxss_start + xxss_count > xxss_total then
+            set xxss_count to xxss_total - xxss_start
+        end
+        give back text.slice(xxss_value, xxss_start, xxss_count)
+    end
+
+    to xs_byte_length(xxbl_value)
+        if not is_text(xxbl_value) then
+            give back 0
+        end
+        give back length(bytes_from_text(xxbl_value))
+    end
+
+    to xs_take_bytes(xxtb_value, xxtb_count)
+        if not is_text(xxtb_value) then
+            give back ""
+        end
+        set xxtb_bytes to bytes_from_text(xxtb_value)
+        set xxtb_size to xxtb_count
+        if xxtb_size < 0 then
+            set xxtb_size to 0
+        end
+        if xxtb_size > length(xxtb_bytes) then
+            set xxtb_size to length(xxtb_bytes)
+        end
+        set xxtb_text to ""
+        try
+            set xxtb_text to bytes_text(take(xxtb_bytes, xxtb_size))
+        catch error
+            set xxtb_text to ""
+        end
+        give back xxtb_text
+    end
+
+    to xs_remove_quiet(xxrq_path)
+        if not is_text(xxrq_path) then
+            give back no
+        end
+        try
+            if files.exists(xxrq_path) is yes then
+                files.delete(xxrq_path)
+            end
+        catch error of Error xxrq_problem
+            give back no
+        end
+        give back yes
+    end
+
+    to xs_split_checksum(xxsc_text)
+        if not is_text(xxsc_text) then
+            give back {ok: no, checksum: "", body: "", message: "record is not text"}
+        end
+        set xxsc_clean to trim(xxsc_text)
+        if xxsc_clean is "" then
+            give back {ok: no, checksum: "", body: "", message: "record is empty"}
+        end
+        set xxsc_separator to text.index_of(xxsc_clean, " ")
+        if xxsc_separator is nothing then
+            give back {ok: no, checksum: "", body: "", message: "record is missing its checksum"}
+        end
+        if xxsc_separator is not 64 then
+            give back {ok: no, checksum: "", body: "", message: "record checksum must be 64 hexadecimal characters"}
+        end
+        set xxsc_checksum to xs_slice_safe(xxsc_clean, 0, 64)
+        set xxsc_body to xs_slice_safe(xxsc_clean, 65, length(xxsc_clean) - 65)
+        if lowercase(hash.sha256(xxsc_body)) is not lowercase(xxsc_checksum) then
+            give back {ok: no, checksum: xxsc_checksum, body: xxsc_body, message: "record checksum mismatch"}
+        end
+        give back {ok: yes, checksum: xxsc_checksum, body: xxsc_body, message: ""}
+    end
+
+    to snapshot_encode(stse_value)
+        if not is_record(stse_value) then
+            give back {ok: no, text: "", checksum: "", bytes: 0, message: "state is not an object"}
+        end
+        set stse_payload to {
+            format: STORE_FORMAT,
+            version: STORE_VERSION,
+            payload: stse_value
+        }
+        set stse_body to json.stringify(stse_payload)
+        set stse_checksum to hash.sha256(stse_body)
+        set stse_text to stse_checksum + " " + stse_body + "\n"
+        give back {ok: yes, text: stse_text, checksum: stse_checksum, bytes: xs_byte_length(stse_text), message: ""}
+    end
+
+    to snapshot_decode(stsd_text)
+        set stsd_fail to {ok: no, value: nothing, checksum: "", bytes: 0, message: ""}
+        set stsd_parts to xs_split_checksum(stsd_text)
+        if stsd_parts.ok is no then
+            set stsd_fail.message to stsd_parts.message
+            give back stsd_fail
+        end
+        set stsd_payload to nothing
+        try
+            set stsd_payload to json.parse(stsd_parts.body)
+        catch error of Error stsd_problem
+            set stsd_fail.message to "state payload is not valid JSON: " + stsd_problem.message
+            give back stsd_fail
+        end
+        if not is_record(stsd_payload) then
+            set stsd_fail.message to "state payload is not an object"
+            give back stsd_fail
+        end
+        if stsd_payload.format is not STORE_FORMAT then
+            set stsd_fail.message to "unknown state format"
+            give back stsd_fail
+        end
+        if stsd_payload.version is not STORE_VERSION then
+            set stsd_fail.message to "unsupported state version"
+            give back stsd_fail
+        end
+        if not is_record(stsd_payload.payload) then
+            set stsd_fail.message to "state payload is not an object"
+            give back stsd_fail
+        end
+        give back {
+            ok: yes,
+            value: stsd_payload.payload,
+            checksum: stsd_parts.checksum,
+            bytes: xs_byte_length(stsd_text),
+            message: ""
+        }
+    end
+
+    to snapshot_verify(stsv_path)
+        set stsv_out to {ok: no, path: stsv_path, bytes: 0, checksum: "", keys: 0, message: ""}
+        if not is_text(stsv_path) then
+            set stsv_out.message to "state path must not be empty"
+            give back stsv_out
+        end
+        if trim(stsv_path) is "" then
+            set stsv_out.message to "state path must not be empty"
+            give back stsv_out
+        end
+        if files.exists(stsv_path) is no then
+            set stsv_out.message to "state not found: " + stsv_path
+            give back stsv_out
+        end
+        set stsv_text to ""
+        try
+            set stsv_text to files.read(stsv_path)
+        catch error of Error stsv_problem
+            set stsv_out.message to "cannot read state: " + stsv_problem.message
+            give back stsv_out
+        end
+        set stsv_decoded to snapshot_decode(stsv_text)
+        set stsv_out.ok to stsv_decoded.ok
+        set stsv_out.bytes to xs_byte_length(stsv_text)
+        set stsv_out.checksum to stsv_decoded.checksum
+        if stsv_decoded.ok is yes then
+            set stsv_out.keys to length(keys(stsv_decoded.value))
+        end
+        set stsv_out.message to stsv_decoded.message
+        give back stsv_out
+    end
+
+    to save_snapshot(stss_path, stss_value)
+        set stss_fail to {ok: no, path: stss_path, backup: "", bytes: 0, checksum: "", message: ""}
+        if not is_text(stss_path) then
+            set stss_fail.message to "state path must not be empty"
+            give back stss_fail
+        end
+        if trim(stss_path) is "" then
+            set stss_fail.message to "state path must not be empty"
+            give back stss_fail
+        end
+        set stss_encoded to snapshot_encode(stss_value)
+        if stss_encoded.ok is no then
+            set stss_fail.message to stss_encoded.message
+            give back stss_fail
+        end
+        set stss_temporary to stss_path + TEMP_SUFFIX
+        set stss_backup to stss_path + BACKUP_SUFFIX
+        set stss_backup_temporary to stss_backup + TEMP_SUFFIX
+        try
+            if files.exists(stss_path) is yes then
+                set stss_current to files.read(stss_path)
+                files.write(stss_backup_temporary, stss_current)
+                files.rename(stss_backup_temporary, stss_backup)
+            end
+            files.write(stss_temporary, stss_encoded.text)
+            files.rename(stss_temporary, stss_path)
+        catch error of Error stss_problem
+            xs_remove_quiet(stss_temporary)
+            xs_remove_quiet(stss_backup_temporary)
+            set stss_fail.message to "cannot save state: " + stss_problem.message
+            give back stss_fail
+        end
+        give back {
+            ok: yes,
+            path: stss_path,
+            backup: stss_backup,
+            bytes: stss_encoded.bytes,
+            checksum: stss_encoded.checksum,
+            message: ""
+        }
+    end
+
+    to load_snapshot(stls_path)
+        set stls_fail to {ok: no, value: nothing, path: stls_path, recovered: no, bytes: 0, message: ""}
+        if not is_text(stls_path) then
+            set stls_fail.message to "state path must not be empty"
+            give back stls_fail
+        end
+        if trim(stls_path) is "" then
+            set stls_fail.message to "state path must not be empty"
+            give back stls_fail
+        end
+        set stls_backup_path to stls_path + BACKUP_SUFFIX
+        set stls_candidates to []
+        if files.exists(stls_path) is yes then
+            set stls_candidates to push(stls_candidates, stls_path)
+        end
+        if files.exists(stls_backup_path) is yes then
+            set stls_candidates to push(stls_candidates, stls_backup_path)
+        end
+        if length(stls_candidates) is 0 then
+            set stls_fail.message to "state not found: " + stls_path
+            give back stls_fail
+        end
+        set stls_last_error to ""
+        for each stls_candidate in stls_candidates
+            set stls_text to ""
+            set stls_read_ok to yes
+            try
+                set stls_text to files.read(stls_candidate)
+            catch error of Error stls_problem
+                set stls_read_ok to no
+                set stls_last_error to "cannot read " + stls_candidate + ": " + stls_problem.message
+            end
+            if stls_read_ok is yes then
+                set stls_decoded to snapshot_decode(stls_text)
+                if stls_decoded.ok is yes then
+                    set stls_recovered to no
+                    if stls_candidate is not stls_path then
+                        set stls_recovered to yes
+                    end
+                    give back {
+                        ok: yes,
+                        value: stls_decoded.value,
+                        path: stls_candidate,
+                        recovered: stls_recovered,
+                        bytes: stls_decoded.bytes,
+                        message: ""
+                    }
+                end
+                set stls_last_error to stls_decoded.message
+            end
+        end
+        set stls_fail.message to stls_last_error
+        give back stls_fail
+    end
+
+    to repair_snapshot(strs2_path)
+        set strs2_out to {ok: no, path: strs2_path, repaired: no, source: "", backup: "", keys: 0, message: ""}
+        if not is_text(strs2_path) then
+            set strs2_out.message to "state path must not be empty"
+            give back strs2_out
+        end
+        if trim(strs2_path) is "" then
+            set strs2_out.message to "state path must not be empty"
+            give back strs2_out
+        end
+        set strs2_primary to snapshot_verify(strs2_path)
+        if strs2_primary.ok is yes then
+            set strs2_out.ok to yes
+            set strs2_out.repaired to no
+            set strs2_out.source to "primary"
+            set strs2_out.backup to ""
+            set strs2_out.keys to strs2_primary.keys
+            give back strs2_out
+        end
+        set strs2_backup_path to strs2_path + BACKUP_SUFFIX
+        if files.exists(strs2_backup_path) is no then
+            set strs2_out.message to "no valid state or backup: " + strs2_primary.message
+            give back strs2_out
+        end
+        set strs2_backup_check to snapshot_verify(strs2_backup_path)
+        if strs2_backup_check.ok is no then
+            set strs2_out.message to "backup state is not valid: " + strs2_backup_check.message
+            give back strs2_out
+        end
+        set strs2_preserved to strs2_path + CORRUPT_SUFFIX
+        set strs2_temporary to strs2_path + TEMP_SUFFIX
+        try
+            if files.exists(strs2_preserved) is yes then
+                files.delete(strs2_preserved)
+            end
+            if files.exists(strs2_path) is yes then
+                set strs2_corrupt to files.read(strs2_path)
+                files.write(strs2_preserved, strs2_corrupt)
+            end
+            set strs2_backup_text to files.read(strs2_backup_path)
+            files.write(strs2_temporary, strs2_backup_text)
+            files.rename(strs2_temporary, strs2_path)
+        catch error of Error strs2_problem
+            xs_remove_quiet(strs2_temporary)
+            set strs2_out.message to "cannot repair state: " + strs2_problem.message
+            give back strs2_out
+        end
+        set strs2_out.ok to yes
+        set strs2_out.repaired to yes
+        set strs2_out.source to "backup"
+        set strs2_out.backup to strs2_preserved
+        set strs2_out.keys to strs2_backup_check.keys
+        give back strs2_out
+    end
+
+    to journal_encode(stje_event)
+        set stje_body to json.stringify(stje_event)
+        set stje_checksum to hash.sha256(stje_body)
+        give back stje_checksum + " " + stje_body + "\n"
+    end
+
+    to journal_decode(stjd_line)
+        set stjd_parts to xs_split_checksum(stjd_line)
+        if stjd_parts.ok is no then
+            give back {ok: no, event: nothing, checksum: "", message: stjd_parts.message}
+        end
+        set stjd_event to nothing
+        try
+            set stjd_event to json.parse(stjd_parts.body)
+        catch error of Error stjd_problem
+            give back {ok: no, event: nothing, checksum: stjd_parts.checksum, message: "journal payload is not valid JSON: " + stjd_problem.message}
+        end
+        if not is_record(stjd_event) then
+            give back {ok: no, event: nothing, checksum: stjd_parts.checksum, message: "journal payload is not an object"}
+        end
+        give back {ok: yes, event: stjd_event, checksum: stjd_parts.checksum, message: ""}
+    end
+
+    to journal_append(stja_path, stja_event)
+        if not is_text(stja_path) then
+            give back {ok: no, path: stja_path, bytes: 0, recovered: no, dropped: 0, message: "journal path must not be empty"}
+        end
+        if trim(stja_path) is "" then
+            give back {ok: no, path: stja_path, bytes: 0, recovered: no, dropped: 0, message: "journal path must not be empty"}
+        end
+        if not is_record(stja_event) then
+            give back {ok: no, path: stja_path, bytes: 0, recovered: no, dropped: 0, message: "journal event is not an object"}
+        end
+        set stja_line to journal_encode(stja_event)
+        set stja_prefix to ""
+        set stja_recovered to no
+        set stja_dropped to 0
+        set stja_append_only to yes
+        set stja_temporary to stja_path + TEMP_SUFFIX
+        try
+            if files.exists(stja_path) is yes then
+                set stja_existing to files.read(stja_path)
+                if length(stja_existing) > 0 then
+                    if ends_with(stja_existing, "\n") then
+                        set stja_prefix to stja_existing
+                    else
+                        set stja_tail_start to 0
+                        set stja_last_newline to text.last_index_of(stja_existing, "\n")
+                        if stja_last_newline is not nothing then
+                            set stja_tail_start to stja_last_newline + 1
+                            set stja_prefix to xs_slice_safe(stja_existing, 0, stja_tail_start)
+                        end
+                        set stja_tail to xs_slice_safe(stja_existing, stja_tail_start, length(stja_existing) - stja_tail_start)
+                        set stja_tail_decoded to journal_decode(stja_tail)
+                        if stja_tail_decoded.ok is yes then
+                            set stja_prefix to stja_existing + "\n"
+                            set stja_append_only to no
+                        else
+                            set stja_recovered to yes
+                            set stja_dropped to xs_byte_length(stja_tail)
+                            set stja_append_only to no
+                        end
+                    end
+                end
+            end
+            if stja_append_only is yes then
+                files.append(stja_path, stja_line)
+            else
+                files.write(stja_temporary, stja_prefix + stja_line)
+                files.rename(stja_temporary, stja_path)
+            end
+        catch error of Error stja_problem
+            xs_remove_quiet(stja_temporary)
+            give back {ok: no, path: stja_path, bytes: 0, recovered: no, dropped: 0, message: "cannot append to journal: " + stja_problem.message}
+        end
+        give back {
+            ok: yes,
+            path: stja_path,
+            bytes: xs_byte_length(stja_line),
+            recovered: stja_recovered,
+            dropped: stja_dropped,
+            message: ""
+        }
+    end
+
+    to journal_verify(stjv_path)
+        set stjv_out to {ok: no, path: stjv_path, records: 0, bytes: 0, valid_bytes: 0, truncated: no, invalid: no, message: ""}
+        if not is_text(stjv_path) then
+            set stjv_out.message to "journal path must not be empty"
+            give back stjv_out
+        end
+        if trim(stjv_path) is "" then
+            set stjv_out.message to "journal path must not be empty"
+            give back stjv_out
+        end
+        if files.exists(stjv_path) is no then
+            set stjv_out.message to "journal not found: " + stjv_path
+            give back stjv_out
+        end
+        set stjv_text to ""
+        try
+            set stjv_text to files.read(stjv_path)
+        catch error of Error stjv_problem
+            set stjv_out.message to "cannot read journal: " + stjv_problem.message
+            give back stjv_out
+        end
+        set stjv_out.bytes to xs_byte_length(stjv_text)
+        set stjv_out.ok to yes
+        set stjv_lines to text.split(stjv_text, "\n")
+        set stjv_count to length(stjv_lines)
+        set stjv_last to stjv_count - 1
+        set stjv_valid to 0
+        set stjv_records to 0
+        set stjv_i to 0
+        while stjv_i < stjv_count
+            set stjv_line to stjv_lines[stjv_i]
+            set stjv_span to xs_byte_length(stjv_line)
+            if stjv_i < stjv_last then
+                set stjv_span to stjv_span + 1
+            end
+            if trim(stjv_line) is "" then
+                set stjv_valid to stjv_valid + stjv_span
+            else
+                set stjv_decoded to journal_decode(stjv_line)
+                if stjv_decoded.ok is yes then
+                    set stjv_records to stjv_records + 1
+                    set stjv_valid to stjv_valid + stjv_span
+                else
+                    set stjv_later to no
+                    set stjv_j to stjv_i + 1
+                    while stjv_j < stjv_count
+                        if trim(stjv_lines[stjv_j]) is not "" then
+                            set stjv_later to yes
+                        end
+                        set stjv_j to stjv_j + 1
+                    end
+                    if stjv_later is yes then
+                        set stjv_out.invalid to yes
+                        set stjv_out.message to "invalid journal record: " + stjv_decoded.message
+                    else
+                        set stjv_out.truncated to yes
+                        set stjv_out.message to "truncated journal tail"
+                    end
+                    break
+                end
+            end
+            set stjv_i to stjv_i + 1
+        end
+        set stjv_out.records to stjv_records
+        set stjv_out.valid_bytes to stjv_valid
+        if stjv_out.invalid is yes then
+            set stjv_out.ok to no
+        end
+        give back stjv_out
+    end
+
+    to journal_repair(stjr_path)
+        set stjr_out to {ok: no, path: stjr_path, repaired: no, records: 0, bytes: 0, dropped: 0, backup: "", message: ""}
+        set stjr_verified to journal_verify(stjr_path)
+        if stjr_verified.invalid is not yes and stjr_verified.truncated is not yes then
+            set stjr_out.ok to stjr_verified.ok
+            set stjr_out.records to stjr_verified.records
+            set stjr_out.bytes to stjr_verified.bytes
+            set stjr_out.message to stjr_verified.message
+            give back stjr_out
+        end
+        if files.exists(stjr_path) is no then
+            set stjr_out.message to stjr_verified.message
+            give back stjr_out
+        end
+        set stjr_text to ""
+        try
+            set stjr_text to files.read(stjr_path)
+        catch error of Error stjr_problem
+            set stjr_out.message to "cannot read journal: " + stjr_problem.message
+            give back stjr_out
+        end
+        set stjr_prefix to xs_take_bytes(stjr_text, stjr_verified.valid_bytes)
+        set stjr_backup to stjr_path + BACKUP_SUFFIX
+        set stjr_temporary to stjr_path + TEMP_SUFFIX
+        set stjr_backup_temporary to stjr_backup + TEMP_SUFFIX
+        try
+            files.write(stjr_backup_temporary, stjr_text)
+            files.rename(stjr_backup_temporary, stjr_backup)
+            files.write(stjr_temporary, stjr_prefix)
+            files.rename(stjr_temporary, stjr_path)
+        catch error of Error stjr_problem
+            xs_remove_quiet(stjr_temporary)
+            xs_remove_quiet(stjr_backup_temporary)
+            set stjr_out.message to "cannot repair journal: " + stjr_problem.message
+            give back stjr_out
+        end
+        set stjr_out.ok to yes
+        set stjr_out.repaired to yes
+        set stjr_out.records to stjr_verified.records
+        set stjr_out.bytes to xs_byte_length(stjr_prefix)
+        set stjr_out.dropped to xs_byte_length(stjr_text) - xs_byte_length(stjr_prefix)
+        set stjr_out.backup to stjr_backup
+        give back stjr_out
+    end
+
+    to journal_compact(stjc_path, stjc_value)
+        set stjc_out to {ok: no, path: stjc_path, records: 0, bytes: 0, backup: "", message: ""}
+        if not is_text(stjc_path) then
+            set stjc_out.message to "journal path must not be empty"
+            give back stjc_out
+        end
+        if trim(stjc_path) is "" then
+            set stjc_out.message to "journal path must not be empty"
+            give back stjc_out
+        end
+        set stjc_encoded to snapshot_encode(stjc_value)
+        if stjc_encoded.ok is no then
+            set stjc_out.message to stjc_encoded.message
+            give back stjc_out
+        end
+        set stjc_event to {kind: "checkpoint", snapshot: stjc_encoded.text}
+        set stjc_line to journal_encode(stjc_event)
+        set stjc_backup to stjc_path + BACKUP_SUFFIX
+        set stjc_temporary to stjc_path + TEMP_SUFFIX
+        set stjc_backup_temporary to stjc_backup + TEMP_SUFFIX
+        try
+            if files.exists(stjc_path) is yes then
+                set stjc_current to files.read(stjc_path)
+                files.write(stjc_backup_temporary, stjc_current)
+                files.rename(stjc_backup_temporary, stjc_backup)
+            end
+            files.write(stjc_temporary, stjc_line)
+            files.rename(stjc_temporary, stjc_path)
+        catch error of Error stjc_problem
+            xs_remove_quiet(stjc_temporary)
+            xs_remove_quiet(stjc_backup_temporary)
+            set stjc_out.message to "cannot compact journal: " + stjc_problem.message
+            give back stjc_out
+        end
+        set stjc_out.ok to yes
+        set stjc_out.records to 1
+        set stjc_out.bytes to xs_byte_length(stjc_line)
+        set stjc_out.backup to stjc_backup
+        give back stjc_out
+    end
+
+    to journal_read_events(stjre_path)
+        set stjre_out to {ok: no, events: [], skipped: 0, recovered: no, clean: no, errors: [], bytes: 0, message: ""}
+        if not is_text(stjre_path) then
+            set stjre_out.message to "journal path must not be empty"
+            give back stjre_out
+        end
+        if trim(stjre_path) is "" then
+            set stjre_out.message to "journal path must not be empty"
+            give back stjre_out
+        end
+        if files.exists(stjre_path) is no then
+            set stjre_out.message to "journal not found: " + stjre_path
+            give back stjre_out
+        end
+        set stjre_text to ""
+        try
+            set stjre_text to files.read(stjre_path)
+        catch error of Error stjre_problem
+            set stjre_out.message to "cannot read journal: " + stjre_problem.message
+            give back stjre_out
+        end
+        set stjre_out.bytes to xs_byte_length(stjre_text)
+        set stjre_lines to text.split(stjre_text, "\n")
+        for each stjre_line in stjre_lines
+            if trim(stjre_line) is not "" then
+                set stjre_decoded to journal_decode(stjre_line)
+                if stjre_decoded.ok is yes then
+                    set stjre_out.events to push(stjre_out.events, stjre_decoded.event)
+                else
+                    set stjre_out.skipped to stjre_out.skipped + 1
+                    set stjre_out.errors to push(stjre_out.errors, stjre_decoded.message)
+                end
+            end
+        end
+        set stjre_out.ok to yes
+        if stjre_out.skipped is 0 then
+            set stjre_out.clean to yes
+        else
+            set stjre_out.recovered to yes
+        end
+        give back stjre_out
+    end
+
+    to journal_replay(stjr2_path)
+        set stjr2_read to journal_read_events(stjr2_path)
+        if stjr2_read.ok is no then
+            give back {ok: no, events: [], applied: 0, recovered: no, errors: stjr2_read.errors, message: stjr2_read.message}
+        end
+        if stjr2_read.skipped > 0 then
+            give back {
+                ok: no,
+                events: stjr2_read.events,
+                applied: length(stjr2_read.events),
+                recovered: yes,
+                errors: stjr2_read.errors,
+                message: "journal contains " + to_text(stjr2_read.skipped) + " invalid records"
+            }
+        end
+        give back {
+            ok: yes,
+            events: stjr2_read.events,
+            applied: length(stjr2_read.events),
+            recovered: no,
+            errors: [],
+            message: ""
+        }
+    end
+
+    to journal_replay_resilient(stjrr_path)
+        set stjrr_read to journal_read_events(stjrr_path)
+        if stjrr_read.ok is no then
+            give back {
+                ok: no,
+                events: [],
+                applied: 0,
+                skipped: 0,
+                recovered: no,
+                clean: no,
+                errors: stjrr_read.errors,
+                message: stjrr_read.message
+            }
+        end
+        give back {
+            ok: yes,
+            events: stjrr_read.events,
+            applied: length(stjrr_read.events),
+            skipped: stjrr_read.skipped,
+            recovered: stjrr_read.recovered,
+            clean: stjrr_read.clean,
+            errors: stjrr_read.errors,
+            message: ""
+        }
+    end
+
+    to apply_events(stae_events, stae_initial, stae_reducer)
+        set stae_state to stae_initial
+        set stae_applied to 0
+        set stae_errors to []
+        for each stae_event in stae_events
+            set stae_kind to ""
+            if is_record(stae_event) then
+                if is_text(stae_event.kind) then
+                    set stae_kind to lowercase(stae_event.kind)
+                end
+            end
+            if stae_kind is "checkpoint" then
+                set stae_checkpoint_ok to no
+                if is_record(stae_event) then
+                    if is_text(stae_event.snapshot) then
+                        set stae_checkpoint to snapshot_decode(stae_event.snapshot)
+                        if stae_checkpoint.ok is yes then
+                            set stae_state to stae_checkpoint.value
+                            set stae_checkpoint_ok to yes
+                            set stae_applied to stae_applied + 1
+                        else
+                            set stae_errors to push(stae_errors, "invalid checkpoint: " + stae_checkpoint.message)
+                        end
+                    end
+                end
+                if stae_checkpoint_ok is no then
+                    if length(stae_errors) is 0 then
+                        set stae_errors to push(stae_errors, "checkpoint has no valid snapshot")
+                    end
+                end
+            else
+                set stae_next to nothing
+                try
+                    set stae_next to stae_reducer(stae_state, stae_event)
+                catch error of Error stae_problem
+                    set stae_errors to push(stae_errors, "reducer failed: " + stae_problem.message)
+                    set stae_next to nothing
+                end
+                if is_record(stae_next) then
+                    if stae_next.ok is no then
+                        set stae_errors to push(stae_errors, stae_next.message)
+                    else if is_record(stae_next.state) then
+                        set stae_state to stae_next.state
+                        set stae_applied to stae_applied + 1
+                    else
+                        set stae_state to stae_next
+                        set stae_applied to stae_applied + 1
+                    end
+                else if stae_next is not nothing then
+                    set stae_state to stae_next
+                    set stae_applied to stae_applied + 1
+                end
+            end
+        end
+        give back {
+            ok: length(stae_errors) is 0,
+            state: stae_state,
+            applied: stae_applied,
+            errors: stae_errors,
+            message: ""
+        }
+    end
+
+    to recover_state(strs_snapshot_path, strs_journal_path, strs_initial, strs_reducer)
+        set strs_state to strs_initial
+        set strs_warnings to []
+        set strs_loaded_snapshot to no
+        set strs_loaded_journal to no
+        set strs_sources to 0
+        set strs_applied to 0
+        set strs_skipped to 0
+        if is_text(strs_snapshot_path) then
+            if trim(strs_snapshot_path) is not "" then
+                set strs_loaded to load_snapshot(strs_snapshot_path)
+                if strs_loaded.ok is yes then
+                    set strs_state to strs_loaded.value
+                    set strs_loaded_snapshot to yes
+                    set strs_sources to strs_sources + 1
+                else
+                    set strs_warnings to push(strs_warnings, "state: " + strs_loaded.message)
+                end
+            end
+        end
+        if is_text(strs_journal_path) then
+            if trim(strs_journal_path) is not "" then
+                set strs_read to journal_replay_resilient(strs_journal_path)
+                if strs_read.ok is yes then
+                    set strs_applied_result to apply_events(strs_read.events, strs_state, strs_reducer)
+                    set strs_state to strs_applied_result.state
+                    set strs_applied to strs_applied_result.applied
+                    set strs_skipped to strs_read.skipped
+                    if strs_applied_result.ok is no then
+                        for each strs_problem in strs_applied_result.errors
+                            set strs_warnings to push(strs_warnings, "journal: " + strs_problem)
+                        end
+                    end
+                    if strs_read.skipped > 0 then
+                        set strs_warnings to push(strs_warnings, "journal: skipped " + to_text(strs_read.skipped) + " invalid records")
+                    end
+                    set strs_loaded_journal to yes
+                    set strs_sources to strs_sources + 1
+                else
+                    set strs_warnings to push(strs_warnings, "journal: " + strs_read.message)
+                end
+            end
+        end
+        if strs_sources is 0 then
+            set strs_message to "no recovery source was available"
+            if length(strs_warnings) > 0 then
+                set strs_message to strs_message + ": " + strs_warnings[0]
+            end
+            give back {
+                ok: no,
+                state: strs_state,
+                snapshot: no,
+                journal: no,
+                degraded: yes,
+                applied: 0,
+                skipped: 0,
+                warnings: strs_warnings,
+                message: strs_message
+            }
+        end
+        set strs_degraded to no
+        if strs_loaded_snapshot is no then
+            set strs_degraded to yes
+        end
+        if strs_loaded_journal is no then
+            set strs_degraded to yes
+        end
+        give back {
+            ok: yes,
+            state: strs_state,
+            snapshot: strs_loaded_snapshot,
+            journal: strs_loaded_journal,
+            degraded: strs_degraded,
+            applied: strs_applied,
+            skipped: strs_skipped,
+            warnings: strs_warnings,
+            message: ""
+        }
+    end
+
+    export all
+end
