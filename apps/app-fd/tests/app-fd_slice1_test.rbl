@@ -1,7 +1,11 @@
 test "fd slice1: nested gitignore files apply and explicit overrides win"
     import fd_core
     set base to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/nested_ignore"])
-    expect base.ok to be yes
+    set errtxt to ""
+    for each e in base.errors
+        set errtxt to errtxt + to_text(e.path) + "::" + to_text(e.message) + ";;"
+    end
+    expect errtxt to be ""
     set paths to []
     for each entry in base.results
         set paths to push(paths, entry.path)
@@ -184,4 +188,32 @@ test "fd slice1: broken links stay visible and do not abort the walk"
     expect length(result.results) to be 1
     expect result.results[0].path to be "tests/fixtures/tree/dangling"
     expect result.results[0].is_dangling to be yes
+end
+
+test "fd slice1: root deleted during traversal emits diagnostic and nonzero"
+    import fd_core
+    set state to {calls: 0}
+    set lister to to(directory)
+        if directory is "tests/fixtures/tree" then
+            set state.calls to state.calls + 1
+            if state.calls > 1 then
+                give back path.list("tests/fixtures/__vanished_root__")
+            end
+        end
+        give back path.list(directory)
+    end
+    set options to fd_core.fd_default_options()
+    set options.paths to ["tests/fixtures/tree", "tests/fixtures/tree"]
+    set options.list_directory to lister
+    set options.sort to "path"
+    set search to fd_core.fd_search(options)
+    expect length(search.results) > 0 to be yes
+    expect length(search.errors) > 0 to be yes
+    set vanished to 0
+    for each error in search.errors
+        if text.contains(error.message, "search root") then
+            set vanished to vanished + 1
+        end
+    end
+    expect vanished to be 1
 end

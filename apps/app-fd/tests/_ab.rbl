@@ -1,0 +1,18 @@
+test "a"
+    import fd_core
+    set base to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/nested_ignore"])
+    say "A ok=" + to_text(base.ok) + " errs=" + to_text(length(base.errors))
+    for each e in base.errors
+        say "AE:" + to_text(e.message)
+    end
+    expect base.ok to be yes
+end
+test "b"
+    import fd_core
+    set base to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/nested_ignore"])
+    say "B ok=" + to_text(base.ok) + " errs=" + to_text(length(base.errors))
+    for each e in base.errors
+        say "BE:" + to_text(e.message)
+    end
+    expect base.ok to be yes
+end
