@@ -165,7 +165,11 @@ module app_dog_cli
                 set op_i to op_i + 1
             else if op_name is "--color" then
                 if op_had_equals then
-                    set op_options.color to op_inline
+                    if cli_color_mode(op_inline) is no then
+                        set op_options.error to "invalid color mode '" + op_inline + "' (use auto, always, or never)"
+                        give back {ok: no, options: op_options, message: op_options.error}
+                    end
+                    set op_options.color to text.lowercase(text.trim(op_inline))
                     set op_i to op_i + 1
                 else if op_i + 1 < length(args) and cli_color_mode(cli_text(args[op_i + 1])) then
                     set op_options.color to args[op_i + 1]
@@ -199,7 +203,11 @@ module app_dog_cli
                     set op_options.error to op_got.message
                     give back {ok: no, options: op_options, message: op_options.error}
                 end
-                set op_options.resolver to op_got.value
+                set op_resolver_value to cli_text(op_got.value)
+                if text.starts_with(op_resolver_value, "@") and length(op_resolver_value) > 1 then
+                    set op_resolver_value to text.slice(op_resolver_value, 1, length(op_resolver_value) - 1)
+                end
+                set op_options.resolver to op_resolver_value
                 set op_i to op_got.next
             else if op_name is "--timeout" then
                 set op_got to cli_option_value(args, op_i, op_inline, op_had_equals)

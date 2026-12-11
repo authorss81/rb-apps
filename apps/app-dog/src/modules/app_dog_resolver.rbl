@@ -120,17 +120,14 @@ module app_dog_resolver
 
     to dr_percent_encode(value)
         import app_dog_wire
-        set pe_text to dr_text(value)
         set pe_out to ""
-        set pe_index to 0
-        while pe_index < length(pe_text)
-            set pe_char to text.slice(pe_text, pe_index, 1)
-            if regex.is_match(pe_char, "^[A-Za-z0-9._~-]$") then
-                set pe_out to pe_out + pe_char
+        for each pe_byte in bytes.from_text(dr_text(value))
+            set pe_number to app_dog_wire.dw_byte(pe_byte)
+            if (pe_number >= 65 and pe_number <= 90) or (pe_number >= 97 and pe_number <= 122) or (pe_number >= 48 and pe_number <= 57) or pe_number is 46 or pe_number is 95 or pe_number is 126 or pe_number is 45 then
+                set pe_out to pe_out + bytes.text([pe_number])
             else
-                set pe_out to pe_out + "%" + text.uppercase(app_dog_wire.dw_two_hex(app_dog_wire.dw_byte(bytes.from_text(pe_char)[0])))
+                set pe_out to pe_out + "%" + text.uppercase(app_dog_wire.dw_two_hex(pe_number))
             end
-            set pe_index to pe_index + 1
         end
         give back pe_out
     end
@@ -169,6 +166,135 @@ module app_dog_resolver
         give back {ok: yes, message: ""}
     end
 
+    to dr_doh_host_valid(host, full)
+        import app_dog_wire
+        set dh_host to text.trim(dr_text(host))
+        if dh_host is "" then
+            give back {ok: no, message: "resolver '" + full + "' is missing a host"}
+        end
+        set dh_trailing_colon to no
+        if text.ends_with(dh_host, ":") then
+            set dh_trailing_colon to yes
+        end
+        if text.contains(dh_host, "@") then
+            give back {ok: no, message: "resolver '" + full + "' must not contain user credentials"}
+        end
+        set dh_port to ""
+        set dh_bracketed to no
+        if text.starts_with(dh_host, "[") then
+            set dh_bracketed to yes
+            set dh_close to text.index_of(dh_host, "]")
+            if dh_close is nothing then
+                give back {ok: no, message: "resolver '" + full + "' has an unterminated IPv6 bracket"}
+            end
+            set dh_inside to text.slice(dh_host, 1, dh_close - 1)
+            if length(app_dog_wire.dw_parse_ipv6_text(dh_inside)) is not 16 then
+                give back {ok: no, message: "resolver '" + full + "' is not a valid IPv6 address"}
+            end
+            if dh_close + 1 < length(dh_host) then
+                if text.slice(dh_host, dh_close + 1, 1) is not ":" then
+                    give back {ok: no, message: "resolver '" + full + "' has an unexpected suffix after ']'"}
+                end
+                set dh_port to text.slice(dh_host, dh_close + 2, length(dh_host) - dh_close - 2)
+            end
+            set dh_host to dh_inside
+        else
+            set dh_colon to text.index_of(dh_host, ":")
+            if dh_colon is not nothing then
+                set dh_port to text.slice(dh_host, dh_colon + 1, length(dh_host) - dh_colon - 1)
+                set dh_host to text.slice(dh_host, 0, dh_colon)
+                if text.contains(dh_port, ":") then
+                    give back {ok: no, message: "resolver IPv6 addresses must be bracketed, for example [::1]:443"}
+                end
+            end
+        end
+        if dh_host is "" then
+            give back {ok: no, message: "resolver '" + full + "' is missing a host"}
+        end
+        if dh_port is "" and dh_trailing_colon is yes then
+            give back {ok: no, message: "resolver '" + full + "' is missing a port"}
+        end
+        if dh_port is not "" then
+            try
+                set dh_port_number to math.floor(to_number(dh_port))
+                if dh_port_number < 1 or dh_port_number > 65535 then
+                    give back {ok: no, message: "resolver port must be between 1 and 65535"}
+                end
+            catch dh_error
+                give back {ok: no, message: "resolver port '" + dh_port + "' is not a number"}
+            end
+        end
+        if dh_bracketed is yes then
+            give back {ok: yes, message: ""}
+        end
+        if length(bytes.from_text(dh_host)) > 253 then
+            give back {ok: no, message: "resolver host is longer than 253 bytes"}
+        end
+        if regex.is_match(dh_host, "^[0-9.]+$") then
+            if length(app_dog_wire.dw_parse_ipv4_text(dh_host)) is not 4 then
+                give back {ok: no, message: "resolver '" + full + "' is not a valid IPv4 address"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if text.contains(dh_host, ":") then
+            if length(app_dog_wire.dw_parse_ipv6_text(dh_host)) is not 16 then
+                give back {ok: no, message: "resolver '" + full + "' is not a valid IPv6 address"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        set dh_labels to dh_host
+        while text.ends_with(dh_labels, ".") and length(dh_labels) > 1
+            set dh_labels to text.slice(dh_labels, 0, length(dh_labels) - 1)
+        end
+        for each dh_label in text.split(dh_labels, ".")
+            if dh_label is "" then
+                give back {ok: no, message: "resolver '" + full + "' contains an empty label"}
+            end
+            if length(bytes.from_text(dh_label)) > 63 then
+                give back {ok: no, message: "resolver '" + full + "' contains a label longer than 63 bytes"}
+            end
+            if regex.is_match(dh_label, "^[A-Za-z0-9_-]+$") is no then
+                give back {ok: no, message: "resolver '" + full + "' contains unsupported characters"}
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to dr_doh_resolver_valid(value)
+        import app_dog_wire
+        set dv_value to text.trim(dr_text(value))
+        if dv_value is "" then
+            give back {ok: yes, message: ""}
+        end
+        if text.contains(dv_value, " ") or text.contains(dv_value, "\t") or text.contains(dv_value, "\n") or text.contains(dv_value, "\r") then
+            give back {ok: no, message: "resolver '" + dv_value + "' must not contain whitespace"}
+        end
+        if text.contains(dv_value, "#") then
+            give back {ok: no, message: "resolver '" + dv_value + "' must not contain a fragment"}
+        end
+        set dv_after to dv_value
+        if text.contains(dv_value, "://") then
+            set dv_lower to text.lowercase(dv_value)
+            if not text.starts_with(dv_lower, "https://") and not text.starts_with(dv_lower, "http://") then
+                give back {ok: no, message: "resolver '" + dv_value + "' must use an http or https URL"}
+            end
+            set dv_scheme_end to text.index_of(dv_value, "://")
+            set dv_after to text.slice(dv_value, dv_scheme_end + 3, length(dv_value) - dv_scheme_end - 3)
+        else if text.starts_with(dv_value, "/") then
+            give back {ok: no, message: "resolver '" + dv_value + "' is missing a host"}
+        end
+        set dv_authority to dv_after
+        set dv_slash to text.index_of(dv_authority, "/")
+        if dv_slash is not nothing then
+            set dv_authority to text.slice(dv_authority, 0, dv_slash)
+        end
+        set dv_question to text.index_of(dv_authority, "?")
+        if dv_question is not nothing then
+            set dv_authority to text.slice(dv_authority, 0, dv_question)
+        end
+        give back dr_doh_host_valid(dv_authority, dv_value)
+    end
+
     to dr_resolver_valid(protocol, value)
         import app_dog_wire
         set rv_value to text.trim(dr_text(value))
@@ -176,10 +302,7 @@ module app_dog_resolver
             give back {ok: yes, message: ""}
         end
         if protocol is "https" then
-            if text.contains(rv_value, " ") then
-                give back {ok: no, message: "resolver '" + rv_value + "' must not contain spaces"}
-            end
-            give back {ok: yes, message: ""}
+            give back dr_doh_resolver_valid(rv_value)
         end
         set rv_host to rv_value
         set rv_port_text to ""
@@ -207,6 +330,9 @@ module app_dog_resolver
         end
         if rv_host is "" then
             give back {ok: no, message: "resolver '" + rv_value + "' is missing a host"}
+        end
+        if rv_port_text is "" and text.ends_with(rv_value, ":") then
+            give back {ok: no, message: "resolver '" + rv_value + "' is missing a port"}
         end
         if rv_port_text is not "" then
             try
@@ -237,6 +363,9 @@ module app_dog_resolver
             if rv_label is "" then
                 give back {ok: no, message: "resolver '" + rv_value + "' contains an empty label"}
             end
+            if length(bytes.from_text(rv_label)) > 63 then
+                give back {ok: no, message: "resolver '" + rv_value + "' contains a label longer than 63 bytes"}
+            end
             if regex.is_match(rv_label, "^[A-Za-z0-9_-]+$") is no then
                 give back {ok: no, message: "resolver '" + rv_value + "' contains unsupported characters"}
             end
@@ -250,17 +379,37 @@ module app_dog_resolver
         if du_base is "" then
             set du_base to DR_DEFAULT_HTTPS
         end
-        if not text.starts_with(du_base, "https://") and not text.starts_with(du_base, "http://") then
+        set du_lower to text.lowercase(du_base)
+        if not text.starts_with(du_lower, "https://") and not text.starts_with(du_lower, "http://") then
             set du_base to "https://" + du_base
         end
-        while text.ends_with(du_base, "/") and length(du_base) > 8
-            set du_base to text.slice(du_base, 0, length(du_base) - 1)
+        set du_query to ""
+        set du_query_index to text.index_of(du_base, "?")
+        if du_query_index is not nothing then
+            set du_query to text.slice(du_base, du_query_index + 1, length(du_base) - du_query_index - 1)
+            set du_base to text.slice(du_base, 0, du_query_index)
         end
-        if text.contains(du_base, "/resolve") is no and text.contains(du_base, "/dns-query") is no then
+        set du_scheme_end to text.index_of(du_base, "://")
+        set du_authority_start to du_scheme_end + 3
+        set du_after to text.slice(du_base, du_authority_start, length(du_base) - du_authority_start)
+        set du_slash to text.index_of(du_after, "/")
+        if du_slash is nothing then
             set du_base to du_base + "/resolve"
+        else
+            set du_path to text.slice(du_after, du_slash, length(du_after) - du_slash)
+            while text.ends_with(du_path, "/") and length(du_path) > 1
+                set du_path to text.slice(du_path, 0, length(du_path) - 1)
+            end
+            set du_origin to text.slice(du_base, 0, du_authority_start + du_slash)
+            if du_path is "/" then
+                set du_base to du_origin + "/resolve"
+            else
+                set du_base to du_origin + du_path
+            end
         end
         set du_sep to "?"
-        if text.contains(du_base, "?") then
+        if du_query is not "" then
+            set du_base to du_base + "?" + du_query
             set du_sep to "&"
         end
         give back du_base + du_sep + "name=" + dr_percent_encode(dr_clean_name(name)) + "&type=" + dr_percent_encode(text.uppercase(type)) + "&ct=application/dns-json"
@@ -505,7 +654,7 @@ module app_dog_resolver
 
     to dr_section_from_json(record, key, section)
         import app_dog_wire
-        set sj_raw to dr_json_field(record, key, [])
+        set sj_raw to dr_json_field(record, key, dr_json_field(record, text.lowercase(key), []))
         set sj_out to []
         if is_list(sj_raw) is no then
             give back sj_out
@@ -530,6 +679,29 @@ module app_dog_resolver
         set mj_status to math.floor(mj_status)
         if mj_status < 0 or mj_status > 4095 then
             give back {ok: no, message: "DNS-over-HTTPS response Status is out of range", retryable: yes}
+        end
+        set mj_echo to dr_json_field(record, "Question", dr_json_field(record, "question", []))
+        if is_list(mj_echo) is yes then
+            if length(mj_echo) > 0 then
+                set mj_first to mj_echo[0]
+                if is_record(mj_first) then
+                    set mj_echo_name to dr_json_field(mj_first, "name", dr_json_field(mj_first, "Name", ""))
+                    if dr_text(mj_echo_name) is not "" then
+                        set mj_expected to text.lowercase(dr_clean_name(request.name))
+                        set mj_actual to text.lowercase(dr_clean_name(dr_text(mj_echo_name)))
+                        if mj_actual is not mj_expected then
+                            give back {ok: no, message: "DNS-over-HTTPS question name '" + mj_actual + "' does not match '" + mj_expected + "'", retryable: yes}
+                        end
+                    end
+                    set mj_echo_type to dr_json_field(mj_first, "type", dr_json_field(mj_first, "Type", -1))
+                    if mj_echo_type is not -1 then
+                        set mj_echo_number to dr_json_type_number(mj_echo_type)
+                        if mj_echo_number is not 0 and mj_echo_number is not request.qtype then
+                            give back {ok: no, message: "DNS-over-HTTPS question type " + to_text(mj_echo_number) + " does not match " + to_text(request.qtype), retryable: yes}
+                        end
+                    end
+                end
+            end
         end
         set mj_question to {name: request.name, type_num: request.qtype, type: request.type, class_num: 1, class: "IN"}
         give back {
@@ -588,6 +760,37 @@ module app_dog_resolver
             give back {status: "refused", exit_code: 6, message: "REFUSED"}
         end
         give back {status: "error", exit_code: 6, message: app_dog_wire.dw_rcode_text(rcode)}
+    end
+
+    to dr_validate_response(request, message)
+        import app_dog_wire
+        if message.qr is not 1 then
+            give back {ok: no, message: "DNS response is not a reply (QR bit is unset)"}
+        end
+        if message.opcode is not 0 then
+            give back {ok: no, message: "DNS response has unexpected opcode " + to_text(message.opcode)}
+        end
+        if message.id is not request.id then
+            give back {ok: no, message: "DNS response id " + to_text(message.id) + " does not match query id " + to_text(request.id)}
+        end
+        if length(message.questions) is not 1 then
+            give back {ok: no, message: "DNS response has an invalid question section (expected 1 entry, got " + to_text(length(message.questions)) + ")"}
+        end
+        set vr_question to message.questions[0]
+        if "class_num" is in keys(vr_question) then
+            if vr_question.class_num is not 1 then
+                give back {ok: no, message: "DNS response question class " + to_text(vr_question.class_num) + " does not match IN"}
+            end
+        end
+        set vr_expected to text.lowercase(dr_clean_name(request.name))
+        set vr_actual to text.lowercase(dr_clean_name(dr_text(vr_question.name)))
+        if vr_actual is not vr_expected then
+            give back {ok: no, message: "DNS response question name '" + vr_actual + "' does not match '" + vr_expected + "'"}
+        end
+        if vr_question.type_num is not request.qtype then
+            give back {ok: no, message: "DNS response question type " + to_text(vr_question.type_num) + " does not match " + to_text(request.qtype)}
+        end
+        give back {ok: yes, message: ""}
     end
 
     to dr_make_result(request, message, status, exit_code, attempts, fallback, retry_delays, transport_state, warnings, error_message)
@@ -702,6 +905,63 @@ module app_dog_resolver
         end
     end
 
+    to dr_tcp_fallback(name, type, qtype, options, base_request, state, max_tries, retry_delays, transport)
+        import app_dog_wire
+        set fb_options to dr_options(options)
+        set fb_options.protocol to "tcp"
+        set fb_options.id to base_request.id
+        set fb_options.resolver to base_request.resolver
+        set fb_options.timeout to base_request.timeout
+        set fb_delays to retry_delays
+        set fb_state to state
+        set fb_build to dr_request_for(name, type, qtype, fb_options)
+        if fb_build.ok is no then
+            give back {ok: no, decoded: nothing, request: base_request, state: fb_state, retry_delays: fb_delays, attempts: 0, message: fb_build.message}
+        end
+        set fb_request to fb_build.request
+        set fb_request.resolver to base_request.resolver
+        set fb_try to 0
+        set fb_last to "TCP retry failed"
+        while fb_try < max_tries
+            set fb_try to fb_try + 1
+            set fb_request.state to fb_state
+            set fb_response to dr_call_transport(transport, fb_request)
+            if is_record(fb_response) and "state" is in keys(fb_response) then
+                set fb_state to fb_response.state
+            end
+            if fb_response.ok is no then
+                set fb_last to dr_text(dr_option(fb_response, "message", "TCP retry failed"))
+                set fb_retryable to dr_option(fb_response, "retryable", no)
+            else
+                if "json" is in keys(fb_response) and fb_response.json is not nothing then
+                    set fb_decoded to dr_message_from_json(fb_response.json, fb_request)
+                else
+                    set fb_decoded to app_dog_wire.dw_parse(dr_strip_tcp_prefix("tcp", dr_option(fb_response, "wire", [])))
+                end
+                if fb_decoded.ok is no then
+                    set fb_last to "could not decode TCP response: " + fb_decoded.message
+                    set fb_retryable to yes
+                else
+                    set fb_check to dr_validate_response(fb_request, fb_decoded)
+                    if fb_check.ok is no then
+                        set fb_last to fb_check.message
+                        set fb_retryable to yes
+                    else
+                        give back {ok: yes, decoded: fb_decoded, request: fb_request, state: fb_state, retry_delays: fb_delays, attempts: fb_try, message: ""}
+                    end
+                end
+            end
+            if fb_retryable is yes and fb_try < max_tries then
+                set fb_wait to dr_retry_delay(fb_options, fb_try)
+                set fb_delays to push(fb_delays, fb_wait)
+                dr_pause(fb_options, fb_wait)
+            else
+                give back {ok: no, decoded: nothing, request: fb_request, state: fb_state, retry_delays: fb_delays, attempts: fb_try, message: fb_last}
+            end
+        end
+        give back {ok: no, decoded: nothing, request: fb_request, state: fb_state, retry_delays: fb_delays, attempts: fb_try, message: fb_last}
+    end
+
     to dr_resolve_with_transport(name, type, overrides, transport)
         import app_dog_wire
         set rt_options to dr_options(overrides)
@@ -807,10 +1067,14 @@ module app_dog_resolver
                         set rt_finished to yes
                     end
                 else
-                    if rt_decoded.id is not rt_request.id and rt_options.allow_id_mismatch is no then
+                    if rt_options.allow_id_mismatch is yes then
+                        set rt_decoded.id to rt_request.id
+                    end
+                    set rt_validation to dr_validate_response(rt_request, rt_decoded)
+                    if rt_validation.ok is no then
                         set rt_last_status to "decode"
                         set rt_last_code to 6
-                        set rt_last_message to "DNS response id " + to_text(rt_decoded.id) + " does not match query id " + to_text(rt_request.id)
+                        set rt_last_message to "invalid DNS response: " + rt_validation.message
                         if rt_attempt < rt_attempts then
                             set rt_wait to dr_retry_delay(rt_options, rt_attempt)
                             set rt_delays to push(rt_delays, rt_wait)
@@ -822,34 +1086,16 @@ module app_dog_resolver
                     else
                         if rt_decoded.truncated is 1 and rt_request.protocol is "udp" and rt_options.tcp_fallback is yes then
                             set rt_fallback to "tcp"
-                            set rt_tcp_options to dr_options(rt_options)
-                            set rt_tcp_options.protocol to "tcp"
-                            set rt_tcp_build to dr_request_for(rt_name, rt_type, rt_type_parsed.value, rt_tcp_options)
-                            if rt_tcp_build.ok is yes then
-                                set rt_tcp_request to rt_tcp_build.request
-                                set rt_tcp_request.resolver to rt_request.resolver
-                                set rt_tcp_request.state to rt_state
-                                set rt_last_request to rt_tcp_request
-                                set rt_tcp_response to dr_call_transport(transport, rt_tcp_request)
-                                if is_record(rt_tcp_response) and "state" is in keys(rt_tcp_response) then
-                                    set rt_state to rt_tcp_response.state
-                                end
-                                if rt_tcp_response.ok is yes then
-                                    if "json" is in keys(rt_tcp_response) and rt_tcp_response.json is not nothing then
-                                        set rt_decoded to dr_message_from_json(rt_tcp_response.json, rt_tcp_request)
-                                    else
-                                        set rt_decoded to app_dog_wire.dw_parse(dr_strip_tcp_prefix("tcp", dr_option(rt_tcp_response, "wire", [])))
-                                    end
-                                    set rt_request to rt_tcp_request
-                                else
-                                    set rt_decoded to {ok: no, message: dr_text(dr_option(rt_tcp_response, "message", "TCP retry failed"))}
-                                end
-                            else
-                                set rt_decoded to {ok: no, message: rt_tcp_build.message}
-                            end
-                            if rt_decoded.ok is no then
-                                set rt_result to dr_error_result(rt_last_request, "truncated", 7, "UDP response was truncated and the TCP retry failed: " + rt_decoded.message, rt_attempt, rt_fallback, rt_delays, rt_state)
+                            set rt_tcp to dr_tcp_fallback(rt_name, rt_type, rt_type_parsed.value, rt_options, rt_request, rt_state, rt_attempts, rt_delays, transport)
+                            set rt_state to rt_tcp.state
+                            set rt_delays to rt_tcp.retry_delays
+                            set rt_last_request to rt_tcp.request
+                            if rt_tcp.ok is no then
+                                set rt_result to dr_error_result(rt_last_request, "truncated", 7, "UDP response was truncated and the TCP retry failed: " + rt_tcp.message, rt_attempt, rt_fallback, rt_delays, rt_state)
                                 set rt_finished to yes
+                            else
+                                set rt_request to rt_tcp.request
+                                set rt_decoded to rt_tcp.decoded
                             end
                         end
                         if rt_finished is no then

@@ -385,6 +385,9 @@ test "wire: ipv4 validation and ipv6 compression formatting"
     set middle to app_dog_wire.dw_parse_ipv6_text("2001:db8:0:0:1:0:0:1")
     expect app_dog_wire.dw_format_ipv6(middle, 0) to be "2001:db8::1:0:0:1"
     expect app_dog_wire.dw_parse_ipv6_text("1:2:3") to be []
+    expect app_dog_wire.dw_parse_ipv6_text("2001:db8:00000::1") to be []
+    expect app_dog_wire.dw_parse_ipv6_text("1:2:3:4:5:6:7:00008") to be []
+    expect app_dog_wire.dw_parse_ipv6_text("1::2::3") to be []
 end
 
 test "retry: exponential backoff doubles and respects the maximum"
@@ -551,4 +554,348 @@ test "wire: non-byte list elements are rejected without a runtime error"
     expect contains(bad_text.message, "byte values") to be yes
     set bad_range to app_dog_wire.dw_parse([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 300])
     expect bad_range.ok to be no
+end
+
+test "wire: names longer than the 255-byte wire limit are rejected"
+    import app_dog_wire
+    set long_wire to [0, 1, 129, 128, 0, 1, 0, 0, 0, 0, 0, 0]
+    set long_label to bytes.from_text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    set label_round to 0
+    while label_round < 4
+        set long_wire to push(long_wire, 63)
+        for each label_byte in long_label
+            set long_wire to push(long_wire, label_byte)
+        end
+        set label_round to label_round + 1
+    end
+    set long_wire to push(long_wire, 0)
+    set long_wire to push(long_wire, 0)
+    set long_wire to push(long_wire, 1)
+    set long_wire to push(long_wire, 0)
+    set long_wire to push(long_wire, 1)
+    set parsed to app_dog_wire.dw_parse(long_wire)
+    expect parsed.ok to be no
+    expect contains(parsed.message, "255") to be yes
+end
+
+test "wire: reserved label types and malformed rdata are rejected"
+    import app_dog_wire
+    set reserved to [0, 1, 129, 128, 0, 1, 0, 0, 0, 0, 0, 0, 64, 0, 1, 0, 1]
+    set reserved_parsed to app_dog_wire.dw_parse(reserved)
+    expect reserved_parsed.ok to be no
+    expect contains(reserved_parsed.message, "reserved") to be yes
+    set build to app_dog_wire.dw_build_query("badrdata.example.test", 28, 1, 11, yes)
+    set response to app_dog_wire.dw_build_response(build.wire, 0, {}, [{name: "badrdata.example.test.", type_num: 28, class_num: 1, ttl: 60, rdata: [1, 2, 3]}], [], [])
+    set parsed to app_dog_wire.dw_parse(response.wire)
+    expect parsed.ok to be no
+    expect contains(parsed.message, "sixteen") to be yes
+    set txt_build to app_dog_wire.dw_build_query("badtxt.example.test", 16, 1, 12, yes)
+    set txt_response to app_dog_wire.dw_build_response(txt_build.wire, 0, {}, [{name: "badtxt.example.test.", type_num: 16, class_num: 1, ttl: 60, rdata: [5, 97]}], [], [])
+    set txt_parsed to app_dog_wire.dw_parse(txt_response.wire)
+    expect txt_parsed.ok to be no
+    expect contains(txt_parsed.message, "TXT") to be yes
+end
+
+test "resolver: response validation checks qr opcode id and question echo"
+    import app_dog_resolver
+    set request to {name: "net.example.test", qtype: 1, id: 7, protocol: "udp", type: "A"}
+    set good to {qr: 1, opcode: 0, id: 7, questions: [{name: "net.example.test.", type_num: 1}]}
+    expect app_dog_resolver.dr_validate_response(request, good).ok to be yes
+    set qr_bad to {qr: 0, opcode: 0, id: 7, questions: [{name: "net.example.test.", type_num: 1}]}
+    expect contains(app_dog_resolver.dr_validate_response(request, qr_bad).message, "QR") to be yes
+    set opcode_bad to {qr: 1, opcode: 2, id: 7, questions: [{name: "net.example.test.", type_num: 1}]}
+    expect contains(app_dog_resolver.dr_validate_response(request, opcode_bad).message, "opcode") to be yes
+    set id_bad to {qr: 1, opcode: 0, id: 8, questions: [{name: "net.example.test.", type_num: 1}]}
+    expect contains(app_dog_resolver.dr_validate_response(request, id_bad).message, "id") to be yes
+    set no_question to {qr: 1, opcode: 0, id: 7, questions: []}
+    expect contains(app_dog_resolver.dr_validate_response(request, no_question).message, "question section") to be yes
+    set extra_question to {qr: 1, opcode: 0, id: 7, questions: [{name: "net.example.test.", type_num: 1}, {name: "net.example.test.", type_num: 1}]}
+    expect contains(app_dog_resolver.dr_validate_response(request, extra_question).message, "expected 1") to be yes
+    set class_bad to {qr: 1, opcode: 0, id: 7, questions: [{name: "net.example.test.", type_num: 1, class_num: 3}]}
+    expect contains(app_dog_resolver.dr_validate_response(request, class_bad).message, "class") to be yes
+    set name_bad to {qr: 1, opcode: 0, id: 7, questions: [{name: "other.example.test.", type_num: 1}]}
+    expect contains(app_dog_resolver.dr_validate_response(request, name_bad).message, "question name") to be yes
+    set type_bad to {qr: 1, opcode: 0, id: 7, questions: [{name: "net.example.test.", type_num: 28}]}
+    expect contains(app_dog_resolver.dr_validate_response(request, type_bad).message, "question type") to be yes
+end
+
+test "fixtures: id mismatch and non-reply responses retry then exit 6"
+    import app_dog_fixtures
+    set mismatch to app_dog_fixtures.fx_resolve("idmismatch.example.test", "A", {attempts: 2, retry_delay_ms: 1, max_backoff_ms: 2})
+    expect mismatch.exit_code to be 6
+    expect mismatch.status to be "decode"
+    expect mismatch.attempts to be 2
+    expect contains(mismatch.message, "does not match query id") to be yes
+    expect mismatch.transport_state.idmismatch_calls to be 2
+    set qr_bad to app_dog_fixtures.fx_resolve("qr0.example.test", "A", {attempts: 1})
+    expect qr_bad.exit_code to be 6
+    expect qr_bad.status to be "decode"
+    expect contains(qr_bad.message, "not a reply") to be yes
+    expect qr_bad.transport_state.qr0_calls to be 1
+end
+
+test "truncation: tcp fallback keeps the query id and retries transient tcp failures"
+    import app_dog_fixtures
+    set result to app_dog_fixtures.fx_resolve("trunc.example.test", "A", {protocol: "udp", attempts: 1})
+    expect result.exit_code to be 0
+    expect result.fallback to be "tcp"
+    expect result.transport_state.last_udp_id to be result.transport_state.last_id
+    set flaky to app_dog_fixtures.fx_resolve("tcpfail.example.test", "A", {protocol: "udp", attempts: 2, retry_delay_ms: 1, max_backoff_ms: 2})
+    expect flaky.exit_code to be 0
+    expect flaky.fallback to be "tcp"
+    expect flaky.records[0].data to be "192.0.2.72"
+    expect flaky.transport_state.tcpfail_tcp_calls to be 2
+    expect flaky.retry_delays to be [1]
+    set stuck to app_dog_fixtures.fx_resolve("trunc2.example.test", "A", {protocol: "udp", attempts: 1})
+    expect stuck.exit_code to be 7
+    expect stuck.status to be "truncated"
+    expect contains(stuck.message, "still truncated") to be yes
+end
+
+test "rcode: refused and formerr are distinct protocol errors"
+    import app_dog_fixtures
+    set refused to app_dog_fixtures.fx_resolve("refused.example.test", "A", {attempts: 1})
+    expect refused.exit_code to be 6
+    expect refused.status to be "refused"
+    expect contains(refused.message, "REFUSED") to be yes
+    set formerr to app_dog_fixtures.fx_resolve("formerr.example.test", "A", {attempts: 1})
+    expect formerr.exit_code to be 6
+    expect formerr.status to be "formerr"
+    expect contains(formerr.message, "FORMERR") to be yes
+end
+
+test "fixtures: zero ttl and NODATA are preserved without failures"
+    import app_dog_fixtures
+    set zero to app_dog_fixtures.fx_resolve("ttl0.example.test", "A", {})
+    expect zero.exit_code to be 0
+    expect zero.records[0].ttl to be 0
+    expect is_number(zero.records[0].ttl) to be yes
+    set zero_doh to app_dog_fixtures.fx_resolve("ttl0.example.test", "A", {protocol: "https", resolver: "https://fixture.test/resolve", attempts: 1})
+    expect zero_doh.exit_code to be 0
+    expect zero_doh.records[0].ttl to be 0
+    set nodata to app_dog_fixtures.fx_resolve("nodata.example.test", "A", {})
+    expect nodata.exit_code to be 0
+    expect nodata.counts.answer to be 0
+    expect nodata.counts.authority to be 1
+    expect length(nodata.warnings) to be 1
+    expect contains(nodata.warnings[0], "no answers") to be yes
+end
+
+test "render: oversized TXT data is truncated inside the table"
+    import app_dog_fixtures
+    import app_dog_render
+    set result to app_dog_fixtures.fx_resolve("long.example.test", "TXT", {})
+    expect length(result.records[0].data) > 240 to be yes
+    set rendered to app_dog_render.rn_render_text(result, {color: "never"})
+    set prefix to text.slice(result.records[0].data, 0, 240) + "..."
+    expect contains(rendered, prefix) to be yes
+    expect contains(rendered, result.records[0].data) to be no
+end
+
+test "https: invalid doh payloads and resolver urls are rejected"
+    import app_dog_fixtures
+    import app_dog_resolver
+    set bad to app_dog_fixtures.fx_resolve("baddoh.example.test", "A", {protocol: "https", resolver: "https://fixture.test/resolve", attempts: 2, retry_delay_ms: 1, max_backoff_ms: 2})
+    expect bad.exit_code to be 6
+    expect bad.status to be "decode"
+    expect bad.attempts to be 2
+    expect contains(bad.message, "Status") to be yes
+    set request to {name: "x.example.test", qtype: 1, type: "A", id: 5}
+    expect app_dog_resolver.dr_message_from_json({Answer: []}, request).ok to be no
+    expect app_dog_resolver.dr_message_from_json([], request).ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns.google/resolve").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("https", "dns.google/resolve").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("https", "ftp://dns.google/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns google/resolve").ok to be no
+end
+
+test "https: retryable doh network failures recover with backoff"
+    import app_dog_fixtures
+    set result to app_dog_fixtures.fx_resolve("httpfail.example.test", "A", {protocol: "https", resolver: "https://fixture.test/resolve", attempts: 2, retry_delay_ms: 2, max_backoff_ms: 3})
+    expect result.exit_code to be 0
+    expect result.attempts to be 2
+    expect result.records[0].data to be "192.0.2.74"
+    expect result.retry_delays to be [2]
+    expect result.transport_state.httpfail_calls to be 2
+end
+
+test "json: every supported type keeps numeric ttl and documented schema"
+    import app_dog_fixtures
+    import app_dog_render
+    set types to ["A", "AAAA", "MX", "TXT", "NS", "SOA", "CNAME"]
+    for each schema_type in types
+        set result to app_dog_fixtures.fx_resolve("net.example.test", schema_type, {})
+        set parsed to json.parse(app_dog_render.rn_render_json(result))
+        expect parsed.schema to be "app-dog/v1"
+        expect parsed.query.type to be schema_type
+        expect length(parsed.records) > 0 to be yes
+        for each schema_record in parsed.records
+            expect is_number(schema_record.ttl) to be yes
+            expect schema_record.ttl >= 0 to be yes
+        end
+    end
+end
+
+test "cli: nxdomain and servfail keep distinct statuses and stderr diagnostics"
+    import app_dog_fixtures
+    set nx to app_dog_fixtures.fx_cli(["missing.example.test", "A"])
+    set sf to app_dog_fixtures.fx_cli(["fail.example.test", "A", "--retries", "0"])
+    expect nx.exit_code to be 3
+    expect sf.exit_code to be 2
+    expect nx.exit_code is not sf.exit_code to be yes
+    expect contains(nx.stderr, "NXDOMAIN") to be yes
+    expect contains(sf.stderr, "SERVFAIL") to be yes
+end
+
+test "cli: inline options terminator quiet and color validation"
+    import app_dog_fixtures
+    set inline to app_dog_fixtures.fx_cli(["net.example.test", "--type=MX", "--protocol=udp", "--color=never", "--id", "7", "--json"])
+    expect inline.exit_code to be 0
+    set parsed to json.parse(inline.output)
+    expect parsed.query.type to be "MX"
+    expect parsed.query.id to be 7
+    expect parsed.query.protocol to be "udp"
+    expect parsed.records[0].ttl to be 900
+    set terminated to app_dog_fixtures.fx_cli(["net.example.test", "--", "A"])
+    expect terminated.exit_code to be 0
+    expect contains(terminated.output, "ANSWER SECTION") to be yes
+    set bad_color to app_dog_fixtures.fx_cli(["net.example.test", "--color=rainbow"])
+    expect bad_color.exit_code to be 1
+    expect contains(bad_color.stderr, "color mode") to be yes
+    set quiet to app_dog_fixtures.fx_cli(["--quiet"])
+    expect quiet.exit_code to be 1
+    expect quiet.stderr to be ""
+end
+
+test "wire: txt rdata builder splits values longer than 255 bytes"
+    import app_dog_wire
+    set value to ""
+    while length(value) < 300
+        set value to value + "abcdefghij"
+    end
+    set value to text.slice(value, 0, 300)
+    set build to app_dog_wire.dw_build_query("longtxt.example.test", 16, 1, 21, yes)
+    set response to app_dog_wire.dw_build_response(build.wire, 0, {}, [{name: "longtxt.example.test.", type_num: 16, class_num: 1, ttl: 30, rdata: app_dog_wire.dw_rdata_txt([value])}], [], [])
+    set parsed to app_dog_wire.dw_parse(response.wire)
+    expect parsed.ok to be yes
+    expect length(parsed.answers[0].txt) to be 2
+    expect length(parsed.answers[0].txt[0]) to be 255
+    expect length(parsed.answers[0].txt[1]) to be 45
+    expect text.join(parsed.answers[0].txt, "") to be value
+end
+
+test "wire: unknown record types keep raw rdata and numeric type names"
+    import app_dog_wire
+    set build to app_dog_wire.dw_build_query("raw.example.test", 99, 1, 22, yes)
+    set response to app_dog_wire.dw_build_response(build.wire, 0, {}, [{name: "raw.example.test.", type_num: 99, class_num: 1, ttl: 7, rdata: [1, 2, 171, 255]}], [], [])
+    set parsed to app_dog_wire.dw_parse(response.wire)
+    expect parsed.ok to be yes
+    expect parsed.answers[0].type to be "TYPE99"
+    expect parsed.answers[0].ttl to be 7
+    expect parsed.answers[0].data to be "\\# 4 0102ABFF"
+end
+
+test "resolver: doh url construction handles case ports paths and queries"
+    import app_dog_resolver
+    set upper to app_dog_resolver.dr_doh_url("HTTPS://dns.example.test:443", "net.example.test", "AAAA")
+    expect contains(upper, "HTTPS://dns.example.test:443/resolve?") to be yes
+    expect contains(upper, "name=net.example.test") to be yes
+    expect contains(upper, "type=AAAA") to be yes
+    expect contains(upper, "ct=application/dns-json") to be yes
+    set custom to app_dog_resolver.dr_doh_url("https://dns.example.test/custom", "x.example.test", "MX")
+    expect contains(custom, "https://dns.example.test/custom?name=x.example.test") to be yes
+    expect contains(custom, "/custom/resolve") to be no
+    set root to app_dog_resolver.dr_doh_url("https://dns.example.test/", "x.example.test", "A")
+    expect contains(root, "https://dns.example.test/resolve?name=x.example.test") to be yes
+    set query to app_dog_resolver.dr_doh_url("https://dns.example.test/resolve?foo=bar", "x.example.test", "A")
+    expect contains(query, "/resolve?foo=bar&name=x.example.test") to be yes
+    set encoded to app_dog_resolver.dr_doh_url("https://dns.example.test/resolve", "a b", "A")
+    expect contains(encoded, "name=a%20b") to be yes
+    set unicode to app_dog_resolver.dr_doh_url("https://dns.example.test/resolve", "é.example.test", "A")
+    expect contains(unicode, "name=%C3%A9.example.test") to be yes
+end
+
+test "resolver: doh and raw resolver validation reject malformed hosts and ports"
+    import app_dog_resolver
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns.example.test:443/resolve").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("https", "HTTPS://DNS.EXAMPLE.TEST/resolve").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("https", "https://[2001:db8::1]:443/resolve").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("https", "dns.example.test:443/resolve").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("https", "https://[2001:db8::1/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://user:pass@dns.example.test/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns.example.test:0/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns.example.test:99999/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns.example.test:/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://[2001:db8::1]:/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://dns..example.test/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("https", "https://" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + ".example.test/resolve").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("udp", "dns.example.test:53").ok to be yes
+    expect app_dog_resolver.dr_resolver_valid("udp", "dns.example.test:").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("udp", "[::1]:").ok to be no
+    expect app_dog_resolver.dr_resolver_valid("udp", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.test:53").ok to be no
+end
+
+test "https: doh question echo mismatch is rejected and retried"
+    import app_dog_fixtures
+    import app_dog_resolver
+    set result to app_dog_fixtures.fx_resolve("dohmismatch.example.test", "A", {protocol: "https", resolver: "https://fixture.test/resolve", attempts: 2, retry_delay_ms: 1, max_backoff_ms: 2})
+    expect result.exit_code to be 6
+    expect result.status to be "decode"
+    expect result.attempts to be 2
+    expect contains(result.message, "question name") to be yes
+    expect result.transport_state.dohmismatch_calls to be 2
+    set request to {name: "x.example.test", qtype: 1, type: "A", id: 9}
+    set missing_echo to app_dog_resolver.dr_message_from_json({Status: 0, Answer: []}, request)
+    expect missing_echo.ok to be yes
+    set wrong_name to app_dog_resolver.dr_message_from_json({Status: 0, Question: [{name: "y.example.test", type: "A"}], Answer: []}, request)
+    expect wrong_name.ok to be no
+    expect contains(wrong_name.message, "question name") to be yes
+    set wrong_type to app_dog_resolver.dr_message_from_json({Status: 0, Question: [{name: "x.example.test", type: "AAAA"}], Answer: []}, request)
+    expect wrong_type.ok to be no
+    expect contains(wrong_type.message, "question type") to be yes
+    set lowercase to app_dog_resolver.dr_message_from_json({status: 0, question: [{name: "x.example.test", type: "A"}], answer: [{name: "x.example.test", type: "A", ttl: 15, data: "192.0.2.99"}]}, request)
+    expect lowercase.ok to be yes
+    expect length(lowercase.answers) to be 1
+    expect lowercase.answers[0].ttl to be 15
+end
+
+test "https: doh txt parser keeps multiple character strings and ttl"
+    import app_dog_resolver
+    set record to app_dog_resolver.dr_rr_from_json({name: "txt.example.test", type: "TXT", TTL: 45, data: "\"hello\" \"world\""}, "answer")
+    expect record.type to be "TXT"
+    expect record.ttl to be 45
+    expect record.txt to be ["hello", "world"]
+    set mx to app_dog_resolver.dr_rr_from_json({name: "mx.example.test", type: "MX", TTL: 20, data: "10 mail.example.test"}, "answer")
+    expect mx.preference to be 10
+    expect mx.target to be "mail.example.test."
+end
+
+test "fixtures: every supported type resolves over udp tcp and tls"
+    import app_dog_fixtures
+    set protocols to ["udp", "tcp", "tls"]
+    set types to ["A", "AAAA", "MX", "TXT", "NS", "SOA", "CNAME"]
+    for each protocol in protocols
+        for each record_type in types
+            set result to app_dog_fixtures.fx_resolve("net.example.test", record_type, {protocol: protocol, attempts: 1})
+            expect result.exit_code to be 0
+            expect result.query.protocol to be protocol
+            expect length(result.records) > 0 to be yes
+            expect result.records[0].ttl >= 0 to be yes
+        end
+    end
+end
+
+test "cli: explicit resolver timeout and tcp fallback flags reach the query"
+    import app_dog_fixtures
+    set run to app_dog_fixtures.fx_cli(["net.example.test", "A", "--resolver", "@dns.example.test:53", "--timeout", "1", "--retries", "0", "--no-tcp-fallback", "--json"])
+    expect run.exit_code to be 0
+    set parsed to json.parse(run.output)
+    expect parsed.query.resolver to be "dns.example.test:53"
+    expect parsed.query.protocol to be "udp"
+    expect parsed.attempts to be 1
+    set truncated to app_dog_fixtures.fx_cli(["trunc.example.test", "A", "--no-tcp-fallback", "--json"])
+    expect truncated.exit_code to be 7
+    expect contains(truncated.stderr, "truncated") to be yes
 end

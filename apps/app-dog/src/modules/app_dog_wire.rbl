@@ -321,6 +321,7 @@ module app_dog_wire
         set rn_jumped to no
         set rn_visited to []
         set rn_hops to 0
+        set rn_total to 0
         while rn_hops < DW_MAX_POINTER_HOPS
             set rn_hops to rn_hops + 1
             if rn_cursor < 0 or rn_cursor >= length(data) then
@@ -365,6 +366,10 @@ module app_dog_wire
                 end
                 set rn_label to dw_slice_bytes(data, rn_cursor + 1, rn_length)
                 set rn_labels to push(rn_labels, dw_label_text(rn_label))
+                set rn_total to rn_total + rn_length + 1
+                if rn_total + 1 > DW_MAX_NAME_BYTES then
+                    give back {ok: no, name: "", next: offset, message: "DNS name exceeds 255 bytes"}
+                end
                 set rn_cursor to rn_cursor + 1 + rn_length
                 if rn_jumped is no then
                     set rn_next to rn_cursor
@@ -408,6 +413,9 @@ module app_dog_wire
         set hv_text to text.lowercase(text.trim(dw_text(value)))
         if hv_text is "" then
             give back {ok: no, value: 0, message: "empty IPv6 group"}
+        end
+        if length(hv_text) > 4 then
+            give back {ok: no, value: 0, message: "IPv6 group is longer than four hex digits"}
         end
         set hv_value to 0
         set hv_index to 0
@@ -898,8 +906,19 @@ module app_dog_wire
         set rt_wire to []
         for each rt_value in strings
             set rt_bytes to bytes.from_text(dw_text(rt_value))
-            set rt_wire to push(rt_wire, length(rt_bytes) % 256)
-            set rt_wire to dw_append_bytes(rt_wire, rt_bytes)
+            set rt_offset to 0
+            if length(rt_bytes) is 0 then
+                set rt_wire to push(rt_wire, 0)
+            end
+            while rt_offset < length(rt_bytes)
+                set rt_length to length(rt_bytes) - rt_offset
+                if rt_length > 255 then
+                    set rt_length to 255
+                end
+                set rt_wire to push(rt_wire, rt_length)
+                set rt_wire to dw_append_bytes(rt_wire, dw_slice_bytes(rt_bytes, rt_offset, rt_length))
+                set rt_offset to rt_offset + rt_length
+            end
         end
         give back rt_wire
     end

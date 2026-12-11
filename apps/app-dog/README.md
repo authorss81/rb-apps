@@ -18,10 +18,16 @@ $ rb run src/app-dog.rbl net.example.test TXT --no-color
 - `app-dog/v1` JSON output for one or many types
 - Configurable resolver, protocol, timeout hint, retries, and exponential
   backoff with a cap
-- UDP truncation detection with a TCP retry fallback
+- UDP truncation detection with a TCP retry fallback that preserves the query
+  id and retries transient TCP failures with the same backoff policy
+- Reply validation for QR, opcode, query id, and echoed question name/type
+- Bounded DNS names and resource records, with malformed label, RDATA, TXT,
+  AAAA, and SOA payloads rejected before rendering
 - Distinct usage, SERVFAIL, NXDOMAIN, timeout, decode, truncation, and
   transport-blocked statuses
-- Deterministic in-process fixture resolver for every supported record type
+- Deterministic in-process fixture resolver for every supported record type,
+  including NXDOMAIN, SERVFAIL, timeout, truncated UDP/TCP, zero TTL, NODATA,
+  malformed replies, and retryable DoH failures
 
 ## Protocols and transport
 
@@ -145,11 +151,19 @@ statuses are:
 
 `src/modules/app_dog_fixtures.rbl` is a deterministic in-process resolver for
 `net.example.test` (all record types), `missing.example.test` (NXDOMAIN with an
-authority SOA), `fail.example.test` (SERVFAIL then success), `slow.example.test`
-(timeout then success), `trunc.example.test` (UDP TC=1 then full TCP answer),
-`http.example.test` (DoH JSON), and `bad.example.test` (malformed wire). It
-threads runtime state through transport responses so retries, counts, and
-fallback behavior are observable.
+authority SOA), `nodata.example.test` (NOERROR with authority and no answer),
+`fail.example.test` (SERVFAIL then success), `slow.example.test` (timeout then
+success), `trunc.example.test` (UDP TC=1 then full TCP answer),
+`tcpfail.example.test` (UDP TC=1, transient TCP timeout, then success),
+`trunc2.example.test` (still truncated over TCP), `http.example.test` (DoH
+JSON), `httpfail.example.test` (retryable DoH failure then success),
+`baddoh.example.test` (JSON without a numeric Status), `dohmismatch.example.test`
+(DoH question echo that does not match the query), `bad.example.test`
+(malformed wire), `idmismatch.example.test` and `qr0.example.test` (invalid
+replies), `refused.example.test`, `formerr.example.test`, `ttl0.example.test`,
+and `long.example.test` (oversized TXT). It threads runtime state through
+transport responses so retries, query ids, counts, and fallback behavior are
+observable.
 
 Run the suite from this directory:
 
