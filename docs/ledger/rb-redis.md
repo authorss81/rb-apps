@@ -16,3 +16,10 @@
 - Multibyte RESP bulk cursor advancement was hardened in app code (byte-size vs char-index handling) with regression tests.
 - Slice 3 edge hardening added `SETEX`/`PSETEX`, absolute-deadline AOF rewriting for relative expiry writes, delayed-restart expiry tests, and mixed durable `COPY`/`RENAME`/`DEL` replay coverage. No new core blockers.
 - Slice 2 recovery edge coverage adds int64 boundary counters, conditional `EXPIRE` GT/LT/NX/XX deadline checks, malformed RESP and inline quoting, multibyte snapshot round trips, AOF repair prefix preservation, TTL-preserving string mutations, `COPY`/`RENAME`/glob edges, and CLI option validation. No new core blockers.
+- Slice 3 final hardening made AOF verification report byte-exact valid
+  prefixes for multibyte keys and values, so repair keeps every complete frame
+  instead of truncating inside a multibyte payload. Whitespace-only tails are
+  now treated as truncated frames. Expiry values that would overflow the int64
+  millisecond deadline are rejected before mutating a key, and `COMMAND
+  GETKEYS FLUSHALL` now reports a keyless command. Added
+  `rb-redis_slice3_final_hardening_test.rbl`. No new core blockers.

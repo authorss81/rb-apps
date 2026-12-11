@@ -1,0 +1,236 @@
+test "prod-hardening: empty command file and blank-line command file are safe no-ops"
+    import RbRedis
+    set empty_path to "tests/.rb_redis_prod_empty.cmd"
+    set blank_path to "tests/.rb_redis_prod_blank.cmd"
+    for each stale in [empty_path, blank_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(empty_path, "")
+    files.write(blank_path, "\n\n  \n")
+    set empty_ran to RbRedis.run_command(["--command-file", empty_path])
+    expect empty_ran.ok to be yes
+    expect empty_ran.output to be ""
+    set blank_ran to RbRedis.run_command(["--command-file", blank_path])
+    expect blank_ran.ok to be yes
+    expect blank_ran.output to be ""
+    for each stale in [empty_path, blank_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "prod-hardening: snapshot round-trips empty store and preserves configured paths"
+    import RbRedis
+    set path to "tests/.rb_redis_prod_empty.snapshot"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET dbfilename " + path + "\r\n").server
+    set saved to RbRedis.save_snapshot(server, path)
+    expect saved.ok to be yes
+    expect saved.entries to be 0
+    set loaded to RbRedis.load_snapshot(RbRedis.new_server(0), path)
+    expect loaded.ok to be yes
+    expect loaded.entries to be 0
+    expect length(loaded.server.store) to be 0
+    expect loaded.server.persistence_path to be path
+    expect RbRedis.execute_text(loaded.server, 1, "DBSIZE\r\n").response to be ":0\r\n"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "prod-hardening: aof replay of empty file is a clean no-op"
+    import RbRedis
+    set path to "tests/.rb_redis_prod_empty.aof"
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(path, "")
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 0
+    expect replayed.recovered to be no
+    expect length(replayed.errors) to be 0
+    expect replayed.server.aof_path to be path
+    for each stale in [path, path + ".bak", path + ".tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+
+test "prod-hardening: CONFIG maxclients zero means unlimited and shutdown rejects accepts"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set limited to RbRedis.execute_text(server, 1, "CONFIG SET maxclients 0\r\n")
+    expect limited.response to be "+OK\r\n"
+    set server to limited.server
+    set a2 to RbRedis.accept_client(server, 2)
+    expect a2.ok to be yes
+    set server to a2.server
+    set a3 to RbRedis.accept_client(server, 3)
+    expect a3.ok to be yes
+    set server to a3.server
+    set shut to RbRedis.shutdown_server(server)
+    expect shut.ok to be yes
+    expect shut.server.shutting_down to be yes
+    set rejected to RbRedis.accept_client(shut.server, 99)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "shutting down") to be yes
+    set fed to RbRedis.feed_client(shut.server, 2, "PING\r\n")
+    expect fed.ok to be no
+end
+
+test "prod-hardening: idle timeout reaps inactive clients and keeps active ones"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.accept_client(server, 2).server
+    set server to RbRedis.execute_text(server, 1, "CONFIG SET timeout 5\r\n").server
+    set server.clock to 6
+    set ticked to RbRedis.dispatch_event(server, {kind: "tick"})
+    expect ticked.ok to be yes
+    set c1 to RbRedis.client_find(ticked.server, 1)
+    set c2 to RbRedis.client_find(ticked.server, 2)
+    expect c1 is nothing to be no
+    expect c2 is nothing to be no
+    expect c1.closing to be yes
+    expect c2.closing to be yes
+    expect ticked.server.stats.idle_closed >= 2 to be yes
+    set collected to RbRedis.collect_output(ticked.server)
+    expect RbRedis.client_find(collected.server, 1) is nothing to be yes
+    expect RbRedis.client_find(collected.server, 2) is nothing to be yes
+end
+
+test "prod-hardening: explicit expiry and persist edge cases behave safely"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    expect RbRedis.execute_text(server, 1, "EXPIRE missing 10\r\n").response to be ":0\r\n"
+    expect RbRedis.execute_text(server, 1, "PERSIST missing\r\n").response to be ":0\r\n"
+    set server to RbRedis.execute_text(server, 1, "SET k v\r\n").server
+    expect RbRedis.execute_text(server, 1, "PERSIST k\r\n").response to be ":0\r\n"
+    set server to RbRedis.execute_text(server, 1, "EXPIRE k 10 NX\r\n").server
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":10\r\n"
+    set nx_again to RbRedis.execute_text(server, 1, "EXPIRE k 20 NX\r\n")
+    expect nx_again.response to be ":0\r\n"
+    set server to nx_again.server
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":10\r\n"
+    set xx to RbRedis.execute_text(server, 1, "EXPIRE k 20 XX\r\n")
+    expect xx.response to be ":1\r\n"
+    set server to xx.server
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":20\r\n"
+    set persisted to RbRedis.execute_text(server, 1, "PERSIST k\r\n")
+    expect persisted.response to be ":1\r\n"
+    expect RbRedis.execute_text(persisted.server, 1, "TTL k\r\n").response to be ":-1\r\n"
+end
+
+test "prod-hardening: GETEX no-option keeps ttl and SET KEEPTTL preserves expiry"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET k v EX 100\r\n").server
+    set got to RbRedis.execute_text(server, 1, "GETEX k\r\n")
+    expect got.response to be "$1\r\nv\r\n"
+    set server to got.server
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":100\r\n"
+    set replaced to RbRedis.execute_text(server, 1, "SET k v2 KEEPTTL\r\n")
+    expect replaced.response to be "+OK\r\n"
+    set server to replaced.server
+    expect RbRedis.store_get(server.store, "k").value to be "v2"
+    expect RbRedis.execute_text(server, 1, "TTL k\r\n").response to be ":100\r\n"
+end
+
+test "prod-hardening: rename copy and scan edge cases are deterministic"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "MSET a 1 b 2 c 3\r\n").server
+    expect RbRedis.execute_text(server, 1, "RENAME a a\r\n").response to be "+OK\r\n"
+    expect RbRedis.execute_text(server, 1, "RENAMENX b c\r\n").response to be ":0\r\n"
+    set copied to RbRedis.execute_text(server, 1, "COPY b b2\r\n")
+    expect copied.response to be ":1\r\n"
+    set server to copied.server
+    expect RbRedis.execute_text(server, 1, "GET b2\r\n").response to be "$1\r\n2\r\n"
+    set bad_db to RbRedis.execute_text(server, 1, "COPY b b3 DB 2\r\n")
+    expect starts_with(bad_db.response, "-ERR ") to be yes
+    expect contains(bad_db.response, "DB index") to be yes
+    set scan to RbRedis.execute_text(server, 1, "SCAN 0 MATCH b* COUNT 10 TYPE string\r\n")
+    expect starts_with(scan.response, "*2\r\n") to be yes
+    expect contains(scan.response, "b2") to be yes
+    set bad_cursor to RbRedis.execute_text(server, 1, "SCAN nope\r\n")
+    expect starts_with(bad_cursor.response, "-ERR ") to be yes
+end
+
+test "prod-hardening: counters reject overflow and bad arithmetic input"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET n 9223372036854775807\r\n").server
+    set overflow to RbRedis.execute_text(server, 1, "INCR n\r\n")
+    expect starts_with(overflow.response, "-ERR ") to be yes
+    expect contains(overflow.response, "overflow") to be yes
+    expect RbRedis.store_get(overflow.server.store, "n").value to be "9223372036854775807"
+    set server to RbRedis.execute_text(overflow.server, 1, "SET m -9223372036854775808\r\n").server
+    set under to RbRedis.execute_text(server, 1, "DECR m\r\n")
+    expect starts_with(under.response, "-ERR ") to be yes
+    expect contains(under.response, "overflow") to be yes
+    set bad to RbRedis.execute_text(server, 1, "INCRBY n 1.5\r\n")
+    expect starts_with(bad.response, "-ERR ") to be yes
+end
+
+test "prod-hardening: command-file save failure is reported and command errors are surfaced"
+    import RbRedis
+    set cmd_path to "tests/.rb_redis_prod_err.cmd"
+    for each stale in [cmd_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(cmd_path, "SET ok 1\r\n")
+    set ran to RbRedis.run_command(["--save", "tests/no_such_dir/out.snapshot", "--command-file", cmd_path])
+    expect ran.ok to be no
+    expect contains(ran.output, "+OK") to be yes
+    expect contains(ran.message, "cannot save snapshot") to be yes
+    files.write(cmd_path, "*1\r\n$3\r\nSET\r\n$1\r\nx\r\n")
+    set bad to RbRedis.run_command(["--command-file", cmd_path])
+    expect bad.ok to be no
+    expect contains(bad.message, "Protocol error") to be yes
+    files.delete(cmd_path)
+end
+
+test "prod-hardening: events CLI rejects bad json and shutdown event drains outputs"
+    import RbRedis
+    set bad_path to "tests/.rb_redis_prod_bad.json"
+    set ok_path to "tests/.rb_redis_prod_events.json"
+    for each stale in [bad_path, ok_path]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(bad_path, "{not json")
+    set bad to RbRedis.run_command(["--events", bad_path])
+    expect bad.ok to be no
+    expect contains(bad.message, "invalid event JSON") to be yes
+    files.write(ok_path, "[{\"kind\":\"accept\",\"client\":1},{\"kind\":\"data\",\"client\":1,\"data\":\"PING\\r\\n\"},{\"kind\":\"shutdown\"}]")
+    set ok to RbRedis.run_command(["--events", ok_path])
+    expect ok.ok to be yes
+    expect contains(ok.output, "+PONG") to be yes
+    expect ok.server.shutting_down to be yes
+    expect length(ok.server.clients) to be 0
+    files.delete(bad_path)
+    files.delete(ok_path)
+end

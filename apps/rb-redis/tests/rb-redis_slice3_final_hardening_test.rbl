@@ -1,0 +1,130 @@
+test "slice3 final: multibyte AOF verification uses byte offsets and repairs the valid prefix"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_final_multibyte.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    expect RbRedis.aof_append(path, ["SET", "café", "naïve"]).ok to be yes
+    expect RbRedis.aof_append(path, ["SET", "日本", "語"]).ok to be yes
+    set clean to RbRedis.aof_verify(path)
+    expect clean.ok to be yes
+    expect clean.frames to be 2
+    expect clean.valid_bytes to be clean.bytes
+    expect clean.truncated to be no
+    files.append(path, "*3\r\n$3\r\nSET\r\n$1\r\nz\r\n$5\r\nshort")
+    set truncated to RbRedis.aof_verify(path)
+    expect truncated.ok to be yes
+    expect truncated.frames to be 2
+    expect truncated.valid_bytes to be clean.bytes
+    expect truncated.truncated to be yes
+    set repaired to RbRedis.aof_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.frames to be 2
+    expect repaired.dropped > 0 to be yes
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 2
+    expect RbRedis.store_get(replayed.server.store, "café").value to be "naïve"
+    expect RbRedis.store_get(replayed.server.store, "日本").value to be "語"
+    expect RbRedis.store_get(replayed.server.store, "z").found to be no
+    files.append(path, "*1\r\n$x\r\n")
+    set invalid to RbRedis.aof_verify(path)
+    expect invalid.ok to be no
+    expect invalid.invalid to be yes
+    expect invalid.frames to be 2
+    expect invalid.valid_bytes to be clean.bytes
+    set repaired_bad to RbRedis.aof_repair(path)
+    expect repaired_bad.ok to be yes
+    expect repaired_bad.repaired to be yes
+    expect repaired_bad.frames to be 2
+    set restored to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect restored.ok to be yes
+    expect restored.applied to be 2
+    expect RbRedis.store_get(restored.server.store, "café").value to be "naïve"
+    expect RbRedis.store_get(restored.server.store, "日本").value to be "語"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3 final: a whitespace-only AOF tail is reported and repaired as truncated"
+    import RbRedis
+    set path to "tests/.rb_redis_slice3_final_tail.aof"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+    files.write(path, "SET a 1\r\n\r")
+    set verified to RbRedis.aof_verify(path)
+    expect verified.ok to be yes
+    expect verified.frames to be 1
+    expect verified.truncated to be yes
+    expect verified.valid_bytes to be verified.bytes - 1
+    set repaired to RbRedis.aof_repair(path)
+    expect repaired.ok to be yes
+    expect repaired.repaired to be yes
+    expect repaired.frames to be 1
+    expect repaired.dropped to be 1
+    expect files.read(path) to be "SET a 1\r\n"
+    expect files.read(repaired.backup) to be "SET a 1\r\n\r"
+    set replayed to RbRedis.aof_replay(RbRedis.new_server(0), path)
+    expect replayed.ok to be yes
+    expect replayed.applied to be 1
+    expect replayed.recovered to be no
+    expect RbRedis.store_get(replayed.server.store, "a").value to be "1"
+    for each stale in [path, path + ".bak", path + ".tmp", path + ".bak.tmp"]
+        if files.exists(stale) then
+            files.delete(stale)
+        end
+    end
+end
+test "slice3 final: overflowing expiry deadlines are rejected without mutating keys"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    set server to RbRedis.execute_text(server, 1, "SET k old\r\n").server
+    set expire_big to RbRedis.execute_text(server, 1, "EXPIRE k 9223372036854775807\r\n")
+    expect starts_with(expire_big.response, "-ERR ") to be yes
+    expect contains(expire_big.response, "invalid expire time") to be yes
+    expect RbRedis.store_get(expire_big.server.store, "k").value to be "old"
+    expect starts_with(RbRedis.execute_text(expire_big.server, 1, "TTL k\r\n").response, ":-1\r\n") to be yes
+    set server to expire_big.server
+    set setex_big to RbRedis.execute_text(server, 1, "SETEX k 9223372036854775807 new\r\n")
+    expect starts_with(setex_big.response, "-ERR ") to be yes
+    expect contains(setex_big.response, "invalid expire time") to be yes
+    expect RbRedis.store_get(setex_big.server.store, "k").value to be "old"
+    expect starts_with(RbRedis.execute_text(setex_big.server, 1, "TTL k\r\n").response, ":-1\r\n") to be yes
+    set server to setex_big.server
+    set set_big to RbRedis.execute_text(server, 1, "SET k new EX 9223372036854775807\r\n")
+    expect starts_with(set_big.response, "-ERR ") to be yes
+    expect contains(set_big.response, "invalid expire time") to be yes
+    expect RbRedis.store_get(set_big.server.store, "k").value to be "old"
+    expect starts_with(RbRedis.execute_text(set_big.server, 1, "TTL k\r\n").response, ":-1\r\n") to be yes
+    set server to set_big.server
+    set getex_big to RbRedis.execute_text(server, 1, "GETEX k EX 9223372036854775807\r\n")
+    expect starts_with(getex_big.response, "-ERR ") to be yes
+    expect contains(getex_big.response, "invalid expire time") to be yes
+    expect RbRedis.store_get(getex_big.server.store, "k").value to be "old"
+    expect starts_with(RbRedis.execute_text(getex_big.server, 1, "TTL k\r\n").response, ":-1\r\n") to be yes
+    set server to getex_big.server
+    set expireat_big to RbRedis.execute_text(server, 1, "EXPIREAT k 9223372036854775807\r\n")
+    expect starts_with(expireat_big.response, "-ERR ") to be yes
+    expect contains(expireat_big.response, "invalid expire time") to be yes
+    expect RbRedis.store_get(expireat_big.server.store, "k").value to be "old"
+    set valid to RbRedis.execute_text(expireat_big.server, 1, "PEXPIREAT k 9223372036854775807\r\n")
+    expect valid.response to be ":1\r\n"
+    expect RbRedis.store_get(valid.server.store, "k").value to be "old"
+end
+test "slice3 final: COMMAND GETKEYS treats both flush commands as keyless"
+    import RbRedis
+    set server to RbRedis.new_server(0)
+    set server to RbRedis.accept_client(server, 1).server
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS FLUSHDB\r\n").response to be "*0\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS FLUSHALL\r\n").response to be "*0\r\n"
+    expect RbRedis.execute_text(server, 1, "COMMAND GETKEYS flushall ASYNC\r\n").response to be "*0\r\n"
+end

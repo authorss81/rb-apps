@@ -107,6 +107,10 @@ apps/rb-redis/
   tests/rb-redis_slice3_edge_test.rbl
                                SETEX/PSETEX, absolute AOF deadlines, delayed
                                restart expiry, and mixed durable writes
+  tests/rb-redis_slice3_final_hardening_test.rbl
+                               multibyte AOF byte offsets, truncated whitespace
+                               tails, expiry overflow rejection, and keyless
+                               FLUSHALL metadata
   tests/rb-redis_slice2_cli_durability_test.rbl
                                CLI write-only AOF logging for commands, command
                                files, and events, replay-only mode, relative
@@ -393,6 +397,12 @@ validation, and the `--appendonly`, `--print-config`, `--verify-aof`,
 Slice 3 edge coverage adds `SETEX`/`PSETEX`, absolute-deadline rewriting for
 relative expiry writes, delayed-restart expiry behavior, and mixed
 `SETEX`/`COPY`/`RENAME`/`DEL` AOF replay.
+
+Slice 3 final hardening makes AOF verification and repair byte-exact for
+multibyte keys and values, treats whitespace-only tails as truncated frames,
+rejects relative and absolute expiry values that would overflow the int64
+millisecond deadline without mutating the key, and teaches `COMMAND GETKEYS`
+that `FLUSHALL` is keyless.
 
 Slice 2 CLI durability coverage verifies that `--aof` appends only successful
 writes from `--command`, `--command-file`, and `--events` runs, that

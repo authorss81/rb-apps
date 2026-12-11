@@ -579,7 +579,7 @@ module RbRedis
             end
             give back [arg_text(ck_command[1])]
         end
-        if ck_name is "PING" or ck_name is "ECHO" or ck_name is "KEYS" or ck_name is "DBSIZE" or ck_name is "FLUSHDB" or ck_name is "RANDOMKEY" or ck_name is "SCAN" or ck_name is "SELECT" or ck_name is "CLIENT" or ck_name is "COMMAND" or ck_name is "CONFIG" or ck_name is "INFO" or ck_name is "SAVE" or ck_name is "BGSAVE" or ck_name is "LASTSAVE" or ck_name is "BGREWRITEAOF" or ck_name is "MULTI" or ck_name is "EXEC" or ck_name is "DISCARD" or ck_name is "UNWATCH" or ck_name is "QUIT" then
+        if ck_name is "PING" or ck_name is "ECHO" or ck_name is "KEYS" or ck_name is "DBSIZE" or ck_name is "FLUSHDB" or ck_name is "FLUSHALL" or ck_name is "RANDOMKEY" or ck_name is "SCAN" or ck_name is "SELECT" or ck_name is "CLIENT" or ck_name is "COMMAND" or ck_name is "CONFIG" or ck_name is "INFO" or ck_name is "SAVE" or ck_name is "BGSAVE" or ck_name is "LASTSAVE" or ck_name is "BGREWRITEAOF" or ck_name is "MULTI" or ck_name is "EXEC" or ck_name is "DISCARD" or ck_name is "UNWATCH" or ck_name is "QUIT" then
             give back []
         end
         give back nothing
@@ -905,6 +905,18 @@ module RbRedis
             give back edl_value
         end
         give back nothing
+    end
+    to deadline_in_int64(dli_at)
+        if not is_number(dli_at) then
+            give back no
+        end
+        if dli_at > to_number(INT64_MAX_DIGITS) then
+            give back no
+        end
+        if dli_at < -to_number(INT64_MIN_MAG) then
+            give back no
+        end
+        give back yes
     end
     to expire_apply(exa_server, exa_key, exa_at, exa_mode)
         set exa_found to store_get(exa_server.store, exa_key)
@@ -2090,7 +2102,7 @@ module RbRedis
         while length(vfy_buffer) > 0
             set vfy_parsed to parse_command(vfy_buffer)
             if vfy_parsed.need_more is yes then
-                if trim(vfy_buffer) is not "" then
+                if vfy_buffer is not "" then
                     set vfy_truncated to yes
                     set vfy_message to "truncated append-only tail"
                 end
@@ -2104,8 +2116,9 @@ module RbRedis
             if vfy_parsed.consumed <= 0 then
                 break
             end
+            set vfy_before_bytes to byte_length(vfy_buffer)
             set vfy_buffer to slice_safe(vfy_buffer, vfy_parsed.consumed, length(vfy_buffer) - vfy_parsed.consumed)
-            set vfy_valid to vfy_valid + vfy_parsed.consumed
+            set vfy_valid to vfy_valid + (vfy_before_bytes - byte_length(vfy_buffer))
             if length(vfy_parsed.command) > 0 then
                 set vfy_frames to vfy_frames + 1
             end
@@ -2335,6 +2348,10 @@ module RbRedis
                     if exc_set_number <= 0 then
                         give back {server: exc_server, response: encode_error("invalid expire time in 'set' command"), close: no}
                     end
+                    set exc_set_probe to expiry_deadline(exc_set_opt, exc_set_number, now_millis(exc_server))
+                    if deadline_in_int64(exc_set_probe) is no then
+                        give back {server: exc_server, response: encode_error("invalid expire time in 'set' command"), close: no}
+                    end
                     set exc_set_expire to exc_set_opt
                     set exc_set_expire_value to exc_set_number
                     set exc_set_i to exc_set_i + 2
@@ -2393,6 +2410,9 @@ module RbRedis
             if exc_name is "SETEX" then
                 set exc_setex_at to now_millis(exc_server) + exc_setex_seconds * 1000
             end
+            if deadline_in_int64(exc_setex_at) is no then
+                give back {server: exc_server, response: encode_error("invalid expire time in '" + lowercase(exc_name) + "' command"), close: no}
+            end
             set exc_server to store_write(exc_server, exc_setex_key, arg_text(exc_command[3]))
             set exc_server to expire_set(exc_server, exc_setex_key, exc_setex_at)
             give back {server: exc_server, response: encode_simple("OK"), close: no}
@@ -2435,6 +2455,10 @@ module RbRedis
                         give back {server: exc_server, response: encode_error("invalid expire time in 'getex' command"), close: no}
                     end
                     if exc_getex_number <= 0 then
+                        give back {server: exc_server, response: encode_error("invalid expire time in 'getex' command"), close: no}
+                    end
+                    set exc_getex_probe to expiry_deadline(exc_getex_opt, exc_getex_number, now_millis(exc_server))
+                    if deadline_in_int64(exc_getex_probe) is no then
                         give back {server: exc_server, response: encode_error("invalid expire time in 'getex' command"), close: no}
                     end
                     set exc_getex_mode to exc_getex_opt
@@ -2950,6 +2974,9 @@ module RbRedis
                 set exc_exp_at to exc_exp_value * 1000
             else
                 set exc_exp_at to exc_exp_value
+            end
+            if deadline_in_int64(exc_exp_at) is no then
+                give back {server: exc_server, response: encode_error("invalid expire time in '" + lowercase(exc_name) + "' command"), close: no}
             end
             set exc_exp_result to expire_apply(exc_server, exc_exp_key, exc_exp_at, exc_exp_mode)
             give back {server: exc_exp_result.server, response: exc_exp_result.response, close: no}
@@ -3507,7 +3534,7 @@ module RbRedis
         while length(aof_buffer) > 0
             set aof_parsed to parse_command(aof_buffer)
             if aof_parsed.need_more is yes then
-                if trim(aof_buffer) is not "" then
+                if aof_buffer is not "" then
                     set aof_recovered to yes
                     set aof_errors to push(aof_errors, "truncated append-only command ignored")
                 end
