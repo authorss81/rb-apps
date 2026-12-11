@@ -5,6 +5,7 @@
 // statistics, and JSON/CSV/Markdown exporters are complete and deterministic.
 // Measurements can be replayed from JSON or labelled duration lines, which
 // keeps the statistical engine fully testable without invoking a shell.
+import hyperfine_store
 module Hyperfine
     constant APP_NAME to "app-hyperfine"
     constant APP_VERSION to "0.1.0"
@@ -658,6 +659,9 @@ module Hyperfine
     end
     to to_measurement(htm_value, htm_key)
         if is_number(htm_value) then
+            if htm_value < 0 then
+                give back {ok: no, duration: 0, exit_code: 1, stdout: "", stderr: "negative duration", key: htm_key}
+            end
             give back {ok: yes, duration: htm_value, exit_code: 0, stdout: "", stderr: "", key: htm_key}
         end
         if not is_record(htm_value) then
@@ -677,6 +681,9 @@ module Hyperfine
             set htm_exit to 0
         end
         if htm_exit is not 0 then
+            set htm_ok to no
+        end
+        if htm_duration < 0 then
             set htm_ok to no
         end
         give back {ok: htm_ok, duration: htm_duration, exit_code: htm_exit, stdout: text_or(record_field(htm_value, "stdout"), ""), stderr: text_or(record_field(htm_value, "stderr"), ""), key: htm_key}
@@ -749,17 +756,41 @@ module Hyperfine
     to consume_measurement(cms_source, cms_spec)
         give back measurement_next(cms_source, measurement_candidates(cms_spec))
     end
+    to consume_with_retries(cwr_source, cwr_spec, cwr_retries)
+        set cwr_current to cwr_source
+        set cwr_attempt to 0
+        set cwr_last to nothing
+        set cwr_message to ""
+        while yes
+            set cwr_next to consume_measurement(cwr_current, cwr_spec)
+            set cwr_current to cwr_next.source
+            set cwr_last to cwr_next.measurement
+            set cwr_message to cwr_next.message
+            if cwr_last is nothing then
+                give back {source: cwr_current, measurement: nothing, retries: cwr_attempt, message: cwr_message}
+            end
+            if cwr_last.ok is yes then
+                give back {source: cwr_current, measurement: cwr_last, retries: cwr_attempt, message: ""}
+            end
+            if cwr_attempt >= cwr_retries then
+                give back {source: cwr_current, measurement: cwr_last, retries: cwr_attempt, message: cwr_message}
+            end
+            set cwr_attempt to cwr_attempt + 1
+        end
+    end
     to run_single(hrs_spec, hrs_options, hrs_source)
         set hrs_source_current to hrs_source
         set hrs_warmup_times to []
         set hrs_times to []
         set hrs_failures to 0
+        set hrs_retries_used to 0
         set hrs_error to ""
         set hrs_aborted to no
         set hrs_warmup_index to 0
         while hrs_warmup_index < hrs_options.warmup and hrs_aborted is no
-            set hrs_next to consume_measurement(hrs_source_current, hrs_spec)
+            set hrs_next to consume_with_retries(hrs_source_current, hrs_spec, hrs_options.retries)
             set hrs_source_current to hrs_next.source
+            set hrs_retries_used to hrs_retries_used + hrs_next.retries
             if hrs_next.measurement is nothing then
                 set hrs_aborted to yes
                 set hrs_error to "no measurement available for warmup of " + hrs_spec.name
@@ -777,8 +808,9 @@ module Hyperfine
         end
         set hrs_run_index to 0
         while hrs_run_index < hrs_options.runs and hrs_aborted is no
-            set hrs_next to consume_measurement(hrs_source_current, hrs_spec)
+            set hrs_next to consume_with_retries(hrs_source_current, hrs_spec, hrs_options.retries)
             set hrs_source_current to hrs_next.source
+            set hrs_retries_used to hrs_retries_used + hrs_next.retries
             if hrs_next.measurement is nothing then
                 set hrs_aborted to yes
                 set hrs_error to "no measurement available for run " + to_text(hrs_run_index + 1) + " of " + hrs_spec.name
@@ -801,8 +833,9 @@ module Hyperfine
             set hrs_max_runs to larger(hrs_options.runs * 10, hrs_options.runs)
         end
         while hrs_aborted is no and hrs_options.adaptive is yes and length(hrs_times) < hrs_max_runs and needs_more_runs(hrs_times, hrs_options) is yes
-            set hrs_next to consume_measurement(hrs_source_current, hrs_spec)
+            set hrs_next to consume_with_retries(hrs_source_current, hrs_spec, hrs_options.retries)
             set hrs_source_current to hrs_next.source
+            set hrs_retries_used to hrs_retries_used + hrs_next.retries
             if hrs_next.measurement is nothing then
                 set hrs_aborted to yes
                 set hrs_error to "no more measurements for adaptive runs of " + hrs_spec.name
@@ -826,7 +859,7 @@ module Hyperfine
             set hrs_ok to no
             set hrs_error to "no successful runs for " + hrs_spec.name
         end
-        set hrs_result to {name: hrs_spec.name, base_name: hrs_spec.base_name, command: hrs_spec.command, params: hrs_spec.params, param_pairs: hrs_spec.param_pairs, parameter_names: hrs_spec.parameter_names, warmup: hrs_options.warmup, warmup_times: hrs_warmup_times, durations: hrs_times, stats: hrs_stats, failures: hrs_failures, ok: hrs_ok, error: hrs_error, relative: 1, rank: 0}
+        set hrs_result to {name: hrs_spec.name, base_name: hrs_spec.base_name, command: hrs_spec.command, params: hrs_spec.params, param_pairs: hrs_spec.param_pairs, parameter_names: hrs_spec.parameter_names, warmup: hrs_options.warmup, warmup_times: hrs_warmup_times, durations: hrs_times, stats: hrs_stats, failures: hrs_failures, retries: hrs_retries_used, ok: hrs_ok, error: hrs_error, relative: 1, rank: 0}
         give back {source: hrs_source_current, result: hrs_result, message: hrs_error}
     end
     to run_benchmarks(hrb_specs, hrb_options, hrb_source)
@@ -883,10 +916,13 @@ module Hyperfine
         end
         give back {app: APP_NAME, version: APP_VERSION, runs: hbr_options.runs, warmup: hbr_options.warmup, parameter_names: hbr_parameter_names, fastest: hbr_fastest_name, results: hbr_enriched, errors: []}
     end
+    to attach_baseline(atb_report, atb_comparison)
+        give back collections.namedtuple(["app", "version", "runs", "warmup", "parameter_names", "fastest", "results", "errors", "baseline", "regressions", "baseline_threshold"], [atb_report.app, atb_report.version, atb_report.runs, atb_report.warmup, atb_report.parameter_names, atb_report.fastest, atb_report.results, atb_report.errors, atb_comparison.entries, atb_comparison.regressions, atb_comparison.threshold])
+    end
     // ---- exporters -----------------------------------------------------------
     to report_to_json(hrj_report)
         set hrj_results to []
-        set hrj_fields to ["name", "command", "parameters", "parameter_list", "durations", "times", "warmup_times", "runs", "warmup", "failures", "ok", "error", "stats", "mean", "median", "min", "max", "stddev", "variance", "mad", "p50", "p90", "p95", "p99", "relative_stddev", "relative", "rank"]
+        set hrj_fields to ["name", "command", "parameters", "parameter_list", "durations", "times", "warmup_times", "runs", "warmup", "failures", "retries", "ok", "error", "stats", "mean", "median", "min", "max", "stddev", "variance", "mad", "p50", "p90", "p95", "p99", "relative_stddev", "relative", "rank"]
         for each hrj_result in hrj_report.results
             set hrj_means to hrj_result.stats.mean
             set hrj_medians to hrj_result.stats.median
@@ -900,14 +936,14 @@ module Hyperfine
             set hrj_p95s to hrj_result.stats.p95
             set hrj_p99s to hrj_result.stats.p99
             set hrj_relative_stddevs to hrj_result.stats.relative_stddev
-            set hrj_values to [hrj_result.name, hrj_result.command, hrj_result.params, params_json(hrj_result.param_pairs, hrj_result.parameter_names), hrj_result.durations, hrj_result.durations, hrj_result.warmup_times, hrj_result.stats.count, hrj_result.warmup, hrj_result.failures, hrj_result.ok, hrj_result.error, hrj_result.stats, hrj_means, hrj_medians, hrj_mins, hrj_maxes, hrj_stddevs, hrj_variances, hrj_mads, hrj_p50s, hrj_p90s, hrj_p95s, hrj_p99s, hrj_relative_stddevs, hrj_result.relative, hrj_result.rank]
+            set hrj_values to [hrj_result.name, hrj_result.command, hrj_result.params, params_json(hrj_result.param_pairs, hrj_result.parameter_names), hrj_result.durations, hrj_result.durations, hrj_result.warmup_times, hrj_result.stats.count, hrj_result.warmup, hrj_result.failures, integer_or(record_field(hrj_result, "retries"), 0), hrj_result.ok, hrj_result.error, hrj_result.stats, hrj_means, hrj_medians, hrj_mins, hrj_maxes, hrj_stddevs, hrj_variances, hrj_mads, hrj_p50s, hrj_p90s, hrj_p95s, hrj_p99s, hrj_relative_stddevs, hrj_result.relative, hrj_result.rank]
             set hrj_results to push(hrj_results, collections.namedtuple(hrj_fields, hrj_values))
         end
         set hrj_errors to []
         for each hrj_error in hrj_report.errors
             set hrj_errors to push(hrj_errors, {name: hrj_error.name, message: hrj_error.message})
         end
-        give back {app: hrj_report.app, version: hrj_report.version, runs: hrj_report.runs, warmup: hrj_report.warmup, parameter_names: hrj_report.parameter_names, fastest: hrj_report.fastest, results: hrj_results, errors: hrj_errors}
+        give back {app: hrj_report.app, version: hrj_report.version, runs: hrj_report.runs, warmup: hrj_report.warmup, parameter_names: hrj_report.parameter_names, fastest: hrj_report.fastest, results: hrj_results, errors: hrj_errors, baseline: record_field(hrj_report, "baseline"), regressions: record_field(hrj_report, "regressions"), baseline_threshold: record_field(hrj_report, "baseline_threshold")}
     end
     to report_to_csv(hrc_report)
         set hrc_names to []
@@ -923,7 +959,7 @@ module Hyperfine
         for each hrc_name in hrc_names
             set hrc_header to push(hrc_header, hrc_name)
         end
-        for each hrc_column in ["runs", "warmup", "failures", "ok", "min", "max", "mean", "median", "stddev", "mad", "p90", "p95", "p99", "relative_stddev", "relative", "rank", "error"]
+        for each hrc_column in ["runs", "warmup", "failures", "retries", "ok", "min", "max", "mean", "median", "stddev", "mad", "p90", "p95", "p99", "relative_stddev", "relative", "rank", "error"]
             set hrc_header to push(hrc_header, hrc_column)
         end
         set hrc_rows to [hrc_header]
@@ -935,6 +971,7 @@ module Hyperfine
             set hrc_row to push(hrc_row, to_text(hrc_result.stats.count))
             set hrc_row to push(hrc_row, to_text(hrc_result.warmup))
             set hrc_row to push(hrc_row, to_text(hrc_result.failures))
+            set hrc_row to push(hrc_row, to_text(integer_or(record_field(hrc_result, "retries"), 0)))
             set hrc_row to push(hrc_row, to_text(hrc_result.ok))
             set hrc_row to push(hrc_row, to_text(hrc_result.stats.min))
             set hrc_row to push(hrc_row, to_text(hrc_result.stats.max))
@@ -1023,6 +1060,30 @@ module Hyperfine
                 end
             end
         end
+        set hrr_base_entries to record_field(hrr_report, "baseline")
+        if is_list(hrr_base_entries) then
+            if length(hrr_base_entries) > 0 then
+                set hrr_lines to push(hrr_lines, hrr_bar)
+                set hrr_lines to push(hrr_lines, "Baseline comparison (threshold " + format_number(record_field(hrr_report, "baseline_threshold"), 1) + "%):")
+                for each hrr_base_entry in hrr_base_entries
+                    if hrr_base_entry.found is yes then
+                        set hrr_base_line to "  " + pad_right(hrr_base_entry.name, 40) + pad_left(format_duration(hrr_base_entry.current_mean), 12) + " vs " + pad_left(format_duration(hrr_base_entry.baseline_mean), 12) + "  " + pad_left(format_number(hrr_base_entry.relative * 100, 1) + "%", 8)
+                        if hrr_base_entry.regression is yes then
+                            set hrr_base_line to hrr_base_line + "  REGRESSION"
+                        end
+                        set hrr_lines to push(hrr_lines, hrr_base_line)
+                    else
+                        set hrr_lines to push(hrr_lines, "  " + pad_right(hrr_base_entry.name, 40) + "  no baseline")
+                    end
+                end
+            end
+        end
+        set hrr_regressions to record_field(hrr_report, "regressions")
+        if is_list(hrr_regressions) then
+            if length(hrr_regressions) > 0 then
+                set hrr_lines to push(hrr_lines, "Regressions: " + text.join(hrr_regressions, ", "))
+            end
+        end
         if length(hrr_report.errors) > 0 then
             set hrr_lines to push(hrr_lines, hrr_bar)
             set hrr_lines to push(hrr_lines, "Errors:")
@@ -1053,6 +1114,16 @@ module Hyperfine
             give back hnf_text
         end
         give back "text"
+    end
+    to parse_output_format(pof_value, pof_errors)
+        set pof_text to text.lowercase(text.trim(to_text(pof_value)))
+        if pof_text is "md" then
+            set pof_text to "markdown"
+        end
+        if pof_text is "json" or pof_text is "csv" or pof_text is "markdown" or pof_text is "text" then
+            give back {value: pof_text, errors: pof_errors}
+        end
+        give back {value: "text", errors: push(pof_errors, "unknown output format: " + to_text(pof_value))}
     end
     to export_report(her_report, her_format)
         set her_normalized to normalize_format(her_format)
@@ -1238,7 +1309,7 @@ module Hyperfine
     end
     // ---- CLI argument parsing ------------------------------------------------
     to default_options()
-        give back {commands: [], names: [], name: nothing, runs: DEFAULT_RUNS, warmup: DEFAULT_WARMUP, min_runs: nothing, max_runs: nothing, adaptive: no, parameters: [], parameter_names: [], parameter_step: nothing, setup: nothing, cleanup: nothing, prepare: nothing, shell: nothing, output: "text", export_path: nothing, export_format: nothing, replay: nothing, dry_run: no, ignore_failure: no, verbose: no, help: no, version: no, errors: []}
+        give back {commands: [], names: [], name: nothing, runs: DEFAULT_RUNS, warmup: DEFAULT_WARMUP, min_runs: nothing, max_runs: nothing, adaptive: no, parameters: [], parameter_names: [], parameter_step: nothing, setup: nothing, cleanup: nothing, prepare: nothing, shell: nothing, output: "text", export_path: nothing, export_format: nothing, replay: nothing, dry_run: no, ignore_failure: no, verbose: no, help: no, version: no, state: nothing, baseline: nothing, history: no, history_limit: 10, no_lock: no, lock_timeout: 0, retries: 0, fail_on_regression: no, max_regression: nothing, quiet: no, errors: []}
     end
     to parameter_name_used(pnu_options, pnu_name)
         for each pnu_parameter in pnu_options.parameters
@@ -1289,13 +1360,134 @@ module Hyperfine
         end
         give back {ok: yes, spec: parameter_scan(pss_name, pss_from, pss_to, pss_step), message: ""}
     end
+    to parse_hardening_arg(pha_options, pha_argument, pha_arguments, pha_index)
+        if pha_argument is "--state" or pha_argument is "--state-file" then
+            if pha_index + 1 < length(pha_arguments) then
+                set pha_index to pha_index + 1
+                set pha_options.state to pha_arguments[pha_index]
+            else
+                set pha_options.errors to push(pha_options.errors, pha_argument + " needs a path")
+            end
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--state=") then
+            set pha_options.state to text.slice(pha_argument, 8, length(pha_argument) - 8)
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--state-file=") then
+            set pha_options.state to text.slice(pha_argument, 13, length(pha_argument) - 13)
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--baseline" then
+            if pha_index + 1 < length(pha_arguments) then
+                set pha_index to pha_index + 1
+                set pha_options.baseline to pha_arguments[pha_index]
+            else
+                set pha_options.errors to push(pha_options.errors, "--baseline needs a path")
+            end
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--baseline=") then
+            set pha_options.baseline to text.slice(pha_argument, 11, length(pha_argument) - 11)
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--history" then
+            set pha_options.history to yes
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--history-limit" then
+            if pha_index + 1 < length(pha_arguments) then
+                set pha_index to pha_index + 1
+                set pha_parsed to parse_integer_option(pha_arguments[pha_index], pha_options.history_limit, pha_options.errors, "--history-limit")
+                set pha_options.history_limit to pha_parsed.value
+                set pha_options.errors to pha_parsed.errors
+            else
+                set pha_options.errors to push(pha_options.errors, "--history-limit needs a value")
+            end
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--history-limit=") then
+            set pha_parsed to parse_integer_option(text.slice(pha_argument, 16, length(pha_argument) - 16), pha_options.history_limit, pha_options.errors, "--history-limit")
+            set pha_options.history_limit to pha_parsed.value
+            set pha_options.errors to pha_parsed.errors
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--no-lock" then
+            set pha_options.no_lock to yes
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--lock-timeout" then
+            if pha_index + 1 < length(pha_arguments) then
+                set pha_index to pha_index + 1
+                set pha_parsed to parse_integer_option(pha_arguments[pha_index], pha_options.lock_timeout, pha_options.errors, "--lock-timeout")
+                set pha_options.lock_timeout to pha_parsed.value
+                set pha_options.errors to pha_parsed.errors
+            else
+                set pha_options.errors to push(pha_options.errors, "--lock-timeout needs a value")
+            end
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--lock-timeout=") then
+            set pha_parsed to parse_integer_option(text.slice(pha_argument, 15, length(pha_argument) - 15), pha_options.lock_timeout, pha_options.errors, "--lock-timeout")
+            set pha_options.lock_timeout to pha_parsed.value
+            set pha_options.errors to pha_parsed.errors
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--retries" then
+            if pha_index + 1 < length(pha_arguments) then
+                set pha_index to pha_index + 1
+                set pha_parsed to parse_integer_option(pha_arguments[pha_index], pha_options.retries, pha_options.errors, "--retries")
+                set pha_options.retries to pha_parsed.value
+                set pha_options.errors to pha_parsed.errors
+            else
+                set pha_options.errors to push(pha_options.errors, "--retries needs a value")
+            end
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--retries=") then
+            set pha_parsed to parse_integer_option(text.slice(pha_argument, 10, length(pha_argument) - 10), pha_options.retries, pha_options.errors, "--retries")
+            set pha_options.retries to pha_parsed.value
+            set pha_options.errors to pha_parsed.errors
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--fail-on-regression" then
+            set pha_options.fail_on_regression to yes
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--max-regression" then
+            if pha_index + 1 < length(pha_arguments) then
+                set pha_index to pha_index + 1
+                set pha_parsed to parse_number_option(pha_arguments[pha_index], pha_options.max_regression, pha_options.errors, "--max-regression")
+                set pha_options.max_regression to pha_parsed.value
+                set pha_options.errors to pha_parsed.errors
+            else
+                set pha_options.errors to push(pha_options.errors, "--max-regression needs a value")
+            end
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if text.starts_with(pha_argument, "--max-regression=") then
+            set pha_parsed to parse_number_option(text.slice(pha_argument, 17, length(pha_argument) - 17), pha_options.max_regression, pha_options.errors, "--max-regression")
+            set pha_options.max_regression to pha_parsed.value
+            set pha_options.errors to pha_parsed.errors
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        if pha_argument is "--quiet" or pha_argument is "-q" then
+            set pha_options.quiet to yes
+            give back {handled: yes, options: pha_options, index: pha_index}
+        end
+        give back {handled: no, options: pha_options, index: pha_index}
+    end
     to parse_args(par_arguments)
         set par_options to default_options()
         set par_positionals to []
         set par_index to 0
         while par_index < length(par_arguments)
             set par_argument to par_arguments[par_index]
-            if par_argument is "--help" or par_argument is "-h" then
+            set par_hardened to parse_hardening_arg(par_options, par_argument, par_arguments, par_index)
+            if par_hardened.handled is yes then
+                set par_options to par_hardened.options
+                set par_index to par_hardened.index
+            else if par_argument is "--help" or par_argument is "-h" then
                 set par_options.help to yes
             else if par_argument is "--version" or par_argument is "-V" then
                 set par_options.version to yes
@@ -1447,12 +1639,16 @@ module Hyperfine
             else if par_argument is "--output" or par_argument is "-o" then
                 if par_index + 1 < length(par_arguments) then
                     set par_index to par_index + 1
-                    set par_options.output to normalize_format(par_arguments[par_index])
+                    set par_format to parse_output_format(par_arguments[par_index], par_options.errors)
+                    set par_options.output to par_format.value
+                    set par_options.errors to par_format.errors
                 else
                     set par_options.errors to push(par_options.errors, "--output needs a format")
                 end
             else if text.starts_with(par_argument, "--output=") then
-                set par_options.output to normalize_format(text.slice(par_argument, 9, length(par_argument) - 9))
+                set par_format to parse_output_format(text.slice(par_argument, 9, length(par_argument) - 9), par_options.errors)
+                set par_options.output to par_format.value
+                set par_options.errors to par_format.errors
             else if par_argument is "--export" then
                 if par_index + 1 < length(par_arguments) then
                     set par_index to par_index + 1
@@ -1541,6 +1737,30 @@ module Hyperfine
         if par_options.warmup < 0 then
             set par_options.errors to push(par_options.errors, "--warmup cannot be negative")
         end
+        if par_options.retries < 0 then
+            set par_options.errors to push(par_options.errors, "--retries cannot be negative")
+        end
+        if par_options.lock_timeout < 0 then
+            set par_options.errors to push(par_options.errors, "--lock-timeout cannot be negative")
+        end
+        if par_options.history_limit < 1 then
+            set par_options.errors to push(par_options.errors, "--history-limit must be at least 1")
+        end
+        if par_options.max_regression is not nothing then
+            if par_options.max_regression < 0 then
+                set par_options.errors to push(par_options.errors, "--max-regression cannot be negative")
+            end
+        end
+        if par_options.state is not nothing then
+            if text.trim(par_options.state) is "" then
+                set par_options.errors to push(par_options.errors, "--state needs a non-empty path")
+            end
+        end
+        if par_options.baseline is not nothing then
+            if text.trim(par_options.baseline) is "" then
+                set par_options.errors to push(par_options.errors, "--baseline needs a non-empty path")
+            end
+        end
         if par_options.min_runs is not nothing then
             if par_options.min_runs < 1 then
                 set par_options.errors to push(par_options.errors, "--min-runs must be at least 1")
@@ -1576,10 +1796,11 @@ module Hyperfine
         give back par_options
     end
     to help_text(hht_marker)
-        give back APP_NAME + " " + APP_VERSION + " - statistical command benchmark planner and reporter\n\nUsage:\n  rb run src/app-hyperfine.rb [options] COMMAND...\n  rb run src/app-hyperfine.rb [options] --replay FILE COMMAND...\n\nMeasurement options:\n  -r, --runs N              measured runs per benchmark (default 10)\n  -w, --warmup N            discarded warmup runs (default 3)\n      --min-runs N          enable adaptive runs with this minimum\n      --max-runs N          upper bound for adaptive runs\n      --ignore-failure      keep going when a replayed measurement fails\n\nParameter sweeps:\n  -L, --parameter-list NAME VALUES       comma-separated values\n      --parameter-list NAME=V1,V2        same, inline form\n  -P, --parameter-scan NAME MIN MAX      inclusive numeric scan\n      --parameter-scan NAME=MIN:MAX:STEP same, inline form\n  -D, --parameter-step-size STEP         default scan step (default 1)\n      --parameter-step STEP          alias for --parameter-step-size\n  Use NAME placeholders in commands and names.\n\nInput and output:\n      --replay FILE         read durations from JSON or NAME,DURATION lines\n      --input FILE          alias for --replay\n      --measurements FILE   alias for --replay\n      --dry-run, --plan     print expanded commands without running\n      --output FORMAT       text, json, csv, or markdown\n      --export FILE         write the selected format to FILE\n      --export-json FILE    write JSON to FILE\n      --export-csv FILE     write CSV to FILE\n      --export-markdown FILE write Markdown to FILE\n      --json, --csv, --markdown short cuts for --output\n  -n, --name NAME           name for the corresponding command\n      --command-name NAME   alias for --name\n\nOther:\n      --setup CMD, --prepare CMD, --cleanup CMD  recorded lifecycle commands\n      --shell CMD           requested shell (live execution is blocked)\n  -h, --help                show this help\n  -V, --version             show the version\n\nRedblue has no process-execution API, so live commands cannot be timed in-process.\nUse --dry-run to inspect a sweep and --replay FILE to analyse measurements\ncollected by another tool. See docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md (HF-001)."
+        give back APP_NAME + " " + APP_VERSION + " - statistical command benchmark planner and reporter\n\nUsage:\n  rb run src/app-hyperfine.rb [options] COMMAND...\n  rb run src/app-hyperfine.rb [options] --replay FILE COMMAND...\n\nMeasurement options:\n  -r, --runs N              measured runs per benchmark (default 10)\n  -w, --warmup N            discarded warmup runs (default 3)\n      --min-runs N          enable adaptive runs with this minimum\n      --max-runs N          upper bound for adaptive runs\n      --ignore-failure      keep going when a replayed measurement fails\n      --retries N           retry failed measurements up to N times\n\nParameter sweeps:\n  -L, --parameter-list NAME VALUES       comma-separated values\n      --parameter-list NAME=V1,V2        same, inline form\n  -P, --parameter-scan NAME MIN MAX      inclusive numeric scan\n      --parameter-scan NAME=MIN:MAX:STEP same, inline form\n  -D, --parameter-step-size STEP         default scan step (default 1)\n      --parameter-step STEP          alias for --parameter-step-size\n  Use NAME placeholders in commands and names.\n\nInput and output:\n      --replay FILE         read durations from JSON or NAME,DURATION lines\n      --input FILE          alias for --replay\n      --measurements FILE   alias for --replay\n      --dry-run, --plan     print expanded commands without running\n      --output FORMAT       text, json, csv, or markdown\n      --export FILE         write the selected format to FILE\n      --export-json FILE    write JSON to FILE\n      --export-csv FILE     write CSV to FILE\n      --export-markdown FILE write Markdown to FILE\n      --json, --csv, --markdown short cuts for --output\n      --state FILE          persist run history to FILE (atomic writes)\n      --history             show saved run history (no COMMAND needed)\n      --history-limit N     number of history entries to show (default 10)\n      --baseline FILE       compare against a saved state or JSON report\n      --fail-on-regression  mark the result failed when slower than the baseline\n      --max-regression PCT  allowed slowdown before a regression (default 0)\n  -n, --name NAME           name for the corresponding command\n      --command-name NAME   alias for --name\n\nOther:\n      --setup CMD, --prepare CMD, --cleanup CMD  recorded lifecycle commands\n      --shell CMD           requested shell (live execution is blocked)\n      --no-lock             skip the advisory state lock\n      --lock-timeout N      seconds to wait for the state lock (default 0)\n  -q, --quiet               suppress report output (state still saved)\n  -h, --help                show this help\n  -V, --version             show the version\n\nRedblue has no process-execution API, so live commands cannot be timed in-process.\nUse --dry-run to inspect a sweep and --replay FILE to analyse measurements\ncollected by another tool. See docs/ledger/app-hyperfine.md (HF-001)."
     end
     // ---- top-level CLI execution --------------------------------------------
     to run_cli(hrc2_options)
+        import hyperfine_store
         if hrc2_options.help is yes then
             give back {ok: yes, output: help_text(0), report: nothing, errors: [], message: ""}
         end
@@ -1588,6 +1809,20 @@ module Hyperfine
         end
         if length(hrc2_options.errors) > 0 then
             give back {ok: no, output: "", report: nothing, errors: hrc2_options.errors, message: text.join(hrc2_options.errors, "; ")}
+        end
+        set hrc2_state_path to hrc2_options.state
+        if hrc2_state_path is nothing and hrc2_options.history is yes then
+            set hrc2_state_path to hyperfine_store.default_state_path()
+        end
+        if hrc2_options.history is yes and length(hrc2_options.commands) is 0 then
+            set hrc2_history_loaded to hyperfine_store.load_state(hrc2_state_path)
+            set hrc2_history_output to hyperfine_store.render_history(hrc2_history_loaded.state, hrc2_options.history_limit)
+            if hrc2_history_loaded.status is "recovered" then
+                set hrc2_history_output to hrc2_history_output + "\n\n" + hrc2_history_loaded.message
+            else if hrc2_history_loaded.status is "reset" then
+                set hrc2_history_output to hrc2_history_output + "\n\n" + hrc2_history_loaded.message
+            end
+            give back {ok: yes, output: hrc2_history_output, report: nothing, errors: [], message: "", state: hrc2_history_loaded.state, state_status: hrc2_history_loaded.status, state_path: hrc2_state_path}
         end
         if length(hrc2_options.commands) is 0 then
             give back {ok: no, output: "", report: nothing, errors: [], message: "no command given"}
@@ -1608,11 +1843,129 @@ module Hyperfine
         if hrc2_loaded.ok is no then
             give back {ok: no, output: "", report: nothing, errors: [{name: "replay", message: hrc2_loaded.message}], message: hrc2_loaded.message}
         end
+        set hrc2_locked to no
+        set hrc2_session to ""
+        set hrc2_lock_path to ""
+        if hrc2_state_path is not nothing then
+            if hrc2_options.no_lock is no then
+                set hrc2_lock_path to hyperfine_store.lock_path_for(hrc2_state_path)
+                set hrc2_session to to_text(hyperfine_store.current_pid()) + "-" + to_text(time.now().nanoseconds)
+                set hrc2_lock to hyperfine_store.acquire_lock_with_wait(hrc2_lock_path, hyperfine_store.current_pid(), hrc2_session, hrc2_options.lock_timeout)
+                if hrc2_lock.ok is no then
+                    give back {ok: no, output: "", report: nothing, errors: [{name: "lock", message: hrc2_lock.error}], message: hrc2_lock.error}
+                end
+                set hrc2_locked to yes
+            end
+        end
+        set hrc2_state_loaded to nothing
+        set hrc2_state to nothing
+        if hrc2_state_path is not nothing then
+            set hrc2_state_loaded to hyperfine_store.load_state(hrc2_state_path)
+            set hrc2_state to hrc2_state_loaded.state
+        end
+        set hrc2_entries to []
+        set hrc2_baseline_message to ""
+        set hrc2_want_compare to no
+        if hrc2_options.baseline is not nothing then
+            set hrc2_want_compare to yes
+        end
+        if hrc2_options.fail_on_regression is yes then
+            set hrc2_want_compare to yes
+        end
+        if hrc2_options.max_regression is not nothing then
+            set hrc2_want_compare to yes
+        end
+        if hrc2_want_compare is yes then
+            if hrc2_options.baseline is not nothing then
+                set hrc2_baseline_read to hyperfine_store.read_bounded(hrc2_options.baseline, 16777216)
+                if hrc2_baseline_read.ok is no then
+                    if hrc2_locked is yes then
+                        hyperfine_store.release_lock(hrc2_lock_path, hyperfine_store.current_pid(), hrc2_session)
+                    end
+                    give back {ok: no, output: "", report: nothing, errors: [{name: "baseline", message: hrc2_baseline_read.error}], message: hrc2_baseline_read.error}
+                end
+                set hrc2_baseline_parsed to hyperfine_store.baseline_parse(hrc2_baseline_read.text)
+                if hrc2_baseline_parsed.ok is no then
+                    if hrc2_locked is yes then
+                        hyperfine_store.release_lock(hrc2_lock_path, hyperfine_store.current_pid(), hrc2_session)
+                    end
+                    give back {ok: no, output: "", report: nothing, errors: [{name: "baseline", message: hrc2_baseline_parsed.message}], message: hrc2_baseline_parsed.message}
+                end
+                set hrc2_entries to hrc2_baseline_parsed.entries
+            else if hrc2_state is not nothing then
+                set hrc2_entries to hyperfine_store.baseline_from_state(hrc2_state)
+                if length(hrc2_entries) is 0 then
+                    set hrc2_baseline_message to "no previous run available for baseline comparison"
+                end
+            end
+        end
         set hrc2_source to measurement_source(hrc2_loaded.flat, hrc2_loaded.by_name)
         set hrc2_run to run_benchmarks(hrc2_built.specs, hrc2_options, hrc2_source)
         set hrc2_report to build_report(hrc2_run.results, hrc2_options)
         set hrc2_report.errors to hrc2_run.errors
-        give back {ok: hrc2_run.ok, output: export_report(hrc2_report, hrc2_options.output), report: hrc2_report, errors: hrc2_run.errors, message: ""}
+        set hrc2_threshold to 0
+        if hrc2_options.max_regression is not nothing then
+            set hrc2_threshold to hrc2_options.max_regression
+        end
+        set hrc2_comparison to nothing
+        if length(hrc2_entries) > 0 then
+            set hrc2_comparison to hyperfine_store.compare_report(hrc2_report, hrc2_entries, hrc2_threshold)
+            set hrc2_report to attach_baseline(hrc2_report, hrc2_comparison)
+        end
+        set hrc2_ok to hrc2_run.ok
+        set hrc2_errors to hrc2_run.errors
+        if hrc2_comparison is not nothing then
+            if length(hrc2_comparison.regressions) > 0 then
+                if hrc2_options.fail_on_regression is yes or hrc2_options.max_regression is not nothing then
+                    set hrc2_ok to no
+                    for each hrc2_reg in hrc2_comparison.regressions
+                        set hrc2_errors to push(hrc2_errors, {name: hrc2_reg, message: "regression against baseline"})
+                    end
+                end
+            end
+        end
+        set hrc2_notices to []
+        if hrc2_state_loaded is not nothing then
+            if hrc2_state_loaded.status is "recovered" then
+                set hrc2_notices to push(hrc2_notices, hrc2_state_loaded.message)
+            else if hrc2_state_loaded.status is "reset" then
+                set hrc2_notices to push(hrc2_notices, hrc2_state_loaded.message)
+            end
+        end
+        set hrc2_saved to nothing
+        if hrc2_state is not nothing then
+            if hrc2_state_loaded.reset is yes then
+                set hrc2_quarantined to hyperfine_store.quarantine_state(hrc2_state_path)
+                if hrc2_quarantined.message is not "" then
+                    set hrc2_notices to push(hrc2_notices, hrc2_quarantined.message)
+                end
+            end
+            set hrc2_epoch to time.now().seconds
+            set hrc2_label to time.format(hrc2_epoch, "%Y-%m-%d %H:%M:%S")
+            set hrc2_state to hyperfine_store.state_add_run(hrc2_state, hrc2_report, hrc2_epoch, hrc2_label)
+            set hrc2_saved to hyperfine_store.save_state(hrc2_state_path, hrc2_state)
+            if hrc2_saved.ok is no then
+                set hrc2_ok to no
+                set hrc2_notices to push(hrc2_notices, "cannot save state: " + hrc2_saved.error)
+                set hrc2_errors to push(hrc2_errors, {name: "state", message: hrc2_saved.error})
+            else
+                set hrc2_notices to push(hrc2_notices, "Saved history to " + hrc2_state_path)
+            end
+        end
+        if hrc2_baseline_message is not "" then
+            set hrc2_notices to push(hrc2_notices, hrc2_baseline_message)
+        end
+        if hrc2_locked is yes then
+            hyperfine_store.release_lock(hrc2_lock_path, hyperfine_store.current_pid(), hrc2_session)
+        end
+        set hrc2_output to export_report(hrc2_report, hrc2_options.output)
+        if length(hrc2_notices) > 0 then
+            set hrc2_output to hrc2_output + "\n\n" + text.join(hrc2_notices, "\n")
+        end
+        if hrc2_options.quiet is yes then
+            set hrc2_output to ""
+        end
+        give back {ok: hrc2_ok, output: hrc2_output, report: hrc2_report, errors: hrc2_errors, message: "", state: hrc2_state, state_path: hrc2_state_path, comparison: hrc2_comparison, notices: hrc2_notices}
     end
     to main(mna_arguments)
         set mna_options to parse_args(mna_arguments)
@@ -1645,7 +1998,9 @@ module Hyperfine
             set mna_content to export_report(mna_result.report, mna_format)
             try
                 files.write(mna_options.export_path, mna_content)
-                say "Exported " + mna_format + " report to " + mna_options.export_path
+                if mna_options.quiet is no then
+                    say "Exported " + mna_format + " report to " + mna_options.export_path
+                end
             catch error of Error mna_problem
                 console.error("Error: cannot write " + mna_options.export_path + ": " + mna_problem.message)
                 set mna_result.ok to no

@@ -1,0 +1,328 @@
+// app-hyperfine slice 2 hardening tests: durable state, backup recovery,
+// corrupt-state quarantine, advisory locking, history rendering, baseline
+// comparison, regression gating, measurement retries and CLI persistence.
+
+test "hyperfine hardening: state round-trip rotates a backup"
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-hardening-roundtrip.json"
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 2, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", params: [], param_pairs: [], parameter_names: [], warmup: 0, warmup_times: [], durations: [0.1, 0.2], stats: {count: 2, min: 0.1, max: 0.2, mean: 0.15, median: 0.15, stddev: 0.05, variance: 0.0025, mad: 0.05, p50: 0.15, p90: 0.19, p95: 0.195, p99: 0.199, relative_stddev: 0.333}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.state_new()
+    set state to store.state_add_run(state, report, 100, "first")
+    set first to store.save_state(path, state)
+    expect first.ok to be yes
+    expect files.exists(path) to be yes
+    expect files.exists(path + ".bak") to be no
+    set state to store.state_add_run(state, report, 200, "second")
+    set second to store.save_state(path, state)
+    expect second.ok to be yes
+    expect files.exists(path + ".bak") to be yes
+    set loaded to store.load_state(path)
+    expect loaded.ok to be yes
+    expect loaded.status to be "ok"
+    expect length(loaded.state.runs) to be 2
+    expect loaded.state.runs[1].label to be "second"
+    expect loaded.state.runs[1].results[0].mean to be 0.15
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine hardening: corrupt primary recovers from backup"
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-hardening-recover.json"
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 2, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1, 0.2], stats: {count: 2, min: 0.1, max: 0.2, mean: 0.15, median: 0.15, stddev: 0.05, mad: 0.05, p90: 0.19, p95: 0.195, p99: 0.199, relative_stddev: 0.333}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.state_add_run(store.state_new(), report, 300, "kept")
+    files.write(path + ".bak", store.state_text(state))
+    files.write(path, "{not valid json")
+    set loaded to store.load_state(path)
+    expect loaded.ok to be yes
+    expect loaded.status to be "recovered"
+    expect length(loaded.state.runs) to be 1
+    expect loaded.state.runs[0].label to be "kept"
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine hardening: unusable state without backup resets and quarantines"
+    import hyperfine_store as store
+    import hyperfine_core as hf
+    set path to "/tmp/app-hyperfine-hardening-reset.json"
+    set replay to "/tmp/app-hyperfine-hardening-reset.txt"
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    files.write(path, "{broken")
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set options to hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--name", "one", "cmd"])
+    set result to hf.run_cli(options)
+    expect result.ok to be yes
+    expect files.exists(path + ".corrupt") to be yes
+    set loaded to store.load_state(path)
+    expect loaded.ok to be yes
+    expect loaded.status to be "ok"
+    expect length(loaded.state.runs) to be 1
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine hardening: locks block live owners and replace stale ones"
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-hardening-lock.json"
+    set lock to store.lock_path_for(path)
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set first to store.acquire_lock(lock, store.current_pid(), "holder")
+    expect first.ok to be yes
+    set blocked to store.acquire_lock(lock, store.current_pid(), "other")
+    expect blocked.ok to be no
+    set released to store.release_lock(lock, store.current_pid(), "holder")
+    expect released.ok to be yes
+    set stale_payload to {app: "app-hyperfine", version: 2, pid: 999999, session: "dead", epoch: time.now().seconds - 1000, started_at: "old"}
+    files.write(lock, json.stringify(stale_payload))
+    set taken to store.acquire_lock(lock, store.current_pid(), "fresh")
+    expect taken.ok to be yes
+    expect taken.stale to be yes
+    store.release_lock(lock, store.current_pid(), "fresh")
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine hardening: history rendering honours the limit"
+    import hyperfine_store as store
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 2, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1, 0.2], stats: {count: 2, min: 0.1, max: 0.2, mean: 0.15, median: 0.15, stddev: 0.05, mad: 0.05, p90: 0.19, p95: 0.195, p99: 0.199, relative_stddev: 0.333}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.state_new()
+    set state to store.state_add_run(state, report, 1, "one")
+    set state to store.state_add_run(state, report, 2, "two")
+    set state to store.state_add_run(state, report, 3, "three")
+    set rendered to store.render_history(state, 2)
+    expect text.contains(rendered, "showing 2") to be yes
+    expect text.contains(rendered, "three") to be yes
+    expect text.contains(rendered, "one") to be no
+    expect text.contains(store.render_history(store.state_new(), 5), "No benchmark history") to be yes
+end
+
+test "hyperfine hardening: baselines parse state maps and gate regressions"
+    import hyperfine_store as store
+    set from_state to store.baseline_parse(json.stringify({runs: [{results: [{name: "a", command: "a", mean: 0.1}]}]}))
+    expect from_state.ok to be yes
+    expect length(from_state.entries) to be 1
+    expect from_state.entries[0].name to be "a"
+    set from_map to store.baseline_parse("{\"a\":{\"mean\":0.1}}")
+    expect from_map.ok to be yes
+    set report to {results: [{name: "a", command: "a", stats: {mean: 0.2}}]}
+    set strict to store.compare_report(report, from_state.entries, 0)
+    expect length(strict.regressions) to be 1
+    expect strict.entries[0].relative > 1 to be yes
+    set loose to store.compare_report(report, from_state.entries, 150)
+    expect length(loose.regressions) to be 0
+    set bad to store.baseline_parse("not json")
+    expect bad.ok to be no
+end
+
+test "hyperfine hardening: parse args accepts the new CLI surface"
+    import hyperfine_core as hf
+    set options to hf.parse_args(["--state", "s.json", "--history", "--history-limit", "3", "--lock-timeout", "2", "--retries", "1", "--max-regression", "5", "--quiet", "--fail-on-regression", "--no-lock", "cmd"])
+    expect length(options.errors) to be 0
+    expect options.state to be "s.json"
+    expect options.history to be yes
+    expect options.history_limit to be 3
+    expect options.lock_timeout to be 2
+    expect options.retries to be 1
+    expect options.max_regression to be 5
+    expect options.quiet to be yes
+    expect options.fail_on_regression to be yes
+    expect options.no_lock to be yes
+    set bad to hf.parse_args(["--retries", "-1", "--lock-timeout", "-2", "--history-limit", "0", "--max-regression", "-3", "cmd"])
+    expect length(bad.errors) to be 4
+end
+
+test "hyperfine hardening: run_cli persists history and quiet suppresses output"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-hardening-cli.json"
+    set replay to "/tmp/app-hyperfine-hardening-cli.txt"
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set first to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--name", "one", "cmd"]))
+    expect first.ok to be yes
+    expect files.exists(path) to be yes
+    expect text.contains(first.output, "Saved history") to be yes
+    set loaded to store.load_state(path)
+    expect length(loaded.state.runs) to be 1
+    expect loaded.state.runs[0].results[0].name to be "one"
+    set second to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--name", "one", "--quiet", "cmd"]))
+    expect second.ok to be yes
+    expect second.output to be ""
+    set loaded to store.load_state(path)
+    expect length(loaded.state.runs) to be 2
+    set history to hf.run_cli(hf.parse_args(["--state", path, "--history", "--history-limit", "1"]))
+    expect history.ok to be yes
+    expect text.contains(history.output, "history") to be yes
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine hardening: run_cli fails on a regression and can relax it"
+    import hyperfine_core as hf
+    set replay to "/tmp/app-hyperfine-hardening-slow.txt"
+    set baseline to "/tmp/app-hyperfine-hardening-baseline.json"
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    if files.exists(baseline) is yes then
+        files.delete(baseline)
+    end
+    files.write(replay, "cmd,0.4\ncmd,0.4\n")
+    files.write(baseline, json.stringify({results: [{name: "one", command: "cmd", mean: 0.1}]}))
+    set strict to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--baseline", baseline, "--name", "one", "--fail-on-regression", "cmd"]))
+    expect strict.ok to be no
+    expect length(strict.report.regressions) to be 1
+    expect strict.report.baseline_threshold to be 0
+    set relaxed to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--baseline", baseline, "--name", "one", "--max-regression", "500", "cmd"]))
+    expect relaxed.ok to be yes
+    expect relaxed.report.baseline_threshold to be 500
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    if files.exists(baseline) is yes then
+        files.delete(baseline)
+    end
+end
+
+test "hyperfine hardening: retries consume transient failures"
+    import hyperfine_core as hf
+    set replay to hf.parse_replay("[{\"name\":\"a\",\"duration\":0.2,\"ok\":false},{\"name\":\"a\",\"duration\":0.3,\"ok\":true}]")
+    expect replay.ok to be yes
+    set spec to {name: "a", base_name: "a", command: "a"}
+    set source to hf.measurement_source(replay.flat, replay.by_name)
+    set retried to hf.consume_with_retries(source, spec, 1)
+    expect retried.measurement.ok to be yes
+    expect retried.retries to be 1
+    set source to hf.measurement_source(replay.flat, replay.by_name)
+    set stopped to hf.consume_with_retries(source, spec, 0)
+    expect stopped.measurement.ok to be no
+    expect stopped.retries to be 0
+end
+
+test "hyperfine hardening: negative durations are rejected"
+    import hyperfine_core as hf
+    set replay to hf.parse_replay("[{\"name\":\"cmd\",\"duration\":-1}]")
+    expect replay.ok to be yes
+    set spec to {name: "cmd", base_name: "cmd", command: "cmd"}
+    set source to hf.measurement_source(replay.flat, replay.by_name)
+    set consumed to hf.consume_with_retries(source, spec, 0)
+    expect consumed.measurement.ok to be no
+    expect consumed.measurement.stderr to be "negative duration"
+end
+
+test "hyperfine hardening: run_cli refuses a live state lock"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-hardening-live-lock.json"
+    set replay to "/tmp/app-hyperfine-hardening-live-lock.txt"
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set lock to store.lock_path_for(path)
+    set held to store.acquire_lock(lock, store.current_pid(), "holder")
+    expect held.ok to be yes
+    set result to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--name", "one", "cmd"]))
+    expect result.ok to be no
+    expect length(result.errors) to be 1
+    expect result.errors[0].name to be "lock"
+    store.release_lock(lock, store.current_pid(), "holder")
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine hardening: unknown output format is rejected"
+    import hyperfine_core as hf
+    set options to hf.parse_args(["--output", "xml", "cmd"])
+    expect length(options.errors) to be 1
+    expect text.contains(options.errors[0], "unknown output format") to be yes
+    set options to hf.parse_args(["--output=table", "cmd"])
+    expect length(options.errors) to be 1
+    expect text.contains(options.errors[0], "table") to be yes
+end
+
+test "hyperfine hardening: negative line replay durations fail safely"
+    import hyperfine_core as hf
+    set replay to hf.parse_replay("cmd,-0.5\ncmd,0.1\n")
+    expect replay.ok to be yes
+    set spec to {name: "cmd", base_name: "cmd", command: "cmd"}
+    set source to hf.measurement_source(replay.flat, replay.by_name)
+    set consumed to hf.consume_with_retries(source, spec, 0)
+    expect consumed.measurement.ok to be no
+    expect consumed.measurement.stderr to be "negative duration"
+end
+
+test "hyperfine hardening: history on missing state is friendly"
+    import hyperfine_core as hf
+    set path to "/tmp/app-hyperfine-hardening-missing-history.json"
+    for each suffix in ["", ".bak", ".corrupt", ".lock"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set result to hf.run_cli(hf.parse_args(["--state", path, "--history"]))
+    expect result.ok to be yes
+    expect text.contains(result.output, "No benchmark history") to be yes
+end
+

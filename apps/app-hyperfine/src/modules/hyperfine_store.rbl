@@ -1,0 +1,911 @@
+// app-hyperfine: durable benchmark history, advisory locking, recovery and
+// baseline comparison helpers.
+//
+// Everything here is deliberately independent of the CLI so it can be unit
+// tested with injected timestamps and process ids. Writes go through a unique
+// temporary file plus an atomic rename, and the previous state is rotated to a
+// ".bak" sibling. A corrupt primary state is ignored (and quarantined by the
+// caller) so a bad cache never blocks a benchmark run.
+//
+// Functions are ordered bottom-up because Redblue resolves module calls in
+// declaration order. Every function uses its own variable prefix because locals
+// live in the module scope and would otherwise collide across calls.
+module HyperfineStore
+    constant STORE_APP_NAME to "app-hyperfine"
+    constant STORE_VERSION to 2
+    constant BACKUP_SUFFIX to ".bak"
+    constant CORRUPT_SUFFIX to ".corrupt"
+    constant LOCK_SUFFIX to ".lock"
+    constant DEFAULT_STATE_FILE to ".hyperfine-state.json"
+    constant MAX_STATE_BYTES to 16777216
+    constant MAX_LOCK_BYTES to 65536
+    constant MAX_HISTORY_RUNS to 200
+    constant LOCK_STALE_SECONDS to 300
+
+    // ---- scalar helpers ------------------------------------------------------
+    to text_or(hto_value, hto_fallback)
+        if is_text(hto_value) then
+            give back hto_value
+        end
+        give back hto_fallback
+    end
+
+    to number_or(hno_value, hno_fallback)
+        if is_number(hno_value) then
+            give back hno_value
+        end
+        if is_text(hno_value) is no then
+            give back hno_fallback
+        end
+        set hno_text to text.trim(hno_value)
+        if regex.is_match(hno_text, "^[+-]?[0-9]+(\\.[0-9]+)?$") is no then
+            give back hno_fallback
+        end
+        try
+            give back to_number(hno_text)
+        catch error of Error hno_problem
+            give back hno_fallback
+        end
+    end
+
+    to integer_or(hio_value, hio_fallback)
+        set hio_number to number_or(hio_value, nothing)
+        if hio_number is nothing then
+            give back hio_fallback
+        end
+        give back math.floor(hio_number)
+    end
+
+    to is_blank_text(hbt_value)
+        if is_text(hbt_value) is no then
+            give back yes
+        end
+        give back text.trim(hbt_value) is ""
+    end
+
+    to field_of(hfo_record, hfo_name, hfo_fallback)
+        if is_record(hfo_record) is no then
+            give back hfo_fallback
+        end
+        for each hfo_key in keys(hfo_record)
+            if hfo_key is hfo_name then
+                set hfo_found to collections.field(hfo_record, hfo_name)
+                if hfo_found is nothing then
+                    give back hfo_fallback
+                end
+                give back hfo_found
+            end
+        end
+        give back hfo_fallback
+    end
+
+    to has_field(hhf_record, hhf_name)
+        if is_record(hhf_record) is no then
+            give back no
+        end
+        for each hhf_key in keys(hhf_record)
+            if hhf_key is hhf_name then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to text_list(htl_value)
+        set htl_out to []
+        if is_list(htl_value) is no then
+            give back htl_out
+        end
+        for each htl_item in htl_value
+            set htl_out to push(htl_out, to_text(htl_item))
+        end
+        give back htl_out
+    end
+
+    to number_list(hnl_value)
+        set hnl_out to []
+        if is_list(hnl_value) is no then
+            give back hnl_out
+        end
+        for each hnl_item in hnl_value
+            if is_number(hnl_item) then
+                set hnl_out to push(hnl_out, hnl_item)
+            end
+        end
+        give back hnl_out
+    end
+
+    to tail_items(hti_values, hti_count)
+        set hti_out to []
+        if is_list(hti_values) is no then
+            give back hti_out
+        end
+        set hti_start to length(hti_values) - hti_count
+        if hti_start < 0 then
+            set hti_start to 0
+        end
+        set hti_index to hti_start
+        while hti_index < length(hti_values)
+            set hti_out to push(hti_out, hti_values[hti_index])
+            set hti_index to hti_index + 1
+        end
+        give back hti_out
+    end
+
+    to format_seconds(hfs_value)
+        if is_number(hfs_value) is no then
+            give back "0 s"
+        end
+        set hfs_number to hfs_value
+        set hfs_sign to ""
+        if hfs_number < 0 then
+            set hfs_sign to "-"
+            set hfs_number to abs(hfs_number)
+        end
+        if hfs_number >= 1 then
+            give back hfs_sign + to_text(math.round(hfs_number * 1000) / 1000) + " s"
+        end
+        if hfs_number >= 0.001 then
+            give back hfs_sign + to_text(math.round(hfs_number * 1000000) / 1000) + " ms"
+        end
+        give back hfs_sign + to_text(math.round(hfs_number * 1000000000000) / 1000) + " us"
+    end
+
+    // ---- file helpers --------------------------------------------------------
+    to remove_quiet(hrq_path)
+        if is_blank_text(hrq_path) then
+            give back nothing
+        end
+        if files.exists(hrq_path) is no then
+            give back nothing
+        end
+        try
+            files.delete(hrq_path)
+        catch error of Error hrq_problem
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to current_pid()
+        set hcp_pid to 0
+        try
+            set hcp_stat to files.read("/proc/self/stat")
+            set hcp_space to text.index_of(hcp_stat, " ")
+            if hcp_space is not nothing then
+                set hcp_pid to integer_or(text.slice(hcp_stat, 0, hcp_space), 0)
+            end
+        catch error of Error hcp_problem
+            set hcp_pid to 0
+        end
+        give back hcp_pid
+    end
+
+    to unique_sidecar(hus_base)
+        set hus_now to time.now()
+        set hus_stem to hus_base + "." + to_text(current_pid()) + "." + to_text(hus_now.seconds) + "." + to_text(hus_now.nanoseconds)
+        set hus_candidate to hus_stem
+        set hus_attempt to 0
+        while files.exists(hus_candidate) and hus_attempt < 100
+            set hus_attempt to hus_attempt + 1
+            set hus_candidate to hus_stem + "-" + to_text(hus_attempt)
+        end
+        if files.exists(hus_candidate) then
+            give back nothing
+        end
+        give back hus_candidate
+    end
+
+    to write_atomic(hwa_path, hwa_content)
+        if is_blank_text(hwa_path) then
+            give back {ok: no, path: "", backup: "", error: "no output path given"}
+        end
+        set hwa_parent to nothing
+        try
+            set hwa_parent to path.parent(hwa_path)
+        catch error of Error hwa_problem
+            set hwa_parent to nothing
+        end
+        if hwa_parent is not nothing then
+            if to_text(hwa_parent) is not "" and files.exists(to_text(hwa_parent)) is no then
+                give back {ok: no, path: hwa_path, backup: "", error: "output directory does not exist: " + to_text(hwa_parent)}
+            end
+        end
+        set hwa_temporary to unique_sidecar(hwa_path + ".tmp")
+        if hwa_temporary is nothing then
+            give back {ok: no, path: hwa_path, backup: "", error: "cannot choose a temporary path for " + hwa_path}
+        end
+        set hwa_backup to hwa_path + BACKUP_SUFFIX
+        set hwa_backup_temporary to ""
+        try
+            if files.exists(hwa_path) is yes then
+                set hwa_current to files.read(hwa_path)
+                set hwa_backup_temporary to unique_sidecar(hwa_backup + ".tmp")
+                if hwa_backup_temporary is nothing then
+                    give back {ok: no, path: hwa_path, backup: "", error: "cannot choose a backup path for " + hwa_backup}
+                end
+                files.write(hwa_backup_temporary, hwa_current)
+                files.rename(hwa_backup_temporary, hwa_backup)
+            end
+            files.write(hwa_temporary, to_text(hwa_content))
+            files.rename(hwa_temporary, hwa_path)
+        catch error of Error hwa_problem
+            remove_quiet(hwa_temporary)
+            if hwa_backup_temporary is not "" then
+                remove_quiet(hwa_backup_temporary)
+            end
+            give back {ok: no, path: hwa_path, backup: hwa_backup, error: "cannot write " + hwa_path + ": " + to_text(hwa_problem.message)}
+        end
+        give back {ok: yes, path: hwa_path, backup: hwa_backup, error: ""}
+    end
+
+    to read_bounded(hrb_path, hrb_limit)
+        if is_blank_text(hrb_path) then
+            give back {ok: no, text: "", error: "no file path given"}
+        end
+        if files.exists(hrb_path) is no then
+            give back {ok: no, text: "", error: "file not found: " + hrb_path}
+        end
+        set hrb_content to ""
+        try
+            set hrb_content to files.read(hrb_path)
+        catch error of Error hrb_problem
+            give back {ok: no, text: "", error: "cannot read " + hrb_path + ": " + to_text(hrb_problem.message)}
+        end
+        if length(hrb_content) > hrb_limit then
+            give back {ok: no, text: "", error: "file " + hrb_path + " exceeds " + to_text(hrb_limit) + " bytes"}
+        end
+        give back {ok: yes, text: hrb_content, error: ""}
+    end
+
+    // ---- advisory locking ----------------------------------------------------
+    to pid_alive(hpa_value)
+        set hpa_number to number_or(hpa_value, nothing)
+        if hpa_number is nothing then
+            give back no
+        end
+        if hpa_number <= 0 then
+            give back no
+        end
+        give back files.exists("/proc/" + to_text(math.floor(hpa_number)))
+    end
+
+    to lock_path_for(hlp_state_path)
+        if is_blank_text(hlp_state_path) then
+            give back ""
+        end
+        give back hlp_state_path + LOCK_SUFFIX
+    end
+
+    to lock_payload(hlpl_pid, hlpl_session)
+        set hlpl_epoch to time.now().seconds
+        give back {app: STORE_APP_NAME, version: STORE_VERSION, pid: hlpl_pid, session: to_text(hlpl_session), epoch: hlpl_epoch, started_at: time.format(hlpl_epoch, "%Y-%m-%d %H:%M:%S")}
+    end
+
+    to read_lock(hrl_path)
+        set hrl_read to read_bounded(hrl_path, MAX_LOCK_BYTES)
+        if hrl_read.ok is no then
+            give back {ok: no, owner: nothing, error: hrl_read.error}
+        end
+        if text.trim(hrl_read.text) is "" then
+            give back {ok: no, owner: nothing, error: "lock is empty"}
+        end
+        set hrl_owner to nothing
+        try
+            set hrl_owner to json.parse(text.trim(hrl_read.text))
+        catch error of Error hrl_problem
+            give back {ok: no, owner: nothing, error: "lock is not valid JSON"}
+        end
+        if is_record(hrl_owner) is no then
+            give back {ok: no, owner: nothing, error: "lock payload is not an object"}
+        end
+        give back {ok: yes, owner: hrl_owner, error: ""}
+    end
+
+    to lock_owner_stale(hlos_owner, hlos_now)
+        set hlos_epoch to number_or(field_of(hlos_owner, "epoch", nothing), nothing)
+        if hlos_epoch is not nothing then
+            if hlos_epoch > 0 then
+                if hlos_now - hlos_epoch > LOCK_STALE_SECONDS then
+                    give back yes
+                end
+                if hlos_epoch > hlos_now + LOCK_STALE_SECONDS then
+                    give back yes
+                end
+            end
+        end
+        set hlos_pid to number_or(field_of(hlos_owner, "pid", nothing), nothing)
+        if hlos_pid is not nothing then
+            if hlos_pid > 0 then
+                if pid_alive(hlos_pid) is yes then
+                    give back no
+                end
+                give back yes
+            end
+        end
+        if hlos_epoch is not nothing then
+            if hlos_epoch > 0 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to lock_stale(hls_path)
+        set hls_current to read_lock(hls_path)
+        if hls_current.ok is no then
+            give back yes
+        end
+        give back lock_owner_stale(hls_current.owner, time.now().seconds)
+    end
+
+    to acquire_lock(hal_path, hal_pid, hal_session)
+        if is_blank_text(hal_path) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "no lock path given"}
+        end
+        set hal_stale to no
+        if files.exists(hal_path) is yes then
+            set hal_current to read_lock(hal_path)
+            if hal_current.ok is yes then
+                set hal_owner_pid to number_or(field_of(hal_current.owner, "pid", nothing), nothing)
+                set hal_owner_known to no
+                if hal_owner_pid is not nothing then
+                    if hal_owner_pid > 0 then
+                        set hal_owner_known to yes
+                    end
+                end
+                if hal_owner_known is yes and hal_owner_pid is hal_pid then
+                    set hal_same_session to no
+                    set hal_owner_session to field_of(hal_current.owner, "session", "")
+                    if to_text(hal_owner_session) is to_text(hal_session) then
+                        set hal_same_session to yes
+                    end
+                    if hal_same_session is yes then
+                        set hal_stale to no
+                    else if lock_owner_stale(hal_current.owner, time.now().seconds) is yes then
+                        set hal_stale to yes
+                    else
+                        give back {ok: no, acquired: no, stale: no, owner: hal_current.owner, error: "another app-hyperfine run owns " + hal_path + " (pid " + to_text(hal_owner_pid) + ")"}
+                    end
+                else if lock_owner_stale(hal_current.owner, time.now().seconds) is yes then
+                    set hal_stale to yes
+                else if hal_owner_known is yes then
+                    give back {ok: no, acquired: no, stale: no, owner: hal_current.owner, error: "another app-hyperfine run owns " + hal_path + " (pid " + to_text(hal_owner_pid) + ")"}
+                else
+                    give back {ok: no, acquired: no, stale: no, owner: hal_current.owner, error: "lock " + hal_path + " is held by an unknown process"}
+                end
+            else
+                if lock_stale(hal_path) is no then
+                    give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + hal_path + " exists but cannot be read safely"}
+                end
+                set hal_stale to yes
+            end
+        end
+        set hal_payload to lock_payload(hal_pid, hal_session)
+        set hal_written to write_atomic(hal_path, json.stringify(hal_payload) + "\n")
+        if hal_written.ok is no then
+            give back {ok: no, acquired: no, stale: hal_stale, owner: hal_payload, error: hal_written.error}
+        end
+        set hal_verified to read_lock(hal_path)
+        if hal_verified.ok is no then
+            give back {ok: no, acquired: no, stale: hal_stale, owner: hal_payload, error: "cannot verify lock " + hal_path + ": " + hal_verified.error}
+        end
+        if to_text(field_of(hal_verified.owner, "session", "")) is not to_text(hal_session) then
+            give back {ok: no, acquired: no, stale: hal_stale, owner: hal_verified.owner, error: "another app-hyperfine run acquired lock " + hal_path}
+        end
+        give back {ok: yes, acquired: yes, stale: hal_stale, owner: hal_payload, error: ""}
+    end
+
+    to acquire_lock_with_wait(halw_path, halw_pid, halw_session, halw_timeout)
+        set halw_timeout_value to number_or(halw_timeout, 0)
+        if halw_timeout_value < 0 then
+            set halw_timeout_value to 0
+        end
+        set halw_attempts to 0
+        if halw_timeout_value > 0 then
+            set halw_attempts to math.ceil(halw_timeout_value / 0.05)
+        end
+        set halw_attempt to 0
+        set halw_last to acquire_lock(halw_path, halw_pid, halw_session)
+        while halw_last.ok is no and halw_attempt < halw_attempts
+            time.sleep(0.05)
+            set halw_attempt to halw_attempt + 1
+            set halw_last to acquire_lock(halw_path, halw_pid, halw_session)
+        end
+        give back halw_last
+    end
+
+    to release_lock(hrl2_path, hrl2_pid, hrl2_session)
+        if is_blank_text(hrl2_path) then
+            give back {ok: no, error: "no lock path given"}
+        end
+        if files.exists(hrl2_path) is no then
+            give back {ok: yes, error: ""}
+        end
+        set hrl2_current to read_lock(hrl2_path)
+        if hrl2_current.ok is yes then
+            set hrl2_owner_pid to number_or(field_of(hrl2_current.owner, "pid", nothing), nothing)
+            if hrl2_owner_pid is not nothing then
+                if hrl2_owner_pid > 0 and hrl2_owner_pid is not hrl2_pid then
+                    give back {ok: no, error: "lock is owned by pid " + to_text(hrl2_owner_pid)}
+                end
+            end
+            if hrl2_session is not nothing then
+                set hrl2_owner_session to field_of(hrl2_current.owner, "session", nothing)
+                if is_text(hrl2_owner_session) then
+                    if hrl2_owner_session is not to_text(hrl2_session) then
+                        give back {ok: no, error: "lock session does not match the current owner"}
+                    end
+                end
+            end
+        end
+        try
+            files.delete(hrl2_path)
+        catch error of Error hrl2_problem
+            give back {ok: no, error: "cannot remove lock " + hrl2_path + ": " + to_text(hrl2_problem.message)}
+        end
+        give back {ok: yes, error: ""}
+    end
+
+    to lock_status(hlst_path)
+        if is_blank_text(hlst_path) then
+            give back {ok: no, present: no, stale: no, lock_path: "", owner: nothing, pid: 0, session: "", age: 0, error: "no lock path given"}
+        end
+        if files.exists(hlst_path) is no then
+            give back {ok: yes, present: no, stale: no, lock_path: hlst_path, owner: nothing, pid: 0, session: "", age: 0, error: ""}
+        end
+        set hlst_current to read_lock(hlst_path)
+        if hlst_current.ok is no then
+            give back {ok: no, present: yes, stale: yes, lock_path: hlst_path, owner: nothing, pid: 0, session: "", age: 0, error: hlst_current.error}
+        end
+        set hlst_pid to number_or(field_of(hlst_current.owner, "pid", nothing), 0)
+        set hlst_epoch to number_or(field_of(hlst_current.owner, "epoch", nothing), 0)
+        set hlst_age to 0
+        if hlst_epoch > 0 then
+            set hlst_age to time.now().seconds - hlst_epoch
+            if hlst_age < 0 then
+                set hlst_age to 0
+            end
+        end
+        give back {ok: yes, present: yes, stale: lock_owner_stale(hlst_current.owner, time.now().seconds), lock_path: hlst_path, owner: hlst_current.owner, pid: hlst_pid, session: to_text(field_of(hlst_current.owner, "session", "")), age: hlst_age, error: ""}
+    end
+
+    to remove_stale_lock(hrsl_path)
+        if is_blank_text(hrsl_path) then
+            give back {ok: no, removed: no, error: "no path given"}
+        end
+        if files.exists(hrsl_path) is no then
+            give back {ok: yes, removed: no, error: ""}
+        end
+        if lock_stale(hrsl_path) is no then
+            give back {ok: yes, removed: no, error: "lock is held by a live owner"}
+        end
+        remove_quiet(hrsl_path)
+        if files.exists(hrsl_path) is yes then
+            give back {ok: no, removed: no, error: "cannot remove stale lock " + hrsl_path}
+        end
+        give back {ok: yes, removed: yes, error: ""}
+    end
+
+    // ---- state model ---------------------------------------------------------
+    to default_state_path()
+        give back DEFAULT_STATE_FILE
+    end
+
+    to state_new()
+        give back {app: STORE_APP_NAME, version: STORE_VERSION, updated_at: 0, runs: []}
+    end
+
+    to pairs_of(hpo_value)
+        set hpo_out to []
+        if is_list(hpo_value) is no then
+            give back hpo_out
+        end
+        for each hpo_item in hpo_value
+            set hpo_name to ""
+            set hpo_text_value to ""
+            if is_record(hpo_item) then
+                set hpo_name to to_text(field_of(hpo_item, "name", ""))
+                set hpo_text_value to to_text(field_of(hpo_item, "value", ""))
+            else if is_list(hpo_item) then
+                if length(hpo_item) >= 2 then
+                    set hpo_name to to_text(hpo_item[0])
+                    set hpo_text_value to to_text(hpo_item[1])
+                end
+            end
+            if hpo_name is not "" then
+                set hpo_out to push(hpo_out, [hpo_name, hpo_text_value])
+            end
+        end
+        give back hpo_out
+    end
+
+    to result_snapshot(hrs_result)
+        set hrs_stats to field_of(hrs_result, "stats", {})
+        give back {name: to_text(field_of(hrs_result, "name", "")), command: to_text(field_of(hrs_result, "command", "")), parameters: pairs_of(field_of(hrs_result, "param_pairs", [])), durations: number_list(field_of(hrs_result, "durations", [])), count: number_or(field_of(hrs_stats, "count", 0), 0), min: number_or(field_of(hrs_stats, "min", 0), 0), max: number_or(field_of(hrs_stats, "max", 0), 0), mean: number_or(field_of(hrs_stats, "mean", 0), 0), median: number_or(field_of(hrs_stats, "median", 0), 0), stddev: number_or(field_of(hrs_stats, "stddev", 0), 0), mad: number_or(field_of(hrs_stats, "mad", 0), 0), p90: number_or(field_of(hrs_stats, "p90", 0), 0), p95: number_or(field_of(hrs_stats, "p95", 0), 0), p99: number_or(field_of(hrs_stats, "p99", 0), 0), relative_stddev: number_or(field_of(hrs_stats, "relative_stddev", 0), 0), relative: number_or(field_of(hrs_result, "relative", 1), 1), rank: number_or(field_of(hrs_result, "rank", 0), 0), failures: number_or(field_of(hrs_result, "failures", 0), 0), retries: number_or(field_of(hrs_result, "retries", 0), 0), ok: field_of(hrs_result, "ok", no), error: to_text(field_of(hrs_result, "error", ""))}
+    end
+
+    to run_snapshot(hrsn_report, hrsn_epoch, hrsn_label)
+        set hrsn_results to []
+        set hrsn_source to field_of(hrsn_report, "results", [])
+        if is_list(hrsn_source) then
+            for each hrsn_result in hrsn_source
+                set hrsn_results to push(hrsn_results, result_snapshot(hrsn_result))
+            end
+        end
+        give back {timestamp: number_or(hrsn_epoch, 0), label: to_text(hrsn_label), runs: number_or(field_of(hrsn_report, "runs", 0), 0), warmup: number_or(field_of(hrsn_report, "warmup", 0), 0), fastest: to_text(field_of(hrsn_report, "fastest", "")), parameter_names: text_list(field_of(hrsn_report, "parameter_names", [])), results: hrsn_results}
+    end
+
+    to normalize_result(hnr_raw)
+        give back {name: to_text(field_of(hnr_raw, "name", "")), command: to_text(field_of(hnr_raw, "command", "")), parameters: pairs_of(field_of(hnr_raw, "parameters", [])), durations: number_list(field_of(hnr_raw, "durations", [])), count: number_or(field_of(hnr_raw, "count", 0), 0), min: number_or(field_of(hnr_raw, "min", 0), 0), max: number_or(field_of(hnr_raw, "max", 0), 0), mean: number_or(field_of(hnr_raw, "mean", 0), 0), median: number_or(field_of(hnr_raw, "median", 0), 0), stddev: number_or(field_of(hnr_raw, "stddev", 0), 0), mad: number_or(field_of(hnr_raw, "mad", 0), 0), p90: number_or(field_of(hnr_raw, "p90", 0), 0), p95: number_or(field_of(hnr_raw, "p95", 0), 0), p99: number_or(field_of(hnr_raw, "p99", 0), 0), relative_stddev: number_or(field_of(hnr_raw, "relative_stddev", 0), 0), relative: number_or(field_of(hnr_raw, "relative", 1), 1), rank: number_or(field_of(hnr_raw, "rank", 0), 0), failures: number_or(field_of(hnr_raw, "failures", 0), 0), retries: number_or(field_of(hnr_raw, "retries", 0), 0), ok: field_of(hnr_raw, "ok", no), error: to_text(field_of(hnr_raw, "error", ""))}
+    end
+
+    to normalize_run(hnru_raw)
+        set hnru_results to []
+        set hnru_source to field_of(hnru_raw, "results", [])
+        if is_list(hnru_source) then
+            for each hnru_result in hnru_source
+                set hnru_results to push(hnru_results, normalize_result(hnru_result))
+            end
+        end
+        give back {timestamp: number_or(field_of(hnru_raw, "timestamp", 0), 0), label: to_text(field_of(hnru_raw, "label", "")), runs: number_or(field_of(hnru_raw, "runs", 0), 0), warmup: number_or(field_of(hnru_raw, "warmup", 0), 0), fastest: to_text(field_of(hnru_raw, "fastest", "")), parameter_names: text_list(field_of(hnru_raw, "parameter_names", [])), results: hnru_results}
+    end
+
+    to normalize_state(hns_raw)
+        set hns_state to state_new()
+        if is_record(hns_raw) is no then
+            give back hns_state
+        end
+        set hns_source to field_of(hns_raw, "runs", [])
+        if is_list(hns_source) then
+            for each hns_run in hns_source
+                set hns_state.runs to push(hns_state.runs, normalize_run(hns_run))
+            end
+        end
+        set hns_state.updated_at to number_or(field_of(hns_raw, "updated_at", 0), 0)
+        give back hns_state
+    end
+
+    to state_add_run(hsar_state, hsar_report, hsar_epoch, hsar_label)
+        set hsar_out to normalize_state(hsar_state)
+        set hsar_snapshot to run_snapshot(hsar_report, hsar_epoch, hsar_label)
+        set hsar_existing to hsar_out.runs
+        set hsar_grown to push(hsar_existing, hsar_snapshot)
+        set hsar_out.runs to hsar_grown
+        if length(hsar_out.runs) > MAX_HISTORY_RUNS then
+            set hsar_out.runs to tail_items(hsar_out.runs, MAX_HISTORY_RUNS)
+        end
+        set hsar_out.updated_at to number_or(hsar_epoch, 0)
+        give back hsar_out
+    end
+
+    to state_text(hst_state)
+        set hst_out to normalize_state(hst_state)
+        give back json.stringify(hst_out)
+    end
+
+    to save_state(hss_path, hss_state)
+        if is_blank_text(hss_path) then
+            give back {ok: no, path: "", backup: "", error: "no state path given"}
+        end
+        set hss_written to write_atomic(hss_path, state_text(hss_state) + "\n")
+        if hss_written.ok is no then
+            give back {ok: no, path: hss_path, backup: hss_written.backup, error: hss_written.error}
+        end
+        give back {ok: yes, path: hss_path, backup: hss_written.backup, error: ""}
+    end
+
+    to validate_state(hvs_raw)
+        if is_record(hvs_raw) is no then
+            give back {ok: no, state: state_new(), message: "state is not a JSON object"}
+        end
+        set hvs_version to number_or(field_of(hvs_raw, "version", nothing), nothing)
+        if hvs_version is nothing then
+            give back {ok: no, state: state_new(), message: "state has no version"}
+        end
+        if hvs_version < 1 then
+            give back {ok: no, state: state_new(), message: "state version is invalid"}
+        end
+        if hvs_version > STORE_VERSION then
+            give back {ok: no, state: state_new(), message: "state version " + to_text(hvs_version) + " is newer than supported " + to_text(STORE_VERSION)}
+        end
+        set hvs_app to to_text(field_of(hvs_raw, "app", ""))
+        if hvs_app is not "" and hvs_app is not STORE_APP_NAME then
+            give back {ok: no, state: state_new(), message: "state belongs to " + hvs_app}
+        end
+        set hvs_runs to field_of(hvs_raw, "runs", nothing)
+        if hvs_runs is nothing then
+            give back {ok: no, state: state_new(), message: "state has no runs list"}
+        end
+        if is_list(hvs_runs) is no then
+            give back {ok: no, state: state_new(), message: "state runs is not a list"}
+        end
+        give back {ok: yes, state: normalize_state(hvs_raw), message: ""}
+    end
+
+    to parse_state_text(hpst_text)
+        if is_blank_text(hpst_text) then
+            give back {ok: no, state: state_new(), message: "state is empty"}
+        end
+        set hpst_parsed to nothing
+        try
+            set hpst_parsed to json.parse(text.trim(hpst_text))
+        catch error of Error hpst_problem
+            give back {ok: no, state: state_new(), message: "state is not valid JSON: " + to_text(hpst_problem.message)}
+        end
+        give back validate_state(hpst_parsed)
+    end
+
+    to load_state(hlsd_path)
+        if is_blank_text(hlsd_path) then
+            give back {ok: no, state: state_new(), found: no, recovered: no, reset: no, source: "", status: "missing", backup: "", message: "no state path given"}
+        end
+        set hlsd_backup_path to hlsd_path + BACKUP_SUFFIX
+        if files.exists(hlsd_path) is no then
+            give back {ok: yes, state: state_new(), found: no, recovered: no, reset: no, source: "", status: "missing", backup: hlsd_backup_path, message: "no state file yet"}
+        end
+        set hlsd_primary_read to read_bounded(hlsd_path, MAX_STATE_BYTES)
+        set hlsd_primary to {ok: no, state: state_new(), message: hlsd_primary_read.error}
+        if hlsd_primary_read.ok is yes then
+            set hlsd_primary to parse_state_text(hlsd_primary_read.text)
+        end
+        if hlsd_primary.ok is yes then
+            give back {ok: yes, state: hlsd_primary.state, found: yes, recovered: no, reset: no, source: "primary", status: "ok", backup: hlsd_backup_path, message: ""}
+        end
+        if files.exists(hlsd_backup_path) is yes then
+            set hlsd_backup_read to read_bounded(hlsd_backup_path, MAX_STATE_BYTES)
+            if hlsd_backup_read.ok is yes then
+                set hlsd_backup to parse_state_text(hlsd_backup_read.text)
+                if hlsd_backup.ok is yes then
+                    give back {ok: yes, state: hlsd_backup.state, found: yes, recovered: yes, reset: no, source: "backup", status: "recovered", backup: hlsd_backup_path, message: "recovered state from backup: " + hlsd_primary.message}
+                end
+            end
+        end
+        give back {ok: yes, state: state_new(), found: yes, recovered: no, reset: yes, source: "", status: "reset", backup: hlsd_backup_path, message: "ignoring unusable state: " + hlsd_primary.message}
+    end
+
+    to quarantine_state(hqs_path)
+        if is_blank_text(hqs_path) then
+            give back {ok: yes, path: "", message: ""}
+        end
+        if files.exists(hqs_path) is no then
+            give back {ok: yes, path: "", message: ""}
+        end
+        set hqs_target to hqs_path + CORRUPT_SUFFIX
+        remove_quiet(hqs_target)
+        try
+            files.rename(hqs_path, hqs_target)
+        catch error of Error hqs_problem
+            give back {ok: no, path: "", message: "cannot quarantine " + hqs_path + ": " + to_text(hqs_problem.message)}
+        end
+        give back {ok: yes, path: hqs_target, message: "quarantined unusable state at " + hqs_target}
+    end
+
+    // ---- history rendering ---------------------------------------------------
+    to render_history(hrh_state, hrh_limit)
+        set hrh_runs to field_of(hrh_state, "runs", [])
+        if is_list(hrh_runs) is no then
+            give back "No benchmark history recorded."
+        end
+        if length(hrh_runs) is 0 then
+            give back "No benchmark history recorded."
+        end
+        set hrh_limit_value to number_or(hrh_limit, 10)
+        if hrh_limit_value < 1 then
+            set hrh_limit_value to 1
+        end
+        set hrh_start to length(hrh_runs) - hrh_limit_value
+        if hrh_start < 0 then
+            set hrh_start to 0
+        end
+        set hrh_lines to ["app-hyperfine history (" + to_text(length(hrh_runs)) + " run(s), showing " + to_text(length(hrh_runs) - hrh_start) + ")"]
+        set hrh_index to hrh_start
+        while hrh_index < length(hrh_runs)
+            set hrh_run to hrh_runs[hrh_index]
+            set hrh_label to to_text(field_of(hrh_run, "label", ""))
+            if hrh_label is "" then
+                set hrh_label to to_text(field_of(hrh_run, "timestamp", 0))
+            end
+            set hrh_results to field_of(hrh_run, "results", [])
+            set hrh_result_list to []
+            if is_list(hrh_results) then
+                set hrh_result_list to hrh_results
+            end
+            set hrh_fastest to to_text(field_of(hrh_run, "fastest", ""))
+            set hrh_lines to push(hrh_lines, "  " + to_text(hrh_index + 1) + ". " + hrh_label + " - fastest: " + hrh_fastest + ", benchmarks: " + to_text(length(hrh_result_list)))
+            for each hrh_result in hrh_result_list
+                set hrh_lines to push(hrh_lines, "     " + to_text(field_of(hrh_result, "name", "")) + ": mean " + format_seconds(field_of(hrh_result, "mean", 0)) + ", median " + format_seconds(field_of(hrh_result, "median", 0)))
+            end
+            set hrh_index to hrh_index + 1
+        end
+        give back text.join(hrh_lines, "\n")
+    end
+
+    // ---- baseline extraction -------------------------------------------------
+    to entry_from_value(hef_value, hef_name)
+        set hef_entry_name to hef_name
+        set hef_command to ""
+        set hef_mean to nothing
+        set hef_median to nothing
+        set hef_stddev to nothing
+        if is_record(hef_value) then
+            set hef_record_name to to_text(field_of(hef_value, "name", ""))
+            if hef_record_name is not "" then
+                set hef_entry_name to hef_record_name
+            end
+            set hef_command to to_text(field_of(hef_value, "command", ""))
+            set hef_mean to number_or(field_of(hef_value, "mean", nothing), nothing)
+            if hef_mean is nothing then
+                set hef_stats to field_of(hef_value, "stats", {})
+                set hef_mean to number_or(field_of(hef_stats, "mean", nothing), nothing)
+            end
+            if hef_mean is nothing then
+                for each hef_key in ["duration", "time", "seconds"]
+                    if hef_mean is nothing then
+                        set hef_mean to number_or(field_of(hef_value, hef_key, nothing), nothing)
+                    end
+                end
+            end
+            set hef_median to number_or(field_of(hef_value, "median", nothing), nothing)
+            if hef_median is nothing then
+                set hef_stats to field_of(hef_value, "stats", {})
+                set hef_median to number_or(field_of(hef_stats, "median", nothing), nothing)
+            end
+            set hef_stddev to number_or(field_of(hef_value, "stddev", nothing), nothing)
+            if hef_stddev is nothing then
+                set hef_stats to field_of(hef_value, "stats", {})
+                set hef_stddev to number_or(field_of(hef_stats, "stddev", nothing), nothing)
+            end
+        else if is_number(hef_value) then
+            set hef_mean to hef_value
+        else if is_list(hef_value) then
+            if length(hef_value) >= 2 then
+                if hef_entry_name is "" then
+                    set hef_entry_name to to_text(hef_value[0])
+                end
+                set hef_mean to number_or(hef_value[1], nothing)
+            end
+        end
+        if hef_mean is nothing then
+            give back nothing
+        end
+        if hef_entry_name is "" then
+            give back nothing
+        end
+        set hef_median_value to hef_median
+        if hef_median_value is nothing then
+            set hef_median_value to hef_mean
+        end
+        set hef_stddev_value to hef_stddev
+        if hef_stddev_value is nothing then
+            set hef_stddev_value to 0
+        end
+        give back {name: hef_entry_name, command: hef_command, mean: hef_mean, median: hef_median_value, stddev: hef_stddev_value}
+    end
+
+    to entries_from_list(hefl_values)
+        set hefl_out to []
+        if is_list(hefl_values) is no then
+            give back hefl_out
+        end
+        for each hefl_item in hefl_values
+            set hefl_entry to entry_from_value(hefl_item, "")
+            if hefl_entry is not nothing then
+                set hefl_out to push(hefl_out, hefl_entry)
+            end
+        end
+        give back hefl_out
+    end
+
+    to baseline_from_state(hbfs_state)
+        set hbfs_runs to field_of(hbfs_state, "runs", [])
+        if is_list(hbfs_runs) is no then
+            give back []
+        end
+        if length(hbfs_runs) is 0 then
+            give back []
+        end
+        set hbfs_run to hbfs_runs[length(hbfs_runs) - 1]
+        give back entries_from_list(field_of(hbfs_run, "results", []))
+    end
+
+    to baseline_parse(hbp_text)
+        if is_blank_text(hbp_text) then
+            give back {ok: no, entries: [], message: "baseline is empty"}
+        end
+        set hbp_body to text.trim(hbp_text)
+        if text.starts_with(hbp_body, "[") is no and text.starts_with(hbp_body, "{") is no then
+            give back {ok: no, entries: [], message: "baseline must be JSON"}
+        end
+        set hbp_parsed to nothing
+        try
+            set hbp_parsed to json.parse(hbp_body)
+        catch error of Error hbp_problem
+            give back {ok: no, entries: [], message: "baseline is not valid JSON: " + to_text(hbp_problem.message)}
+        end
+        set hbp_entries to []
+        if is_list(hbp_parsed) then
+            set hbp_entries to entries_from_list(hbp_parsed)
+        else if is_record(hbp_parsed) then
+            set hbp_runs to field_of(hbp_parsed, "runs", nothing)
+            set hbp_results to field_of(hbp_parsed, "results", nothing)
+            set hbp_runs_ok to no
+            if is_list(hbp_runs) then
+                if length(hbp_runs) > 0 then
+                    set hbp_runs_ok to yes
+                end
+            end
+            if hbp_runs_ok is yes then
+                set hbp_last_run to hbp_runs[length(hbp_runs) - 1]
+                set hbp_entries to entries_from_list(field_of(hbp_last_run, "results", []))
+            else if is_list(hbp_results) then
+                set hbp_entries to entries_from_list(hbp_results)
+            else
+                for each hbp_key in keys(hbp_parsed)
+                    set hbp_entry to entry_from_value(collections.field(hbp_parsed, hbp_key), to_text(hbp_key))
+                    if hbp_entry is not nothing then
+                        set hbp_entries to push(hbp_entries, hbp_entry)
+                    end
+                end
+            end
+        end
+        if length(hbp_entries) is 0 then
+            give back {ok: no, entries: [], message: "baseline has no comparable results"}
+        end
+        give back {ok: yes, entries: hbp_entries, message: ""}
+    end
+
+    to baseline_find(hbf_entries, hbf_name, hbf_command)
+        for each hbf_entry in hbf_entries
+            if hbf_entry.name is hbf_name then
+                give back {found: yes, entry: hbf_entry}
+            end
+        end
+        if hbf_command is not "" then
+            for each hbf_entry2 in hbf_entries
+                if hbf_entry2.command is hbf_command then
+                    give back {found: yes, entry: hbf_entry2}
+                end
+            end
+        end
+        give back {found: no, entry: {name: hbf_name, command: hbf_command, mean: 0, median: 0, stddev: 0}}
+    end
+
+    to compare_report(hcr_report, hcr_entries, hcr_threshold)
+        set hcr_threshold_value to number_or(hcr_threshold, 0)
+        if hcr_threshold_value < 0 then
+            set hcr_threshold_value to 0
+        end
+        set hcr_results to field_of(hcr_report, "results", [])
+        set hcr_out to []
+        set hcr_regressions to []
+        if is_list(hcr_results) is yes then
+            for each hcr_result in hcr_results
+                set hcr_name to to_text(field_of(hcr_result, "name", ""))
+                set hcr_command to to_text(field_of(hcr_result, "command", ""))
+                set hcr_stats to field_of(hcr_result, "stats", {})
+                set hcr_current to number_or(field_of(hcr_stats, "mean", 0), 0)
+                set hcr_found to baseline_find(hcr_entries, hcr_name, hcr_command)
+                set hcr_baseline to hcr_found.entry.mean
+                set hcr_relative to 0
+                set hcr_regression to no
+                if hcr_found.found is yes and hcr_baseline > 0 then
+                    set hcr_relative to hcr_current / hcr_baseline
+                    set hcr_allowance to hcr_baseline * hcr_threshold_value / 100
+                    if hcr_current > hcr_baseline + hcr_allowance then
+                        set hcr_regression to yes
+                        set hcr_regressions to push(hcr_regressions, hcr_name)
+                    end
+                end
+                set hcr_out to push(hcr_out, {name: hcr_name, command: hcr_command, found: hcr_found.found, baseline_mean: hcr_baseline, current_mean: hcr_current, relative: hcr_relative, regression: hcr_regression})
+            end
+        end
+        set hcr_present to no
+        if length(hcr_entries) > 0 then
+            set hcr_present to yes
+        end
+        give back {present: hcr_present, baseline_count: length(hcr_entries), entries: hcr_out, regressions: hcr_regressions, threshold: hcr_threshold_value}
+    end
+
+    export all
+end

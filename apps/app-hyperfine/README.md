@@ -18,8 +18,7 @@ in-process. Live mode returns a `[BLOCKED_BY_CORE]` result and directs users to:
 - `--dry-run` to inspect the expanded benchmark plan, or
 - `--replay FILE` to analyse measurements collected by another tool.
 
-This limitation is logged as `HF-001` in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+This limitation is logged as `HF-001` in `docs/ledger/app-hyperfine.md`.
 
 ## Layout
 
@@ -30,8 +29,10 @@ apps/app-hyperfine/
   redblue.manifest
   src/app-hyperfine.rb                entry point
   src/modules/hyperfine_core.rb       planner, replay reader, statistics, exporters, CLI
+  src/modules/hyperfine_store.rbl     durable state, backups, locking, history, baselines
   modules/                            symlink used by imports from the app root
   tests/app-hyperfine_test.rb         deterministic unit and integration tests
+  tests/app-hyperfine_hardening_test.rbl  persistence, recovery, locking and regression tests
 ```
 
 ## Requirements
@@ -74,6 +75,7 @@ Quote commands that contain spaces so they arrive as one command argument.
 | `--min-runs N` | Enable adaptive runs with this minimum. |
 | `--max-runs N` | Upper bound for adaptive runs. |
 | `--ignore-failure` | Keep going when a replayed measurement fails. |
+| `--retries N` | Retry a failed measurement up to `N` additional times. |
 | `-L, --parameter-list NAME VALUES` | Comma-separated values, such as `-L lang rust,go`. |
 | `--parameter-list NAME=V1,V2` | Inline parameter list form. |
 | `-P, --parameter-scan NAME MIN MAX` | Inclusive numeric scan. |
@@ -90,6 +92,15 @@ Quote commands that contain spaces so they arrive as one command argument.
 | `--export-csv FILE` | Write a CSV report. |
 | `--export-markdown FILE` | Write a Markdown report. |
 | `--json`, `--csv`, `--markdown` | Shortcuts for `--output`. |
+| `--state FILE` | Persist history to `FILE` with atomic writes and a `.bak` backup. |
+| `--history` | Show saved run history; no command is required. |
+| `--history-limit N` | Number of history entries to show (default 10). |
+| `--baseline FILE` | Compare the current run against a saved state or JSON report. |
+| `--fail-on-regression` | Mark the result as failed when it is slower than the baseline. |
+| `--max-regression PCT` | Allowed slowdown before a regression (default 0) and implies gating. |
+| `--no-lock` | Skip the advisory state lock. |
+| `--lock-timeout N` | Seconds to wait for a busy state lock (default 0). |
+| `-q, --quiet` | Suppress report output; state is still saved. |
 | `-n, --name NAME` | Name for the corresponding command. |
 | `--command-name NAME` | Alias for `--name`. |
 | `--setup CMD`, `--prepare CMD`, `--cleanup CMD` | Recorded lifecycle commands. |
@@ -143,6 +154,41 @@ test,0.052
 
 Tabs and spaces also work as separators. Lines starting with `#` are comments.
 
+## Persistent history, baselines, and recovery
+
+`--state FILE` appends each completed run to a small JSON history document. The
+write is atomic: content goes to a unique temporary file and is renamed into
+place, while the previous version is rotated to `FILE.bak`. The store keeps the
+most recent 200 runs.
+
+If the primary state file cannot be parsed, `load_state` falls back to
+`FILE.bak`. When neither copy is usable, the run starts from an empty state and
+the unreadable primary is renamed to `FILE.corrupt` so it is preserved for
+inspection. A state load never blocks a benchmark.
+
+Unless `--no-lock` is given, writes are guarded by `FILE.lock`, which records the
+pid, session, epoch, and start time. A lock owned by a live process is refused
+(optionally waiting with `--lock-timeout`), while stale locks are replaced.
+Locks are released on both success and error paths.
+
+With `--baseline FILE` the current run is compared against a saved state file or
+a JSON report. Without an explicit file, `--fail-on-regression` and
+`--max-regression` compare against the most recent run in `--state`. Baseline
+entries are matched by benchmark name and then by command. Regressions are
+reported in text and JSON output, and `--fail-on-regression` sets the result's
+`ok` flag to `no`.
+
+```sh
+# Save history and show it later
+rb run src/app-hyperfine.rb --replay measurements.json --runs 5 --warmup 0 \
+  --state my-bench.json 'build --release'
+rb run src/app-hyperfine.rb --state my-bench.json --history
+
+# Compare against the previous run and fail on any slowdown
+rb run src/app-hyperfine.rb --replay measurements.json --runs 5 --warmup 0 \
+  --state my-bench.json --fail-on-regression 'build --release'
+```
+
 ## Statistics and reports
 
 The report includes:
@@ -164,13 +210,16 @@ Markdown reports are suitable for pasting into a pull request or README.
 ```sh
 rb test
 rb lint src/modules/hyperfine_core.rb
+rb lint src/modules/hyperfine_store.rbl
 rb format --check src/modules/hyperfine_core.rb
 ```
 
-Tests are deterministic and use temporary replay and export files inside the
-tests directory. They cover argument parsing, parameter expansion, scans,
-statistics, replay parsing, adaptive runs, failure handling, all exporters, and
-the CLI entry points.
+Tests are deterministic and use temporary replay, state, and export files inside
+the tests directory. They cover argument parsing, parameter expansion, scans,
+statistics, replay parsing, adaptive runs, failure handling, all exporters, the
+CLI entry points, state round-trips, backup recovery, corrupt-state quarantine,
+lock conflicts and stale takeover, history rendering, baseline comparison,
+regression gating, retries, and negative-duration rejection.
 
 ## Out-of-scope core findings
 
