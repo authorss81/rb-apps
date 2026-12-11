@@ -61,8 +61,10 @@ performs TLS termination.
   write, so readers never observe a half-written upload.
 - Optional checksummed upload journal (`--journal FILE` / `--state FILE`) that
   appends one SHA-256 record for every `PUT`, raw `POST`, multipart part, and
-  `DELETE`. Journals are verified with `--journal-check`, and
-  `--journal-repair` drops corrupt records while preserving a `.bak` copy.
+  `DELETE`. Journals are verified with `--journal-check`, repaired with
+  `--journal-repair`, summarized with `--journal-summary`, and compacted with
+  `--journal-compact` (optionally retaining only the newest N valid records
+  with `--journal-keep N`). Repair and compaction preserve a `.bak` copy.
 - Durable option files with a SHA-256 envelope. `--write-config FILE` writes
   the fully merged options atomically, `--check-config FILE` validates a file,
   and `--config FILE` loads it before later command-line flags override it.
@@ -123,6 +125,8 @@ rb run src/app-miniserve.rb --check-config server.conf
 rb run src/app-miniserve.rb --config server.conf --serve
 rb run src/app-miniserve.rb --journal-check uploads.journal
 rb run src/app-miniserve.rb --journal-repair uploads.journal
+rb run src/app-miniserve.rb --journal-summary uploads.journal
+rb run src/app-miniserve.rb --journal-compact uploads.journal --journal-keep 1000
 rb run src/app-miniserve.rb --recover public
 rb run src/app-miniserve.rb --lock-status /tmp/app-miniserve.lock
 ```
@@ -138,8 +142,10 @@ or mismatched host is rejected. `--list DIR` prints the generated listing
 HTML. `--tls-check` validates certificate/key structure, matching keys,
 validity dates, and the version window. `--client-hello FILE` prints parsed
 SNI metadata from a captured TLS record. `--write-config`, `--check-config`,
-`--journal-check`, `--journal-repair`, `--recover`, `--lock-status`, and
-`--config` cover persistence and recovery operations without a live socket.
+`--journal-check`, `--journal-repair`, `--journal-summary`,
+`--journal-compact`, `--recover`, `--lock-status`, and `--config` cover
+persistence and recovery operations without a live socket. Compaction rewrites
+only valid records and can cap a journal to the newest N entries.
 
 Example request file:
 
@@ -165,10 +171,11 @@ multipart part caps, TLS negative cases, upload opt-in, HTTPS redirects, baselin
 rejection, query-preserving directory redirects, listing conditionals,
 request-target limits, CLI limit flags, unsafe TLS redirect hosts, and
 documented final-component symlink read/write behavior. The hardening suite
-adds atomic-write and recovery coverage, journal round-trip/tamper/repair
-cases, config checksum validation, live/stale/malformed lock handling,
+adds atomic-write and recovery coverage, journal round-trip/tamper/repair,
+compaction and retention-window cases, record-cap and oversized-line edges,
+config checksum/format/version validation, live/stale/malformed lock handling,
 journaled upload/delete integration, journal-failure responses, and CLI
-config/journal/recovery/lock workflows.
+config/journal/summary/compact/recovery/lock workflows.
 
 ## Module API
 
@@ -204,6 +211,7 @@ say result.output
 | `journal_load(path, options)` | load valid records with corruption counts |
 | `journal_verify(path, options)` | verify journal checksums |
 | `journal_repair(path, options)` | drop corrupt records and keep a `.bak` |
+| `journal_compact(path, options)` | rewrite valid records with an optional newest-N window |
 | `journal_summary(entries)` | count journal operations and bytes |
 | `config_write(path, data)` | write a checksummed atomic config file |
 | `config_read(path)` | validate and load a config file |

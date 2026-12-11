@@ -75,19 +75,39 @@ module MiniServe
             set no_result.public_host to trim(no_options.public_host)
         end
         if is_number(no_options.listing_size_limit) then
-            set no_result.listing_size_limit to floor(no_options.listing_size_limit)
+            set no_limit to floor(no_options.listing_size_limit)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.listing_size_limit to no_limit
         end
         if is_number(no_options.max_upload) then
-            set no_result.max_upload to floor(no_options.max_upload)
+            set no_limit to floor(no_options.max_upload)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.max_upload to no_limit
         end
         if is_number(no_options.max_body) then
-            set no_result.max_body to floor(no_options.max_body)
+            set no_limit to floor(no_options.max_body)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.max_body to no_limit
         end
         if is_number(no_options.max_header) then
-            set no_result.max_header to floor(no_options.max_header)
+            set no_limit to floor(no_options.max_header)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.max_header to no_limit
         end
         if is_number(no_options.max_requests) then
-            set no_result.max_requests to floor(no_options.max_requests)
+            set no_limit to floor(no_options.max_requests)
+            if no_limit < 0 then
+                set no_limit to 0
+            end
+            set no_result.max_requests to no_limit
         end
         if is_text(no_options.journal) then
             set no_result.journal to trim(no_options.journal)
@@ -464,6 +484,8 @@ module MiniServe
             "  rb run src/app-miniserve.rb --check-config FILE",
             "  rb run src/app-miniserve.rb --journal-check FILE",
             "  rb run src/app-miniserve.rb --journal-repair FILE",
+            "  rb run src/app-miniserve.rb --journal-summary FILE",
+            "  rb run src/app-miniserve.rb --journal-compact FILE [--journal-keep N]",
             "  rb run src/app-miniserve.rb --recover DIR",
             "  rb run src/app-miniserve.rb --lock-status FILE",
             "  rb run src/app-miniserve.rb --help",
@@ -501,6 +523,9 @@ module MiniServe
             "  --check-config FILE validate a checksummed config file",
             "  --journal-check FILE verify journal checksums without rewriting",
             "  --journal-repair FILE drop corrupt journal records and keep a .bak",
+            "  --journal-summary FILE print journal operation and byte totals",
+            "  --journal-compact FILE drop corrupt records and optionally keep only the newest N",
+            "  --journal-keep N    newest valid records kept by --journal-compact (0 keeps all)",
             "  --recover DIR       remove stale .ms-tmp- upload/config temp files",
             "  --lock-status FILE  report lock owner, liveness and staleness",
             "  --help              show this help",
@@ -573,6 +598,7 @@ module MiniServe
             set rc_mode to "request"
         end
         set rc_config to new_options(nothing)
+        set rc_journal_keep to 0
         set rc_i to 1
         if rc_first is "--config" then
             if length(rc_arguments) < 2 then
@@ -631,6 +657,20 @@ module MiniServe
             end
             set rc_request_path to rc_arguments[1]
             set rc_mode to "journal-repair"
+            set rc_i to 2
+        else if rc_first is "--journal-summary" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--journal-summary needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "journal-summary"
+            set rc_i to 2
+        else if rc_first is "--journal-compact" then
+            if length(rc_arguments) < 2 then
+                give back {ok: no, output: "", message: "--journal-compact needs a file."}
+            end
+            set rc_request_path to rc_arguments[1]
+            set rc_mode to "journal-compact"
             set rc_i to 2
         else if rc_first is "--recover" then
             if length(rc_arguments) < 2 then
@@ -869,6 +909,33 @@ module MiniServe
                 set rc_request_path to rc_arguments[rc_i + 1]
                 set rc_mode to "journal-repair"
                 set rc_i to rc_i + 2
+            else if rc_arg is "--journal-summary" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--journal-summary needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "journal-summary"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--journal-compact" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--journal-compact needs a file."}
+                end
+                set rc_request_path to rc_arguments[rc_i + 1]
+                set rc_mode to "journal-compact"
+                set rc_i to rc_i + 2
+            else if rc_arg is "--journal-keep" then
+                if rc_i + 1 >= length(rc_arguments) then
+                    give back {ok: no, output: "", message: "--journal-keep needs a number."}
+                end
+                set rc_number to MiniServeText.parse_int(rc_arguments[rc_i + 1])
+                if rc_number is nothing then
+                    give back {ok: no, output: "", message: "--journal-keep needs a non-negative number."}
+                end
+                if rc_number < 0 then
+                    give back {ok: no, output: "", message: "--journal-keep needs a non-negative number."}
+                end
+                set rc_journal_keep to rc_number
+                set rc_i to rc_i + 2
             else if rc_arg is "--recover" then
                 if rc_i + 1 >= length(rc_arguments) then
                     give back {ok: no, output: "", message: "--recover needs a directory."}
@@ -935,6 +1002,27 @@ module MiniServe
                 give back {ok: no, output: "", message: rc_repaired.message}
             end
             give back {ok: yes, output: json.stringify({ok: yes, valid: rc_repaired.valid, dropped: rc_repaired.dropped, backup: rc_repaired.backup}), message: ""}
+        end
+        if rc_mode is "journal-summary" then
+            set rc_summary_load to MiniServeState.journal_load(rc_request_path, {})
+            if rc_summary_load.ok is no then
+                give back {ok: no, output: "", message: rc_summary_load.message}
+            end
+            if rc_summary_load.enabled is no then
+                give back {ok: no, output: "", message: "no journal path given"}
+            end
+            if rc_summary_load.exists is no then
+                give back {ok: no, output: "", message: "journal not found: " + rc_request_path}
+            end
+            set rc_summary_counts to MiniServeState.journal_summary(rc_summary_load.entries)
+            give back {ok: yes, output: json.stringify({ok: yes, total: rc_summary_load.total, valid: rc_summary_load.valid, invalid: rc_summary_load.invalid, truncated: rc_summary_load.truncated, put: rc_summary_counts.put, post: rc_summary_counts.post, multipart: rc_summary_counts.multipart, delete: rc_summary_counts.delete, bytes: rc_summary_counts.bytes}), message: ""}
+        end
+        if rc_mode is "journal-compact" then
+            set rc_compacted to MiniServeState.journal_compact(rc_request_path, {keep_last: rc_journal_keep})
+            if rc_compacted.ok is no then
+                give back {ok: no, output: "", message: rc_compacted.message}
+            end
+            give back {ok: yes, output: json.stringify({ok: yes, kept: rc_compacted.kept, dropped: rc_compacted.dropped, invalid: rc_compacted.invalid, truncated: rc_compacted.truncated, backup: rc_compacted.backup}), message: ""}
         end
         if rc_mode is "recover" then
             set rc_recovered to MiniServeState.recover_temps(rc_config.root, {})

@@ -362,6 +362,73 @@ module MiniServeState
         give back {ok: yes, valid: jrp_valid, dropped: jrp_dropped, backup: jrp_backup, message: ""}
     end
 
+    to journal_compact(jc_path, jc_options)
+        if not mss_nonblank(jc_path) then
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: "no journal path given"}
+        end
+        if files.exists(jc_path) is no then
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: "journal not found: " + jc_path}
+        end
+        set jc_text to ""
+        try
+            set jc_text to files.read(jc_path)
+        catch error of Error jc_problem
+            give back {ok: no, kept: 0, dropped: 0, invalid: 0, backup: "", truncated: no, message: jc_problem.message}
+        end
+        set jc_truncated to no
+        if jc_text is not "" and ends_with(jc_text, "\n") is no then
+            set jc_truncated to yes
+        end
+        set jc_lines to []
+        set jc_total to 0
+        set jc_invalid to 0
+        for each jc_line in text.split(jc_text, "\n")
+            if trim(jc_line) is not "" then
+                set jc_total to jc_total + 1
+                if length(bytes_from_text(jc_line)) > MSS_MAX_JOURNAL_LINE then
+                    set jc_invalid to jc_invalid + 1
+                else
+                    set jc_decoded to journal_decode(jc_line)
+                    if jc_decoded.ok is yes then
+                        set jc_lines to push(jc_lines, jc_line)
+                    else
+                        set jc_invalid to jc_invalid + 1
+                    end
+                end
+            end
+        end
+        set jc_limit to 0
+        if is_record(jc_options) then
+            if is_number(jc_options.keep_last) then
+                set jc_limit to floor(jc_options.keep_last)
+            else if is_number(jc_options.max_records) then
+                set jc_limit to floor(jc_options.max_records)
+            end
+        end
+        set jc_limited to 0
+        if jc_limit > 0 and length(jc_lines) > jc_limit then
+            set jc_limited to length(jc_lines) - jc_limit
+            set jc_lines to skip(jc_lines, length(jc_lines) - jc_limit)
+        end
+        set jc_backup to ""
+        if jc_text is not "" then
+            set jc_backup to jc_path + ".bak"
+            set jc_backup_write to atomic_write(jc_backup, jc_text)
+            if jc_backup_write.ok is no then
+                give back {ok: no, kept: 0, dropped: 0, invalid: jc_invalid, backup: "", truncated: jc_truncated, message: jc_backup_write.message}
+            end
+        end
+        set jc_content to ""
+        if length(jc_lines) > 0 then
+            set jc_content to join(jc_lines, "\n") + "\n"
+        end
+        set jc_written to atomic_write(jc_path, jc_content)
+        if jc_written.ok is no then
+            give back {ok: no, kept: 0, dropped: 0, invalid: jc_invalid, backup: jc_backup, truncated: jc_truncated, message: jc_written.message}
+        end
+        give back {ok: yes, kept: length(jc_lines), dropped: jc_invalid + jc_limited, invalid: jc_invalid, backup: jc_backup, truncated: jc_truncated, message: ""}
+    end
+
     to journal_summary(js_entries)
         set js_counts to {put: 0, post: 0, multipart: 0, delete: 0, bytes: 0}
         if not is_list(js_entries) then
