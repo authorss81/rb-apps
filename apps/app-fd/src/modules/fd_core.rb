@@ -3,6 +3,7 @@ module Fd
     constant FD_APP_VERSION to "0.1.0"
     constant FD_MAX_WALK_DEPTH to 256
     constant FD_DEFAULT_THREADS to 1
+    constant FD_MAX_WORKERS to 256
     constant FD_MAX_SAFE_INTEGER to 9007199254740991
     constant FD_MAX_GLOB_EXPANSIONS to 4096
     constant FD_MAX_GLOB_EXPANSION_BYTES to 262144
@@ -231,7 +232,7 @@ module Fd
     end
 
     to fd_default_options()
-        give back {pattern: "", paths: [], pattern_set: no, glob: no, fixed: no, case_mode: "smart", full_path: no, hidden: no, no_ignore: no, no_ignore_vcs: no, follow: no, excludes: [], exclude_files: [], types: [], extensions: [], sizes: [], min_size: nothing, max_size: nothing, changed_within: nothing, changed_before: nothing, now: nothing, min_depth: 0, max_depth: nothing, exact_depth: nothing, absolute: no, print0: no, threads: FD_DEFAULT_THREADS, sort: "none", sort_desc: no, exec_mode: nothing, exec_command: [], max_results: nothing, color: no, help: no, version: no, errors: [], metadata: nothing, runner: nothing, base: nothing, ignore_files: yes, strip_cwd: no}
+        give back {pattern: "", paths: [], pattern_set: no, glob: no, fixed: no, case_mode: "smart", full_path: no, hidden: no, no_ignore: no, no_ignore_vcs: no, follow: no, excludes: [], exclude_files: [], global_ignore_files: [], types: [], extensions: [], sizes: [], min_size: nothing, max_size: nothing, changed_within: nothing, changed_before: nothing, now: nothing, min_depth: 0, max_depth: nothing, exact_depth: nothing, absolute: no, print0: no, threads: FD_DEFAULT_THREADS, sort: "none", sort_desc: no, exec_mode: nothing, exec_command: [], max_results: nothing, color: no, help: no, version: no, errors: [], metadata: nothing, list_directory: nothing, runner: nothing, base: nothing, ignore_files: yes, strip_cwd: no, collect_results: yes}
     end
 
     to fd_add_error(options, message)
@@ -1110,9 +1111,9 @@ module Fd
             set fd_metadata_base__result.is_dir to yes
             set fd_metadata_base__result.readable to no
             if fd_metadata_base__problem is "" then
-                set fd_metadata_base__problem to "unreadable directory"
+                set fd_metadata_base__problem to "no details available"
             end
-            set fd_metadata_base__result.error to fd_metadata_base__problem
+            set fd_metadata_base__result.error to "permission denied or unreadable directory: " + fd_metadata_base__problem
             if fd_path_appears_link(file_path, parent_listing) is yes then
                 set fd_metadata_base__result.is_symlink to yes
             end
@@ -1432,10 +1433,208 @@ module Fd
         give back yes
     end
 
-    to fd_search(options)
+    to fd_ignores_active(options)
+        if fd_option(options, "ignore_files", yes) is no then
+            give back no
+        end
+        if fd_option(options, "no_ignore", no) is yes then
+            give back no
+        end
+        if fd_option(options, "hidden", no) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to fd_vcs_ignores_active(options)
+        if fd_option(options, "ignore_files", yes) is no then
+            give back no
+        end
+        if fd_option(options, "no_ignore", no) is yes then
+            give back no
+        end
+        if fd_option(options, "no_ignore_vcs", no) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to fd_worker_count(options)
+        set fd_worker_count__count to fd_option(options, "threads", FD_DEFAULT_THREADS)
+        if is_number(fd_worker_count__count) is no then
+            set fd_worker_count__count to FD_DEFAULT_THREADS
+        end
+        if fd_worker_count__count < 1 then
+            set fd_worker_count__count to 1
+        end
+        if fd_worker_count__count > FD_MAX_WORKERS then
+            set fd_worker_count__count to FD_MAX_WORKERS
+        end
+        give back fd_worker_count__count
+    end
+
+    to fd_worker_pool_create(size)
+        set fd_worker_pool_create__size to size
+        if is_number(fd_worker_pool_create__size) is no then
+            set fd_worker_pool_create__size to FD_DEFAULT_THREADS
+        end
+        if fd_worker_pool_create__size < 1 then
+            set fd_worker_pool_create__size to 1
+        end
+        if fd_worker_pool_create__size > FD_MAX_WORKERS then
+            set fd_worker_pool_create__size to FD_MAX_WORKERS
+        end
+        give back {size: fd_worker_pool_create__size, batches: 0, tasks: 0, completed: 0}
+    end
+
+    to fd_worker_batches(items, size)
+        set fd_worker_batches__size to size
+        if is_number(fd_worker_batches__size) is no or fd_worker_batches__size < 1 then
+            set fd_worker_batches__size to 1
+        end
+        set fd_worker_batches__result to []
+        set fd_worker_batches__index to 0
+        while fd_worker_batches__index < length(items)
+            set fd_worker_batches__end to fd_worker_batches__index + fd_worker_batches__size
+            if fd_worker_batches__end > length(items) then
+                set fd_worker_batches__end to length(items)
+            end
+            set fd_worker_batches__batch to []
+            set fd_worker_batches__item to fd_worker_batches__index
+            while fd_worker_batches__item < fd_worker_batches__end
+                set fd_worker_batches__batch to push(fd_worker_batches__batch, items[fd_worker_batches__item])
+                set fd_worker_batches__item to fd_worker_batches__item + 1
+            end
+            set fd_worker_batches__result to push(fd_worker_batches__result, fd_worker_batches__batch)
+            set fd_worker_batches__index to fd_worker_batches__end
+        end
+        give back fd_worker_batches__result
+    end
+
+    to fd_worker_pool_plan(pool, items)
+        set fd_worker_pool_plan__size to FD_DEFAULT_THREADS
+        if is_record(pool) is yes then
+            set fd_worker_pool_plan__size to fd_option(pool, "size", FD_DEFAULT_THREADS)
+        else if is_number(pool) is yes then
+            set fd_worker_pool_plan__size to pool
+        end
+        give back fd_worker_batches(items, fd_worker_pool_plan__size)
+    end
+
+    to fd_index_of(values, wanted)
+        set fd_index_of__index to 0
+        while fd_index_of__index < length(values)
+            if values[fd_index_of__index] is wanted then
+                give back fd_index_of__index
+            end
+            set fd_index_of__index to fd_index_of__index + 1
+        end
+        give back 0 - 1
+    end
+
+    to fd_find_git_directory(start)
+        set fd_find_git_directory__current to fd_resolve(start)
+        if files.exists(fd_find_git_directory__current + "/") is no then
+            set fd_find_git_directory__current to fd_parent(fd_find_git_directory__current)
+        end
+        set fd_find_git_directory__steps to 0
+        while fd_find_git_directory__steps < FD_MAX_WALK_DEPTH
+            if files.exists(fd_find_git_directory__current + "/.git") is yes then
+                give back fd_find_git_directory__current
+            end
+            set fd_find_git_directory__parent to fd_parent(fd_find_git_directory__current)
+            if fd_find_git_directory__parent is fd_find_git_directory__current then
+                give back ""
+            end
+            if fd_find_git_directory__parent is "." then
+                give back ""
+            end
+            set fd_find_git_directory__current to fd_find_git_directory__parent
+            set fd_find_git_directory__steps to fd_find_git_directory__steps + 1
+        end
+        give back ""
+    end
+
+    to fd_load_global_ignore_rules(paths, options)
+        set fd_load_global_ignore_rules__rules to []
+        set fd_load_global_ignore_rules__errors to []
+        if fd_ignores_active(options) is no then
+            give back {rules: fd_load_global_ignore_rules__rules, errors: fd_load_global_ignore_rules__errors}
+        end
+        set fd_load_global_ignore_rules__seen to []
+        for each fd_load_global_ignore_rules__file in fd_option(options, "global_ignore_files", [])
+            if contains(fd_load_global_ignore_rules__seen, fd_load_global_ignore_rules__file) is no then
+                set fd_load_global_ignore_rules__seen to push(fd_load_global_ignore_rules__seen, fd_load_global_ignore_rules__file)
+                set fd_load_global_ignore_rules__read to fd_read_ignore_file(fd_load_global_ignore_rules__file)
+                if fd_load_global_ignore_rules__read.ok is yes then
+                    set fd_load_global_ignore_rules__rules to fd_append_ignore_rules(fd_load_global_ignore_rules__rules, fd_parse_ignore(fd_load_global_ignore_rules__read.content, "."))
+                else if fd_load_global_ignore_rules__read.skipped is no then
+                    set fd_load_global_ignore_rules__errors to push(fd_load_global_ignore_rules__errors, {path: fd_load_global_ignore_rules__file, message: "cannot read global ignore file: " + fd_load_global_ignore_rules__read.error})
+                end
+            end
+        end
+        if fd_vcs_ignores_active(options) is yes then
+            for each fd_load_global_ignore_rules__target in paths
+                set fd_load_global_ignore_rules__root to fd_find_git_directory(fd_load_global_ignore_rules__target)
+                if fd_load_global_ignore_rules__root is not "" then
+                    set fd_load_global_ignore_rules__exclude to fd_join(fd_load_global_ignore_rules__root, ".git/info/exclude")
+                    if contains(fd_load_global_ignore_rules__seen, fd_load_global_ignore_rules__exclude) is no then
+                        set fd_load_global_ignore_rules__seen to push(fd_load_global_ignore_rules__seen, fd_load_global_ignore_rules__exclude)
+                        set fd_load_global_ignore_rules__read to fd_read_ignore_file(fd_load_global_ignore_rules__exclude)
+                        if fd_load_global_ignore_rules__read.ok is yes then
+                            set fd_load_global_ignore_rules__rules to fd_append_ignore_rules(fd_load_global_ignore_rules__rules, fd_parse_ignore(fd_load_global_ignore_rules__read.content, fd_load_global_ignore_rules__root))
+                        else if fd_load_global_ignore_rules__read.skipped is no then
+                            set fd_load_global_ignore_rules__errors to push(fd_load_global_ignore_rules__errors, {path: fd_load_global_ignore_rules__exclude, message: "cannot read global ignore file: " + fd_load_global_ignore_rules__read.error})
+                        end
+                    end
+                end
+            end
+        end
+        give back {rules: fd_load_global_ignore_rules__rules, errors: fd_load_global_ignore_rules__errors}
+    end
+
+    to fd_walk_directory_listing(directory, options)
+        set fd_walk_directory_listing__lister to fd_option(options, "list_directory", nothing)
+        if fd_walk_directory_listing__lister is not nothing then
+            give back fd_walk_directory_listing__lister(directory)
+        end
+        give back path.list(directory)
+    end
+
+    to fd_walk_failure_message(frame, problem)
+        set fd_walk_failure_message__text to to_text(problem)
+        set fd_walk_failure_message__lower to text.lowercase(fd_walk_failure_message__text)
+        set fd_walk_failure_message__missing to no
+        if files.exists(frame.path) is no then
+            set fd_walk_failure_message__missing to yes
+        end
+        if text.contains(fd_walk_failure_message__lower, "no such file") is yes or text.contains(fd_walk_failure_message__lower, "not found") is yes then
+            set fd_walk_failure_message__missing to yes
+        end
+        if fd_walk_failure_message__missing is yes then
+            if frame.depth is 0 then
+                give back "search root disappeared during traversal: " + frame.path
+            end
+            give back "directory disappeared during traversal: " + frame.path
+        end
+        if text.contains(fd_walk_failure_message__lower, "permission") is yes or text.contains(fd_walk_failure_message__lower, "denied") is yes or text.contains(fd_walk_failure_message__lower, "access") is yes then
+            give back "permission denied while reading directory: " + fd_walk_failure_message__text
+        end
+        if frame.depth is 0 then
+            give back "cannot read search root: " + fd_walk_failure_message__text
+        end
+        give back "cannot read directory: " + fd_walk_failure_message__text
+    end
+
+    to fd_search_stream(options, emit)
+        set fd_search__emit to emit
+        set fd_search__collect to fd_option(options, "collect_results", yes)
+        set fd_search__streamed to 0
+        set fd_search__workers to fd_worker_count(options)
+        set fd_search__pool to fd_worker_pool_create(fd_search__workers)
         set fd_search__matcher to fd_compile_matcher(fd_option(options, "pattern", ""), options)
         if fd_search__matcher.ok is no then
-            give back {results: [], errors: [{path: "pattern", message: "invalid regular expression: " + fd_search__matcher.error}], matcher: fd_search__matcher}
+            give back {results: [], errors: [{path: "pattern", message: "invalid regular expression: " + fd_search__matcher.error}], matcher: fd_search__matcher, streamed: 0, workers: fd_search__workers, pool: fd_search__pool}
         end
         set fd_search__results to []
         set fd_search__errors to []
@@ -1444,6 +1643,11 @@ module Fd
             set fd_search__paths to ["."]
         end
         set fd_search__extra_rules to []
+        set fd_search__global to fd_load_global_ignore_rules(fd_search__paths, options)
+        set fd_search__extra_rules to fd_concat_list(fd_search__extra_rules, fd_search__global.rules)
+        for each fd_search__global_error in fd_search__global.errors
+            set fd_search__errors to push(fd_search__errors, fd_search__global_error)
+        end
         for each fd_search__exclude_file in fd_option(options, "exclude_files", [])
             set fd_search__exclude_read to fd_read_ignore_file(fd_search__exclude_file)
             if fd_search__exclude_read.ok is yes then
@@ -1455,6 +1659,7 @@ module Fd
         set fd_search__exclude_matchers to fd_compile_excludes(fd_option(options, "excludes", []))
         set fd_search__queue to []
         set fd_search__queue_index to 0
+        set fd_search__cycle_keys to []
         for each fd_search__target in fd_search__paths
             set fd_search__normalized to fd_normalize(fd_search__target)
             set fd_search__cwd_prefix to fd_cwd_prefixed_target(fd_search__target)
@@ -1466,14 +1671,14 @@ module Fd
                     set fd_search__errors to push(fd_search__errors, {path: fd_search__target, message: fd_search__meta.error})
                 else if fd_search__meta.is_dir is yes then
                     set fd_search__rules to fd_search__extra_rules
-                    if fd_option(options, "ignore_files", yes) is yes and fd_option(options, "no_ignore", no) is no then
+                    if fd_ignores_active(options) is yes then
                         set fd_search__ignore_loaded to fd_load_ignore_rules(fd_search__normalized, fd_search__rules, options)
                         set fd_search__rules to fd_search__ignore_loaded.rules
                         for each fd_search__ignore_error in fd_search__ignore_loaded.errors
                             set fd_search__errors to push(fd_search__errors, fd_search__ignore_error)
                         end
                     end
-                    set fd_search__queue to push(fd_search__queue, {path: fd_search__normalized, depth: 0, ancestors: [], rules: fd_search__rules, listing: nothing, index: 0, initialized: no, signature: "", is_link: fd_search__meta.is_symlink, cwd_prefix: fd_search__cwd_prefix})
+                    set fd_search__queue to push(fd_search__queue, {path: fd_search__normalized, depth: 0, ancestors: [], ancestor_paths: [], rules: fd_search__rules, listing: nothing, index: 0, initialized: no, signature: "", is_link: fd_search__meta.is_symlink, cwd_prefix: fd_search__cwd_prefix})
                 else
                     set fd_search__rel to fd_basename(fd_search__normalized)
                     if fd_search__rel is nothing then
@@ -1488,7 +1693,14 @@ module Fd
                         if fd_search__meta.error is not "" then
                             set fd_search__errors to push(fd_search__errors, {path: fd_search__target, message: fd_search__meta.error})
                         else if fd_result_passes(fd_search__meta, fd_search__candidate, fd_search__matcher, options) then
-                            set fd_search__results to push(fd_search__results, fd_make_result(fd_search__normalized, fd_search__rel, 0, fd_search__meta, options, fd_search__cwd_prefix))
+                            set fd_search__result to fd_make_result(fd_search__normalized, fd_search__rel, 0, fd_search__meta, options, fd_search__cwd_prefix)
+                            if fd_search__collect is yes then
+                                set fd_search__results to push(fd_search__results, fd_search__result)
+                            end
+                            set fd_search__streamed to fd_search__streamed + 1
+                            if fd_search__emit is not nothing then
+                                fd_search__emit(fd_search__result)
+                            end
                         end
                     end
                 end
@@ -1501,7 +1713,7 @@ module Fd
         end
         while fd_search__queue_index < length(fd_search__queue)
             if fd_search__early_stop is yes then
-                if length(fd_search__results) >= fd_search__limit then
+                if fd_search__streamed >= fd_search__limit then
                     break
                 end
             end
@@ -1509,10 +1721,10 @@ module Fd
             set fd_search__queue_index to fd_search__queue_index + 1
             set fd_search__listing to nothing
             try
-                set fd_search__listing to path.list(fd_search__frame.path)
+                set fd_search__listing to fd_walk_directory_listing(fd_search__frame.path, options)
             catch fd_search__problem
                 set fd_search__listing to nothing
-                set fd_search__errors to push(fd_search__errors, {path: fd_search__frame.path, message: to_text(fd_search__problem)})
+                set fd_search__errors to push(fd_search__errors, {path: fd_search__frame.path, message: fd_walk_failure_message(fd_search__frame, fd_search__problem)})
             end
             if fd_search__listing is not nothing then
                 set fd_search__signature to text.join(fd_search__listing, bytes.text([0]))
@@ -1523,13 +1735,22 @@ module Fd
                     end
                 end
                 if fd_search__is_cycle is yes then
-                    set fd_search__errors to push(fd_search__errors, {path: fd_search__frame.path, message: "directory cycle detected"})
+                    set fd_search__cycle_key to fd_search__signature
+                    set fd_search__cycle_index to fd_index_of(fd_search__frame.ancestors, fd_search__signature)
+                    if fd_search__cycle_index >= 0 and fd_search__cycle_index < length(fd_search__frame.ancestor_paths) then
+                        set fd_search__cycle_key to fd_search__frame.ancestor_paths[fd_search__cycle_index]
+                    end
+                    if contains(fd_search__cycle_keys, fd_search__cycle_key) is no then
+                        set fd_search__cycle_keys to push(fd_search__cycle_keys, fd_search__cycle_key)
+                        set fd_search__errors to push(fd_search__errors, {path: fd_search__frame.path, message: "directory cycle detected", cycle: fd_search__cycle_key})
+                    end
                 else if fd_search__frame.depth >= FD_MAX_WALK_DEPTH then
                     set fd_search__errors to push(fd_search__errors, {path: fd_search__frame.path, message: "maximum walk depth reached"})
                 else
                     set fd_search__child_ancestors to push(fd_search__frame.ancestors, fd_search__signature)
+                    set fd_search__child_ancestor_paths to push(fd_search__frame.ancestor_paths, fd_search__frame.path)
                     set fd_search__rules to fd_search__frame.rules
-                    if fd_option(options, "ignore_files", yes) is yes and fd_option(options, "no_ignore", no) is no then
+                    if fd_ignores_active(options) is yes then
                         set fd_search__ignore_loaded to fd_load_ignore_rules(fd_search__frame.path, fd_search__rules, options)
                         set fd_search__rules to fd_search__ignore_loaded.rules
                         for each fd_search__ignore_error in fd_search__ignore_loaded.errors
@@ -1538,7 +1759,7 @@ module Fd
                     end
                     for each fd_search__name in fd_search__listing
                         if fd_search__early_stop is yes then
-                            if length(fd_search__results) >= fd_search__limit then
+                            if fd_search__streamed >= fd_search__limit then
                                 break
                             end
                         end
@@ -1557,10 +1778,10 @@ module Fd
                                 set fd_search__errors to push(fd_search__errors, {path: fd_search__child_path, message: fd_search__meta.error})
                                 set fd_search__skip to yes
                             end
-                            if fd_search__skip is no and fd_search__meta.is_dir is yes and fd_option(options, "no_ignore", no) is no and fd_vcs_name(fd_search__name) is yes then
+                            if fd_search__skip is no and fd_search__meta.is_dir is yes and fd_vcs_ignores_active(options) is yes and fd_vcs_name(fd_search__name) is yes then
                                 set fd_search__skip to yes
                             end
-                            if fd_search__skip is no and fd_option(options, "no_ignore", no) is no and fd_is_ignored(fd_search__child_path, fd_search__meta.is_dir, fd_search__rules) then
+                            if fd_search__skip is no and fd_ignores_active(options) is yes and fd_is_ignored(fd_search__child_path, fd_search__meta.is_dir, fd_search__rules) then
                                 set fd_search__skip to yes
                             end
                             if fd_search__skip is no and fd_excluded_by_matchers(fd_search__child_path, fd_search__name, fd_search__exclude_matchers) then
@@ -1578,7 +1799,14 @@ module Fd
                                     if fd_search__meta.error is not "" then
                                         set fd_search__errors to push(fd_search__errors, {path: fd_search__child_path, message: fd_search__meta.error})
                                     else if fd_result_passes(fd_search__meta, fd_search__candidate, fd_search__matcher, options) then
-                                        set fd_search__results to push(fd_search__results, fd_make_result(fd_search__child_path, fd_search__rel, fd_search__child_depth, fd_search__meta, options, fd_search__frame.cwd_prefix))
+                                        set fd_search__result to fd_make_result(fd_search__child_path, fd_search__rel, fd_search__child_depth, fd_search__meta, options, fd_search__frame.cwd_prefix)
+                                        if fd_search__collect is yes then
+                                            set fd_search__results to push(fd_search__results, fd_search__result)
+                                        end
+                                        set fd_search__streamed to fd_search__streamed + 1
+                                        if fd_search__emit is not nothing then
+                                            fd_search__emit(fd_search__result)
+                                        end
                                     end
                                 end
                                 set fd_search__descend to no
@@ -1598,7 +1826,7 @@ module Fd
                                     end
                                 end
                                 if fd_search__descend is yes then
-                                    set fd_search__queue to push(fd_search__queue, {path: fd_search__child_path, depth: fd_search__child_depth, ancestors: fd_search__child_ancestors, rules: fd_search__rules, listing: nothing, index: 0, initialized: no, signature: "", is_link: fd_search__meta.is_symlink, cwd_prefix: fd_search__frame.cwd_prefix})
+                                    set fd_search__queue to push(fd_search__queue, {path: fd_search__child_path, depth: fd_search__child_depth, ancestors: fd_search__child_ancestors, ancestor_paths: fd_search__child_ancestor_paths, rules: fd_search__rules, listing: nothing, index: 0, initialized: no, signature: "", is_link: fd_search__meta.is_symlink, cwd_prefix: fd_search__frame.cwd_prefix})
                                 end
                             end
                         end
@@ -1606,7 +1834,11 @@ module Fd
                 end
             end
         end
-        give back {results: fd_search__results, errors: fd_search__errors, matcher: fd_search__matcher}
+        give back {results: fd_search__results, errors: fd_search__errors, matcher: fd_search__matcher, streamed: fd_search__streamed, workers: fd_search__workers, pool: fd_search__pool}
+    end
+
+    to fd_search(options)
+        give back fd_search_stream(options, nothing)
     end
 
     to fd_expand_placeholder_token(token, file_path)
@@ -2383,17 +2615,17 @@ module Fd
     to fd_run_command(arguments)
         set fd_run_command__options to fd_parse_args(arguments)
         if fd_run_command__options.help is yes then
-            give back {ok: yes, output: fd_help_text(), errors: [], results: [], options: fd_run_command__options, exit_code: 0, help: yes, version: no, blocked: no}
+            give back {ok: yes, output: fd_help_text(), errors: [], results: [], options: fd_run_command__options, exit_code: 0, help: yes, version: no, blocked: no, streamed: 0}
         end
         if fd_run_command__options.version is yes then
-            give back {ok: yes, output: FD_APP_NAME + " " + FD_APP_VERSION, errors: [], results: [], options: fd_run_command__options, exit_code: 0, help: no, version: yes, blocked: no}
+            give back {ok: yes, output: FD_APP_NAME + " " + FD_APP_VERSION, errors: [], results: [], options: fd_run_command__options, exit_code: 0, help: no, version: yes, blocked: no, streamed: 0}
         end
         if length(fd_run_command__options.errors) > 0 then
-            give back {ok: no, output: "", errors: fd_option_error_records(fd_run_command__options.errors), results: [], options: fd_run_command__options, exit_code: 2, help: no, version: no, blocked: no}
+            give back {ok: no, output: "", errors: fd_option_error_records(fd_run_command__options.errors), results: [], options: fd_run_command__options, exit_code: 2, help: no, version: no, blocked: no, streamed: 0}
         end
         set fd_run_command__search to fd_search(fd_run_command__options)
         if length(fd_run_command__search.errors) > 0 and fd_run_command__search.matcher.ok is no then
-            give back {ok: no, output: "", errors: fd_run_command__search.errors, results: [], options: fd_run_command__options, exit_code: 2, help: no, version: no, blocked: no}
+            give back {ok: no, output: "", errors: fd_run_command__search.errors, results: [], options: fd_run_command__options, exit_code: 2, help: no, version: no, blocked: no, streamed: 0}
         end
         set fd_run_command__results to fd_sort_results(fd_run_command__search.results, fd_run_command__options)
         set fd_run_command__results to fd_limit_results(fd_run_command__results, fd_run_command__options.max_results)
@@ -2422,7 +2654,7 @@ module Fd
         if length(fd_run_command__errors) > 0 or fd_run_command__exit is not 0 then
             set fd_run_command__ok to no
         end
-        give back {ok: fd_run_command__ok, output: fd_run_command__output, errors: fd_run_command__errors, results: fd_run_command__results, options: fd_run_command__options, exit_code: fd_run_command__exit, help: no, version: no, blocked: fd_run_command__blocked}
+        give back {ok: fd_run_command__ok, output: fd_run_command__output, errors: fd_run_command__errors, results: fd_run_command__results, options: fd_run_command__options, exit_code: fd_run_command__exit, help: no, version: no, blocked: fd_run_command__blocked, streamed: fd_run_command__search.streamed}
     end
 
     to main(arguments)

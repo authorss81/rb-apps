@@ -12,7 +12,9 @@ existing Redblue path, file, text, regex, list, and time APIs.
 - Regex, fixed-string, and glob matching with smart-case handling, POSIX
   character classes such as `[[:alpha:]]`, and nested brace alternatives.
 - Full-path matching, hidden entries, and safely loaded
-  `.gitignore`/`.ignore`/`.fdignore` files.
+  `.gitignore`/`.ignore`/`.fdignore` files, repository
+  `.git/info/exclude` rules, and injected global ignore files. Explicit
+  `--hidden` and `--no-ignore` overrides bypass ignore filtering.
 - Type filters for files, directories, symlinks, empty entries, and
   executables where the runtime can identify them.
 - Size filters with `+`, `-`, and byte units.
@@ -20,8 +22,14 @@ existing Redblue path, file, text, regex, list, and time APIs.
 - Absolute paths, NUL-separated output, and deterministic path/name/size/depth
   sorting.
 - Cycle-aware traversal that does not follow symlinked directories by default,
-  with bounded depth and link-only ancestor signatures.
+  deduplicates each detected cycle, and keeps a bounded depth and link-only
+  ancestor signatures.
 - `--exec` and `--exec-batch` command batches with fd-style placeholders.
+- Bounded cooperative worker pool that streams unsorted matches immediately
+  and preserves deterministic ordering when `--sort` is requested.
+- Clear per-entry diagnostics for permission failures, broken links, special
+  paths, and search roots that disappear during traversal while still emitting
+  every match already found.
 - Deterministic tests and fixture trees under `tests/fixtures/`.
 
 ## Usage
@@ -32,7 +40,7 @@ From `apps/app-fd`:
 rb run src/app-fd.rb
 rb run src/app-fd.rb '\.rb$' src
 rb run src/app-fd.rb --glob '*.txt' tests/fixtures/tree
-rb run src/app-fd.rb --hidden --no-ignore --glob '*.tmp' .
+rb run src/app-fd.rb --hidden --glob '*.tmp' .
 rb run src/app-fd.rb --type directory --max-depth 2 .
 rb run src/app-fd.rb --size +1k --sort path .
 rb run src/app-fd.rb --exclude build --exclude '*.log' .
@@ -54,8 +62,8 @@ default to `.`. Use `--` before a pattern or path that starts with `-`.
 | `-i, --ignore-case` | Always ignore case. |
 | `-s, --case-sensitive` | Never ignore case. |
 | `--smart-case` | Ignore case unless the pattern contains uppercase. |
-| `-H, --hidden` | Include hidden entries. |
-| `-I, --no-ignore` | Do not read ignore files. |
+| `-H, --hidden` | Include hidden entries and bypass ignore files. |
+| `-I, --no-ignore` | Do not read ignore files without including hidden entries. |
 | `--no-ignore-vcs` | Do not read `.gitignore`; keep `.ignore` and `.fdignore`. |
 | `-u, --unrestricted` | Include hidden entries and disable ignore files. |
 | `-E, --exclude GLOB` | Exclude matching names or paths. Repeatable. |
@@ -75,7 +83,7 @@ default to `.`. Use `--` before a pattern or path that starts with `-`.
 | `-a, --absolute-path` | Print absolute paths. |
 | `-0, --print0` | Separate output records with NUL bytes. |
 | `--strip-cwd-prefix` | Remove the leading `./` from relative results. |
-| `-j, --threads N` | Accepted worker count; traversal stays deterministic. |
+| `-j, --threads N` | Bounded cooperative worker count (1-256); sorted output stays deterministic. |
 | `--sort FIELD` | Sort by `path`, `name`, `size`, `time`, `newest`, `oldest`, or `depth`. |
 | `--color`, `--no-color` | Accepted for compatibility; output remains plain text. |
 | `--now SECONDS` | Inject the clock used by time filters. |
@@ -106,7 +114,9 @@ and the returned result carries `ok`, `exit_code`, `results`, `errors`, and
 Invalid options, invalid patterns, and missing values return exit code `2`
 without performing a walk. Missing paths, unreadable directories, special
 `/dev`, `/proc`, and `/sys` paths, and cycle guards are reported as errors and
-set the result exit code to `1` while other roots continue. Explicit root files
+set the result exit code to `1` while other roots continue. A root that
+disappears during traversal is reported as `search root disappeared during
+traversal` after every match found so far has been emitted. Explicit root files
 honor `--min-depth`, `--max-depth`, and `--exact-depth`, and ignored or excluded
 entries are filtered before any size read. Redblue cannot change the process
 exit status, so callers should inspect the returned `exit_code` or `ok`.
@@ -149,4 +159,6 @@ rb format --check src/modules/fd_core.rb
 
 Tests use the committed fixture trees under `tests/fixtures/` and exercise the
 pure parsers and matchers directly, along with search integration, ignore
-handling, cycle detection, sorting, and executable batch construction.
+handling, global ignore injection, cycle deduplication, worker-batch planning,
+streaming callbacks, disappeared roots, sorting across worker counts, and
+executable batch construction.

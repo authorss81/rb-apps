@@ -1,0 +1,187 @@
+test "fd slice1: nested gitignore files apply and explicit overrides win"
+    import fd_core
+    set base to fd_core.fd_run_command(["--sort", "path", "", "tests/fixtures/nested_ignore"])
+    expect base.ok to be yes
+    set paths to []
+    for each entry in base.results
+        set paths to push(paths, entry.path)
+    end
+    expect contains(paths, "tests/fixtures/nested_ignore/visible.txt") to be yes
+    expect contains(paths, "tests/fixtures/nested_ignore/sub/keep.log") to be yes
+    expect contains(paths, "tests/fixtures/nested_ignore/sub/deeper/nested.txt") to be yes
+    expect contains(paths, "tests/fixtures/nested_ignore/root.log") to be no
+    expect contains(paths, "tests/fixtures/nested_ignore/root-only.txt") to be no
+    expect contains(paths, "tests/fixtures/nested_ignore/sub/secret.txt") to be no
+    expect contains(paths, "tests/fixtures/nested_ignore/sub/other.log") to be no
+    expect contains(paths, "tests/fixtures/nested_ignore/sub/deeper/another.log") to be no
+    set hidden to fd_core.fd_run_command(["--sort", "path", "--hidden", "", "tests/fixtures/nested_ignore"])
+    set hidden_paths to []
+    for each entry in hidden.results
+        set hidden_paths to push(hidden_paths, entry.path)
+    end
+    expect contains(hidden_paths, "tests/fixtures/nested_ignore/root.log") to be yes
+    expect contains(hidden_paths, "tests/fixtures/nested_ignore/root-only.txt") to be yes
+    expect contains(hidden_paths, "tests/fixtures/nested_ignore/sub/secret.txt") to be yes
+    expect contains(hidden_paths, "tests/fixtures/nested_ignore/.gitignore") to be yes
+    set open to fd_core.fd_run_command(["--sort", "path", "--no-ignore", "", "tests/fixtures/nested_ignore"])
+    set open_paths to []
+    for each entry in open.results
+        set open_paths to push(open_paths, entry.path)
+    end
+    expect contains(open_paths, "tests/fixtures/nested_ignore/root.log") to be yes
+    expect contains(open_paths, "tests/fixtures/nested_ignore/sub/secret.txt") to be yes
+    expect contains(open_paths, "tests/fixtures/nested_ignore/sub/deeper/another.log") to be yes
+end
+test "fd slice1: global ignore files are loaded unless ignores are disabled"
+    import fd_core
+    set options to fd_core.fd_default_options()
+    set options.paths to ["tests/fixtures/tree"]
+    set options.global_ignore_files to ["tests/fixtures/excludes.txt"]
+    set guarded to fd_core.fd_search(options)
+    set guarded_paths to []
+    for each entry in guarded.results
+        set guarded_paths to push(guarded_paths, entry.path)
+    end
+    expect contains(guarded_paths, "tests/fixtures/tree/skip.log") to be no
+    expect contains(guarded_paths, "tests/fixtures/tree/a.txt") to be yes
+    set options.no_ignore to yes
+    set open to fd_core.fd_search(options)
+    set open_paths to []
+    for each entry in open.results
+        set open_paths to push(open_paths, entry.path)
+    end
+    expect contains(open_paths, "tests/fixtures/tree/skip.log") to be yes
+end
+test "fd slice1: bounded worker pool clamps sizes and plans stable batches"
+    import fd_core
+    expect fd_core.fd_worker_pool_create(0).size to be 1
+    expect fd_core.fd_worker_pool_create(4).size to be 4
+    expect fd_core.fd_worker_pool_create(999).size to be 256
+    expect fd_core.fd_worker_count({threads: 3}) to be 3
+    expect fd_core.fd_worker_count({threads: 0}) to be 1
+    set batches to fd_core.fd_worker_pool_plan(fd_core.fd_worker_pool_create(3), ["a", "b", "c", "d", "e", "f", "g"])
+    expect length(batches) to be 3
+    expect batches[0] to be ["a", "b", "c"]
+    expect batches[1] to be ["d", "e", "f"]
+    expect batches[2] to be ["g"]
+end
+test "fd slice1: sorted output is identical across worker counts"
+    import fd_core
+    set first to fd_core.fd_run_command(["--sort", "path", "--threads", "1", "", "tests/fixtures/nested_ignore"])
+    set first_paths to []
+    for each entry in first.results
+        set first_paths to push(first_paths, entry.path)
+    end
+    expect length(first_paths) > 0 to be yes
+    for each count in ["2", "4", "8", "32"]
+        set run to fd_core.fd_run_command(["--sort", "path", "--threads", count, "", "tests/fixtures/nested_ignore"])
+        set paths to []
+        for each entry in run.results
+            set paths to push(paths, entry.path)
+        end
+        expect paths to be first_paths
+        expect run.streamed to be length(paths)
+    end
+end
+test "fd slice1: streaming search emits without collecting the whole result list"
+    import fd_core
+    set seen to {paths: []}
+    set options to fd_core.fd_default_options()
+    set options.paths to ["tests/fixtures/tree"]
+    set options.collect_results to no
+    set sink to to(result)
+        set seen.paths to push(seen.paths, result.path)
+    end
+    set outcome to fd_core.fd_search_stream(options, sink)
+    expect outcome.streamed > 0 to be yes
+    expect length(outcome.results) to be 0
+    expect length(seen.paths) to be outcome.streamed
+    expect outcome.workers to be 1
+end
+test "fd slice1: symlink cycles are reported once per cycle"
+    import fd_core
+    set result to fd_core.fd_run_command(["--follow", "--sort", "path", "", "tests/fixtures/loop"])
+    expect result.ok to be no
+    expect result.exit_code to be 1
+    set cycle_errors to 0
+    for each error in result.errors
+        if text.contains(error.message, "cycle") then
+            set cycle_errors to cycle_errors + 1
+        end
+    end
+    expect cycle_errors to be 1
+    expect length(result.results) < 30 to be yes
+end
+test "fd slice1: a vanished search root reports clearly and keeps earlier matches"
+    import fd_core
+    import path
+    set state to {calls: 0}
+    set lister to to(directory)
+        if directory is "tests/fixtures/tree" then
+            set state.calls to state.calls + 1
+            if state.calls > 1 then
+                give back path.list("tests/fixtures/__vanished_root__")
+            end
+        end
+        give back path.list(directory)
+    end
+    set options to fd_core.fd_default_options()
+    set options.paths to ["tests/fixtures/tree", "tests/fixtures/tree"]
+    set options.list_directory to lister
+    set options.sort to "path"
+    set search to fd_core.fd_search(options)
+    expect length(search.results) > 0 to be yes
+    expect length(search.errors) > 0 to be yes
+    set vanished to 0
+    for each error in search.errors
+        if text.contains(error.message, "search root") then
+            set vanished to vanished + 1
+        end
+    end
+    expect vanished to be 1
+    set paths to []
+    for each entry in search.results
+        set paths to push(paths, entry.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+end
+test "fd slice1: vanished root diagnostics identify a missing search root"
+    import fd_core
+    set message to fd_core.fd_walk_failure_message({path: "tests/fixtures/__vanished_root__", depth: 0}, "error")
+    expect text.contains(message, "search root disappeared during traversal") to be yes
+    set nested to fd_core.fd_walk_failure_message({path: "tests/fixtures/tree/dir1", depth: 2}, "error")
+    expect text.contains(nested, "cannot read directory") to be yes
+    set denied to fd_core.fd_walk_failure_message({path: "tests/fixtures/tree", depth: 0}, "Permission denied")
+    expect text.contains(denied, "permission denied") to be yes
+end
+test "fd slice1: permission failures are isolated while sibling matches continue"
+    import fd_core
+    set probe to to(candidate)
+        if text.ends_with(candidate, "/dir1") then
+            give back {exists: yes, is_dir: yes, is_file: no, is_symlink: no, is_dangling: no, is_executable: no, size: nothing, mtime: nothing, entry_count: nothing, readable: no, error: "permission denied"}
+        end
+        give back nothing
+    end
+    set options to fd_core.fd_default_options()
+    set options.paths to ["tests/fixtures/tree"]
+    set options.metadata to probe
+    set options.sort to "path"
+    set search to fd_core.fd_search(options)
+    expect length(search.errors) to be 1
+    expect text.contains(search.errors[0].message, "permission denied") to be yes
+    set paths to []
+    for each entry in search.results
+        set paths to push(paths, entry.path)
+    end
+    expect contains(paths, "tests/fixtures/tree/a.txt") to be yes
+    expect contains(paths, "tests/fixtures/tree/dir1/c.txt") to be no
+end
+test "fd slice1: broken links stay visible and do not abort the walk"
+    import fd_core
+    set result to fd_core.fd_run_command(["--sort", "path", "--type", "symlink", "", "tests/fixtures/tree"])
+    expect result.ok to be yes
+    expect length(result.errors) to be 0
+    expect length(result.results) to be 1
+    expect result.results[0].path to be "tests/fixtures/tree/dangling"
+    expect result.results[0].is_dangling to be yes
+end
