@@ -16,7 +16,11 @@ human-readable sizes, percentage bars, and drill-down navigation.
   mount table; boundary directories are shown but not descended into.
 - Confirmed deletion (`d` then `y`) of a file or directory followed by a rescan
   of the parent. Deletion first tries a safe unlink so a directory symlink is
-  removed without walking its target.
+  removed without walking its target. Paths that are empty, contain `..`, point
+  at the scan root, or resolve outside the scanned tree are refused before any
+  filesystem call.
+- Scans can be cancelled cooperatively (`scanner_cancel`) without raising, which
+  releases queued work and lets an interactive caller stop a large walk.
 - Permission-denied and read failures become warnings in the node tree and the
   footer instead of aborting the scan.
 - Repeated directory signatures and ancestor paths stop symlink-style loops.

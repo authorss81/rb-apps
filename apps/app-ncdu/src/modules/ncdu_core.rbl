@@ -573,7 +573,25 @@ module Ncdu
             set scn_limit to DEFAULT_QUEUE_LIMIT
         end
         set scn_root to new_frame(to_text(scn_name), to_text(scn_target), 0, [], [], scn_root_meta)
-        give back {target: scn_target, options: scn_options, stack: [scn_root], queue: [], queue_limit: scn_limit, root: nothing, done: no, warnings: [], mounts: scn_mounts, root_device: scn_root_device, nodes_visited: 0}
+        give back {target: scn_target, options: scn_options, stack: [scn_root], queue: [], queue_limit: scn_limit, root: nothing, done: no, cancelled: no, warnings: [], mounts: scn_mounts, root_device: scn_root_device, nodes_visited: 0}
+    end
+
+    // Cancel a cooperative scan without retaining queued work.  A cancelled
+    // scanner keeps any nodes already completed in its queue until the caller
+    // drains or discards them; it never raises.
+    to scanner_cancel(scn)
+        set scn.done to yes
+        set scn.cancelled to yes
+        set scn.stack to []
+        set scn.queue to []
+        give back scn
+    end
+
+    to scanner_is_cancelled(scn)
+        if record_get(scn, "cancelled", no) is yes then
+            give back yes
+        end
+        give back no
     end
 
     to scanner_init_frame(scf_frame, scf_scanner)
@@ -1044,6 +1062,62 @@ module Ncdu
         give back trc_state
     end
 
+    to remove_trailing_slashes(rts_value)
+        set rts_text to to_text(rts_value)
+        while length(rts_text) > 1 and text.ends_with(rts_text, "/") is yes
+            set rts_text to text.slice(rts_text, 0, length(rts_text) - 1)
+        end
+        give back rts_text
+    end
+
+    to path_has_parent_segment(php_path)
+        for each php_part in text.split(to_text(php_path), "/")
+            if php_part is ".." then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to unsafe_delete_path(udp_path)
+        set udp_text to text.trim(to_text(udp_path))
+        if udp_text is "" or udp_text is "." or udp_text is ".." or udp_text is "/" then
+            give back yes
+        end
+        if path_has_parent_segment(udp_text) is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    to path_is_within(piw_path, piw_root)
+        set piw_candidate to remove_trailing_slashes(safe_resolve(piw_path))
+        set piw_base to remove_trailing_slashes(safe_resolve(piw_root))
+        if piw_candidate is piw_base then
+            give back no
+        end
+        if text.starts_with(piw_candidate, piw_base + "/") is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    // Return an empty string when a path is safe to remove, otherwise a
+    // human-readable reason.  The scan root itself and paths outside it are
+    // always protected so a stale or injected TUI state cannot escape.
+    to delete_guard(dlg_path, dlg_target)
+        if unsafe_delete_path(dlg_path) is yes then
+            give back "refusing unsafe path " + to_text(dlg_path)
+        end
+        if remove_trailing_slashes(safe_resolve(dlg_path)) is remove_trailing_slashes(safe_resolve(dlg_target)) then
+            give back "refusing to delete the scan root"
+        end
+        if path_is_within(dlg_path, dlg_target) is no then
+            give back "path is outside the scanned tree"
+        end
+        give back ""
+    end
+
     // A directory may be represented by a symlink.  Trying to unlink the node
     // first removes symlinks without ever walking their targets; only when
     // that fails (a real directory) do we recurse and retry.
@@ -1058,6 +1132,11 @@ module Ncdu
 
     to delete_node(dln_node, dln_options)
         set dln_result to {ok: yes, deleted: [], errors: []}
+        if unsafe_delete_path(record_get(dln_node, "path", "")) is yes then
+            set dln_result.ok to no
+            set dln_result.errors to push(dln_result.errors, {path: to_text(record_get(dln_node, "path", "")), message: "refusing unsafe path", kind: "delete_refused"})
+            give back dln_result
+        end
         set dln_stack to [{node: dln_node, phase: "try"}]
         while length(dln_stack) > 0
             set dln_frame to dln_stack[length(dln_stack) - 1]
@@ -1109,8 +1188,14 @@ module Ncdu
         set tcd_node to tcd_state.pending_delete.node
         set tcd_parent_path to to_text(path.parent(tcd_node.path))
         set tcd_name to tcd_node.name
-        set tcd_result to delete_node(tcd_node, tcd_state.options)
+        set tcd_refusal to delete_guard(tcd_node.path, tcd_state.target)
         set tcd_state.pending_delete to nothing
+        if tcd_refusal is not "" then
+            set tcd_state.message to tcd_refusal
+            set tcd_state.warnings to push(tcd_state.warnings, {path: tcd_node.path, message: tcd_refusal, kind: "delete_refused"})
+            give back tcd_state
+        end
+        set tcd_result to delete_node(tcd_node, tcd_state.options)
         if tcd_result.ok is no then
             set tcd_state.message to "delete failed: " + to_text(record_get(tcd_result.errors[0], "message", "unknown error"))
             for each tcd_error in tcd_result.errors

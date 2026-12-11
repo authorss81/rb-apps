@@ -339,3 +339,139 @@ test "ncdu: directory deletion recurses after a safe unlink attempt"
     expect attempts.directory to be 2
     expect result.errors to be []
 end
+
+test "ncdu: hidden entries and depth limits are enforced consistently"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.hidden to no
+    set visible to ncdu_core.scan_tree("tests/fixtures/tree", options)
+    expect visible.size to be 43
+    expect visible.files to be 6
+    expect visible.dirs to be 5
+    set names to []
+    for each child in visible.children
+        set names to push(names, child.name)
+    end
+    expect contains(names, ".hidden") to be no
+
+    set shallow_options to ncdu_core.default_options()
+    set shallow_options.max_depth to 1
+    set shallow to ncdu_core.scan_tree("tests/fixtures/tree", shallow_options)
+    expect shallow.files to be 2
+    expect shallow.size to be 15
+    expect shallow.truncated to be yes
+    set first_directory to nothing
+    for each child in shallow.children
+        if child.name is "dir1" then
+            set first_directory to child
+        end
+    end
+    expect first_directory is not nothing to be yes
+    expect first_directory.size to be 0
+    expect first_directory.children to be []
+    expect first_directory.truncated to be yes
+    expect contains(first_directory.errors[0].message, "maximum walk depth") to be yes
+end
+
+test "ncdu: missing targets become warnings instead of exceptions"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set result to ncdu_core.scan_result("tests/fixtures/does-not-exist", options)
+    expect result.tree.size to be 0
+    expect result.tree.error_node to be yes
+    expect length(result.tree.errors) > 0 to be yes
+    expect result.tree.errors[0].kind to be "read_error"
+    set command to ncdu_core.run_command(["--json", "tests/fixtures/does-not-exist"])
+    set report to json.parse(command.output)
+    expect length(report.warnings) > 0 to be yes
+    expect report.total to be 0
+end
+
+test "ncdu: mount table parsing handles comments and escaped spaces"
+    import ncdu_core
+    set table to "# device mount fstype options\n/dev/a /tmp/with\\040space ext4 rw\n/dev/b /mnt/other ext4 rw\n"
+    set points to ncdu_core.mount_points_from_text(table)
+    expect length(points) to be 2
+    expect contains(points, path.resolve("/tmp/with space")) to be yes
+    expect contains(points, path.resolve("/mnt/other")) to be yes
+    set options to ncdu_core.mount_points_for({one_file_system: yes, mount_table: table})
+    expect options to be points
+end
+
+test "ncdu: queue limit one still makes forward progress"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.queue_limit to 1
+    set scanner to ncdu_core.scanner_new("tests/fixtures/tree", options)
+    set scanner to ncdu_core.scanner_pump(scanner, 100)
+    expect length(scanner.queue) to be 1
+    expect scanner.done to be no
+    set drained to ncdu_core.scanner_drain(scanner)
+    expect drained.scanner.done to be yes
+    expect drained.scanner.root.size to be 49
+    expect drained.scanner.nodes_visited to be 13
+end
+
+test "ncdu: cancelled scans stop safely and release queued work"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set scanner to ncdu_core.scanner_new("tests/fixtures/tree", options)
+    set scanner to ncdu_core.scanner_pump(scanner, 1)
+    expect length(scanner.queue) > 0 to be yes
+    set scanner to ncdu_core.scanner_cancel(scanner)
+    expect scanner.done to be yes
+    expect scanner.cancelled to be yes
+    expect scanner.queue to be []
+    expect scanner.stack to be []
+    set cancelled to ncdu_core.scanner_is_cancelled(scanner)
+    expect cancelled to be yes
+    set drained to ncdu_core.scanner_drain(scanner)
+    expect drained.events to be []
+    expect drained.scanner.root is nothing to be yes
+end
+
+test "ncdu: destructive paths are guarded before deletion"
+    import ncdu_core
+    set refused to ncdu_core.delete_node({path: "/", name: "/", is_dir: yes, children: []}, ncdu_core.default_options())
+    expect refused.ok to be no
+    expect length(refused.deleted) to be 0
+    expect refused.errors[0].kind to be "delete_refused"
+    set traversal to ncdu_core.delete_node({path: "../outside", name: "outside", is_dir: no, children: []}, ncdu_core.default_options())
+    expect traversal.ok to be no
+    expect traversal.errors[0].kind to be "delete_refused"
+
+    set options to ncdu_core.default_options()
+    set state to ncdu_core.tui_open("tests/fixtures/tree", options)
+    set state.pending_delete to {node: state.tree, path: state.tree.path, name: state.tree.name}
+    set state to ncdu_core.tui_apply_key(state, "y")
+    expect files.exists("tests/fixtures/tree") to be yes
+    expect contains(state.message, "scan root") to be yes
+    expect length(state.warnings) > 0 to be yes
+
+    set outsider to {path: "/tmp/app-ncdu-outside-file", name: "outside", is_dir: no, children: []}
+    set state.pending_delete to {node: outsider, path: outsider.path, name: outsider.name}
+    set state to ncdu_core.tui_apply_key(state, "y")
+    expect contains(state.message, "outside the scanned tree") to be yes
+end
+
+test "ncdu: empty directories and malformed resize keys do not crash"
+    import ncdu_core
+    set options to ncdu_core.default_options()
+    set options.min_size to 1
+    set state to ncdu_core.tui_open("tests/fixtures/tree/empty", options)
+    expect length(state.entries) to be 0
+    set state to ncdu_core.tui_apply_key(state, "down")
+    set state to ncdu_core.tui_apply_key(state, "right")
+    expect contains(state.message, "no entry selected") to be yes
+    set width_before to state.width
+    set state to ncdu_core.tui_apply_key(state, "resize nope")
+    expect state.width to be width_before
+    expect contains(state.message, "usage: resize") to be yes
+    set state to ncdu_core.tui_apply_key(state, "resize 1 1")
+    expect state.width to be 20
+    expect state.height to be 5
+    set frame to ncdu_core.tui_render(state)
+    for each line in text.split(frame, "\n")
+        expect length(line) <= 20 to be yes
+    end
+end
