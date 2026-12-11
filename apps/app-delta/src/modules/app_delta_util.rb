@@ -100,6 +100,26 @@ module app_delta_util
 
     to du_sanitize(value)
         set sa_text to du_text(value)
+        set sa_bytes to bytes.from_text(sa_text)
+        set sa_safe to yes
+        set sa_index to 0
+        while sa_index < length(sa_bytes)
+            set sa_byte to sa_bytes[sa_index]
+            if sa_byte >= 128 then
+                set sa_safe to no
+            else if sa_byte < 32 and sa_byte is not 9 and sa_byte is not 10 and sa_byte is not 13 then
+                set sa_safe to no
+            else if sa_byte is 127 then
+                set sa_safe to no
+            end
+            if sa_safe is no then
+                break
+            end
+            set sa_index to sa_index + 1
+        end
+        if sa_safe is yes then
+            give back sa_text
+        end
         set sa_parts to []
         set sa_index to 0
         while sa_index < length(sa_text)
@@ -509,6 +529,20 @@ module app_delta_util
 
     to du_display_width(value)
         set dw_text to du_text(value)
+        set dw_bytes to bytes.from_text(dw_text)
+        set dw_ascii to yes
+        set dw_index to 0
+        while dw_index < length(dw_bytes)
+            set dw_byte to dw_bytes[dw_index]
+            if dw_byte is 0 or dw_byte >= 128 then
+                set dw_ascii to no
+                break
+            end
+            set dw_index to dw_index + 1
+        end
+        if dw_ascii is yes then
+            give back length(dw_bytes)
+        end
         set dw_total to 0
         set dw_index to 0
         while dw_index < length(dw_text)
@@ -540,6 +574,26 @@ module app_delta_util
         set ft_text to du_text(value)
         if width < 1 then
             give back ""
+        end
+        set ft_bytes to bytes.from_text(ft_text)
+        set ft_ascii to yes
+        set ft_scan to 0
+        while ft_scan < length(ft_bytes)
+            set ft_byte to ft_bytes[ft_scan]
+            if ft_byte is 0 or ft_byte >= 128 then
+                set ft_ascii to no
+                break
+            end
+            set ft_scan to ft_scan + 1
+        end
+        if ft_ascii is yes then
+            if length(ft_bytes) <= width then
+                give back ft_text
+            end
+            if width is 1 then
+                give back "~"
+            end
+            give back text.slice(ft_text, 0, width - 1) + "~"
         end
         if du_display_width(ft_text) <= width then
             give back ft_text
@@ -612,6 +666,9 @@ module app_delta_util
         end
         if et_size > DU_MAX_TABS then
             set et_size to DU_MAX_TABS
+        end
+        if text.contains(et_text, "\t") is no then
+            give back et_text
         end
         set et_parts to []
         set et_column to 0
@@ -1649,6 +1706,9 @@ module app_delta_util
 
     to du_highlight_line(line, language, state)
         if language is nothing then
+            give back {tokens: [{text: line, style: "plain"}], state: state}
+        end
+        if language.name is "Plain Text" then
             give back {tokens: [{text: line, style: "plain"}], state: state}
         end
         if language.name is "Markdown" then

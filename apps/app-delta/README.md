@@ -15,6 +15,9 @@ The implementation is split into small modules:
   state.
 - `src/modules/app_delta_render.rb` renders styled file headers, unified rows,
   side-by-side rows, word emphasis, paging windows, and the interactive viewer.
+- `src/modules/app_delta_stream.rbl` consumes diff lines incrementally with a
+  bounded change buffer, so streaming memory follows the viewport block rather
+  than the full patch size.
 - `src/modules/app_delta_cli.rb` parses options, loads input, decides the
   layout and colour profile, and wires the process together.
 
@@ -25,12 +28,15 @@ apps/app-delta/
   README.md
   rb.toml
   redblue.manifest
-  src/app-delta.rb                  entry point
+  src/app-delta.rbl                 canonical entry point
+  src/app-delta.rb                  entry point for older .rb tooling
   src/modules/app_delta_util.rb     text, themes, ANSI, languages, highlighting
   src/modules/app_delta_diff.rb     unified diff parser and navigation
   src/modules/app_delta_render.rb   unified/side-by-side rendering and pager
+  src/modules/app_delta_stream.rbl  bounded incremental diff renderer
   src/modules/app_delta_cli.rb      option parsing, input loading, main
   modules/                          symlink used by imports from the app root
+  tests/app-delta_test.rbl          slice 1 rendering and streaming tests
   tests/app-delta_test.rb           deterministic unit and integration tests
   docs/ledger/app-delta.md          core limitations for this app
 ```
@@ -83,6 +89,9 @@ side-by-side. Explicit `--side-by-side`, `--unified`, `--mode`, `--color`, and
 | `--tabs N` | Expand tabs to `N` columns (default `4`, maximum `16`). |
 | `--raw` | Print the input diff byte-for-byte with no rendering or ANSI. |
 | `--no-highlight` | Disable syntax highlighting while keeping file/hunk styling. |
+| `--line-numbers[=MODE]` | Show `both` (default), `old`, or `new` gutters, or `none`. |
+| `--no-line-numbers` | Hide both line-number gutters. |
+| `--stream[=MODE]` | `auto`, `always`, or `never` bounded incremental rendering. |
 | `--file N` | Start the interactive viewer at 1-based file `N`. |
 | `--hunk N` | Start the interactive viewer at 1-based hunk `N`. |
 | `--max-bytes N` | Refuse inputs larger than `N` bytes (default `67108864`). |
@@ -123,6 +132,7 @@ handles:
 - `rename from`/`rename to`, `similarity index`, `new file mode`, and
   `deleted file mode` headers;
 - `Binary files ... differ` sections and `GIT binary patch` markers;
+- combined `diff --cc`/`diff --combined` headers and `@@@` multi-parent hunks;
 - CRLF input, preserved exactly in `--raw` mode and parsed without stray `\r`
   characters in rendered rows;
 - `/dev/null` new and deleted paths;

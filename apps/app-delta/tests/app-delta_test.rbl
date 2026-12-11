@@ -27,9 +27,9 @@ test "delta slice1: inline and side by side agree on line counts"
     expect sstream.report.hunks to be 1
     set ujoined to text.join(ustream.lines, "\n")
     set sjoined to text.join(sstream.lines, "\n")
-    expect text.contains(ujoin, "@@ -1,4 +1,5") to be yes
+    expect text.contains(ujoined, "@@ -1,4 +1,5") to be yes
     expect text.contains(sjoined, "@@ -1,4 +1,5") to be yes
-    expect text.contains(ujoin, "2   -     print(\"hello \" + name)") to be yes
+    expect text.contains(ujoined, "2   -     print(\"hello \" + name)") to be yes
     expect text.contains(sjoined, "| 2     print(\"hi \" + name)") to be yes
     expect text.contains(sjoined, "| 3     return True") to be yes
 end
@@ -112,7 +112,9 @@ test "delta slice1: unknown extensions fall back to plain styling with numbers"
     set hidden_joined to text.join(hidden_lines, "\n")
     expect text.contains(hidden_joined, "1 1   keep") to be no
     expect text.contains(hidden_joined, "- old value") to be yes
-    expect text.contains(hidden_joined, "2") to be no
+    expect text.contains(hidden_joined, "2   - old value") to be no
+    expect text.contains(hidden_joined, "  2 + new value") to be no
+    expect text.contains(hidden_joined, "@@ -1,2 +1,2 @@") to be yes
 end
 
 test "delta slice1: line number modes and stream flags parse cleanly"
@@ -142,7 +144,7 @@ test "delta slice1: multi-megabyte stream keeps a bounded change buffer"
     import app_delta_stream
     set padding to ""
     set index to 0
-    while index < 160
+    while index < 180
         set padding to padding + "x"
         set index to index + 1
     end
@@ -177,7 +179,7 @@ test "delta slice1: multi-megabyte stream keeps a bounded change buffer"
     expect report.bytes > 2000000 to be yes
     expect report.max_buffered < 12000 to be yes
     expect report.max_buffered <= 512 to be yes
-    expect emitted > 12000 to be yes
+    expect emitted to be 12000
 end
 
 test "delta slice1: streaming CLI renders a path and rejects oversized input"

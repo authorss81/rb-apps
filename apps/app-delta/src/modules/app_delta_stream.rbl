@@ -8,7 +8,7 @@ import app_delta_render
 
 module app_delta_stream
 
-    constant DS_BLOCK_LIMIT to 512
+    constant DS_BLOCK_LIMIT to 16
     constant DS_STRIP_LIMIT to 4096
 
     to ds_strip_cr(value)
@@ -40,16 +40,20 @@ module app_delta_stream
         set state.right_state to app_delta_util.du_initial_highlight_state()
         set state.phase to "header"
         if text.starts_with(sf_line, "diff --git ") or text.starts_with(sf_line, "diff --cc ") or text.starts_with(sf_line, "diff --combined ") then
-            set state.file.is_git to yes
+            set sf_file to state.file
+            set sf_file.is_git to yes
             if text.starts_with(sf_line, "diff --cc ") or text.starts_with(sf_line, "diff --combined ") then
-                set state.file.is_combined to yes
+                set sf_file.is_combined to yes
             end
-            set state.file.diff_header to sf_line
+            set sf_file.diff_header to sf_line
             set sf_paths to app_delta_diff.dd_parse_git_paths(sf_line)
-            set state.file.old_path to sf_paths.old
-            set state.file.new_path to sf_paths.new
+            set sf_file.old_path to sf_paths.old
+            set sf_file.new_path to sf_paths.new
+            set state.file to sf_file
         else if text.starts_with(sf_line, "--- ") then
-            set state.file.old_path to text.slice(sf_line, 4, length(sf_line) - 4)
+            set sf_file to state.file
+            set sf_file.old_path to text.slice(sf_line, 4, length(sf_line) - 4)
+            set state.file to sf_file
         end
         give back state
     end
@@ -58,14 +62,15 @@ module app_delta_stream
         if state.file is nothing then
             give back state
         end
-        set state.file to app_delta_diff.dd_finalize_file(state.file)
-        set state.file.adds to state.file_adds
-        set state.file.dels to state.file_dels
-        set state.file.pending_hunk to nothing
+        set pf_file to app_delta_diff.dd_finalize_file(state.file)
+        set pf_file.adds to state.file_adds
+        set pf_file.dels to state.file_dels
+        set pf_file.pending_hunk to nothing
+        set state.file to pf_file
         give back state
     end
 
-    to ds_emit_header(state, out)
+    to ds_emit_header(state)
         if state.file is nothing or state.header_emitted is yes then
             give back state
         end
@@ -79,7 +84,7 @@ module app_delta_stream
         if state.options.width > 0 then
             set eh_title to app_delta_util.du_fit_text(eh_title, state.options.width)
         end
-        append("out", app_delta_render.dr_style(eh_title, "accent", state.theme, state.profile))
+        set state.pending_out to push(state.pending_out, app_delta_render.dr_style(eh_title, "accent", state.theme, state.profile))
         set eh_meta to app_delta_util.du_sanitize(eh_file.status)
         if eh_file.is_rename is yes and eh_file.rename_from is not "" and eh_file.rename_to is not "" then
             set eh_meta to eh_meta + " | renamed from " + app_delta_util.du_sanitize(eh_file.rename_from) + " to " + app_delta_util.du_sanitize(eh_file.rename_to)
@@ -99,18 +104,18 @@ module app_delta_stream
         if state.options.width > 0 then
             set eh_meta to app_delta_util.du_fit_text(eh_meta, state.options.width)
         end
-        append("out", app_delta_render.dr_style(eh_meta, "muted", state.theme, state.profile))
+        set state.pending_out to push(state.pending_out, app_delta_render.dr_style(eh_meta, "muted", state.theme, state.profile))
         set state.header_emitted to yes
         if eh_file.is_binary is yes and length(eh_file.hunks) is 0 then
             for each eh_binary in app_delta_render.dr_binary_lines(eh_file, state.theme, state.profile, state.options.width)
-                append("out", eh_binary)
+                set state.pending_out to push(state.pending_out, eh_binary)
             end
         end
         give back state
     end
 
-    to ds_begin_hunk(state, line, out)
-        set state to ds_emit_header(state, out)
+    to ds_begin_hunk(state, line)
+        set state to ds_emit_header(state)
         set bh_hunk to app_delta_diff.dd_parse_hunk_header(line)
         if bh_hunk.ok is no then
             give back state
@@ -118,7 +123,7 @@ module app_delta_stream
         if state.file.is_combined is yes then
             set bh_hunk.combined to yes
         end
-        append("out", app_delta_render.dr_hunk_header(bh_hunk, state.theme, state.profile, state.options.width))
+        set state.pending_out to push(state.pending_out, app_delta_render.dr_hunk_header(bh_hunk, state.theme, state.profile, state.options.width))
         set bh_old_end to bh_hunk.old_start + bh_hunk.old_count - 1
         if bh_old_end < bh_hunk.old_start then
             set bh_old_end to bh_hunk.old_start
@@ -220,7 +225,6 @@ module app_delta_stream
 
     to ds_flush_block(state)
         if length(state.block) is 0 then
-            set state.pending_out to []
             give back state
         end
         set fb_out to []
@@ -309,7 +313,9 @@ module app_delta_stream
                 set state.highlight to fb_render.state
             end
         end
-        set state.pending_out to fb_out
+        for each fb_text in fb_out
+            set state.pending_out to push(state.pending_out, fb_text)
+        end
         give back state
     end
 
@@ -348,13 +354,15 @@ module app_delta_stream
         if eh_new_end < eh_hunk.new_start then
             set eh_new_end to eh_hunk.new_start
         end
-        if eh_old_end > state.file.old_max then
-            set state.file.old_max to eh_old_end
+        set eh_file to state.file
+        if eh_old_end > eh_file.old_max then
+            set eh_file.old_max to eh_old_end
         end
-        if eh_new_end > state.file.new_max then
-            set state.file.new_max to eh_new_end
+        if eh_new_end > eh_file.new_max then
+            set eh_file.new_max to eh_new_end
         end
-        set state.file.hunks to push(state.file.hunks, eh_hunk)
+        set eh_file.hunks to push(eh_file.hunks, eh_hunk)
+        set state.file to eh_file
         set state.hunks to state.hunks + 1
         set state.hunk to nothing
         set state.phase to "between"
@@ -368,174 +376,150 @@ module app_delta_stream
         if state.hunk is not nothing then
             set state to ds_end_hunk(state)
         end
-        set state to ds_emit_header(state, state.pending_out)
-        set state.file.adds to state.file_adds
-        set state.file.dels to state.file_dels
+        set state to ds_emit_header(state)
+        set cf_file to state.file
+        set cf_file.adds to state.file_adds
+        set cf_file.dels to state.file_dels
+        set state.file to cf_file
         set state.files to state.files + 1
         set state.file to nothing
         set state.phase to "idle"
         give back state
     end
 
-    to ds_header_line(state, line, out)
+    to ds_header_line(state, line)
         set hd_file to state.file
         if text.starts_with(line, "--- ") then
             set hd_file.old_path to text.slice(line, 4, length(line) - 4)
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "+++ ") then
             set hd_file.new_path to text.slice(line, 4, length(line) - 4)
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "new file mode ") then
             set hd_file.is_new to yes
             set hd_file.old_path to "/dev/null"
             set hd_file.new_mode to text.slice(line, 14, length(line) - 14)
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "deleted file mode ") then
             set hd_file.is_deleted to yes
             set hd_file.new_path to "/dev/null"
             set hd_file.old_mode to text.slice(line, 18, length(line) - 18)
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "old mode ") then
             set hd_file.old_mode to text.slice(line, 9, length(line) - 9)
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "new mode ") then
             set hd_file.new_mode to text.slice(line, 9, length(line) - 9)
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "similarity index ") then
             set hd_file.similarity to text.slice(line, 17, length(line) - 17)
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "rename from ") then
             set hd_file.is_rename to yes
             set hd_file.rename_from to app_delta_diff.dd_clean_path(text.slice(line, 12, length(line) - 12))
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "rename to ") then
             set hd_file.is_rename to yes
             set hd_file.rename_to to app_delta_diff.dd_clean_path(text.slice(line, 10, length(line) - 10))
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "copy from ") then
             set hd_file.is_rename to yes
             set hd_file.rename_from to app_delta_diff.dd_clean_path(text.slice(line, 10, length(line) - 10))
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "copy to ") then
             set hd_file.is_rename to yes
             set hd_file.rename_to to app_delta_diff.dd_clean_path(text.slice(line, 8, length(line) - 8))
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "Binary files ") then
             set hd_file.is_binary to yes
             set hd_file.binary_message to line
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "GIT binary patch") then
             set hd_file.is_binary to yes
             set hd_file.binary_message to "GIT binary patch"
+            set state.file to hd_file
             give back state
         end
         if text.starts_with(line, "@@") then
-            give back ds_begin_hunk(state, line, out)
+            set state.file to hd_file
+            give back ds_begin_hunk(state, line)
         end
         if text.trim(line) is not "" and length(hd_file.meta) < DS_STRIP_LIMIT then
             set hd_file.meta to push(hd_file.meta, line)
         end
+        set state.file to hd_file
         give back state
     end
 
-    to ds_step(state, line, out)
+    to ds_step(state, line)
         if text.starts_with(line, "diff --git ") or text.starts_with(line, "diff --cc ") or text.starts_with(line, "diff --combined ") then
-            set state.pending_out to out
             set state to ds_close_file(state)
-            for each diff_tail in state.pending_out
-                append("out", diff_tail)
-            end
             set state to ds_start_file(state, line)
-            set state.pending_out to out
             give back state
         end
         if state.file is nothing then
             if text.starts_with(line, "--- ") then
                 set state to ds_start_file(state, line)
             end
-            set state.pending_out to out
             give back state
         end
         if state.phase is "header" then
-            set state to ds_header_line(state, line, out)
-            if state.phase is "hunk" then
-                set state.pending_out to out
-            end
+            set state to ds_header_line(state, line)
             give back state
         end
         if state.phase is "hunk" then
             if text.starts_with(line, "@@") then
-                set state.pending_out to out
                 set state to ds_end_hunk(state)
-                for each hunk_tail in state.pending_out
-                    append("out", hunk_tail)
-                end
-                set state to ds_begin_hunk(state, line, out)
-                set state.pending_out to out
+                set state to ds_begin_hunk(state, line)
             else if text.starts_with(line, "\\") then
                 set state to ds_no_newline(state, line)
-                for each hunk_note in state.pending_out
-                    append("out", hunk_note)
-                end
-                set state.pending_out to out
             else if text.starts_with(line, " ") or text.starts_with(line, "+") or text.starts_with(line, "-") then
                 set state to ds_hunk_line(state, line)
-                for each hunk_out in state.pending_out
-                    append("out", hunk_out)
-                end
-                set state.pending_out to out
             else if text.trim(line) is "" then
-                set state.pending_out to out
                 set state to ds_end_hunk(state)
-                for each blank_tail in state.pending_out
-                    append("out", blank_tail)
-                end
-                set state.pending_out to out
             else
-                set state.pending_out to out
                 set state to ds_end_hunk(state)
-                for each meta_tail in state.pending_out
-                    append("out", meta_tail)
-                end
-                set state to ds_header_line(state, line, out)
-                set state.pending_out to out
+                set state to ds_header_line(state, line)
             end
             give back state
         end
         if state.phase is "between" then
             if text.starts_with(line, "@@") then
-                set state to ds_begin_hunk(state, line, out)
-                set state.pending_out to out
+                set state to ds_begin_hunk(state, line)
             else if text.starts_with(line, "--- ") then
-                set state.pending_out to out
                 set state to ds_close_file(state)
-                for each plain_tail in state.pending_out
-                    append("out", plain_tail)
-                end
                 set state to ds_start_file(state, line)
-                set state.pending_out to out
             else if text.starts_with(line, "Binary files ") or text.starts_with(line, "GIT binary patch") then
-                set state to ds_header_line(state, line, out)
-                set state.pending_out to out
+                set state to ds_header_line(state, line)
             else if text.starts_with(line, "rename ") or text.starts_with(line, "copy ") or text.starts_with(line, "similarity index ") then
-                set state to ds_header_line(state, line, out)
-                set state.pending_out to out
+                set state to ds_header_line(state, line)
             end
             give back state
         end
-        set state.pending_out to out
         give back state
     end
 
@@ -548,8 +532,8 @@ module app_delta_stream
         set f_line to ds_strip_cr(raw_line)
         set f_state.bytes to f_state.bytes + app_delta_util.du_byte_size(f_line) + 1
         set f_state.lines to f_state.lines + 1
-        set f_state.pending_out to f_out
-        set f_state to ds_step(f_state, f_line, f_out)
+        set f_state.pending_out to []
+        set f_state to ds_step(f_state, f_line)
         set f_out to f_state.pending_out
         if state.file is not nothing and f_state.header_emitted is yes and length(f_state.block) > f_state.max_buffered then
             set f_state.max_buffered to length(f_state.block)
@@ -576,7 +560,7 @@ module app_delta_stream
         if fi_state.done is yes then
             give back {lines: fi_out, state: fi_state}
         end
-        set fi_state.pending_out to fi_out
+        set fi_state.pending_out to []
         set fi_state to ds_close_file(fi_state)
         set fi_state.done to yes
         set fi_out to fi_state.pending_out

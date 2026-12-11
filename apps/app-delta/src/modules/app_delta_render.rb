@@ -102,6 +102,15 @@ module app_delta_render
         if options.highlight is no then
             set rc_language to nothing
         end
+        if rc_language is nothing then
+            if rc_span is nothing or profile is "none" then
+                give back {rendered: rc_display, state: state, display: rc_display}
+            end
+        else if rc_language.name is "Plain Text" then
+            if rc_span is nothing or profile is "none" then
+                give back {rendered: rc_display, state: state, display: rc_display}
+            end
+        end
         set rc_highlight to app_delta_util.du_highlight_line(rc_display, rc_language, state)
         set rc_tokens to rc_highlight.tokens
         if rc_span is not nothing then

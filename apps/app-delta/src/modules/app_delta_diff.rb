@@ -311,15 +311,7 @@ module app_delta_diff
         if text.contains(ck_prefix, "+") then
             give back "add"
         end
-        set ck_at to 0
-        set ck_hyphens to 0
-        while ck_at < length(ck_prefix)
-            if text.slice(ck_prefix, ck_at, 1) is "-" then
-                set ck_hyphens to ck_hyphens + 1
-            end
-            set ck_at to ck_at + 1
-        end
-        if ck_hyphens is length(ck_prefix) then
+        if text.contains(ck_prefix, "-") then
             give back "del"
         end
         give back "context"
