@@ -584,17 +584,6 @@ module HyperfineStore
         give back json.stringify(hst_out)
     end
 
-    to save_state(hss_path, hss_state)
-        if is_blank_text(hss_path) then
-            give back {ok: no, path: "", backup: "", error: "no state path given"}
-        end
-        set hss_written to write_atomic(hss_path, state_text(hss_state) + "\n")
-        if hss_written.ok is no then
-            give back {ok: no, path: hss_path, backup: hss_written.backup, error: hss_written.error}
-        end
-        give back {ok: yes, path: hss_path, backup: hss_written.backup, error: ""}
-    end
-
     to validate_state(hvs_raw)
         if is_record(hvs_raw) is no then
             give back {ok: no, state: state_new(), message: "state is not a JSON object"}
@@ -605,6 +594,9 @@ module HyperfineStore
         end
         if hvs_version < 1 then
             give back {ok: no, state: state_new(), message: "state version is invalid"}
+        end
+        if math.floor(hvs_version) is not hvs_version then
+            give back {ok: no, state: state_new(), message: "state version must be an integer"}
         end
         if hvs_version > STORE_VERSION then
             give back {ok: no, state: state_new(), message: "state version " + to_text(hvs_version) + " is newer than supported " + to_text(STORE_VERSION)}
@@ -642,6 +634,17 @@ module HyperfineStore
         end
         set hlsd_backup_path to hlsd_path + BACKUP_SUFFIX
         if files.exists(hlsd_path) is no then
+            if files.exists(hlsd_backup_path) is yes then
+                set hlsd_missing_read to read_bounded(hlsd_backup_path, MAX_STATE_BYTES)
+                if hlsd_missing_read.ok is no then
+                    give back {ok: yes, state: state_new(), found: yes, recovered: no, reset: yes, source: "", status: "reset", backup: hlsd_backup_path, message: "ignoring unusable state: primary is missing and backup cannot be read: " + hlsd_missing_read.error}
+                end
+                set hlsd_missing to parse_state_text(hlsd_missing_read.text)
+                if hlsd_missing.ok is yes then
+                    give back {ok: yes, state: hlsd_missing.state, found: yes, recovered: yes, reset: no, source: "backup", status: "recovered", backup: hlsd_backup_path, message: "recovered state from backup: primary is missing"}
+                end
+                give back {ok: yes, state: state_new(), found: yes, recovered: no, reset: yes, source: "", status: "reset", backup: hlsd_backup_path, message: "ignoring unusable state: primary is missing and backup is unusable: " + hlsd_missing.message}
+            end
             give back {ok: yes, state: state_new(), found: no, recovered: no, reset: no, source: "", status: "missing", backup: hlsd_backup_path, message: "no state file yet"}
         end
         set hlsd_primary_read to read_bounded(hlsd_path, MAX_STATE_BYTES)
@@ -679,6 +682,36 @@ module HyperfineStore
             give back {ok: no, path: "", message: "cannot quarantine " + hqs_path + ": " + to_text(hqs_problem.message)}
         end
         give back {ok: yes, path: hqs_target, message: "quarantined unusable state at " + hqs_target}
+    end
+
+    to save_state(hss_path, hss_state)
+        if is_blank_text(hss_path) then
+            give back {ok: no, path: "", backup: "", error: "no state path given"}
+        end
+        // Never rotate an unreadable primary into the backup slot: that would
+        // replace the last known-good backup with garbage. Quarantine the bad
+        // primary first so write_atomic only ever backs up valid history.
+        if files.exists(hss_path) is yes then
+            set hss_existing_read to read_bounded(hss_path, MAX_STATE_BYTES)
+            set hss_existing_ok to no
+            if hss_existing_read.ok is yes then
+                set hss_existing to parse_state_text(hss_existing_read.text)
+                if hss_existing.ok is yes then
+                    set hss_existing_ok to yes
+                end
+            end
+            if hss_existing_ok is no then
+                set hss_quarantined to quarantine_state(hss_path)
+                if hss_quarantined.ok is no then
+                    give back {ok: no, path: hss_path, backup: hss_path + BACKUP_SUFFIX, error: "cannot quarantine corrupt state before saving: " + hss_quarantined.message}
+                end
+            end
+        end
+        set hss_written to write_atomic(hss_path, state_text(hss_state) + "\n")
+        if hss_written.ok is no then
+            give back {ok: no, path: hss_path, backup: hss_written.backup, error: hss_written.error}
+        end
+        give back {ok: yes, path: hss_path, backup: hss_written.backup, error: ""}
     end
 
     // ---- history rendering ---------------------------------------------------

@@ -1,0 +1,437 @@
+// app-hyperfine slice 2 hardening tests: backup-first persistence, missing
+// primary recovery, corrupt-primary quarantine, bounded history retention,
+// advisory lock status/wait/reclaim, non-fatal state and export failures,
+// lock release on error paths, and full CLI edge-case coverage.
+
+test "hyperfine slice2: a missing primary is recovered from its backup"
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-missing-primary.json"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 2, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1, 0.2], stats: {count: 2, min: 0.1, max: 0.2, mean: 0.15, median: 0.15, stddev: 0.05, mad: 0.05, p90: 0.19, p95: 0.195, p99: 0.199, relative_stddev: 0.333}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.save_state(path + ".bak", store.state_add_run(store.state_new(), report, 11, "kept"))
+    expect state.ok to be yes
+    expect files.exists(path) to be no
+    set loaded to store.load_state(path)
+    expect loaded.ok to be yes
+    expect loaded.status to be "recovered"
+    expect loaded.source to be "backup"
+    expect loaded.recovered to be yes
+    expect length(loaded.state.runs) to be 1
+    expect loaded.state.runs[0].label to be "kept"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice2: saving over a corrupt primary preserves the good backup"
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-protect-backup.json"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 2, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1, 0.2], stats: {count: 2, min: 0.1, max: 0.2, mean: 0.15, median: 0.15, stddev: 0.05, mad: 0.05, p90: 0.19, p95: 0.195, p99: 0.199, relative_stddev: 0.333}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set first to store.state_add_run(store.state_new(), report, 1, "first")
+    set second to store.state_add_run(first, report, 2, "second")
+    expect store.save_state(path, first).ok to be yes
+    expect store.save_state(path, second).ok to be yes
+    expect store.load_state(path + ".bak").state.runs[0].label to be "first"
+    files.write(path, "{not valid state")
+    set third to store.state_add_run(second, report, 3, "third")
+    expect store.save_state(path, third).ok to be yes
+    expect files.exists(path + ".corrupt") to be yes
+    expect store.load_state(path + ".bak").state.runs[0].label to be "first"
+    set primary to store.load_state(path)
+    expect primary.status to be "ok"
+    expect length(primary.state.runs) to be 3
+    expect primary.state.runs[2].label to be "third"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice2: a run recovers from backup without clobbering it"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-run-recover.json"
+    set replay to "/tmp/app-hyperfine-slice2-run-recover.txt"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 2, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1, 0.2], stats: {count: 2, min: 0.1, max: 0.2, mean: 0.15, median: 0.15, stddev: 0.05, mad: 0.05, p90: 0.19, p95: 0.195, p99: 0.199, relative_stddev: 0.333}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set first to store.state_add_run(store.state_new(), report, 1, "first")
+    set second to store.state_add_run(first, report, 2, "second")
+    expect store.save_state(path, first).ok to be yes
+    expect store.save_state(path, second).ok to be yes
+    files.write(path, "{corrupt primary")
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set result to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--name", "one", "cmd"]))
+    expect result.ok to be yes
+    expect files.exists(path + ".corrupt") to be yes
+    set loaded to store.load_state(path)
+    expect loaded.status to be "ok"
+    expect length(loaded.state.runs) to be 2
+    expect loaded.state.runs[0].label to be "first"
+    expect loaded.state.runs[1].results[0].name to be "one"
+    set backup to store.load_state(path + ".bak")
+    expect backup.status to be "ok"
+    expect length(backup.state.runs) to be 1
+    expect backup.state.runs[0].label to be "first"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine slice2: state history is bounded to the newest runs"
+    import hyperfine_store as store
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 1, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1], stats: {count: 1, min: 0.1, max: 0.1, mean: 0.1, median: 0.1, stddev: 0, mad: 0, p90: 0.1, p95: 0.1, p99: 0.1, relative_stddev: 0}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.state_new()
+    set index to 0
+    while index < 205
+        set state to store.state_add_run(state, report, index, "run-" + to_text(index))
+        set index to index + 1
+    end
+    expect length(state.runs) to be 200
+    expect state.runs[0].label to be "run-5"
+    expect state.runs[199].label to be "run-204"
+    expect state.updated_at to be 204
+end
+
+test "hyperfine slice2: lock status and stale reclamation are explicit"
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-lock-status.json"
+    set lock to store.lock_path_for(path)
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    expect store.lock_status(lock).present to be no
+    set held to store.acquire_lock(lock, store.current_pid(), "owner")
+    expect held.ok to be yes
+    set live to store.lock_status(lock)
+    expect live.ok to be yes
+    expect live.present to be yes
+    expect live.stale to be no
+    expect live.session to be "owner"
+    expect store.remove_stale_lock(lock).removed to be no
+    expect store.release_lock(lock, store.current_pid(), "owner").ok to be yes
+    files.write(lock, "not a lock")
+    set broken to store.lock_status(lock)
+    expect broken.ok to be no
+    expect broken.stale to be yes
+    expect store.remove_stale_lock(lock).removed to be yes
+    set stale_payload to {app: "app-hyperfine", version: 2, pid: 2147483647, session: "dead", epoch: time.now().seconds - 1000, started_at: "old"}
+    files.write(lock, json.stringify(stale_payload) + "\n")
+    set stale to store.lock_status(lock)
+    expect stale.present to be yes
+    expect stale.stale to be yes
+    set reclaimed to store.acquire_lock(lock, store.current_pid(), "fresh")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    store.release_lock(lock, store.current_pid(), "fresh")
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice2: lock waiting times out for a live owner and wins stale locks"
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-lock-wait.json"
+    set lock to store.lock_path_for(path)
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    expect store.acquire_lock(lock, store.current_pid(), "held").ok to be yes
+    set waited to store.acquire_lock_with_wait(lock, store.current_pid(), "waiter", 0.02)
+    expect waited.ok to be no
+    expect text.contains(waited.error, "owns") to be yes
+    store.release_lock(lock, store.current_pid(), "held")
+    set stale_payload to {app: "app-hyperfine", version: 2, pid: 2147483647, session: "dead", epoch: time.now().seconds - 1000, started_at: "old"}
+    files.write(lock, json.stringify(stale_payload) + "\n")
+    set taken to store.acquire_lock_with_wait(lock, store.current_pid(), "waiter", 0.02)
+    expect taken.ok to be yes
+    expect taken.stale to be yes
+    store.release_lock(lock, store.current_pid(), "waiter")
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice2: no-lock bypasses a held advisory lock"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-no-lock.json"
+    set replay to "/tmp/app-hyperfine-slice2-no-lock.txt"
+    set lock to store.lock_path_for(path)
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    expect store.acquire_lock(lock, store.current_pid(), "holder").ok to be yes
+    set result to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--no-lock", "--name", "one", "cmd"]))
+    expect result.ok to be yes
+    expect files.exists(path) to be yes
+    expect files.exists(lock) to be yes
+    store.release_lock(lock, store.current_pid(), "holder")
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine slice2: an unwritable state path is non-fatal and reported"
+    import hyperfine_core as hf
+    set stem to "/tmp/app-hyperfine-slice2-no-such-dir-" + to_text(time.now().nanoseconds)
+    set path to stem + "/state.json"
+    set replay to stem + "-replay.txt"
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set result to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--no-lock", "--name", "one", "cmd"]))
+    expect result.ok to be no
+    expect result.report is nothing to be no
+    expect text.contains(result.output, "benchmark report") to be yes
+    expect length(result.errors) > 0 to be yes
+    expect result.errors[0].name to be "state"
+    expect files.exists(path) to be no
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine slice2: baseline read errors release the state lock"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-baseline-lock.json"
+    set replay to "/tmp/app-hyperfine-slice2-baseline-lock.txt"
+    set baseline to "/tmp/app-hyperfine-slice2-no-such-baseline.json"
+    set lock to store.lock_path_for(path)
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    if files.exists(baseline) is yes then
+        files.delete(baseline)
+    end
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set result to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--state", path, "--baseline", baseline, "--name", "one", "cmd"]))
+    expect result.ok to be no
+    expect result.errors[0].name to be "baseline"
+    expect files.exists(lock) to be no
+    expect files.exists(path) to be no
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine slice2: export write failures surface without hiding the report"
+    import hyperfine_core as hf
+    set stem to "/tmp/app-hyperfine-slice2-export-fail-" + to_text(time.now().nanoseconds)
+    set replay to stem + "-replay.txt"
+    set export_path to stem + "/report.json"
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set result to hf.main(["--replay", replay, "--runs", "2", "--warmup", "0", "--export-json", export_path, "cmd"])
+    expect result.ok to be no
+    expect result.report is nothing to be no
+    expect text.contains(result.message, "cannot write") to be yes
+    expect files.exists(export_path) to be no
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine slice2: state validation rejects bad versions and foreign files"
+    import hyperfine_store as store
+    expect store.validate_state({version: 1, app: "app-hyperfine", runs: []}).ok to be yes
+    expect store.validate_state({version: 2, app: "app-hyperfine", runs: [], updated_at: 0}).ok to be yes
+    set fractional to store.validate_state({version: 1.5, app: "app-hyperfine", runs: []})
+    expect fractional.ok to be no
+    expect text.contains(fractional.message, "integer") to be yes
+    set newer to store.validate_state({version: 99, app: "app-hyperfine", runs: []})
+    expect newer.ok to be no
+    expect text.contains(newer.message, "newer") to be yes
+    set foreign to store.validate_state({version: 2, app: "other-app", runs: []})
+    expect foreign.ok to be no
+    expect text.contains(foreign.message, "belongs to") to be yes
+    set no_runs to store.validate_state({version: 2, app: "app-hyperfine"})
+    expect no_runs.ok to be no
+    expect text.contains(no_runs.message, "runs") to be yes
+end
+
+test "hyperfine slice2: history surfaces a recovered backup"
+    import hyperfine_core as hf
+    import hyperfine_store as store
+    set path to "/tmp/app-hyperfine-slice2-history-recovered.json"
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+    set report to {app: "app-hyperfine", version: "0.1.0", runs: 2, warmup: 0, parameter_names: [], fastest: "a", results: [{name: "a", command: "a", param_pairs: [], durations: [0.1, 0.2], stats: {count: 2, min: 0.1, max: 0.2, mean: 0.15, median: 0.15, stddev: 0.05, mad: 0.05, p90: 0.19, p95: 0.195, p99: 0.199, relative_stddev: 0.333}, failures: 0, retries: 0, ok: yes, error: "", relative: 1, rank: 1}], errors: []}
+    set state to store.state_add_run(store.state_new(), report, 77, "backup-run")
+    expect store.save_state(path + ".bak", state).ok to be yes
+    files.write(path, "{broken")
+    set result to hf.run_cli(hf.parse_args(["--state", path, "--history"]))
+    expect result.ok to be yes
+    expect text.contains(result.output, "recovered state from backup") to be yes
+    expect text.contains(result.output, "backup-run") to be yes
+    for each suffix in ["", ".bak", ".bak.bak", ".corrupt", ".lock", ".lock.bak"]
+        if files.exists(path + suffix) is yes then
+            files.delete(path + suffix)
+        end
+    end
+end
+
+test "hyperfine slice2: CLI aliases, terminator, and validation edges"
+    import hyperfine_core as hf
+    set terminator to hf.parse_args(["--", "--not-an-option", "cmd"])
+    expect length(terminator.errors) to be 0
+    expect length(terminator.commands) to be 2
+    expect terminator.commands[0].command to be "--not-an-option"
+    set aliases to hf.parse_args(["--input", "first.json", "--measurements=second.json", "cmd"])
+    expect length(aliases.errors) to be 0
+    expect aliases.replay to be "second.json"
+    set scan to hf.parse_args(["--parameter-scan", "size=1:3:0.5", "cmd"])
+    expect length(scan.errors) to be 0
+    expect scan.parameters[0].step to be "0.5"
+    set upper to hf.parse_args(["--output=JSON", "cmd"])
+    expect upper.output to be "json"
+    set missing to hf.parse_args(["--state"])
+    expect length(missing.errors) to be 1
+    expect text.contains(missing.errors[0], "needs a path") to be yes
+    set unknown to hf.parse_args(["--does-not-exist", "cmd"])
+    expect length(unknown.errors) to be 1
+    expect text.contains(unknown.errors[0], "unknown option") to be yes
+    set repeated to hf.parse_args(["-L", "lang=rust,go", "-L", "lang=python", "cmd"])
+    expect text.contains(text.join(repeated.errors, "; "), "duplicate parameter name") to be yes
+    set empty to hf.parse_args(["-L", "lang=", "cmd"])
+    expect length(empty.errors) to be 0
+    set built to hf.build_specs(empty)
+    expect built.ok to be no
+    expect text.contains(built.message, "is empty") to be yes
+end
+
+test "hyperfine slice2: dry-run plans include lifecycle commands"
+    import hyperfine_core as hf
+    set options to hf.parse_args(["--dry-run", "--shell", "bash", "--setup", "make", "--prepare", "prep.sh", "--cleanup", "clean.sh", "echo hi"])
+    set result to hf.run_cli(options)
+    expect result.ok to be yes
+    expect text.contains(result.output, "Shell: bash") to be yes
+    expect text.contains(result.output, "Setup: make") to be yes
+    expect text.contains(result.output, "Prepare: prep.sh") to be yes
+    expect text.contains(result.output, "Cleanup: clean.sh") to be yes
+    expect text.contains(result.output, "echo hi") to be yes
+end
+
+test "hyperfine slice2: export format follows the target extension"
+    import hyperfine_core as hf
+    set stem to "/tmp/app-hyperfine-slice2-format-" + to_text(time.now().nanoseconds)
+    set replay to stem + ".txt"
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set json_path to stem + ".json"
+    set csv_path to stem + ".csv"
+    set md_path to stem + ".md"
+    set txt_path to stem + ".log"
+    set json_result to hf.main(["--replay", replay, "--runs", "2", "--warmup", "0", "--export", json_path, "cmd"])
+    expect json_result.ok to be yes
+    expect text.contains(files.read(json_path), "\"app\": \"app-hyperfine\"") to be yes
+    set csv_result to hf.main(["--replay", replay, "--runs", "2", "--warmup", "0", "--export", csv_path, "cmd"])
+    expect csv_result.ok to be yes
+    expect text.starts_with(files.read(csv_path), "name,command") to be yes
+    set md_result to hf.main(["--replay", replay, "--runs", "2", "--warmup", "0", "--export", md_path, "cmd"])
+    expect md_result.ok to be yes
+    expect text.contains(files.read(md_path), "| Command |") to be yes
+    set txt_result to hf.main(["--replay", replay, "--runs", "2", "--warmup", "0", "--export", txt_path, "cmd"])
+    expect txt_result.ok to be yes
+    expect text.contains(files.read(txt_path), "benchmark report") to be yes
+    for each target in [replay, json_path, csv_path, md_path, txt_path]
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "hyperfine slice2: replay objects accept means and mixed records"
+    import hyperfine_core as hf
+    set parsed to hf.parse_replay("{\"a\":{\"mean\":0.1},\"b\":{\"times\":[0.2,0.3],\"ok\":false}}")
+    expect parsed.ok to be yes
+    expect hf.map_get(parsed.by_name, "a")[0] to be 0.1
+    expect hf.map_get(parsed.by_name, "b") to be [0.2, 0.3]
+    set flat to hf.parse_replay("0.1\r\n# note\r\ncmd\t0.2\r\n")
+    expect flat.ok to be yes
+    expect flat.flat to be [0.1]
+    expect hf.map_get(flat.by_name, "cmd") to be [0.2]
+    set negative to hf.parse_replay("cmd,-0.5")
+    expect negative.ok to be yes
+    set spec to {name: "cmd", base_name: "cmd", command: "cmd"}
+    set consumed to hf.consume_with_retries(hf.measurement_source(negative.flat, negative.by_name), spec, 0)
+    expect consumed.measurement.ok to be no
+    expect consumed.measurement.stderr to be "negative duration"
+end
+
+test "hyperfine slice2: fail-on-regression with no baseline is an error"
+    import hyperfine_core as hf
+    set replay to "/tmp/app-hyperfine-slice2-nobaseline.txt"
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+    files.write(replay, "cmd,0.2\ncmd,0.1\n")
+    set result to hf.run_cli(hf.parse_args(["--replay", replay, "--runs", "2", "--warmup", "0", "--fail-on-regression", "cmd"]))
+    expect result.ok to be no
+    expect text.contains(result.message, "no baseline available") to be yes
+    if files.exists(replay) is yes then
+        files.delete(replay)
+    end
+end
+
+test "hyperfine slice2: empty replay/export paths are rejected"
+    import hyperfine_core as hf
+    set options to hf.parse_args(["--replay", "   ", "--export", "", "cmd"])
+    expect length(options.errors) >= 2 to be yes
+    set joined to text.join(options.errors, "; ")
+    expect text.contains(joined, "--replay needs a non-empty path") to be yes
+    expect text.contains(joined, "--export needs a non-empty path") to be yes
+end

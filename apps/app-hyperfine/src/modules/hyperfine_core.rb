@@ -1009,8 +1009,8 @@ module Hyperfine
             set hrm_header to hrm_header + " " + md_escape(hrm_name) + " |"
             set hrm_separator to hrm_separator + "---|"
         end
-        set hrm_header to hrm_header + " Mean | Min | Max | Stddev | Runs |"
-        set hrm_separator to hrm_separator + "---|---:|---:|---:|---:|"
+        set hrm_header to hrm_header + " Mean | Min | Max | Stddev | Runs | Relative |"
+        set hrm_separator to hrm_separator + "---|---:|---:|---:|---:|---:|"
         set hrm_lines to push(hrm_lines, hrm_header)
         set hrm_lines to push(hrm_lines, hrm_separator)
         for each hrm_result in hrm_report.results
@@ -1018,8 +1018,19 @@ module Hyperfine
             for each hrm_name in hrm_names
                 set hrm_row to hrm_row + " " + md_escape(pair_get(hrm_result.param_pairs, hrm_name)) + " |"
             end
-            set hrm_row to hrm_row + " " + md_escape(format_duration(hrm_result.stats.mean)) + " | " + md_escape(format_duration(hrm_result.stats.min)) + " | " + md_escape(format_duration(hrm_result.stats.max)) + " | " + md_escape(format_duration(hrm_result.stats.stddev)) + " | " + to_text(hrm_result.stats.count) + " |"
+            set hrm_relative to format_number(hrm_result.relative, 3) + "x"
+            if hrm_result.ok is no then
+                set hrm_relative to "n/a"
+            end
+            set hrm_row to hrm_row + " " + md_escape(format_duration(hrm_result.stats.mean)) + " | " + md_escape(format_duration(hrm_result.stats.min)) + " | " + md_escape(format_duration(hrm_result.stats.max)) + " | " + md_escape(format_duration(hrm_result.stats.stddev)) + " | " + to_text(hrm_result.stats.count) + " | " + md_escape(hrm_relative) + " |"
             set hrm_lines to push(hrm_lines, hrm_row)
+        end
+        set hrm_regressions to record_field(hrm_report, "regressions")
+        if is_list(hrm_regressions) then
+            if length(hrm_regressions) > 0 then
+                set hrm_lines to push(hrm_lines, "")
+                set hrm_lines to push(hrm_lines, "Regressions: " + text.join(hrm_regressions, ", "))
+            end
         end
         give back text.join(hrm_lines, "\n")
     end
@@ -1098,6 +1109,26 @@ module Hyperfine
         set hrp2_lines to []
         set hrp2_lines to push(hrp2_lines, APP_NAME + " " + APP_VERSION + " benchmark plan")
         set hrp2_lines to push(hrp2_lines, "Runs: " + to_text(hrp2_options.runs) + "  Warmup: " + to_text(hrp2_options.warmup) + "  Benchmarks: " + to_text(length(hrp2_specs)))
+        if hrp2_options.shell is not nothing then
+            if text.trim(to_text(hrp2_options.shell)) is not "" then
+                set hrp2_lines to push(hrp2_lines, "Shell: " + to_text(hrp2_options.shell))
+            end
+        end
+        if hrp2_options.setup is not nothing then
+            if text.trim(to_text(hrp2_options.setup)) is not "" then
+                set hrp2_lines to push(hrp2_lines, "Setup: " + to_text(hrp2_options.setup))
+            end
+        end
+        if hrp2_options.prepare is not nothing then
+            if text.trim(to_text(hrp2_options.prepare)) is not "" then
+                set hrp2_lines to push(hrp2_lines, "Prepare: " + to_text(hrp2_options.prepare))
+            end
+        end
+        if hrp2_options.cleanup is not nothing then
+            if text.trim(to_text(hrp2_options.cleanup)) is not "" then
+                set hrp2_lines to push(hrp2_lines, "Cleanup: " + to_text(hrp2_options.cleanup))
+            end
+        end
         set hrp2_index to 0
         for each hrp2_spec in hrp2_specs
             set hrp2_index to hrp2_index + 1
@@ -1107,6 +1138,9 @@ module Hyperfine
     end
     to normalize_format(hnf_value)
         set hnf_text to text.lowercase(text.trim(to_text(hnf_value)))
+        if text.starts_with(hnf_text, ".") is yes then
+            set hnf_text to text.slice(hnf_text, 1, length(hnf_text) - 1)
+        end
         if hnf_text is "md" then
             give back "markdown"
         end
@@ -1164,6 +1198,18 @@ module Hyperfine
                             end
                         end
                         set hcm_by_name to map_put(hcm_by_name, hcm_key, hcm_values)
+                    else if is_record(hcm_entry) then
+                        set hcm_entry_times to record_field(hcm_entry, "times")
+                        if is_list(hcm_entry_times) is yes then
+                            set hcm_values to []
+                            for each hcm_item in hcm_entry_times
+                                set hcm_item_duration to value_duration(hcm_item)
+                                if hcm_item_duration is not nothing then
+                                    set hcm_values to push(hcm_values, measurement_value(hcm_item, hcm_item_duration))
+                                end
+                            end
+                            set hcm_by_name to map_put(hcm_by_name, hcm_key, hcm_values)
+                        end
                     end
                 end
                 if length(map_keys(hcm_by_name)) is 0 then
@@ -1761,6 +1807,16 @@ module Hyperfine
                 set par_options.errors to push(par_options.errors, "--baseline needs a non-empty path")
             end
         end
+        if par_options.replay is not nothing then
+            if text.trim(to_text(par_options.replay)) is "" then
+                set par_options.errors to push(par_options.errors, "--replay needs a non-empty path")
+            end
+        end
+        if par_options.export_path is not nothing then
+            if text.trim(to_text(par_options.export_path)) is "" then
+                set par_options.errors to push(par_options.errors, "--export needs a non-empty path")
+            end
+        end
         if par_options.min_runs is not nothing then
             if par_options.min_runs < 1 then
                 set par_options.errors to push(par_options.errors, "--min-runs must be at least 1")
@@ -1898,6 +1954,14 @@ module Hyperfine
                     set hrc2_baseline_message to "no previous run available for baseline comparison"
                 end
             end
+            if length(hrc2_entries) is 0 then
+                if hrc2_options.fail_on_regression is yes or hrc2_options.max_regression is not nothing then
+                    if hrc2_locked is yes then
+                        hyperfine_store.release_lock(hrc2_lock_path, hyperfine_store.current_pid(), hrc2_session)
+                    end
+                    give back {ok: no, output: "", report: nothing, errors: [{name: "baseline", message: "no baseline available for regression check"}], message: "no baseline available for regression check"}
+                end
+            end
         end
         set hrc2_source to measurement_source(hrc2_loaded.flat, hrc2_loaded.by_name)
         set hrc2_run to run_benchmarks(hrc2_built.specs, hrc2_options, hrc2_source)
@@ -1934,7 +1998,7 @@ module Hyperfine
         end
         set hrc2_saved to nothing
         if hrc2_state is not nothing then
-            if hrc2_state_loaded.reset is yes then
+            if hrc2_state_loaded.reset is yes or hrc2_state_loaded.recovered is yes then
                 set hrc2_quarantined to hyperfine_store.quarantine_state(hrc2_state_path)
                 if hrc2_quarantined.message is not "" then
                     set hrc2_notices to push(hrc2_notices, hrc2_quarantined.message)
@@ -2002,9 +2066,11 @@ module Hyperfine
                     say "Exported " + mna_format + " report to " + mna_options.export_path
                 end
             catch error of Error mna_problem
-                console.error("Error: cannot write " + mna_options.export_path + ": " + mna_problem.message)
+                set mna_export_error to "cannot write " + mna_options.export_path + ": " + mna_problem.message
+                console.error("Error: " + mna_export_error)
                 set mna_result.ok to no
-                set mna_result.message to "cannot write " + mna_options.export_path
+                set mna_result.message to mna_export_error
+                set mna_result.errors to push(mna_result.errors, {name: "export", message: mna_export_error})
             end
         end
         if mna_result.output is not "" then

@@ -33,6 +33,7 @@ apps/app-hyperfine/
   modules/                            symlink used by imports from the app root
   tests/app-hyperfine_test.rb         deterministic unit and integration tests
   tests/app-hyperfine_hardening_test.rbl  persistence, recovery, locking and regression tests
+  tests/app-hyperfine_slice2_hardening_test.rbl  backup-first persistence, lock waiting, and CLI edge cases
 ```
 
 ## Requirements
@@ -162,14 +163,21 @@ place, while the previous version is rotated to `FILE.bak`. The store keeps the
 most recent 200 runs.
 
 If the primary state file cannot be parsed, `load_state` falls back to
-`FILE.bak`. When neither copy is usable, the run starts from an empty state and
-the unreadable primary is renamed to `FILE.corrupt` so it is preserved for
-inspection. A state load never blocks a benchmark.
+`FILE.bak`; if the primary is missing entirely but a backup exists, the backup
+is still used. When neither copy is usable, the run starts from an empty state
+and the unreadable primary is renamed to `FILE.corrupt` so it is preserved for
+inspection. Before a save rotates the old primary into the backup slot, that
+primary is validated, so a corrupt cache can never overwrite the last good
+backup. Recovered and reset runs quarantine the bad primary. A state load never
+blocks a benchmark, and a failed state or export write leaves the completed
+report intact in its result.
 
 Unless `--no-lock` is given, writes are guarded by `FILE.lock`, which records the
 pid, session, epoch, and start time. A lock owned by a live process is refused
 (optionally waiting with `--lock-timeout`), while stale locks are replaced.
-Locks are released on both success and error paths.
+Locks are released on both success and error paths, including baseline and
+replay failures. `--dry-run` plans also display recorded `--shell`, `--setup`,
+`--prepare`, and `--cleanup` lifecycle entries.
 
 With `--baseline FILE` the current run is compared against a saved state file or
 a JSON report. Without an explicit file, `--fail-on-regression` and
@@ -217,9 +225,11 @@ rb format --check src/modules/hyperfine_core.rb
 Tests are deterministic and use temporary replay, state, and export files inside
 the tests directory. They cover argument parsing, parameter expansion, scans,
 statistics, replay parsing, adaptive runs, failure handling, all exporters, the
-CLI entry points, state round-trips, backup recovery, corrupt-state quarantine,
-lock conflicts and stale takeover, history rendering, baseline comparison,
-regression gating, retries, and negative-duration rejection.
+CLI entry points, state round-trips, backup-first persistence, missing-primary
+recovery, corrupt-state quarantine, bounded history retention, lock conflicts,
+lock waiting and stale takeover, history rendering, baseline comparison,
+regression gating, retries, export format detection, non-fatal persistence and
+export failures, and negative-duration rejection.
 
 ## Out-of-scope core findings
 
