@@ -183,6 +183,12 @@ module MiniServeState
         if not is_number(jrv_record.v) then
             give back no
         end
+        if floor(jrv_record.v) is not jrv_record.v then
+            give back no
+        end
+        if jrv_record.v < 1 or jrv_record.v > MSS_FORMAT_VERSION then
+            give back no
+        end
         if not is_text(jrv_record.op) then
             give back no
         end
@@ -234,8 +240,22 @@ module MiniServeState
         if ja_encoded.ok is no then
             give back {ok: no, skipped: no, message: ja_encoded.message}
         end
+        if length(bytes_from_text(ja_encoded.line)) > MSS_MAX_JOURNAL_LINE then
+            give back {ok: no, skipped: no, message: "journal record is too large"}
+        end
+        set ja_prefix to ""
+        if files.exists(ja_path) is yes then
+            try
+                set ja_existing to files.read(ja_path)
+                if ja_existing is not "" and ends_with(ja_existing, "\n") is no then
+                    set ja_prefix to "\n"
+                end
+            catch error
+                set ja_prefix to ""
+            end
+        end
         try
-            files.append(ja_path, ja_encoded.line + "\n")
+            files.append(ja_path, ja_prefix + ja_encoded.line + "\n")
         catch error of Error ja_problem
             give back {ok: no, skipped: no, message: ja_problem.message}
         end
@@ -486,6 +506,12 @@ module MiniServeState
         if not is_number(cd_payload.version) then
             give back {ok: no, data: nothing, message: "config version is missing"}
         end
+        if floor(cd_payload.version) is not cd_payload.version then
+            give back {ok: no, data: nothing, message: "config version is invalid"}
+        end
+        if cd_payload.version < 1 then
+            give back {ok: no, data: nothing, message: "config version is invalid"}
+        end
         if floor(cd_payload.version) > MSS_FORMAT_VERSION then
             give back {ok: no, data: nothing, message: "config version is newer than this binary"}
         end
@@ -558,11 +584,28 @@ module MiniServeState
         if ld_payload.format is not MSS_LOCK_FORMAT then
             give back {ok: no, lock: nothing, message: "lock format mismatch"}
         end
+        if is_number(ld_payload.version) then
+            if floor(ld_payload.version) is not ld_payload.version then
+                give back {ok: no, lock: nothing, message: "lock version is invalid"}
+            end
+            if ld_payload.version < 1 or ld_payload.version > MSS_FORMAT_VERSION then
+                give back {ok: no, lock: nothing, message: "lock version is unsupported"}
+            end
+        end
         if not is_number(ld_payload.pid) then
             give back {ok: no, lock: nothing, message: "lock pid is missing"}
         end
+        if floor(ld_payload.pid) is not ld_payload.pid or ld_payload.pid <= 0 then
+            give back {ok: no, lock: nothing, message: "lock pid is invalid"}
+        end
         if not is_text(ld_payload.token) then
             give back {ok: no, lock: nothing, message: "lock token is missing"}
+        end
+        if trim(ld_payload.token) is "" then
+            give back {ok: no, lock: nothing, message: "lock token is missing"}
+        end
+        if not is_number(ld_payload.created) then
+            give back {ok: no, lock: nothing, message: "lock creation time is missing"}
         end
         give back {ok: yes, lock: ld_payload, message: ""}
     end

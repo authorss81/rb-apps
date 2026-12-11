@@ -56,7 +56,11 @@ test "journal records round trip and reject tampering"
     set decoded to MiniServeState.journal_decode(encoded.line)
     expect decoded.ok to be yes
     expect decoded.record.path to be "/uploads/a.txt"
-    set tampered to "0" + text.slice(encoded.line, 1, length(encoded.line) - 1)
+    set replacement to "0"
+    if text.slice(encoded.line, 0, 1) is "0" then
+        set replacement to "1"
+    end
+    set tampered to replacement + text.slice(encoded.line, 1, length(encoded.line) - 1)
     set bad to MiniServeState.journal_decode(tampered)
     expect bad.ok to be no
     expect contains(bad.message, "checksum") to be yes
@@ -619,5 +623,151 @@ test "CLI journal summary and compact modes expose persistence controls"
     end
     if files.exists(backup) is yes then
         files.delete(backup)
+    end
+end
+
+test "journal append separates truncated tails and rejects oversized records"
+    import MiniServeState
+    set journal to "tests/fixtures/public/uploads/hardening-append-edge.txt"
+    set backup to journal + ".bak"
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(backup) is yes then
+        files.delete(backup)
+    end
+    files.write(journal, "orphan-without-newline")
+    set first to MiniServeState.journal_record("put", "/uploads/append-edge.txt", "edge")
+    set appended to MiniServeState.journal_append(journal, first.record)
+    expect appended.ok to be yes
+    set loaded to MiniServeState.journal_load(journal, {})
+    expect loaded.ok to be yes
+    expect loaded.total to be 2
+    expect loaded.valid to be 1
+    expect loaded.invalid to be 1
+    expect loaded.truncated to be no
+    expect loaded.entries[0].path to be "/uploads/append-edge.txt"
+    set huge to MiniServeState.journal_record("put", "/" + text.pad("x", 70000, "x"), "x")
+    set rejected to MiniServeState.journal_append(journal, huge.record)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "too large") to be yes
+    set before_huge to files.read(journal)
+    set skipped to MiniServeState.journal_append("", first.record)
+    expect skipped.ok to be yes
+    expect skipped.skipped to be yes
+    set bogus to MiniServeState.journal_record("bogus", "/uploads/x", "x")
+    set invalid to MiniServeState.journal_append(journal, bogus.record)
+    expect invalid.ok to be no
+    expect files.read(journal) to be before_huge
+    set summary to MiniServeState.journal_summary([first.record, bogus.record, {op: "put"}, nothing])
+    expect summary.put to be 1
+    expect summary.bytes to be 4
+    files.delete(journal)
+end
+
+test "config and lock envelopes reject invalid versions and ownership"
+    import MiniServeState
+    set config to "tests/fixtures/public/uploads/hardening-config-edge.txt"
+    set lock_path to "tests/fixtures/public/uploads/hardening-lock-edge.json"
+    if files.exists(config) is yes then
+        files.delete(config)
+    end
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    set zero_payload to json.stringify({format: "app-miniserve-config", version: 0, app: "app-miniserve", data: {root: "x"}})
+    set zero to MiniServeState.config_decode(hash_sha256(zero_payload) + " " + zero_payload)
+    expect zero.ok to be no
+    expect contains(zero.message, "version") to be yes
+    set fractional_payload to json.stringify({format: "app-miniserve-config", version: 1.5, app: "app-miniserve", data: {root: "x"}})
+    set fractional to MiniServeState.config_decode(hash_sha256(fractional_payload) + " " + fractional_payload)
+    expect fractional.ok to be no
+    expect contains(fractional.message, "version") to be yes
+    set non_record_payload to json.stringify({format: "app-miniserve-config", version: 1, app: "app-miniserve", data: "x"})
+    set non_record to MiniServeState.config_decode(hash_sha256(non_record_payload) + " " + non_record_payload)
+    expect non_record.ok to be no
+    expect contains(non_record.message, "data") to be yes
+    expect MiniServeState.config_write("", {root: "x"}).ok to be no
+    expect MiniServeState.config_write(config, "not-record").ok to be no
+    set future_lock to json.stringify({format: "app-miniserve-lock", version: 999, app: "app-miniserve", pid: 1, token: "future", created: 1})
+    files.write(lock_path, hash_sha256(future_lock) + " " + future_lock + "\n")
+    set future_status to MiniServeState.lock_status(lock_path, 0)
+    expect future_status.exists to be yes
+    expect future_status.stale to be yes
+    expect future_status.alive to be no
+    expect contains(future_status.message, "version") to be yes
+    set missing_token to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 1, created: 1})
+    files.write(lock_path, hash_sha256(missing_token) + " " + missing_token + "\n")
+    set missing_status to MiniServeState.lock_status(lock_path, 0)
+    expect missing_status.stale to be yes
+    expect contains(missing_status.message, "token") to be yes
+    set other_lock to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 1, token: "other", created: 1})
+    files.write(lock_path, hash_sha256(other_lock) + " " + other_lock + "\n")
+    set foreign_release to MiniServeState.release_lock(lock_path, "other")
+    if MiniServeState.process_alive(1) is yes then
+        expect foreign_release.ok to be no
+        expect contains(foreign_release.message, "another process") to be yes
+        expect files.exists(lock_path) to be yes
+    end
+    set stale_lock to json.stringify({format: "app-miniserve-lock", version: 1, app: "app-miniserve", pid: 999999, token: "stale", created: 1})
+    files.write(lock_path, hash_sha256(stale_lock) + " " + stale_lock + "\n")
+    set reclaimed to MiniServeState.acquire_lock(lock_path, 0, 0)
+    expect reclaimed.ok to be yes
+    expect reclaimed.recovered to be yes
+    expect MiniServeState.release_lock(lock_path, reclaimed.lock.token).released to be yes
+    expect MiniServeState.acquire_lock("", 0, 0).ok to be no
+    expect MiniServeState.release_lock("", "x").ok to be no
+    if files.exists(lock_path) is yes then
+        files.delete(lock_path)
+    end
+    if files.exists(config) is yes then
+        files.delete(config)
+    end
+end
+
+test "atomic writes and CLI state modes reject malformed inputs"
+    import MiniServeState
+    import MiniServe
+    set target to "tests/fixtures/public/uploads/hardening-atomic-edge.txt"
+    set journal to "tests/fixtures/public/uploads/hardening-cli-edge-journal.txt"
+    if files.exists(target) is yes then
+        files.delete(target)
+    end
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    expect MiniServeState.atomic_write("", "x").ok to be no
+    expect MiniServeState.atomic_write(target, 42).ok to be no
+    expect files.exists(target) to be no
+    set record to MiniServeState.journal_record("put", "/uploads/cli-edge.txt", "edge")
+    expect MiniServeState.journal_append(journal, record.record).ok to be yes
+    files.append(journal, "broken-line\n")
+    set checked to MiniServe.run_command(["--journal-check", journal])
+    expect checked.ok to be no
+    expect contains(checked.output, "\"invalid\": 1") to be yes
+    set repaired to MiniServe.run_command(["--journal-repair", journal])
+    expect repaired.ok to be yes
+    expect contains(repaired.output, "\"dropped\": 1") to be yes
+    set checked_again to MiniServe.run_command(["--journal-check", journal])
+    expect checked_again.ok to be yes
+    set summary to MiniServe.run_command(["--journal-summary", journal])
+    expect summary.ok to be yes
+    expect contains(summary.output, "\"valid\": 1") to be yes
+    expect contains(summary.output, "\"bytes\": 4") to be yes
+    set compacted to MiniServe.run_command(["--journal-compact", journal, "--journal-keep", "0"])
+    expect compacted.ok to be yes
+    expect contains(compacted.output, "\"kept\": 1") to be yes
+    set missing_check to MiniServe.run_command(["--journal-check"])
+    expect missing_check.ok to be no
+    set missing_verify to MiniServe.run_command(["--journal-repair"])
+    expect missing_verify.ok to be no
+    set malformed_config to MiniServe.run_command(["--check-config", target])
+    expect malformed_config.ok to be no
+    expect contains(malformed_config.message, "not found") to be yes
+    if files.exists(journal) is yes then
+        files.delete(journal)
+    end
+    if files.exists(journal + ".bak") is yes then
+        files.delete(journal + ".bak")
     end
 end

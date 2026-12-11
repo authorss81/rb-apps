@@ -173,9 +173,10 @@ request-target limits, CLI limit flags, unsafe TLS redirect hosts, and
 documented final-component symlink read/write behavior. The hardening suite
 adds atomic-write and recovery coverage, journal round-trip/tamper/repair,
 compaction and retention-window cases, record-cap and oversized-line edges,
-config checksum/format/version validation, live/stale/malformed lock handling,
-journaled upload/delete integration, journal-failure responses, and CLI
-config/journal/summary/compact/recovery/lock workflows.
+append recovery after a truncated tail, oversized-record rejection,
+config checksum/format/version validation, live/stale/malformed/future-version
+lock handling, journaled upload/delete integration, journal-failure responses,
+and CLI config/journal/summary/compact/recovery/lock workflows.
 
 ## Module API
 

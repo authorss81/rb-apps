@@ -589,11 +589,15 @@ module MiniServeHttp
         if not is_text(pr_raw) then
             give back {ok: no, need_more: no, oversized: no, header_oversized: no, consumed: 0, request: nothing, message: "request must be text", fatal: yes}
         end
-        if is_number(pr_max_body) and pr_max_body < 0 then
-            set pr_max_body to 0
+        if is_number(pr_max_body) then
+            if pr_max_body < 0 then
+                set pr_max_body to 0
+            end
         end
-        if is_number(pr_max_header) and pr_max_header < 0 then
-            set pr_max_header to 0
+        if is_number(pr_max_header) then
+            if pr_max_header < 0 then
+                set pr_max_header to 0
+            end
         end
         set pr_head to find_header_end(pr_raw)
         if pr_head.found is no then
