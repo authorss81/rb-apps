@@ -228,6 +228,16 @@ module app_dog_wire
                 give back {ok: no, value: 0, message: "invalid DNS type '" + ty_name + "'"}
             end
         end
+        if regex.is_match(ty_name, "^TYPE[0-9]+$") then
+            try
+                set ty_number to math.floor(to_number(text.slice(ty_name, 4, length(ty_name) - 4)))
+                if ty_number >= 1 and ty_number <= 65535 then
+                    give back {ok: yes, value: ty_number, message: ""}
+                end
+            catch ty_error
+                give back {ok: no, value: 0, message: "invalid DNS type '" + ty_name + "'"}
+            end
+        end
         give back {ok: no, value: 0, message: "unsupported DNS type '" + ty_name + "'"}
     end
 

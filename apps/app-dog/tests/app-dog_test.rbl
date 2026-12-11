@@ -899,3 +899,59 @@ test "cli: explicit resolver timeout and tcp fallback flags reach the query"
     expect truncated.exit_code to be 7
     expect contains(truncated.stderr, "truncated") to be yes
 end
+
+test "wire: TYPE aliases round-trip and reject out-of-range values"
+    import app_dog_wire
+    set parsed to app_dog_wire.dw_type_number("TYPE99")
+    expect parsed.ok to be yes
+    expect parsed.value to be 99
+    expect app_dog_wire.dw_type_name(99) to be "TYPE99"
+    expect app_dog_wire.dw_type_number("type257").value to be 257
+    expect app_dog_wire.dw_type_number("TYPE0").ok to be no
+    expect app_dog_wire.dw_type_number("TYPE65536").ok to be no
+    expect app_dog_wire.dw_type_number("TYPEX").ok to be no
+end
+
+test "cli: TYPE numeric alias reaches the wire query"
+    import app_dog_fixtures
+    set run to app_dog_fixtures.fx_cli(["raw.example.test", "TYPE99", "--json"])
+    expect run.exit_code to be 0
+    set parsed to json.parse(run.output)
+    expect parsed.query.type to be "TYPE99"
+    expect parsed.records[0].type to be "TYPE99"
+    expect parsed.records[0].ttl to be 7
+end
+
+test "cli: boolean color modes enable ansi output"
+    import app_dog_fixtures
+    set run to app_dog_fixtures.fx_cli(["net.example.test", "A", "--color=yes"])
+    expect run.exit_code to be 0
+    expect contains(run.output, "\u001b[32m") to be yes
+    expect contains(run.output, "\u001b[0m") to be yes
+end
+
+test "json: nxdomain keeps authority records ttl and non-zero exit"
+    import app_dog_fixtures
+    import app_dog_render
+    set result to app_dog_fixtures.fx_resolve("missing.example.test", "A", {})
+    set parsed to json.parse(app_dog_render.rn_render_json(result))
+    expect parsed.exit_code to be 3
+    expect parsed.status to be "nxdomain"
+    expect length(parsed.sections.authority) to be 1
+    expect parsed.sections.authority[0].type to be "SOA"
+    expect is_number(parsed.sections.authority[0].ttl) to be yes
+    expect parsed.sections.authority[0].ttl >= 0 to be yes
+    expect parsed.records[0].section to be "authority"
+    expect contains(parsed.message, "NXDOMAIN") to be yes
+end
+
+test "json: truncated udp fallback reports tcp and the full answer"
+    import app_dog_fixtures
+    set run to app_dog_fixtures.fx_cli(["trunc.example.test", "A", "--json"])
+    expect run.exit_code to be 0
+    set parsed to json.parse(run.output)
+    expect parsed.fallback to be "tcp"
+    expect parsed.counts.answer to be 2
+    expect parsed.records[0].data to be "192.0.2.52"
+    expect parsed.retry_delays to be []
+end

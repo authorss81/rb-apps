@@ -367,6 +367,9 @@ module app_dog_fixtures
         if wf_name is "long.example.test" then
             give back fx_wire_response(request, 0, {}, [fx_txt_spec("long.example.test", [fx_long_text()], 90)], [], [], state)
         end
+        if wf_name is "raw.example.test" then
+            give back fx_wire_response(request, 0, {}, [{name: "raw.example.test.", type_num: 99, class_num: 1, ttl: 7, rdata: [1, 2, 171, 255]}], [], [], state)
+        end
         give back {ok: no, code: "nxdomain", message: "fixture: no such name " + wf_name, retryable: no, state: state}
     end
 
