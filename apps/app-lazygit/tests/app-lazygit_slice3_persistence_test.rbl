@@ -1,0 +1,197 @@
+// Slice 3 persistence and CLI completeness: branch renames keep HEAD and refs
+// consistent, porcelain status reports both index and work-tree edges, and
+// manual backups plus stale-lock reclamation recover without clobbering good
+// snapshots.
+
+test "app-lazygit: branch rename preserves history and moves HEAD"
+    import app_lazygit_core
+    set br_root to "tests/.app_lazygit_slice3_branch_rename"
+    app_lazygit_core.remove_repo(br_root)
+    set br_repo to app_lazygit_core.init_repo(br_root).repo
+    set br_staged to app_lazygit_core.stage_blob(br_repo, "a.txt", "one\n", "100644")
+    set br_committed to app_lazygit_core.commit_index(br_staged.repo, "first", "Ada", 10)
+    set br_repo to br_committed.repo
+    expect app_lazygit_core.save_repo(br_repo).ok to be yes
+
+    set br_feature to app_lazygit_core.create_branch(br_repo, "feature")
+    expect br_feature.ok to be yes
+    set br_repo to br_feature.repo
+    set br_renamed to app_lazygit_core.branch_rename(br_repo, "feature", "renamed")
+    expect br_renamed.ok to be yes
+    expect br_renamed.moved_head to be no
+    expect br_renamed.ref to be "refs/heads/renamed"
+    expect app_lazygit_core.ref_get(br_renamed.repo, "refs/heads/feature").id to be nothing
+    expect app_lazygit_core.ref_get(br_renamed.repo, "refs/heads/renamed").id to be br_committed.id
+    expect app_lazygit_core.head_ref(br_renamed.repo) to be "refs/heads/main"
+
+    set br_current to app_lazygit_core.branch_rename(br_renamed.repo, "main", "trunk")
+    expect br_current.ok to be yes
+    expect br_current.moved_head to be yes
+    expect app_lazygit_core.head_ref(br_current.repo) to be "refs/heads/trunk"
+    expect app_lazygit_core.head_commit(br_current.repo).id to be br_committed.id
+
+    set br_staged2 to app_lazygit_core.stage_blob(br_current.repo, "b.txt", "two\n", "100644")
+    set br_committed2 to app_lazygit_core.commit_index(br_staged2.repo, "second", "Ada", 20)
+    expect br_committed2.ok to be yes
+    expect app_lazygit_core.ref_get(br_committed2.repo, "refs/heads/trunk").id to be br_committed2.id
+    expect app_lazygit_core.save_repo(br_committed2.repo).ok to be yes
+
+    set br_reloaded to app_lazygit_core.load_repo(br_root)
+    expect br_reloaded.ok to be yes
+    expect app_lazygit_core.head_ref(br_reloaded.repo) to be "refs/heads/trunk"
+    expect length(app_lazygit_core.list_branches(br_reloaded.repo)) to be 2
+
+    set br_conflict to app_lazygit_core.branch_rename(br_reloaded.repo, "trunk", "renamed")
+    expect br_conflict.ok to be no
+    expect contains(br_conflict.message, "already exists") to be yes
+    set br_missing to app_lazygit_core.branch_rename(br_reloaded.repo, "ghost", "other")
+    expect br_missing.ok to be no
+    expect contains(br_missing.message, "not found") to be yes
+    set br_invalid to app_lazygit_core.branch_rename(br_reloaded.repo, "trunk", "bad name")
+    expect br_invalid.ok to be no
+    expect app_lazygit_core.ref_get(br_invalid.repo, "refs/heads/trunk").id to be br_committed2.id
+    app_lazygit_core.remove_repo(br_root)
+end
+
+test "app-lazygit: branch --move CLI renames current and named branches"
+    import app_lazygit_core
+    set bm_root to "tests/.app_lazygit_slice3_branch_move_cli"
+    app_lazygit_core.remove_repo(bm_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bm_root, "init"])).ok to be yes
+    set bm_repo to app_lazygit_core.load_repo(bm_root).repo
+    set bm_staged to app_lazygit_core.stage_blob(bm_repo, "a.txt", "one\n", "100644")
+    set bm_committed to app_lazygit_core.commit_index(bm_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(bm_committed.repo).ok to be yes
+
+    set bm_current to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bm_root, "branch", "--move", "work"]))
+    expect bm_current.ok to be yes
+    expect contains(bm_current.output, "main to work") to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bm_root, "branch", "--show-current"])).output to be "work"
+
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bm_root, "branch", "--move", "work", "final"])).ok to be yes
+    set bm_branches to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bm_root, "--json", "branch", "--list"]))
+    expect length(json.parse(bm_branches.output)) to be 1
+    expect json.parse(bm_branches.output)[0].name to be "final"
+    expect json.parse(bm_branches.output)[0].head to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bm_root, "branch", "--move"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bm_root, "branch", "--move", "a", "b", "c"])).ok to be no
+    expect files.exists(app_lazygit_core.store_paths(bm_root).lock_path) to be no
+    app_lazygit_core.remove_repo(bm_root)
+end
+
+test "app-lazygit: porcelain status covers staged unstaged and untracked edges"
+    import app_lazygit_core
+    set ps_root to "tests/fixtures/slice3"
+    set ps_a to "tests/fixtures/slice3/porcelain-a.txt"
+    set ps_b to "tests/fixtures/slice3/porcelain-b.txt"
+    app_lazygit_core.remove_repo(ps_root)
+    app_lazygit_core.remove_if_exists(ps_a)
+    app_lazygit_core.remove_if_exists(ps_b)
+    files.write(ps_a, "one\n")
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "init"])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "stage", ".keep"])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "stage", "porcelain-a.txt"])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "commit", "-m", "first", "--author", "Ada"])).ok to be yes
+
+    files.write(ps_a, "two\n")
+    files.write(ps_b, "new\n")
+    set ps_first to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "status", "--porcelain"]))
+    expect ps_first.ok to be yes
+    expect ps_first.output to be " M porcelain-a.txt\n?? porcelain-b.txt"
+
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "stage", "porcelain-a.txt"])).ok to be yes
+    set ps_staged to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "status", "--porcelain"]))
+    expect ps_staged.output to be "M  porcelain-a.txt\n?? porcelain-b.txt"
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "stage", "porcelain-b.txt"])).ok to be yes
+    set ps_both to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "status", "--porcelain"]))
+    expect ps_both.output to be "M  porcelain-a.txt\nA  porcelain-b.txt"
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "commit", "-m", "second", "--author", "Ada"])).ok to be yes
+
+    set ps_clean to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "status", "--porcelain"]))
+    expect ps_clean.ok to be yes
+    expect ps_clean.output to be ""
+    app_lazygit_core.remove_if_exists(ps_a)
+    set ps_deleted to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "status", "--porcelain"]))
+    expect ps_deleted.output to be " D porcelain-a.txt"
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", ps_root, "--porcelain", "status"])).output to be ps_deleted.output
+    app_lazygit_core.remove_if_exists(ps_b)
+    app_lazygit_core.remove_repo(ps_root)
+end
+
+test "app-lazygit: manual backups never overwrite good snapshots and recover"
+    import app_lazygit_core
+    set bk_root to "tests/.app_lazygit_slice3_backups"
+    app_lazygit_core.remove_repo(bk_root)
+    set bk_repo to app_lazygit_core.init_repo(bk_root).repo
+    set bk_staged to app_lazygit_core.stage_blob(bk_repo, "a.txt", "one\n", "100644")
+    set bk_committed to app_lazygit_core.commit_index(bk_staged.repo, "first", "Ada", 10)
+    set bk_repo to bk_committed.repo
+    expect app_lazygit_core.save_repo(bk_repo).ok to be yes
+    set bk_paths to bk_repo.paths
+    for each bk_target in app_lazygit_core.metadata_targets(bk_paths)
+        app_lazygit_core.remove_if_exists(bk_target.path + ".bak")
+    end
+
+    set bk_created to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bk_root, "backup"]))
+    expect bk_created.ok to be yes
+    expect bk_created.changed to be yes
+    for each bk_target in app_lazygit_core.metadata_targets(bk_paths)
+        expect files.exists(bk_target.path + ".bak") to be yes
+    end
+    set bk_status to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bk_root, "--json", "backups"]))
+    expect bk_status.ok to be yes
+    for each bk_item in json.parse(bk_status.output)
+        expect bk_item.backup to be yes
+        expect bk_item.valid to be yes
+    end
+
+    set bk_refs_backup to files.read(bk_paths.refs_path + ".bak")
+    files.write(bk_paths.refs_path, "not json")
+    set bk_degraded to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bk_root, "backup"]))
+    expect bk_degraded.ok to be no
+    expect contains(bk_degraded.message, "refs") to be yes
+    expect files.read(bk_paths.refs_path + ".bak") to be bk_refs_backup
+    set bk_text_status to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bk_root, "backups"]))
+    expect contains(bk_text_status.output, "refs  primary=present  backup=valid") to be yes
+
+    set bk_recovered to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bk_root, "recover"]))
+    expect bk_recovered.ok to be yes
+    expect app_lazygit_core.load_repo(bk_root).ok to be yes
+    files.delete(bk_paths.head_path)
+    set bk_head_recovered to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", bk_root, "recover"]))
+    expect bk_head_recovered.ok to be yes
+    expect files.exists(bk_paths.head_path) to be yes
+    expect app_lazygit_core.fsck_repo(app_lazygit_core.load_repo(bk_root).repo).ok to be yes
+    app_lazygit_core.remove_repo(bk_root)
+end
+
+test "app-lazygit: stale locks are reclaimed while fresh locks block writers"
+    import app_lazygit_core
+    set lk_root to "tests/.app_lazygit_slice3_lock_reclaim"
+    app_lazygit_core.remove_repo(lk_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lk_root, "init"])).ok to be yes
+    set lk_repo to app_lazygit_core.load_repo(lk_root).repo
+    set lk_staged to app_lazygit_core.stage_blob(lk_repo, "a.txt", "one\n", "100644")
+    set lk_committed to app_lazygit_core.commit_index(lk_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(lk_committed.repo).ok to be yes
+    set lk_paths to lk_committed.repo.paths
+    set lk_pid to app_lazygit_core.current_pid("/proc")
+    set lk_now to floor(time.now().seconds)
+
+    files.write(lk_paths.lock_path, json.stringify({pid: lk_pid, token: "fresh-owner", time: lk_now}))
+    set lk_blocked to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lk_root, "backup"]))
+    expect lk_blocked.ok to be no
+    expect contains(lk_blocked.message, "locked") to be yes
+    expect files.exists(lk_paths.lock_path) to be yes
+
+    files.write(lk_paths.lock_path, json.stringify({pid: lk_pid, token: "old-owner", time: lk_now - 1000}))
+    set lk_reclaimed to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lk_root, "--stale-lock-age", "1", "backup"]))
+    expect lk_reclaimed.ok to be yes
+    expect files.exists(lk_paths.lock_path) to be no
+
+    files.write(lk_paths.lock_path, json.stringify({pid: 999999, token: "dead-owner", time: lk_now}))
+    set lk_dead to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lk_root, "backup"]))
+    expect lk_dead.ok to be yes
+    expect files.exists(lk_paths.lock_path) to be no
+    app_lazygit_core.remove_repo(lk_root)
+end

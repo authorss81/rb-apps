@@ -1881,6 +1881,95 @@ module LazyGit
         give back restore_all_backups__restored
     end
 
+    // Manual snapshot support mirrors what save_repo performs automatically:
+    // refresh every valid primary into a .bak copy while leaving invalid or
+    // absent primaries untouched so a good backup is never clobbered by a
+    // corrupt live file.
+    to create_backups(create_backups__root)
+        set create_backups__targets to metadata_targets(store_paths(create_backups__root))
+        set create_backups__written to []
+        set create_backups__skipped to []
+        set create_backups__issues to []
+        for each create_backups__target in create_backups__targets
+            set create_backups__primary to read_existing_text(create_backups__target.path)
+            if create_backups__primary.ok is no then
+                set create_backups__issues to push(create_backups__issues, create_backups__target.kind + ": " + create_backups__primary.message)
+            else if create_backups__primary.exists is no then
+                set create_backups__skipped to push(create_backups__skipped, create_backups__target.kind)
+            else if metadata_valid(create_backups__target.kind, create_backups__primary.text) is no then
+                set create_backups__issues to push(create_backups__issues, create_backups__target.kind + ": primary metadata is invalid")
+            else
+                set create_backups__saved to atomic_write_text(create_backups__target.path + BACKUP_SUFFIX, create_backups__primary.text)
+                if create_backups__saved.ok is yes then
+                    set create_backups__written to push(create_backups__written, create_backups__target.kind)
+                else
+                    set create_backups__issues to push(create_backups__issues, create_backups__target.kind + ": " + create_backups__saved.message)
+                end
+            end
+        end
+        set create_backups__message to ""
+        if length(create_backups__issues) > 0 then
+            set create_backups__message to create_backups__issues[0]
+        end
+        give back {ok: length(create_backups__issues) is 0, written: create_backups__written, skipped: create_backups__skipped, issues: create_backups__issues, message: create_backups__message}
+    end
+
+    to backup_status(backup_status__root)
+        set backup_status__targets to metadata_targets(store_paths(backup_status__root))
+        set backup_status__items to []
+        for each backup_status__target in backup_status__targets
+            set backup_status__primary to read_existing_text(backup_status__target.path)
+            set backup_status__backup to read_existing_text(backup_status__target.path + BACKUP_SUFFIX)
+            set backup_status__primary_present to backup_status__primary.ok is yes and backup_status__primary.exists is yes
+            set backup_status__backup_present to backup_status__backup.ok is yes and backup_status__backup.exists is yes
+            set backup_status__backup_valid to no
+            if backup_status__backup_present is yes then
+                set backup_status__backup_valid to metadata_valid(backup_status__target.kind, backup_status__backup.text)
+            end
+            set backup_status__items to push(backup_status__items, {kind: backup_status__target.kind, path: backup_status__target.path, backup_path: backup_status__target.path + BACKUP_SUFFIX, primary: backup_status__primary_present, backup: backup_status__backup_present, valid: backup_status__backup_valid})
+        end
+        give back backup_status__items
+    end
+
+    to cli_backup(cli_backup__root)
+        set cli_backup__result to create_backups(cli_backup__root)
+        if cli_backup__result.ok is no then
+            give back {ok: no, output: "", changed: length(cli_backup__result.written) > 0, written: cli_backup__result.written, skipped: cli_backup__result.skipped, issues: cli_backup__result.issues, message: cli_backup__result.message}
+        end
+        set cli_backup__text to "Backed up " + to_text(length(cli_backup__result.written)) + " metadata files"
+        if length(cli_backup__result.written) > 0 then
+            set cli_backup__text to cli_backup__text + ": " + join(cli_backup__result.written, ", ")
+        end
+        if length(cli_backup__result.skipped) > 0 then
+            set cli_backup__text to cli_backup__text + ". Missing: " + join(cli_backup__result.skipped, ", ")
+        end
+        give back {ok: yes, output: cli_backup__text + ".", changed: length(cli_backup__result.written) > 0, written: cli_backup__result.written, skipped: cli_backup__result.skipped, issues: [], message: ""}
+    end
+
+    to cli_backups(cli_backups__root, cli_backups__options)
+        set cli_backups__items to backup_status(cli_backups__root)
+        if cli_backups__options.json is yes then
+            give back {ok: yes, output: json.stringify(cli_backups__items), changed: no, message: ""}
+        end
+        set cli_backups__lines to []
+        for each cli_backups__item in cli_backups__items
+            set cli_backups__state to "missing"
+            if cli_backups__item.backup is yes then
+                if cli_backups__item.valid is yes then
+                    set cli_backups__state to "valid"
+                else
+                    set cli_backups__state to "invalid"
+                end
+            end
+            set cli_backups__primary_state to "missing"
+            if cli_backups__item.primary is yes then
+                set cli_backups__primary_state to "present"
+            end
+            set cli_backups__lines to push(cli_backups__lines, cli_backups__item.kind + "  primary=" + cli_backups__primary_state + "  backup=" + cli_backups__state)
+        end
+        give back {ok: yes, output: join(cli_backups__lines, "\n"), changed: no, message: ""}
+    end
+
     to merge_kind_lists(merge_kind_lists__base, merge_kind_lists__extra)
         set merge_kind_lists__merged to merge_kind_lists__base
         for each merge_kind_lists__kind in merge_kind_lists__extra
@@ -2886,6 +2975,44 @@ module LazyGit
         end
         set create_branch__saved to ref_set(create_branch__repo, create_branch__ref, create_branch__head.id)
         give back {ok: create_branch__saved.ok, repo: create_branch__saved.repo, ref: create_branch__ref, message: create_branch__saved.message}
+    end
+
+    // Rename a branch without touching its commit pointer. The checked-out
+    // branch also updates HEAD so a session stays on the same history, and the
+    // operation is all-or-nothing: an existing target or missing source leaves
+    // refs and HEAD untouched before the caller persists anything.
+    to branch_rename(branch_rename__repo, branch_rename__old_name, branch_rename__new_name)
+        set branch_rename__old_checked to valid_branch_name(branch_rename__old_name)
+        if branch_rename__old_checked.ok is no then
+            give back {ok: no, repo: branch_rename__repo, ref: "", old_ref: "", moved_head: no, message: branch_rename__old_checked.message}
+        end
+        set branch_rename__new_checked to valid_branch_name(branch_rename__new_name)
+        if branch_rename__new_checked.ok is no then
+            give back {ok: no, repo: branch_rename__repo, ref: "", old_ref: "", moved_head: no, message: branch_rename__new_checked.message}
+        end
+        set branch_rename__old_clean to branch_rename__old_checked.name
+        set branch_rename__new_clean to branch_rename__new_checked.name
+        set branch_rename__old_ref to "refs/heads/" + branch_rename__old_clean
+        set branch_rename__new_ref to "refs/heads/" + branch_rename__new_clean
+        set branch_rename__found to ref_get(branch_rename__repo, branch_rename__old_ref)
+        if branch_rename__found.id is nothing then
+            give back {ok: no, repo: branch_rename__repo, ref: branch_rename__new_ref, old_ref: branch_rename__old_ref, moved_head: no, message: "Branch not found: " + branch_rename__old_clean}
+        end
+        if branch_rename__old_ref is branch_rename__new_ref then
+            give back {ok: yes, repo: branch_rename__repo, ref: branch_rename__new_ref, old_ref: branch_rename__old_ref, moved_head: no, message: ""}
+        end
+        set branch_rename__target to ref_get(branch_rename__repo, branch_rename__new_ref)
+        if branch_rename__target.id is not nothing then
+            give back {ok: no, repo: branch_rename__repo, ref: branch_rename__new_ref, old_ref: branch_rename__old_ref, moved_head: no, message: "Branch already exists: " + branch_rename__new_clean}
+        end
+        set branch_rename__was_head to head_ref(branch_rename__repo) is branch_rename__old_ref
+        set branch_rename__placed to ref_set(branch_rename__repo, branch_rename__new_ref, branch_rename__found.id)
+        set branch_rename__removed to ref_delete(branch_rename__placed.repo, branch_rename__old_ref)
+        set branch_rename__renamed to branch_rename__removed.repo
+        if branch_rename__was_head is yes then
+            set branch_rename__renamed to set_head(branch_rename__renamed, branch_rename__new_ref).repo
+        end
+        give back {ok: yes, repo: branch_rename__renamed, ref: branch_rename__new_ref, old_ref: branch_rename__old_ref, moved_head: branch_rename__was_head, message: ""}
     end
 
     to delete_branch(delete_branch__repo, delete_branch__name, delete_branch__force)
@@ -4389,6 +4516,61 @@ module LazyGit
         give back json.stringify({head: status_json__current.head, branch: status_json__current.branch, staged: status_json__current.staged, unstaged: status_json__current.unstaged, untracked: status_json__current.untracked, clean: status_json__current.clean})
     end
 
+    // Machine-readable status in the familiar two-column porcelain layout:
+    // X is the staged change, Y the work-tree change, and untracked paths use
+    // "??". A path can carry both columns (for example "MM") when the index
+    // and work tree differ in different ways.
+    to status_porcelain(status_porcelain__repo)
+        set status_porcelain__current to status(status_porcelain__repo)
+        set status_porcelain__paths to []
+        for each status_porcelain__item in status_porcelain__current.staged
+            if not (status_porcelain__item.path is in status_porcelain__paths) then
+                set status_porcelain__paths to push(status_porcelain__paths, status_porcelain__item.path)
+            end
+        end
+        for each status_porcelain__item in status_porcelain__current.unstaged
+            if not (status_porcelain__item.path is in status_porcelain__paths) then
+                set status_porcelain__paths to push(status_porcelain__paths, status_porcelain__item.path)
+            end
+        end
+        for each status_porcelain__path in status_porcelain__current.untracked
+            if not (status_porcelain__path is in status_porcelain__paths) then
+                set status_porcelain__paths to push(status_porcelain__paths, status_porcelain__path)
+            end
+        end
+        set status_porcelain__lines to []
+        for each status_porcelain__path in sort(status_porcelain__paths)
+            set status_porcelain__x to " "
+            set status_porcelain__y to " "
+            for each status_porcelain__item in status_porcelain__current.staged
+                if status_porcelain__item.path is status_porcelain__path then
+                    if status_porcelain__item.change is "added" then
+                        set status_porcelain__x to "A"
+                    else if status_porcelain__item.change is "deleted" then
+                        set status_porcelain__x to "D"
+                    else
+                        set status_porcelain__x to "M"
+                    end
+                end
+            end
+            for each status_porcelain__item in status_porcelain__current.unstaged
+                if status_porcelain__item.path is status_porcelain__path then
+                    if status_porcelain__item.change is "deleted" then
+                        set status_porcelain__y to "D"
+                    else
+                        set status_porcelain__y to "M"
+                    end
+                end
+            end
+            if status_porcelain__x is " " and status_porcelain__y is " " then
+                set status_porcelain__lines to push(status_porcelain__lines, "?? " + status_porcelain__path)
+            else
+                set status_porcelain__lines to push(status_porcelain__lines, status_porcelain__x + status_porcelain__y + " " + status_porcelain__path)
+            end
+        end
+        give back join(status_porcelain__lines, "\n")
+    end
+
     to graph_json_limited(graph_json_limited__repo, graph_json_limited__count)
         set graph_json_limited__graph to build_graph(graph_json_limited__repo)
         set graph_json_limited__nodes to []
@@ -4405,11 +4587,11 @@ module LazyGit
     // ---- CLI ----------------------------------------------------------------
 
     to usage()
-        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph [--oneline] [--max-count N]\n                                    Render the commit graph\n  cat-file | show TARGET           Print an object body (id, prefix, or ref)\n  rev-parse TARGET [--short]       Resolve a ref or object prefix to an id\n  diff [PATH]                      Show line diffs for PATH or changed paths\n  ls-files | index [PATH...]       List indexed paths\n  count-objects | stats            Count objects, refs and index entries\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch [--list|-l]               List branches\n  branch --show-current            Print the current branch\n  branch-delete NAME [--force]     Delete a branch\n  tags | tag [-l] [NAME [TARGET]]  List or create tags; -d NAME deletes\n  tag-delete NAME                  Delete a tag\n  show-ref | refs                  List all refs\n  rm [--cached] PATH...            Remove paths from the index and work tree\n  reset [PATH...]                  Reset paths or the whole index to HEAD\n  checkout NAME                    Move HEAD to a branch, tag or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  repair                           Drop corrupt or duplicate object records\n  recover                          Restore metadata from backups and repairs\n  gc [--dry-run]                   Remove unreachable objects\n  lock | unlock                    Inspect or remove the repository lock\n  lock-acquire | lock-refresh TOKEN | lock-release TOKEN\n                                    Acquire, refresh or release the lock\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit structured JSON where supported\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n  --short              Print short object ids\n  --oneline            One line per commit for log\n  --show-current       Print the checked out branch name\n  --cached             Keep the work tree file when running rm\n  --max-count N        Limit log and graph output to N commits\n  --dry-run, -n        Report changes without writing them\n  --repair             Repair the object database before continuing\n  --stale-lock-age N   Treat locks older than N seconds as stale\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-002.\n"
+        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status [--porcelain]             Show staged, unstaged and untracked paths\n  log | graph [--oneline] [--max-count N]\n                                    Render the commit graph\n  cat-file | show TARGET           Print an object body (id, prefix, or ref)\n  rev-parse TARGET [--short]       Resolve a ref or object prefix to an id\n  diff [PATH]                      Show line diffs for PATH or changed paths\n  ls-files | index [PATH...]       List indexed paths\n  count-objects | stats            Count objects, refs and index entries\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch [--list|-l]               List branches\n  branch --show-current            Print the current branch\n  branch --move OLD NEW            Rename a branch (NEW only renames the current one)\n  branch-delete NAME [--force]     Delete a branch\n  tags | tag [-l] [NAME [TARGET]]  List or create tags; -d NAME deletes\n  tag-delete NAME                  Delete a tag\n  show-ref | refs                  List all refs\n  rm [--cached] PATH...            Remove paths from the index and work tree\n  reset [PATH...]                  Reset paths or the whole index to HEAD\n  checkout NAME                    Move HEAD to a branch, tag or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  repair                           Drop corrupt or duplicate object records\n  recover                          Restore metadata from backups and repairs\n  backup                           Refresh .bak copies from valid metadata\n  backups                          Report primary and backup metadata state\n  gc [--dry-run]                   Remove unreachable objects\n  lock | unlock                    Inspect or remove the repository lock\n  lock-acquire | lock-refresh TOKEN | lock-release TOKEN\n                                    Acquire, refresh or release the lock\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit structured JSON where supported\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n  --short              Print short object ids\n  --oneline            One line per commit for log\n  --show-current       Print the checked out branch name\n  --move               Rename a branch when used with the branch command\n  --porcelain          Print status in machine-readable XY format\n  --cached             Keep the work tree file when running rm\n  --max-count N        Limit log and graph output to N commits\n  --dry-run, -n        Report changes without writing them\n  --repair             Repair the object database before continuing\n  --stale-lock-age N   Treat locks older than N seconds as stale\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-002.\n"
     end
 
     to default_options()
-        give back {command: "tui", has_command: no, repo: ".", once: no, json: no, help: no, version: no, amend: no, force: no, short: no, dry_run: no, repair: no, name_only: no, oneline: no, show_current: no, cached: no, delete: no, list: no, max_count: -1, message: "", author: DEFAULT_AUTHOR, base: "", todo_file: "", ref: "", stale_lock_age: 0, page_size: DEFAULT_PAGE_SIZE, positional: [], unknown: [], errors: []}
+        give back {command: "tui", has_command: no, repo: ".", once: no, json: no, help: no, version: no, amend: no, force: no, short: no, dry_run: no, repair: no, name_only: no, oneline: no, show_current: no, cached: no, delete: no, list: no, move: no, porcelain: no, max_count: -1, message: "", author: DEFAULT_AUTHOR, base: "", todo_file: "", ref: "", stale_lock_age: 0, page_size: DEFAULT_PAGE_SIZE, positional: [], unknown: [], errors: []}
     end
 
     to parse_value_option(parse_value_option__options, parse_value_option__name, parse_value_option__value)
@@ -4508,6 +4690,12 @@ module LazyGit
                 set parse_args__idx to parse_args__idx + 1
             else if parse_args__token is "--show-current" then
                 set parse_args__options.show_current to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--move" then
+                set parse_args__options.move to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--porcelain" then
+                set parse_args__options.porcelain to yes
                 set parse_args__idx to parse_args__idx + 1
             else if parse_args__token is "--cached" then
                 set parse_args__options.cached to yes
@@ -4846,7 +5034,7 @@ module LazyGit
         if cli_is_mutating__command is "rebase" or cli_is_mutating__command is "continue" or cli_is_mutating__command is "abort" then
             give back yes
         end
-        if cli_is_mutating__command is "repair" or cli_is_mutating__command is "recover" then
+        if cli_is_mutating__command is "repair" or cli_is_mutating__command is "recover" or cli_is_mutating__command is "backup" then
             give back yes
         end
         if cli_is_mutating__command is "gc" and cli_is_mutating__options.dry_run is no then
@@ -4947,6 +5135,16 @@ module LazyGit
             end
             give back run_cli__recovered
         end
+        if run_cli__options.command is "backup" then
+            set run_cli__backed_up to cli_backup(run_cli__options.repo)
+            if run_cli__options.json is yes then
+                give back {ok: run_cli__backed_up.ok, output: json.stringify({ok: run_cli__backed_up.ok, written: run_cli__backed_up.written, skipped: run_cli__backed_up.skipped, issues: run_cli__backed_up.issues, message: run_cli__backed_up.message}), changed: run_cli__backed_up.changed, message: run_cli__backed_up.message}
+            end
+            give back run_cli__backed_up
+        end
+        if run_cli__options.command is "backups" then
+            give back cli_backups(run_cli__options.repo, run_cli__options)
+        end
         if run_cli__options.repair is yes then
             set run_cli__loaded to load_repo_recovering(run_cli__options.repo)
         else
@@ -4960,6 +5158,9 @@ module LazyGit
         if run_cli__command is "status" then
             if run_cli__options.json is yes then
                 give back {ok: yes, output: status_json(run_cli__repo), changed: no, message: ""}
+            end
+            if run_cli__options.porcelain is yes then
+                give back {ok: yes, output: status_porcelain(run_cli__repo), changed: no, message: ""}
             end
             give back {ok: yes, output: format_status(run_cli__repo), changed: no, message: ""}
         end
@@ -5057,6 +5258,29 @@ module LazyGit
         if run_cli__command is "branch" then
             if run_cli__options.show_current is yes then
                 give back cli_branch_current(run_cli__repo, run_cli__options)
+            end
+            if run_cli__options.move is yes then
+                if length(run_cli__options.positional) is 0 or length(run_cli__options.positional) > 2 then
+                    give back {ok: no, output: "", changed: no, message: "branch --move needs NEW or OLD NEW"}
+                end
+                set run_cli__move_old to ""
+                set run_cli__move_new to run_cli__options.positional[0]
+                if length(run_cli__options.positional) is 2 then
+                    set run_cli__move_old to run_cli__options.positional[0]
+                    set run_cli__move_new to run_cli__options.positional[1]
+                else
+                    set run_cli__move_head to head_ref(run_cli__repo)
+                    if not starts_with(run_cli__move_head, "refs/heads/") then
+                        give back {ok: no, output: "", changed: no, message: "Cannot rename a detached HEAD; specify OLD NEW"}
+                    end
+                    set run_cli__move_old to text.slice(run_cli__move_head, 11, length(run_cli__move_head) - 11)
+                end
+                set run_cli__result to branch_rename(run_cli__repo, run_cli__move_old, run_cli__move_new)
+                if run_cli__result.ok is no then
+                    give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+                end
+                set run_cli__saved to save_repo(run_cli__result.repo)
+                give back {ok: run_cli__saved.ok, output: "Renamed branch " + run_cli__move_old + " to " + run_cli__move_new + ".", changed: yes, message: run_cli__saved.message}
             end
             if run_cli__options.list is yes then
                 if run_cli__options.json is yes then

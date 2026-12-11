@@ -17,6 +17,11 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 - Stage/unstage by path, stage everything, unstage to HEAD, and commit.
 - Amend the tip commit while preserving its parents.
 - Branch creation, checkout, deletion, HEAD protection, and `--force` detach.
+- Branch renaming through `branch --move`, updating HEAD when the checked-out
+  branch moves and rejecting missing sources, invalid names, and existing
+  targets without changing refs.
+- Machine-readable `status --porcelain` output with staged/work-tree columns
+  and `??` untracked paths.
 - Git-style branch-name validation, including rejected dotted components,
   `@`, `.lock` components, and control characters; deletion refuses branches
   whose tip is not reachable from HEAD unless `--force` is supplied, and merge
@@ -48,6 +53,9 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   successful save.
 - Recovery restores both corrupt and entirely missing metadata files from
   validated `.bak` snapshots, then verifies the result with `fsck`.
+- Manual `backup` refreshes `.bak` copies only from valid primaries, so a
+  corrupt live file can never overwrite a good snapshot, and `backups` reports
+  primary/backup presence and validation state.
 - Lightweight tags under `refs/tags/`, including list/create/delete, tag-name
   validation, prefix target resolution, tag checkout as a detached commit, and
   reachability retention during `gc`.
@@ -85,6 +93,9 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 - `tests/app-lazygit_slice3_completion_test.rbl` - referential preflight,
   duplicate-object load guards, token-safe lock operations, validated backup
   recovery, and JSON output for fsck/repair/recover/branch listing.
+- `tests/app-lazygit_slice3_persistence_test.rbl` - branch rename/HEAD
+  consistency, porcelain status columns, manual backup safety, and stale-lock
+  reclamation tests.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Run
@@ -156,6 +167,7 @@ line-oriented input. Press Enter after each key or command.
 | --- | --- |
 | `init [DIR]` | Create repository metadata. |
 | `status [--json]` | Show staged, unstaged, and untracked paths. |
+| `status --porcelain` | Print machine-readable XY status rows. |
 | `log` / `graph [--json]` | Render the commit graph. |
 | `stage PATH...` | Stage paths from the work tree. |
 | `unstage PATH...` | Reset paths back to HEAD. |
@@ -164,6 +176,7 @@ line-oriented input. Press Enter after each key or command.
 | `commit --amend -m MESSAGE` | Replace the tip commit and move HEAD. |
 | `branches` / `branch --list` | List branches. |
 | `branch NAME` | Create a branch at HEAD. |
+| `branch --move OLD NEW` / `branch --move NEW` | Rename a branch or the checked-out branch. |
 | `branch-delete NAME [--force]` | Delete a branch, protecting the checked-out one. |
 | `tags` / `tag [-l] [NAME [TARGET]]` | List tags or create a tag at HEAD/TARGET. |
 | `tag -d NAME` / `tag-delete NAME` | Delete a tag. |
@@ -184,6 +197,8 @@ line-oriented input. Press Enter after each key or command.
 | `log --oneline [--max-count N]` | Render one line per commit, optionally bounded. |
 | `repair [--json]` | Drop corrupt or duplicate object records into quarantine. |
 | `recover [--json]` | Restore metadata from backups and repair the object database. |
+| `backup [--json]` | Refresh `.bak` copies from valid primary metadata. |
+| `backups [--json]` | Report primary and backup presence and validity. |
 | `gc [--dry-run]` | Remove unreachable objects; `--dry-run` reports only. |
 | `lock` / `unlock` | Inspect or remove the repository lock. |
 | `lock-acquire` / `lock-refresh TOKEN` / `lock-release TOKEN` | Acquire, refresh, or token-release the lock. |
@@ -199,10 +214,11 @@ Global options include `--repo`/`-C`, `--repair` (repair before loading),
 The core module exports all functions. Common entry points include
 `init_repo`, `load_repo`, `save_repo`, `validate_repo_for_save`, `stage_file`,
 `stage_all`, `unstage_path`, `remove_path`, `commit_index`, `amend_index`,
-`build_graph`, `create_branch`, `delete_branch`, `list_tags`, `create_tag`,
-`delete_tag`, `checkout_ref`, `default_todo`, `execute_rebase`,
+`build_graph`, `create_branch`, `branch_rename`, `delete_branch`, `list_tags`,
+`create_tag`, `delete_tag`, `checkout_ref`, `default_todo`, `execute_rebase`,
 `rebase_continue`, `rebase_abort`, `fsck_repo`, `repair_root`,
-`restore_missing_backups`, `load_repo_recovering`, `gc_repo`, `acquire_lock`,
+`restore_missing_backups`, `load_repo_recovering`, `create_backups`,
+`backup_status`, `status_porcelain`, `gc_repo`, `acquire_lock`,
 `refresh_lock`, `release_lock_owned`, `release_lock`, `initial_state`,
 `apply_key`, `apply_line`, `render_screen`, `parse_args`, and `run_cli`.
 Helpers such as `first_parent_range`, `plan_rebase_from`, and `scroll_window`

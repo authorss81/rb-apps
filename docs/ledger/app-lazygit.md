@@ -43,3 +43,12 @@ Backup recovery only restores primaries that validate, leaving invalid copies
 untouched. `fsck`, `repair`, and `recover` emit JSON summaries, and `branch
 --list`/`-l` lists branches without requiring a name. Coverage lives in
 `tests/app-lazygit_slice3_completion_test.rbl`.
+
+Slice 3 persistence hardening added no new `[BLOCKED_BY_CORE]` items. Branch
+renames reuse the same ref and HEAD primitives as creation and checkout, so
+they preserve commit ids and remain transactional under the cooperative lock.
+Porcelain status is computed from the existing index/HEAD/work-tree maps.
+Manual `backup` only refreshes `.bak` copies from validated primaries, which
+means a corrupt live file cannot clobber a good snapshot; `backups` reports the
+resulting state without mutating anything. Coverage lives in
+`tests/app-lazygit_slice3_persistence_test.rbl`.
