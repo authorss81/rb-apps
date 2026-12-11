@@ -39,11 +39,22 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   descriptive error, normalizes missing rebase fields to an inactive state, and
   can repair or recover corrupt object databases from quarantined records and
   refreshed `.bak` snapshots.
-- Transactional metadata saves through temporary files and renames, with
-  rollback when a later write fails and `.bak` copies refreshed after every
-  successful save.
+- Transactional metadata saves through temporary files and renames, with a
+  preflight validation pass that refuses duplicate objects, invalid object ids,
+  malformed refs/index entries, and missing HEAD targets before touching disk;
+  rollback restores originals when a later write fails and `.bak` copies are
+  refreshed after every successful save.
+- Recovery restores both corrupt and entirely missing metadata files from
+  validated `.bak` snapshots, then verifies the result with `fsck`.
+- Lightweight tags under `refs/tags/`, including list/create/delete, tag-name
+  validation, prefix target resolution, tag checkout as a detached commit, and
+  reachability retention during `gc`.
+- Index/work-tree removal with `rm` and `--cached` plus `reset` for one path or
+  the whole index, all using the same path-containment checks as staging.
 - A cooperative repository lock records pid, token, and timestamp; stale or
-  dead-owner locks can be reclaimed, and `lock`/`unlock` expose the state.
+  dead-owner locks can be reclaimed, and `lock`/`unlock` plus the token-checked
+  `lock-acquire`, `lock-refresh`, and `lock-release` commands expose the full
+  lock lifecycle.
 - Object database maintenance with reachability-based `gc`, object inspection,
   revision resolution, path diffs, index listing, and object counts.
 - Line-oriented TUI panels for status, commits, branches, and rebase, with
@@ -66,6 +77,9 @@ are recorded in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
   maintenance CLI tests.
 - `tests/app-lazygit_slice2_edge_test.rbl` - dead-owner lock reclamation,
   HEAD/index backup recovery, merge-aware gc, and global CLI flag tests.
+- `tests/app-lazygit_slice3_hardening_test.rbl` - save preflight validation,
+  missing-file backup recovery, tags and tag reachability, rm/reset, bounded
+  log output, and explicit lock lifecycle tests.
 - `rb.toml` / `redblue.manifest` - project metadata.
 
 ## Run
@@ -81,6 +95,10 @@ rb run src/app-lazygit.rb log
 rb run src/app-lazygit.rb branches
 rb run src/app-lazygit.rb branch feature
 rb run src/app-lazygit.rb checkout feature
+rb run src/app-lazygit.rb tag v1
+rb run src/app-lazygit.rb tags
+rb run src/app-lazygit.rb rm --cached README.md
+rb run src/app-lazygit.rb reset README.md
 rb run src/app-lazygit.rb todo --base <commit>
 rb run src/app-lazygit.rb rebase --base <commit>
 rb run src/app-lazygit.rb fsck
@@ -142,7 +160,12 @@ line-oriented input. Press Enter after each key or command.
 | `branches` | List branches. |
 | `branch NAME` | Create a branch at HEAD. |
 | `branch-delete NAME [--force]` | Delete a branch, protecting the checked-out one. |
-| `checkout NAME` | Move HEAD to a branch or commit. |
+| `tags` / `tag [-l] [NAME [TARGET]]` | List tags or create a tag at HEAD/TARGET. |
+| `tag -d NAME` / `tag-delete NAME` | Delete a tag. |
+| `show-ref` / `refs` | List all refs. |
+| `rm [--cached] PATH...` | Remove paths from the index, and by default the work tree. |
+| `reset [PATH...]` | Reset paths or the whole index back to HEAD. |
+| `checkout NAME` | Move HEAD to a branch, tag, or commit. |
 | `todo [--base ID]` | Print a default rebase todo. |
 | `rebase --base ID [--todo FILE]` | Run an interactive rebase. |
 | `continue` / `abort` | Resume or abort a paused rebase. |
@@ -153,26 +176,29 @@ line-oriented input. Press Enter after each key or command.
 | `ls-files` / `index [PATH...]` | List indexed paths. |
 | `count-objects` / `stats` | Count objects, refs, and index entries. |
 | `branch --show-current` | Print the checked-out branch name. |
-| `log --oneline` | Render one line per commit. |
+| `log --oneline [--max-count N]` | Render one line per commit, optionally bounded. |
 | `repair` | Drop corrupt or duplicate object records into quarantine. |
 | `recover` | Restore metadata from backups and repair the object database. |
 | `gc [--dry-run]` | Remove unreachable objects; `--dry-run` reports only. |
 | `lock` / `unlock` | Inspect or remove the repository lock. |
+| `lock-acquire` / `lock-refresh TOKEN` / `lock-release TOKEN` | Acquire, refresh, or token-release the lock. |
 | `tui` | Start the terminal interface (default). |
 | `help` | Show usage. |
 
 Global options include `--repo`/`-C`, `--repair` (repair before loading),
 `--stale-lock-age N` (reclaim older locks), `--dry-run`/`-n`, `--short`,
-`--oneline`, and `--show-current`.
+`--oneline`, `--show-current`, `--cached`, and `--max-count N`.
 
 ## Module API
 
 The core module exports all functions. Common entry points include
-`init_repo`, `load_repo`, `save_repo`, `stage_file`, `stage_all`,
-`unstage_path`, `commit_index`, `amend_index`, `build_graph`, `create_branch`,
-`delete_branch`, `checkout_ref`, `default_todo`, `execute_rebase`,
+`init_repo`, `load_repo`, `save_repo`, `validate_repo_for_save`, `stage_file`,
+`stage_all`, `unstage_path`, `remove_path`, `commit_index`, `amend_index`,
+`build_graph`, `create_branch`, `delete_branch`, `list_tags`, `create_tag`,
+`delete_tag`, `checkout_ref`, `default_todo`, `execute_rebase`,
 `rebase_continue`, `rebase_abort`, `fsck_repo`, `repair_root`,
-`load_repo_recovering`, `gc_repo`, `acquire_lock`, `release_lock`,
-`initial_state`, `apply_key`, `apply_line`, `render_screen`, `parse_args`, and
-`run_cli`. Helpers such as `first_parent_range`, `plan_rebase_from`, and
-`scroll_window` are exported for deterministic testing and embedding.
+`restore_missing_backups`, `load_repo_recovering`, `gc_repo`, `acquire_lock`,
+`refresh_lock`, `release_lock_owned`, `release_lock`, `initial_state`,
+`apply_key`, `apply_line`, `render_screen`, `parse_args`, and `run_cli`.
+Helpers such as `first_parent_range`, `plan_rebase_from`, and `scroll_window`
+are exported for deterministic testing and embedding.

@@ -859,6 +859,10 @@ module LazyGit
             if resolve_ref__branch.id is not nothing then
                 give back {ok: yes, name: "refs/heads/" + resolve_ref__clean, id: resolve_ref__branch.id, message: ""}
             end
+            set resolve_ref__tag to ref_get(resolve_ref__repo, "refs/tags/" + resolve_ref__clean)
+            if resolve_ref__tag.id is not nothing then
+                give back {ok: yes, name: "refs/tags/" + resolve_ref__clean, id: resolve_ref__tag.id, message: ""}
+            end
         end
         if object_exists(resolve_ref__repo, resolve_ref__clean) then
             give back {ok: yes, name: resolve_ref__clean, id: resolve_ref__clean, message: ""}
@@ -1226,6 +1230,38 @@ module LazyGit
         give back {ok: yes, repo: unstage_all__repo, count: length(unstage_all__repo.index), message: ""}
     end
 
+    to remove_path(remove_path__repo, remove_path__path, remove_path__cached)
+        set remove_path__checked to safe_repo_path(remove_path__path)
+        if remove_path__checked.ok is no then
+            give back {ok: no, repo: remove_path__repo, path: "", deleted: no, message: remove_path__checked.message}
+        end
+        set remove_path__path to remove_path__checked.path
+        set remove_path__full to join_path(remove_path__repo.root, remove_path__path)
+        set remove_path__indexed to index_lookup(remove_path__repo, remove_path__path) is not nothing
+        set remove_path__in_head to no
+        for each remove_path__entry in head_entries(remove_path__repo)
+            if remove_path__entry.path is remove_path__path then
+                set remove_path__in_head to yes
+            end
+        end
+        set remove_path__present to files.exists(remove_path__full)
+        if remove_path__present is yes then
+            if is_directory(remove_path__full) then
+                give back {ok: no, repo: remove_path__repo, path: remove_path__path, deleted: no, message: "Path is a directory: " + remove_path__path}
+            end
+        end
+        if remove_path__indexed is no and remove_path__in_head is no and remove_path__present is no then
+            give back {ok: no, repo: remove_path__repo, path: remove_path__path, deleted: no, message: "Path not tracked: " + remove_path__path}
+        end
+        if remove_path__cached is no and remove_path__present is yes then
+            if remove_if_exists(remove_path__full) is no then
+                give back {ok: no, repo: remove_path__repo, path: remove_path__path, deleted: no, message: "Cannot delete work tree path: " + remove_path__path}
+            end
+        end
+        set remove_path__repo.index to remove_entry(remove_path__repo.index, remove_path__path)
+        give back {ok: yes, repo: remove_path__repo, path: remove_path__path, deleted: remove_path__cached is no and remove_path__present is yes, message: ""}
+    end
+
     to read_index(read_index__repo)
         give back {ok: yes, entries: sort(read_index__repo.index, "path"), message: ""}
     end
@@ -1508,7 +1544,65 @@ module LazyGit
         give back nothing
     end
 
+    // Validate the in-memory repository before any metadata file is touched.
+    // This turns a programming error or partial recovery state into a safe
+    // no-op instead of persisting corrupt records that require a later repair.
+    to validate_repo_for_save(validate_repo_for_save__repo)
+        set validate_repo_for_save__issues to []
+        if not is_record(validate_repo_for_save__repo) then
+            give back {ok: no, issues: ["Repository must be an object."], message: "Repository must be an object."}
+        end
+        if not is_record(validate_repo_for_save__repo.paths) then
+            set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Repository has no paths.")
+        end
+        if not is_list(validate_repo_for_save__repo.objects) then
+            set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Repository objects must be a list.")
+        else
+            set validate_repo_for_save__seen to []
+            for each validate_repo_for_save__item in validate_repo_for_save__repo.objects
+                if not is_record(validate_repo_for_save__item) then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Object entry must be an object.")
+                else if not is_text(validate_repo_for_save__item.id) or trim(validate_repo_for_save__item.id) is "" then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Object entry has no id.")
+                else if validate_repo_for_save__item.id is in validate_repo_for_save__seen then
+                    set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Duplicate object id: " + short_id(validate_repo_for_save__item.id))
+                else
+                    set validate_repo_for_save__seen to push(validate_repo_for_save__seen, validate_repo_for_save__item.id)
+                    set validate_repo_for_save__checked to object_valid(validate_repo_for_save__item.obj)
+                    if validate_repo_for_save__checked.ok is no then
+                        set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Invalid object " + short_id(validate_repo_for_save__item.id) + ": " + validate_repo_for_save__checked.message)
+                    else if object_id(validate_repo_for_save__item.obj) is not validate_repo_for_save__item.id then
+                        set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Object id mismatch: " + short_id(validate_repo_for_save__item.id))
+                    end
+                end
+            end
+        end
+        set validate_repo_for_save__refs to validate_refs(validate_repo_for_save__repo.refs)
+        if validate_repo_for_save__refs.ok is no then
+            set validate_repo_for_save__issues to push(validate_repo_for_save__issues, validate_repo_for_save__refs.message)
+        end
+        if is_blank_text(head_ref(validate_repo_for_save__repo)) then
+            set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "HEAD target must be non-empty text.")
+        end
+        set validate_repo_for_save__index to validate_index(validate_repo_for_save__repo.index)
+        if validate_repo_for_save__index.ok is no then
+            set validate_repo_for_save__issues to push(validate_repo_for_save__issues, validate_repo_for_save__index.message)
+        end
+        if not is_record(validate_repo_for_save__repo.rebase) then
+            set validate_repo_for_save__issues to push(validate_repo_for_save__issues, "Rebase state must be an object.")
+        end
+        set validate_repo_for_save__message to ""
+        if length(validate_repo_for_save__issues) > 0 then
+            set validate_repo_for_save__message to validate_repo_for_save__issues[0]
+        end
+        give back {ok: length(validate_repo_for_save__issues) is 0, issues: validate_repo_for_save__issues, message: validate_repo_for_save__message}
+    end
+
     to save_repo(save_repo__repo)
+        set save_repo__checked to validate_repo_for_save(save_repo__repo)
+        if save_repo__checked.ok is no then
+            give back {ok: no, message: "Refusing to save invalid repository metadata: " + save_repo__checked.message}
+        end
         set save_repo__paths to save_repo__repo.paths
         set save_repo__targets to metadata_targets(save_repo__paths)
         set save_repo__contents to map_put([], save_repo__paths.objects_path, serialize_objects(save_repo__repo))
@@ -1581,6 +1675,30 @@ module LazyGit
             end
         end
         give back {ok: yes, message: ""}
+    end
+
+    // Recover metadata files that disappeared entirely, provided a valid
+    // rollback copy still exists. Missing primaries are treated like corrupt
+    // primaries so a partially deleted repository can be brought back without
+    // requiring the caller to restore files by hand.
+    to restore_missing_backups(restore_missing_backups__root)
+        set restore_missing_backups__paths to store_paths(restore_missing_backups__root)
+        set restore_missing_backups__restored to []
+        for each restore_missing_backups__target in metadata_targets(restore_missing_backups__paths)
+            set restore_missing_backups__primary to read_existing_text(restore_missing_backups__target.path)
+            if restore_missing_backups__primary.ok is yes and restore_missing_backups__primary.exists is no then
+                set restore_missing_backups__backup to read_existing_text(restore_missing_backups__target.path + BACKUP_SUFFIX)
+                if restore_missing_backups__backup.ok is yes and restore_missing_backups__backup.exists is yes then
+                    if metadata_valid(restore_missing_backups__target.kind, restore_missing_backups__backup.text) is yes then
+                        set restore_missing_backups__written to atomic_write_text(restore_missing_backups__target.path, restore_missing_backups__backup.text)
+                        if restore_missing_backups__written.ok is yes then
+                            set restore_missing_backups__restored to push(restore_missing_backups__restored, restore_missing_backups__target.kind)
+                        end
+                    end
+                end
+            end
+        end
+        give back restore_missing_backups__restored
     end
 
     to restore_invalid_backups(restore_invalid_backups__root, restore_invalid_backups__include_objects)
@@ -2204,16 +2322,21 @@ module LazyGit
     end
 
     to load_repo_recovering(load_repo_recovering__root)
+        set load_repo_recovering__missing to restore_missing_backups(load_repo_recovering__root)
         set load_repo_recovering__first to load_repo(load_repo_recovering__root)
         set load_repo_recovering__first_message to load_repo_recovering__first.message
         if load_repo_recovering__first.ok is yes then
             set load_repo_recovering__first_checked to fsck_repo(load_repo_recovering__first.repo)
             if load_repo_recovering__first_checked.ok is yes then
+                if length(load_repo_recovering__missing) > 0 then
+                    give back {ok: yes, repo: load_repo_recovering__first.repo, recovered: yes, repaired: no, restored: load_repo_recovering__missing, message: ""}
+                end
                 give back {ok: yes, repo: load_repo_recovering__first.repo, recovered: no, repaired: no, restored: [], message: ""}
             end
             set load_repo_recovering__first_message to load_repo_recovering__first_checked.message
         end
         set load_repo_recovering__restored to restore_invalid_backups(load_repo_recovering__root, no)
+        set load_repo_recovering__restored to merge_kind_lists(load_repo_recovering__missing, load_repo_recovering__restored)
         set load_repo_recovering__repaired to {ok: yes, repaired: no, before: 0, after: 0, dropped: 0, message: ""}
         set load_repo_recovering__paths to store_paths(load_repo_recovering__root)
         set load_repo_recovering__objects to read_existing_text(load_repo_recovering__paths.objects_path)
@@ -2564,6 +2687,25 @@ module LazyGit
         give back join(graph_text__rendered.lines, "\n")
     end
 
+    to take_first(take_first__items, take_first__count)
+        if take_first__count < 0 or length(take_first__items) <= take_first__count then
+            give back take_first__items
+        end
+        set take_first__out to []
+        set take_first__idx to 0
+        while take_first__idx < take_first__count
+            set take_first__out to push(take_first__out, take_first__items[take_first__idx])
+            set take_first__idx to take_first__idx + 1
+        end
+        give back take_first__out
+    end
+
+    to graph_text_limited(graph_text_limited__repo, graph_text_limited__count)
+        set graph_text_limited__rendered to graph_lines(graph_text_limited__repo)
+        set graph_text_limited__lines to take_first(graph_text_limited__rendered.lines, graph_text_limited__count)
+        give back join(graph_text_limited__lines, "\n")
+    end
+
 
     to valid_branch_name(valid_branch_name__value)
         if not is_text(valid_branch_name__value) then
@@ -2682,6 +2824,79 @@ module LazyGit
         give back {ok: yes, repo: delete_branch__removed.repo, ref: delete_branch__ref, deleted: yes, message: ""}
     end
 
+    to list_tags(list_tags__repo)
+        set list_tags__tags to []
+        for each list_tags__ref in list_tags__repo.refs
+            if starts_with(list_tags__ref.name, "refs/tags/") then
+                set list_tags__name to text.slice(list_tags__ref.name, length("refs/tags/"), length(list_tags__ref.name) - length("refs/tags/"))
+                set list_tags__tags to push(list_tags__tags, {name: list_tags__name, ref: list_tags__ref.name, id: list_tags__ref.id, short: short_id(list_tags__ref.id)})
+            end
+        end
+        give back sort(list_tags__tags, "name")
+    end
+
+    to create_tag(create_tag__repo, create_tag__name, create_tag__target)
+        set create_tag__checked to valid_branch_name(create_tag__name)
+        if create_tag__checked.ok is no then
+            give back {ok: no, repo: create_tag__repo, ref: "", id: "", message: create_tag__checked.message}
+        end
+        set create_tag__clean to create_tag__checked.name
+        set create_tag__ref to "refs/tags/" + create_tag__clean
+        set create_tag__existing to ref_get(create_tag__repo, create_tag__ref)
+        if create_tag__existing.id is not nothing then
+            give back {ok: no, repo: create_tag__repo, ref: create_tag__ref, id: "", message: "Tag already exists: " + create_tag__clean}
+        end
+        set create_tag__target_id to ""
+        if is_blank_text(create_tag__target) then
+            set create_tag__head to head_commit(create_tag__repo)
+            if create_tag__head.id is nothing then
+                give back {ok: no, repo: create_tag__repo, ref: "", id: "", message: "Cannot create a tag before the first commit."}
+            end
+            set create_tag__target_id to create_tag__head.id
+        else
+            set create_tag__resolved to resolve_ref(create_tag__repo, create_tag__target)
+            if create_tag__resolved.ok is no then
+                set create_tag__matches to []
+                for each create_tag__item in create_tag__repo.objects
+                    if create_tag__item.obj.type is OBJ_COMMIT then
+                        if starts_with(create_tag__item.id, trim(create_tag__target)) then
+                            set create_tag__matches to push(create_tag__matches, create_tag__item.id)
+                        end
+                    end
+                end
+                if length(create_tag__matches) is 0 then
+                    give back {ok: no, repo: create_tag__repo, ref: "", id: "", message: create_tag__resolved.message}
+                end
+                if length(create_tag__matches) > 1 then
+                    give back {ok: no, repo: create_tag__repo, ref: "", id: "", message: "Ambiguous commit prefix: " + trim(create_tag__target)}
+                end
+                set create_tag__target_id to create_tag__matches[0]
+            else
+                set create_tag__target_id to create_tag__resolved.id
+            end
+        end
+        if not object_is_type(create_tag__repo, create_tag__target_id, OBJ_COMMIT) then
+            give back {ok: no, repo: create_tag__repo, ref: "", id: "", message: "Tag target is not a commit: " + short_id(create_tag__target_id)}
+        end
+        set create_tag__saved to ref_set(create_tag__repo, create_tag__ref, create_tag__target_id)
+        give back {ok: create_tag__saved.ok, repo: create_tag__saved.repo, ref: create_tag__ref, id: create_tag__target_id, message: create_tag__saved.message}
+    end
+
+    to delete_tag(delete_tag__repo, delete_tag__name)
+        set delete_tag__checked to valid_branch_name(delete_tag__name)
+        if delete_tag__checked.ok is no then
+            give back {ok: no, repo: delete_tag__repo, ref: "", deleted: no, message: delete_tag__checked.message}
+        end
+        set delete_tag__clean to delete_tag__checked.name
+        set delete_tag__ref to "refs/tags/" + delete_tag__clean
+        set delete_tag__found to ref_get(delete_tag__repo, delete_tag__ref)
+        if delete_tag__found.id is nothing then
+            give back {ok: no, repo: delete_tag__repo, ref: delete_tag__ref, deleted: no, message: "Tag not found: " + delete_tag__clean}
+        end
+        set delete_tag__removed to ref_delete(delete_tag__repo, delete_tag__ref)
+        give back {ok: yes, repo: delete_tag__removed.repo, ref: delete_tag__ref, deleted: yes, message: ""}
+    end
+
     to resolve_prefix(resolve_prefix__repo, resolve_prefix__prefix)
         if is_blank_text(resolve_prefix__prefix) then
             give back {ok: no, id: nothing, matches: [], message: "Commit prefix must be non-empty text."}
@@ -2723,7 +2938,13 @@ module LazyGit
             give back {ok: no, repo: checkout_ref__repo, head: "", message: "Checkout target is not a commit: " + short_id(checkout_ref__target_id)}
         end
         set checkout_ref__target to checkout_ref__target_id
-        if starts_with(checkout_ref__resolved.name, "refs/") then
+        if starts_with(checkout_ref__resolved.name, "refs/heads/") then
+            set checkout_ref__target to checkout_ref__resolved.name
+        else if starts_with(checkout_ref__resolved.name, "refs/tags/") then
+            // Check out a tag as a detached commit. Moving HEAD onto the tag ref
+            // itself would make the next commit silently move the tag.
+            set checkout_ref__target to checkout_ref__target_id
+        else if starts_with(checkout_ref__resolved.name, "refs/") then
             set checkout_ref__target to checkout_ref__resolved.name
         else if checkout_ref__via_prefix is no then
             set checkout_ref__candidate to ref_get(checkout_ref__repo, "refs/heads/" + trim(checkout_ref__name))
@@ -4048,28 +4269,53 @@ module LazyGit
         give back join(format_branches__lines, "\n")
     end
 
+    to format_tags(format_tags__repo)
+        set format_tags__tags to list_tags(format_tags__repo)
+        set format_tags__lines to []
+        for each format_tags__tag in format_tags__tags
+            set format_tags__lines to push(format_tags__lines, format_tags__tag.name + "  " + format_tags__tag.short)
+        end
+        if length(format_tags__lines) is 0 then
+            set format_tags__lines to push(format_tags__lines, "(no tags)")
+        end
+        give back join(format_tags__lines, "\n")
+    end
+
+    to format_refs(format_refs__repo)
+        set format_refs__refs to sort(format_refs__repo.refs, "name")
+        set format_refs__lines to []
+        for each format_refs__ref in format_refs__refs
+            set format_refs__lines to push(format_refs__lines, format_refs__ref.id + " " + format_refs__ref.name)
+        end
+        give back join(format_refs__lines, "\n")
+    end
+
     to status_json(status_json__repo)
         set status_json__current to status(status_json__repo)
         give back json.stringify({head: status_json__current.head, branch: status_json__current.branch, staged: status_json__current.staged, unstaged: status_json__current.unstaged, untracked: status_json__current.untracked, clean: status_json__current.clean})
     end
 
-    to graph_json(graph_json__repo)
-        set graph_json__graph to build_graph(graph_json__repo)
-        set graph_json__nodes to []
-        for each graph_json__node in graph_json__graph.nodes
-            set graph_json__nodes to push(graph_json__nodes, {id: graph_json__node.id, short: graph_json__node.short, subject: graph_json__node.subject, parents: graph_json__node.parents, branches: graph_json__node.branches, head: graph_json__node.head})
+    to graph_json_limited(graph_json_limited__repo, graph_json_limited__count)
+        set graph_json_limited__graph to build_graph(graph_json_limited__repo)
+        set graph_json_limited__nodes to []
+        for each graph_json_limited__node in take_first(graph_json_limited__graph.nodes, graph_json_limited__count)
+            set graph_json_limited__nodes to push(graph_json_limited__nodes, {id: graph_json_limited__node.id, short: graph_json_limited__node.short, subject: graph_json_limited__node.subject, parents: graph_json_limited__node.parents, branches: graph_json_limited__node.branches, head: graph_json_limited__node.head})
         end
-        give back json.stringify({nodes: graph_json__nodes, summary: graph_json__graph.summary, missing: graph_json__graph.missing})
+        give back json.stringify({nodes: graph_json_limited__nodes, summary: graph_json_limited__graph.summary, missing: graph_json_limited__graph.missing})
+    end
+
+    to graph_json(graph_json__repo)
+        give back graph_json_limited(graph_json__repo, -1)
     end
 
     // ---- CLI ----------------------------------------------------------------
 
     to usage()
-        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph [--oneline]          Render the commit graph\n  cat-file | show TARGET           Print an object body (id, prefix, or ref)\n  rev-parse TARGET [--short]       Resolve a ref or object prefix to an id\n  diff [PATH]                      Show line diffs for PATH or changed paths\n  ls-files | index [PATH...]       List indexed paths\n  count-objects | stats            Count objects, refs and index entries\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch --show-current            Print the current branch\n  branch-delete NAME [--force]     Delete a branch\n  checkout NAME                    Move HEAD to a branch or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  repair                           Drop corrupt or duplicate object records\n  recover                          Restore metadata from backups and repairs\n  gc [--dry-run]                   Remove unreachable objects\n  lock | unlock                    Inspect or remove the repository lock\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit structured JSON where supported\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n  --short              Print short object ids\n  --oneline            One line per commit for log\n  --show-current       Print the checked out branch name\n  --dry-run, -n        Report changes without writing them\n  --repair             Repair the object database before continuing\n  --stale-lock-age N   Treat locks older than N seconds as stale\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-002.\n"
+        give back "app-lazygit - terminal Git TUI with staging, commit graph and interactive rebase\n\nUsage:\n  rb run src/app-lazygit.rb [--repo DIR] <command> [options]\n\nCommands:\n  init [DIR]                       Create repository metadata\n  status                           Show staged, unstaged and untracked paths\n  log | graph [--oneline] [--max-count N]\n                                    Render the commit graph\n  cat-file | show TARGET           Print an object body (id, prefix, or ref)\n  rev-parse TARGET [--short]       Resolve a ref or object prefix to an id\n  diff [PATH]                      Show line diffs for PATH or changed paths\n  ls-files | index [PATH...]       List indexed paths\n  count-objects | stats            Count objects, refs and index entries\n  stage PATH...                    Stage paths from the work tree\n  unstage PATH...                  Reset paths back to HEAD\n  stage-all                        Stage the whole work tree\n  unstage-all                      Reset the index to HEAD\n  commit -m MESSAGE [--author WHO] Commit the staged snapshot\n  branches                         List branches\n  branch NAME                      Create a branch at HEAD\n  branch --show-current            Print the current branch\n  branch-delete NAME [--force]     Delete a branch\n  tags | tag [-l] [NAME [TARGET]]  List or create tags; -d NAME deletes\n  tag-delete NAME                  Delete a tag\n  show-ref | refs                  List all refs\n  rm [--cached] PATH...            Remove paths from the index and work tree\n  reset [PATH...]                  Reset paths or the whole index to HEAD\n  checkout NAME                    Move HEAD to a branch, tag or commit\n  fsck                             Verify object, ref, index and rebase integrity\n  repair                           Drop corrupt or duplicate object records\n  recover                          Restore metadata from backups and repairs\n  gc [--dry-run]                   Remove unreachable objects\n  lock | unlock                    Inspect or remove the repository lock\n  lock-acquire | lock-refresh TOKEN | lock-release TOKEN\n                                    Acquire, refresh or release the lock\n  todo [--base ID]                 Print a default rebase todo\n  rebase --base ID [--todo FILE]   Run an interactive rebase\n  continue | abort                 Continue or abort a paused rebase\n  tui                              Start the terminal interface (default)\n  help                             Show this help\n\nOptions:\n  --repo DIR, -C DIR   Repository root (default '.')\n  --once               Render one TUI frame and exit\n  --json               Emit structured JSON where supported\n  --page-size N        Visible rows in the TUI\n  --message MSG, -m    Commit message\n  --author WHO         Commit author, e.g. 'Ada <ada@example.test>'\n  --base ID            Rebase base commit\n  --todo FILE          Rebase todo file\n  --amend              Amend the tip commit instead of creating a new one\n  --force, -f          Allow deleting the checked out branch\n  --short              Print short object ids\n  --oneline            One line per commit for log\n  --show-current       Print the checked out branch name\n  --cached             Keep the work tree file when running rm\n  --max-count N        Limit log and graph output to N commits\n  --dry-run, -n        Report changes without writing them\n  --repair             Repair the object database before continuing\n  --stale-lock-age N   Treat locks older than N seconds as stale\n\nRedblue has line-oriented input, so every TUI key is followed by Enter. That\nlimitation is recorded in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md as LAZYGIT-002.\n"
     end
 
     to default_options()
-        give back {command: "tui", has_command: no, repo: ".", once: no, json: no, help: no, version: no, amend: no, force: no, short: no, dry_run: no, repair: no, name_only: no, oneline: no, show_current: no, message: "", author: DEFAULT_AUTHOR, base: "", todo_file: "", ref: "", stale_lock_age: 0, page_size: DEFAULT_PAGE_SIZE, positional: [], unknown: [], errors: []}
+        give back {command: "tui", has_command: no, repo: ".", once: no, json: no, help: no, version: no, amend: no, force: no, short: no, dry_run: no, repair: no, name_only: no, oneline: no, show_current: no, cached: no, delete: no, list: no, max_count: -1, message: "", author: DEFAULT_AUTHOR, base: "", todo_file: "", ref: "", stale_lock_age: 0, page_size: DEFAULT_PAGE_SIZE, positional: [], unknown: [], errors: []}
     end
 
     to parse_value_option(parse_value_option__options, parse_value_option__name, parse_value_option__value)
@@ -4108,6 +4354,19 @@ module LazyGit
                 set parse_value_option__options.errors to push(parse_value_option__options.errors, "invalid value for --stale-lock-age: " + parse_value_option__value)
             else
                 set parse_value_option__options.stale_lock_age to floor(parse_value_option__parsed)
+            end
+        else if parse_value_option__name is "max-count" then
+            set parse_value_option__parsed to 0
+            set parse_value_option__parsed_ok to yes
+            try
+                set parse_value_option__parsed to to_number(parse_value_option__value)
+            catch error
+                set parse_value_option__parsed_ok to no
+            end
+            if parse_value_option__parsed_ok is no or parse_value_option__parsed < 0 or floor(parse_value_option__parsed) is not parse_value_option__parsed then
+                set parse_value_option__options.errors to push(parse_value_option__options.errors, "invalid value for --max-count: " + parse_value_option__value)
+            else
+                set parse_value_option__options.max_count to floor(parse_value_option__parsed)
             end
         else
             set parse_value_option__options.unknown to push(parse_value_option__options.unknown, "--" + parse_value_option__name)
@@ -4156,7 +4415,16 @@ module LazyGit
             else if parse_args__token is "--show-current" then
                 set parse_args__options.show_current to yes
                 set parse_args__idx to parse_args__idx + 1
-            else if parse_args__token is "--repo" or parse_args__token is "-C" or parse_args__token is "--message" or parse_args__token is "-m" or parse_args__token is "--author" or parse_args__token is "--base" or parse_args__token is "--todo" or parse_args__token is "--ref" or parse_args__token is "--page-size" or parse_args__token is "--stale-lock-age" then
+            else if parse_args__token is "--cached" then
+                set parse_args__options.cached to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--delete" or parse_args__token is "-d" then
+                set parse_args__options.delete to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--list" or parse_args__token is "-l" then
+                set parse_args__options.list to yes
+                set parse_args__idx to parse_args__idx + 1
+            else if parse_args__token is "--repo" or parse_args__token is "-C" or parse_args__token is "--message" or parse_args__token is "-m" or parse_args__token is "--author" or parse_args__token is "--base" or parse_args__token is "--todo" or parse_args__token is "--ref" or parse_args__token is "--page-size" or parse_args__token is "--stale-lock-age" or parse_args__token is "--max-count" then
                 if parse_args__idx + 1 >= length(parse_args__arguments) then
                     set parse_args__options.errors to push(parse_args__options.errors, parse_args__token + " needs a value")
                     set parse_args__idx to parse_args__idx + 1
@@ -4454,13 +4722,17 @@ module LazyGit
         give back {ok: yes, output: cli_branch_current__branch, changed: no, message: ""}
     end
 
-    to cli_log_oneline(cli_log_oneline__repo)
-        set cli_log_oneline__graph to build_graph(cli_log_oneline__repo)
-        set cli_log_oneline__lines to []
-        for each cli_log_oneline__node in cli_log_oneline__graph.nodes
-            set cli_log_oneline__lines to push(cli_log_oneline__lines, cli_log_oneline__node.short + " " + cli_log_oneline__node.subject)
+    to cli_log_oneline_limited(cli_log_oneline_limited__repo, cli_log_oneline_limited__count)
+        set cli_log_oneline_limited__graph to build_graph(cli_log_oneline_limited__repo)
+        set cli_log_oneline_limited__lines to []
+        for each cli_log_oneline_limited__node in take_first(cli_log_oneline_limited__graph.nodes, cli_log_oneline_limited__count)
+            set cli_log_oneline_limited__lines to push(cli_log_oneline_limited__lines, cli_log_oneline_limited__node.short + " " + cli_log_oneline_limited__node.subject)
         end
-        give back join(cli_log_oneline__lines, "\n")
+        give back join(cli_log_oneline_limited__lines, "\n")
+    end
+
+    to cli_log_oneline(cli_log_oneline__repo)
+        give back cli_log_oneline_limited(cli_log_oneline__repo, -1)
     end
 
     to cli_is_mutating(cli_is_mutating__options)
@@ -4469,6 +4741,12 @@ module LazyGit
             give back yes
         end
         if cli_is_mutating__command is "commit" or cli_is_mutating__command is "branch" or cli_is_mutating__command is "branch-delete" or cli_is_mutating__command is "checkout" then
+            give back yes
+        end
+        if cli_is_mutating__command is "rm" or cli_is_mutating__command is "reset" or cli_is_mutating__command is "tag-delete" then
+            give back yes
+        end
+        if cli_is_mutating__command is "tag" and length(cli_is_mutating__options.positional) > 0 then
             give back yes
         end
         if cli_is_mutating__command is "rebase" or cli_is_mutating__command is "continue" or cli_is_mutating__command is "abort" then
@@ -4530,6 +4808,37 @@ module LazyGit
             end
             give back {ok: yes, output: "No lock present.", changed: no, message: ""}
         end
+        if run_cli__options.command is "lock-acquire" then
+            set run_cli__lock_view to {root: run_cli__options.repo, paths: store_paths(run_cli__options.repo)}
+            set run_cli__acquired to acquire_lock_aged(run_cli__lock_view, run_cli__options.stale_lock_age)
+            if run_cli__acquired.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__acquired.message}
+            end
+            if run_cli__options.json is yes then
+                give back {ok: yes, output: json.stringify({token: run_cli__acquired.token, pid: current_pid("/proc"), status: run_cli__acquired.status}), changed: yes, message: ""}
+            end
+            give back {ok: yes, output: run_cli__acquired.token, changed: yes, message: ""}
+        end
+        if run_cli__options.command is "lock-refresh" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "lock-refresh needs a token"}
+            end
+            set run_cli__lock_view to {root: run_cli__options.repo, paths: store_paths(run_cli__options.repo)}
+            if refresh_lock(run_cli__lock_view, run_cli__options.positional[0]) is no then
+                give back {ok: no, output: "", changed: no, message: "Lock token does not match the current owner."}
+            end
+            give back {ok: yes, output: "Refreshed repository lock.", changed: yes, message: ""}
+        end
+        if run_cli__options.command is "lock-release" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "lock-release needs a token"}
+            end
+            set run_cli__lock_view to {root: run_cli__options.repo, paths: store_paths(run_cli__options.repo)}
+            if release_lock_owned(run_cli__lock_view, run_cli__options.positional[0]) is no then
+                give back {ok: no, output: "", changed: no, message: "Lock token does not match the current owner."}
+            end
+            give back {ok: yes, output: "Released repository lock.", changed: yes, message: ""}
+        end
         if run_cli__options.command is "repair" then
             give back cli_repair(run_cli__options.repo)
         end
@@ -4554,10 +4863,13 @@ module LazyGit
         end
         if run_cli__command is "log" or run_cli__command is "graph" then
             if run_cli__options.json is yes then
-                give back {ok: yes, output: graph_json(run_cli__repo), changed: no, message: ""}
+                give back {ok: yes, output: graph_json_limited(run_cli__repo, run_cli__options.max_count), changed: no, message: ""}
             end
             if run_cli__options.oneline is yes then
-                give back {ok: yes, output: cli_log_oneline(run_cli__repo), changed: no, message: ""}
+                give back {ok: yes, output: cli_log_oneline_limited(run_cli__repo, run_cli__options.max_count), changed: no, message: ""}
+            end
+            if run_cli__options.max_count >= 0 then
+                give back {ok: yes, output: graph_text_limited(run_cli__repo, run_cli__options.max_count), changed: no, message: ""}
             end
             give back {ok: yes, output: graph_text(run_cli__repo), changed: no, message: ""}
         end
@@ -4664,6 +4976,81 @@ module LazyGit
             end
             set run_cli__saved to save_repo(run_cli__result.repo)
             give back {ok: run_cli__saved.ok, output: "Deleted branch " + run_cli__options.positional[0] + ".", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "tags" or run_cli__command is "tag" then
+            if run_cli__command is "tags" or length(run_cli__options.positional) is 0 or run_cli__options.list is yes then
+                if run_cli__options.json is yes then
+                    give back {ok: yes, output: json.stringify(list_tags(run_cli__repo)), changed: no, message: ""}
+                end
+                give back {ok: yes, output: format_tags(run_cli__repo), changed: no, message: ""}
+            end
+            if run_cli__options.delete is yes then
+                set run_cli__result to delete_tag(run_cli__repo, run_cli__options.positional[0])
+                if run_cli__result.ok is no then
+                    give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+                end
+                set run_cli__saved to save_repo(run_cli__result.repo)
+                give back {ok: run_cli__saved.ok, output: "Deleted tag " + run_cli__options.positional[0] + ".", changed: yes, message: run_cli__saved.message}
+            end
+            set run_cli__tag_target to ""
+            if length(run_cli__options.positional) > 1 then
+                set run_cli__tag_target to run_cli__options.positional[1]
+            end
+            set run_cli__result to create_tag(run_cli__repo, run_cli__options.positional[0], run_cli__tag_target)
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "Created tag " + run_cli__options.positional[0] + " at " + short_id(run_cli__result.id) + ".", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "tag-delete" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "tag-delete needs a name"}
+            end
+            set run_cli__result to delete_tag(run_cli__repo, run_cli__options.positional[0])
+            if run_cli__result.ok is no then
+                give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+            end
+            set run_cli__saved to save_repo(run_cli__result.repo)
+            give back {ok: run_cli__saved.ok, output: "Deleted tag " + run_cli__options.positional[0] + ".", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "show-ref" or run_cli__command is "refs" then
+            if run_cli__options.json is yes then
+                give back {ok: yes, output: json.stringify({refs: sort(run_cli__repo.refs, "name"), head: run_cli__repo.head}), changed: no, message: ""}
+            end
+            give back {ok: yes, output: format_refs(run_cli__repo), changed: no, message: ""}
+        end
+        if run_cli__command is "rm" then
+            if length(run_cli__options.positional) is 0 then
+                give back {ok: no, output: "", changed: no, message: "rm needs at least one path"}
+            end
+            set run_cli__removed to 0
+            for each run_cli__path in run_cli__options.positional
+                set run_cli__result to remove_path(run_cli__repo, run_cli__path, run_cli__options.cached)
+                if run_cli__result.ok is no then
+                    give back {ok: no, output: "", changed: run_cli__removed > 0, message: run_cli__result.message}
+                end
+                set run_cli__repo to run_cli__result.repo
+                set run_cli__removed to run_cli__removed + 1
+            end
+            set run_cli__saved to save_repo(run_cli__repo)
+            give back {ok: run_cli__saved.ok, output: "Removed " + to_text(run_cli__removed) + " paths.", changed: yes, message: run_cli__saved.message}
+        end
+        if run_cli__command is "reset" then
+            if length(run_cli__options.positional) is 0 then
+                set run_cli__result to unstage_all(run_cli__repo)
+                set run_cli__saved to save_repo(run_cli__result.repo)
+                give back {ok: run_cli__saved.ok, output: "Reset index to HEAD.", changed: yes, message: run_cli__saved.message}
+            end
+            for each run_cli__path in run_cli__options.positional
+                set run_cli__result to unstage_path(run_cli__repo, run_cli__path)
+                if run_cli__result.ok is no then
+                    give back {ok: no, output: "", changed: no, message: run_cli__result.message}
+                end
+                set run_cli__repo to run_cli__result.repo
+            end
+            set run_cli__saved to save_repo(run_cli__repo)
+            give back {ok: run_cli__saved.ok, output: "Reset " + to_text(length(run_cli__options.positional)) + " paths to HEAD.", changed: yes, message: run_cli__saved.message}
         end
         if run_cli__command is "checkout" then
             if length(run_cli__options.positional) is 0 then

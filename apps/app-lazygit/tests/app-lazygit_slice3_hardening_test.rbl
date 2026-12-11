@@ -1,0 +1,227 @@
+// Slice 3 hardening: preflight persistence validation, recovery of missing
+// metadata, tags and refs, rm/reset, bounded log output, and explicit lock
+// lifecycle commands.
+
+test "app-lazygit: save preflight rejects invalid metadata without touching files"
+    import app_lazygit_core
+    set sp_root to "tests/.app_lazygit_slice3_save"
+    app_lazygit_core.remove_repo(sp_root)
+    set sp_repo to app_lazygit_core.init_repo(sp_root).repo
+    set sp_staged to app_lazygit_core.stage_blob(sp_repo, "a.txt", "one\n", "100644")
+    set sp_committed to app_lazygit_core.commit_index(sp_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(sp_committed.repo).ok to be yes
+    set sp_paths to sp_committed.repo.paths
+    set sp_objects_before to files.read(sp_paths.objects_path)
+    set sp_head_before to files.read(sp_paths.head_path)
+    set sp_index_before to files.read(sp_paths.index_path)
+    set sp_dup to sp_committed.repo
+    set sp_dup.objects to [sp_dup.objects[0], sp_dup.objects[0]]
+    set sp_dup_saved to app_lazygit_core.save_repo(sp_dup)
+    expect sp_dup_saved.ok to be no
+    expect contains(sp_dup_saved.message, "Duplicate object id") to be yes
+    expect files.read(sp_paths.objects_path) to be sp_objects_before
+    expect files.read(sp_paths.head_path) to be sp_head_before
+    expect files.read(sp_paths.index_path) to be sp_index_before
+    set sp_bad_index to sp_committed.repo
+    set sp_bad_index.index to [sp_bad_index.index[0], sp_bad_index.index[0]]
+    set sp_index_saved to app_lazygit_core.save_repo(sp_bad_index)
+    expect sp_index_saved.ok to be no
+    expect contains(sp_index_saved.message, "duplicate path") to be yes
+    expect files.read(sp_paths.index_path) to be sp_index_before
+    set sp_validate to app_lazygit_core.validate_repo_for_save(sp_committed.repo)
+    expect sp_validate.ok to be yes
+    expect length(sp_validate.issues) to be 0
+    app_lazygit_core.remove_repo(sp_root)
+end
+
+test "app-lazygit: recovery restores metadata files that disappeared"
+    import app_lazygit_core
+    set mb_root to "tests/.app_lazygit_slice3_missing_backup"
+    app_lazygit_core.remove_repo(mb_root)
+    set mb_repo to app_lazygit_core.init_repo(mb_root).repo
+    set mb_staged to app_lazygit_core.stage_blob(mb_repo, "a.txt", "one\n", "100644")
+    set mb_committed to app_lazygit_core.commit_index(mb_staged.repo, "first", "Ada", 10)
+    expect app_lazygit_core.save_repo(mb_committed.repo).ok to be yes
+    set mb_paths to mb_committed.repo.paths
+    files.delete(mb_paths.refs_path)
+    files.delete(mb_paths.head_path)
+    files.delete(mb_paths.index_path)
+    set mb_recovered to app_lazygit_core.load_repo_recovering(mb_root)
+    expect mb_recovered.ok to be yes
+    expect mb_recovered.recovered to be yes
+    expect "refs" is in mb_recovered.restored to be yes
+    expect "head" is in mb_recovered.restored to be yes
+    expect "index" is in mb_recovered.restored to be yes
+    expect files.exists(mb_paths.refs_path) to be yes
+    expect files.exists(mb_paths.head_path) to be yes
+    expect files.exists(mb_paths.index_path) to be yes
+    expect app_lazygit_core.fsck_repo(mb_recovered.repo).ok to be yes
+    expect app_lazygit_core.head_commit(mb_recovered.repo).id to be mb_committed.id
+    expect length(mb_recovered.repo.index) to be 1
+    app_lazygit_core.remove_repo(mb_root)
+end
+
+test "app-lazygit: tags resolve, list, delete and remain reachable"
+    import app_lazygit_core
+    set tg_root to "tests/.app_lazygit_slice3_tags"
+    app_lazygit_core.remove_repo(tg_root)
+    set tg_repo to app_lazygit_core.init_repo(tg_root).repo
+    set tg_staged to app_lazygit_core.stage_blob(tg_repo, "a.txt", "one\n", "100644")
+    set tg_committed to app_lazygit_core.commit_index(tg_staged.repo, "first", "Ada", 10)
+    set tg_repo to tg_committed.repo
+    expect app_lazygit_core.save_repo(tg_repo).ok to be yes
+    set tg_v1 to app_lazygit_core.create_tag(tg_repo, "v1", tg_committed.id)
+    expect tg_v1.ok to be yes
+    expect tg_v1.ref to be "refs/tags/v1"
+    expect tg_v1.id to be tg_committed.id
+    set tg_repo to tg_v1.repo
+    set tg_head_tag to app_lazygit_core.create_tag(tg_repo, "at-head", "")
+    expect tg_head_tag.ok to be yes
+    set tg_repo to tg_head_tag.repo
+    set tg_resolved to app_lazygit_core.resolve_ref(tg_repo, "v1")
+    expect tg_resolved.ok to be yes
+    expect tg_resolved.name to be "refs/tags/v1"
+    expect tg_resolved.id to be tg_committed.id
+    expect length(app_lazygit_core.list_tags(tg_repo)) to be 2
+    set tg_duplicate to app_lazygit_core.create_tag(tg_repo, "v1", tg_committed.id)
+    expect tg_duplicate.ok to be no
+    expect contains(tg_duplicate.message, "already exists") to be yes
+    expect app_lazygit_core.create_tag(tg_repo, "bad tag", "").ok to be no
+    expect app_lazygit_core.create_tag(tg_repo, "broken", "deadbeef").ok to be no
+    expect app_lazygit_core.save_repo(tg_repo).ok to be yes
+    set tg_list to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "tag"]))
+    expect tg_list.ok to be yes
+    expect contains(tg_list.output, "v1") to be yes
+    expect contains(tg_list.output, "at-head") to be yes
+    set tg_cli_create to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "tag", "v2", text.slice(tg_committed.id, 0, 8)]))
+    expect tg_cli_create.ok to be yes
+    set tg_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "--json", "tags"]))
+    expect length(json.parse(tg_json.output)) to be 3
+    set tg_deleted to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "tag-delete", "v2"]))
+    expect tg_deleted.ok to be yes
+    set tg_after_delete to app_lazygit_core.load_repo(tg_root)
+    expect length(app_lazygit_core.list_tags(tg_after_delete.repo)) to be 2
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "tag", "v3", text.slice(tg_committed.id, 0, 8)])).ok to be yes
+    set tg_list_flag to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "tag", "-l"]))
+    expect contains(tg_list_flag.output, "v3") to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "tag", "-d", "v3"])).ok to be yes
+    set tg_after_flag_delete to app_lazygit_core.load_repo(tg_root)
+    expect length(app_lazygit_core.list_tags(tg_after_flag_delete.repo)) to be 2
+    set tg_checkout to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", tg_root, "checkout", "v1"]))
+    expect tg_checkout.ok to be yes
+    set tg_detached to app_lazygit_core.load_repo(tg_root)
+    expect app_lazygit_core.head_ref(tg_detached.repo) to be tg_committed.id
+    expect app_lazygit_core.ref_get(tg_detached.repo, "refs/tags/v1").id to be tg_committed.id
+    expect app_lazygit_core.fsck_repo(tg_detached.repo).ok to be yes
+    app_lazygit_core.remove_repo(tg_root)
+end
+
+test "app-lazygit: gc keeps commits referenced only by tags"
+    import app_lazygit_core
+    set tr_root to "tests/.app_lazygit_slice3_tag_reach"
+    app_lazygit_core.remove_repo(tr_root)
+    set tr_repo to app_lazygit_core.init_repo(tr_root).repo
+    set tr_blob to app_lazygit_core.write_blob(tr_repo, "orphan\n")
+    set tr_repo to tr_blob.repo
+    set tr_tree to app_lazygit_core.write_tree(tr_repo, [{path: "orphan.txt", mode: "100644", id: tr_blob.id}])
+    set tr_repo to tr_tree.repo
+    set tr_commit to app_lazygit_core.write_commit(tr_repo, tr_tree.id, [], "Ada", "tag only", 1000)
+    set tr_repo to tr_commit.repo
+    set tr_tagged to app_lazygit_core.create_tag(tr_repo, "only", tr_commit.id)
+    expect tr_tagged.ok to be yes
+    set tr_gc to app_lazygit_core.gc_repo(tr_tagged.repo, no)
+    expect tr_gc.ok to be yes
+    expect app_lazygit_core.object_exists(tr_gc.repo, tr_commit.id) to be yes
+    expect app_lazygit_core.object_exists(tr_gc.repo, tr_blob.id) to be yes
+    app_lazygit_core.remove_repo(tr_root)
+end
+
+test "app-lazygit: rm and reset keep index and work tree in sync"
+    import app_lazygit_core
+    set rr_root to "tests/fixtures/slice3"
+    set rr_file to "tests/fixtures/slice3/rm.txt"
+    set rr_other to "tests/fixtures/slice3/other.txt"
+    app_lazygit_core.remove_repo(rr_root)
+    app_lazygit_core.remove_repo(rr_root + "-not-a-dir")
+    app_lazygit_core.remove_if_exists(rr_file)
+    app_lazygit_core.remove_if_exists(rr_other)
+    files.write(rr_file, "one\n")
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "init"])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "stage", "rm.txt"])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "commit", "-m", "first", "--author", "Ada"])).ok to be yes
+    files.write(rr_file, "two\n")
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "stage", "rm.txt"])).ok to be yes
+    set rr_reset to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "reset", "rm.txt"]))
+    expect rr_reset.ok to be yes
+    set rr_after_reset to app_lazygit_core.load_repo(rr_root)
+    expect length(app_lazygit_core.status(rr_after_reset.repo).staged) to be 0
+    expect length(app_lazygit_core.status(rr_after_reset.repo).unstaged) to be 1
+    set rr_cached to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "rm", "--cached", "rm.txt"]))
+    expect rr_cached.ok to be yes
+    expect files.exists(rr_file) to be yes
+    expect length(app_lazygit_core.index_paths(app_lazygit_core.load_repo(rr_root).repo)) to be 0
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "stage", "rm.txt"])).ok to be yes
+    set rr_removed to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "rm", "rm.txt"]))
+    expect rr_removed.ok to be yes
+    expect files.exists(rr_file) to be no
+    expect length(app_lazygit_core.index_paths(app_lazygit_core.load_repo(rr_root).repo)) to be 0
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "rm", "../escape"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "rm", "missing.txt"])).ok to be no
+    set rr_reset_all to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", rr_root, "reset"]))
+    expect rr_reset_all.ok to be yes
+    app_lazygit_core.remove_repo(rr_root)
+end
+
+test "app-lazygit: log and graph support bounded output"
+    import app_lazygit_core
+    set lg_root to "tests/.app_lazygit_slice3_log"
+    app_lazygit_core.remove_repo(lg_root)
+    set lg_repo to app_lazygit_core.init_repo(lg_root).repo
+    set lg_staged to app_lazygit_core.stage_blob(lg_repo, "a.txt", "one\n", "100644")
+    set lg_committed to app_lazygit_core.commit_index(lg_staged.repo, "first commit", "Ada", 10)
+    set lg_repo to lg_committed.repo
+    set lg_staged to app_lazygit_core.stage_blob(lg_repo, "b.txt", "two\n", "100644")
+    set lg_committed to app_lazygit_core.commit_index(lg_staged.repo, "second commit", "Ada", 20)
+    set lg_repo to lg_committed.repo
+    set lg_staged to app_lazygit_core.stage_blob(lg_repo, "c.txt", "three\n", "100644")
+    set lg_committed to app_lazygit_core.commit_index(lg_staged.repo, "third commit", "Ada", 30)
+    expect app_lazygit_core.save_repo(lg_committed.repo).ok to be yes
+    set lg_all to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "log", "--oneline"]))
+    expect length(text.split(lg_all.output, "\n")) to be 3
+    set lg_two to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "log", "--oneline", "--max-count", "2"]))
+    expect length(text.split(lg_two.output, "\n")) to be 2
+    expect contains(lg_two.output, "third commit") to be yes
+    expect contains(lg_two.output, "second commit") to be yes
+    expect contains(lg_two.output, "first commit") to be no
+    set lg_one to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "graph", "--max-count=1"]))
+    expect length(text.split(lg_one.output, "\n")) to be 1
+    expect contains(lg_one.output, "third commit") to be yes
+    set lg_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "--json", "log", "--max-count", "2"]))
+    expect length(json.parse(lg_json.output).nodes) to be 2
+    set lg_zero to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "log", "--oneline", "--max-count", "0"]))
+    expect lg_zero.output to be ""
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "log", "--max-count", "nope"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "log", "--max-count=-1"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lg_root, "log", "--max-count"])).ok to be no
+    app_lazygit_core.remove_repo(lg_root)
+end
+
+test "app-lazygit: explicit lock lifecycle commands require the owner token"
+    import app_lazygit_core
+    set lf_root to "tests/.app_lazygit_slice3_lock"
+    app_lazygit_core.remove_repo(lf_root)
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "init"])).ok to be yes
+    set lf_acquire to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock-acquire"]))
+    expect lf_acquire.ok to be yes
+    expect length(lf_acquire.output) > 0 to be yes
+    set lf_acquire_json to app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "--json", "lock"]))
+    expect json.parse(lf_acquire_json.output).payload.token to be lf_acquire.output
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock-refresh", "wrong"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock-refresh", lf_acquire.output])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock-release", "wrong"])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock-release", lf_acquire.output])).ok to be yes
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock"])).output to be "No lock present."
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock-release", lf_acquire.output])).ok to be no
+    expect app_lazygit_core.run_cli(app_lazygit_core.parse_args(["--repo", lf_root, "lock-refresh"])).ok to be no
+    app_lazygit_core.remove_repo(lf_root)
+end
