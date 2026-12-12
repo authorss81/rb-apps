@@ -28,6 +28,13 @@ working files, and adds edge-case coverage for snapshot/version bounds, WAL
 integrity, CLI argument handling, writer-lease payload validation, and
 transaction delete/rename write-set conflicts using the same existing APIs.
 
+The Slice 8 edge pass added no new `[BLOCKED_BY_CORE]` items. It rejects
+non-text/empty restore sources before path-alias checks, detects a same-length
+WAL replacement during transaction commit by comparing the retained history
+prefix, and adds a `.rbl`/`.rb` mirror covering CLI version history, snapshot
+and transaction boundaries, lease heartbeat/release failures, duplicate
+sequences, restore safety, and helper/header/path boundaries.
+
 The canonical new entry is `src/app-kv.rbl`; the implementation remains in the
 importable `src/app-kv.rb` module. `rb test` auto-discovers `*_test.rb` only, so
 the canonical `.rbl` tests have byte-identical `.rb` mirrors; `ops-core/verify.sh`

@@ -961,6 +961,24 @@ module AppKv
         if cc_current.next_seq - 1 < cc_tx.read_seq then
             give back {conflict: yes, message: "Store was reset or truncated after the transaction began."}
         end
+        if is_record(cc_tx.state) then
+            set cc_known to field_or(cc_tx.state, "history", nothing)
+            if is_list(cc_known) and is_list(cc_current.history) then
+                set cc_compare to cc_tx.read_seq
+                if cc_compare < 0 then
+                    set cc_compare to 0
+                end
+                if length(cc_known) < cc_compare then
+                    set cc_compare to length(cc_known)
+                end
+                if length(cc_current.history) < cc_compare then
+                    set cc_compare to length(cc_current.history)
+                end
+                if same_history(take(cc_current.history, cc_compare), take(cc_known, cc_compare)) is no then
+                    give back {conflict: yes, message: "Store history changed after the transaction began."}
+                end
+            end
+        end
         for each cc_key in write_keys(cc_tx.ops)
             if latest_seq(cc_current.versions, cc_key) > cc_tx.read_seq then
                 give back {conflict: yes, message: "Write conflict on key '" + cc_key + "'."}
@@ -1540,6 +1558,12 @@ module AppKv
         give back {ok: yes, path: bi_path, seq: bi_read.header.seq, records: bi_read.header.records, keys: bi_read.header.keys, created: bi_read.header.created, checksum: bi_read.header.body_sha256, source: bi_read.header.source, message: ""}
     end
     to restore(rs_path, rs_target)
+        if not is_text(rs_path) then
+            give back {ok: no, state: empty_state(""), restored: no, seq: 0, records: 0, keys: 0, message: "Restore source must be text."}
+        end
+        if trim(rs_path) is "" then
+            give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Restore source must not be empty."}
+        end
         if not is_text(rs_target) then
             give back {ok: no, state: empty_state(""), restored: no, seq: 0, records: 0, keys: 0, message: "Restore target must be text."}
         end

@@ -61,6 +61,11 @@ backup can be taken while writes continue.
   same-sequence history rebasing, version/batch helper coverage, direct
   transaction conflict checks, internal lease validation, and CLI entry-point
   behavior.
+- `tests/app-kv_slice8_edge_test.rbl` (mirrored as `.rb`) - CLI version-history
+  rendering and aliases, snapshot/transaction boundary rejection, same-length
+  WAL replacement conflict detection, lease heartbeat/release failure paths,
+  duplicate-sequence persistence and restore safety, and helper/header/path
+  boundary coverage.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -408,3 +413,10 @@ coverage of deterministic helper functions and their malformed inputs,
 temporary-file cleanup when rewrite, backup, or compaction renames fail,
 manifest creation-time validation, empty and whitespace-only store option
 rejection, aged lease reclamation, and the remaining CLI aliases.
+
+The Slice 8 edge suite adds non-empty CLI `versions` output and command-alias
+coverage, snapshot and transaction helper rejection at invalid boundaries,
+same-length WAL replacement conflict detection, lease heartbeat and
+session-checked release failures, duplicate-sequence recovery and read-only
+check behavior, restore source/target validation and safety, and direct helper,
+header, path, and backup-input boundary checks.
