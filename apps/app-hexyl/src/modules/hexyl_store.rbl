@@ -21,41 +21,36 @@ module HexylStore
         if is_record(record) is no then
             give back fallback
         end
+        set hs_record_field__rf_value to nothing
         try
             if field is "version" then
-                give back record.version
-            end
-            if field is "bookmarks" then
-                give back record.bookmarks
-            end
-            if field is "views" then
-                give back record.views
-            end
-            if field is "path" then
-                give back record.path
-            end
-            if field is "name" then
-                give back record.name
-            end
-            if field is "offset" then
-                give back record.offset
-            end
-            if field is "width" then
-                give back record.width
-            end
-            if field is "rows" then
-                give back record.rows
-            end
-            if field is "color" then
-                give back record.color
-            end
-            if field is "updated" then
-                give back record.updated
+                set hs_record_field__rf_value to record.version
+            else if field is "bookmarks" then
+                set hs_record_field__rf_value to record.bookmarks
+            else if field is "views" then
+                set hs_record_field__rf_value to record.views
+            else if field is "path" then
+                set hs_record_field__rf_value to record.path
+            else if field is "name" then
+                set hs_record_field__rf_value to record.name
+            else if field is "offset" then
+                set hs_record_field__rf_value to record.offset
+            else if field is "width" then
+                set hs_record_field__rf_value to record.width
+            else if field is "rows" then
+                set hs_record_field__rf_value to record.rows
+            else if field is "color" then
+                set hs_record_field__rf_value to record.color
+            else if field is "updated" then
+                set hs_record_field__rf_value to record.updated
             end
         catch error of Error hs_record_field__rf_problem
             give back fallback
         end
-        give back fallback
+        if hs_record_field__rf_value is nothing then
+            give back fallback
+        end
+        give back hs_record_field__rf_value
     end
     to hs_default()
         give back {version: HS_STORE_VERSION, bookmarks: [], views: []}

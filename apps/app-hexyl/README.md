@@ -30,6 +30,7 @@ apps/app-hexyl/
   tests/app-hexyl_production_test.rbl reverse-loop safety, repair-on-prune and CLI conflicts
   tests/app-hexyl_streaming_edge_test.rbl chunk-boundary windows, ranges and binary safety
   tests/app-hexyl_pager_stream_test.rbl pager page streams and bounded row streaming
+  tests/app-hexyl_slice3_final_edge_test.rbl failure paths, persistence, CAS conflicts and CLI aliases
 ```
 
 ## Usage

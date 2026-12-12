@@ -1,0 +1,438 @@
+// app-hexyl slice 3 final edge coverage: failure paths, persistence and
+// concurrency boundaries not exercised by the earlier suites. Every temp
+// artifact uses a unique /tmp name and is removed at the end of the test.
+
+// ---- Text, parsing and small helpers -------------------------------------
+test "hexyl final: fitting and word splitting tolerate non-text and bad widths"
+    import hexyl_core as hx
+    expect hx.hx_fit(nothing, 4) to be ""
+    expect hx.hx_fit("abc", nothing) to be ""
+    expect hx.hx_fit("abc", -3) to be ""
+    expect hx.hx_split_words(nothing) to be []
+    expect hx.hx_split_words("   ") to be []
+end
+
+test "hexyl final: offset parser rejects malformed prefixes and separators"
+    import hexyl_core as hx
+    expect hx.hx_parse_offset("0x") is nothing to be yes
+    expect hx.hx_parse_offset("0b102") is nothing to be yes
+    expect hx.hx_parse_offset("0o8") is nothing to be yes
+    expect hx.hx_parse_offset("_1") is nothing to be yes
+    expect hx.hx_parse_offset("1_") is nothing to be yes
+    expect hx.hx_parse_offset("1__2") is nothing to be yes
+    expect hx.hx_parse_offset("+") is nothing to be yes
+    expect hx.hx_parse_offset("-0x10") to be 0 - 16
+    expect hx.hx_parse_offset(" 1_000 ") to be 1000
+end
+
+test "hexyl final: bounded parser rejects both ends and keeps hexadecimal"
+    import hexyl_core as hx
+    expect hx.hx_parse_bounded("-1", 0, 10) is nothing to be yes
+    expect hx.hx_parse_bounded("11", 0, 10) is nothing to be yes
+    expect hx.hx_parse_bounded("0x0a", 0, 10) to be 10
+    expect hx.hx_parse_bounded(nothing, 0, 10) is nothing to be yes
+end
+
+test "hexyl final: hex pattern parser accepts separators and rejects junk"
+    import hexyl_core as hx
+    expect hx.hx_parse_hex_pattern("0x41 0x42") to be [65, 66]
+    expect hx.hx_parse_hex_pattern("41:42,43-44_45") to be [65, 66, 67, 68, 69]
+    expect hx.hx_parse_hex_pattern("4") to be [4]
+    expect hx.hx_parse_hex_pattern("0x") is nothing to be yes
+    expect hx.hx_parse_hex_pattern("zz") is nothing to be yes
+    expect hx.hx_parse_hex_pattern("414") is nothing to be yes
+    expect hx.hx_parse_hex_pattern(nothing) is nothing to be yes
+    expect hx.hx_is_hex_text("aBcD") to be yes
+    expect hx.hx_is_hex_text("") to be no
+    expect hx.hx_is_hex_text("41 42") to be no
+end
+
+test "hexyl final: quoted command tokenizer keeps empty and escaped pieces"
+    import hexyl_core as hx
+    expect hx.hx_split_quoted("") to be []
+    expect hx.hx_split_quoted("   ") to be []
+    expect hx.hx_split_quoted("one 'two three' four") to be ["one", "two three", "four"]
+    expect hx.hx_split_quoted("a \"b\\nc\"") to be ["a", "b\nc"]
+    expect hx.hx_split_quoted("\"\"") to be [""]
+end
+
+test "hexyl final: hex dump parser reports empty and non-text input"
+    import hexyl_core as hx
+    set missing to hx.hx_parse_hex_dump(nothing)
+    expect missing.ok to be no
+    expect missing.data to be []
+    set star to hx.hx_parse_hex_dump("00000000  *")
+    expect star.ok to be no
+    expect star.skipped to be 0
+    set junk to hx.hx_parse_hex_dump("00000000  zz")
+    expect junk.ok to be no
+    expect junk.skipped to be 1
+end
+
+test "hexyl final: byte lookup and match helpers reject invalid shapes"
+    import hexyl_core as hx
+    expect hx.hx_byte_or_nothing(nothing, 0, 1) is nothing to be yes
+    expect hx.hx_byte_or_nothing([1, 2], nothing, 2) is nothing to be yes
+    expect hx.hx_byte_or_nothing([1, 2], 0, nothing) is nothing to be yes
+    expect hx.hx_cell_in_match(nothing, 0, 1) to be no
+    expect hx.hx_cell_in_match(0, nothing, 1) to be no
+    expect hx.hx_cell_in_match(0, 0, nothing) to be no
+    expect hx.hx_rows_equal(nothing, 0, 0, 1) to be no
+    expect hx.hx_rows_equal([1, 2], nothing, 0, 1) to be no
+    expect hx.hx_rows_equal([1, 2], 0, 0, -1) to be no
+end
+
+test "hexyl final: view default check tolerates a missing view"
+    import hexyl_core as hx
+    expect hx.hx_view_is_default(nothing) to be no
+    expect hx.hx_view_is_default({prefix: "x"}) to be no
+end
+
+test "hexyl final: bookmark summary tolerates an empty or invalid list"
+    import hexyl_core as hx
+    expect hx.hx_bookmark_summary(nothing) to be ""
+    expect hx.hx_bookmark_summary([]) to be ""
+    expect hx.hx_bookmark_summary([{name: "x", offset: 0}]) to be "x@00000000"
+end
+
+test "hexyl final: numeric formatting helpers handle absent values"
+    import hexyl_core as hx
+    expect hx.hx_hex_offset(nothing, nothing) to be "00000000"
+    expect hx.hx_hex_offset(-5, 4) to be "0000"
+    expect hx.hx_hex_offset(1, 0) to be ""
+    expect hx.hx_hex_digit_count(nothing) to be 1
+    expect hx.hx_offset_field_width(nothing) to be 8
+    expect hx.hx_offset_field_width(-1) to be 8
+end
+
+test "hexyl final: pagination guards handle non-numeric geometry"
+    import hexyl_core as hx
+    expect hx.hx_page_bytes(nothing, 16) to be 0
+    expect hx.hx_page_bytes(16, nothing) to be 0
+    expect hx.hx_page_count(nothing, 16, 16) to be 0
+    expect hx.hx_current_page(0, nothing, 16, 16) to be 0
+    expect hx.hx_last_page_offset(0, 16, 16) to be 0
+    expect hx.hx_next_page_offset(nothing, 32, 16, 16) to be 0
+    expect hx.hx_prev_page_offset(-4, 32, 16, 16) to be 0
+end
+
+test "hexyl final: search reports invalid patterns without moving the view"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/app-hexyl-final-search.bin"
+    set state to hx.hx_initial_state(options, [65, 66, 67])
+    set result to hx.hx_run_search(state, "hex", yes, "zz")
+    expect result.offset to be 0
+    expect text.contains(result.message, "invalid hex pattern") to be yes
+    set missing to hx.hx_run_search(state, "text", yes, "Z")
+    expect missing.offset to be 0
+    expect text.contains(missing.message, "text not found") to be yes
+end
+
+test "hexyl final: page message and reverse rendering handle empty data"
+    import hexyl_core as hx
+    set options to hx.hx_default_options()
+    set options.path to "/tmp/app-hexyl-final-empty.bin"
+    set state to hx.hx_initial_state(options, [])
+    expect hx.hx_page_message(state) to be "empty file"
+    expect hx.hx_render_reverse(state) to be ""
+    expect hx.hx_render_stream(state) to be ""
+end
+
+test "hexyl final: file loaders reject nothing and missing files"
+    import hexyl_core as hx
+    set plain to hx.hx_load_file(nothing)
+    expect plain.ok to be no
+    expect text.contains(plain.message, "no file path") to be yes
+    set missingFile to hx.hx_load_file("/tmp/app-hexyl-final-does-not-exist.bin")
+    expect missingFile.ok to be no
+    set dump to hx.hx_load_hex_dump(nothing)
+    expect dump.ok to be no
+    expect text.contains(dump.message, "no hex dump path") to be yes
+end
+
+// ---- CLI completeness -----------------------------------------------------
+test "hexyl final: CLI aliases populate the same options"
+    import hexyl_core as hx
+    set options to hx.hx_parse_args(["--columns=32", "--height=4", "--verify-store", "--store=/tmp/s.json"])
+    expect length(options.errors) to be 0
+    expect options.width to be 32
+    expect options.rows to be 4
+    expect options.check_store to be yes
+    expect options.store_file to be "/tmp/s.json"
+    set listing to hx.hx_parse_args(["--bookmarks", "--store=/tmp/s.json"])
+    expect length(listing.errors) to be 0
+    expect listing.list_bookmarks to be yes
+
+    set aliased to hx.hx_parse_args(["--cols=8", "--lines=2", "--gc-store", "--bookmark-file=/tmp/b.json"])
+    expect length(aliased.errors) to be 0
+    expect aliased.width to be 8
+    expect aliased.rows to be 2
+    expect aliased.prune_store to be yes
+    expect aliased.store_file to be "/tmp/b.json"
+end
+
+test "hexyl final: CLI rejects unknown, empty and conflicting options"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--nope", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["a", "b"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--store=", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--bookmark=", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--goto-bookmark=", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--search=", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--search-hex=zz", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--border=bogus", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--color=bogus", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--chunk-size=0", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--output", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--search=x", "--search-hex=41", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--bookmark=x", "--goto-bookmark=y", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--reverse", "--json", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--stats", "--reverse", "f"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--check-store", "--repair-store"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--prune-store", "--check-store"]).errors) > 0 to be yes
+end
+
+test "hexyl final: CLI missing values are reported, not swallowed"
+    import hexyl_core as hx
+    expect length(hx.hx_parse_args(["--store"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--bookmark"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--merge-store"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--offset"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--width"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--rows"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--chunk-size"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--border"]).errors) > 0 to be yes
+    expect length(hx.hx_parse_args(["--from-hex"]).errors) > 0 to be yes
+end
+
+test "hexyl final: CLI understands pager, stream and color toggles"
+    import hexyl_core as hx
+    set on to hx.hx_parse_args(["--pager", "--stream", "--plain", "f"])
+    expect on.pager to be yes
+    expect on.stream to be yes
+    expect on.color to be "never"
+    set off to hx.hx_parse_args(["--no-pager", "--no-stream", "--color=always", "f"])
+    expect off.pager to be no
+    expect off.stream to be no
+    expect off.color to be "always"
+end
+
+// ---- Store validation and persistence ------------------------------------
+test "hexyl final: store field lookup and normalization tolerate junk"
+    import hexyl_store as store
+    expect store.hs_record_field(nothing, "path", "fallback") to be "fallback"
+    expect store.hs_record_field({}, "path", "fallback") to be "fallback"
+    set normalized to store.hs_normalize("not a store")
+    expect store.hs_store_counts(normalized).bookmarks to be 0
+    expect store.hs_store_counts(normalized).views to be 0
+end
+
+test "hexyl final: store offsets, stamps and colors reject boundary junk"
+    import hexyl_store as store
+    expect store.hs_valid_offset(-1) to be no
+    expect store.hs_valid_offset(nothing) to be no
+    expect store.hs_valid_offset(9007199254740992) to be no
+    expect store.hs_valid_offset(9007199254740991) to be yes
+    expect store.hs_stamp(-2) to be 0
+    expect store.hs_stamp(2.9) to be 2
+    expect store.hs_valid_color("bogus") to be no
+    expect store.hs_valid_color(nothing) to be no
+    expect store.hs_valid_color("always") to be yes
+end
+
+test "hexyl final: invalid view entries are dropped with a skip count"
+    import hexyl_store as store
+    set raw to {version: 1, bookmarks: [], views: [
+        {path: "/tmp/a", offset: 0, width: 0, rows: 1, color: "auto"},
+        {path: "/tmp/a", offset: 0, width: 65, rows: 1, color: "auto"},
+        {path: "/tmp/a", offset: 0, width: 1, rows: 0, color: "auto"},
+        {path: "/tmp/a", offset: 0, width: 1, rows: 201, color: "auto"},
+        {path: "/tmp/a", offset: 0, width: 16, rows: 16, color: "bogus"}
+    ]}
+    set parsed to store.hs_store_parse(json.stringify(raw))
+    expect parsed.ok to be yes
+    expect length(parsed.store.views) to be 1
+    expect parsed.skipped to be 4
+    expect parsed.store.views[0].color to be "auto"
+end
+
+test "hexyl final: corrupt primary without a usable backup fails closed"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-final-broken-both.json"
+    store.hs_store_delete(path)
+    files.write(path, "{broken")
+    files.write(path + ".bak", "{also broken")
+    set read to store.hs_store_read(path)
+    expect read.ok to be no
+    expect text.contains(read.message, "backup is also invalid") to be yes
+    expect store.hs_store_counts(read.store).bookmarks to be 0
+    store.hs_store_delete(path)
+end
+
+test "hexyl final: empty and invalid store documents are handled"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-final-parse.json"
+    store.hs_store_delete(path)
+    set empty to store.hs_store_parse("   ")
+    expect empty.ok to be yes
+    expect empty.fresh to be yes
+    set legacy to store.hs_store_parse(json.stringify({version: 0, bookmarks: [], views: []}))
+    expect legacy.ok to be no
+    expect text.contains(legacy.message, "unsupported") to be yes
+    set nonObject to store.hs_store_parse("[1, 2]")
+    expect nonObject.ok to be no
+    set nonText to store.hs_store_parse(nothing)
+    expect nonText.ok to be no
+    store.hs_store_delete(path)
+end
+
+test "hexyl final: bookmark writes truncate names and honour max offsets"
+    import hexyl_store as store
+    set longName to "b"
+    set index to 0
+    while index < 200
+        set longName to longName + "x"
+        set index to index + 1
+    end
+    set written to store.hs_bookmark_set(store.hs_default(), "/tmp/f", longName, 9007199254740991, 3)
+    expect written.ok to be yes
+    set saved to written.store.bookmarks[0]
+    expect length(saved.name) to be 128
+    expect saved.offset to be 9007199254740991
+    expect store.hs_bookmark_set(store.hs_default(), "", "x", 0, 1).ok to be no
+    expect store.hs_bookmark_set(store.hs_default(), "/tmp/f", "   ", 0, 1).ok to be no
+    expect store.hs_bookmark_set(store.hs_default(), "/tmp/f", "x", -1, 1).ok to be no
+end
+
+test "hexyl final: bookmark getters and removers report misses cleanly"
+    import hexyl_store as store
+    expect store.hs_bookmark_get(nothing, "/tmp/f", "x") is nothing to be yes
+    expect store.hs_bookmark_get(store.hs_default(), "/tmp/f", "x") is nothing to be yes
+    expect store.hs_bookmarks_for(store.hs_default(), nothing) to be []
+    expect length(store.hs_all_bookmarks(nothing)) to be 0
+    expect store.hs_bookmark_remove(store.hs_default(), nothing, "x").ok to be no
+    expect store.hs_bookmark_remove(store.hs_default(), "/tmp/f", "").ok to be no
+    expect store.hs_bookmark_remove(store.hs_default(), "/tmp/f", "missing").ok to be no
+end
+
+test "hexyl final: bookmark and view upserts prefer the newest stamp"
+    import hexyl_store as store
+    set older to {path: "/tmp/f", name: "x", offset: 1, updated: 1}
+    set newer to {path: "/tmp/f", name: "x", offset: 2, updated: 5}
+    set result to store.hs_bookmark_upsert(store.hs_bookmark_upsert([], newer), older)
+    expect length(result) to be 1
+    expect result[0].offset to be 2
+    set oldView to {path: "/tmp/f", offset: 1, width: 8, rows: 8, color: "auto", updated: 1}
+    set newView to {path: "/tmp/f", offset: 2, width: 8, rows: 8, color: "auto", updated: 5}
+    set merged to store.hs_view_upsert(store.hs_view_upsert([], newView), oldView)
+    expect length(merged) to be 1
+    expect merged[0].offset to be 2
+end
+
+test "hexyl final: view writes validate path, offset, geometry and color"
+    import hexyl_store as store
+    expect store.hs_view_set(store.hs_default(), "", 0, 16, 16, "auto", 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/f", -1, 16, 16, "auto", 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/f", 0, nothing, 16, "auto", 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/f", 0, 0, 16, "auto", 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/f", 0, 65, 16, "auto", 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/f", 0, 16, 0, "auto", 1).ok to be no
+    expect store.hs_view_set(store.hs_default(), "/tmp/f", 0, 16, 201, "auto", 1).ok to be no
+    set saved to store.hs_view_set(store.hs_default(), "/tmp/f", 4, 16, 16, "bogus", 1)
+    expect saved.ok to be yes
+    expect saved.store.views[0].color to be "auto"
+    expect store.hs_view_get(nothing, "/tmp/f") is nothing to be yes
+    expect store.hs_view_get(saved.store, "/tmp/missing") is nothing to be yes
+end
+
+test "hexyl final: tail and path pruning handle empty and invalid inputs"
+    import hexyl_store as store
+    expect store.hs_tail([1, 2, 3], 0) to be []
+    expect store.hs_tail([1, 2, 3], -1) to be []
+    expect store.hs_tail([1, 2, 3], nothing) to be []
+    expect store.hs_tail([1, 2, 3], 99) to be [1, 2, 3]
+    expect store.hs_tail(nothing, 2) to be []
+    expect store.hs_store_paths(nothing) to be []
+    set withBookmark to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "x", 1, 1).store
+    set unchanged to store.hs_store_remove_paths(withBookmark, "not a list")
+    expect store.hs_store_counts(unchanged).bookmarks to be 1
+    set removed to store.hs_store_remove_paths(withBookmark, ["/tmp/f"])
+    expect store.hs_store_counts(removed).bookmarks to be 0
+    expect store.hs_store_is_empty(nothing) to be yes
+    expect store.hs_store_is_empty(withBookmark) to be no
+end
+
+test "hexyl final: store read and write reject missing paths"
+    import hexyl_store as store
+    set read to store.hs_store_read(nothing)
+    expect read.ok to be yes
+    expect read.fresh to be yes
+    set written to store.hs_store_write(nothing, store.hs_default())
+    expect written.ok to be no
+    set writtenBlank to store.hs_store_write("", store.hs_default())
+    expect writtenBlank.ok to be no
+    expect store.hs_store_delete("").ok to be no
+    expect store.hs_store_delete(nothing).ok to be no
+end
+
+test "hexyl final: store merges are durable and idempotent"
+    import hexyl_store as store
+    set left to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "a", 1, 1).store
+    set right to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "b", 2, 2).store
+    set first to store.hs_store_merge(left, right)
+    set second to store.hs_store_merge(first, right)
+    expect store.hs_store_counts(first).bookmarks to be 2
+    expect store.hs_store_counts(second).bookmarks to be 2
+    expect store.hs_bookmark_get(second, "/tmp/f", "a") to be 1
+    expect store.hs_bookmark_get(second, "/tmp/f", "b") to be 2
+end
+
+test "hexyl final: store write leaves the previous document as backup"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-final-backup-write.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "first", 1, 1).store
+    expect store.hs_store_write(path, first).ok to be yes
+    set second to store.hs_bookmark_set(first, "/tmp/f", "second", 2, 2).store
+    expect store.hs_store_write(path, second).ok to be yes
+    set backup to store.hs_store_read(path + ".bak")
+    expect backup.ok to be yes
+    expect store.hs_bookmark_get(backup.store, "/tmp/f", "first") to be 1
+    expect store.hs_bookmark_get(backup.store, "/tmp/f", "second") is nothing to be yes
+    store.hs_store_delete(path)
+end
+
+test "hexyl final: CAS reports conflicts and missing files without writing"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-final-cas-conflict.json"
+    store.hs_store_delete(path)
+    set first to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "first", 1, 1).store
+    set wrote to store.hs_store_write(path, first)
+    expect wrote.ok to be yes
+    set staleDigest to wrote.digest
+    set changed to store.hs_bookmark_set(first, "/tmp/f", "changed", 9, 9).store
+    expect store.hs_store_write(path, changed).ok to be yes
+    set stale to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "stale", 5, 5).store
+    set conflict to store.hs_store_write_cas(path, staleDigest, stale)
+    expect conflict.ok to be no
+    expect conflict.conflict to be yes
+    expect store.hs_bookmark_get(store.hs_store_read(path).store, "/tmp/f", "changed") to be 9
+    expect store.hs_bookmark_get(store.hs_store_read(path).store, "/tmp/f", "stale") is nothing to be yes
+    store.hs_store_delete(path)
+    set missing to store.hs_store_write_cas(path, staleDigest, stale)
+    expect missing.ok to be no
+    expect missing.conflict to be yes
+end
+
+test "hexyl final: CAS without an expected digest falls back to a safe write"
+    import hexyl_store as store
+    set path to "/tmp/app-hexyl-final-cas-empty.json"
+    store.hs_store_delete(path)
+    set value to store.hs_bookmark_set(store.hs_default(), "/tmp/f", "x", 3, 1).store
+    set written to store.hs_store_write_cas(path, nothing, value)
+    expect written.ok to be yes
+    expect written.conflict to be no
+    expect store.hs_bookmark_get(store.hs_store_read(path).store, "/tmp/f", "x") to be 3
+    store.hs_store_delete(path)
+end

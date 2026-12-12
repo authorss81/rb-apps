@@ -110,6 +110,10 @@ module Hexyl
         give back yes
     end
     to hx_fit(value, width)
+        if is_text(value) is no or is_number(width) is no then
+            give back ""
+        end
+        set width to math.floor(width)
         if width <= 0 then
             give back ""
         end
@@ -119,6 +123,9 @@ module Hexyl
         give back text.align(value, width, "left")
     end
     to hx_split_words(value)
+        if is_text(value) is no then
+            give back []
+        end
         set hx_split_words__sw_normalized to text.replace(value, "\t", " ")
         set hx_split_words__sw_normalized to text.replace(hx_split_words__sw_normalized, "\r", " ")
         set hx_split_words__sw_normalized to text.replace(hx_split_words__sw_normalized, "\n", " ")
@@ -844,6 +851,10 @@ module Hexyl
     end
     // ---- Row, page, and JSON rendering -----------------------------------
     to hx_byte_or_nothing(data, index, finish)
+        if is_list(data) is no or is_number(index) is no or is_number(finish) is no then
+            give back nothing
+        end
+        set index to math.floor(index)
         if index < 0 then
             give back nothing
         end
@@ -1045,13 +1056,16 @@ module Hexyl
         give back {uppercase: state.uppercase, group_size: state.group_size, show_ascii: state.show_ascii, squeeze: state.squeeze, border: hx_state_border(state)}
     end
     to hx_view_is_default(view)
+        if is_record(view) is no then
+            give back no
+        end
         if view.uppercase is no and view.group_size is GROUP_SIZE and view.show_ascii is yes and view.squeeze is no and hx_view_border(view) is DEFAULT_BORDER then
             give back yes
         end
         give back no
     end
     to hx_cell_in_match(index, match, match_length)
-        if match is nothing then
+        if is_number(index) is no or is_number(match) is no or is_number(match_length) is no then
             give back no
         end
         if match_length <= 0 then
@@ -1311,7 +1325,13 @@ module Hexyl
         give back hx_pager_page_state__ps_page
     end
     to hx_rows_equal(data, left, right, count)
-        if left < 0 or right < 0 then
+        if is_list(data) is no or is_number(left) is no or is_number(right) is no or is_number(count) is no then
+            give back no
+        end
+        set left to math.floor(left)
+        set right to math.floor(right)
+        set count to math.floor(count)
+        if count < 0 or left < 0 or right < 0 then
             give back no
         end
         if left + count > length(data) or right + count > length(data) then
@@ -1848,6 +1868,9 @@ module Hexyl
     end
     to hx_bookmark_summary(entries)
         set hx_bookmark_summary__bs_parts to []
+        if is_list(entries) is no then
+            give back ""
+        end
         for each hx_bookmark_summary__bs_entry in entries
             set hx_bookmark_summary__bs_parts to push(hx_bookmark_summary__bs_parts, hx_bookmark_summary__bs_entry.name + "@" + hx_hex_offset(hx_bookmark_summary__bs_entry.offset, OFFSET_DIGITS))
         end
