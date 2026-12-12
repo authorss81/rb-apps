@@ -434,6 +434,9 @@ module JqEval
     end
     to ev_iterate_value(evit_base, evit_pos)
         import jq_eval
+        if evit_base is nothing then
+            give back jq_eval.ev_ok([])
+        end
         if is_list(evit_base) then
             give back jq_eval.ev_ok(evit_base)
         end
@@ -1592,9 +1595,94 @@ module JqEval
             if length(evn_args) is 0 then
                 give back jq_eval.ev_builtin_noarg(evn_name, evn_input, evn_pos)
             end
+            if evn_name is "first" or evn_name is "last" then
+                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+                set evn_filter_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1)
+                set evn_frame to jq_eval.ev_pop()
+                set evn_node to evn_frame.node
+                set evn_input to evn_frame.input
+                set evn_env to evn_frame.env
+                set evn_depth to evn_frame.depth
+                set evn_pos to evn_frame.pos
+                set evn_name to evn_node.name
+                set evn_args to evn_node.args
+                if evn_filter_res.ok is no then
+                    give back evn_filter_res
+                end
+                if length(evn_filter_res.values) is 0 then
+                    give back jq_eval.ev_ok([])
+                end
+                if evn_name is "first" then
+                    give back jq_eval.ev_ok([evn_filter_res.values[0]])
+                end
+                give back jq_eval.ev_ok([evn_filter_res.values[length(evn_filter_res.values) - 1]])
+            end
+            if evn_name is "nth" and length(evn_args) is 2 then
+                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+                set evn_n_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1)
+                set evn_frame to jq_eval.ev_pop()
+                set evn_node to evn_frame.node
+                set evn_input to evn_frame.input
+                set evn_env to evn_frame.env
+                set evn_depth to evn_frame.depth
+                set evn_pos to evn_frame.pos
+                set evn_name to evn_node.name
+                set evn_args to evn_node.args
+                if evn_n_res.ok is no then
+                    give back evn_n_res
+                end
+                if length(evn_n_res.values) is 0 or not is_number(evn_n_res.values[0]) then
+                    give back jq_eval.ev_err("nth needs a numeric index", evn_pos)
+                end
+                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, n: evn_n_res.values[0]})
+                set evn_filter_res to jq_eval.ev_node(evn_args[1], evn_input, evn_env, evn_depth + 1)
+                set evn_frame to jq_eval.ev_pop()
+                set evn_node to evn_frame.node
+                set evn_input to evn_frame.input
+                set evn_env to evn_frame.env
+                set evn_depth to evn_frame.depth
+                set evn_pos to evn_frame.pos
+                set evn_name to evn_node.name
+                set evn_args to evn_node.args
+                set evn_n to evn_frame.n
+                if evn_filter_res.ok is no then
+                    give back evn_filter_res
+                end
+                set evn_at to jq_eval.ev_normalize_index(evn_n, length(evn_filter_res.values))
+                if evn_at >= 0 and evn_at < length(evn_filter_res.values) then
+                    give back jq_eval.ev_ok([evn_filter_res.values[evn_at]])
+                end
+                give back jq_eval.ev_ok([])
+            end
             if evn_name is "map" then
+                if is_record(evn_input) then
+                    set evn_names to keys(evn_input)
+                    set evn_out to []
+                    set evn_i to 0
+                    while evn_i < length(evn_names)
+                        jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, out: evn_out, i: evn_i, names: evn_names})
+                        set evn_item_res to jq_eval.ev_node(evn_args[0], collections.field(evn_input, evn_names[evn_i]), evn_env, evn_depth + 1)
+                        set evn_frame to jq_eval.ev_pop()
+                        set evn_node to evn_frame.node
+                        set evn_input to evn_frame.input
+                        set evn_env to evn_frame.env
+                        set evn_depth to evn_frame.depth
+                        set evn_pos to evn_frame.pos
+                        set evn_name to evn_node.name
+                        set evn_args to evn_node.args
+                        set evn_out to evn_frame.out
+                        set evn_i to evn_frame.i
+                        set evn_names to evn_frame.names
+                        if evn_item_res.ok is no then
+                            give back evn_item_res
+                        end
+                        set evn_out to chain(evn_out, evn_item_res.values)
+                        set evn_i to evn_i + 1
+                    end
+                    give back jq_eval.ev_ok([evn_out])
+                end
                 if not is_list(evn_input) then
-                    give back jq_eval.ev_err("map needs an array", evn_pos)
+                    give back jq_eval.ev_err("map needs an array or object", evn_pos)
                 end
                 set evn_out to []
                 set evn_i to 0
@@ -1926,6 +2014,53 @@ module JqEval
                 give back jq_eval.ev_ok([evn_entries_result.value])
             end
             if evn_name is "any" or evn_name is "all" then
+                if length(evn_args) >= 2 then
+                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+                    set evn_generator_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1)
+                    set evn_frame to jq_eval.ev_pop()
+                    set evn_node to evn_frame.node
+                    set evn_input to evn_frame.input
+                    set evn_env to evn_frame.env
+                    set evn_depth to evn_frame.depth
+                    set evn_pos to evn_frame.pos
+                    set evn_name to evn_node.name
+                    set evn_args to evn_node.args
+                    if evn_generator_res.ok is no then
+                        give back evn_generator_res
+                    end
+                    set evn_out_values to []
+                    set evn_i to 0
+                    while evn_i < length(evn_generator_res.values)
+                        jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, generator_res: evn_generator_res, out_values: evn_out_values, i: evn_i})
+                        set evn_item_res to jq_eval.ev_node(evn_args[1], evn_generator_res.values[evn_i], evn_env, evn_depth + 1)
+                        set evn_frame to jq_eval.ev_pop()
+                        set evn_node to evn_frame.node
+                        set evn_input to evn_frame.input
+                        set evn_env to evn_frame.env
+                        set evn_depth to evn_frame.depth
+                        set evn_pos to evn_frame.pos
+                        set evn_name to evn_node.name
+                        set evn_args to evn_node.args
+                        set evn_generator_res to evn_frame.generator_res
+                        set evn_out_values to evn_frame.out_values
+                        set evn_i to evn_frame.i
+                        if evn_item_res.ok is no then
+                            give back evn_item_res
+                        end
+                        set evn_bit to no
+                        for each evn_item_value in evn_item_res.values
+                            if jq_eval.ev_truthy(evn_item_value) then
+                                set evn_bit to yes
+                            end
+                        end
+                        set evn_out_values to push(evn_out_values, evn_bit)
+                        set evn_i to evn_i + 1
+                    end
+                    if evn_name is "any" then
+                        give back jq_eval.ev_ok([contains(evn_out_values, yes)])
+                    end
+                    give back jq_eval.ev_ok([contains(evn_out_values, no) is no])
+                end
                 set evn_values to []
                 if is_list(evn_input) then
                     set evn_values to evn_input

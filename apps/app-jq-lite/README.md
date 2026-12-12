@@ -68,13 +68,23 @@ map(.name)
 map(select(.active))
 [.[] | select(.age >= 40) | .name]
 .a?
+first(.[])
+last(.[])
+nth(1; .[])
+any(.[]; .active)
+all(.[]; .age >= 18)
 ```
 
 Missing fields and out-of-range indexes evaluate to `null`; iterating `null`
-produces no values; indexing `null` stays `null`. Type errors such as indexing
-an array with a string are reported as evaluation errors. Filter parse errors
-include a line and column, and JSON/evaluation errors include the offending
-input document.
+produces no values; indexing `null` stays `null`. `map` accepts arrays and
+objects, and `first`, `last`, `nth`, `any` and `all` accept filter arguments.
+Type errors such as indexing an array with a string are reported as evaluation
+errors. Filter parse errors include a line and column, and JSON/evaluation
+errors include the offending input document.
+
+When a malformed record is found in a stream, the scanner reports it and resumes
+at the next line boundary so valid records after a truncated string, array or
+object are still evaluated.
 
 ## Library API
 

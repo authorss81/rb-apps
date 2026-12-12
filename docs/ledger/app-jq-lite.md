@@ -7,12 +7,16 @@
 - Canonical entry: `src/app-jq-lite.rbl`. Implementation modules live in
   `src/modules/` with the app-root `modules/` symlink used by imports and tests.
 - Supported filters include field access, array indexing, `.[]`, `select`,
-  `map`, array construction and pipe chaining, plus comparisons, arithmetic and
-  optional access.
+  `map`, array construction and pipe chaining, plus comparisons, arithmetic,
+  optional access, `first`/`last`/`nth`/`any`/`all` filter arguments and
+  `map` over objects.
+- Missing fields propagate `null`, out-of-range indexes return `null`, and
+  iterating `null` yields no values instead of an error.
 - Input may be NDJSON, concatenated JSON values or one pretty document. Each
   record is parsed and evaluated independently; malformed records are reported
   with their offending input while valid records around them still produce
-  output.
+  output. Failed scans resume at the next line boundary so a truncated string,
+  array or object does not swallow later valid records.
 - Output supports compact JSON, pretty JSON and raw strings (`-r`).
 - Parse and evaluation failures return a nonzero `exit_code` and messages that
   include the offending input document and filter position.

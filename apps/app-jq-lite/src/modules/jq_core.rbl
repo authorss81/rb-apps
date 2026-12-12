@@ -913,9 +913,9 @@ module Jq
                     set jps_records to push(jps_records, {ok: no, value: nothing, index: jps_index, start: jps_start_byte, finish: jps_start_byte, line: jps_start_line, column: jps_start_column, message: jps_problem_text})
                     set jps_errors to push(jps_errors, {message: jps_problem_text, offset: jps_byte, line: jps_line, column: jps_column})
                     set jps_index to jps_index + 1
-                    set jps_next_byte to jq_next_line_byte(jps_raw, jps_err_byte)
-                    set jps_next_char to jq_advance_char_bytes(jps_raw, jps_err_char, jps_err_byte, jps_next_byte)
-                    set jps_cursor to jq_advance_bytes(jps_raw, jps_err_byte, jps_next_byte, jps_line, jps_column)
+                    set jps_next_byte to jq_next_line_byte(jps_raw, jps_start_byte)
+                    set jps_next_char to jq_advance_char_bytes(jps_raw, jps_i, jps_start_byte, jps_next_byte)
+                    set jps_cursor to jq_advance_bytes(jps_raw, jps_start_byte, jps_next_byte, jps_start_line, jps_start_column)
                     set jps_byte to jps_cursor.byte
                     set jps_line to jps_cursor.line
                     set jps_column to jps_cursor.column

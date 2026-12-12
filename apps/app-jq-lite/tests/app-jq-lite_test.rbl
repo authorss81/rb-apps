@@ -262,3 +262,121 @@ test "app-jq-lite: options can be combined and files may follow the filter"
         files.delete(path)
     end
 end
+
+test "app-jq-lite: null iteration and optional traversal stay quiet"
+    import app_jq_lite
+    set root_null to app_jq_lite.run_filter(".[]", nothing)
+    expect root_null.ok to be yes
+    expect length(root_null.values) to be 0
+    set missing to app_jq_lite.run_filter(".items[] | .name", {})
+    expect missing.ok to be yes
+    expect length(missing.values) to be 0
+    set optional to app_jq_lite.run_filter(".items[]? | .name", {items: nothing})
+    expect optional.ok to be yes
+    expect optional.values to be []
+    set nested to app_jq_lite.run_filter(".a.b.c", {a: {b: nothing}})
+    expect nested.ok to be yes
+    expect nested.values to be [nothing]
+end
+
+test "app-jq-lite: whitespace comments and filter diagnostics"
+    import app_jq_lite
+    set spaced to app_jq_lite.parse_filter("  # leading comment\n .items[] | select(.active) | .name \n")
+    expect spaced.ok to be yes
+    expect spaced.ast.kind to be "pipe"
+    set lexed to app_jq_lite.tokenize("  .a  ")
+    expect lexed.ok to be yes
+    set empty to app_jq_lite.parse_filter("   ")
+    expect empty.ok to be no
+    set junk to app_jq_lite.parse_filter(".a @")
+    expect junk.ok to be no
+    expect text.contains(junk.message, "unexpected") to be yes
+    set unclosed to app_jq_lite.parse_filter(".a[0")
+    expect unclosed.ok to be no
+    expect text.contains(unclosed.message, "]") to be yes
+end
+
+test "app-jq-lite: first last nth any all and map over objects"
+    import app_jq_lite
+    expect app_jq_lite.run_filter("first(.[])", [3, 4, 5]).values to be [3]
+    expect app_jq_lite.run_filter("last(.[])", [3, 4, 5]).values to be [5]
+    expect app_jq_lite.run_filter("first(empty)", [3, 4]).values to be []
+    expect app_jq_lite.run_filter("nth(1; .[])", [3, 4, 5]).values to be [4]
+    expect app_jq_lite.run_filter("nth(-1; .[])", [3, 4, 5]).values to be [5]
+    expect app_jq_lite.run_filter("nth(9; .[])", [3, 4, 5]).values to be []
+    expect app_jq_lite.run_filter("any(.[]; . >= 3)", [1, 2, 3]).values to be [yes]
+    expect app_jq_lite.run_filter("all(.[]; . >= 1)", [1, 2, 3]).values to be [yes]
+    expect app_jq_lite.run_filter("any(.[]; . > 5)", [1, 2, 3]).values to be [no]
+    expect app_jq_lite.run_filter("all(.[]; . > 1)", [1, 2, 3]).values to be [no]
+    expect app_jq_lite.run_filter("map(.name)", {b: {name: "Bob"}, a: {name: "Ada"}}).values to be [["Bob", "Ada"]]
+end
+
+test "app-jq-lite: streams recover at line boundaries after malformed records"
+    import app_jq_lite
+    set unterminated to app_jq_lite.run_stream(".x", "{\"x\":1}\n\"unterminated\n{\"x\":3}\n")
+    expect unterminated.ok to be no
+    expect unterminated.values to be [1, 3]
+    expect unterminated.documents to be 3
+    expect length(unterminated.errors) to be 1
+    expect text.contains(unterminated.errors[0].message, "line 2") to be yes
+    set loose_array to app_jq_lite.run_stream(".x", "{\"x\":1}\n[1,\n{\"x\":3}\n")
+    expect loose_array.ok to be no
+    expect loose_array.values to be [1, 3]
+    expect loose_array.documents to be 3
+    set loose_object to app_jq_lite.run_stream(".x", "{\"x\":1}\n{\"x\":2\n{\"x\":3}\n")
+    expect loose_object.ok to be no
+    expect loose_object.values to be [1, 3]
+end
+
+test "app-jq-lite: long CLI options multiple files raw values and read errors"
+    import app_jq_lite
+    set first_path to "tests/.ajl_multi_a.ndjson"
+    set second_path to "tests/.ajl_multi_b.ndjson"
+    files.write(first_path, "{\"x\":1,\"name\":\"one\"}\n{\"x\":2,\"name\":\"two\"}\n")
+    files.write(second_path, "{\"x\":3,\"name\":\"three\"}\n")
+    set compact to app_jq_lite.run_command(["--compact-output", ".x", first_path, second_path])
+    expect compact.ok to be yes
+    expect compact.output to be "1\n2\n3"
+    expect compact.documents to be 3
+    set raw to app_jq_lite.run_command(["--raw-output", ".name", first_path, second_path])
+    expect raw.ok to be yes
+    expect raw.output to be "one\ntwo\nthree"
+    set non_text to app_jq_lite.run_command(["-r", ".x", first_path])
+    expect non_text.output to be "1\n2"
+    set missing to app_jq_lite.run_command([".x", "tests/.ajl_does_not_exist.json"])
+    expect missing.ok to be no
+    expect missing.exit_code is not 0 to be yes
+    expect text.contains(missing.message, "cannot read") to be yes
+    if files.exists(first_path) is yes then
+        files.delete(first_path)
+    end
+    if files.exists(second_path) is yes then
+        files.delete(second_path)
+    end
+end
+
+test "app-jq-lite: larger NDJSON streams preserve order and compact output"
+    import app_jq_lite
+    set path to "tests/.ajl_many.ndjson"
+    set body to ""
+    set i to 0
+    while i < 200
+        set body to body + "{\"i\":" + to_text(i) + "}\n"
+        set i to i + 1
+    end
+    files.write(path, body)
+    set result to app_jq_lite.run_command(["-c", ".i", path])
+    expect result.ok to be yes
+    expect result.documents to be 200
+    expect length(result.values) to be 200
+    expect result.values[0] to be 0
+    expect result.values[199] to be 199
+    expect text.starts_with(result.output, "0\n1\n2") to be yes
+    set streamed to app_jq_lite.run_stream(".i", body)
+    expect streamed.ok to be yes
+    expect streamed.documents to be 200
+    expect streamed.values[100] to be 100
+    if files.exists(path) is yes then
+        files.delete(path)
+    end
+end
