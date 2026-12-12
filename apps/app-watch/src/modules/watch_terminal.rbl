@@ -1,0 +1,446 @@
+// watch_terminal: alternate-screen lifecycle, safe repainting and rendering.
+//
+// All escape sequences are emitted from this module so the engine can paint a
+// frame without knowing terminal details. Every enter is paired with an
+// idempotent leave, which is what the signal-safe teardown path calls.
+module WatchTerminal
+    constant WT_DEFAULT_COLUMNS to 80
+    constant WT_DEFAULT_ROWS to 24
+    constant WT_MIN_COLUMNS to 20
+    constant WT_MAX_COLUMNS to 10000
+    constant WT_MIN_ROWS to 5
+    constant WT_MAX_ROWS to 10000
+    constant WT_TAB_WIDTH to 4
+
+    to wt_esc()
+        give back bytes.text([27])
+    end
+
+    to wt_enter_alternate()
+        set wt_e to wt_esc()
+        give back wt_e + "[?1049h" + wt_e + "[?25l" + wt_e + "[H" + wt_e + "[2J"
+    end
+
+    to wt_leave_alternate()
+        set wt_e to wt_esc()
+        give back wt_e + "[?25h" + wt_e + "[?1049l"
+    end
+
+    to wt_clear_screen()
+        set wt_e to wt_esc()
+        give back wt_e + "[2J" + wt_e + "[H"
+    end
+
+    to wt_clear_to_end()
+        give back wt_esc() + "[J"
+    end
+
+    to wt_reset()
+        give back wt_esc() + "[0m"
+    end
+
+    to wt_reverse()
+        give back wt_esc() + "[7m"
+    end
+
+    to wt_bold()
+        give back wt_esc() + "[1m"
+    end
+
+    to wt_dim()
+        give back wt_esc() + "[2m"
+    end
+
+    to wt_clamp(value, minimum, maximum)
+        if value < minimum then
+            give back minimum
+        end
+        if value > maximum then
+            give back maximum
+        end
+        give back value
+    end
+
+    to wt_number_or(value, fallback)
+        if is_number(value) then
+            give back value
+        end
+        if is_text(value) then
+            try
+                give back to_number(text.trim(value))
+            catch error of Error wt_problem
+                give back fallback
+            end
+        end
+        give back fallback
+    end
+
+    to wt_columns(value)
+        give back wt_clamp(math.floor(wt_number_or(value, WT_DEFAULT_COLUMNS)), WT_MIN_COLUMNS, WT_MAX_COLUMNS)
+    end
+
+    to wt_rows(value)
+        give back wt_clamp(math.floor(wt_number_or(value, WT_DEFAULT_ROWS)), WT_MIN_ROWS, WT_MAX_ROWS)
+    end
+
+    to wt_char_code(character)
+        set wt_bytes to bytes.from_text(character)
+        if length(wt_bytes) is 0 then
+            give back 0
+        end
+        give back wt_bytes[0]
+    end
+
+    to wt_skip_escape(value, index)
+        set wt_length to length(value)
+        if index + 1 >= wt_length then
+            give back wt_length
+        end
+        set wt_next to text.slice(value, index + 1, 1)
+        if wt_next is "[" then
+            set wt_i to index + 2
+            while wt_i < wt_length
+                set wt_code to wt_char_code(text.slice(value, wt_i, 1))
+                if wt_code >= 64 and wt_code <= 126 then
+                    give back wt_i + 1
+                end
+                set wt_i to wt_i + 1
+            end
+            give back wt_length
+        end
+        if wt_next is "]" then
+            set wt_i to index + 2
+            while wt_i < wt_length
+                set wt_code to wt_char_code(text.slice(value, wt_i, 1))
+                if wt_code is 7 then
+                    give back wt_i + 1
+                end
+                if wt_code is 27 then
+                    if wt_i + 1 < wt_length and text.slice(value, wt_i + 1, 1) is "\\" then
+                        give back wt_i + 2
+                    end
+                end
+                set wt_i to wt_i + 1
+            end
+            give back wt_length
+        end
+        give back index + 2
+    end
+
+    // Strip terminal control sequences from command output so a watched
+    // program cannot move the cursor, clear the screen or inject escapes.
+    // Newlines and tabs are preserved; other C0 controls become a visible '?'
+    // and DEL is removed.
+
+    to wt_sanitize_text(value)
+        if is_text(value) is no then
+            give back ""
+        end
+        set wt_out to ""
+        set wt_i to 0
+        set wt_length to length(value)
+        while wt_i < wt_length
+            set wt_character to text.slice(value, wt_i, 1)
+            set wt_code to wt_char_code(wt_character)
+            if wt_code is 27 then
+                set wt_i to wt_skip_escape(value, wt_i)
+            else if wt_code is 10 then
+                set wt_out to wt_out + "\n"
+                set wt_i to wt_i + 1
+            else if wt_code is 9 then
+                set wt_out to wt_out + "\t"
+                set wt_i to wt_i + 1
+            else if wt_code is 13 then
+                set wt_i to wt_i + 1
+            else if wt_code is 127 then
+                set wt_i to wt_i + 1
+            else if wt_code < 32 then
+                set wt_out to wt_out + "?"
+                set wt_i to wt_i + 1
+            else
+                set wt_out to wt_out + wt_character
+                set wt_i to wt_i + 1
+            end
+        end
+        give back wt_out
+    end
+
+    to wt_expand_tabs(value, tab_width)
+        set wt_width to wt_clamp(math.floor(tab_width), 1, 16)
+        set wt_out to ""
+        set wt_column to 0
+        set wt_i to 0
+        while wt_i < length(value)
+            set wt_character to text.slice(value, wt_i, 1)
+            if wt_character is "\t" then
+                set wt_spaces to wt_width - (wt_column mod wt_width)
+                set wt_s to 0
+                while wt_s < wt_spaces
+                    set wt_out to wt_out + " "
+                    set wt_s to wt_s + 1
+                end
+                set wt_column to wt_column + wt_spaces
+            else
+                set wt_out to wt_out + wt_character
+                set wt_column to wt_column + 1
+            end
+            set wt_i to wt_i + 1
+        end
+        give back wt_out
+    end
+
+    to wt_fit_line(value, columns)
+        set wt_width to math.floor(wt_number_or(columns, WT_DEFAULT_COLUMNS))
+        set wt_width to wt_clamp(wt_width, 1, WT_MAX_COLUMNS)
+        if length(value) <= wt_width then
+            give back value
+        end
+        if wt_width <= 3 then
+            give back text.slice(value, 0, wt_width)
+        end
+        give back text.slice(value, 0, wt_width - 3) + "..."
+    end
+
+    to wt_format_seconds(value)
+        if is_number(value) is no then
+            give back "0"
+        end
+        if value is math.floor(value) then
+            give back to_text(math.floor(value))
+        end
+        give back to_text(value)
+    end
+
+    to wt_highlight(line)
+        give back wt_reverse() + line + wt_reset()
+    end
+
+    to wt_terminal_new(columns, rows)
+        give back {
+            active: no,
+            columns: wt_columns(columns),
+            rows: wt_rows(rows),
+            enters: 0,
+            leaves: 0,
+            paints: 0,
+            resizes: 0,
+            last_signal: ""
+        }
+    end
+
+    to wt_terminal_resize(term, columns, rows)
+        set wt_term to term
+        set wt_term.columns to wt_columns(columns)
+        set wt_term.rows to wt_rows(rows)
+        set wt_term.resizes to term.resizes + 1
+        give back wt_term
+    end
+
+    to wt_terminal_enter(term)
+        set wt_term to term
+        if term.active is yes then
+            give back {terminal: wt_term, output: "", entered: no}
+        end
+        set wt_term.active to yes
+        set wt_term.enters to term.enters + 1
+        set wt_term.last_signal to ""
+        give back {terminal: wt_term, output: wt_enter_alternate(), entered: yes}
+    end
+
+    to wt_terminal_leave(term)
+        set wt_term to term
+        if term.active is no then
+            give back {terminal: wt_term, output: "", left: no}
+        end
+        set wt_term.active to no
+        set wt_term.leaves to term.leaves + 1
+        give back {terminal: wt_term, output: wt_leave_alternate(), left: yes}
+    end
+
+    to wt_signal_name(sig)
+        if sig is nothing then
+            give back ""
+        end
+        if is_text(sig) then
+            set wt_text to text.lowercase(text.trim(sig))
+            if wt_text is "2" or wt_text is "sigint" or wt_text is "int" then
+                give back "SIGINT"
+            end
+            if wt_text is "15" or wt_text is "sigterm" or wt_text is "term" then
+                give back "SIGTERM"
+            end
+            if wt_text is "1" or wt_text is "sighup" or wt_text is "hup" then
+                give back "SIGHUP"
+            end
+            if wt_text is "3" or wt_text is "sigquit" or wt_text is "quit" then
+                give back "SIGQUIT"
+            end
+            if wt_text is "exit" or wt_text is "normal" then
+                give back "EXIT"
+            end
+            give back text.uppercase(text.trim(sig))
+        end
+        if is_number(sig) then
+            if sig is 2 then
+                give back "SIGINT"
+            end
+            if sig is 15 then
+                give back "SIGTERM"
+            end
+            if sig is 1 then
+                give back "SIGHUP"
+            end
+            if sig is 3 then
+                give back "SIGQUIT"
+            end
+            give back "SIG" + to_text(math.floor(sig))
+        end
+        give back to_text(sig)
+    end
+
+    to wt_terminal_teardown(term, sig)
+        set wt_name to wt_signal_name(sig)
+        set wt_result to wt_terminal_leave(term)
+        set wt_term to wt_result.terminal
+        set wt_term.last_signal to wt_name
+        set wt_output to wt_result.output
+        if wt_output is not "" and wt_name is not "" and wt_name is not "EXIT" then
+            set wt_output to wt_output + "\n"
+        end
+        give back {terminal: wt_term, output: wt_output, left: wt_result.left, signal: wt_name}
+    end
+
+    to wt_terminal_paint(term, frame)
+        set wt_term to term
+        if term.active is no then
+            give back {terminal: wt_term, output: frame, painted: no}
+        end
+        set wt_term.paints to term.paints + 1
+        give back {terminal: wt_term, output: wt_esc() + "[H" + frame + wt_clear_to_end(), painted: yes}
+    end
+
+    to wt_terminal_summary(term)
+        give back {
+            active: term.active,
+            columns: term.columns,
+            rows: term.rows,
+            enters: term.enters,
+            leaves: term.leaves,
+            paints: term.paints,
+            resizes: term.resizes,
+            last_signal: term.last_signal
+        }
+    end
+
+    to wt_tail(lines, limit)
+        if limit <= 0 then
+            give back []
+        end
+        if length(lines) <= limit then
+            give back lines
+        end
+        set wt_out to []
+        set wt_i to length(lines) - limit
+        while wt_i < length(lines)
+            set wt_out to push(wt_out, lines[wt_i])
+            set wt_i to wt_i + 1
+        end
+        give back wt_out
+    end
+
+    to wt_field(rec, field_name, fallback)
+        if is_record(rec) is no then
+            give back fallback
+        end
+        for each wt_key in keys(rec)
+            if wt_key is field_name then
+                give back collections.field(rec, field_name)
+            end
+        end
+        give back fallback
+    end
+
+    to wt_status_text(view)
+        set wt_parts to []
+        if is_number(wt_field(view, "run", 0)) then
+            set wt_parts to push(wt_parts, "run " + to_text(math.floor(wt_field(view, "run", 0))))
+        end
+        if wt_field(view, "exit_code", nothing) is not nothing then
+            set wt_parts to push(wt_parts, "exit " + to_text(math.floor(wt_field(view, "exit_code", 0))))
+        end
+        set wt_signal to wt_field(view, "signal", "")
+        if is_text(wt_signal) and wt_signal is not "" then
+            set wt_parts to push(wt_parts, wt_signal)
+        end
+        set wt_duration to wt_field(view, "duration", nothing)
+        if is_number(wt_duration) then
+            set wt_parts to push(wt_parts, wt_format_seconds(wt_duration) + "s")
+        end
+        set wt_summary to wt_field(view, "summary", "")
+        if is_text(wt_summary) and wt_summary is not "" then
+            set wt_parts to push(wt_parts, wt_summary)
+        end
+        if length(wt_parts) is 0 then
+            give back ""
+        end
+        give back text.join(wt_parts, "  ")
+    end
+
+    to wt_render_frame(diff, options, view)
+        set wt_cols to wt_columns(wt_field(view, "columns", WT_DEFAULT_COLUMNS))
+        set wt_rows_count to wt_rows(wt_field(view, "rows", WT_DEFAULT_ROWS))
+        set wt_header to []
+        if wt_field(options, "no_title", no) is no then
+            set wt_interval to wt_field(options, "interval", 0)
+            set wt_command to wt_field(options, "command_text", "")
+            set wt_title to "Every " + wt_format_seconds(wt_interval) + "s: " + wt_command
+            set wt_header to push(wt_header, wt_fit_line(wt_title, wt_cols))
+            set wt_status to wt_status_text(view)
+            if wt_status is not "" then
+                set wt_header to push(wt_header, wt_fit_line(wt_status, wt_cols))
+            end
+        end
+        set wt_available to wt_rows_count - length(wt_header)
+        if wt_available < 1 then
+            set wt_available to 1
+        end
+        set wt_plain to []
+        set wt_changed to []
+        set wt_index to 0
+        for each wt_item in diff.current
+            set wt_text to wt_expand_tabs(wt_sanitize_text(wt_item.text), WT_TAB_WIDTH)
+            set wt_text to wt_fit_line(wt_text, wt_cols)
+            set wt_plain to push(wt_plain, wt_text)
+            set wt_changed to push(wt_changed, wt_item.changed)
+            set wt_index to wt_index + 1
+        end
+        if length(wt_plain) is 0 then
+            set wt_plain to ["(no output)"]
+            set wt_changed to [no]
+        end
+        set wt_offset to length(wt_plain) - wt_available
+        if wt_offset < 0 then
+            set wt_offset to 0
+        end
+        set wt_body to []
+        set wt_i to wt_offset
+        while wt_i < length(wt_plain)
+            set wt_line to wt_plain[wt_i]
+            if wt_field(view, "diff", no) is yes and wt_changed[wt_i] is yes then
+                set wt_line to wt_highlight(wt_line)
+            end
+            set wt_body to push(wt_body, wt_line)
+            set wt_i to wt_i + 1
+        end
+        set wt_all to []
+        for each wt_head in wt_header
+            set wt_all to push(wt_all, wt_head)
+        end
+        for each wt_body_line in wt_body
+            set wt_all to push(wt_all, wt_body_line)
+        end
+        give back text.join(wt_all, "\n")
+    end
+
+    export all
+end

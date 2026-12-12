@@ -1,0 +1,14 @@
+// app-watch canonical entry point. Implementation lives in src/modules.
+//
+// Redblue v0.16 resolves only directly imported module functions when a
+// module imports another module transitively, so load the leaf modules before
+// watch_core here. watch_core also imports them for standalone use.
+import watch_diff
+import watch_terminal
+import watch_scheduler
+import watch_core
+
+watch_diff.wd_empty()
+watch_terminal.wt_terminal_new(80, 24)
+watch_scheduler.ws_new(2, 0, no)
+watch_core.wc_main(sys.argv())

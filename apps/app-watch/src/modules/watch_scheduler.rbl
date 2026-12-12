@@ -1,0 +1,168 @@
+// watch_scheduler: deterministic interval scheduling for app-watch.
+//
+// A run never overlaps the previous one. In ordinary mode the next run is
+// scheduled after the command finishes. With --precise the cadence is anchored
+// to the original start time; missed slots after a long run are counted as
+// skips instead of being fired in a burst.
+module WatchScheduler
+    constant WS_DEFAULT_INTERVAL to 2
+    constant WS_MAX_INTERVAL to 86400
+    constant WS_MIN_INTERVAL to 0.000001
+
+    to ws_number(value, fallback)
+        if is_number(value) then
+            give back value
+        end
+        if is_text(value) is no then
+            give back fallback
+        end
+        try
+            give back to_number(text.trim(value))
+        catch error of Error ws_problem
+            give back fallback
+        end
+    end
+
+    to ws_validate_number(value, original)
+        if value <= 0 then
+            give back {ok: no, value: WS_DEFAULT_INTERVAL, message: "interval must be greater than zero"}
+        end
+        if value < WS_MIN_INTERVAL then
+            give back {ok: no, value: WS_DEFAULT_INTERVAL, message: "interval is too small; minimum is 0.000001 seconds"}
+        end
+        if value > WS_MAX_INTERVAL then
+            give back {ok: no, value: WS_DEFAULT_INTERVAL, message: "interval is too large; maximum is 86400 seconds"}
+        end
+        give back {ok: yes, value: value, message: ""}
+    end
+
+    to ws_validate_interval(value)
+        if is_number(value) is no then
+            if is_text(value) is no then
+                give back {ok: no, value: WS_DEFAULT_INTERVAL, message: "interval must be a number"}
+            end
+            set ws_clean to text.trim(value)
+            if regex.is_match(ws_clean, "^[+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$") is no then
+                give back {ok: no, value: WS_DEFAULT_INTERVAL, message: "invalid interval: " + value}
+            end
+            try
+                set ws_parsed to to_number(ws_clean)
+            catch error of Error ws_problem
+                give back {ok: no, value: WS_DEFAULT_INTERVAL, message: "interval is too large; maximum is 86400 seconds"}
+            end
+            give back ws_validate_number(ws_parsed, value)
+        end
+        give back ws_validate_number(value, to_text(value))
+    end
+
+    to ws_new(interval, now, precise)
+        set ws_validated to ws_validate_interval(interval)
+        set ws_interval to ws_validated.value
+        if ws_validated.ok is no then
+            set ws_interval to WS_DEFAULT_INTERVAL
+        end
+        set ws_start to ws_number(now, 0)
+        give back {
+            interval: ws_interval,
+            precise: precise is yes,
+            started_at: ws_start,
+            next_due: ws_start,
+            running: no,
+            runs: 0,
+            skips: 0,
+            overruns: 0,
+            last_start: 0,
+            last_finish: 0,
+            last_duration: 0,
+            last_exit: nothing,
+            valid: ws_validated.ok,
+            error: ws_validated.message
+        }
+    end
+
+    to ws_due(scheduler, now)
+        if scheduler.running is yes then
+            give back no
+        end
+        give back ws_number(now, 0) >= scheduler.next_due
+    end
+
+    to ws_begin(scheduler, now)
+        if scheduler.running is yes then
+            give back {ok: no, scheduler: scheduler, message: "a command is already running"}
+        end
+        set ws_now to ws_number(now, scheduler.next_due)
+        set ws_scheduler to scheduler
+        set ws_scheduler.running to yes
+        set ws_scheduler.runs to scheduler.runs + 1
+        set ws_scheduler.last_start to ws_now
+        give back {ok: yes, scheduler: ws_scheduler, message: ""}
+    end
+
+    to ws_complete(scheduler, now, exit_code)
+        if scheduler.running is no then
+            give back {ok: no, scheduler: scheduler, message: "no command is running"}
+        end
+        set ws_finish to ws_number(now, scheduler.last_start)
+        if ws_finish < scheduler.last_start then
+            set ws_finish to scheduler.last_start
+        end
+        set ws_duration to ws_finish - scheduler.last_start
+        set ws_scheduler to scheduler
+        set ws_scheduler.running to no
+        set ws_scheduler.last_finish to ws_finish
+        set ws_scheduler.last_duration to ws_duration
+        set ws_scheduler.last_exit to exit_code
+        if ws_duration > scheduler.interval then
+            set ws_scheduler.overruns to scheduler.overruns + 1
+        end
+        if scheduler.precise is yes then
+            set ws_next to scheduler.next_due + scheduler.interval
+            set ws_skips to scheduler.skips
+            while ws_next <= ws_finish
+                set ws_next to ws_next + scheduler.interval
+                set ws_skips to ws_skips + 1
+            end
+            set ws_scheduler.next_due to ws_next
+            set ws_scheduler.skips to ws_skips
+        else
+            set ws_scheduler.next_due to ws_finish + scheduler.interval
+        end
+        give back {ok: yes, scheduler: ws_scheduler, message: ""}
+    end
+
+    to ws_cancel(scheduler, now)
+        set ws_scheduler to scheduler
+        set ws_scheduler.running to no
+        set ws_scheduler.next_due to ws_number(now, scheduler.next_due)
+        give back ws_scheduler
+    end
+
+    to ws_advance(scheduler, now)
+        set ws_now to ws_number(now, scheduler.next_due)
+        set ws_scheduler to scheduler
+        while ws_scheduler.next_due <= ws_now
+            set ws_scheduler.next_due to ws_scheduler.next_due + scheduler.interval
+            set ws_scheduler.skips to ws_scheduler.skips + 1
+        end
+        give back ws_scheduler
+    end
+
+    to ws_summary(scheduler)
+        give back {
+            interval: scheduler.interval,
+            precise: scheduler.precise,
+            next_due: scheduler.next_due,
+            running: scheduler.running,
+            runs: scheduler.runs,
+            skips: scheduler.skips,
+            overruns: scheduler.overruns,
+            last_start: scheduler.last_start,
+            last_finish: scheduler.last_finish,
+            last_duration: scheduler.last_duration,
+            last_exit: scheduler.last_exit
+        }
+    end
+
+    export all
+end

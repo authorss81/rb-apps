@@ -1,0 +1,747 @@
+// watch_core: options, scheduler engine and CLI for app-watch.
+//
+// The terminal and diff layers are independent. This module wires them to a
+// runner boundary, owns idempotent teardown, and exposes a deterministic
+// session driver so the loop can be tested without sleeping or spawning a
+// real process.
+import watch_diff
+import watch_terminal
+import watch_scheduler
+
+module WatchCore
+    constant APP_NAME to "app-watch"
+    constant APP_VERSION to "0.1.0"
+    constant WC_DEFAULT_MAX_RUNS to 0
+    constant WATCH_BLOCKED_MESSAGE to "command execution is unavailable in this Redblue build; inject a runner with watch_main_with_runner"
+    constant WC_EXIT_OK to 0
+    constant WC_EXIT_USAGE to 2
+
+    to wc_text_or(value, fallback)
+        if is_text(value) then
+            give back value
+        end
+        give back fallback
+    end
+
+    to wc_number_or(value, fallback)
+        if is_number(value) then
+            give back value
+        end
+        give back fallback
+    end
+
+    to wc_integer_or(value, fallback)
+        if is_number(value) then
+            give back math.floor(value)
+        end
+        if is_text(value) then
+            try
+                give back math.floor(to_number(text.trim(value)))
+            catch error of Error wc_problem
+                give back fallback
+            end
+        end
+        give back fallback
+    end
+
+    to wc_field(rec, field_name, fallback)
+        if is_record(rec) is no then
+            give back fallback
+        end
+        for each wc_key in keys(rec)
+            if wc_key is field_name then
+                give back collections.field(rec, field_name)
+            end
+        end
+        give back fallback
+    end
+
+    to wc_has_field(rec, field_name)
+        if is_record(rec) is no then
+            give back no
+        end
+        for each wc_key in keys(rec)
+            if wc_key is field_name then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to wc_now()
+        set wc_clock to time.now()
+        give back wc_clock.seconds + wc_clock.nanoseconds / 1000000000
+    end
+
+    to wc_sleep(seconds)
+        set wc_seconds to wc_number_or(seconds, 0)
+        if wc_seconds > 0 then
+            time.sleep(wc_seconds)
+        end
+    end
+
+    to wc_default_options()
+        give back {
+            command: [],
+            command_text: "",
+            interval: 2,
+            diff: no,
+            diff_permanent: no,
+            no_title: no,
+            precise: no,
+            color: yes,
+            max_runs: WC_DEFAULT_MAX_RUNS,
+            once: no,
+            columns: 80,
+            rows: 24,
+            help: no,
+            version: no,
+            error: ""
+        }
+    end
+
+    to wc_usage()
+        set wu_lines to [
+            APP_NAME + " " + APP_VERSION + " - run a command periodically and highlight changed output",
+            "",
+            "Usage:",
+            "  rb run src/app-watch.rbl [options] -- COMMAND [ARGUMENTS...]",
+            "  rb run src/app-watch.rbl [options] COMMAND [ARGUMENTS...]",
+            "",
+            "Options:",
+            "  -n, --interval SECONDS   seconds between runs (default 2)",
+            "  -d, --differences        highlight lines that changed since the previous run",
+            "      --differences=permanent",
+            "                           keep highlighting changed lines for the session",
+            "  -t, --no-title           hide the command/status header",
+            "      --precise            keep a fixed cadence; missed slots are skipped",
+            "      --max-runs N         stop after N completed runs (0 means no limit)",
+            "      --once               stop after the first completed run",
+            "      --width N            render width in columns (default 80)",
+            "      --height N           render height in rows (default 24)",
+            "  -h, --help               show this help",
+            "  -V, --version            show the version",
+            "",
+            "The screen is painted in the alternate screen buffer and restored on",
+            "normal exit or when the host calls watch_engine_shutdown for SIGINT or",
+            "SIGTERM. Numeric interval arguments are validated before the loop starts.",
+            "",
+            "Redblue v0.16 has no process-spawn, shell-exec or signal-handler API.",
+            "The CLI therefore reports the blocked child runner. Embedders call",
+            "watch_main_with_runner with a runner function, or drive watch_engine_tick",
+            "directly. The missing core features are recorded in docs/ledger/app-watch.md."
+        ]
+        give back text.join(wu_lines, "\n")
+    end
+
+    to wc_version()
+        give back APP_NAME + " " + APP_VERSION
+    end
+
+    to wc_split_option(token)
+        set ws_name to token
+        set ws_inline to ""
+        set ws_had_equals to no
+        if text.contains(token, "=") then
+            set ws_index to text.index_of(token, "=")
+            set ws_name to text.slice(token, 0, ws_index)
+            set ws_inline to text.slice(token, ws_index + 1, length(token) - ws_index - 1)
+            set ws_had_equals to yes
+        end
+        give back {name: ws_name, inline: ws_inline, had_equals: ws_had_equals}
+    end
+
+    to wc_take_value(args, index, inline_value, had_equals, option_name)
+        if had_equals is yes then
+            give back {ok: yes, value: inline_value, next: index + 1, message: ""}
+        end
+        if index + 1 < length(args) then
+            give back {ok: yes, value: args[index + 1], next: index + 2, message: ""}
+        end
+        give back {ok: no, value: "", next: index + 1, message: "missing value for " + option_name}
+    end
+
+    to wc_set_interval(options, value, option_name)
+        set wi_validated to watch_scheduler.ws_validate_interval(value)
+        set wi_options to options
+        if wi_validated.ok is no then
+            set wi_options.error to option_name + ": " + wi_validated.message
+        else
+            set wi_options.interval to wi_validated.value
+        end
+        give back wi_options
+    end
+
+    to wc_parse_interval(options, args, index, inline_value, had_equals, option_name)
+        set wp_got to wc_take_value(args, index, inline_value, had_equals, option_name)
+        if wp_got.ok is no then
+            set wp_options to options
+            set wp_options.error to wp_got.message
+            give back {options: wp_options, next: wp_got.next}
+        end
+        give back {options: wc_set_interval(options, wp_got.value, option_name), next: wp_got.next}
+    end
+
+    to wc_parse_max_runs(options, args, index, inline_value, had_equals)
+        set wm_got to wc_take_value(args, index, inline_value, had_equals, "--max-runs")
+        set wm_options to options
+        if wm_got.ok is no then
+            set wm_options.error to wm_got.message
+            give back {options: wm_options, next: wm_got.next}
+        end
+        set wm_clean to text.trim(to_text(wm_got.value))
+        if regex.is_match(wm_clean, "^[+]?[0-9]+$") is no then
+            set wm_options.error to "invalid number for --max-runs: " + to_text(wm_got.value)
+            give back {options: wm_options, next: wm_got.next}
+        end
+        set wm_count to wc_integer_or(wm_clean, -1)
+        if wm_count < 0 then
+            set wm_options.error to "invalid number for --max-runs: " + to_text(wm_got.value)
+        else
+            set wm_options.max_runs to wm_count
+        end
+        give back {options: wm_options, next: wm_got.next}
+    end
+
+    to wc_parse_size(options, args, index, inline_value, had_equals, option_name, field, default_value, maximum)
+        set wz_got to wc_take_value(args, index, inline_value, had_equals, option_name)
+        set wz_options to options
+        if wz_got.ok is no then
+            set wz_options.error to wz_got.message
+            give back {options: wz_options, next: wz_got.next}
+        end
+        set wz_clean to text.trim(to_text(wz_got.value))
+        if regex.is_match(wz_clean, "^[+]?[0-9]+$") is no then
+            set wz_options.error to "invalid number for " + option_name + ": " + to_text(wz_got.value)
+            give back {options: wz_options, next: wz_got.next}
+        end
+        set wz_value to wc_integer_or(wz_clean, -1)
+        if wz_value < 1 then
+            set wz_options.error to option_name + " must be greater than zero"
+        else if wz_value > maximum then
+            set wz_options.error to option_name + " is too large"
+        else if field is "columns" then
+            set wz_options.columns to wz_value
+        else
+            set wz_options.rows to wz_value
+        end
+        give back {options: wz_options, next: wz_got.next}
+    end
+
+    to wc_parse_args(args)
+        set wc_options to wc_default_options()
+        if is_list(args) is no then
+            set wc_options.error to "arguments must be a list"
+            give back wc_options
+        end
+        set wc_i to 0
+        set wc_command_started to no
+        while wc_i < length(args)
+            set wc_token to args[wc_i]
+            if wc_command_started is yes then
+                set wc_options.command to push(wc_options.command, wc_token)
+                set wc_i to wc_i + 1
+            else if wc_token is "--" then
+                set wc_command_started to yes
+                set wc_i to wc_i + 1
+            else if text.starts_with(wc_token, "--") then
+                set wc_parts to wc_split_option(wc_token)
+                set wc_name to wc_parts.name
+                set wc_inline to wc_parts.inline
+                set wc_had to wc_parts.had_equals
+                if wc_name is "--help" then
+                    set wc_options.help to yes
+                    set wc_i to wc_i + 1
+                else if wc_name is "--version" then
+                    set wc_options.version to yes
+                    set wc_i to wc_i + 1
+                else if wc_name is "--interval" then
+                    set wc_got to wc_parse_interval(wc_options, args, wc_i, wc_inline, wc_had, "--interval")
+                    set wc_options to wc_got.options
+                    set wc_i to wc_got.next
+                else if wc_name is "--differences" then
+                    set wc_options.diff to yes
+                    if wc_inline is not "" then
+                        if text.lowercase(wc_inline) is "permanent" then
+                            set wc_options.diff_permanent to yes
+                        else
+                            set wc_options.error to "--differences accepts only 'permanent'"
+                        end
+                    end
+                    set wc_i to wc_i + 1
+                else if wc_name is "--no-title" then
+                    set wc_options.no_title to yes
+                    set wc_i to wc_i + 1
+                else if wc_name is "--precise" then
+                    set wc_options.precise to yes
+                    set wc_i to wc_i + 1
+                else if wc_name is "--max-runs" then
+                    set wc_got to wc_parse_max_runs(wc_options, args, wc_i, wc_inline, wc_had)
+                    set wc_options to wc_got.options
+                    set wc_i to wc_got.next
+                else if wc_name is "--once" then
+                    set wc_options.once to yes
+                    set wc_options.max_runs to 1
+                    set wc_i to wc_i + 1
+                else if wc_name is "--width" then
+                    set wc_got to wc_parse_size(wc_options, args, wc_i, wc_inline, wc_had, "--width", "columns", 80, 10000)
+                    set wc_options to wc_got.options
+                    set wc_i to wc_got.next
+                else if wc_name is "--height" then
+                    set wc_got to wc_parse_size(wc_options, args, wc_i, wc_inline, wc_had, "--height", "rows", 24, 10000)
+                    set wc_options to wc_got.options
+                    set wc_i to wc_got.next
+                else
+                    set wc_options.error to "unknown option: " + wc_token
+                    give back wc_options
+                end
+            else if wc_token is "-h" then
+                set wc_options.help to yes
+                set wc_i to wc_i + 1
+            else if wc_token is "-V" then
+                set wc_options.version to yes
+                set wc_i to wc_i + 1
+            else if wc_token is "-d" then
+                set wc_options.diff to yes
+                set wc_i to wc_i + 1
+            else if text.starts_with(wc_token, "-d=") then
+                set wc_options.diff to yes
+                set wc_dinline to text.slice(wc_token, 3, length(wc_token) - 3)
+                if text.lowercase(wc_dinline) is "permanent" then
+                    set wc_options.diff_permanent to yes
+                else
+                    set wc_options.error to "-d accepts only 'permanent'"
+                end
+                set wc_i to wc_i + 1
+            else if wc_token is "-t" then
+                set wc_options.no_title to yes
+                set wc_i to wc_i + 1
+            else if wc_token is "-n" then
+                set wc_got to wc_parse_interval(wc_options, args, wc_i, "", no, "-n")
+                set wc_options to wc_got.options
+                set wc_i to wc_got.next
+            else if text.starts_with(wc_token, "-n") and length(wc_token) > 2 then
+                set wc_ninline to text.slice(wc_token, 2, length(wc_token) - 2)
+                if text.starts_with(wc_ninline, "=") then
+                    set wc_ninline to text.slice(wc_ninline, 1, length(wc_ninline) - 1)
+                end
+                set wc_got to wc_parse_interval(wc_options, args, wc_i, wc_ninline, yes, "-n")
+                set wc_options to wc_got.options
+                set wc_i to wc_got.next
+            else if text.starts_with(wc_token, "-") then
+                set wc_options.error to "unknown option: " + wc_token
+                give back wc_options
+            else
+                set wc_command_started to yes
+                set wc_options.command to push(wc_options.command, wc_token)
+                set wc_i to wc_i + 1
+            end
+        end
+        set wc_options.command_text to text.join(wc_options.command, " ")
+        if wc_options.error is "" and wc_options.help is no and wc_options.version is no and length(wc_options.command) is 0 then
+            set wc_options.error to "no command given; use -- COMMAND [ARGUMENTS...]"
+        end
+        give back wc_options
+    end
+
+    // ---- runner boundary ----------------------------------------------------
+
+    to wc_normalize_outcome(raw)
+        if raw is nothing then
+            give back {ok: no, exit_code: 127, signal: "", stdout: "", stderr: "", duration: 0, error: WATCH_BLOCKED_MESSAGE}
+        end
+        if is_text(raw) then
+            give back {ok: yes, exit_code: 0, signal: "", stdout: raw, stderr: "", duration: 0, error: ""}
+        end
+        if is_list(raw) then
+            give back {ok: yes, exit_code: 0, signal: "", stdout: text.join(raw, "\n"), stderr: "", duration: 0, error: ""}
+        end
+        if is_record(raw) is no then
+            give back {ok: no, exit_code: 1, signal: "", stdout: "", stderr: "", duration: 0, error: "runner returned an unsupported outcome"}
+        end
+        set wn_code to wc_integer_or(wc_field(raw, "exit_code", wc_field(raw, "status", wc_field(raw, "code", 0))), 0)
+        set wn_signal to watch_terminal.wt_signal_name(wc_field(raw, "signal", ""))
+        if wn_signal is "SIG0" then
+            set wn_signal to ""
+        end
+        set wn_stdout to wc_text_or(wc_field(raw, "stdout", wc_field(raw, "output", "")), "")
+        set wn_stderr to wc_text_or(wc_field(raw, "stderr", ""), "")
+        set wn_combined to wc_field(raw, "combined", nothing)
+        set wn_output to wn_stdout
+        if is_text(wn_combined) then
+            set wn_output to wn_combined
+        else if wn_stderr is not "" then
+            if wn_output is "" then
+                set wn_output to wn_stderr
+            else
+                set wn_output to wn_output + "\n" + wn_stderr
+            end
+        end
+        set wn_duration to wc_number_or(wc_field(raw, "duration", 0), 0)
+        if wn_duration < 0 then
+            set wn_duration to 0
+        end
+        set wn_error to wc_text_or(wc_field(raw, "error", ""), "")
+        set wn_ok to yes
+        if wn_code is not 0 then
+            set wn_ok to no
+        end
+        if wn_signal is not "" then
+            set wn_ok to no
+        end
+        if wc_has_field(raw, "ok") and wc_field(raw, "ok", yes) is no then
+            set wn_ok to no
+        end
+        if wn_ok is no and wn_error is "" then
+            if wn_signal is not "" then
+                set wn_error to "command terminated by signal " + wn_signal
+            else
+                set wn_error to "command exited with status " + to_text(wn_code)
+            end
+        end
+        give back {ok: wn_ok, exit_code: wn_code, signal: wn_signal, stdout: wn_stdout, stderr: wn_stderr, output: wn_output, duration: wn_duration, error: wn_error}
+    end
+
+    to wc_scripted_outcome(runner, request)
+        set wo_outcomes to wc_field(runner, "outcomes", nothing)
+        if is_list(wo_outcomes) is no or length(wo_outcomes) is 0 then
+            give back {ok: no, exit_code: 127, signal: "", stdout: "", stderr: "", duration: 0, error: WATCH_BLOCKED_MESSAGE}
+        end
+        set wo_index to request.sequence - 1
+        if wo_index < 0 then
+            set wo_index to 0
+        end
+        if wo_index >= length(wo_outcomes) then
+            set wo_index to length(wo_outcomes) - 1
+        end
+        give back wo_outcomes[wo_index]
+    end
+
+    to wc_invoke_runner(runner, request)
+        if runner is nothing then
+            give back wc_normalize_outcome(nothing)
+        end
+        set wi_raw to nothing
+        try
+            if is_record(runner) is yes then
+                if wc_has_field(runner, "outcomes") then
+                    set wi_raw to wc_scripted_outcome(runner, request)
+                else
+                    set wi_raw to runner
+                end
+            else
+                set wi_raw to runner(request)
+            end
+        catch error of Error wi_problem
+            set wi_raw to {ok: no, exit_code: 1, signal: "", stdout: "", stderr: "", error: "runner raised: " + to_text(wi_problem)}
+        end
+        give back wc_normalize_outcome(wi_raw)
+    end
+
+    to wc_blocked_runner()
+        give back {outcomes: [{ok: no, exit_code: 127, signal: "", stdout: "", stderr: "", duration: 0, error: WATCH_BLOCKED_MESSAGE}]}
+    end
+
+    // ---- engine -------------------------------------------------------------
+
+    to wc_engine_new_at(options, now)
+        give back {
+            options: options,
+            scheduler: watch_scheduler.ws_new(options.interval, now, options.precise),
+            terminal: watch_terminal.wt_terminal_new(options.columns, options.rows),
+            previous_output: "",
+            permanent: [],
+            runs: 0,
+            failures: 0,
+            first_run: yes,
+            stopped: no,
+            last_result: nothing,
+            last_diff: watch_diff.wd_empty(),
+            last_frame: "",
+            last_exit_code: nothing,
+            last_signal: "",
+            last_error: "",
+            last_output: "",
+            last_duration: 0,
+            last_view: {}
+        }
+    end
+
+    to wc_engine_new(options, now)
+        give back wc_engine_new_at(options, now)
+    end
+
+    to wc_view_for(engine)
+        give back {
+            run: engine.runs,
+            exit_code: engine.last_exit_code,
+            signal: engine.last_signal,
+            duration: engine.last_duration,
+            summary: engine.last_diff.summary,
+            columns: engine.terminal.columns,
+            rows: engine.terminal.rows,
+            diff: engine.options.diff,
+            error: engine.last_error
+        }
+    end
+
+    to wc_render_current(engine)
+        set wc_view to wc_view_for(engine)
+        set wc_engine to engine
+        set wc_engine.last_view to wc_view
+        set wc_frame to watch_terminal.wt_render_frame(engine.last_diff, engine.options, wc_view)
+        set wc_engine.last_frame to wc_frame
+        give back {engine: wc_engine, frame: wc_frame}
+    end
+
+    to wc_engine_start(engine)
+        set ws_entered to watch_terminal.wt_terminal_enter(engine.terminal)
+        set ws_engine to engine
+        set ws_engine.terminal to ws_entered.terminal
+        set ws_rendered to wc_render_current(ws_engine)
+        set ws_engine to ws_rendered.engine
+        set ws_painted to watch_terminal.wt_terminal_paint(ws_engine.terminal, ws_rendered.frame)
+        set ws_engine.terminal to ws_painted.terminal
+        set ws_output to ws_entered.output + ws_painted.output
+        give back {ok: yes, engine: ws_engine, output: ws_output, frame: ws_rendered.frame, entered: ws_entered.entered}
+    end
+
+    to wc_engine_tick(engine, now, runner)
+        set wt_now to wc_number_or(now, 0)
+        set wt_engine to engine
+        if engine.stopped is yes then
+            give back {ok: no, due: no, ran: no, engine: engine, result: nothing, diff: engine.last_diff, frame: engine.last_frame, output: "", stopped: yes, message: "engine is stopped"}
+        end
+        if watch_scheduler.ws_due(engine.scheduler, wt_now) is no then
+            give back {ok: yes, due: no, ran: no, engine: engine, result: nothing, diff: engine.last_diff, frame: engine.last_frame, output: "", stopped: engine.stopped, message: ""}
+        end
+        set wt_begin to watch_scheduler.ws_begin(engine.scheduler, wt_now)
+        if wt_begin.ok is no then
+            give back {ok: no, due: yes, ran: no, engine: engine, result: nothing, diff: engine.last_diff, frame: engine.last_frame, output: "", stopped: engine.stopped, message: wt_begin.message}
+        end
+        set wt_engine.scheduler to wt_begin.scheduler
+        set wt_request to {
+            sequence: wt_begin.scheduler.runs,
+            run: wt_begin.scheduler.runs,
+            command: engine.options.command,
+            command_text: engine.options.command_text,
+            interval: engine.options.interval,
+            precise: engine.options.precise,
+            at: wt_now
+        }
+        set wt_result to wc_invoke_runner(runner, wt_request)
+        set wt_finish to wt_now + wt_result.duration
+        set wt_completed to watch_scheduler.ws_complete(wt_engine.scheduler, wt_finish, wt_result.exit_code)
+        set wt_engine.scheduler to wt_completed.scheduler
+        set wt_clean to watch_terminal.wt_sanitize_text(wt_result.output)
+        set wt_diff to watch_diff.wd_unchanged(wt_clean)
+        set wt_permanent to engine.permanent
+        if engine.options.diff is yes then
+            if engine.first_run is yes then
+                set wt_diff to watch_diff.wd_baseline(watch_diff.wd_diff(engine.previous_output, wt_clean))
+            else
+                set wt_applied to watch_diff.wd_apply_permanent(watch_diff.wd_diff(engine.previous_output, wt_clean), engine.permanent, engine.options.diff_permanent)
+                set wt_diff to wt_applied.diff
+                set wt_permanent to wt_applied.permanent
+            end
+        end
+        set wt_engine.previous_output to wt_clean
+        set wt_engine.last_output to wt_clean
+        set wt_engine.permanent to wt_permanent
+        set wt_engine.last_diff to wt_diff
+        set wt_engine.last_result to wt_result
+        set wt_engine.last_exit_code to wt_result.exit_code
+        set wt_engine.last_signal to wt_result.signal
+        set wt_engine.last_duration to wt_result.duration
+        set wt_engine.runs to engine.runs + 1
+        set wt_engine.first_run to no
+        if wt_result.ok is no then
+            set wt_engine.failures to engine.failures + 1
+            set wt_engine.last_error to wt_result.error
+        else
+            set wt_engine.last_error to ""
+        end
+        set wt_rendered to wc_render_current(wt_engine)
+        set wt_engine to wt_rendered.engine
+        set wt_painted to watch_terminal.wt_terminal_paint(wt_engine.terminal, wt_rendered.frame)
+        set wt_engine.terminal to wt_painted.terminal
+        if engine.options.max_runs > 0 and wt_engine.runs >= engine.options.max_runs then
+            set wt_engine.stopped to yes
+        end
+        give back {
+            ok: wt_result.ok,
+            due: yes,
+            ran: yes,
+            engine: wt_engine,
+            result: wt_result,
+            diff: wt_diff,
+            frame: wt_rendered.frame,
+            output: wt_painted.output,
+            stopped: wt_engine.stopped,
+            message: wt_result.error
+        }
+    end
+
+    to wc_engine_resize(engine, columns, rows)
+        set wr_terminal to watch_terminal.wt_terminal_resize(engine.terminal, columns, rows)
+        set wr_engine to engine
+        set wr_engine.terminal to wr_terminal
+        set wr_rendered to wc_render_current(wr_engine)
+        set wr_engine to wr_rendered.engine
+        set wr_painted to watch_terminal.wt_terminal_paint(wr_engine.terminal, wr_rendered.frame)
+        set wr_engine.terminal to wr_painted.terminal
+        give back {ok: yes, engine: wr_engine, frame: wr_rendered.frame, output: wr_painted.output}
+    end
+
+    to wc_engine_shutdown(engine, sig, now)
+        set wsh_name to watch_terminal.wt_signal_name(sig)
+        set wsh_teardown to watch_terminal.wt_terminal_teardown(engine.terminal, wsh_name)
+        set wsh_engine to engine
+        set wsh_engine.terminal to wsh_teardown.terminal
+        set wsh_engine.stopped to yes
+        if wsh_engine.scheduler.running is yes then
+            set wsh_engine.scheduler to watch_scheduler.ws_cancel(wsh_engine.scheduler, now)
+        end
+        give back {ok: yes, engine: wsh_engine, output: wsh_teardown.output, signal: wsh_name, left: wsh_teardown.left}
+    end
+
+    to wc_engine_handle_signal(engine, sig, now)
+        give back wc_engine_shutdown(engine, sig, now)
+    end
+
+    to wc_engine_summary(engine)
+        give back {
+            app: APP_NAME,
+            version: APP_VERSION,
+            command: engine.options.command_text,
+            runs: engine.runs,
+            failures: engine.failures,
+            stopped: engine.stopped,
+            last_exit_code: engine.last_exit_code,
+            last_signal: engine.last_signal,
+            last_error: engine.last_error,
+            diff: engine.last_diff.summary,
+            scheduler: watch_scheduler.ws_summary(engine.scheduler),
+            terminal: watch_terminal.wt_terminal_summary(engine.terminal)
+        }
+    end
+
+    // ---- deterministic session driver --------------------------------------
+
+    to wc_clock_value(clock)
+        if is_number(clock) then
+            give back clock
+        end
+        if clock is nothing then
+            give back wc_now()
+        end
+        give back clock()
+    end
+
+    to wc_sleep_with(sleeper, seconds)
+        if sleeper is nothing then
+            wc_sleep(seconds)
+        else if is_number(sleeper) then
+            if seconds > 0 then
+                time.sleep(seconds)
+            end
+        else
+            sleeper(seconds)
+        end
+    end
+
+    to wc_main_with_runner(args, runner, clock, sleeper)
+        set mm_options to wc_parse_args(args)
+        if mm_options.help is yes then
+            console.log(wc_usage())
+            give back {ok: yes, status: WC_EXIT_OK, options: mm_options}
+        end
+        if mm_options.version is yes then
+            console.log(wc_version())
+            give back {ok: yes, status: WC_EXIT_OK, options: mm_options}
+        end
+        if mm_options.error is not "" then
+            console.error(APP_NAME + ": " + mm_options.error)
+            give back {ok: no, status: WC_EXIT_USAGE, options: mm_options, message: mm_options.error}
+        end
+        set mm_engine to wc_engine_new(mm_options, wc_clock_value(clock))
+        set mm_started to wc_engine_start(mm_engine)
+        set mm_engine to mm_started.engine
+        if mm_started.output is not "" then
+            say mm_started.output
+        end
+        set mm_running to yes
+        while mm_running is yes
+            set mm_tick to wc_engine_tick(mm_engine, wc_clock_value(clock), runner)
+            set mm_engine to mm_tick.engine
+            if mm_tick.output is not "" then
+                say mm_tick.output
+            end
+            if mm_tick.ran is yes and mm_tick.result.ok is no then
+                console.error(APP_NAME + ": " + mm_tick.result.error)
+            end
+            if mm_engine.stopped is yes then
+                set mm_running to no
+            else
+                set mm_now to wc_clock_value(clock)
+                set mm_delay to mm_engine.scheduler.next_due - mm_now
+                if mm_delay <= 0 then
+                    set mm_delay to mm_options.interval
+                end
+                wc_sleep_with(sleeper, mm_delay)
+            end
+        end
+        set mm_stopped to wc_engine_shutdown(mm_engine, "EXIT", wc_clock_value(clock))
+        set mm_engine to mm_stopped.engine
+        if mm_stopped.output is not "" then
+            say mm_stopped.output
+        end
+        give back {ok: mm_engine.failures is 0, status: WC_EXIT_OK, engine: mm_engine, options: mm_options, summary: wc_engine_summary(mm_engine)}
+    end
+
+    to wc_main(args)
+        set mn_options to wc_parse_args(args)
+        if mn_options.help is yes then
+            console.log(wc_usage())
+            give back {ok: yes, status: WC_EXIT_OK, options: mn_options}
+        end
+        if mn_options.version is yes then
+            console.log(wc_version())
+            give back {ok: yes, status: WC_EXIT_OK, options: mn_options}
+        end
+        if mn_options.error is not "" then
+            console.error(APP_NAME + ": " + mn_options.error)
+            give back {ok: no, status: WC_EXIT_USAGE, options: mn_options, message: mn_options.error}
+        end
+        set mn_engine to wc_engine_new(mn_options, wc_now())
+        set mn_started to wc_engine_start(mn_engine)
+        set mn_engine to mn_started.engine
+        if mn_started.output is not "" then
+            say mn_started.output
+        end
+        set mn_tick to wc_engine_tick(mn_engine, wc_now(), wc_blocked_runner())
+        set mn_engine to mn_tick.engine
+        if mn_tick.output is not "" then
+            say mn_tick.output
+        end
+        if mn_tick.ran is yes and mn_tick.result.ok is no then
+            if text.contains(mn_tick.result.error, WATCH_BLOCKED_MESSAGE) then
+                console.error(WATCH_BLOCKED_MESSAGE)
+            else
+                console.error(APP_NAME + ": " + mn_tick.result.error)
+            end
+        end
+        set mn_stopped to wc_engine_shutdown(mn_engine, "EXIT", wc_now())
+        set mn_engine to mn_stopped.engine
+        if mn_stopped.output is not "" then
+            say mn_stopped.output
+        end
+        set mn_ok to mn_engine.failures is 0
+        if mn_tick.ran is yes and mn_tick.result.ok is no then
+            set mn_ok to no
+        end
+        give back {ok: mn_ok, status: WC_EXIT_OK, engine: mn_engine, options: mn_options, summary: wc_engine_summary(mn_engine)}
+    end
+
+    export all
+end

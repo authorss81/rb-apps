@@ -1,0 +1,388 @@
+// watch_diff: line-oriented output comparison for app-watch.
+//
+// The diff is intentionally line based. It finds the longest common
+// subsequence for ordinary command output, then marks the lines added to the
+// current frame. Very large outputs fall back to a prefix/suffix comparison so
+// a single pathological command cannot allocate an unbounded matrix.
+module WatchDiff
+    constant WD_MAX_LCS_LINES to 900
+    constant WD_MAX_LINES to 100000
+
+    to wd_text_or(value, fallback)
+        if is_text(value) then
+            give back value
+        end
+        give back fallback
+    end
+
+    to wd_number_or(value, fallback)
+        if is_number(value) then
+            give back value
+        end
+        give back fallback
+    end
+
+    to wd_lines(value)
+        if is_text(value) is no then
+            give back []
+        end
+        set wd_clean to text.replace(value, "\r\n", "\n")
+        set wd_clean to text.replace(wd_clean, "\r", "\n")
+        set wd_parts to text.split(wd_clean, "\n")
+        set wd_out to []
+        set wd_i to 0
+        while wd_i < length(wd_parts)
+            if length(wd_out) < WD_MAX_LINES then
+                set wd_out to push(wd_out, wd_parts[wd_i])
+            end
+            set wd_i to wd_i + 1
+        end
+        set wd_trimming to yes
+        while wd_trimming is yes
+            if length(wd_out) is 0 then
+                set wd_trimming to no
+            else if wd_out[length(wd_out) - 1] is "" then
+                set wd_trimmed to []
+                set wd_t to 0
+                while wd_t < length(wd_out) - 1
+                    set wd_trimmed to push(wd_trimmed, wd_out[wd_t])
+                    set wd_t to wd_t + 1
+                end
+                set wd_out to wd_trimmed
+            else
+                set wd_trimming to no
+            end
+        end
+        give back wd_out
+    end
+
+    to wd_reverse(values)
+        set wd_out to []
+        set wd_i to length(values) - 1
+        while wd_i >= 0
+            set wd_out to push(wd_out, values[wd_i])
+            set wd_i to wd_i - 1
+        end
+        give back wd_out
+    end
+
+    to wd_zero_row(width)
+        set wd_row to []
+        set wd_i to 0
+        while wd_i < width
+            set wd_row to push(wd_row, 0)
+            set wd_i to wd_i + 1
+        end
+        give back wd_row
+    end
+
+    to wd_lcs_rows(old_lines, new_lines)
+        set wd_n to length(old_lines)
+        set wd_m to length(new_lines)
+        set wd_next to wd_zero_row(wd_m + 1)
+        set wd_rows_rev to []
+        set wd_i to wd_n - 1
+        while wd_i >= 0
+            set wd_cur_rev to []
+            set wd_right to 0
+            set wd_j to wd_m - 1
+            while wd_j >= 0
+                set wd_value to 0
+                if old_lines[wd_i] is new_lines[wd_j] then
+                    set wd_value to wd_next[wd_j + 1] + 1
+                else if wd_next[wd_j] >= wd_right then
+                    set wd_value to wd_next[wd_j]
+                else
+                    set wd_value to wd_right
+                end
+                set wd_cur_rev to push(wd_cur_rev, wd_value)
+                set wd_right to wd_value
+                set wd_j to wd_j - 1
+            end
+            set wd_row to []
+            set wd_k to wd_m - 1
+            while wd_k >= 0
+                set wd_row to push(wd_row, wd_cur_rev[wd_k])
+                set wd_k to wd_k - 1
+            end
+            set wd_row to push(wd_row, 0)
+            set wd_rows_rev to push(wd_rows_rev, wd_row)
+            set wd_next to wd_row
+            set wd_i to wd_i - 1
+        end
+        set wd_rows to wd_reverse(wd_rows_rev)
+        set wd_rows to push(wd_rows, wd_zero_row(wd_m + 1))
+        give back wd_rows
+    end
+
+    to wd_record(text_value, status, changed, line_number)
+        give back {text: text_value, status: status, changed: changed, line: line_number}
+    end
+
+    to wd_lcs_records(old_lines, new_lines)
+        set wd_rows to wd_lcs_rows(old_lines, new_lines)
+        set wd_records to []
+        set wd_i to 0
+        set wd_j to 0
+        while wd_i < length(old_lines) and wd_j < length(new_lines)
+            if old_lines[wd_i] is new_lines[wd_j] then
+                set wd_records to push(wd_records, wd_record(new_lines[wd_j], "same", no, wd_j + 1))
+                set wd_i to wd_i + 1
+                set wd_j to wd_j + 1
+            else if wd_rows[wd_i + 1][wd_j] >= wd_rows[wd_i][wd_j + 1] then
+                set wd_records to push(wd_records, wd_record(old_lines[wd_i], "removed", no, 0))
+                set wd_i to wd_i + 1
+            else
+                set wd_records to push(wd_records, wd_record(new_lines[wd_j], "added", yes, wd_j + 1))
+                set wd_j to wd_j + 1
+            end
+        end
+        while wd_i < length(old_lines)
+            set wd_records to push(wd_records, wd_record(old_lines[wd_i], "removed", no, 0))
+            set wd_i to wd_i + 1
+        end
+        while wd_j < length(new_lines)
+            set wd_records to push(wd_records, wd_record(new_lines[wd_j], "added", yes, wd_j + 1))
+            set wd_j to wd_j + 1
+        end
+        give back wd_records
+    end
+
+    to wd_fallback_build(old_lines, new_lines, prefix, suffix)
+        set wd_n to length(old_lines)
+        set wd_m to length(new_lines)
+        set wd_records to []
+        set wd_i to 0
+        while wd_i < prefix
+            set wd_records to push(wd_records, wd_record(new_lines[wd_i], "same", no, wd_i + 1))
+            set wd_i to wd_i + 1
+        end
+        set wd_i to prefix
+        while wd_i < wd_n - suffix
+            set wd_records to push(wd_records, wd_record(old_lines[wd_i], "removed", no, 0))
+            set wd_i to wd_i + 1
+        end
+        set wd_i to prefix
+        while wd_i < wd_m - suffix
+            set wd_records to push(wd_records, wd_record(new_lines[wd_i], "added", yes, wd_i + 1))
+            set wd_i to wd_i + 1
+        end
+        set wd_i to wd_n - suffix
+        while wd_i < wd_n
+            set wd_new_index to wd_m - (wd_n - wd_i)
+            set wd_records to push(wd_records, wd_record(new_lines[wd_new_index], "same", no, wd_new_index + 1))
+            set wd_i to wd_i + 1
+        end
+        give back wd_records
+    end
+
+    to wd_fallback_from(old_lines, new_lines, prefix)
+        set wd_n to length(old_lines)
+        set wd_m to length(new_lines)
+        set wd_suffix to 0
+        while wd_suffix < wd_n - prefix and wd_suffix < wd_m - prefix
+            if old_lines[wd_n - 1 - wd_suffix] is not new_lines[wd_m - 1 - wd_suffix] then
+                set wd_suffix to wd_suffix
+                give back wd_fallback_build(old_lines, new_lines, prefix, wd_suffix)
+            end
+            set wd_suffix to wd_suffix + 1
+        end
+        give back wd_fallback_build(old_lines, new_lines, prefix, wd_suffix)
+    end
+
+    to wd_fallback_records(old_lines, new_lines)
+        set wd_n to length(old_lines)
+        set wd_m to length(new_lines)
+        set wd_prefix to 0
+        while wd_prefix < wd_n and wd_prefix < wd_m
+            if old_lines[wd_prefix] is not new_lines[wd_prefix] then
+                give back wd_fallback_from(old_lines, new_lines, wd_prefix)
+            end
+            set wd_prefix to wd_prefix + 1
+        end
+        give back wd_fallback_from(old_lines, new_lines, wd_prefix)
+    end
+
+    to wd_current_text(records)
+        set wd_lines_out to []
+        for each wd_item in records
+            set wd_lines_out to push(wd_lines_out, wd_item.text)
+        end
+        give back wd_lines_out
+    end
+
+    to wd_summary_text(added, removed)
+        set wd_parts to []
+        if added > 0 then
+            set wd_parts to push(wd_parts, "+" + to_text(added))
+        end
+        if removed > 0 then
+            set wd_parts to push(wd_parts, "-" + to_text(removed))
+        end
+        if length(wd_parts) is 0 then
+            give back "unchanged"
+        end
+        give back text.join(wd_parts, " ")
+    end
+
+    to wd_finish(records, previous_count, current_count)
+        set wd_current to []
+        set wd_removed to 0
+        set wd_added to 0
+        set wd_changed to 0
+        for each wd_item in records
+            if wd_item.status is "removed" then
+                set wd_removed to wd_removed + 1
+            else
+                set wd_current to push(wd_current, wd_item)
+                if wd_item.status is "added" then
+                    set wd_added to wd_added + 1
+                end
+                if wd_item.changed is yes then
+                    set wd_changed to wd_changed + 1
+                end
+            end
+        end
+        give back {
+            records: records,
+            current: wd_current,
+            current_text: text.join(wd_current_text(wd_current), "\n"),
+            added_count: wd_added,
+            removed_count: wd_removed,
+            changed_count: wd_changed,
+            previous_count: previous_count,
+            current_count: current_count,
+            summary: wd_summary_text(wd_added, wd_removed)
+        }
+    end
+
+    to wd_diff(previous_text, current_text)
+        set wd_old to wd_lines(previous_text)
+        set wd_new to wd_lines(current_text)
+        set wd_records to []
+        if length(wd_old) <= WD_MAX_LCS_LINES and length(wd_new) <= WD_MAX_LCS_LINES then
+            set wd_records to wd_lcs_records(wd_old, wd_new)
+        else
+            set wd_records to wd_fallback_records(wd_old, wd_new)
+        end
+        give back wd_finish(wd_records, length(wd_old), length(wd_new))
+    end
+
+    to wd_unchanged(current_text)
+        set wd_new to wd_lines(current_text)
+        set wd_records to []
+        set wd_i to 0
+        while wd_i < length(wd_new)
+            set wd_records to push(wd_records, wd_record(wd_new[wd_i], "same", no, wd_i + 1))
+            set wd_i to wd_i + 1
+        end
+        give back wd_finish(wd_records, length(wd_new), length(wd_new))
+    end
+
+    to wd_empty()
+        give back wd_finish([], 0, 0)
+    end
+
+    to wd_added_texts(diff)
+        set wd_out to []
+        for each wd_item in diff.records
+            if wd_item.status is "added" then
+                set wd_out to push(wd_out, wd_item.text)
+            end
+        end
+        give back wd_out
+    end
+
+    to wd_list_has(values, needle)
+        for each wd_value in values
+            if wd_value is needle then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to wd_remember_lines(values, additions)
+        set wd_out to values
+        for each wd_line in additions
+            if wd_list_has(wd_out, wd_line) is no then
+                set wd_out to push(wd_out, wd_line)
+            end
+        end
+        give back wd_out
+    end
+
+    to wd_apply_permanent(diff, permanent_lines, permanent_mode)
+        set wd_permanent to permanent_lines
+        if permanent_mode is yes then
+            set wd_permanent to wd_remember_lines(wd_permanent, wd_added_texts(diff))
+        end
+        if permanent_mode is no then
+            give back {diff: diff, permanent: wd_permanent}
+        end
+        set wd_new_current to []
+        set wd_changed to 0
+        for each wd_item in diff.current
+            set wd_marked to wd_item.changed
+            if wd_marked is no and wd_list_has(wd_permanent, wd_item.text) is yes then
+                set wd_marked to yes
+            end
+            if wd_marked is yes then
+                set wd_changed to wd_changed + 1
+            end
+            set wd_new_current to push(wd_new_current, wd_record(wd_item.text, wd_item.status, wd_marked, wd_item.line))
+        end
+        set wd_new_records to []
+        for each wd_item in diff.records
+            if wd_item.status is "removed" then
+                set wd_new_records to push(wd_new_records, wd_item)
+            else
+                set wd_match to nothing
+                for each wd_candidate in wd_new_current
+                    if wd_match is nothing and wd_candidate.line is wd_item.line then
+                        set wd_match to wd_candidate
+                    end
+                end
+                if wd_match is nothing then
+                    set wd_new_records to push(wd_new_records, wd_item)
+                else
+                    set wd_new_records to push(wd_new_records, wd_match)
+                end
+            end
+        end
+        give back {
+            diff: {
+                records: wd_new_records,
+                current: wd_new_current,
+                current_text: text.join(wd_current_text(wd_new_current), "\n"),
+                added_count: diff.added_count,
+                removed_count: diff.removed_count,
+                changed_count: wd_changed,
+                previous_count: diff.previous_count,
+                current_count: diff.current_count,
+                summary: diff.summary
+            },
+            permanent: wd_permanent
+        }
+    end
+
+    to wd_baseline(diff)
+        set wd_current to []
+        for each wd_item in diff.current
+            set wd_current to push(wd_current, wd_record(wd_item.text, "same", no, wd_item.line))
+        end
+        give back {
+            records: wd_current,
+            current: wd_current,
+            current_text: text.join(wd_current_text(wd_current), "\n"),
+            added_count: 0,
+            removed_count: 0,
+            changed_count: 0,
+            previous_count: diff.previous_count,
+            current_count: diff.current_count,
+            summary: "baseline"
+        }
+    end
+
+    export all
+end
