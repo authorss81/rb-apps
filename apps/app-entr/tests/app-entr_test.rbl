@@ -386,3 +386,126 @@ test "app-entr: run_once and engine summary expose a complete state snapshot"
     expect summary.supervisor.active to be no
     files.delete(path)
 end
+
+test "app-entr: a stopped engine is inert and cannot leak a restarted child"
+    import app_entr_core
+    set path to "tests/.app_entr_stopped.txt"
+    files.write(path, "a")
+    set once_options to app_entr_core.ae_parse_args(["--run-initial", "--once", "--debounce", "0.1", "--", "job"])
+    set once_engine to app_entr_core.ae_engine_new_at([path], once_options, 70)
+    set once_run to app_entr_core.ae_engine_tick(once_engine, 70.2, {outcomes: [{exit_code: 0}]})
+    expect once_run.engine.runs to be 1
+    expect once_run.engine.stopped to be yes
+    files.write(path, "changed after stop")
+    set idle_tick to app_entr_core.ae_engine_tick(once_run.engine, 71, {outcomes: [{exit_code: 0}]})
+    expect idle_tick.engine.runs to be 1
+    expect idle_tick.engine.stopped to be yes
+    expect idle_tick.engine.watcher.pending_count to be 0
+    expect length(idle_tick.events) to be 0
+    expect idle_tick.outcome to be nothing
+    set refused to app_entr_core.ae_engine_start(idle_tick.engine, {seq: 99, paths: [path], kinds: ["modified"]}, 72)
+    expect refused.ok to be no
+    expect refused.engine.runs to be 1
+    expect refused.engine.supervisor.active to be no
+    set idle_options to app_entr_core.ae_parse_args(["--", "job"])
+    set idle_engine to app_entr_core.ae_engine_new_at([path], idle_options, 73)
+    set shutdown to app_entr_core.ae_engine_shutdown(idle_engine, "SIGTERM", 73.1)
+    expect shutdown.engine.stopped to be yes
+    files.write(path, "another change")
+    set after_shutdown to app_entr_core.ae_engine_tick(shutdown.engine, 74, {outcomes: [{exit_code: 0}]})
+    expect after_shutdown.engine.runs to be 0
+    expect after_shutdown.engine.supervisor.active to be no
+    expect length(after_shutdown.events) to be 0
+    files.delete(path)
+end
+
+test "app-entr: SIGTERM is forwarded and reaping leaves no active child"
+    import app_entr_core
+    set path to "tests/.app_entr_sigterm.txt"
+    files.write(path, "a")
+    set options to app_entr_core.ae_parse_args(["--run-initial", "--grace", "0.5", "--", "server"])
+    set engine to app_entr_core.ae_engine_new_at([path], options, 80)
+    set started to app_entr_core.ae_engine_tick(engine, 80.3, nothing)
+    expect started.engine.supervisor.active to be yes
+    set pid to started.engine.supervisor.child.pid
+    set group to started.engine.supervisor.child.group
+    set shutdown to app_entr_core.ae_engine_shutdown(started.engine, "SIGTERM", 81)
+    expect shutdown.engine.supervisor.child.forwarded[0].signal to be "SIGTERM"
+    expect shutdown.engine.supervisor.child.forwarded[0].pid to be pid
+    expect shutdown.engine.supervisor.child.forwarded[0].group to be group
+    set early to app_entr_core.ae_engine_reap(shutdown.engine, 81.25)
+    expect early.killed to be no
+    expect early.engine.supervisor.active to be yes
+    set late to app_entr_core.ae_engine_reap(shutdown.engine, 81.6)
+    expect late.killed to be yes
+    expect late.engine.supervisor.active to be no
+    expect late.engine.supervisor.orphan_prevented to be 1
+    expect late.engine.stopped to be yes
+    expect late.engine.supervisor.last_signal to be "SIGKILL"
+    files.delete(path)
+end
+
+test "app-entr: repeated deletion and recreation keeps one watch entry"
+    import entr_watch
+    set path to "tests/.app_entr_cycles.txt"
+    files.write(path, "zero")
+    set watcher to entr_watch.watch_new([path, path + "/"], 0.1)
+    set watcher to entr_watch.watch_prime(watcher)
+    expect length(watcher.files) to be 1
+    set cycle to 1
+    while cycle <= 3
+        files.delete(path)
+        set gone to entr_watch.watch_scan(watcher, cycle * 10)
+        expect length(gone.events) to be 1
+        expect gone.events[0].kind to be "deleted"
+        expect length(gone.watcher.files) to be 1
+        expect gone.watcher.files[0].exists to be no
+        files.write(path, "value-" + to_text(cycle))
+        set recreated to entr_watch.watch_scan(gone.watcher, cycle * 10 + 1)
+        expect length(recreated.events) to be 1
+        expect recreated.events[0].kind to be "created"
+        expect length(recreated.watcher.files) to be 1
+        expect recreated.watcher.files[0].exists to be yes
+        expect recreated.watcher.files[0].generation to be cycle * 2
+        set watcher to recreated.watcher
+        set cycle to cycle + 1
+    end
+    set added to entr_watch.watch_add_path(watcher, path)
+    expect length(added.files) to be 1
+    set removed to entr_watch.watch_remove_path(added, path)
+    expect length(removed.files) to be 0
+    files.delete(path)
+end
+
+test "app-entr: multi-file bursts wait for one quiet window and claim every path"
+    import entr_watch
+    set first_path to "tests/.app_entr_multi_a.txt"
+    set second_path to "tests/.app_entr_multi_b.txt"
+    files.write(first_path, "a0")
+    files.write(second_path, "b0")
+    set watcher to entr_watch.watch_new([first_path, second_path], 0.4)
+    set watcher to entr_watch.watch_prime(watcher)
+    files.write(first_path, "a1")
+    set first to entr_watch.watch_scan(watcher, 1)
+    set watcher to first.watcher
+    files.write(second_path, "b1")
+    set second to entr_watch.watch_scan(watcher, 1.1)
+    set watcher to second.watcher
+    files.write(first_path, "a2")
+    set third to entr_watch.watch_scan(watcher, 1.2)
+    set watcher to third.watcher
+    expect watcher.pending_count to be 3
+    expect length(watcher.pending_paths) to be 2
+    expect entr_watch.watch_due(watcher, 1.5) to be no
+    expect entr_watch.watch_due(watcher, 1.6) to be yes
+    set claimed to entr_watch.watch_claim(watcher, 1.6)
+    expect claimed.ok to be yes
+    expect length(claimed.run.paths) to be 2
+    expect claimed.run.paths[0] to be first_path
+    expect claimed.run.paths[1] to be second_path
+    expect claimed.run.event_count to be 3
+    expect claimed.watcher.pending_count to be 0
+    expect claimed.watcher.runs to be 1
+    files.delete(first_path)
+    files.delete(second_path)
+end

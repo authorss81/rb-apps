@@ -442,6 +442,9 @@ module AppEntrCore
 
     to ae_engine_start(engine, run, now)
         import entr_supervisor
+        if engine.stopped is yes then
+            give back {ok: no, engine: engine, child: nothing, message: "engine is stopped"}
+        end
         set es_run to run
         set es_run.command to engine.command
         set es_start to entr_supervisor.sup_start(engine.supervisor, es_run, now)
@@ -458,6 +461,9 @@ module AppEntrCore
     to ae_engine_tick(engine, now, runner)
         import entr_watch
         import entr_supervisor
+        if engine.stopped is yes then
+            give back {ok: no, engine: engine, events: [], started: [], outcome: nothing, stopped: yes, message: engine.last_error}
+        end
         set at_now to ae_number(now, 0)
         set at_scan to entr_watch.watch_scan(engine.watcher, at_now)
         set at_engine to engine
