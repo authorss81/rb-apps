@@ -1,0 +1,132 @@
+test "state: read_text_file handles missing and present files"
+    import ApiState
+    set edge_path to "tests/.at_pub_read.txt"
+    if files.exists(edge_path) then
+        files.delete(edge_path)
+    end
+    set edge_missing to ApiState.read_text_file(edge_path)
+    expect edge_missing.ok to be no
+    expect contains(edge_missing.error, "cannot read") to be yes
+    expect edge_missing.text to be ""
+    set edge_non_text to ApiState.read_text_file(nothing)
+    expect edge_non_text.ok to be no
+    expect contains(edge_non_text.error, "no file path") to be yes
+    files.write(edge_path, "alpha\nbeta")
+    set edge_present to ApiState.read_text_file(edge_path)
+    expect edge_present.ok to be yes
+    expect edge_present.text to be "alpha\nbeta"
+    expect edge_present.error is nothing to be yes
+    files.delete(edge_path)
+end
+
+test "state: restore_report rejects missing paths and restores atomically"
+    import ApiState
+    set edge_bad to ApiState.restore_report(nothing, {ok: yes}, "report")
+    expect edge_bad.ok to be no
+    expect contains(edge_bad.error, "no report path") to be yes
+    set edge_bad_blank to ApiState.restore_report("  ", {ok: yes}, "report")
+    expect edge_bad_blank.ok to be no
+    expect contains(edge_bad_blank.error, "no report path") to be yes
+    set edge_path to "tests/.at_pub_restore.json"
+    for each edge_item in [edge_path, edge_path + ".bak", edge_path + ".tmp"]
+        if files.exists(edge_item) then
+            files.delete(edge_item)
+        end
+    end
+    set edge_saved to ApiState.restore_report(edge_path, {name: "restored", ok: yes, total_requests: 2}, "report")
+    expect edge_saved.ok to be yes
+    expect edge_saved.path to be edge_path
+    expect files.exists(edge_path) to be yes
+    set edge_loaded to json.parse(files.read(edge_path))
+    expect edge_loaded.name to be "restored"
+    expect edge_loaded.ok to be yes
+    expect edge_loaded.total_requests to be 2
+    for each edge_item in [edge_path, edge_path + ".bak", edge_path + ".tmp"]
+        if files.exists(edge_item) then
+            files.delete(edge_item)
+        end
+    end
+end
+
+test "state: scheme and token predicates reject malformed values"
+    import ApiState
+    for each edge_char in ["h", "H", "z", "+", "-", "."]
+        expect ApiState.is_url_scheme_char(edge_char) to be yes
+    end
+    for each edge_char in ["/", ":", "_", " ", "", "ab", "@"]
+        expect ApiState.is_url_scheme_char(edge_char) to be no
+    end
+    expect ApiState.is_url_scheme_char(nothing) to be no
+    expect ApiState.is_url_scheme_char(7) to be no
+    for each edge_char in [" ", "\n", "\r", "\t", "\"", "'", "<", ">", ")", "]", "}", ",", ";", "`"]
+        expect ApiState.is_url_token_delimiter(edge_char) to be yes
+    end
+    for each edge_char in ["a", "/", ":", "[", "]", "_", ""]
+        expect ApiState.is_url_token_delimiter(edge_char) to be no
+    end
+    expect ApiState.is_url_token_delimiter(nothing) to be no
+end
+
+test "state: record_has_key only accepts own record fields"
+    import ApiState
+    expect ApiState.record_has_key({url: "http://example.test", name: "x"}, "url") to be yes
+    expect ApiState.record_has_key({url: "http://example.test"}, "missing") to be no
+    expect ApiState.record_has_key({}, "url") to be no
+    expect ApiState.record_has_key([1, 2], "url") to be no
+    expect ApiState.record_has_key(nothing, "url") to be no
+    expect ApiState.record_has_key("url", "url") to be no
+end
+
+test "state: redact_status_list rejects non-lists and redacts entries"
+    import ApiState
+    expect ApiState.redact_status_list(nothing) to be []
+    expect ApiState.redact_status_list("not a list") to be []
+    expect ApiState.redact_status_list({url: "http://h/x"}) to be []
+    set edge_redacted to ApiState.redact_status_list([{name: "run http://user:pass@example.test/a?q=secret#f", url: "http://user:pass@example.test/b?token=secret#frag", ok: no, error: "see http://user:pass@example.test/c?x=1"}])
+    expect length(edge_redacted) to be 1
+    expect edge_redacted[0].url to be "http://example.test/b?token=REDACTED"
+    expect edge_redacted[0].name to be "run http://example.test/a?q=REDACTED"
+    expect edge_redacted[0].error to be "see http://example.test/c?x=REDACTED"
+    expect edge_redacted[0].ok to be no
+end
+
+test "state: redact_suite leaves non-records and redacts nested requests"
+    import ApiState
+    expect ApiState.redact_suite(nothing) is nothing to be yes
+    expect ApiState.redact_suite([1, 2]) to be [1, 2]
+    set edge_suite to {name: "suite http://user:pass@example.test/root?q=1#f", requests: [{name: "req http://u:p@example.test/n?x=2", url: "http://user:pass@example.test/path?token=secret#frag", tags: ["http://u:p@example.test/tag?t=3"], method: "GET"}]}
+    set edge_out to ApiState.redact_suite(edge_suite)
+    expect edge_out.name to be "suite http://example.test/root?q=REDACTED"
+    expect length(edge_out.requests) to be 1
+    expect edge_out.requests[0].url to be "http://example.test/path?token=REDACTED"
+    expect edge_out.requests[0].name to be "req http://example.test/n?x=REDACTED"
+    expect edge_out.requests[0].tags[0] to be "http://example.test/tag?t=REDACTED"
+    expect edge_out.requests[0].method to be "GET"
+    expect edge_suite.requests[0].url to be "http://user:pass@example.test/path?token=secret#frag"
+end
+
+test "state: redact_history_summary redacts latest and flaky names"
+    import ApiState
+    expect ApiState.redact_history_summary(nothing) is nothing to be yes
+    expect ApiState.redact_history_summary("summary") to be "summary"
+    set edge_summary to {runs: 2, latest: {name: "latest http://user:pass@example.test/l?q=8", url: "http://user:pass@example.test/l?q=8#f"}, flaky: ["alpha http://user:pass@example.test/f?z=9", 7], flaky_count: 2}
+    set edge_out to ApiState.redact_history_summary(edge_summary)
+    expect edge_out.runs to be 2
+    expect edge_out.latest.url to be "http://example.test/l?q=REDACTED"
+    expect edge_out.latest.name to be "latest http://example.test/l?q=REDACTED"
+    expect edge_out.flaky[0] to be "alpha http://example.test/f?z=REDACTED"
+    expect edge_out.flaky[1] to be 7
+    expect edge_summary.latest.url to be "http://user:pass@example.test/l?q=8#f"
+end
+
+test "state: process environment helpers are total and never leak"
+    import ApiState
+    expect ApiState.read_process_env("__API_TESTER_MISSING_ENV_NAME__") to be ""
+    expect ApiState.read_process_env(nothing) to be ""
+    expect is_text(ApiState.history_checksum_key()) to be yes
+    set edge_checksum to ApiState.history_checksum("alpha")
+    set edge_repeat to ApiState.history_checksum("alpha")
+    expect edge_checksum to be edge_repeat
+    expect length(edge_checksum) to be 64
+    expect ApiState.history_checksum("alpha") is not ApiState.history_checksum("beta") to be yes
+end
