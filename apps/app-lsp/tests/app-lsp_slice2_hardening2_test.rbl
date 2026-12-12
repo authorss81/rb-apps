@@ -1,0 +1,330 @@
+// Slice 2 production-hardening edge cases.
+//
+// Every earlier suite exercised the protocol surface end-to-end.  These tests
+// hit the smaller public helpers directly with malformed input so that a bad
+// argument can never reach a slice/index operation or corrupt persisted state.
+// Any temporary file lives under tests/ and is removed again.
+
+test "hardening text helpers reject malformed values"
+    import AppLsp
+    expect AppLsp.is_word_char("a") to be yes
+    expect AppLsp.is_word_char("ab") to be no
+    expect AppLsp.is_word_char(7) to be no
+    expect AppLsp.strip_cr("abc\r") to be "abc"
+    expect AppLsp.strip_cr(7) to be ""
+    expect AppLsp.first_word("  module Foo") to be "module"
+    expect AppLsp.first_word(nothing) to be ""
+    set a_word to AppLsp.word_after("    to greet()", "to")
+    expect a_word.text to be "greet"
+    expect a_word.col to be 7
+    expect AppLsp.word_after(nothing, "to").text to be ""
+    set a_string to AppLsp.string_after("\"hi\"", 0)
+    expect a_string.found to be yes
+    expect a_string.text to be "hi"
+    expect a_string.col to be 1
+    expect AppLsp.string_after(nothing, 0).found to be no
+end
+
+test "hardening spans diagnostics and symbols clamp bad ranges"
+    import AppLsp
+    set b_span to AppLsp.make_span(2, 3, 4, 5)
+    expect b_span.start.line to be 2
+    expect b_span.start.character to be 3
+    set b_end to collections.field(b_span, "end")
+    expect b_end.line to be 4
+    expect b_end.character to be 5
+    set b_diagnostics to AppLsp.add_diagnostic([], 1, -4, -9, 1, "bad range")
+    expect length(b_diagnostics) to be 1
+    expect b_diagnostics[0].range.start.character to be 0
+    set b_diag_end to collections.field(b_diagnostics[0].range, "end")
+    expect b_diag_end.character to be 0
+    expect b_diagnostics[0].source to be "app-lsp"
+    expect b_diagnostics[0].severity to be 1
+    set b_anon to AppLsp.make_symbol("", "detail", 12, 3, 5, -2)
+    expect b_anon.name to be "(anonymous)"
+    expect b_anon.selectionRange.start.character to be 0
+    set b_anon_end to collections.field(b_anon.selectionRange, "end")
+    expect b_anon_end.character to be 5
+    set b_clamped to AppLsp.make_symbol("abcd", "", 12, 0, 2, 9)
+    expect b_clamped.selectionRange.start.character to be 2
+    set b_clamped_end to collections.field(b_clamped.selectionRange, "end")
+    expect b_clamped_end.character to be 2
+    expect AppLsp.delimiters_match("(", ")") to be yes
+    expect AppLsp.delimiters_match("{", "]") to be no
+    expect AppLsp.delimiters_match(nothing, nothing) to be no
+end
+
+test "hardening initialize and message constructors are stable"
+    import AppLsp
+    set c_init to AppLsp.initialize_result(nothing)
+    expect c_init.serverInfo.name to be "app-lsp"
+    expect c_init.serverInfo.version to be "0.1.0"
+    expect c_init.capabilities.documentSymbolProvider to be yes
+    expect c_init.capabilities.textDocumentSync.openClose to be yes
+    set c_response to AppLsp.response_message(5, "ok")
+    expect c_response.jsonrpc to be "2.0"
+    expect c_response.id to be 5
+    expect c_response.result to be "ok"
+    set c_error to AppLsp.error_message(nothing, -32700, "bad")
+    expect c_error.error.code to be -32700
+    expect c_error.error.message to be "bad"
+    set c_notice to AppLsp.notification_message("custom/notice", {n: 1})
+    expect c_notice.method to be "custom/notice"
+    expect c_notice.params.n to be 1
+    set c_publish to AppLsp.publish_notification("file:///x", [], 3)
+    expect c_publish.params.version to be 3
+    set c_no_version to AppLsp.publish_notification("file:///x", [], nothing)
+    expect AppLsp.hrecord_get(c_no_version.params, "version", "absent") to be "absent"
+    set c_rendered to AppLsp.render_messages([c_response])
+    expect contains(c_rendered, "Content-Length:") to be yes
+end
+
+test "hardening document lifecycle rejects malformed and stale edits"
+    import AppLsp
+    set d_state to AppLsp.new_state(0)
+    expect AppLsp.open_document(d_state, nothing).ok to be no
+    expect AppLsp.open_document(d_state, {textDocument: {uri: 5}}).ok to be no
+    set d_open to AppLsp.open_document(d_state, {textDocument: {uri: "file:///hardening.rb", version: 1, text: "module Hardening\nend\n", languageId: "redblue"}})
+    expect d_open.ok to be yes
+    expect length(d_open.state.documents) to be 1
+    expect d_open.state.documents[0].language_id to be "redblue"
+    expect d_open.notification.method to be "textDocument/publishDiagnostics"
+    expect AppLsp.change_document(d_open.state, {textDocument: {uri: "file:///absent.rb"}, contentChanges: []}).ok to be no
+    set d_stale to AppLsp.change_document(d_open.state, {textDocument: {uri: "file:///hardening.rb", version: 0}, contentChanges: [{text: "changed"}]})
+    expect d_stale.ok to be yes
+    expect d_stale.stale to be yes
+    expect d_stale.state.documents[0].text to be "module Hardening\nend\n"
+    set d_changed to AppLsp.change_document(d_open.state, {textDocument: {uri: "file:///hardening.rb", version: 2}, contentChanges: [{text: "module Changed\nend\n"}]})
+    expect d_changed.ok to be yes
+    expect d_changed.state.documents[0].text to be "module Changed\nend\n"
+    expect d_changed.state.documents[0].version to be 2
+    expect AppLsp.save_document(d_changed.state, nothing).ok to be no
+    set d_saved to AppLsp.save_document(d_changed.state, {textDocument: {uri: "file:///hardening.rb", version: 3}, text: "module Saved\nend\n"})
+    expect d_saved.ok to be yes
+    expect d_saved.state.documents[0].text to be "module Saved\nend\n"
+    expect d_saved.state.documents[0].version to be 3
+    expect AppLsp.close_document(d_saved.state, nothing).ok to be no
+    set d_closed to AppLsp.close_document(d_saved.state, {textDocument: {uri: "file:///hardening.rb"}})
+    expect d_closed.ok to be yes
+    expect length(d_closed.state.documents) to be 0
+    expect d_closed.notification.method to be "textDocument/publishDiagnostics"
+end
+
+test "hardening symbol queries tolerate malformed parameters"
+    import AppLsp
+    expect AppLsp.symbols_result(nothing, nothing) to be []
+    set e_open to AppLsp.open_document(AppLsp.new_state(0), {textDocument: {uri: "file:///symbols.rb", version: 1, text: "module Alpha\n    to beta()\n    end\nend\n"}})
+    set e_symbols to AppLsp.symbols_result(e_open.state, {textDocument: {uri: "file:///symbols.rb"}})
+    expect length(e_symbols) > 0 to be yes
+    expect e_symbols[0].name to be "Alpha"
+    expect AppLsp.symbols_result(e_open.state, {textDocument: {uri: "file:///none.rb"}}) to be []
+    set e_workspace to AppLsp.workspace_symbols_result(e_open.state, {query: "BETA"})
+    expect length(e_workspace) to be 1
+    expect e_workspace[0].name to be "beta"
+    expect e_workspace[0].location.uri to be "file:///symbols.rb"
+    expect AppLsp.workspace_symbols_result(nothing, 5) to be []
+end
+
+test "hardening state persistence reports checksums and conflicts"
+    import AppLsp
+    set f_path to "tests/.app_lsp_hardening2_state.json"
+    for each f_cleanup in [f_path, f_path + ".bak"]
+        if files.exists(f_cleanup) then
+            files.delete(f_cleanup)
+        end
+    end
+    expect AppLsp.state_info(f_path).ok to be no
+    set f_open to AppLsp.open_document(AppLsp.new_state(0), {textDocument: {uri: "file:///persist.rb", version: 1, text: "module Persist\nend\n"}})
+    set f_saved to AppLsp.save_state(f_path, f_open.state)
+    expect f_saved.ok to be yes
+    expect f_saved.bytes > 0 to be yes
+    expect files.exists(f_path) to be yes
+    set f_info to AppLsp.state_info(f_path)
+    expect f_info.ok to be yes
+    expect f_info.documents to be 1
+    expect f_info.cancelled to be 0
+    expect f_info.recovered to be no
+    set f_disk to AppLsp.state_disk_checksum(f_path)
+    expect f_disk.ok to be yes
+    expect f_disk.exists to be yes
+    expect f_disk.checksum is f_saved.checksum to be yes
+    set f_conflict to AppLsp.save_state_checked(f_path, f_open.state, "not-the-checksum")
+    expect f_conflict.ok to be no
+    expect f_conflict.conflict to be yes
+    expect AppLsp.save_state_checked(f_path, f_open.state, 5).ok to be no
+    set f_updated to AppLsp.save_state_checked(f_path, f_open.state, f_saved.checksum)
+    expect f_updated.ok to be yes
+    expect f_updated.conflict to be no
+    expect AppLsp.state_disk_checksum("tests/.app_lsp_hardening2_missing.json").exists to be no
+    for each f_cleanup in [f_path, f_path + ".bak"]
+        if files.exists(f_cleanup) then
+            files.delete(f_cleanup)
+        end
+    end
+end
+
+test "hardening atomic write helpers reject bad input and round-trip text"
+    import AppLsp
+    set g_path to "tests/.app_lsp_hardening2_atomic.txt"
+    if files.exists(g_path) then
+        files.delete(g_path)
+    end
+    expect AppLsp.hread_text(nothing).ok to be no
+    expect AppLsp.hread_text(g_path).ok to be no
+    expect AppLsp.hremove_quiet(nothing) to be no
+    expect AppLsp.hunique_temp("", "tmp") to be ""
+    set g_temp to AppLsp.hunique_temp(g_path, "tmp")
+    expect g_temp is not "" to be yes
+    expect files.exists(g_temp) to be no
+    expect AppLsp.hatomic_write("", "x").ok to be no
+    expect AppLsp.hatomic_write(g_path, 5).ok to be no
+    set g_write to AppLsp.hatomic_write(g_path, "hello")
+    expect g_write.ok to be yes
+    set g_read to AppLsp.hread_text(g_path)
+    expect g_read.ok to be yes
+    expect g_read.text to be "hello"
+    expect AppLsp.hremove_quiet(g_path) to be yes
+    expect files.exists(g_path) to be no
+end
+
+test "hardening state helpers sanitize counters and restore queues"
+    import AppLsp
+    set h_state to AppLsp.hstate_ensure(nothing)
+    expect length(h_state.documents) to be 0
+    expect h_state.initialized to be no
+    expect h_state.stats.requests to be 0
+    expect AppLsp.hstate_clone(h_state).received to be 0
+    expect AppLsp.hcount_clean(-2) to be 0
+    expect AppLsp.hcount_clean(3.7) to be 3
+    expect AppLsp.hcount_clean("x") to be 0
+    expect AppLsp.hvalid_id(1) to be yes
+    expect AppLsp.hvalid_id("a") to be yes
+    expect AppLsp.hvalid_id(nothing) to be no
+    expect AppLsp.hwhole_number(2) to be yes
+    expect AppLsp.hwhole_number(2.5) to be no
+    expect AppLsp.hnumber_at_least(0, 1) to be no
+    expect AppLsp.hnumber_at_least(2, 1) to be yes
+    expect AppLsp.htext_or(5, "fallback") to be "fallback"
+    expect AppLsp.htext_or("value", "fallback") to be "value"
+    set h_stats to AppLsp.hstats_ensure({requests: -1, notifications: 2.9, errors: "bad"})
+    expect h_stats.requests to be 0
+    expect h_stats.notifications to be 2
+    expect h_stats.errors to be 0
+    expect AppLsp.hstats_bump(h_stats, "unknown", 5).requests to be 0
+    expect AppLsp.hstats_bump(h_stats, "requests", 3).requests to be 3
+    expect AppLsp.hid_key(5) to be "number:5"
+    expect AppLsp.hid_key("x") to be "string:x"
+    expect AppLsp.id_key(nothing) to be "nothing"
+    expect AppLsp.hlist_remove_text(["a", "b", "a"], "a") to be ["b"]
+    expect AppLsp.hcancelled_has(h_state, 1) to be no
+    set h_added to AppLsp.hcancelled_add(h_state, 1)
+    expect AppLsp.hcancelled_has(h_added, 1) to be yes
+    expect AppLsp.hcancelled_has(h_added, "1") to be no
+    expect length(AppLsp.hcancelled_remove(h_added, 1).cancelled) to be 0
+    expect length(AppLsp.hcancelled_trim(["a", 3, "a", "b"])) to be 2
+    set h_pending to AppLsp.hstate_restore_pending([{id: 1, method: "m"}, {id: 1, method: "m"}, {id: "x", method: "n"}, {id: 2}, 5])
+    expect length(h_pending) to be 2
+    expect h_pending[0].id to be 1
+    expect h_pending[1].id to be "x"
+    expect h_pending[1].seq to be 1
+    expect length(AppLsp.hstate_restore_pending(nothing)) to be 0
+    expect length(AppLsp.hstate_restore_payload(nothing).documents) to be 0
+end
+
+test "hardening state envelopes reject corrupt or foreign text"
+    import AppLsp
+    set i_state to AppLsp.new_state(0)
+    set i_text to AppLsp.hstate_text(i_state)
+    expect AppLsp.hstate_parse_text(nothing).ok to be no
+    expect AppLsp.hstate_parse_text("   ").ok to be no
+    expect AppLsp.hstate_parse_text("{bad").ok to be no
+    expect AppLsp.hstate_parse_text("[]").ok to be no
+    expect AppLsp.hstate_parse_text("{\"format\":\"other\"}").ok to be no
+    set i_parsed to AppLsp.hstate_parse_text(i_text)
+    expect i_parsed.ok to be yes
+    expect i_parsed.version to be 1
+    expect i_parsed.checksum is AppLsp.hstate_checksum(i_state) to be yes
+    set i_snapshot to AppLsp.hstate_snapshot(i_state)
+    expect i_snapshot.format to be "app-lsp-state"
+    expect i_snapshot.server to be "app-lsp"
+    expect contains(AppLsp.hstate_payload_text(i_state), "documents") to be yes
+    expect AppLsp.hstate_payload(i_state).received to be 0
+    expect ends_with(i_text, "\n") to be yes
+    expect AppLsp.hstate_load(nothing).ok to be no
+    expect AppLsp.hstate_load("tests/.app_lsp_hardening2_absent.json").ok to be no
+    expect AppLsp.hstate_save("", i_state).ok to be no
+end
+
+test "hardening header token scanner skips malformed frames"
+    import AppLsp
+    set j_text to "junk\r\nContent-Length: 2\r\n\r\n{}"
+    expect AppLsp.find_header_end("\r\n\r\n", 0).found to be yes
+    expect AppLsp.find_header_end("\r\n\r\n", 0).width to be 4
+    expect AppLsp.find_header_end("no separator", 0).found to be no
+    expect AppLsp.find_header_end(nothing, 0).found to be no
+    expect AppLsp.hfind_header_token(j_text, 0) to be 6
+    expect AppLsp.hfind_header_token(j_text, -5) to be 6
+    expect AppLsp.hfind_header_token(nothing, 0) to be nothing
+    expect AppLsp.hfind_header_token(j_text, 999) to be nothing
+end
+
+test "hardening CLI parsers reject empty and zero values"
+    import AppLsp
+    set k_bad to AppLsp.parse_args(nothing)
+    expect k_bad.ok to be no
+    expect contains(k_bad.errors[0], "list") to be yes
+    set k_empty to AppLsp.parse_args([])
+    expect k_empty.ok to be yes
+    expect k_empty.command to be "serve"
+    expect AppLsp.parse_args(["a.rb"]).file to be "a.rb"
+    set k_literal to AppLsp.parse_args(["--", "--help"])
+    expect k_literal.help to be no
+    expect k_literal.file to be "--help"
+    expect AppLsp.parse_args(["--state="]).ok to be no
+    expect AppLsp.parse_args(["--max-frame-bytes=0"]).ok to be no
+    expect AppLsp.parse_args(["--check"]).ok to be no
+    expect AppLsp.parse_args([5]).ok to be no
+    expect AppLsp.hparse_cli_number("0") to be nothing
+    expect AppLsp.hparse_cli_number("abc") to be nothing
+    expect AppLsp.hparse_cli_number(" 12 ") to be 12
+    expect AppLsp.hparse_missing_value("--") to be yes
+    expect AppLsp.hparse_missing_value("-x") to be yes
+    expect AppLsp.hparse_missing_value("x") to be no
+    expect AppLsp.hparse_missing_value(nothing) to be yes
+    expect contains(AppLsp.help_text(0), "Usage:") to be yes
+    expect AppLsp.hdescribe_result(nothing) to be "ok: no"
+    set k_verbose to AppLsp.hrun_result(yes, "out", "", {command: "serve", verbose: yes}, nothing)
+    expect contains(k_verbose.verbose, "command: serve") to be yes
+    expect AppLsp.hrun_result(yes, "", "", nothing, nothing).verbose to be ""
+    expect AppLsp.main(["--version"]) to be nothing
+end
+
+test "hardening request dispatch counts and reports unknown methods"
+    import AppLsp
+    expect AppLsp.append_messages([], [1, 2]) to be [1, 2]
+    expect AppLsp.append_messages([1], [2]) to be [1, 2]
+    set l_state to AppLsp.new_state(0)
+    set l_unknown to AppLsp.handle_request(l_state, {jsonrpc: "2.0", id: 7, method: "no/such/method"})
+    expect length(l_unknown.messages) to be 1
+    expect l_unknown.messages[0].error.code to be -32601
+    expect l_unknown.state.stats.errors to be 1
+    set l_open to AppLsp.handle_request(l_state, {jsonrpc: "2.0", method: "textDocument/didOpen", params: {textDocument: {uri: "file:///handled.rb", version: 1, text: "module Handled\nend\n"}}})
+    expect length(l_open.messages) to be 1
+    expect l_open.messages[0].method to be "textDocument/publishDiagnostics"
+    expect length(l_open.state.documents) to be 1
+    expect l_open.state.stats.notifications to be 1
+    set l_shutdown to AppLsp.handle_request(l_open.state, {jsonrpc: "2.0", id: 8, method: "shutdown"})
+    expect l_shutdown.state.shutdown to be yes
+    expect l_shutdown.messages[0].id to be 8
+    set l_exit to AppLsp.handle_request(l_shutdown.state, {jsonrpc: "2.0", method: "exit"})
+    expect l_exit.exit to be yes
+end
+
+test "hardening record lookups distinguish missing from falsey values"
+    import AppLsp
+    expect AppLsp.hrecord_get(nothing, "a", "fallback") to be "fallback"
+    expect AppLsp.hrecord_get({a: 1}, "a", 2) to be 1
+    expect AppLsp.hrecord_get({a: nothing}, "a", "fallback") to be "fallback"
+    expect AppLsp.hrecord_get({}, "missing", "fallback") to be "fallback"
+    expect AppLsp.hrecord_get({flag: no}, "flag", yes) to be no
+end

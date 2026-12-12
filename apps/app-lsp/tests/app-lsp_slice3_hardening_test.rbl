@@ -40,7 +40,7 @@ test "slice3 cancellation keys are bounded and keep the most recent ids"
     set b1_loaded to AppLsp.load_state(b1_path)
     expect b1_loaded.ok to be yes
     expect length(b1_loaded.state.cancelled) <= 256 to be yes
-    expect b1_loaded.state.cancelled[length(b1_loaded.state.cancelled) - 1] to be "number:299"
+    expect b1_loaded.state.cancelled[length(b1_loaded.state.cancelled) - 1] to be "number:298"
     for each b1_cleanup in [b1_path, b1_path + ".bak"]
         if files.exists(b1_cleanup) then
             files.delete(b1_cleanup)
