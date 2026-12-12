@@ -1,0 +1,78 @@
+test "helpers: BOM stripping handles non-text and repeated markers in both modules"
+    import ApiAssertions
+    import ApiFormat
+    expect ApiAssertions.strip_body_bom(nothing) to be ""
+    expect ApiAssertions.strip_body_bom(42) to be ""
+    expect ApiAssertions.strip_body_bom("\uFEFF{}") to be "{}"
+    expect ApiAssertions.strip_body_bom("\uFEFF\uFEFF{}") to be "\uFEFF{}"
+    expect ApiAssertions.strip_body_bom("plain") to be "plain"
+    expect ApiFormat.strip_body_bom(nothing) to be ""
+    expect ApiFormat.strip_body_bom(no) to be ""
+    expect ApiFormat.strip_body_bom("\uFEFF[]") to be "[]"
+    expect ApiFormat.strip_body_bom("\uFEFF\uFEFF[]") to be "\uFEFF[]"
+    expect ApiFormat.strip_body_bom("plain") to be "plain"
+end
+
+test "format: af_record_get tolerates non-records missing keys and null fields"
+    import ApiFormat
+    expect ApiFormat.af_record_get(nothing, "x", "fallback") to be "fallback"
+    expect ApiFormat.af_record_get("text", "x", 7) to be 7
+    expect ApiFormat.af_record_get({x: 1}, "x", 0) to be 1
+    expect ApiFormat.af_record_get({x: nothing}, "x", "fallback") to be "fallback"
+    expect ApiFormat.af_record_get({y: 2}, "x", "fallback") to be "fallback"
+    expect ApiFormat.af_record_get({}, "x", []) to be []
+end
+
+test "requests: default_transport wraps network failures without throwing"
+    import ApiRequests
+    import ApiTester
+    set get_failure to ApiRequests.default_transport({method: "GET", url: "", body: nothing})
+    expect get_failure.ok to be no
+    expect is_text(get_failure.error) to be yes
+    expect get_failure.body to be ""
+    set post_failure to ApiRequests.default_transport({method: "POST", url: "", body: ""})
+    expect post_failure.ok to be no
+    expect is_text(post_failure.error) to be yes
+    expect ApiTester.live_transport({method: "GET", url: "", body: nothing}).ok to be no
+end
+
+test "tester: main wraps version help and invalid arguments"
+    import ApiTester
+    expect ApiTester.main(["--version"]) is nothing to be yes
+    expect ApiTester.main(["--help"]) is nothing to be yes
+    expect ApiTester.main(["--not-a-real-option"]) is nothing to be yes
+end
+
+test "cli: parser rejects blank oversized counts and malformed decimals"
+    import ApiTester
+    expect ApiTester.parse_count(nothing, "retries", 0, 10).ok to be no
+    expect ApiTester.parse_count("   ", "retries", 0, 10).ok to be no
+    expect contains(ApiTester.parse_count("999999999999999999999", "retries", 0, 10).error, "between 0 and 10") to be yes
+    expect ApiTester.parse_decimal(nothing, "delay", 0, 60).ok to be no
+    expect ApiTester.parse_decimal("1.", "delay", 0, 60).ok to be no
+    expect ApiTester.parse_decimal(".5", "delay", 0, 60).ok to be no
+    expect ApiTester.parse_decimal(" 2.5 ", "delay", 0, 60).value to be 2.5
+    expect contains(ApiTester.parse_decimal("61", "delay", 0, 60).error, "between 0 and 60") to be yes
+end
+
+test "assertions: path_tokens tolerates empty segments and unclosed brackets"
+    import ApiAssertions
+    expect ApiAssertions.path_tokens("...") to be []
+    expect ApiAssertions.path_tokens("json..items.") to be ["json", "items"]
+    expect ApiAssertions.path_tokens("json[0") to be ["json", "0"]
+    expect ApiAssertions.path_tokens("json[]") to be ["json"]
+    expect ApiAssertions.path_tokens("json.'a.b'") to be ["json", "a.b"]
+end
+
+test "state: normalize_path handles absolute relative and escaping edges"
+    import ApiState
+    expect ApiState.normalize_path(nothing) to be ""
+    expect ApiState.normalize_path("") to be "."
+    expect ApiState.normalize_path(".") to be "."
+    expect ApiState.normalize_path("./a//b/") to be "a/b"
+    expect ApiState.normalize_path("/a/../../b") to be "/b"
+    expect ApiState.normalize_path("../a/../b") to be "../b"
+    expect ApiState.normalize_path("a\\b\\..\\c") to be "a/c"
+    expect ApiState.paths_alias(nothing, "x") to be no
+    expect ApiState.paths_alias("/a/./b", "/a/b") to be yes
+end
