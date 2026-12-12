@@ -1,0 +1,191 @@
+// Slice 2 requeue hardening: focused edge and failure coverage for public
+// helpers that earlier suites exercise only indirectly (reachability, index
+// list editing, command result helpers, version/usage/main), plus wrong-type
+// object reads, invalid ref/HEAD writes, diff specifiers, and empty bundles.
+
+test "collect_reachable walks refs head and index and gc drops orphans"
+    import AppGit
+    set root to "tests/.app_git_requeue_reach"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set built to AppGit.write_tree_from_files(repo, [{path: "dir/a.txt", content: "alpha\n"}])
+    expect built.ok to be yes
+    set indexed to AppGit.write_blob(repo, "indexed\n")
+    expect indexed.ok to be yes
+    set orphan to AppGit.write_blob(repo, "orphan\n")
+    expect orphan.ok to be yes
+    set commit to AppGit.write_commit(repo, built.id, [], "Ada <ada@example.test>", "reach", 5)
+    expect commit.ok to be yes
+    expect AppGit.update_head(repo, commit.id).ok to be yes
+    expect AppGit.write_index(repo, [{path: "indexed.txt", id: indexed.id, mode: "100644"}]).ok to be yes
+    set reachable to AppGit.collect_reachable(repo)
+    expect reachable.ok to be yes
+    expect contains(reachable.ids, commit.id) to be yes
+    expect contains(reachable.ids, built.id) to be yes
+    expect contains(reachable.ids, built.blobs[0].id) to be yes
+    expect contains(reachable.ids, indexed.id) to be yes
+    expect contains(reachable.ids, orphan.id) to be no
+    set dry to AppGit.gc_repo(repo, yes)
+    expect dry.ok to be yes
+    expect dry.removed to be 1
+    expect dry.before to be dry.after + 1
+    expect AppGit.read_blob(repo, orphan.id).ok to be yes
+    set actual to AppGit.gc_repo(repo, no)
+    expect actual.ok to be yes
+    expect actual.removed to be 1
+    expect AppGit.read_blob(repo, orphan.id).ok to be no
+    expect AppGit.verify_repo(repo).ok to be yes
+    files.write(repo.refs_path, "not json")
+    set broken to AppGit.collect_reachable(repo)
+    expect broken.ok to be no
+    expect contains(broken.message, "Refs") to be yes
+    AppGit.remove_repo(root)
+end
+
+test "index_upsert and index_drop edit validated entry lists"
+    import AppGit
+    set entries to [
+        {path: "b.txt", id: "b-one", mode: "100644"},
+        {path: "a.txt", id: "a-one", mode: "100644"}
+    ]
+    set replaced to AppGit.index_upsert(entries, {path: "b.txt", id: "b-two", mode: "100755"})
+    expect length(replaced) to be 2
+    expect replaced[0].path to be "a.txt"
+    expect replaced[1].path to be "b.txt"
+    expect replaced[1].id to be "b-two"
+    expect replaced[1].mode to be "100755"
+    set added to AppGit.index_upsert(replaced, {path: "c.txt", id: "c-one", mode: "100644"})
+    expect length(added) to be 3
+    expect added[0].path to be "a.txt"
+    expect added[1].path to be "b.txt"
+    expect added[2].path to be "c.txt"
+    set dropped to AppGit.index_drop(added, "b.txt")
+    expect length(dropped) to be 2
+    expect AppGit.index_find(dropped, "b.txt") to be nothing
+    expect AppGit.index_find(dropped, "a.txt").id to be "a-one"
+    expect length(AppGit.index_drop(added, "missing.txt")) to be 3
+    expect length(entries) to be 2
+    expect AppGit.index_find(entries, "b.txt").id to be "b-one"
+end
+
+test "command result helpers version and usage have stable shapes"
+    import AppGit
+    set failed to AppGit.command_error("boom")
+    expect failed.ok to be no
+    expect failed.output to be ""
+    expect failed.message to be "boom"
+    expect failed.changed to be no
+    set succeeded to AppGit.command_success("done", yes)
+    expect succeeded.ok to be yes
+    expect succeeded.output to be "done"
+    expect succeeded.message to be ""
+    expect succeeded.changed to be yes
+    expect AppGit.version() to be "app-git 0.3.0"
+    set help to AppGit.usage(nothing)
+    expect contains(help, "app-git") to be yes
+    expect contains(help, "Commands:") to be yes
+    expect contains(help, "rev-parse") to be yes
+end
+
+test "main dispatches version and rejects malformed option values"
+    import AppGit
+    set root to "tests/.app_git_requeue_main"
+    AppGit.remove_repo(root)
+    expect AppGit.run_command(root, ["init"]).ok to be yes
+    expect AppGit.main(["--repo", root, "version"]) to be nothing
+    expect AppGit.main(["--stale-lock-age=abc", "version"]) to be nothing
+    expect AppGit.main(["--stale-lock-age", "-3", "version"]) to be nothing
+    expect AppGit.main(["--repo"]) to be nothing
+    AppGit.remove_repo(root)
+end
+
+test "object reads reject wrong types and invalid write inputs"
+    import AppGit
+    set root to "tests/.app_git_requeue_objects"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "hello\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "hello.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada <ada@example.test>", "hello", 7)
+    expect AppGit.read_tree(repo, blob.id).ok to be no
+    expect contains(AppGit.read_tree(repo, blob.id).message, "not a tree") to be yes
+    expect AppGit.read_blob(repo, tree.id).ok to be no
+    expect contains(AppGit.read_blob(repo, tree.id).message, "not a blob") to be yes
+    expect AppGit.read_commit(repo, blob.id).ok to be no
+    expect contains(AppGit.read_commit(repo, blob.id).message, "not a commit") to be yes
+    expect AppGit.read_object(repo, "").ok to be no
+    expect contains(AppGit.read_object(repo, "deadbeef").message, "not found") to be yes
+    expect AppGit.object_exists(repo, "") to be no
+    expect AppGit.write_blob(repo, 7).ok to be no
+    expect AppGit.write_tree(repo, "nope").ok to be no
+    expect AppGit.write_tree(repo, [{mode: "100644", name: "x", id: blob.id}, {mode: "100644", name: "x", id: blob.id}]).ok to be no
+    expect AppGit.write_tree_from_files(repo, "nope").ok to be no
+    expect AppGit.write_tree_from_files(repo, [{path: "x.txt"}]).ok to be no
+    expect AppGit.write_tree_from_files(repo, [{path: "../x.txt", content: "x"}]).ok to be no
+    expect AppGit.write_tree_from_paths(repo, [{path: "a", id: blob.id, mode: "40000"}]).ok to be no
+    expect AppGit.write_tree_from_paths(repo, [{path: "a", id: blob.id, mode: "100644"}, {path: "a/b", id: blob.id, mode: "100644"}]).ok to be no
+    expect AppGit.write_commit(repo, blob.id, [], "Ada", "bad tree", 1).ok to be no
+    expect AppGit.write_commit(repo, tree.id, [blob.id], "Ada", "bad parent", 1).ok to be no
+    expect AppGit.write_commit(repo, tree.id, [], 7, 7, 1).ok to be no
+    expect commit.ok to be yes
+    expect commit.commit.author.name to be "Ada"
+    expect commit.commit.author.email to be "ada@example.test"
+    set identity to AppGit.write_commit(repo, tree.id, [], {name: "Grace", email: "grace@example.test", time: 9}, "record author", 9)
+    expect identity.ok to be yes
+    expect identity.commit.author.name to be "Grace"
+    expect identity.commit.author.email to be "grace@example.test"
+    expect identity.commit.author.time to be 9
+    AppGit.remove_repo(root)
+end
+
+test "ref and HEAD writers reject invalid names ids and empty targets"
+    import AppGit
+    set root to "tests/.app_git_requeue_refs"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "ref\n")
+    expect AppGit.ref_set(repo, "", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "main", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "./refs/heads/x", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "refs/heads/a//b", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "refs/heads/a/../b", blob.id).ok to be no
+    expect AppGit.ref_set(repo, "refs/heads/" + "bad" + to_text(1), "").ok to be no
+    expect AppGit.ref_set(repo, "refs/heads/ok", blob.id).ok to be yes
+    expect AppGit.ref_get(repo, "refs/heads/ok").id to be blob.id
+    set missing to AppGit.ref_delete(repo, "refs/heads/missing")
+    expect missing.ok to be yes
+    expect missing.found to be no
+    expect AppGit.set_head(repo, "").ok to be no
+    expect AppGit.set_head(repo, 7).ok to be no
+    expect AppGit.update_head(repo, "").ok to be no
+    expect AppGit.resolve_ref(repo, "").ok to be no
+    expect contains(AppGit.resolve_ref(repo, "no-such-name").message, "not found") to be yes
+    expect AppGit.head_commit(repo).ok to be yes
+    expect AppGit.head_commit(repo).id to be nothing
+    AppGit.remove_repo(root)
+end
+
+test "diff specifiers and empty bundles report clear failures"
+    import AppGit
+    set root to "tests/.app_git_requeue_diff_bundle"
+    AppGit.remove_repo(root)
+    set repo to AppGit.init(root).repo
+    set blob to AppGit.write_blob(repo, "diff\n")
+    set tree to AppGit.write_tree(repo, [{mode: "100644", name: "d.txt", id: blob.id}])
+    set commit to AppGit.write_commit(repo, tree.id, [], "Ada", "diff", 2)
+    expect AppGit.diff_tree_id(repo, "").ok to be no
+    expect contains(AppGit.diff_tree_id(repo, blob.id).message, "Diff needs") to be yes
+    expect AppGit.diff_tree_id(repo, "deadbeef").ok to be no
+    expect AppGit.diff_tree_id(repo, tree.id).ok to be yes
+    expect AppGit.diff_tree_id(repo, commit.id).id to be tree.id
+    expect AppGit.diff_tree_ids(repo, "deadbeef", tree.id).ok to be no
+    expect AppGit.diff_tree_ids(repo, nothing, tree.id).ok to be yes
+    expect AppGit.diff_work_tree(repo, "deadbeef").ok to be no
+    set exported to AppGit.export_bundle(repo)
+    expect exported.ok to be yes
+    expect exported.objects to be 3
+    expect AppGit.restore_bundle_text(repo, "", no).ok to be no
+    expect contains(AppGit.restore_bundle_text(repo, "  ", no).message, "empty") to be yes
+    expect AppGit.restore_bundle_text(repo, "{}", no).ok to be no
+    AppGit.remove_repo(root)
+end

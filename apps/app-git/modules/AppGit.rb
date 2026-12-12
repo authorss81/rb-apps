@@ -31,6 +31,16 @@ module AppGit
 
     // ---- path helpers -------------------------------------------------------
 
+    to is_blank_text(ibt_value)
+        if not is_text(ibt_value) then
+            give back yes
+        end
+        if trim(ibt_value) is "" then
+            give back yes
+        end
+        give back no
+    end
+
     to join_path(jp_left, jp_right)
         if jp_left is "" then
             give back jp_right
@@ -68,7 +78,7 @@ module AppGit
     end
 
     to unique_temp_path(utp_base, utp_tag)
-        if not is_text(utp_base) or trim(utp_base) is "" then
+        if is_blank_text(utp_base) then
             give back ""
         end
         set utp_now to time_now()
@@ -290,7 +300,7 @@ module AppGit
         if rlo_status.valid is no then
             give back {ok: no, removed: no, message: "Lock is unreadable; not releasing it automatically."}
         end
-        if not is_text(rlo_token) or trim(rlo_token) is "" then
+        if is_blank_text(rlo_token) then
             give back {ok: no, removed: no, message: "A lock token is required to release a lock safely."}
         end
         if rlo_status.token is not rlo_token then
@@ -513,14 +523,14 @@ module AppGit
             give back {ok: yes, message: ""}
         end
         if ovd_object.type is OBJECT_COMMIT then
-            if not is_text(ovd_object.tree) or trim(ovd_object.tree) is "" then
+            if is_blank_text(ovd_object.tree) then
                 give back {ok: no, message: "Commit has no tree."}
             end
             if not is_list(ovd_object.parents) then
                 give back {ok: no, message: "Commit parents must be a list."}
             end
             for each ovd_parent in ovd_object.parents
-                if not is_text(ovd_parent) or trim(ovd_parent) is "" then
+                if is_blank_text(ovd_parent) then
                     give back {ok: no, message: "Commit parent must be a non-empty id."}
                 end
             end
@@ -552,7 +562,7 @@ module AppGit
     end
 
     to valid_ref_name(vrn_name)
-        if not is_text(vrn_name) or trim(vrn_name) is "" then
+        if is_blank_text(vrn_name) then
             give back no
         end
         if trim(vrn_name) is not vrn_name then
@@ -576,7 +586,7 @@ module AppGit
     end
 
     to valid_relative_path(vrp_path)
-        if not is_text(vrp_path) or trim(vrp_path) is "" then
+        if is_blank_text(vrp_path) then
             give back {ok: no, parts: [], message: "path must be non-empty text."}
         end
         if has_control_char(vrp_path) then
@@ -616,7 +626,7 @@ module AppGit
         if has_control_char(tev_entry.name) then
             give back {ok: no, message: "Tree entry name must not contain control characters."}
         end
-        if not is_text(tev_entry.id) or trim(tev_entry.id) is "" then
+        if is_blank_text(tev_entry.id) then
             give back {ok: no, message: "Tree entry has no object id."}
         end
         if not valid_mode(tev_entry.mode) then
@@ -671,7 +681,7 @@ module AppGit
     end
 
     to object_exists(oex_repo, oex_id)
-        if not is_text(oex_id) or trim(oex_id) is "" then
+        if is_blank_text(oex_id) then
             give back no
         end
         if not files.exists(oex_repo.objects_path) then
@@ -712,7 +722,7 @@ module AppGit
     end
 
     to read_object(rob_repo, rob_id)
-        if not is_text(rob_id) or trim(rob_id) is "" then
+        if is_blank_text(rob_id) then
             give back {ok: no, id: "", obj: nothing, message: "Object id must be non-empty text."}
         end
         if not files.exists(rob_repo.objects_path) then
@@ -1062,7 +1072,7 @@ module AppGit
     end
 
     to write_commit(wcm_repo, wcm_tree, wcm_parents, wcm_author, wcm_message, wcm_timestamp)
-        if not is_text(wcm_tree) or trim(wcm_tree) is "" then
+        if is_blank_text(wcm_tree) then
             give back {ok: no, id: "", commit: nothing, message: "Commit tree id must be non-empty text."}
         end
         set wcm_tree_read to read_tree(wcm_repo, wcm_tree)
@@ -1166,7 +1176,7 @@ module AppGit
         if rfl_status.valid is no then
             give back {ok: no, token: "", time: 0, message: "Lock is unreadable."}
         end
-        if not is_text(rfl_token) or trim(rfl_token) is "" then
+        if is_blank_text(rfl_token) then
             give back {ok: no, token: "", time: 0, message: "A lock token is required to refresh a lock."}
         end
         if rfl_status.token is not rfl_token then
@@ -1250,13 +1260,13 @@ module AppGit
     end
 
     to ref_set(rst_repo, rst_name, rst_id)
-        if not is_text(rst_name) or trim(rst_name) is "" then
+        if is_blank_text(rst_name) then
             give back {ok: no, refs: [], message: "Ref name must be non-empty text."}
         end
         if not valid_ref_name(rst_name) then
             give back {ok: no, refs: [], message: "Invalid ref name: " + rst_name}
         end
-        if not is_text(rst_id) or trim(rst_id) is "" then
+        if is_blank_text(rst_id) then
             give back {ok: no, refs: [], message: "Ref id must be non-empty text."}
         end
         set rst_loaded to load_refs(rst_repo)
@@ -1314,7 +1324,7 @@ module AppGit
     end
 
     to set_head(sth_repo, sth_target)
-        if not is_text(sth_target) or trim(sth_target) is "" then
+        if is_blank_text(sth_target) then
             give back {ok: no, head: "", message: "HEAD target must be non-empty text."}
         end
         set sth_written to atomic_write_text(sth_repo.head_path, trim(sth_target))
@@ -1325,7 +1335,7 @@ module AppGit
     end
 
     to resolve_ref(rrf_repo, rrf_name)
-        if not is_text(rrf_name) or trim(rrf_name) is "" then
+        if is_blank_text(rrf_name) then
             give back {ok: no, name: rrf_name, id: nothing, message: "Ref name must be non-empty text."}
         end
         set rrf_clean to trim(rrf_name)
@@ -1372,7 +1382,7 @@ module AppGit
     end
 
     to update_head(uph_repo, uph_id)
-        if not is_text(uph_id) or trim(uph_id) is "" then
+        if is_blank_text(uph_id) then
             give back {ok: no, id: uph_id, message: "Commit id must be non-empty text."}
         end
         set uph_target to head_ref(uph_repo)
@@ -1398,14 +1408,14 @@ module AppGit
         if not is_record(iev_entry) then
             give back {ok: no, message: "entry must be an object."}
         end
-        if not is_text(iev_entry.path) or trim(iev_entry.path) is "" then
+        if is_blank_text(iev_entry.path) then
             give back {ok: no, message: "entry has no path."}
         end
         set iev_path to valid_relative_path(iev_entry.path)
         if iev_path.ok is no then
             give back {ok: no, message: "entry path must be relative and must not contain '..' or dot segments: " + iev_path.message}
         end
-        if not is_text(iev_entry.id) or trim(iev_entry.id) is "" then
+        if is_blank_text(iev_entry.id) then
             give back {ok: no, message: "entry has no object id."}
         end
         if not valid_mode(iev_entry.mode) then
@@ -1809,7 +1819,7 @@ module AppGit
     // ---- diffs --------------------------------------------------------------
 
     to diff_tree_id(dti_repo, dti_id)
-        if not is_text(dti_id) or trim(dti_id) is "" then
+        if is_blank_text(dti_id) then
             give back {ok: no, id: "", message: "Tree or commit id must be non-empty text."}
         end
         set dti_read to read_object(dti_repo, dti_id)
@@ -2113,7 +2123,7 @@ module AppGit
 
     to validate_bundle_text(vbt_text)
         set vbt_empty to {ok: no, bundle: nothing, ids: [], refs: [], index: [], head: "", count: 0, message: ""}
-        if not is_text(vbt_text) or trim(vbt_text) is "" then
+        if is_blank_text(vbt_text) then
             set vbt_empty.message to "Bundle is empty."
             give back vbt_empty
         end
@@ -2177,7 +2187,11 @@ module AppGit
         end
         set vbt_ref_names to []
         for each vbt_ref in vbt_refs
-            if not is_record(vbt_ref) or not is_text(vbt_ref.name) or not is_text(vbt_ref.id) or trim(vbt_ref.name) is "" or trim(vbt_ref.id) is "" then
+            if not is_record(vbt_ref) then
+                set vbt_empty.message to "Bundle has an invalid ref."
+                give back vbt_empty
+            end
+            if is_blank_text(vbt_ref.name) or is_blank_text(vbt_ref.id) then
                 set vbt_empty.message to "Bundle has an invalid ref."
                 give back vbt_empty
             end
@@ -2798,7 +2812,7 @@ module AppGit
     end
 
     to valid_branch_name(vbn_name)
-        if not is_text(vbn_name) or trim(vbn_name) is "" then
+        if is_blank_text(vbn_name) then
             give back no
         end
         if starts_with(vbn_name, "-") or starts_with(vbn_name, ".") then

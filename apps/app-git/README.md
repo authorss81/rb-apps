@@ -121,6 +121,10 @@ Redblue does not expose SHA-1 or zlib compression.
 - `tests/app-git_slice3_ref_resolution_edgecases_test.rbl` - branch/tag/HEAD
   resolution for history, diff, cat-file, and ls-tree; staged-index object
   validation; and recursive/dot-path `add` staging.
+- `tests/app-git_slice2_requeue_edges_test.rbl` - direct reachability/gc,
+  index list editing, command-result helper, `version`/`usage`/`main`, wrong
+  object-type read, invalid ref/HEAD write, diff specifier, and empty-bundle
+  edge cases.
 - `tests/fixtures/` - work-tree, checkout, hardening, and repository fixtures.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
