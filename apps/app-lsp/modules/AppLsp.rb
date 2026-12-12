@@ -529,7 +529,7 @@ module AppLsp
     end
 
     to find_header_end(fhe_text, fhe_from)
-        if not is_text(fhe_text) or not is_number(fhe_from) then
+        if not is_text(fhe_text) or hwhole_number(fhe_from) is no then
             give back {found: no, index: 0, width: 0}
         end
         if fhe_from < 0 then
@@ -802,6 +802,9 @@ module AppLsp
 
     to hlist_remove_text(hlr_items, hlr_value)
         set hlr_out to []
+        if not is_list(hlr_items) then
+            give back hlr_out
+        end
         for each hlr_item in hlr_items
             if hlr_item is not hlr_value then
                 set hlr_out to push(hlr_out, hlr_item)
@@ -1540,7 +1543,7 @@ module AppLsp
         if not is_text(fht_text) then
             give back nothing
         end
-        if not is_number(fht_from) then
+        if hwhole_number(fht_from) is no then
             give back nothing
         end
         set fht_start to fht_from
@@ -2327,9 +2330,14 @@ module AppLsp
     end
 
     to append_messages(apm_target, apm_items)
-        set apm_result to apm_target
-        for each apm_item in apm_items
-            set apm_result to push(apm_result, apm_item)
+        set apm_result to []
+        if is_list(apm_target) then
+            set apm_result to apm_target
+        end
+        if is_list(apm_items) then
+            for each apm_item in apm_items
+                set apm_result to push(apm_result, apm_item)
+            end
         end
         give back apm_result
     end
@@ -2355,14 +2363,24 @@ module AppLsp
     to read_frame(rdf_placeholder)
         set rdf_line to ""
         set rdf_have_line to no
+        set rdf_blank_run to 0
         while rdf_have_line is no
+            set rdf_read to ""
             try
-                set rdf_line to input()
+                set rdf_read to input()
             catch error
                 give back {ok: no, eof: yes, body: ""}
             end
-            set rdf_line to strip_cr(rdf_line)
-            if trim(rdf_line) is not "" then
+            set rdf_line to strip_cr(rdf_read)
+            if trim(rdf_line) is "" then
+                // stdin reports end-of-input as an empty line.  A single blank
+                // line is a legal separator between frames, but two empty reads
+                // in a row cannot be anything except a closed stream.
+                set rdf_blank_run to rdf_blank_run + 1
+                if rdf_blank_run >= 2 then
+                    give back {ok: no, eof: yes, body: ""}
+                end
+            else
                 set rdf_have_line to yes
             end
         end
@@ -2391,6 +2409,7 @@ module AppLsp
         end
 
         set rdf_body to ""
+        set rdf_body_blank_run to 0
         while byte_length(rdf_body) < rdf_length
             set rdf_more to ""
             try
@@ -2398,11 +2417,22 @@ module AppLsp
             catch error
                 break
             end
+            if rdf_more is "" then
+                set rdf_body_blank_run to rdf_body_blank_run + 1
+                if rdf_body_blank_run >= 2 then
+                    break
+                end
+            else
+                set rdf_body_blank_run to 0
+            end
             if length(rdf_body) is 0 then
                 set rdf_body to rdf_more
             else
                 set rdf_body to rdf_body + "\n" + rdf_more
             end
+        end
+        if byte_length(rdf_body) < rdf_length then
+            give back {ok: no, eof: no, body: ""}
         end
         set rdf_body to take_bytes(rdf_body, rdf_length)
         give back {ok: yes, eof: no, body: rdf_body}

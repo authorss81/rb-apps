@@ -1,0 +1,234 @@
+// app-lsp Slice 2 edge-case tests for public helpers that the earlier suites
+// only reached indirectly.  Each block exercises a malformed or failure input
+// and the temporary paths below tests/ are removed again.
+
+test "edgecases text presence rejects blank and non-text values"
+    import AppLsp
+    expect AppLsp.htext_present(nothing) to be no
+    expect AppLsp.htext_present(7) to be no
+    expect AppLsp.htext_present(yes) to be no
+    expect AppLsp.htext_present("") to be no
+    expect AppLsp.htext_present("   ") to be no
+    expect AppLsp.htext_present(" value ") to be yes
+end
+
+test "edgecases read_frame and stdio drivers stop at end of input"
+    import AppLsp
+    set ec1_frame to AppLsp.read_frame(0)
+    expect ec1_frame.ok to be no
+    expect ec1_frame.eof to be yes
+    expect ec1_frame.body to be ""
+    set ec1_stdio to AppLsp.run_stdio(0)
+    expect ec1_stdio.received to be 0
+    set ec1_options to AppLsp.run_stdio_with_options({no_persist: yes, max_frame_bytes: 1024})
+    expect ec1_options.received to be 0
+    expect length(ec1_options.documents) to be 0
+end
+
+test "edgecases disk checksum distinguishes absent corrupt and valid state"
+    import AppLsp
+    set ec2_path to "tests/.app_lsp_edgecases_checksum.json"
+    for each ec2_cleanup in [ec2_path, ec2_path + ".bak"]
+        if files.exists(ec2_cleanup) then
+            files.delete(ec2_cleanup)
+        end
+    end
+    set ec2_absent to AppLsp.hstate_disk_checksum(ec2_path)
+    expect ec2_absent.ok to be yes
+    expect ec2_absent.exists to be no
+    expect ec2_absent.checksum to be ""
+    expect AppLsp.hstate_disk_checksum(nothing).ok to be no
+    expect AppLsp.hstate_disk_checksum("   ").ok to be no
+    files.write(ec2_path, "{not valid json")
+    set ec2_corrupt to AppLsp.hstate_disk_checksum(ec2_path)
+    expect ec2_corrupt.ok to be no
+    expect ec2_corrupt.exists to be yes
+    expect contains(ec2_corrupt.message, "parse") to be yes
+    set ec2_saved to AppLsp.hstate_save(ec2_path, AppLsp.new_state(0))
+    expect ec2_saved.ok to be yes
+    set ec2_valid to AppLsp.hstate_disk_checksum(ec2_path)
+    expect ec2_valid.ok to be yes
+    expect ec2_valid.exists to be yes
+    expect ec2_valid.checksum is ec2_saved.checksum to be yes
+    for each ec2_cleanup in [ec2_path, ec2_path + ".bak"]
+        if files.exists(ec2_cleanup) then
+            files.delete(ec2_cleanup)
+        end
+    end
+end
+
+test "edgecases checked saves create only absent state and reject stale writers"
+    import AppLsp
+    set ec3_path to "tests/.app_lsp_edgecases_checked.json"
+    for each ec3_cleanup in [ec3_path, ec3_path + ".bak"]
+        if files.exists(ec3_cleanup) then
+            files.delete(ec3_cleanup)
+        end
+    end
+    set ec3_state to AppLsp.new_state(0)
+    set ec3_conflict to AppLsp.hstate_save_checked(ec3_path, ec3_state, "expected")
+    expect ec3_conflict.ok to be no
+    expect ec3_conflict.conflict to be yes
+    set ec3_created to AppLsp.hstate_save_checked(ec3_path, ec3_state, "")
+    expect ec3_created.ok to be yes
+    expect ec3_created.conflict to be no
+    expect files.exists(ec3_path) to be yes
+    set ec3_bad_type to AppLsp.hstate_save_checked(ec3_path, ec3_state, 5)
+    expect ec3_bad_type.ok to be no
+    expect ec3_bad_type.conflict to be no
+    expect contains(ec3_bad_type.message, "text") to be yes
+    set ec3_stale to AppLsp.hstate_save_checked(ec3_path, ec3_state, "stale")
+    expect ec3_stale.ok to be no
+    expect ec3_stale.conflict to be yes
+    set ec3_current to AppLsp.hstate_disk_checksum(ec3_path)
+    set ec3_updated to AppLsp.hstate_save_checked(ec3_path, ec3_state, ec3_current.checksum)
+    expect ec3_updated.ok to be yes
+    expect ec3_updated.conflict to be no
+    for each ec3_cleanup in [ec3_path, ec3_path + ".bak"]
+        if files.exists(ec3_cleanup) then
+            files.delete(ec3_cleanup)
+        end
+    end
+end
+
+test "edgecases word occurrences ignore strings comments and substrings"
+    import AppLsp
+    set ec4_text to "foo foobar foo_bar\n// foo\n\"foo\" foo\nfoo\n"
+    set ec4_found to AppLsp.hword_occurrences(ec4_text, "foo")
+    expect length(ec4_found) to be 3
+    expect ec4_found[0].line to be 0
+    expect ec4_found[0].character to be 0
+    expect ec4_found[1].line to be 2
+    expect ec4_found[1].character to be 6
+    expect ec4_found[2].line to be 3
+    expect ec4_found[2].character to be 0
+    expect AppLsp.hword_occurrences(nothing, "foo") to be []
+    expect AppLsp.hword_occurrences("foo", "") to be []
+    expect AppLsp.hword_occurrences("foo", nothing) to be []
+end
+
+test "edgecases message append and list removal tolerate malformed containers"
+    import AppLsp
+    expect AppLsp.append_messages(nothing, [1, 2]) to be [1, 2]
+    expect AppLsp.append_messages([1], nothing) to be [1]
+    expect AppLsp.append_messages(nothing, nothing) to be []
+    expect AppLsp.append_messages("bad", [3]) to be [3]
+    expect AppLsp.hlist_remove_text(nothing, "a") to be []
+    expect AppLsp.hlist_remove_text(["a", "b", "a"], "a") to be ["b"]
+end
+
+test "edgecases header helpers reject fractional offsets"
+    import AppLsp
+    expect AppLsp.find_header_end("\r\n\r\n", 0.5).found to be no
+    expect AppLsp.find_header_end("\r\n\r\n", -1).found to be no
+    expect AppLsp.hfind_header_token("Content-Length: 2\r\n\r\n{}", 0.5) to be nothing
+    expect AppLsp.hfind_header_token("Content-Length: 2\r\n\r\n{}", 0) to be 0
+end
+
+test "edgecases document store sanitizes malformed entries"
+    import AppLsp
+    set ec7_docs to [5, {uri: "file:///a", text: "one"}, {uri: "file:///b", text: "two"}, {uri: "file:///a", text: "three"}]
+    set ec7_put to AppLsp.put_document(ec7_docs, {uri: "file:///a", text: "four"})
+    expect length(ec7_put) to be 2
+    expect AppLsp.find_document(ec7_put, "file:///a").text to be "four"
+    expect AppLsp.find_document(ec7_put, "file:///b").text to be "two"
+    expect AppLsp.put_document([], nothing) to be []
+    expect AppLsp.remove_document(nothing, "file:///a") to be []
+    set ec7_removed to AppLsp.remove_document([5, {uri: "file:///a"}, {uri: "file:///b"}], "file:///a")
+    expect length(ec7_removed) to be 1
+    expect ec7_removed[0].uri to be "file:///b"
+end
+
+test "edgecases state payload helpers accept malformed state"
+    import AppLsp
+    set ec8_payload to AppLsp.hstate_payload(nothing)
+    expect ec8_payload.received to be 0
+    expect length(ec8_payload.documents) to be 0
+    expect AppLsp.hstate_checksum(nothing) is AppLsp.hstate_checksum(AppLsp.new_state(0)) to be yes
+    set ec8_snapshot to AppLsp.hstate_snapshot(nothing)
+    expect ec8_snapshot.format to be "app-lsp-state"
+    expect ec8_snapshot.version to be 1
+    expect ec8_snapshot.server to be "app-lsp"
+    expect ends_with(AppLsp.hstate_text(nothing), "\n") to be yes
+    expect contains(AppLsp.hstate_payload_text(nothing), "documents") to be yes
+end
+
+test "edgecases restored cancellations drop foreign types and duplicates"
+    import AppLsp
+    set ec9_restored to AppLsp.hstate_restore_cancelled([1, "string:a", "raw", "string:a", "string:b"])
+    expect length(ec9_restored) to be 3
+    expect ec9_restored[0] to be "string:a"
+    expect ec9_restored[1] to be "raw"
+    expect ec9_restored[2] to be "string:b"
+    expect AppLsp.hstate_restore_cancelled(nothing) to be []
+    expect AppLsp.hstate_restore_cancelled("bad") to be []
+end
+
+test "edgecases state sanitizers clamp malformed containers and counters"
+    import AppLsp
+    set ec10_weird to {documents: "bad", pending: 5, cancelled: "x", cache: {}, journal: 1, initialized: "yes", shutdown: 1, received: -5, stats: {requests: -2}}
+    set ec10_safe to AppLsp.hstate_ensure(ec10_weird)
+    expect length(ec10_safe.documents) to be 0
+    expect length(ec10_safe.pending) to be 0
+    expect length(ec10_safe.cancelled) to be 0
+    expect length(ec10_safe.cache) to be 0
+    expect length(ec10_safe.journal) to be 0
+    expect ec10_safe.initialized to be no
+    expect ec10_safe.shutdown to be no
+    expect ec10_safe.received to be 0
+    expect ec10_safe.stats.requests to be 0
+    expect AppLsp.hstate_clone(nothing).received to be 0
+    expect AppLsp.hstats_ensure(nothing).restarted to be 0
+    set ec10_cancel to AppLsp.hcancelled_add(AppLsp.new_state(0), "x")
+    expect AppLsp.hcancelled_has(ec10_cancel, "x") to be yes
+    expect length(AppLsp.hcancelled_add(ec10_cancel, "x").cancelled) to be 1
+    expect length(AppLsp.hcancelled_remove(ec10_cancel, "x").cancelled) to be 0
+    expect length(AppLsp.hcancelled_trim(nothing)) to be 0
+end
+
+test "edgecases navigation and constructors guard malformed inputs"
+    import AppLsp
+    expect AppLsp.hover_result(nothing, nothing) to be nothing
+    set ec11_state to AppLsp.open_document(AppLsp.new_state(0), {textDocument: {uri: "file:///hover.rb", version: 1, text: "module Hover\n    to target()\n    end\nend\n"}})
+    set ec11_hover to AppLsp.hover_result(ec11_state.state, {textDocument: {uri: "file:///hover.rb"}, position: {line: 1, character: 8}})
+    expect ec11_hover.contents.kind to be "plaintext"
+    expect contains(ec11_hover.contents.value, "target") to be yes
+    expect AppLsp.hover_result(ec11_state.state, {textDocument: {uri: "file:///absent.rb"}, position: {line: 0, character: 0}}) to be nothing
+    set ec11_init to AppLsp.initialize_result(nothing)
+    expect ec11_init.capabilities.completionProvider.resolveProvider to be no
+    expect ec11_init.capabilities.referencesProvider to be yes
+    set ec11_error to AppLsp.error_message("id", -32600, "bad")
+    expect ec11_error.id to be "id"
+    expect ec11_error.error.code to be -32600
+    set ec11_span to AppLsp.make_span(0, 0, 0, 0)
+    expect ec11_span.start.line to be 0
+    set ec11_diag to AppLsp.add_diagnostic([], 0, 5, 2, 1, "reversed range")
+    expect ec11_diag[0].range.start.character to be 5
+    expect collections.field(ec11_diag[0].range, "end").character to be 5
+end
+
+test "edgecases direct state save writes and refreshes a backup"
+    import AppLsp
+    set ec12_path to "tests/.app_lsp_edgecases_save.json"
+    for each ec12_cleanup in [ec12_path, ec12_path + ".bak"]
+        if files.exists(ec12_cleanup) then
+            files.delete(ec12_cleanup)
+        end
+    end
+    expect AppLsp.hstate_save("", AppLsp.new_state(0)).ok to be no
+    set ec12_first to AppLsp.hstate_save(ec12_path, AppLsp.new_state(0))
+    expect ec12_first.ok to be yes
+    expect ec12_first.backed_up to be no
+    set ec12_second to AppLsp.hstate_save(ec12_path, AppLsp.new_state(0))
+    expect ec12_second.ok to be yes
+    expect ec12_second.backed_up to be yes
+    expect files.exists(ec12_path + ".bak") to be yes
+    set ec12_info to AppLsp.state_info(ec12_path)
+    expect ec12_info.ok to be yes
+    expect ec12_info.documents to be 0
+    for each ec12_cleanup in [ec12_path, ec12_path + ".bak"]
+        if files.exists(ec12_cleanup) then
+            files.delete(ec12_cleanup)
+        end
+    end
+end
