@@ -204,22 +204,15 @@ module httpie_parser
         if hp14_source is "" then
             give back {ok: no, error: "missing URL"}
         end
-        set hp14_scheme to ""
-        set hp14_rest to ""
-        if starts_with(hp14_source, "http://") then
-            set hp14_scheme to "http"
-            set hp14_rest to text.slice(hp14_source, 7, length(hp14_source) - 7)
-        else if starts_with(hp14_source, "https://") then
-            set hp14_scheme to "https"
-            set hp14_rest to text.slice(hp14_source, 8, length(hp14_source) - 8)
-        else
-            set hp14_scheme_end to text.index_of(hp14_source, "://")
-            if hp14_scheme_end is not nothing then
-                set hp14_explicit to ascii_lower(text.slice(hp14_source, 0, hp14_scheme_end))
-                give back {ok: no, error: "unsupported URL scheme: " + hp14_explicit + " (use http or https)"}
-            end
+        set hp14_scheme_end to text.index_of(hp14_source, "://")
+        if hp14_scheme_end is nothing then
             give back {ok: no, error: "URL must include http:// or https://"}
         end
+        set hp14_scheme to ascii_lower(text.slice(hp14_source, 0, hp14_scheme_end))
+        if hp14_scheme is not "http" and hp14_scheme is not "https" then
+            give back {ok: no, error: "unsupported URL scheme: " + hp14_scheme + " (use http or https)"}
+        end
+        set hp14_rest to text.slice(hp14_source, hp14_scheme_end + 3, length(hp14_source) - hp14_scheme_end - 3)
         set hp14_authority_end to first_index_in(hp14_rest, ["/", "?", "#"], length(hp14_rest))
         set hp14_authority to text.slice(hp14_rest, 0, hp14_authority_end)
         if hp14_authority is "" then
@@ -517,33 +510,65 @@ module httpie_parser
             give back {ok: no, request: hp26_request, error: "unknown option: " + hp26_source}
         end
         set hp26_query_at to text.index_of(hp26_source, "==")
+        set hp26_raw_at to text.index_of(hp26_source, ":=")
+        set hp26_field_at to text.index_of(hp26_source, "=")
+        set hp26_file_at to text.index_of(hp26_source, "@")
+        set hp26_header_at to text.index_of(hp26_source, ":")
+        set hp26_best_kind to ""
+        set hp26_best_at to length(hp26_source)
         if hp26_query_at is not nothing then
-            set hp26_name to text.slice(hp26_source, 0, hp26_query_at)
-            set hp26_value to text.slice(hp26_source, hp26_query_at + 2, length(hp26_source) - hp26_query_at - 2)
+            if hp26_query_at < hp26_best_at then
+                set hp26_best_kind to "query"
+                set hp26_best_at to hp26_query_at
+            end
+        end
+        if hp26_raw_at is not nothing then
+            if hp26_raw_at < hp26_best_at then
+                set hp26_best_kind to "raw"
+                set hp26_best_at to hp26_raw_at
+            end
+        end
+        if hp26_field_at is not nothing then
+            if hp26_field_at < hp26_best_at then
+                set hp26_best_kind to "field"
+                set hp26_best_at to hp26_field_at
+            end
+        end
+        if hp26_file_at is not nothing then
+            if hp26_file_at < hp26_best_at then
+                set hp26_best_kind to "file"
+                set hp26_best_at to hp26_file_at
+            end
+        end
+        if hp26_header_at is not nothing then
+            if hp26_header_at < hp26_best_at then
+                set hp26_best_kind to "header"
+                set hp26_best_at to hp26_header_at
+            end
+        end
+        if hp26_best_kind is "query" then
+            set hp26_name to text.slice(hp26_source, 0, hp26_best_at)
+            set hp26_value to text.slice(hp26_source, hp26_best_at + 2, length(hp26_source) - hp26_best_at - 2)
             give back add_query(hp26_request, hp26_name, hp26_value)
         end
-        set hp26_raw_at to text.index_of(hp26_source, ":=")
-        if hp26_raw_at is not nothing then
-            set hp26_name to text.slice(hp26_source, 0, hp26_raw_at)
-            set hp26_value to text.slice(hp26_source, hp26_raw_at + 2, length(hp26_source) - hp26_raw_at - 2)
+        if hp26_best_kind is "raw" then
+            set hp26_name to text.slice(hp26_source, 0, hp26_best_at)
+            set hp26_value to text.slice(hp26_source, hp26_best_at + 2, length(hp26_source) - hp26_best_at - 2)
             give back add_field(hp26_request, hp26_name, hp26_value, yes)
         end
-        set hp26_field_at to text.index_of(hp26_source, "=")
-        if hp26_field_at is not nothing then
-            set hp26_name to text.slice(hp26_source, 0, hp26_field_at)
-            set hp26_value to text.slice(hp26_source, hp26_field_at + 1, length(hp26_source) - hp26_field_at - 1)
+        if hp26_best_kind is "field" then
+            set hp26_name to text.slice(hp26_source, 0, hp26_best_at)
+            set hp26_value to text.slice(hp26_source, hp26_best_at + 1, length(hp26_source) - hp26_best_at - 1)
             give back add_field(hp26_request, hp26_name, hp26_value, no)
         end
-        set hp26_file_at to text.index_of(hp26_source, "@")
-        if hp26_file_at is not nothing then
-            set hp26_name to text.slice(hp26_source, 0, hp26_file_at)
-            set hp26_file_path to text.slice(hp26_source, hp26_file_at + 1, length(hp26_source) - hp26_file_at - 1)
+        if hp26_best_kind is "file" then
+            set hp26_name to text.slice(hp26_source, 0, hp26_best_at)
+            set hp26_file_path to text.slice(hp26_source, hp26_best_at + 1, length(hp26_source) - hp26_best_at - 1)
             give back add_file(hp26_request, hp26_name, hp26_file_path)
         end
-        set hp26_header_at to text.index_of(hp26_source, ":")
-        if hp26_header_at is not nothing then
-            set hp26_name to text.slice(hp26_source, 0, hp26_header_at)
-            set hp26_value to text.slice(hp26_source, hp26_header_at + 1, length(hp26_source) - hp26_header_at - 1)
+        if hp26_best_kind is "header" then
+            set hp26_name to text.slice(hp26_source, 0, hp26_best_at)
+            set hp26_value to text.slice(hp26_source, hp26_best_at + 1, length(hp26_source) - hp26_best_at - 1)
             if hp26_name is "" then
                 give back {ok: no, request: hp26_request, error: "invalid header: missing name"}
             end

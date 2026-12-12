@@ -421,3 +421,74 @@ test "stream transport wraps an injected sender record"
     expect transport.kind to be "stream"
     expect transport.sender to be nothing
 end
+
+test "item operators use the earliest delimiter so values may contain other operators"
+    import httpie_parser
+    set parsed to httpie_parser.parse_args(["POST", "http://example.test/items", "Authorization:Bearer a==b", "email=user@example.test", "note=key:value"])
+    expect parsed.ok to be yes
+    expect length(parsed.request.headers) to be 1
+    expect parsed.request.headers[0].name to be "Authorization"
+    expect parsed.request.headers[0].value to be "Bearer a==b"
+    expect length(parsed.request.query) to be 0
+    expect length(parsed.request.fields) to be 2
+    expect parsed.request.fields[0].name to be "email"
+    expect parsed.request.fields[0].value to be "user@example.test"
+    expect parsed.request.fields[1].name to be "note"
+    expect parsed.request.fields[1].value to be "key:value"
+end
+
+test "URL schemes are case insensitive and method flags override defaults"
+    import httpie_parser
+    set upper to httpie_parser.parse_args(["GET", "HTTP://Example.test/path"])
+    expect upper.ok to be yes
+    expect upper.request.method to be "GET"
+    set mixed to httpie_parser.split_url("HtTpS://Example.test:8443/a")
+    expect mixed.ok to be yes
+    expect mixed.scheme to be "https"
+    expect mixed.host to be "Example.test"
+    expect mixed.host_header to be "Example.test:8443"
+    set overridden to httpie_parser.parse_args(["--method", "put", "http://example.test/items"])
+    expect overridden.ok to be yes
+    expect overridden.request.method to be "PUT"
+end
+
+test "basic auth keeps colons in the password"
+    import httpie_parser
+    set parsed to httpie_parser.parse_args(["GET", "http://example.test", "--auth", "alice:pa:ss:word"])
+    expect parsed.ok to be yes
+    expect parsed.request.auth.kind to be "basic"
+    expect parsed.request.auth.user to be "alice"
+    expect parsed.request.auth.password to be "pa:ss:word"
+end
+
+test "response parsing tolerates whitespace and enforces byte lengths for UTF-8"
+    import httpie_parser
+    import httpie_transport
+    set spaced to httpie_transport.parse_response_bytes("HTTP/1.1\t200   OK\r\nContent-Length: 2\r\n\r\nok")
+    expect spaced.ok to be yes
+    expect spaced.version to be "HTTP/1.1"
+    expect spaced.status to be 200
+    expect spaced.reason to be "OK"
+    expect spaced.body to be "ok"
+    set unicode_length to httpie_transport.parse_response_bytes("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ncaféEXTRA")
+    expect unicode_length.ok to be yes
+    expect unicode_length.body to be "café"
+    set unicode_chunked to httpie_transport.parse_response_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ncafé!\r\n0\r\n\r\n")
+    expect unicode_chunked.ok to be yes
+    expect unicode_chunked.body to be "café!"
+end
+
+test "zero redirect limit reports a deterministic error after one call"
+    import httpie_parser
+    import httpie_transport
+    import httpie_format
+    import httpie_core
+    set transport to httpie_transport.scripted_transport([
+        {status: 302, reason: "Found", version: "HTTP/1.1", headers: [{name: "Location", value: "/next"}], body: ""}
+    ])
+    set result to httpie_core.run_with_transport(["GET", "http://api.test/start", "--max-redirects", "0"], transport)
+    expect result.ok to be no
+    expect result.exit_code to be 1
+    expect text.contains(result.error, "too many redirects (max 0)") to be yes
+    expect length(result.response.calls) to be 1
+end

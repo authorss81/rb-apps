@@ -674,6 +674,26 @@ module httpie_transport
         give back {ok: yes, size: ht33_size}
     end
 
+    to byte_prefix(ht46_source, ht46_max_bytes)
+        if ht46_max_bytes <= 0 then
+            give back ""
+        end
+        set ht46_parts to []
+        set ht46_used to 0
+        set ht46_i to 0
+        while ht46_i < length(ht46_source)
+            set ht46_ch to text.slice(ht46_source, ht46_i, 1)
+            set ht46_size to length(bytes.from_text(ht46_ch))
+            if ht46_used + ht46_size > ht46_max_bytes then
+                break
+            end
+            set ht46_parts to push(ht46_parts, ht46_ch)
+            set ht46_used to ht46_used + ht46_size
+            set ht46_i to ht46_i + 1
+        end
+        give back text.join(ht46_parts, "")
+    end
+
     to decode_chunked(ht34_body)
         set ht34_position to 0
         set ht34_parts to []
@@ -697,11 +717,16 @@ module httpie_transport
             if ht34_size_result.size is 0 then
                 give back {ok: yes, body: text.join(ht34_parts, ""), error: ""}
             end
-            if ht34_position + ht34_size_result.size > length(ht34_body) then
+            set ht34_remaining to text.slice(ht34_body, ht34_position, length(ht34_body) - ht34_position)
+            if length(bytes.from_text(ht34_remaining)) < ht34_size_result.size then
                 give back {ok: no, body: "", error: "malformed chunked body: incomplete chunk"}
             end
-            set ht34_parts to push(ht34_parts, text.slice(ht34_body, ht34_position, ht34_size_result.size))
-            set ht34_position to ht34_position + ht34_size_result.size
+            set ht34_chunk to byte_prefix(ht34_remaining, ht34_size_result.size)
+            if length(bytes.from_text(ht34_chunk)) is not ht34_size_result.size then
+                give back {ok: no, body: "", error: "malformed chunked body: incomplete chunk"}
+            end
+            set ht34_parts to push(ht34_parts, ht34_chunk)
+            set ht34_position to ht34_position + length(ht34_chunk)
             if starts_with(text.slice(ht34_body, ht34_position, length(ht34_body) - ht34_position), "\r\n") then
                 set ht34_position to ht34_position + 2
             else if starts_with(text.slice(ht34_body, ht34_position, length(ht34_body) - ht34_position), "\n") then
@@ -742,8 +767,14 @@ module httpie_transport
         if length(ht36_lines) is 0 then
             give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response: empty"}
         end
-        set ht36_first to text.trim(text.replace(ht36_lines[0], "\r", ""))
-        set ht36_status_parts to text.split(ht36_first, " ")
+        set ht36_first to text.trim(text.replace(text.replace(ht36_lines[0], "\r", ""), "\t", " "))
+        set ht47_raw_parts to text.split(ht36_first, " ")
+        set ht36_status_parts to []
+        for each ht47_part in ht47_raw_parts
+            if ht47_part is not "" then
+                set ht36_status_parts to push(ht36_status_parts, ht47_part)
+            end
+        end
         if length(ht36_status_parts) < 2 then
             give back {ok: no, status: 0, reason: "", version: "", headers: [], body: "", final_url: "", redirects: 0, error: "malformed response status line"}
         end
@@ -801,7 +832,7 @@ module httpie_transport
                 if regex.is_match(text.trim(ht36_length_text), "^[0-9]+$") then
                     set ht36_wanted to math.floor(to_number(text.trim(ht36_length_text)))
                     if length(bytes.from_text(ht36_body)) > ht36_wanted then
-                        set ht36_body to text.slice(ht36_body, 0, ht36_wanted)
+                        set ht36_body to byte_prefix(ht36_body, ht36_wanted)
                     end
                 end
             end
