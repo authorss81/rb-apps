@@ -1,0 +1,138 @@
+// app-ssg Slice 3 deep edge cases.
+//
+// Every assertion below targets the failure boundary of a public helper that
+// the earlier suites only exercised on the happy path. Inputs are absent,
+// non-list, non-numeric or empty so the guards stay honest.
+test "truncate and compare helpers coerce hostile values"
+    import AppSsg
+    expect AppSsg.truncate_text("abcdef", 3) to be "abc..."
+    expect AppSsg.truncate_text("abc", 3) to be "abc"
+    expect AppSsg.truncate_text("abc", 0) to be "abc"
+    expect AppSsg.truncate_text("abcdef", -2) to be "abcdef"
+    expect AppSsg.truncate_text("abcdef", "4") to be "abcd..."
+    expect AppSsg.truncate_text(nothing, 5) to be ""
+    expect AppSsg.compare_text(nothing, "") to be 0
+    expect AppSsg.compare_text(nothing, "a") to be -1
+end
+test "collection helpers tolerate absent containers"
+    import AppSsg
+    expect AppSsg.append_unique(nothing, "a") to be ["a"]
+    expect AppSsg.changes_paths(nothing) to be []
+    expect AppSsg.sort_pages_recent(nothing) to be []
+    expect AppSsg.cache_remove_entry(nothing, "a.md") to be []
+    set entries to AppSsg.cache_put_entry(nothing, {source: "a.md", fingerprint: "f", output_hash: "h"})
+    expect length(entries) to be 1
+    expect entries[0].source to be "a.md"
+    expect AppSsg.cache_artifact_find(nothing, "a.xml") to be nothing
+    set artifacts to AppSsg.cache_artifact_put(nothing, "a.xml", "h")
+    expect length(artifacts) to be 1
+    expect artifacts[0].path to be "a.xml"
+    set snapshot to AppSsg.snapshot_put(nothing, "a.md", "h", "content")
+    expect length(snapshot) to be 1
+    expect snapshot[0].path to be "a.md"
+    expect AppSsg.ri_protect(nothing, "x") to be ["x"]
+    expect AppSsg.ri_protect_value(nothing, "y") to be ["y"]
+end
+test "taxonomy and map helpers accept malformed containers"
+    import AppSsg
+    set terms to AppSsg.taxonomy_add_page(nothing, "tags", "A", "a", {source: "a.md"})
+    expect length(terms) to be 1
+    expect terms[0].taxonomy to be "tags"
+    expect AppSsg.taxonomy_values("not a page", "tags") to be []
+    expect AppSsg.taxonomy_names({taxonomy: ["", " ", "tags", "tags"]}) to be ["tags"]
+    set updated to AppSsg.options_with({a: 1}, "b", 2)
+    expect AppSsg.map_get(updated, "a").value to be 1
+    expect AppSsg.map_get(updated, "b").value to be 2
+    set context to AppSsg.context_put({a: 1}, "b", 2)
+    expect AppSsg.map_get(context, "b").value to be 2
+    set partials to AppSsg.normalize_partials({card: "x"})
+    expect AppSsg.map_get(partials, "card").value to be "x"
+end
+test "expression and template entry points tolerate absent sources"
+    import AppSsg
+    expect AppSsg.expr_to_rpn(nothing) to be []
+    expect length(AppSsg.template_tokenize(nothing)) to be 0
+    expect AppSsg.template_link(nothing) to be []
+    expect AppSsg.expr_literal(nothing) to be "not-a-literal"
+    expect AppSsg.expr_precedence(nothing) to be 0
+    expect AppSsg.eval_core(nothing, nothing) to be nothing
+    expect AppSsg.eval_expr(nothing, nothing) to be nothing
+    expect AppSsg.rpn_eval(nothing, nothing) to be nothing
+    expect AppSsg.apply_filter("x", nothing, nothing) to be "x"
+    set rendered to AppSsg.render_template(nothing, nothing, nothing)
+    expect rendered.ok to be yes
+    expect rendered.output to be ""
+end
+test "cli envelopes and cache backup validate blank paths"
+    import AppSsg
+    set failure to AppSsg.cli_error(nothing)
+    expect failure.ok to be no
+    expect failure.message to be ""
+    set success to AppSsg.cli_success(nothing)
+    expect success.ok to be yes
+    expect success.output to be ""
+    expect contains(AppSsg.usage(), "cache-repair") to be yes
+    expect contains(AppSsg.usage(), "lock-status") to be yes
+    expect contains(AppSsg.version(), "cache v") to be yes
+    set blank to AppSsg.cache_backup("")
+    expect blank.ok to be no
+    expect contains(blank.message, "No cache path") to be yes
+end
+test "feed sitemap and taxonomy aliases handle empty inputs"
+    import AppSsg
+    set feed to AppSsg.build_feed([], {base_url: "https://example.com"})
+    expect feed.ok to be yes
+    expect feed.count to be 0
+    expect contains(feed.output, "<channel>") to be yes
+    set rss to AppSsg.build_rss(nothing, {base_url: "https://example.com"})
+    expect rss.ok to be yes
+    expect rss.count to be 0
+    set bad_feed to AppSsg.build_feed([], {base_url: " "})
+    expect bad_feed.ok to be no
+    set sitemap to AppSsg.build_sitemap(nothing, {base_url: "https://example.com"})
+    expect sitemap.ok to be yes
+    expect sitemap.count to be 0
+    expect contains(sitemap.output, "<urlset") to be yes
+    expect AppSsg.build_taxonomies([], {taxonomy: "tags"}) to be []
+    expect AppSsg.build_taxonomies([{slug: "a"}], {taxonomy: "tags"}) to be []
+    set built to AppSsg.build_taxonomy_pages(nothing, {output_dir: "tests/fixtures/public", taxonomy: "tags"})
+    expect built.ok to be yes
+    expect length(built.terms) to be 0
+end
+test "build and watch aliases handle empty content directories"
+    import AppSsg
+    set incremental to AppSsg.build_site_incremental({content_dir: "tests/fixtures/empty-content", output_dir: "tests/fixtures/public", layout: "none", write: no})
+    expect incremental.ok to be yes
+    expect length(incremental.pages) to be 0
+    set cached to AppSsg.build_site_cached({content_dir: "tests/fixtures/empty-content", output_dir: "tests/fixtures/public", layout: "none", write: no})
+    expect cached.ok to be yes
+    expect length(cached.pages) to be 0
+    set once to AppSsg.watch_once({content_dir: "tests/fixtures/empty-content", output_dir: "tests/fixtures/public", layout: "none", write: no}, nothing)
+    expect once.ok to be yes
+    expect once.iteration to be 1
+    set watched to AppSsg.watch_site({content_dir: "tests/fixtures/empty-content", output_dir: "tests/fixtures/public", layout: "none", write: no, iterations: -3})
+    expect watched.ok to be yes
+    expect watched.iterations to be 1
+end
+test "taxonomy built-ins tolerate empty term collections"
+    import AppSsg
+    set index_html to AppSsg.render_taxonomy_builtin_index("tags", [], {taxonomy_flat: yes})
+    expect contains(index_html, "<ul>") to be yes
+    expect contains(index_html, "</ul>") to be yes
+    expect contains(index_html, "<li>") to be no
+    set term_html to AppSsg.render_taxonomy_builtin_term("tags", {label: "Empty", slug: "empty", pages: []})
+    expect contains(term_html, "Empty") to be yes
+    expect contains(term_html, "<li>") to be no
+    set builtin_index to AppSsg.render_taxonomy_index("tags", [], {})
+    expect contains(builtin_index, "Tags") to be yes
+    set builtin_term to AppSsg.render_taxonomy_term("tags", {label: "Solo", slug: "solo", pages: []})
+    expect contains(builtin_term, "Solo") to be yes
+end
+test "file collection helpers reject paths that are not directories"
+    import AppSsg
+    expect AppSsg.collect_all_files("tests/fixtures/content/about.md") to be []
+    expect AppSsg.collect_content_files("tests/fixtures/content/about.md") to be []
+    set loaded to AppSsg.load_partials_dir("tests/fixtures/missing-partials", nothing)
+    expect loaded.ok to be no
+    expect length(AppSsg.map_keys(loaded.partials)) to be 0
+end
