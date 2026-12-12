@@ -333,35 +333,42 @@ module AppLsp
     end
 
     to add_diagnostic(adi_list, adi_line, adi_start, adi_end, adi_severity, adi_message)
-        set adi_safe_start to adi_start
-        set adi_safe_end to adi_end
-        if adi_safe_start < 0 then
-            set adi_safe_start to 0
+        set adi_out to []
+        if is_list(adi_list) then
+            set adi_out to adi_list
         end
+        set adi_safe_line to hcount_clean(adi_line)
+        set adi_safe_start to hcount_clean(adi_start)
+        set adi_safe_end to hcount_clean(adi_end)
         if adi_safe_end < adi_safe_start then
             set adi_safe_end to adi_safe_start
         end
-        set adi_item to {range: make_span(adi_line, adi_safe_start, adi_line, adi_safe_end), severity: adi_severity, source: SERVER_NAME, message: adi_message}
-        give back push(adi_list, adi_item)
+        set adi_item to {range: make_span(adi_safe_line, adi_safe_start, adi_safe_line, adi_safe_end), severity: adi_severity, source: SERVER_NAME, message: adi_message}
+        give back push(adi_out, adi_item)
     end
 
     to make_symbol(msy_name, msy_detail, msy_kind, msy_line, msy_line_length, msy_name_col)
-        set msy_clean_name to msy_name
+        set msy_clean_name to ""
+        if is_text(msy_name) then
+            set msy_clean_name to msy_name
+        end
         if msy_clean_name is "" then
             set msy_clean_name to "(anonymous)"
         end
-        set msy_sel_start to msy_name_col
-        if msy_sel_start < 0 then
-            set msy_sel_start to 0
-        end
-        if msy_sel_start > msy_line_length then
-            set msy_sel_start to msy_line_length
+        // A caller (or a corrupted symbol cache) may supply a fractional,
+        // negative, or non-numeric line/column.  Clamp before any comparison
+        // so a malformed symbol can never raise while an outline is built.
+        set msy_safe_line to hcount_clean(msy_line)
+        set msy_safe_length to hcount_clean(msy_line_length)
+        set msy_sel_start to hcount_clean(msy_name_col)
+        if msy_sel_start > msy_safe_length then
+            set msy_sel_start to msy_safe_length
         end
         set msy_sel_end to msy_sel_start + length(msy_clean_name)
-        if msy_sel_end > msy_line_length then
-            set msy_sel_end to msy_line_length
+        if msy_sel_end > msy_safe_length then
+            set msy_sel_end to msy_safe_length
         end
-        give back {name: msy_clean_name, detail: msy_detail, kind: msy_kind, range: make_span(msy_line, 0, msy_line, msy_line_length), selectionRange: make_span(msy_line, msy_sel_start, msy_line, msy_sel_end)}
+        give back {name: msy_clean_name, detail: msy_detail, kind: msy_kind, range: make_span(msy_safe_line, 0, msy_safe_line, msy_safe_length), selectionRange: make_span(msy_safe_line, msy_sel_start, msy_safe_line, msy_sel_end)}
     end
 
     to delimiters_match(dma_open, dma_close)
@@ -702,22 +709,29 @@ module AppLsp
 
     to hstats_bump(hsb_stats, hsb_name, hsb_amount)
         set hsb_out to hstats_ensure(hsb_stats)
+        // Amounts are usually +/-1, but a defensive caller may pass a fraction
+        // or a non-number.  Keep whole deltas (including the negative rollback
+        // used by persistence) and ignore anything that cannot be added.
+        set hsb_delta to 0
+        if is_number(hsb_amount) then
+            set hsb_delta to floor(hsb_amount)
+        end
         if hsb_name is "requests" then
-            set hsb_out.requests to hsb_out.requests + hsb_amount
+            set hsb_out.requests to hsb_out.requests + hsb_delta
         else if hsb_name is "notifications" then
-            set hsb_out.notifications to hsb_out.notifications + hsb_amount
+            set hsb_out.notifications to hsb_out.notifications + hsb_delta
         else if hsb_name is "errors" then
-            set hsb_out.errors to hsb_out.errors + hsb_amount
+            set hsb_out.errors to hsb_out.errors + hsb_delta
         else if hsb_name is "cancellations" then
-            set hsb_out.cancellations to hsb_out.cancellations + hsb_amount
+            set hsb_out.cancellations to hsb_out.cancellations + hsb_delta
         else if hsb_name is "persisted" then
-            set hsb_out.persisted to hsb_out.persisted + hsb_amount
+            set hsb_out.persisted to hsb_out.persisted + hsb_delta
         else if hsb_name is "recovered" then
-            set hsb_out.recovered to hsb_out.recovered + hsb_amount
+            set hsb_out.recovered to hsb_out.recovered + hsb_delta
         else if hsb_name is "rejected" then
-            set hsb_out.rejected to hsb_out.rejected + hsb_amount
+            set hsb_out.rejected to hsb_out.rejected + hsb_delta
         else if hsb_name is "restarted" then
-            set hsb_out.restarted to hsb_out.restarted + hsb_amount
+            set hsb_out.restarted to hsb_out.restarted + hsb_delta
         end
         give back hsb_out
     end
@@ -2132,9 +2146,9 @@ module AppLsp
         set drq_messages to []
         set drq_remaining to []
         set drq_processed to 0
-        set drq_limit_value to drq_limit
-        if hnumber_at_least(drq_limit_value, 1) is no then
-            set drq_limit_value to 0
+        set drq_limit_value to 0
+        if hnumber_at_least(drq_limit, 1) is yes then
+            set drq_limit_value to floor(drq_limit)
         end
         set drq_index to 0
         while drq_index < length(drq_next.pending)
@@ -2344,7 +2358,7 @@ module AppLsp
 
     to serve_stream(svs_state, svs_text)
         set svs_bodies to parse_frames(svs_text)
-        set svs_state_next to svs_state
+        set svs_state_next to hstate_ensure(svs_state)
         set svs_messages to []
         set svs_exit to no
         for each svs_body in svs_bodies
